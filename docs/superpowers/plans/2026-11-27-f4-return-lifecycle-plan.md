@@ -2,7 +2,7 @@
 
 Status: superseded by REV 3 at the end of this file; was PLAN **rev 2**, 2026-11-27, against `main` @ `76ee0a2`. Tier **HEAVY**. Codex round 1:
 `2026-11-27-return-shipments-codex-review1.md` (0 P0, 8 P1, 1 P2 — every finding answered below, marked [R1-n]).
-Round 2 is the last; whatever stays open goes to Santi as A/B. Prerequisite of DR (Santi, 2026-11-27).
+Round 2 is the last; whatever stays open goes to Santi as A/B. (The defect-replacement feature that prompted it was dropped by Santi 2026-11-27: defects are handled by hand, ~1–3 a month.)
 
 Foundations (verbatim, Santi 17 Oct 2026): *1. Fix the root cause. Never a heuristic, tie-breaker, special case, flag,
 retry, regex over words, "until phase N" stopgap, or workaround for an existing weakness. If the root fix is bigger
@@ -35,7 +35,7 @@ the whole order, the dashboard shows one status per order, and `return_method` i
   FK `(submission_id, order_id) → return_submissions(id, order_id)` (0017 adds `UNIQUE (id, order_id)` on
   submissions) — ownership is a constraint, not a convention [R1-9]. `submission_id IS NULL` only for
   `origin = 'archived'` (§5).
-- `origin` `booked|archived`; `method` `CORREOS|AMPHORA|SELF`; `destination` `amphora` (DR adds `defect`).
+- `origin` `booked|archived`; `method` `CORREOS|AMPHORA|SELF`; `destination` `amphora`.
 - `state` `pending → booking → booked | failed`, `cancelled_at`. `pending` is written by acceptance; it IS the
   obligation [R1-4].
 - One row per EXTERNAL EFFECT, not one claim for two [R1-4]: `shipment_effects (shipment_id, kind
@@ -250,7 +250,7 @@ run resumes and books once; duplicate start → one run; REQUESTED → failed + 
 
 # REV 4 — answers to the extra pass (`2026-11-27-f4-codex-review3.md`, all "A"), Santi's decisions 2026-11-27
 
-Santi: **(i) preview isolation first** — F2a "Neon branch per preview" ships before F4 (order now F2a → F4 → DR);
+Santi: **(i) preview isolation first** — F2a "Neon branch per preview" ships before F4 (order now F2a → F4);
 **(ii) SELF lane included, full design.** Claude adopted Codex's "A" on findings 1, 2, 3, 6, 7 (foundation options).
 
 ## R1. Run identity and recovery generations [X-1]

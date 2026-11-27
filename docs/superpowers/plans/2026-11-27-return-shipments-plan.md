@@ -13,6 +13,13 @@ Primitives reused: the submission ledger; data-modifying CTEs (one statement); `
 statement (F1 §10); the outbox; capability-minted writes; the settlement-recovery cron as the driver of persisted
 obligations; Vercel project pause as the write barrier.
 
+
+> **RS IS F4** (`2026-11-24-foundation-plan.md` §F4, decided 2026-11-24, next in the order F1 → F4 → …). Missed in
+> rev 1–2 (records-first failure, caught by Codex round 2). Rev 3 is the F4 spec: it inherits F4's full scope
+> (submit command id, `accepted` only after the Shopify return exists, REQUESTED-return handling, atomic lookup
+> snapshot) and **Decision 1: runtime = Vercel Workflow** — which settles Codex round 2 decision 1 (A). Codex round 2
+> decisions 2–5 go to Santi.
+
 ## 1. The weakness
 
 A return's physical journey is stored ONCE per order (`orders.locator, carrier, carrier_url, return_status,

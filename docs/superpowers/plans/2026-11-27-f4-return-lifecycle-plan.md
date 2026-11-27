@@ -1,6 +1,6 @@
 # RS — Return shipments owned by the submission
 
-Status: PLAN **rev 2**, 2026-11-27, against `main` @ `76ee0a2`. Tier **HEAVY**. Codex round 1:
+Status: superseded by REV 3 at the end of this file; was PLAN **rev 2**, 2026-11-27, against `main` @ `76ee0a2`. Tier **HEAVY**. Codex round 1:
 `2026-11-27-return-shipments-codex-review1.md` (0 P0, 8 P1, 1 P2 — every finding answered below, marked [R1-n]).
 Round 2 is the last; whatever stays open goes to Santi as A/B. Prerequisite of DR (Santi, 2026-11-27).
 
@@ -162,3 +162,86 @@ behind the barrier (§7).
 4. Rollback: **roll forward only** once shipment writes begin; `rs-rollback.ts` is dropped.
 5. Tracking authority: **each source owns its fields** — Correos owns its label's locator/carrier; Amphora supplies
    warehouse lifecycle only; conflicting-carrier test pinned.
+
+---
+
+# REV 3 — the F4 spec (supersedes §2–§10 above where they differ; rev 1–2 kept as the record)
+
+Status: rev 3, 2026-11-27. Codex plan rounds used: 2 of 2 — rev 3 goes to Santi for approval (and, if he asks, one
+extra Codex pass). Inputs read: foundation plan §F4 + Decision 1; Codex reviews 1–2; Workflow 5.8.0 bundled docs
+(`foundations/idempotency`, `workflows-and-steps`, `errors-and-retries`, `worlds/vercel`, `getting-started/next`);
+`@workflow/next` peer `next >13` (we run 14.2.4). Foundations rules 1–2 apply verbatim (top of file).
+
+## A. Lifecycle — one durable run per submission (Workflow)
+
+- **Intent, then return.** The submit action (free) and the Stripe webhook (paid) only move the submission to
+  `processing` — one statement that also inserts its `return_shipments` row (`pending`) and its effect rows — then
+  `start(returnLifecycle, [submissionId], { experimental_hook: { token: "submission:<id>" } })` and return. A
+  `HookConflictError` means the run already exists: fine. The customer page reads Postgres, so a dropped connection
+  changes nothing (closes #313180 / 13597426581830).
+- **Crash between the statement and `start()`**: the 15-min recovery cron starts a run for every `processing`
+  submission (same hook token → never two runs).
+- **Submit command id**: client-generated uuid, `return_submissions.command_id UNIQUE`; a retry with the same id
+  resolves to the same submission and state. `/success` reads that command, not "any line confirmed".
+- **States**: `awaiting_payment → processing → accepted → (settlement) | failed | cancelled`. `accepted` is written
+  ONLY by the confirm step, in the same statement as `recordConfirmation` — a submission is never accepted without its
+  Shopify return (#313026). A failed confirm → `failed` + outbox alert; a paid `failed` submission's money is decided
+  by a human, as today (no automatic refund in F4).
+- **Steps** (`"use step"`, each one external effect, each idempotent on a stable id; the workflow function only
+  orchestrates):
+  1. `confirm` — read the lines' existing Shopify returns first. A customer `REQUESTED` return holding the quantity →
+     **refuse with reason** (`failed: shopify-request-open`) + alert; never retry (Claude's call: adopting a request
+     whose lines may differ from the agreement is a different contract).
+  2. `bookCorreos` (CORREOS lane) — claim the effect row, read back (stored registration for this shipment) before
+     calling; Correos labels cannot be cancelled → a lost response is `FatalError` + alert, never re-booked.
+  3. `bookAmphora` — create with `external_id = submission_id`; before creating, find by that external id (read back).
+     Then `approveAmphora` / `pin` as its own step and effect row.
+  4. `notify` — Postmark with `Metadata.submission_id`; read back by metadata search before sending.
+  Each step writes its outcome to its `shipment_effects` row in Postgres (the record the portal and dashboard read);
+  Workflow's event log is the orchestration record only. `RetryableError` for transient 5xx/429, `FatalError` for
+  refusals; every `FatalError` ends in an outbox alert naming the submission and effect.
+- Settlement is unchanged (F4 Decision 1): admission still requires `accepted`.
+
+## B. Model (migration 0017) — rev 2 §2 stands, plus
+
+`return_submissions.command_id`, `workflow_run_id`, state CHECK gains `processing|failed`; `shipment_effects.kind`
+`shopify_return|correos_label|amphora_create|amphora_approve|notify` (one per external call — Codex R2-1);
+the atomic lookup snapshot: `productsorder UNIQUE (order_id, line_item)`, one insert statement (F4 bullet).
+
+## C. History (Santi decision 2)
+
+`order_return_snapshots`: verbatim, immutable copy of every order's shipment columns + `return_labels` at cutover.
+`parcel_registrations`: one row per known parcel (each label / Amphora record), with its evidence; linked to
+submissions and to a Shopify return only through `registration_links (registration_id, submission_id,
+shopify_return_id, decided_by, evidence)`. Proposed only when evidence agrees; Santi decides the rest; unresolved
+LIVE returns block cutover. Cancellation of a submission acts on every member of its Shopify return
+(`submission_lines.return_line_item_id` → return id stored on the submission at confirm, Codex R2-2).
+
+## D. Field authority (Santi decision 5)
+
+Correos registration owns `locator/carrier` of a CORREOS shipment; Amphora supplies `status` (warehouse lifecycle)
+for every shipment with an `amphora_return_id` (all countries — closes the SELF-domestic gap) and owns carrier data
+only for AMPHORA/SELF shipments. Test: Amphora reports a different carrier for a Correos parcel → ignored, logged.
+
+## E. Cutover (Santi decisions 3, 4)
+
+Prereqs: `VERCEL_DEPLOYMENT_ID` system env exposed (Workflow needs it); RET approve + cancel proven on one real return
+(rev 2 §8). Then: 0017 via `!` → snapshot + registrations dry-run → Santi's link decisions → **pause** → drain
+checklist (6 crons idle, Stripe webhook queue held by Stripe, Amphora webhook unregistered (verify), no scripts
+running, no preview pointed at prod in use) → final copy → deploy → unpause → watch one 15-min cycle, 07:00, 08:00.
+**Roll forward only.** Note: previews still share the prod DB (F2 not done) — a preview run would act on prod; no
+preview of this branch is used against prod, E2E runs on a Neon branch with its own env.
+
+## F. Build (single deploy, gated build stages, Codex code review per stage)
+
+F4-1 model + lifecycle run + steps + recovery start; F4-2 customer paths (command id, success, tracking, cancel,
+panels) + dashboard; F4-3 matcher/sync/webhook by stored ids + field authority; F4-4 history snapshot/registrations
++ cutover scripts. Tests: rev 2 §9 + Workflow integration tests (`@workflow/vitest`): kill after `returnCreate` →
+run resumes and books once; duplicate start → one run; REQUESTED → failed + alert.
+
+## G. Claude's calls in rev 3 (for Santi to check)
+
+1. REQUESTED customer return → refuse with reason + alert (not adopt).
+2. Paid submission that fails confirm → `failed` + alert, refund decided by hand (as today).
+3. Shipment row + effects created at `processing` (intent), not at `accepted`.
+4. Correos lost response → fatal + alert, never re-booked.

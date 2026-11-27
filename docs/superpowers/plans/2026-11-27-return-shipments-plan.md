@@ -150,3 +150,15 @@ its own green suite and its own Codex code review: **RS-1** model + accept paths
 matcher + sync; **RS-2** customer paths + cancellation + dashboard; **RS-3** archive/ownership backfill + rollback
 script. They are BUILD stages, not deploys: nothing dual-writes and nothing reads two places. RS ships in ONE deploy,
 behind the barrier (§7).
+
+## Santi's decisions on Codex round 2 (2026-11-27) — supersede §6, §7 where they differ
+
+1. Runtime: **Vercel Workflow** (already F4 Decision 1, 2026-11-24).
+2. History: **immutable snapshot + evidence records** — today's order data frozen untouched; one record per parcel /
+   registration, linked to submissions and to its Shopify return only by evidence; cancellation acts on every member
+   of that Shopify return atomically.
+3. Barrier: **pause + drain checklist** — pause the project, then stop and verify each writer (6 crons, Stripe and
+   Amphora webhooks, scripts, previews on the prod DB), reconcile in-flight effects, final copy, deploy.
+4. Rollback: **roll forward only** once shipment writes begin; `rs-rollback.ts` is dropped.
+5. Tracking authority: **each source owns its fields** — Correos owns its label's locator/carrier; Amphora supplies
+   warehouse lifecycle only; conflicting-carrier test pinned.

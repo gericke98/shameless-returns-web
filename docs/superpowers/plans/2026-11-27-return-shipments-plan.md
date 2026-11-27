@@ -1,103 +1,145 @@
 # RS — Return shipments owned by the submission
 
-Status: PLAN rev 1, 2026-11-27, against `main` @ `76ee0a2`. Tier **HEAVY** (labels, Amphora bookings, emails,
-cancellation, a migration that moves existing data). Codex plan review ≤ 2 rounds. Prerequisite of DR
-(`2026-11-27-defect-replacement-plan.md`, Santi's decision 2026-11-27). Inventory: grep of every `orders` shipment column (locator 316 hits/64 files, return_method 126/58, …) — reviewers re-run it.
+Status: PLAN **rev 2**, 2026-11-27, against `main` @ `76ee0a2`. Tier **HEAVY**. Codex round 1:
+`2026-11-27-return-shipments-codex-review1.md` (0 P0, 8 P1, 1 P2 — every finding answered below, marked [R1-n]).
+Round 2 is the last; whatever stays open goes to Santi as A/B. Prerequisite of DR (Santi, 2026-11-27).
 
 Foundations (verbatim, Santi 17 Oct 2026): *1. Fix the root cause. Never a heuristic, tie-breaker, special case, flag,
 retry, regex over words, "until phase N" stopgap, or workaround for an existing weakness. If the root fix is bigger
 than the ask, say so and do the root fix (or stop and ask) — never ship the patch silently. 2. Before designing
 anything, read the official skills and docs for what already exists, and reuse it instead of rebuilding.* Reviewers
 judge FOUNDATION vs PATCH per mechanism. Identity, state and ownership are explicit data with stable ids.
-Official primitive: none of the LangChain skills apply (no agent). Reused: the submission ledger, the
-`SELECT … FOR UPDATE` + guarded-statement pattern (F1 §10), the outbox, capability-minted writes.
+Primitives reused: the submission ledger; data-modifying CTEs (one statement); `SELECT … FOR UPDATE` + guarded
+statement (F1 §10); the outbox; capability-minted writes; the settlement-recovery cron as the driver of persisted
+obligations; Vercel project pause as the write barrier.
 
 ## 1. The weakness
 
-A return's physical journey (method, label, carrier, tracking, Amphora record, lifecycle, self-tracking review) is
-stored ONCE per order on `orders` (`locator`, `carrier`, `carrier_url`, `return_status`, `return_method`,
-`return_submitted_at`, `tracking_*`, `last_tracking_*`) and in `return_labels` keyed by order. Amphora records are
-created with `external_id = order.id` and never stored; we re-find them by order. Consequences, all from that one
-fact: a second return on an order reuses the first's label/collection silently (#310828); cancelling one return wipes
-the order's state; item lists sent to Amphora and Correos customs are the WHOLE order's rows; the dashboard shows one
-status per order; `return_method` is written before any agreement exists.
+A return's physical journey is stored ONCE per order (`orders.locator, carrier, carrier_url, return_status,
+return_method, return_submitted_at, tracking_*, last_tracking_*`, `return_labels` by order), Amphora records carry
+`external_id = order.id` and are never stored, and every customer path names only the order. So a second return
+reuses the first's label/collection (#310828), cancelling one return wipes the order, Amphora/customs item lists are
+the whole order, the dashboard shows one status per order, and `return_method` is written before any agreement.
 
-## 2. The model (migration 0017)
+## 2. The model (migration 0017, additive)
 
-`return_shipments` — one row per accepted submission's journey:
-- `submission_id uuid PK REFERENCES return_submissions`, `order_id text NOT NULL` (denormalised, = the submission's;
-  CHECKed by a trigger-free rule: inserted only by the statement that reads it from the submission).
-- `method` (`CORREOS|AMPHORA|SELF`) — copied from `return_submissions.return_method` (already NOT NULL there).
-- `destination` (`amphora`) — explicit; DR adds `defect`.
-- Booking claim: `booking_claimed_at`, `booking_claim_token uuid` — set by ONE guarded UPDATE before any external call
-  (Correos pre-registration, Amphora create). A second caller sees the claim and does not call out; a claim older than
-  10 min without `booked_at` is reported by recovery, never auto-retried blind (Correos labels cannot be cancelled).
-- Outcome: `booked_at`, `amphora_return_id` (the `RET …` id Amphora returns, stored), `amphora_external_id`
-  (= `submission_id` for new bookings), `locator`, `carrier`, `carrier_url`, `status` (Amphora lifecycle).
-- Correos label: `return_labels` gains `submission_id` (NOT NULL for new rows) and `getLatestReturnLabel` reads by it.
-- Tracking emails: `last_tracking_key`, `last_tracking_locator`.
-- SELF review: `tracking_submitted_at`, `tracking_verified_at/by`, `tracking_attempt_id` (was
-  `orders.tracking_submission_id`, renamed because it is not a submission id), `tracking_nudge_stage`, plus the CHECK
-  `method <> 'SELF' OR locator IS NULL OR carrier IS NOT NULL` (moved from the hand-made `orders` constraint).
-- `cancelled_at` — set by the cancellation that owns it.
+`return_shipments`
+- `id uuid PK`; `submission_id uuid NULL UNIQUE`; `order_id text NOT NULL`;
+  FK `(submission_id, order_id) → return_submissions(id, order_id)` (0017 adds `UNIQUE (id, order_id)` on
+  submissions) — ownership is a constraint, not a convention [R1-9]. `submission_id IS NULL` only for
+  `origin = 'archived'` (§5).
+- `origin` `booked|archived`; `method` `CORREOS|AMPHORA|SELF`; `destination` `amphora` (DR adds `defect`).
+- `state` `pending → booking → booked | failed`, `cancelled_at`. `pending` is written by acceptance; it IS the
+  obligation [R1-4].
+- One row per EXTERNAL EFFECT, not one claim for two [R1-4]: `shipment_effects (shipment_id, kind
+  'correos_label'|'amphora_return', claim_token, claimed_at, done_at, external_id, result jsonb, PK (shipment_id,
+  kind))`. A claim is one guarded INSERT/UPDATE before the call; `done_at` + the external id after it.
+- Outcome: `amphora_return_id UNIQUE` (`RET …`), `amphora_external_id` (= `submission_id` for new bookings),
+  `locator`, `carrier`, `carrier_url`, `status`; `last_tracking_key/locator`; SELF review: `tracking_submitted_at`,
+  `tracking_verified_at/by`, `tracking_attempt_id` (explicit attempt id; resets key on it, never on locator content
+  [R1-9]), `tracking_nudge_stage`; CHECK `method <> 'SELF' OR locator IS NULL OR carrier IS NOT NULL`.
+- `return_labels.shipment_id` (NOT NULL for new rows).
 
-Created in the SAME statement that accepts the submission (`acceptFreeSubmission`, `acceptPaidSubmission`; DR's
-defect accept later) — no accepted submission exists without its shipment row.
+Every insertion path of an accepted submission creates its shipment row in the SAME statement, via a CTE fed by the
+guarded `UPDATE … RETURNING` / `INSERT … RETURNING` [R1-1]: `acceptFreeSubmission`, `acceptPaidSubmission`
+(`submissionScope.ts:180,196`), and `legacySubmissionCtes` (`legacyTerms.ts:156`, used by `legacy.ts:60,204` — a
+legacy submission is recorded for a return already in Shopify; its shipment is `archived`-linked, §5). A test
+enumerates every `INSERT INTO return_submissions` / `state = 'accepted'` writer and fails on a new one without a
+shipment.
 
-## 3. Writers move (each to the submission's row, each guarded)
+## 3. Writers (each to its row, each guarded)
 
-- Booking: `createReturnShipment(submission)` — takes the submission id, not `(orderId, method)`; the Stripe webhook
-  and `submitReturnHandler` already hold it. Lanes: `createShippingLabel`, `createInternationalReturn`,
-  `createSelfBookedReturn` claim, call out, then record the outcome on their row. Item lists and Correos customs come
-  from the submission's `submission_lines` (quantity, variant) — never `order.products`.
-- Amphora: `external_id = submission_id`; `findBooked` matches `external_id = submission_id` (one per submission —
-  this is what ends the second-return reuse). `preregisterDomesticReturn` stores `created.id`.
-- `persistReturnMethod` is deleted: the method lives on the submission (agreement) and its shipment row.
-- `applyReturnStatus` (sync cron + webhook), `claimTracking`, `selfTrackingReview` confirm/reject,
-  `selfReturnSweep`, `tracking-sync` → write `return_shipments` by `submission_id`.
-- Cancellation: `finishCancellation` sets `cancelled_at` on ITS submissions' rows; `resetOrderReturnStatements` is
-  deleted. Amphora cancel/approve address the stored `amphora_return_id` (see §6 verification).
+- **Booking is an obligation driven by recovery.** The Stripe webhook and `submitReturnHandler` call
+  `bookShipment(submissionId)` right away; the 15-min `settlement-recovery` cron calls it for every `pending` row and
+  for claims older than 10 min without `done_at` it ALERTS (Correos labels cannot be cancelled — never retried blind).
+  A crash anywhere after acceptance therefore leaves a `pending` row that recovery books [R1-4].
+- `bookShipment` locks the submission (`FOR UPDATE`) and refuses when `holder = 'cancellation'`; cancellation refuses
+  a shipment in `booking` — booking and cancel are serialized on the submission row [R1-4].
+- Lanes take the shipment: `createShippingLabel`, `createInternationalReturn`, `createSelfBookedReturn`,
+  `preregisterDomesticReturn` — each its own effect. Items and customs come from the submission's lines, joined
+  through `productsorder_id` for the ORIGINAL variant (`submission_lines.new_variant_id` is the replacement) and
+  `submission_lines.quantity` [R1-9].
+- Amphora: `external_id = submission_id`; `findBooked` by that; `created.id` stored as `amphora_return_id`.
+- `persistReturnMethod` deleted; method is the agreement's.
+- `applyReturnStatus`, `claimTracking`, `selfTrackingReview`, `selfReturnSweep`, `tracking-sync`,
+  `amphoraWebhook` (incl. its `tracking_submission_id` writer, `amphoraWebhook.ts:145`), `pinSelfTracking`
+  (approves the stored `amphora_return_id`) → the shipment row.
 
-## 4. Readers move
+## 4. Readers and customer paths carry the submission [R1-5]
 
-Matching Amphora → us (`amphoraReturnMatch.ts`): a record is OURS when its `external_id` is the id of one of our
-shipments (`submission_id`) or, for history, equals its own order id (legacy rows, §5). Keyed result:
-`Map<submissionId, ret>`; `order_id` (`SHP …`) remains only the order link. Callers (auto-approve, shortfall sweep,
-amphora-sync, receipt observation) iterate submissions, and receipt matching compares Amphora items with THAT
-submission's lines. The webhook resolves by `amphora_return_id` (stored), never by order number.
-Customer page, success page, `cancelEligibility`, `claimForCancellation` in-transit check, `submitTracking`,
-`activeSelfSubmission`, dashboard (`page.tsx`, `ReturnsTable`, `SelfTrackingReview`, `dashboardGrouping` → per
-submission, as `settlementKeyOf` already is), `db/queries.ts` sweeps, `legacyTerms`, scripts
-(`resend-return-label`, `watch-amphora-carriers`) → read `return_shipments`.
+- Explicit submission id everywhere a customer acts, ownership-checked against the session's order with
+  `submissionOf(orderId, id)`: checkout success (`success?submission=`; Stripe `success_url` carries it),
+  `submitTracking` input, cancel input, status panels, email links. `activeSelfSubmission` is removed — the caller
+  names the submission. Nothing picks "latest".
+- The customer page lists the order's submissions, each with its state: awaiting payment / accepted-unbooked
+  (`pending|booking`) / booked (label, tracking) / cancelled.
+- Matcher: an Amphora record is OURS when its `external_id` is a shipment's `amphora_external_id` (unique); result
+  keyed by shipment; duplicates are a refused conflict. `order_id` (`SHP …`) is only the order link. Records with a
+  null `external_id` (Amphora-recreated, `amphoraReturnMatch.ts:17`) match only via a stored `amphora_return_id`,
+  else stay a conflict for a human. Receipt matching compares with THAT submission's lines.
+- Sync authority follows the shipment [R1-7]: `amphora-sync` covers every shipment with an `amphora_return_id`
+  regardless of country (closes the SELF-domestic gap, `amphora-sync/route.ts:168`); `tracking-sync` covers shipments
+  whose carrier is our Correos label.
+- Dashboard, `dashboardGrouping` (per shipment/submission), `types/index.ts` `DashboardOrder`, `clientOrder.tsx`,
+  `returnOutcome.ts`, `selfReturnNudges.ts`, `trackingUpdate.ts`, `cancelEligibility`, `claimForCancellation`
+  in-transit, `legacyTerms`, `db/queries.ts` sweeps, scripts `resend-return-label`, `watch-amphora-carriers`,
+  `amphora-request-pickup` (by stored id, not name) [R1 inventory].
 
-## 5. Existing data (step 0 + backfill, by explicit ids)
+## 5. Cancellation per submission [R1-6]
 
-Step 0 (read-only, prod): capture the real DDL of `return_labels` and `orders_self_return_needs_carrier`; count orders
-with shipment state by number of accepted submissions. Backfill (one script, dry-run then `--write`, Santi's OK):
-- order with shipment state and exactly ONE accepted submission → its row, `amphora_external_id = order.id` (that is
-  what Amphora holds).
-- order with state and NO submission (pre-ledger returns) → a `legacy` submission is already the D1 mechanism
-  (`lib/settlement/legacy.ts` records one on demand); the backfill records it the same way, then the row.
-- order with state and ≥ 2 accepted submissions → listed, NOT guessed; Santi assigns each by id.
-`return_labels` rows get `submission_id` by the same mapping. The `orders` columns stay, unwritten, for one release
-(rollback safety), then a later migration drops them (contract step, its own PR).
+Input names the submission. `claimOrderForCancellation` becomes `claimSubmissionForCancellation`: that submission
+(and only the submissions sharing its ONE Shopify return, as today's membership rule requires — stated, not
+inferred, from `submission_lines.return_line_item_id`). Its own reversals: Stripe by its intent, Shopify by its
+return, Amphora by its `amphora_return_id`. `finishCancellation` in one statement: `cancelled_at` on its shipment,
+reset of ONLY its `productsorder` rows (the product half of `resetOrderReturnStatements`, scoped by
+`submission_lines`), submission → `cancelled`. The order columns are no longer touched.
 
-## 6. Verification that cannot be done read-only
+## 6. Existing data — history is archived, live returns are mapped by evidence [R1-1, R1-2]
 
-Whether Amphora's approve/cancel accept the `RET …` id (today we send `SHP <order>`). Proved on ONE real return with
-Santi's approval before the deploy that depends on it; if they do not, the stored id is still the key and the call
-keeps the order id ONLY for the legacy rows whose external id is the order — recorded as a fact, not a fallback.
+- **Archive, don't re-own.** For every order with any shipment state: ONE `origin='archived'` row with
+  `submission_id NULL`, a verbatim copy of the order columns + its `return_labels`. It creates no submission and no
+  obligation (settled history never becomes a payable — `legacy.ts:94,105` are not used). Readers show it as the
+  order's past shipment.
+- **Live returns** (a submission accepted, not cancelled, with unsettled lines or an open SELF tracking state) need an
+  owner. The backfill script builds, per live submission, an evidence row: submission id, its Shopify return id(s),
+  the order's locator/label registration, the Amphora record (id, external_id, items) vs the submission's lines.
+  It proposes `archived row → submission` ONLY when every piece names the same return; anything else is listed as
+  unresolved. Santi reviews the list; the script writes `shipment_ownership_decisions (shipment_id, submission_id,
+  decided_by, evidence, decided_at)` and links. **Unresolved live returns block cutover** — no cardinality rule.
+- Legacy submissions recorded AFTER cutover (D1, pre-ledger returns) link to their order's archived row by the same
+  decision record, written by `legacy.ts` in its statement when exactly that archived row's Shopify return is the one
+  being recorded; else refused for a human.
 
-## 7. Tests and proof
+## 7. Cutover and rollback [R1-3]
 
-PGlite (+0017, `reset()`): accept creates the shipment row atomically; two submissions on one order book two labels
-(the #310828 regression, revert-proved); concurrent booking → one external call (claim); cancellation of one return
-leaves the other's state; matcher keys by submission and refuses foreign `external_id`; item lists equal the
-submission's lines; backfill dry-run on a seeded copy. Existing pinned tests (inventory §D) are updated, not deleted.
-Then Neon-branch E2E (prod snapshot first: the Amphora webhook/sync writes prod): Correos, Amphora international,
-SELF, cancel, second return on the same order.
+Write barrier = **Vercel project paused** (stops portal, webhooks, all 6 crons; Stripe retries webhooks for days;
+Amphora is pulled, not pushed). Sequence: 0017 by Santi via `!` (additive, harmless to old code) → backfill dry-run +
+ownership list → Santi decisions → **pause** → final backfill `--write` (nothing writes now) → deploy RS → unpause →
+watch: one 15-min cycle (amphora-sync, recovery, shortfalls), the 07:00 auto-approve, the 08:00 tracking-sync
+[R1-7]. Rollback: `scripts/rs-rollback.ts` copies booked/archived shipment state back onto the order columns
+(explicit, dry-run first; possible because old columns still exist and were not written since), then revert deploy.
+A later PR drops the `orders` columns (contract step).
 
-## 8. Rollout
+## 8. Verification before deploy [R1-8]
 
-0017 by Santi via `!` → backfill dry-run → Santi OK → `--write` → deploy (readers + writers in one deploy, since the
-backfilled rows exist before it) → watch sync/tracking crons one cycle → later PR drops the `orders` columns.
+Domestic approve already uses `created.id` (`amphoraReturn.ts:373`). Still to prove, separately, on ONE real return
+with Santi's approval: Amphora **cancel** and **approve (SELF pin)** by `RET` id. If either fails, RS does not deploy
+— the submission-addressable operation is a precondition, not a fallback branch.
+
+## 9. Tests and proof
+
+PGlite (+0017, `reset()`): every accept path creates a shipment (enumeration test); two returns on one order → two
+bookings, two labels (#310828, revert-proved); concurrent `bookShipment` → one external call per effect; booking vs
+cancel serialization; cancel one return leaves the other's shipment and lines; matcher keyed by shipment, duplicate
+refused, null external id only via stored id; items = submission lines with original variant; recovery books a
+`pending` left by a simulated crash; archive + ownership decisions; rollback script round-trip. Existing pinned
+tests updated. Then Neon-branch E2E (prod snapshot first; the Amphora sync writes prod): Correos, Amphora intl, SELF
+(domestic), cancel, second return on the same order.
+
+## 10. Size, said plainly
+
+This touches ~40 source files and ~45 test files. Built in three gated parts on `feat/return-shipments`, each with
+its own green suite and its own Codex code review: **RS-1** model + accept paths + booking obligation + lanes +
+matcher + sync; **RS-2** customer paths + cancellation + dashboard; **RS-3** archive/ownership backfill + rollback
+script. They are BUILD stages, not deploys: nothing dual-writes and nothing reads two places. RS ships in ONE deploy,
+behind the barrier (§7).

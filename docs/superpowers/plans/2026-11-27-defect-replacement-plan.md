@@ -148,3 +148,11 @@ Record: `2026-11-27-defect-replacement-codex-review1.md`. 0 P0, 8 P1, 1 P2. Acce
 - **P1-5 changes scope:** label/tracking/method state is order-level and read by the dashboard, tracking sync and
   cancellation. A defect-only `submission_labels` keeps those readers wrong (PATCH). The root fix is shipments owned by
   the submission for ALL lanes — bigger than the ask, so it goes to Santi (rule 1).
+
+## Santi's decisions (2026-11-27)
+
+- Scope: **fix per-return shipments first** (job "RS": every lane's label/tracking/method owned by the submission; its
+  readers — dashboard, tracking, cancellation, Amphora sync/webhook, sweeps — read it there). DR is built on top, as
+  plan rev 2, after RS ships. Supersedes §5 `submission_labels` and §8.
+- Non-Spain defects: **refused in v1** at `approve-defect`, handled by hand.
+- Still needed before DR rollout: the defect destination address.

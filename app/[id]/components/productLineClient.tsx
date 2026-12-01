@@ -249,9 +249,9 @@ const ProductDialog = ({
             />
           </div>
           <div className="w-full mt-2">
-            {/* Keyed by line: the form's state is that line's selection, and the
-                dialog content mounts on every open, so it always starts from the
-                line as saved (lib/exchangeSelection.ts openingSelection). */}
+            {/* Keyed by line: the form's state is that line's selection. It opens
+                on the line as saved and follows it when the saved selection
+                changes (lib/exchangeSelection.ts openingChoice / resolveChoice). */}
             <FormProduct
               key={orderProduct.id}
               product={product}

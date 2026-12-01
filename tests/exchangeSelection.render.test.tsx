@@ -170,6 +170,49 @@ describe("FormProduct — a persisted replacement", () => {
   });
 });
 
+describe("FormProduct — refreshed props for the same open line (Codex P2)", () => {
+  const form = (orderProduct: never, catalogue: Product[]) => (
+    <FormProduct
+      product={ORIGINAL}
+      orderProduct={orderProduct}
+      changed={false}
+      setChanged={() => {}}
+      onSuccess={() => {}}
+      allProducts={catalogue}
+      fallbackRatio={null}
+    />
+  );
+
+  it("follows the line when its persisted selection changes (another tab, revalidatePath)", () => {
+    const { rerender } = render(form(line({ new_variant_id: vgid("200S"), new_variant_title: "S" }), CATALOGUE));
+    expect(submitted()).toBe(vgid("200S"));
+    rerender(form(line({ new_variant_id: vgid("200XL"), new_variant_title: "XL" }), CATALOGUE));
+    expect(shownProduct()).toBe(OTHER.id);
+    expect(submitted()).toBe(vgid("200XL"));
+    expect(shownSize()).toBe("XL");
+  });
+
+  it("moves off a size the refreshed catalogue shows sold out, to the first offered size in size order", () => {
+    const { rerender } = render(form(line({ new_variant_id: vgid("200S"), new_variant_title: "S" }), CATALOGUE));
+    expect(submitted()).toBe(vgid("200S"));
+    const OTHER_S_GONE = product("200", "Other jacket", [["XL", 1], ["M", 2], ["S", 0]]);
+    // A refreshed RSC payload: new objects, same line.
+    rerender(form(line({ new_variant_id: vgid("200S"), new_variant_title: "S" }), [ORIGINAL, OTHER_S_GONE, SOLD_OUT, DRAFT]));
+    expect(submitted()).toBe(vgid("200M"));
+    expect(shownSize()).toBe("M");
+    expect((screen.getByRole("option", { name: "S" }) as HTMLOptionElement).disabled).toBe(true);
+  });
+
+  it("keeps the customer's own pick when props refresh with the same persisted selection", () => {
+    const { rerender } = render(form(line({ new_variant_id: vgid("200S"), new_variant_title: "S" }), CATALOGUE));
+    chooseSize("XL");
+    rerender(form(line({ new_variant_id: vgid("200S"), new_variant_title: "S" }), CATALOGUE.map((p) => ({ ...p }))));
+    expect(shownProduct()).toBe(OTHER.id);
+    expect(submitted()).toBe(vgid("200XL"));
+    expect(shownSize()).toBe("XL");
+  });
+});
+
 describe("FormProduct — a fresh exchange (nothing persisted)", () => {
   it("starts on the original garment at its first offered size", () => {
     renderForm(line());

@@ -11,10 +11,11 @@ import { clearLineSelection, setLineSelection } from "@/actions/lines";
 import { sharedRefusalKey, useCallAction } from "@/lib/callAction";
 import {
   offered,
-  openingSelection,
+  choiceIn,
+  openingChoice,
+  resolveChoice,
   seedExchange,
-  selectionIn,
-  type ExchangeSelection,
+  type ExchangeChoice,
 } from "@/lib/exchangeSelection";
 import type { ReasonKey } from "@/placeholder";
 import { ACTIONS, REASON_KEYS } from "@/placeholder";
@@ -58,13 +59,33 @@ export const FormProduct = ({
   // the old Spanish sentence, so normalise to a key that actually exists as an
   // option in the select below.
   const [motivo, setMotivo] = useState<string>(toReasonKey(orderProduct.reason));
-  // The product shown, the size shown and the variant submitted: one value,
-  // computed from the line when the dialog opens (its content mounts on every
-  // open, keyed by line — see ProductDialog). Rules in lib/exchangeSelection.ts.
-  const [selection, setSelection] = useState<ExchangeSelection>(() =>
-    openingSelection(orderProduct, product, allProducts)
+  // What was chosen, as ids (lib/exchangeSelection.ts). Starts from the line as
+  // saved, and starts again whenever the line's saved selection changes — the
+  // previous saved selection is kept so the change is noticed during render
+  // (https://react.dev/learn/you-might-not-need-an-effect#adjusting-some-state-when-a-prop-changes).
+  // A refresh carrying the SAME saved selection keeps the customer's pick.
+  const [choice, setChoice] = useState<ExchangeChoice>(() =>
+    openingChoice(orderProduct, product, allProducts)
   );
-  const { product: new_product_change, variantId, size } = selection;
+  const [choiceFrom, setChoiceFrom] = useState({
+    id: orderProduct.new_variant_id,
+    title: orderProduct.new_variant_title,
+  });
+  if (
+    choiceFrom.id !== orderProduct.new_variant_id ||
+    choiceFrom.title !== orderProduct.new_variant_title
+  ) {
+    setChoiceFrom({ id: orderProduct.new_variant_id, title: orderProduct.new_variant_title });
+    setChoice(openingChoice(orderProduct, product, allProducts));
+  }
+  // What is shown and submitted: the choice against the CURRENT catalogue, so a
+  // size that sells out moves to the first offered one, never stays submitted.
+  const { product: new_product_change, variantId, size } = resolveChoice(
+    choice,
+    orderProduct,
+    product,
+    allProducts
+  );
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
@@ -74,7 +95,9 @@ export const FormProduct = ({
   const handleActionChange = (value: string) => {
     setAction(value);
     if (value === ACTIONS.CHANGE) {
-      setSelection((current) => seedExchange(current, orderProduct, product));
+      setChoice((current) =>
+        seedExchange(current, resolveChoice(current, orderProduct, product, allProducts), orderProduct, product)
+      );
     }
   };
 
@@ -199,7 +222,7 @@ export const FormProduct = ({
 
     if (newVariant) {
       // Store the full GraphQL ID, not just the numeric part
-      setSelection({ product: new_product_change, variantId: newVariant.id, size: value });
+      setChoice({ productId: new_product_change.id, variantId: newVariant.id, label: "" });
     }
   };
 
@@ -421,7 +444,7 @@ export const FormProduct = ({
                           onClick={() => {
                             if (hasStock) {
                               // The picked product at its first offered size.
-                              setSelection(selectionIn(p));
+                              setChoice(choiceIn(p));
                               setIsDropdownOpen(false);
                             }
                           }}

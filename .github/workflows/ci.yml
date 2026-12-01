@@ -21,7 +21,9 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Typecheck
-        run: npx tsc --noEmit
+        # next-env.d.ts (image/asset module types) and route types are generated, not committed:
+        # `next typegen` writes them without a build (Next's documented CI form).
+        run: npx next typegen && npx tsc --noEmit
       - name: Lint
         run: npx eslint .
       - name: Test (single fork)

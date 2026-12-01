@@ -10,13 +10,14 @@ import "server-only";
 // engine only lets the CURRENT generation claim an effect. Two generations can
 // never dispatch one effect.
 import { sql } from "drizzle-orm";
-import { getRun, start } from "workflow/api";
-import { HookConflictError } from "workflow/errors";
+import { getRun, resumeHook, start } from "workflow/api";
+import { HookConflictError, HookNotFoundError } from "workflow/errors";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { returnLifecycle } from "@/workflows/returnLifecycle";
+import { lifecycleToken } from "./lanes";
 
-export const lifecycleToken = (submissionId: string, generation: number) => `submission:${submissionId}:g${generation}`;
+export { lifecycleToken };
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -76,4 +77,36 @@ export async function lifecycleRunState(submissionId: string, orderId: string): 
   if (!row.workflow_run_id) return { generation: Number(row.lifecycle_generation), state: "none" };
   const status = await getRun(String(row.workflow_run_id)).status;
   return { generation: Number(row.lifecycle_generation), state: status as RunState };
+}
+
+/**
+ * T7 §4 producer contract: wake the lifecycle of a SELF submission whose
+ * tracking attempt the caller has ALREADY committed `verified`. Reads the
+ * current generation after that commit, then resumes its run's start Hook
+ * (which is the run's tracking hook) with the attempt id:
+ *   - the generation's run is admitted: the start Hook keeps the payload, even
+ *     before the run opens it;
+ *   - it is not admitted yet, or has ended: `HookNotFoundError` — success, no
+ *     run is alive, and any run admitted later reads Postgres after the commit.
+ * Used by the F4-2 tracking writer, and by lifecycle recovery to re-wake a
+ * running SELF run from the data if a producer died between commit and resume.
+ */
+export async function wakeLifecycle(
+  job: VerifiedOrderId,
+  submissionId: string,
+  attemptId: string
+): Promise<{ woken: boolean; generation: number }> {
+  const [row] = rowsOf(
+    await readQuery(sql`
+      SELECT lifecycle_generation FROM return_submissions WHERE id = ${submissionId} AND order_id = ${job}`)
+  );
+  if (!row) throw new Error(`no submission ${submissionId} for order ${job as string}`);
+  const generation = Number(row.lifecycle_generation);
+  try {
+    await resumeHook(lifecycleToken(submissionId, generation), { attemptId });
+    return { woken: true, generation };
+  } catch (error) {
+    if (HookNotFoundError.is(error)) return { woken: false, generation };
+    throw error;
+  }
 }

@@ -9,7 +9,8 @@ import type { VerifiedOrderId } from "@/lib/server/identity";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import { mayBeConfirmed } from "@/lib/submissionStates";
 import { ensureEffect, runEffect, type EffectResult, type EffectSpec, type LifecycleScope } from "./effects";
-import type { LaneMethod, PlannedEffect } from "./lanes";
+import { SELF_ALERT_AFTER_DAYS, SELF_REMINDER_AFTER_DAYS, type LaneMethod, type PlannedEffect } from "./lanes";
+import { labelOnFile } from "./preconditions";
 import { amphoraApproveEffect } from "./providers/amphoraApprove";
 import { amphoraCreateEffect } from "./providers/amphoraCreate";
 import { correosLabelEffect } from "./providers/correosLabel";
@@ -72,15 +73,15 @@ export async function runPlanned(
   return runEffect({ ...provider, ref: { shipmentId, kind: effect.kind, commandKey: effect.commandKey }, scope });
 }
 
-/** Whether Correos gave us this shipment's label PDF. */
+/** Whether Correos gave us this shipment's label PDF (the same rule recovery reads). */
 export async function labelStored(job: VerifiedOrderId, input: LifecycleInput, shipmentId: string): Promise<boolean> {
   void job;
   const rows = rowsOf(
     await readQuery(sql`
-      SELECT 1 FROM return_labels l
-        JOIN return_shipments sh ON sh.id = l.shipment_id
-       WHERE l.shipment_id = ${shipmentId} AND l.order_id = ${input.orderId}
-         AND sh.submission_id = ${input.submissionId}`)
+      SELECT 1 FROM return_shipments sh
+       WHERE sh.id = ${shipmentId} AND sh.order_id = ${input.orderId}
+         AND sh.submission_id = ${input.submissionId}
+         AND ${labelOnFile(sql`sh`)}`)
   );
   return rows.length > 0;
 }
@@ -159,9 +160,24 @@ async function hasTrackingAttempt(input: LifecycleInput, shipmentId: string): Pr
 }
 
 /**
- * R4 nudges, decided when they fall due: nothing if the customer already gave
- * a number (it is under review); otherwise the reminder email (its own effect,
- * created now) or, a week later, an ops alert.
+ * T7 §1d: the reminder may be sent only while the shipment has no tracking
+ * attempt under review or accepted — evaluated by the claim itself, after the
+ * shipment row is locked. The tracking writer locks the same row before it
+ * inserts an attempt (producer contract, lanes.ts), so an attempt committed
+ * before the claim always withholds it.
+ */
+export const reminderClaimGuard = {
+  holds: sql`NOT EXISTS (SELECT 1 FROM tracking_attempts t
+                          WHERE t.shipment_id = sh.id AND t.state IN ('submitted', 'verified'))`,
+  reason: "the customer has already given a tracking number",
+};
+
+/**
+ * R4 nudges, decided when they fall due. The reminder is its own effect,
+ * created now and claim-guarded (§1d): withheld when the customer already gave
+ * a number. Never a stop: an unplanned reminder's unknown or refusal is alerted
+ * by the engine, a provider's refusal here. The alert, a week later, is skipped
+ * if a number is under review.
  */
 export async function selfNudge(
   job: VerifiedOrderId,
@@ -169,14 +185,22 @@ export async function selfNudge(
   shipmentId: string,
   stage: "reminder" | "alert"
 ): Promise<void> {
-  if (await hasTrackingAttempt(input, shipmentId)) return;
   if (stage === "reminder") {
     const scope = scopeOf(job, input);
     const ref = { shipmentId, kind: "notify" as const, commandKey: "reminder" };
     await ensureEffect(scope, ref);
-    await runEffect({ ...(notifyEffect(scope, shipmentId, "reminder") as any), ref, scope });
+    const result = await runEffect({
+      ...(notifyEffect(scope, shipmentId, "reminder") as Omit<EffectSpec<unknown>, "ref" | "scope">),
+      claimGuard: reminderClaimGuard,
+      ref,
+      scope,
+    });
+    if (result.status === "rejected" && result.state !== "refused") {
+      await alertStopped(job, input, { kind: "notify", commandKey: "reminder" }, `${result.reason} (the run keeps waiting)`);
+    }
     return;
   }
+  if (await hasTrackingAttempt(input, shipmentId)) return;
   await enqueueOpsAlert({
     dedupeKey: `self-no-tracking:${input.submissionId}`,
     subject: `SELF RETURN, NO TRACKING — order ${input.orderId}`,
@@ -192,6 +216,43 @@ export async function selfNudge(
       `them, cancel the return, or leave it open — the run keeps waiting.`,
     ].join("\n"),
   });
+}
+
+/** What a SELF run waits for, read fresh at every deadline decision (T7 §4). */
+export type SelfWaitState = {
+  /** A VERIFIED tracking attempt of this shipment, if one exists. */
+  verifiedAttemptId: string | null;
+  /** processing_at + 3 days, epoch ms. */
+  reminderAt: number;
+  /** processing_at + 10 days, epoch ms. */
+  alertAt: number;
+  /** The database's clock now, epoch ms — recorded by the step, so replay-safe. */
+  now: number;
+};
+
+export async function selfWaitState(job: VerifiedOrderId, input: LifecycleInput, shipmentId: string): Promise<SelfWaitState> {
+  void job;
+  const [row] = rowsOf(
+    await readQuery(sql`
+      SELECT (SELECT t.id FROM tracking_attempts t
+               WHERE t.shipment_id = sh.id AND t.state = 'verified'
+               ORDER BY t.decided_at, t.id LIMIT 1) AS verified_attempt_id,
+             s.processing_at + make_interval(days => ${SELF_REMINDER_AFTER_DAYS}) AS reminder_at,
+             s.processing_at + make_interval(days => ${SELF_ALERT_AFTER_DAYS}) AS alert_at,
+             now() AS now
+        FROM return_shipments sh
+        JOIN return_submissions s ON s.id = sh.submission_id AND s.order_id = sh.order_id
+       WHERE sh.id = ${shipmentId} AND sh.submission_id = ${input.submissionId} AND sh.order_id = ${input.orderId}`)
+  );
+  if (!row) throw new Error(`shipment ${shipmentId} is not submission ${input.submissionId}'s`);
+  if (row.reminder_at === null) throw new Error(`submission ${input.submissionId} has no processing_at`);
+  const ms = (v: unknown) => new Date(v as string | Date).getTime();
+  return {
+    verifiedAttemptId: row.verified_attempt_id ? String(row.verified_attempt_id) : null,
+    reminderAt: ms(row.reminder_at),
+    alertAt: ms(row.alert_at),
+    now: ms(row.now),
+  };
 }
 
 /** R4: approve the Amphora ticket with a VERIFIED attempt's carrier data. */

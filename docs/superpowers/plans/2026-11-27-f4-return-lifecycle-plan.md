@@ -490,3 +490,12 @@ F3 shipped 2026-12-01 (PR #56, `58e8ae6`, prod on Next 16.4.6). `feat/f4-1-lifec
 pushed): `next build` passes with the submit server action importing `workflow/api` — "26 steps, 1 workflow"; tsc,
 eslint 0, single-fork 155 files / 1797 tests. The Next 14 blocker is closed. Next in F4-1: T7 (recovery: refuseEffect
 for label-missing as data, SELF resume + deadline sleeps, wiring, tests), T8.
+
+### F4-1 T7 plan (2026-12-01) — `2026-12-01-f4-1-t7-recovery-plan.md`
+Two Codex plan rounds (`…-t7-codex-r1.md`, `-r2.md`) found defects in committed T3–T5 code too (domestic approve key
+mismatch, operator-confirmed effects never applied, a refused email blocking recovery, SELF verified-attempt loss).
+**Supersedes B5:** lifecycle recovery is its own cron (`/api/cron/lifecycle-recovery`), not a phase of
+settlement-recovery — a hang there cannot starve settlements; drain list 6 → 7. **Santi 2026-12-01 (send fence):**
+re-entry marks `unknown` at once; the claimant's late truth may clear `unknown`; `--redispatch` refused until
+`dispatched_at + 30 min`. New in 0017 (unapplied, edited in place): state `refused`, `applied_at`,
+`return_submissions.lifecycle_checked_at`.

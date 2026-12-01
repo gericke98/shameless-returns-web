@@ -72,9 +72,11 @@ export type EffectRow = {
  *  - `ambiguous`: it may have happened (timeout after send, 5xx after send, a
  *    response we cannot read). The effect becomes `unknown`.
  * A THROW from the adapter is treated as `ambiguous`: the request had left.
+ * `payload` is handed to `onConfirmed` and NOT stored as evidence (a label PDF
+ * belongs in return_labels, not in the effect row).
  */
 export type DispatchOutcome =
-  | { kind: "confirmed"; externalId: string | null; evidence: unknown }
+  | { kind: "confirmed"; externalId: string | null; evidence: unknown; payload?: unknown }
   | { kind: "rejected"; reason: string; evidence: unknown }
   | { kind: "not-sent"; reason: string; retryAfter?: number }
   | { kind: "ambiguous"; reason: string; evidence?: unknown };
@@ -106,7 +108,7 @@ export type EffectSpec<Req> = {
    * the Shopify return's ids and the submission's `accepted`). Each statement
    * must include `guard`, so it changes nothing unless this claim still holds.
    */
-  onConfirmed?: (outcome: { externalId: string | null; evidence: unknown }, guard: SQL) => SQL[];
+  onConfirmed?: (outcome: { externalId: string | null; evidence: unknown; payload?: unknown }, guard: SQL) => SQL[];
   /**
    * An operator resolved this effect `confirmed` (scripts/resolve-effect.ts)
    * with only the provider's id: read the provider by that id — a read, never a
@@ -174,7 +176,7 @@ async function recordConfirmed<Req>(
   spec: EffectSpec<Req>,
   effectId: string,
   token: string,
-  outcome: { externalId: string | null; evidence: unknown }
+  outcome: { externalId: string | null; evidence: unknown; payload?: unknown }
 ): Promise<boolean> {
   const guard = holds(effectId, token);
   const statements = [
@@ -336,9 +338,17 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
       throw new RetryableError(`effect ${row.id} not sent: ${outcome.reason}`, {
         retryAfter: outcome.retryAfter ?? 5_000,
       });
-    case "ambiguous":
+    case "ambiguous": {
+      // A provider with a correlation key can tell us now (R3: Amphora).
+      if (spec.reconcile) {
+        const found = await spec.reconcile({ ...row, state: "dispatched", claim_token: token, request });
+        if (found.kind === "confirmed" && (await recordConfirmed(spec, row.id, token, found))) {
+          return { status: "confirmed", externalId: found.externalId, evidence: found.evidence };
+        }
+      }
       await markUnknown(spec.scope, row, outcome.reason, outcome.evidence);
       return { status: "unknown", effectId: row.id };
+    }
   }
 }
 

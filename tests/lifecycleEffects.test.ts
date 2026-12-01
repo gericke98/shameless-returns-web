@@ -111,6 +111,28 @@ describe("runEffect", () => {
     expect((await effectRow()).last_error).toMatch(/socket hang up/);
   });
 
+  it("an ambiguous answer from a provider with a correlation key is read back at once", async () => {
+    await seed();
+    const reconcile = vi.fn(async () => ({ kind: "confirmed" as const, externalId: "RET 7", evidence: { read: 1 } }));
+    const s = spec(async () => ({ kind: "ambiguous", reason: "504 after send" }), { reconcile });
+    expect(await runEffect(s)).toMatchObject({ status: "confirmed", externalId: "RET 7" });
+    expect(s.dispatch).toHaveBeenCalledTimes(1);
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    expect(await alerts()).toEqual([]);
+  });
+
+  it("payload reaches the domain writes but is not stored as evidence", async () => {
+    await seed();
+    const s = spec(async () => ({ kind: "confirmed", externalId: "PQ1ES", evidence: { code: 0 }, payload: { pdf: "JVBERi0" } }), {
+      onConfirmed: (o: any, guard: any) => [
+        sql`UPDATE return_shipments SET locator = ${o.payload.pdf} WHERE id = ${SHIP} AND ${guard}`,
+      ],
+    });
+    await runEffect(s);
+    expect((await q(`SELECT locator FROM return_shipments`))[0].locator).toBe("JVBERi0");
+    expect((await effectRow()).evidence).toEqual({ code: 0 });
+  });
+
   it("provably not sent: the claim is released and the step retries", async () => {
     await seed();
     let calls = 0;

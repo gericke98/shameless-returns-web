@@ -26,10 +26,11 @@ import { exchangeFromProducts } from "@/lib/exchange";
 import { readLocale, type Locale } from "@/lib/i18n";
 import type { DispatchOutcome, LifecycleScope } from "@/lib/lifecycle/effects";
 import { sendPostmark, type PostmarkAttachment } from "@/lib/server/postmark";
-import { appEnv, postmarkEnv } from "@/lib/server/serviceEnv";
+import { appEnv } from "@/lib/server/serviceEnv";
 import { parseShippingName } from "@/lib/server/shipping";
 import { base64img } from "@/placeholder";
 import { rowsOf, type ProviderEffect } from "./common";
+import { providerConfig } from "./config";
 
 /**
  * The customer emails the lifecycle sends. `tracking-confirmed` (R4) is NOT
@@ -76,7 +77,7 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, template
 
   return {
     async prepare() {
-      postmarkEnv(); // D3: refuses before anything is claimed
+      providerConfig("notify"); // D3: refuses before anything is claimed
       const order = await getOrderByIdFresh(orderId);
       if (!order) throw new FatalError(`order ${orderId} does not exist`);
       const locale = readLocale(order.locale);

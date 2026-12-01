@@ -67,6 +67,7 @@ import { correosLabelEffect } from "@/lib/lifecycle/providers/correosLabel";
 import { amphoraCreateEffect } from "@/lib/lifecycle/providers/amphoraCreate";
 import { amphoraApproveEffect } from "@/lib/lifecycle/providers/amphoraApprove";
 import { notifyEffect, render } from "@/lib/lifecycle/providers/notify";
+import { DOMESTIC_APPROVAL_KEY } from "@/lib/lifecycle/lanes";
 import { classifyPostmark } from "@/lib/server/postmark";
 import { buildCorreosEmail, buildSelfReturnReminderEmail } from "@/lib/emails";
 
@@ -211,7 +212,7 @@ describe("shopify_return", () => {
         { id: "gid://shopify/Return/R1", status: "REQUESTED", returnLineItems: { pageInfo: { hasNextPage: false }, nodes: [{ fulfillmentLineItem: { id: FLI2 } }] } },
       ] } } } })
     );
-    expect(await run("shopify_return", "", shopifyReturnEffect(scope))).toEqual({ status: "rejected", reason: "shopify-request-open" });
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope))).toEqual({ status: "rejected", reason: "shopify-request-open", state: "rejected" });
     expect(shopify.graphql).toHaveBeenCalledTimes(1);
     expect(shopify.graphql.mock.calls.some((c) => c[0] === RETURN_CREATE_MUTATION)).toBe(false);
     expect((await effect("shopify_return")).evidence).toEqual({ returnIds: ["gid://shopify/Return/R1"] });
@@ -460,7 +461,7 @@ describe("amphora_approve", () => {
   it("CORREOS: the shipment's Correos locator; SELF: the verified tracking attempt", async () => {
     await seed("CORREOS");
     await q(`UPDATE return_shipments SET amphora_return_id = 'RET 3', locator = 'PQ1' WHERE id = $1`, [SHIP]);
-    expect(await amphoraApproveEffect(scope, SHIP, "").prepare()).toEqual(correosRequest);
+    expect(await amphoraApproveEffect(scope, SHIP, DOMESTIC_APPROVAL_KEY).prepare()).toEqual(correosRequest);
     await env.reset();
     await seed("SELF");
     await q(`UPDATE return_shipments SET amphora_return_id = 'RET 4' WHERE id = $1`, [SHIP]);

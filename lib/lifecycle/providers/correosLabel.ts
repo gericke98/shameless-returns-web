@@ -11,8 +11,9 @@ import { FatalError } from "workflow";
 import { getOrderByIdFresh } from "@/db/queries";
 import { correosTrackingUrl, extractLabelPdf } from "@/lib/correosLabel";
 import type { DispatchOutcome, LifecycleScope } from "@/lib/lifecycle/effects";
-import { correosLabelEnv, ServiceNotConfigured } from "@/lib/server/serviceEnv";
+import { ServiceNotConfigured } from "@/lib/server/serviceEnv";
 import { CORREOS_API_URL, generateSoapBody, parseShippingName } from "@/lib/server/shipping";
+import { providerConfig } from "./config";
 import { classifyTransportError, describeBody, PROVIDER_TIMEOUT_MS, type ProviderEffect } from "./common";
 
 /** The frozen request: the SOAP envelope exactly as sent, and whose it is. */
@@ -49,7 +50,7 @@ export function correosLabelEffect(scope: LifecycleScope, shipmentId: string): P
   const { submissionId, orderId } = scope;
   return {
     async prepare() {
-      const { labellerCode } = correosLabelEnv(); // D3: refuses before anything is claimed
+      const { labellerCode } = providerConfig("correos_label"); // D3: refuses before anything is claimed
       const order = await getOrderByIdFresh(orderId);
       if (!order) throw new FatalError(`order ${orderId} does not exist`);
       const { name, firstSurname } = parseShippingName(order.shippingName);
@@ -59,7 +60,7 @@ export function correosLabelEffect(scope: LifecycleScope, shipmentId: string): P
     async dispatch(request) {
       let credentials;
       try {
-        credentials = correosLabelEnv();
+        credentials = providerConfig("correos_label");
       } catch (error) {
         if (error instanceof ServiceNotConfigured) return { kind: "not-sent", reason: error.message };
         throw error;

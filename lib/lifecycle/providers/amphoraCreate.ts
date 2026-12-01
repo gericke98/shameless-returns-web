@@ -22,7 +22,8 @@ import {
   postAmphoraReturnBody,
   type AmphoraReturn,
 } from "@/lib/server/amphora";
-import { amphoraEnv, ServiceNotConfigured } from "@/lib/server/serviceEnv";
+import { ServiceNotConfigured } from "@/lib/server/serviceEnv";
+import { providerConfig } from "./config";
 import { classifyTransportError, describeBody, httpAnswerOf, PROVIDER_TIMEOUT_MS, rowsOf, type ProviderEffect } from "./common";
 
 export type ShipmentMethod = "AMPHORA" | "CORREOS" | "SELF";
@@ -66,7 +67,7 @@ export function amphoraCreateEffect(scope: LifecycleScope, shipmentId: string): 
   const { submissionId, orderId } = scope;
   return {
     async prepare() {
-      const cfg = amphoraEnv(); // D3: refuses before anything is claimed
+      const cfg = providerConfig("amphora_create"); // D3: refuses before anything is claimed
       const [shipment] = rowsOf(
         await readQuery(sql`
           SELECT sh.method FROM return_shipments sh
@@ -95,12 +96,14 @@ export function amphoraCreateEffect(scope: LifecycleScope, shipmentId: string): 
       if (orphan) throw new FatalError(`line ${orphan.productsorder_id} of submission ${submissionId} has no row on order ${orderId}`);
 
       // SKUs as today: Amphora's SKU is the Shopify variant SKU; a line whose
-      // SKU does not resolve is left out (logged), none resolving refuses.
+      // SKU does not resolve is left out (logged). None resolving is a
+      // permanent refusal of this effect (T7 §1b): `refused`, alerted, never
+      // retried until someone fixes the SKUs and redispatches it.
       const skus = await getVariantSkusByIds(lines.map((l) => String(l.variant_id)));
       const items = lines
         .map((l) => ({ sku: skus[String(l.variant_id)], quantity: Number(l.quantity) }))
         .filter((i) => i.sku);
-      if (items.length === 0) throw new Error(`submission ${submissionId}: no SKUs resolved for its lines`);
+      if (items.length === 0) throw new FatalError(`submission ${submissionId}: no SKUs resolved for its lines`);
       if (items.length !== lines.length) {
         console.error(`Amphora return: resolved ${items.length}/${lines.length} SKUs for submission ${submissionId}`);
       }

@@ -23,6 +23,7 @@ import {
 import { refundSourceFor } from "@/lib/server/replacementOrder";
 import { recordConfirmationStatement } from "@/lib/server/submissionScope";
 import { isConfirmable, mayBeConfirmed } from "@/lib/submissionStates";
+import { providerConfig } from "./config";
 import { classifyTransportError, describeBody, PROVIDER_TIMEOUT_MS, rowsOf, type ProviderEffect } from "./common";
 
 /** The frozen request: what is sent, and which row each fulfillment line is. */
@@ -163,6 +164,7 @@ export function shopifyReturnEffect(scope: LifecycleScope): ProviderEffect<Shopi
 
   return {
     async prepare() {
+      providerConfig("shopify_return"); // D3: refuses before anything is claimed
       const [sub] = rowsOf(
         await readQuery(sql`
           SELECT s.state, s.return_method, s.return_leg_cents

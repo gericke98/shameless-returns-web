@@ -1,7 +1,7 @@
 import "server-only";
 // The `amphora_approve` effect (F4 plan rev 3 §A step 3, R4; F4-1 B1, T4):
 // `PATCH /returns/{id}/approve` with the carrier data of a parcel WE arranged:
-//   CORREOS  the shipment's Correos CodEnvio (command key "")
+//   CORREOS  the shipment's Correos CodEnvio (command key DOMESTIC_APPROVAL_KEY)
 //   SELF     the customer's VERIFIED tracking attempt (command key = attempt id)
 //
 // `carrier_number` is pinned write-once at approval (memory:
@@ -14,8 +14,9 @@ import { readQuery } from "@/db/drizzle";
 import { correosTrackingUrl } from "@/lib/correosLabel";
 import type { DispatchOutcome, LifecycleScope, ReconcileOutcome } from "@/lib/lifecycle/effects";
 import { approveAmphoraReturn, getAmphoraReturnsByIds, type AmphoraCarrierData } from "@/lib/server/amphora";
-import { amphoraEnv } from "@/lib/server/serviceEnv";
+import { DOMESTIC_APPROVAL_KEY } from "@/lib/lifecycle/lanes";
 import { amphoraEvidence, classifyAmphoraError } from "./amphoraCreate";
+import { providerConfig } from "./config";
 import { describeBody, httpAnswerOf, PROVIDER_TIMEOUT_MS, rowsOf, type ProviderEffect } from "./common";
 
 export type AmphoraApproveRequest = { returnId: string; carrierData: AmphoraCarrierData };
@@ -37,7 +38,7 @@ export function amphoraApproveEffect(
   const { submissionId, orderId } = scope;
   return {
     async prepare() {
-      amphoraEnv(); // D3: refuses before anything is claimed
+      providerConfig("amphora_approve"); // D3: refuses before anything is claimed
       const [shipment] = rowsOf(
         await readQuery(sql`
           SELECT sh.method, sh.amphora_return_id, sh.locator FROM return_shipments sh
@@ -50,7 +51,10 @@ export function amphoraApproveEffect(
       const returnId = String(shipment.amphora_return_id);
 
       if (shipment.method === "CORREOS") {
-        if (commandKey !== "") throw new FatalError(`a CORREOS approval has no command key (got ${commandKey})`);
+        // The key the lane plan froze at intent (lanes.ts) — one identity for it.
+        if (commandKey !== DOMESTIC_APPROVAL_KEY) {
+          throw new FatalError(`a CORREOS approval is keyed "${DOMESTIC_APPROVAL_KEY}" (got ${commandKey})`);
+        }
         if (!shipment.locator) throw new FatalError(`shipment ${shipmentId} has no Correos label yet: correos_label comes first`);
         const locator = String(shipment.locator);
         return { returnId, carrierData: { carrier: "CORREOS", carrier_number: locator, carrier_url: correosTrackingUrl(locator) } };

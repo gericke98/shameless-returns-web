@@ -25,6 +25,7 @@
 // NOT "use server".
 import { sql } from "drizzle-orm";
 import db, { readQuery } from "@/db/drizzle";
+import { isReconciled } from "@/lib/submissionStates";
 
 /** One replacement line: its EXACT total in cents and its unit count. */
 export type FundedLine = { totalCents: number; quantity: number };
@@ -113,7 +114,7 @@ export async function replacementFundingOf(order: {
     const lines = rowsOf(
       await readQuery(sql`
         SELECT DISTINCT m.po FROM settlement_operations o
-          JOIN return_submissions s ON s.id = o.submission_id AND s.state = 'reconciled'
+          JOIN return_submissions s ON s.id = o.submission_id AND ${isReconciled(sql`s`)}
           CROSS JOIN LATERAL unnest(o.members) AS m(po)
          WHERE o.kind = 'exchange_order' AND o.state = 'done'
            AND o.effect_ref = ${`gid://shopify/Order/${String(order.id)}`}

@@ -26,6 +26,7 @@ import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
+import { isSettlementEligible, settlementEligible } from "@/lib/submissionStates";
 import { getHold, holdAlert, holdAlertColumns, type Hold } from "./ledger";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -57,7 +58,7 @@ function refusal(verb: HoldVerb, hold: Hold, s: SubmissionNow): string | null {
   if (hold.resolvedAt) return `hold ${hold.id} is already resolved (${hold.resolution})`;
   if (verb === "take") {
     if (hold.takenAt) return `hold ${hold.id} is already taken by ${hold.takenBy}`;
-    if (s.state !== "accepted") return `the submission is ${s.state}, not accepted`;
+    if (!isSettlementEligible(s.state)) return `the submission is ${s.state}, not accepted`;
     if (s.holder !== null && s.holder !== "settlement") return `the submission is held by ${s.holder}`;
     if (s.inFlight > 0) return `${s.inFlight} operation(s) are in flight (claimed, dispatched or unresolved): resolve them first`;
     return null;
@@ -102,7 +103,7 @@ export async function resolveHold(
           UPDATE return_submissions rs
              SET admission_seq = rs.admission_seq + 1, holder = 'manual', holder_since = now()
            WHERE rs.id = ${hold.submissionId} AND rs.admission_seq = ${s.seq}
-             AND rs.state = 'accepted'
+             AND ${settlementEligible(sql`rs`)}
              AND (rs.holder IS NULL
                   OR (rs.holder = 'settlement'
                       AND NOT EXISTS (SELECT 1 FROM settlement_operations o
@@ -203,7 +204,7 @@ export async function openHold(
   if (!d.evidence.trim()) return { ok: false, reason: "why (--evidence) is required" };
   const s = await submissionNow(submissionId);
   if (!s) return { ok: false, reason: `no submission ${submissionId}` };
-  if (s.state !== "accepted") return { ok: false, reason: `the submission is ${s.state}, not accepted` };
+  if (!isSettlementEligible(s.state)) return { ok: false, reason: `the submission is ${s.state}, not accepted` };
   if (s.holder !== null && s.holder !== "settlement") return { ok: false, reason: `the submission is held by ${s.holder}` };
   if (s.inFlight > 0) {
     return { ok: false, reason: `${s.inFlight} operation(s) are in flight (claimed, dispatched or unresolved): resolve them first` };
@@ -230,7 +231,7 @@ export async function openHold(
         UPDATE return_submissions rs
            SET admission_seq = rs.admission_seq + 1
          WHERE rs.id = ${submissionId} AND rs.admission_seq = ${s.seq}
-           AND rs.state = 'accepted'
+           AND ${settlementEligible(sql`rs`)}
            AND (rs.holder IS NULL OR rs.holder = 'settlement')
            AND NOT EXISTS (SELECT 1 FROM settlement_operations o
                             WHERE o.submission_id = rs.id AND o.state IN ('claimed', 'dispatched', 'unresolved'))

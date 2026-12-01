@@ -30,6 +30,7 @@ import {
 import { exchangeCoverage } from "./stockGate";
 import { planAdmission, type PayingOrder, type ReturnFacts } from "./plan";
 import type { WriteCapability } from "@/lib/server/identity";
+import { isSettlementEligible } from "@/lib/submissionStates";
 
 export type AdmitOutcome =
   | { ok: true; admitted: number[] }
@@ -71,7 +72,7 @@ export async function admit(cap: WriteCapability, submissionId: string, requeste
     const loaded = await loadSubmission(submissionId);
     if (!loaded) return { ok: false, held: "no-submission" };
     const { submission, lines } = loaded;
-    if (submission.state !== "accepted") return { ok: false, held: `not-accepted:${submission.state}` };
+    if (!isSettlementEligible(submission.state)) return { ok: false, held: `not-accepted:${submission.state}` };
     if (submission.holder === "cancellation") return { ok: false, held: "cancelling" };
     // FX §#7 / A2: a hold blocks everything of the submission; one settled by
     // hand blocks it forever.

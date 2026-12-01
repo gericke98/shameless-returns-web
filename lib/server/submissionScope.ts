@@ -20,24 +20,33 @@ import db, { readQuery, writeDb } from "@/db/drizzle";
 import { orders, returnSubmissions, submissionLines } from "@/db/schema";
 import type { Agreement } from "@/lib/agreement";
 import type { PaidOutcome, PaymentEvidence, SubmissionLineInput } from "@/db/submissions";
+import {
+  awaitingPayment,
+  cancellableAccepted,
+  holdsRow,
+  isAccepted,
+  isCancelled,
+  isDiscardedProposal,
+  takesTracking,
+} from "@/lib/submissionStates";
 import { boundSubmission, type VerifiedOrderId, type VerifiedSubmission } from "./identity";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
 /**
- * A productsorder row is "held" when it belongs — by the Shopify return line
- * item it carries — to an accepted submission that cancellation does not hold.
- * Portal edits and resets refuse such rows. Settlement reads the submission,
- * never the rows, so this cannot redirect money; it keeps the portal honest.
+ * A productsorder row is "held" when a submission owns it (R2 OWN, B3 —
+ * `holdsRow` in lib/submissionStates.ts): an accepted submission that
+ * cancellation does not hold, by the Shopify return line item the row
+ * carries; or a processing or failed submission, by the row id, since it has
+ * no Shopify return line item yet. Portal edits and resets refuse such rows.
+ * Settlement reads the submission, never the rows, so this cannot redirect
+ * money; it keeps the portal honest.
  */
 export const rowNotHeldBySettlement = (rowAlias: SQL) => sql`NOT EXISTS (
   SELECT 1 FROM submission_lines sl
     JOIN return_submissions s ON s.id = sl.submission_id
    WHERE sl.productsorder_id = ${rowAlias}.id
-     AND sl.return_line_item_id IS NOT NULL
-     AND sl.return_line_item_id = ${rowAlias}.return_line_item_id
-     AND s.state = 'accepted'
-     AND s.holder IS DISTINCT FROM 'cancellation')`;
+     AND ${holdsRow(sql`s`, sql`sl`, rowAlias)})`;
 
 const isUniqueViolation = (error: any) => (error?.code ?? error?.cause?.code) === "23505";
 
@@ -61,7 +70,7 @@ export async function proposeSubmission(
     const result = await writeDb(orderId).execute(sql`
       WITH sup AS (
         UPDATE return_submissions SET state = 'superseded'
-         WHERE order_id = ${orderId} AND state = 'awaiting_payment'
+         WHERE order_id = ${orderId} AND ${awaitingPayment(sql`return_submissions`)}
         RETURNING 1
       ),
       ins AS (
@@ -170,7 +179,7 @@ export async function attachStripeSession(sub: VerifiedSubmission, sessionId: st
   const result = await writeDb(sub).execute(sql`
     UPDATE return_submissions SET stripe_session_id = ${sessionId}
      WHERE id = ${sub.id} AND order_id = ${sub.orderId}
-       AND state = 'awaiting_payment' AND stripe_session_id IS NULL
+       AND ${awaitingPayment(sql`return_submissions`)} AND stripe_session_id IS NULL
     RETURNING id
   `);
   return rowsOf(result).length === 1;
@@ -181,7 +190,7 @@ export async function acceptFreeSubmission(sub: VerifiedSubmission): Promise<boo
   const result = await writeDb(sub).execute(sql`
     UPDATE return_submissions SET state = 'accepted', accepted_at = now()
      WHERE id = ${sub.id} AND order_id = ${sub.orderId}
-       AND state = 'awaiting_payment' AND stripe_charge_cents = 0
+       AND ${awaitingPayment(sql`return_submissions`)} AND stripe_charge_cents = 0
     RETURNING id
   `);
   return rowsOf(result).length === 1;
@@ -203,7 +212,7 @@ export async function acceptPaidSubmission(
            stripe_payment_intent = ${evidence.paymentIntent}
      WHERE id = ${sub.id}
        AND order_id = ${sub.orderId}
-       AND state = 'awaiting_payment'
+       AND ${awaitingPayment(sql`return_submissions`)}
        AND stripe_session_id = ${evidence.sessionId}
        AND stripe_charge_cents = ${evidence.amountTotal ?? -1}
        AND ${String(evidence.currency ?? "").toLowerCase()} = 'eur'
@@ -217,10 +226,10 @@ export async function acceptPaidSubmission(
     .from(returnSubmissions)
     .where(and(eq(returnSubmissions.id, sub.id), eq(returnSubmissions.orderId, sub.orderId)));
   if (!row) return { kind: "unknown-submission" };
-  if (row.state === "accepted" && row.stripeSessionId === evidence.sessionId) {
+  if (isAccepted(row.state) && row.stripeSessionId === evidence.sessionId) {
     return { kind: "duplicate" };
   }
-  if (row.state === "superseded" || row.state === "abandoned") {
+  if (isDiscardedProposal(row.state)) {
     return { kind: "superseded", state: row.state };
   }
   return {
@@ -328,7 +337,7 @@ export async function claimForCancellation(sub: VerifiedSubmission): Promise<Can
          SET holder = 'cancellation', holder_since = now()
        WHERE id = ${sub.id}
          AND order_id = ${sub.orderId}
-         AND state = 'accepted'
+         AND ${cancellableAccepted(sql`return_submissions`)}
          AND holder IS NULL
          AND NOT EXISTS (SELECT 1 FROM settlement_operations o WHERE o.submission_id = ${sub.id})
          AND NOT EXISTS (SELECT 1 FROM settlement_holds h
@@ -354,7 +363,7 @@ export async function claimForCancellation(sub: VerifiedSubmission): Promise<Can
   const row = (why ?? [])[0];
   if (!row) throw new Error(`submission ${sub.id} of order ${sub.orderId} vanished under its own lock`);
   if (row.in_transit === true) return "in-transit";
-  if (row.state === "cancelled" || row.holder === "cancellation") return "cancelled";
+  if (isCancelled(row.state) || row.holder === "cancellation") return "cancelled";
   if (row.held === true) return "held";
   return "settled";
 }
@@ -364,7 +373,7 @@ export async function releaseCancellation(sub: VerifiedSubmission): Promise<void
   await writeDb(sub).execute(sql`
     UPDATE return_submissions SET holder = NULL, holder_since = NULL
      WHERE id = ${sub.id} AND order_id = ${sub.orderId}
-       AND holder = 'cancellation' AND state = 'accepted'
+       AND holder = 'cancellation' AND ${cancellableAccepted(sql`return_submissions`)}
   `);
 }
 
@@ -423,7 +432,7 @@ export async function finishCancellation(
       UPDATE return_submissions SET state = 'cancelled'
        WHERE id IN (SELECT (jsonb_array_elements_text(${JSON.stringify(subs.map((s) => s.id))}::jsonb))::uuid)
          AND order_id = ${orderId}
-         AND holder = 'cancellation' AND state = 'accepted'`,
+         AND holder = 'cancellation' AND ${cancellableAccepted(sql`return_submissions`)}`,
     ...resetOrderReturnStatements(orderId),
   ]);
 }
@@ -444,7 +453,7 @@ export async function activeSelfSubmission(orderId: VerifiedOrderId): Promise<Ve
         JOIN orders o ON o.id = s.order_id
        WHERE s.order_id = ${orderId}
          AND s.return_method = 'SELF'
-         AND s.state = 'accepted'
+         AND ${takesTracking(sql`s`)}
          AND s.holder IS NULL
          AND o.return_submitted_at IS NOT NULL
          AND EXISTS (SELECT 1 FROM submission_lines sl WHERE sl.submission_id = s.id)
@@ -484,12 +493,12 @@ export async function claimTracking(sub: VerifiedSubmission, write: TrackingWrit
   const stillActive = sql`EXISTS (
     SELECT 1 FROM return_submissions s
      WHERE s.id = ${sub.id} AND s.order_id = ${sub.orderId}
-       AND s.state = 'accepted' AND s.holder IS NULL)`;
+       AND ${takesTracking(sql`s`)} AND s.holder IS NULL)`;
   const [, written] = await writeDb(sub).transact([
     sql`
       SELECT id FROM return_submissions
        WHERE id = ${sub.id} AND order_id = ${sub.orderId}
-         AND state = 'accepted' AND holder IS NULL
+         AND ${takesTracking(sql`return_submissions`)} AND holder IS NULL
        FOR UPDATE`,
     sql`
       UPDATE ${orders}

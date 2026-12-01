@@ -1,0 +1,178 @@
+// The ONE place that compares `return_submissions.state` (F4 plan rev 4 R2,
+// F4-1 breakdown B3).
+//
+// Every reader asks a question — "may settlement run on it?", "does it own its
+// lines?" — and the answer is a set of states. Written as raw comparisons
+// scattered through the code, a new state (drizzle/0017 added `processing`
+// and `failed`) silently matches every negative predicate (`state <>
+// 'cancelled'`) and silently misses every positive one, and nobody can see
+// which readers changed meaning. Here each question is named once, as a SQL
+// predicate over a submission alias and as a TypeScript function over a state
+// string; tests/submissionStatesGuard.test.ts fails on a raw comparison
+// anywhere else. Writers (`SET state = …`, INSERT values) stay where they are.
+//
+// The R2 matrix (states each question answers yes for):
+//
+//   | question                          | states                                            |
+//   |-----------------------------------|---------------------------------------------------|
+//   | OWN  owns its lines               | processing, accepted, failed                      |
+//   | CONF may be confirmed (Shopify)   | processing (by the lifecycle only)                |
+//   | PAID payment taken                | processing, accepted, failed, cancelled w/ intent |
+//   | SETTLE settlement-eligible        | accepted                                          |
+//   | CANCEL customer may cancel        | accepted (F4-2 adds processing; not here)         |
+//   | DASH dashboard member             | every state except superseded, abandoned          |
+//
+// Plus the questions today's readers ask that R2 does not name, each kept
+// exactly as the reader asked it (documented at its definition).
+//
+// The literals are inlined (never bind parameters), from the constant list
+// below only: the SQL text stays what it was, and a partial index on a state
+// (`WHERE state = 'processing'`) still matches.
+//
+// NOT "use server". Imports nothing request-bound.
+import { sql, type SQL } from "drizzle-orm";
+
+/** Every state, exactly as drizzle/0017's `return_submissions_state_check` lists them. */
+export const SUBMISSION_STATES = [
+  "awaiting_payment",
+  "processing",
+  "accepted",
+  "failed",
+  "superseded",
+  "abandoned",
+  "cancelled",
+  "reconciled",
+  "voided",
+] as const;
+
+export type SubmissionState = (typeof SUBMISSION_STATES)[number];
+
+type States = readonly SubmissionState[];
+
+const OWN: States = ["processing", "accepted", "failed"];
+const CONF: States = ["processing"];
+const PAID_WITHOUT_INTENT: States = ["processing", "accepted", "failed"];
+const CANCELLED: States = ["cancelled"];
+const SETTLE: States = ["accepted"];
+const DISCARDED: States = ["superseded", "abandoned"];
+const AWAITING: States = ["awaiting_payment"];
+const RECORD: States = ["reconciled", "voided"];
+const RECONCILED: States = ["reconciled"];
+const VOIDED: States = ["voided"];
+const CANCELLABLE: States = ["accepted"];
+const CANCELLATION_UNFINISHED: States = ["processing", "accepted"];
+const ACCEPTED_OR_RECONCILED: States = ["accepted", "reconciled"];
+const TRACKING: States = ["accepted"];
+/** F4 R1: the lifecycle may still send effects for it (confirm while processing, the rest once accepted). */
+const LIFECYCLE_ACTIVE: States = ["processing", "accepted"];
+/** B3: owns its lines by productsorder_id — no Shopify return line item exists yet. */
+const OWN_BY_ROW: States = ["processing", "failed"];
+/** B3: owns its lines by the Shopify return line item it carries. */
+const OWN_BY_RETURN_LINE: States = ["accepted"];
+
+// ── SQL ────────────────────────────────────────────────────────────────────
+
+const literals = (states: States) => sql.raw(states.map((s) => `'${s}'`).join(", "));
+const stateIn = (s: SQL, states: States) => sql`${s}.state IN (${literals(states)})`;
+const stateNotIn = (s: SQL, states: States) => sql`${s}.state NOT IN (${literals(states)})`;
+
+/** OWN: the submission owns its lines (no edit, no legacy, no other submission). */
+export const ownsItsLines = (s: SQL) => stateIn(s, OWN);
+
+/** CONF: the lifecycle may create its Shopify return. */
+export const mayBeConfirmed = (s: SQL) => stateIn(s, CONF);
+
+/** PAID: a payment was taken for it (a Stripe redelivery is a no-op). A
+ *  cancelled submission counts only when it stored the PaymentIntent it took. */
+export const paymentTaken = (s: SQL) =>
+  sql`(${stateIn(s, PAID_WITHOUT_INTENT)} OR (${stateIn(s, CANCELLED)} AND ${s}.stripe_payment_intent IS NOT NULL))`;
+
+/** SETTLE: settlement may admit, plan, hold, demand and pay it. */
+export const settlementEligible = (s: SQL) => stateIn(s, SETTLE);
+
+/** DASH: the dashboard lists it (no legacy fallback): every state except the
+ *  proposals that were replaced or expired unpaid. */
+export const dashboardMember = (s: SQL) => stateNotIn(s, DISCARDED);
+
+/** The pre-payment fence: proposing (supersede), attaching the Stripe
+ *  session, accepting, and the 25 h abandonment act only on this state. */
+export const awaitingPayment = (s: SQL) => stateIn(s, AWAITING);
+
+/** S3: a reconciliation record (`reconciled`, or `voided` after it) — never
+ *  claimed, never recovered, never sent. */
+export const isReconciliationRecord = (s: SQL) => stateIn(s, RECORD);
+
+/** S3: a standing reconciliation record. */
+export const isReconciled = (s: SQL) => stateIn(s, RECONCILED);
+
+/** drizzle/0012: a voided record covers nothing — it never stood. */
+export const notVoided = (s: SQL) => stateNotIn(s, VOIDED);
+
+/** CANCEL as built today: only an accepted submission is taken, released or
+ *  finished by a cancellation. (F4-2 widens it to processing — not here.) */
+export const cancellableAccepted = (s: SQL) => stateIn(s, CANCELLABLE);
+
+/** A cancellation holds it and has not finished it (stuck-cancellation
+ *  recovery). Positive on purpose: a new state must never match by omission. */
+export const cancellationUnfinished = (s: SQL) => stateIn(s, CANCELLATION_UNFINISHED);
+
+/** S3 D3 (set-line-action): a line inside an accepted submission or a
+ *  reconciliation record already has its action agreed or recorded, so a
+ *  human decision may not rewrite it. A voided record no longer stands. */
+export const acceptedOrReconciled = (s: SQL) => stateIn(s, ACCEPTED_OR_RECONCILED);
+
+/** F1 §4: the self-booked submission that may take tracking — its Shopify
+ *  return exists (accepted). */
+export const takesTracking = (s: SQL) => stateIn(s, TRACKING);
+
+/** F4 R1: an effect may be claimed for this submission (lib/lifecycle/effects.ts). */
+export const lifecycleMayDispatch = (s: SQL) => stateIn(s, LIFECYCLE_ACTIVE);
+
+/**
+ * B3 (R2 OWN, applied to a productsorder row): submission `s`, through its
+ * line `sl` (already joined by `sl.productsorder_id = row.id`), holds `row`:
+ *   - an `accepted` submission not held by a cancellation, by the Shopify
+ *     return line item both carry (today's rule, unchanged);
+ *   - a `processing` or `failed` submission, by the row id alone: it has no
+ *     Shopify return line item yet, and its lines are still its own.
+ */
+export const holdsRow = (s: SQL, sl: SQL, row: SQL) => sql`(
+       (${stateIn(s, OWN_BY_RETURN_LINE)}
+        AND ${s}.holder IS DISTINCT FROM 'cancellation'
+        AND ${sl}.return_line_item_id IS NOT NULL
+        AND ${sl}.return_line_item_id = ${row}.return_line_item_id)
+    OR ${stateIn(s, OWN_BY_ROW)})`;
+
+// ── TypeScript ─────────────────────────────────────────────────────────────
+
+const member = (states: States) => (state: string) => (states as readonly string[]).includes(state);
+
+/** OWN, over a state. */
+export const isLineOwner = member(OWN);
+/** CONF, over a state. */
+export const isConfirmable = member(CONF);
+/** PAID, over a state and the PaymentIntent the submission stored. */
+export const isPaymentTaken = (state: string, stripePaymentIntent: string | null) =>
+  member(PAID_WITHOUT_INTENT)(state) || (member(CANCELLED)(state) && stripePaymentIntent !== null);
+/** SETTLE, over a state. */
+export const isSettlementEligible = member(SETTLE);
+/** DASH, over a state. */
+export const isDashboardMember = (state: string) => !member(DISCARDED)(state);
+/** The pre-payment fence, over a state. */
+export const isAwaitingPayment = member(AWAITING);
+/** Replaced by a newer proposal, or expired unpaid: its Stripe session can
+ *  never accept it (the Stripe webhook's `superseded` outcome). */
+export const isDiscardedProposal = member(DISCARDED);
+/** S3, over a state. */
+export const isReconciliationRecordState = member(RECORD);
+/** S3, over a state. */
+export const isReconciledState = member(RECONCILED);
+/**
+ * Exactly `accepted`, for the two readers whose question today is literally
+ * "is it accepted" and which F4-1 T6 re-decides with the lifecycle:
+ * `confirmSubmission` (becomes CONF, processing) and the Stripe webhook's
+ * duplicate check in `acceptPaidSubmission` (becomes PAID).
+ */
+export const isAccepted = member(["accepted"]);
+/** A cancellation finished it. */
+export const isCancelled = member(CANCELLED);

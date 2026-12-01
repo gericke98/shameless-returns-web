@@ -30,6 +30,7 @@ import type { Classification, LineFacts, PaidEvidence } from "./reconcile";
 import type { OpKind, ReconciliationRequest } from "./types";
 import { variantGid } from "@/lib/shopifyIds";
 import { fundingCommand } from "./fundingCommand";
+import { isReconciled, isReconciledState, notVoided } from "@/lib/submissionStates";
 
 type Order = typeof orders.$inferSelect;
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -249,8 +250,8 @@ export async function recordReconciliation(
            SELECT 1 FROM settlement_operations o
              JOIN return_submissions s ON s.id = o.submission_id
             WHERE o.members && ARRAY${ids}
-              AND NOT (s.state = 'reconciled' AND o.state = 'rejected')
-              AND s.state <> 'voided')`;
+              AND NOT (${isReconciled(sql`s`)} AND o.state = 'rejected')
+              AND ${notVoided(sql`s`)})`;
   const ctes = legacySubmissionCtes(order, recordedTerms, "reconciled", guard, record.submissionId);
   const [, main, settledLines] = await writeDb(cap).transact([
     sql`SELECT id FROM productsorder WHERE id IN ${ids} FOR UPDATE`,
@@ -322,7 +323,7 @@ export async function reconciliationCoverage(): Promise<{
         JOIN return_submissions s ON s.id = o.submission_id
         CROSS JOIN LATERAL unnest(o.members) AS m(po)
        -- A voided record (drizzle/0012) covers nothing: it never stood.
-       WHERE s.state <> 'voided'
+       WHERE ${notVoided(sql`s`)}
     `)
   );
   const covered = new Set<number>();
@@ -331,12 +332,12 @@ export async function reconciliationCoverage(): Promise<{
   const other = new Set<number>();
   for (const r of rows) {
     const po = Number(r.po);
-    if (r.submission_state === "reconciled" && r.state === "rejected") {
+    if (isReconciledState(r.submission_state) && r.state === "rejected") {
       rejected.set(po, String(r.id));
       continue;
     }
     covered.add(po);
-    if (r.submission_state === "reconciled" && r.state === "done" && r.kind === "exchange_order") doneExchange.add(po);
+    if (isReconciledState(r.submission_state) && r.state === "done" && r.kind === "exchange_order") doneExchange.add(po);
     else other.add(po);
   }
   for (const po of Array.from(covered)) rejected.delete(po);

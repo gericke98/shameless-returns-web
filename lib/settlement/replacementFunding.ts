@@ -28,6 +28,7 @@ import { read } from "./reads";
 import { judgeLegacyExchangeOrder } from "./reconcile";
 import { RECONCILE_ORDER_QUERY } from "./reconcileReads";
 import { reconciliationRequestOf } from "./types";
+import { isReconciled } from "@/lib/submissionStates";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -75,7 +76,7 @@ export async function fundReplacementLine(
     await readQuery(sql`
       SELECT o.id, o.submission_id, o.request, s.order_id AS source_order_id
         FROM settlement_operations o
-        JOIN return_submissions s ON s.id = o.submission_id AND s.state = 'reconciled'
+        JOIN return_submissions s ON s.id = o.submission_id AND ${isReconciled(sql`s`)}
        WHERE o.kind = 'exchange_order' AND o.state = 'done'
          AND o.effect_ref = ${orderGid}
          AND ${d.productsorderId} = ANY (o.members)`)

@@ -9,6 +9,7 @@
 import { sql } from "drizzle-orm";
 import db, { writeDb } from "./drizzle";
 import type { SystemTarget } from "@/lib/server/identity";
+import { awaitingPayment } from "@/lib/submissionStates";
 
 export type SubmissionLineInput = {
   productsorderId: number;
@@ -41,7 +42,7 @@ const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 export async function abandonExpiredSubmissions(job: SystemTarget): Promise<string[]> {
   const result = await writeDb(job).execute(sql`
     UPDATE return_submissions SET state = 'abandoned'
-     WHERE state = 'awaiting_payment' AND created_at < now() - interval '25 hours'
+     WHERE ${awaitingPayment(sql`return_submissions`)} AND created_at < now() - interval '25 hours'
     RETURNING id
   `);
   return rowsOf(result).map((r) => String(r.id));

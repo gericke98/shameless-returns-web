@@ -11,6 +11,7 @@ import { productsOrder } from "@/db/schema";
 import type { VerifiedOrderId, VerifiedSubmission } from "@/lib/server/identity";
 import { loadSubmission, recordConfirmation } from "@/lib/server/submissionScope";
 import { centsToEuros } from "@/lib/fees";
+import { isAccepted } from "@/lib/submissionStates";
 import { refundableQuantities } from "@/lib/fulfillmentLines";
 import {
   buildReturnInput,
@@ -96,7 +97,7 @@ export async function revertFinalOrder(id: VerifiedOrderId) {
 export async function confirmSubmission(sub: VerifiedSubmission) {
   const submissionId = sub.id;
   const loaded = await loadSubmission(sub);
-  if (!loaded || loaded.submission.state !== "accepted") {
+  if (!loaded || !isAccepted(loaded.submission.state)) {
     throw new Error(
       `confirmSubmission: submission ${submissionId} is ${loaded?.submission.state ?? "missing"}, not accepted`
     );

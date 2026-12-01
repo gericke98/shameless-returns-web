@@ -27,12 +27,13 @@ import { getProducts } from "@/db/queries";
 import { orders, productsOrder } from "@/db/schema";
 import type { Product } from "@/types";
 import { approvalsOf, standingReconciliations, submissionOfRow, type ApprovalBasis } from "./ledger";
+import { isReconciled } from "@/lib/submissionStates";
 import {
   approvedTerms,
   idListOf,
   legacySubmissionCtes,
   legacyTerms,
-  noAcceptedSubmission,
+  noOwningSubmission,
   noStandingReconciliation,
   type LegacyDeps,
   type LegacyTerms,
@@ -61,7 +62,7 @@ async function insertAccepted(orderId: VerifiedOrderId, order: Order, terms: Leg
       order,
       terms,
       "accepted",
-      sql`${noAcceptedSubmission(ids)} AND ${noStandingReconciliation(ids)}`
+      sql`${noOwningSubmission(ids)} AND ${noStandingReconciliation(ids)}`
     )} SELECT count(*)::int AS n FROM ins`,
   ]);
 }
@@ -194,7 +195,7 @@ export async function recordApprovedLegacySubmission(cap: WriteCapability, appro
   // Every approved line held by a standing record, but for the swap exception.
   const stillHeld = sql`NOT EXISTS (
            SELECT 1 FROM settlement_operations o
-             JOIN return_submissions rs ON rs.id = o.submission_id AND rs.state = 'reconciled'
+             JOIN return_submissions rs ON rs.id = o.submission_id AND ${isReconciled(sql`rs`)}
              JOIN jsonb_to_recordset(${JSON.stringify(records)}::jsonb) AS a(productsorder_id integer, basis text)
                ON a.productsorder_id = ANY (o.members)
             WHERE o.state <> 'rejected'
@@ -205,7 +206,7 @@ export async function recordApprovedLegacySubmission(cap: WriteCapability, appro
       order,
       built.terms,
       "accepted",
-      sql`${noAcceptedSubmission(ids)} AND ${stillHeld}`,
+      sql`${noOwningSubmission(ids)} AND ${stillHeld}`,
       submissionId
     )},
       approvals AS (

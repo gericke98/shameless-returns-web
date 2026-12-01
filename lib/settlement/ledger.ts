@@ -11,6 +11,12 @@ import { sql, type SQL } from "drizzle-orm";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
 import {
+  cancellationUnfinished,
+  isReconciled,
+  isReconciliationRecord,
+  settlementEligible,
+} from "@/lib/submissionStates";
+import {
   LEASE_MINUTES,
   ROOT_REFUND_REPLAY_HOURS,
   type Operation,
@@ -60,7 +66,7 @@ const lease = sql.raw(`interval '${LEASE_MINUTES} minutes'`);
  * `o` is the settlement_operations alias of every statement that uses it.
  */
 const notReconciliation = sql`NOT EXISTS (SELECT 1 FROM return_submissions rs
-                                           WHERE rs.id = o.submission_id AND rs.state IN ('reconciled', 'voided'))`;
+                                           WHERE rs.id = o.submission_id AND ${isReconciliationRecord(sql`rs`)})`;
 const replayWindow = sql.raw(`interval '${ROOT_REFUND_REPLAY_HOURS} hours'`);
 
 /**
@@ -233,7 +239,7 @@ export async function submissionOfRow(productsorderId: number): Promise<string |
         JOIN return_submissions s ON s.id = sl.submission_id
         JOIN productsorder p ON p.id = sl.productsorder_id
        WHERE sl.productsorder_id = ${productsorderId}
-         AND s.state = 'accepted'
+         AND ${settlementEligible(sql`s`)}
          AND sl.return_line_item_id IS NOT NULL
          AND sl.return_line_item_id = p.return_line_item_id
     `)
@@ -254,7 +260,7 @@ export async function submissionsOfRows(productsorderIds: readonly number[]): Pr
         JOIN return_submissions s ON s.id = sl.submission_id
         JOIN productsorder p ON p.id = sl.productsorder_id
        WHERE sl.productsorder_id IN (SELECT (jsonb_array_elements_text(${JSON.stringify(productsorderIds)}::jsonb))::int)
-         AND s.state = 'accepted'
+         AND ${settlementEligible(sql`s`)}
          AND sl.return_line_item_id IS NOT NULL
          AND sl.return_line_item_id = p.return_line_item_id
     `)
@@ -284,7 +290,7 @@ export async function standingReconciliations(
     await readQuery(sql`
       SELECT m.po, o.id, o.state, o.kind
         FROM settlement_operations o
-        JOIN return_submissions s ON s.id = o.submission_id AND s.state = 'reconciled'
+        JOIN return_submissions s ON s.id = o.submission_id AND ${isReconciled(sql`s`)}
         CROSS JOIN LATERAL unnest(o.members) AS m(po)
        WHERE o.state <> 'rejected'
          AND m.po IN (SELECT (jsonb_array_elements_text(${JSON.stringify(productsorderIds)}::jsonb))::int)
@@ -350,7 +356,7 @@ export async function insertAdmission(cap: WriteCapability, input: {
              holder = 'settlement'
        WHERE id = ${input.submissionId}
          AND admission_seq = ${input.seenSeq}
-         AND state = 'accepted'
+         AND ${settlementEligible(sql`return_submissions`)}
          AND (holder IS NULL OR holder = 'settlement')
          AND NOT ${blockingHold(sql`return_submissions.id`)}
       RETURNING id
@@ -412,7 +418,7 @@ export async function insertHold(cap: WriteCapability, input: {
          SET admission_seq = admission_seq + 1
        WHERE id = ${input.submissionId}
          AND admission_seq = ${input.seenSeq}
-         AND state = 'accepted'
+         AND ${settlementEligible(sql`return_submissions`)}
          AND (holder IS NULL OR holder = 'settlement')
       RETURNING id
     ),
@@ -511,7 +517,7 @@ export type OpenDemand = { submissionId: string; acceptedAt: Date; variantGid: s
  */
 const openDemandWhere = sql`
          sl.action = 'CAMBIO'
-     AND s.state = 'accepted'
+     AND ${settlementEligible(sql`s`)}
      AND s.holder IS DISTINCT FROM 'cancellation'
      AND sl.settled_at IS NULL
      AND p.refunded IS NOT TRUE
@@ -1193,7 +1199,7 @@ export async function approvalsAwaitingAdmission(): Promise<Array<{ submissionId
       SELECT a.submission_id::text AS submission_id, to_jsonb(array_agg(a.productsorder_id ORDER BY a.productsorder_id)) AS lines
         FROM settlement_approvals a
         JOIN return_submissions s ON s.id = a.submission_id
-       WHERE s.state = 'accepted'
+       WHERE ${settlementEligible(sql`s`)}
          AND s.holder IS DISTINCT FROM 'cancellation'
          AND NOT EXISTS (SELECT 1 FROM settlement_operations o
                           WHERE o.submission_id = a.submission_id
@@ -1227,7 +1233,7 @@ export async function stuckCancellations(): Promise<Array<{ id: string; orderId:
   const rows = rowsOf(
     await readQuery(sql`
       SELECT id, order_id FROM return_submissions
-       WHERE holder = 'cancellation' AND state <> 'cancelled'
+       WHERE holder = 'cancellation' AND ${cancellationUnfinished(sql`return_submissions`)}
          AND holder_since < now() - interval '1 hour'
     `)
   );
@@ -1248,7 +1254,7 @@ export async function recordReconciliationRejected(cap: WriteCapability, opId: s
              evidence = ${JSON.stringify({ operator: evidence })}::jsonb, updated_at = now()
        WHERE o.id = ${opId}
          AND o.state = 'unresolved'
-         AND EXISTS (SELECT 1 FROM return_submissions s WHERE s.id = o.submission_id AND s.state = 'reconciled')
+         AND EXISTS (SELECT 1 FROM return_submissions s WHERE s.id = o.submission_id AND ${isReconciled(sql`s`)})
       RETURNING o.id
     `)
   );

@@ -11,6 +11,7 @@ import { returnOwnerProblem } from "./returnOwnership";
 import { buildExchangeOrderVariables, type ExchangeOrderSource } from "./exchangeOrderInput";
 import type { NewOperation, SubmissionForAdmission, SubmissionLineRow } from "./ledger";
 import type { FrozenMoney, OpKind, OpRequest } from "./types";
+import { isSettlementEligible } from "@/lib/submissionStates";
 
 export type ReturnFacts = {
   returnGid: string;
@@ -122,7 +123,7 @@ export function planAdmission(input: PlanInput): Plan {
   const notOpen = (ret: ReturnFacts, scopeKey: string): Plan | null =>
     !scopes.has(scopeKey) && ret.status !== "OPEN" ? held(`return-not-open:${ret.status}`) : null;
 
-  if (s.state !== "accepted") return held(`not-accepted:${s.state}`);
+  if (!isSettlementEligible(s.state)) return held(`not-accepted:${s.state}`);
   if (s.holder === "cancellation") return held("cancelling");
   if (s.holder === "manual") return held("taken-by-hand");
 

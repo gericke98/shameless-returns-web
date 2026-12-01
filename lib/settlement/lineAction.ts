@@ -14,6 +14,7 @@ import { sql } from "drizzle-orm";
 import { writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
 import { variantGid } from "@/lib/shopifyIds";
+import { acceptedOrReconciled } from "@/lib/submissionStates";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -55,7 +56,7 @@ export async function decideLineAction(cap: WriteCapability, d: LineActionDecisi
            AND p.return_line_item_id IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM submission_lines sl
                             JOIN return_submissions s ON s.id = sl.submission_id
-                           WHERE sl.productsorder_id = p.id AND s.state IN ('accepted', 'reconciled'))
+                           WHERE sl.productsorder_id = p.id AND ${acceptedOrReconciled(sql`s`)})
            AND NOT EXISTS (SELECT 1 FROM settlement_operations o WHERE p.id = ANY (o.members) AND o.state <> 'void')
         RETURNING p.id
       ),

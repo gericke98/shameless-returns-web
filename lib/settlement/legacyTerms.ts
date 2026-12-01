@@ -16,6 +16,7 @@ import { resolveFee, type FeeTable } from "@/lib/fees";
 import type { OrderItem, Product } from "@/types";
 import { readReturnFacts } from "./facts";
 import { returnOwnerProblem } from "./returnOwnership";
+import { isReconciled, ownsItsLines } from "@/lib/submissionStates";
 
 type Row = typeof productsOrder.$inferSelect;
 
@@ -121,19 +122,22 @@ export async function legacyTerms(
   return { ok: true, terms: { agreement, lines, tender } };
 }
 
-/** No accepted submission covers any of these rows (by their return line item). */
-export const noAcceptedSubmission = (ids: number[]) => sql`NOT EXISTS (
+/** No submission that owns its lines (R2 OWN: processing, accepted, failed)
+ *  covers any of these rows by their return line item. A processing or failed
+ *  submission carries no return line item yet, so in practice the accepted
+ *  one is what this finds. */
+export const noOwningSubmission = (ids: number[]) => sql`NOT EXISTS (
            SELECT 1 FROM submission_lines sl
              JOIN return_submissions s ON s.id = sl.submission_id
              JOIN productsorder p ON p.id = sl.productsorder_id
             WHERE sl.productsorder_id IN ${idListOf(ids)}
-              AND s.state = 'accepted'
+              AND ${ownsItsLines(sql`s`)}
               AND sl.return_line_item_id = p.return_line_item_id)`;
 
 /** No standing reconciliation record (done or unresolved) covers any of these rows. */
 export const noStandingReconciliation = (ids: number[]) => sql`NOT EXISTS (
            SELECT 1 FROM settlement_operations o
-             JOIN return_submissions s ON s.id = o.submission_id AND s.state = 'reconciled'
+             JOIN return_submissions s ON s.id = o.submission_id AND ${isReconciled(sql`s`)}
             WHERE o.state <> 'rejected'
               AND o.members && ARRAY${idListOf(ids)})`;
 

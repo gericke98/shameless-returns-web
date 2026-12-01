@@ -22,6 +22,7 @@ import type { WriteCapability } from "@/lib/server/identity";
 import type { Read, ReturnEvidence } from "./reconcile";
 import { returnOwnerProblem } from "./returnOwnership";
 import { reconciliationRequestOf } from "./types";
+import { isReconciled } from "@/lib/submissionStates";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -43,10 +44,10 @@ export async function voidForeignReconciliation(
     await readQuery(
       "submissionId" in target
         ? sql`SELECT s.id::text AS id, s.order_id FROM return_submissions s
-               WHERE s.id::text = ${target.submissionId} AND s.state = 'reconciled'`
+               WHERE s.id::text = ${target.submissionId} AND ${isReconciled(sql`s`)}`
         : sql`SELECT DISTINCT s.id::text AS id, s.order_id FROM return_submissions s
                 JOIN settlement_operations o ON o.submission_id = s.id
-               WHERE s.state = 'reconciled' AND ${target.productsorderId} = ANY (o.members)`
+               WHERE ${isReconciled(sql`s`)} AND ${target.productsorderId} = ANY (o.members)`
     )
   );
   if (subs.length !== 1) return { ok: false, reason: `${subs.length} reconciled records match ${JSON.stringify(target)}` };
@@ -87,7 +88,7 @@ export async function voidForeignReconciliation(
     await writeDb(cap).execute(sql`
       WITH v AS (
         UPDATE return_submissions s SET state = 'voided'
-         WHERE s.id = ${sub.id}::uuid AND s.state = 'reconciled'
+         WHERE s.id = ${sub.id}::uuid AND ${isReconciled(sql`s`)}
            AND NOT EXISTS (SELECT 1 FROM settlement_operations o WHERE o.submission_id = s.id AND o.state = 'done')
         RETURNING s.id
       ),

@@ -41,7 +41,7 @@ import { lifecycleMayDispatch } from "@/lib/submissionStates";
 import type { EffectKind } from "./effects";
 import { stopsLifecycleSql } from "./lanes";
 import { labelOnFile } from "./preconditions";
-import { providerConfigured } from "./providers/config";
+import { effectConfigured } from "./providers/config";
 import { advanceGeneration, lifecycleRunState, startLifecycle, wakeLifecycle } from "./run";
 
 /** Leave a fresh submission to the request that is starting it. */
@@ -51,7 +51,7 @@ export type LifecycleRecoveryReport = {
   started: Array<{ submission: string; generation: number }>;
   running: number;
   woken: Array<{ submission: string; attempt: string }>;
-  waitingForConfig: Array<{ submission: string; kind: EffectKind }>;
+  waitingForConfig: Array<{ submission: string; kind: EffectKind; commandKey: string }>;
   failedToStart: Array<{ submission: string; error: string }>;
   budgetExhausted: boolean;
 };
@@ -62,7 +62,8 @@ type Candidate = {
   submissionId: string;
   orderId: string;
   method: string;
-  nextKind: EffectKind | null;
+  /** The effect the run would send next (its first undispatched one), if any. */
+  next: { kind: EffectKind; commandKey: string } | null;
 };
 
 /** The eligible submissions, oldest-checked first. */
@@ -70,11 +71,12 @@ export async function lifecycleCandidates(limit: number): Promise<Candidate[]> {
   return rowsOf(
     await readQuery(sql`
       SELECT s.id, s.order_id, sh.method,
-             (SELECT e.kind FROM shipment_effects e
-               WHERE e.shipment_id = sh.id AND e.state = 'undispatched'
-               ORDER BY e.seq NULLS LAST, e.created_at, e.id LIMIT 1) AS next_kind
+             next_effect.kind AS next_kind, next_effect.command_key AS next_command_key
         FROM return_submissions s
         JOIN return_shipments sh ON sh.submission_id = s.id AND sh.order_id = s.order_id
+        LEFT JOIN LATERAL (SELECT e.kind, e.command_key FROM shipment_effects e
+                            WHERE e.shipment_id = sh.id AND e.state = 'undispatched'
+                            ORDER BY e.seq NULLS LAST, e.created_at, e.id LIMIT 1) next_effect ON true
        WHERE ${lifecycleMayDispatch(sql`s`)}
          AND s.processing_at < now() - ${GRACE}::interval
          AND (
@@ -105,7 +107,7 @@ export async function lifecycleCandidates(limit: number): Promise<Candidate[]> {
     submissionId: String(r.id),
     orderId: String(r.order_id),
     method: String(r.method),
-    nextKind: (r.next_kind ?? null) as EffectKind | null,
+    next: r.next_kind ? { kind: r.next_kind as EffectKind, commandKey: String(r.next_command_key) } : null,
   }));
 }
 
@@ -156,8 +158,8 @@ export async function recoverLifecycles(
     const job = mint(orderId);
     try {
       await stampChecked(job, submissionId);
-      if (candidate.nextKind && !providerConfigured(candidate.nextKind)) {
-        report.waitingForConfig.push({ submission: submissionId, kind: candidate.nextKind });
+      if (candidate.next && !effectConfigured(candidate.next)) {
+        report.waitingForConfig.push({ submission: submissionId, ...candidate.next });
         continue;
       }
       const { generation, state } = await lifecycleRunState(submissionId, orderId);

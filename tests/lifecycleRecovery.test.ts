@@ -222,6 +222,26 @@ describe("lifecycle recovery: what it does per run state", () => {
     }
   });
 
+  it("Codex #3: Postmark set, app URL missing → a SELF instructions email waits for config, no generation advance", async () => {
+    await seed(A, "SELF", { runId: "r1" });
+    wf.status.set("r1", "failed");
+    await confirm(A, "shopify_return");
+    await confirm(A, "amphora_create");
+    const saved = process.env.NEXT_PUBLIC_APP_URL;
+    delete process.env.NEXT_PUBLIC_APP_URL;
+    try {
+      expect(process.env.POSTMARK_SERVER_TOKEN).toBeTruthy();
+      expect(await recover()).toMatchObject({
+        started: [],
+        waitingForConfig: [{ submission: A.sub, kind: "notify", commandKey: "instructions" }],
+      });
+    } finally {
+      process.env.NEXT_PUBLIC_APP_URL = saved;
+    }
+    expect(wf.start).not.toHaveBeenCalled();
+    expect(await sub(A)).toMatchObject({ lifecycle_generation: 1 });
+  });
+
   it("configuration missing for the next effect → skipped (waitingForConfig), no generation churn", async () => {
     await seed(A, "AMPHORA", { runId: "r1" });
     wf.status.set("r1", "failed");

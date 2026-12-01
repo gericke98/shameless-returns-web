@@ -49,7 +49,7 @@ import { systemTarget } from "@/lib/server/identity";
 import { plannedEffects, resultStops, DOMESTIC_APPROVAL_KEY, type LaneMethod } from "@/lib/lifecycle/lanes";
 import { labelStored, runPlanned, selfNudge, selfWaitState } from "@/lib/lifecycle/steps";
 import { lifecycleCandidates } from "@/lib/lifecycle/recovery";
-import { providerConfigured } from "@/lib/lifecycle/providers/config";
+import { effectConfigured } from "@/lib/lifecycle/providers/config";
 
 const SUB = "11111111-1111-4111-8111-111111111111";
 const SHIP = "33333333-3333-4333-8333-333333333333";
@@ -193,21 +193,41 @@ describe("selfWaitState (T7 §4)", () => {
   });
 });
 
-describe("providerConfigured (T7 §3) reads the same keys the adapters read", () => {
+describe("effectConfigured (T7 §3) reads the same declaration the adapters read", () => {
   it("answers per kind, and the adapter refuses as not-configured exactly when it says false", async () => {
     const saved = process.env.AMPHORA_API_KEY;
     try {
-      expect(providerConfigured("amphora_create")).toBe(true);
+      expect(effectConfigured({ kind: "amphora_create", commandKey: "" })).toBe(true);
       delete process.env.AMPHORA_API_KEY;
-      expect(providerConfigured("amphora_create")).toBe(false);
-      expect(providerConfigured("amphora_approve")).toBe(false);
-      expect(providerConfigured("notify")).toBe(true);
+      expect(effectConfigured({ kind: "amphora_create", commandKey: "" })).toBe(false);
+      expect(effectConfigured({ kind: "amphora_approve", commandKey: "domestic" })).toBe(false);
+      expect(effectConfigured({ kind: "notify", commandKey: "label" })).toBe(true);
       const plan = await seed("AMPHORA");
       await confirm("shopify_return");
       await expect(runPlanned(job, input, SHIP, plan[1])).rejects.toThrow(/not-configured:amphora/);
       expect((await effectOf("amphora_create")).state).toBe("undispatched");
     } finally {
       process.env.AMPHORA_API_KEY = saved;
+    }
+  });
+});
+
+describe("Codex #3: a notify template's configuration is declared once, for prepare and readiness alike", () => {
+  it("Postmark set, app URL missing: the portal-link templates are not configured, the others are, and prepare refuses the same way", async () => {
+    const saved = process.env.NEXT_PUBLIC_APP_URL;
+    try {
+      delete process.env.NEXT_PUBLIC_APP_URL;
+      expect(effectConfigured({ kind: "notify", commandKey: "label" })).toBe(true);
+      expect(effectConfigured({ kind: "notify", commandKey: "collection" })).toBe(true);
+      expect(effectConfigured({ kind: "notify", commandKey: "instructions" })).toBe(false);
+      expect(effectConfigured({ kind: "notify", commandKey: "reminder" })).toBe(false);
+      const plan = await seed("SELF");
+      const instructions = plan.find((e) => e.kind === "notify")!;
+      for (const e of plan.slice(0, plan.indexOf(instructions))) await confirm(e.kind, e.commandKey);
+      await expect(runPlanned(job, input, SHIP, instructions)).rejects.toThrow(/not-configured:app/);
+      expect(await effectOf("notify", instructions.commandKey)).toMatchObject({ state: "undispatched", last_error: "not-configured:app" });
+    } finally {
+      process.env.NEXT_PUBLIC_APP_URL = saved;
     }
   });
 });

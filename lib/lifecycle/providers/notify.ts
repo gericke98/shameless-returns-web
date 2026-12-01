@@ -26,11 +26,10 @@ import { exchangeFromProducts } from "@/lib/exchange";
 import { readLocale, type Locale } from "@/lib/i18n";
 import type { DispatchOutcome, LifecycleScope } from "@/lib/lifecycle/effects";
 import { sendPostmark, type PostmarkAttachment } from "@/lib/server/postmark";
-import { appEnv } from "@/lib/server/serviceEnv";
 import { parseShippingName } from "@/lib/server/shipping";
 import { base64img } from "@/placeholder";
 import { rowsOf, type ProviderEffect } from "./common";
-import { providerConfig } from "./config";
+import { notifyConfig } from "./config";
 
 /**
  * The customer emails the lifecycle sends. `tracking-confirmed` (R4) is NOT
@@ -77,7 +76,7 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, template
 
   return {
     async prepare() {
-      providerConfig("notify"); // D3: refuses before anything is claimed
+      notifyConfig(template); // D3: refuses before anything is claimed — what THIS template needs
       const order = await getOrderByIdFresh(orderId);
       if (!order) throw new FatalError(`order ${orderId} does not exist`);
       const locale = readLocale(order.locale);
@@ -111,7 +110,7 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, template
           tracking: { number: shipment.locator ?? null, url: shipment.carrier_url ?? null },
         };
       } else {
-        vars = { template, name: order.shippingName, orderId: order.id, portalUrl: appEnv().publicUrl };
+        vars = { template, name: order.shippingName, orderId: order.id, portalUrl: notifyConfig(template).app.publicUrl };
       }
 
       const subject = render({ locale, vars }).Subject;

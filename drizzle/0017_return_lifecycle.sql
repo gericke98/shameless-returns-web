@@ -1,0 +1,143 @@
+-- F4: one durable lifecycle per submission (plan 2026-11-27-f4-return-lifecycle-plan.md,
+-- rev 4 R1–R4 + rev 5 D3 + F4-1 breakdown B1–B3).
+--
+-- A return's physical journey stops being stored once per ORDER (orders.locator
+-- & co., which a second return on the same order silently reused — #310828) and
+-- becomes one shipment per SUBMISSION, with one row per EXTERNAL EFFECT the
+-- lifecycle performs for it. The effect row, written before the call, is what
+-- makes a provider call happen at most once: Workflow re-runs a step after a
+-- crash, and a step that finds its effect `dispatched` with no outcome never
+-- sends again — it reconciles from provider evidence or becomes `unknown` for a
+-- human (scripts/resolve-effect.ts).
+--
+-- Submission states gain `processing` (paid or free, intent recorded, Shopify
+-- return not yet created) and `failed` (the lifecycle refused; a human decides).
+-- `accepted` is now written only together with the Shopify return.
+--
+-- Additive: new tables, new nullable columns, a widened CHECK, two UNIQUEs that
+-- production data already satisfies (0 duplicate (order_id, line_item) on
+-- 2026-12-01). Old code neither reads nor writes any of it. Applied by hand,
+-- BEFORE deploy; re-running it is harmless.
+
+-- ── return_submissions ────────────────────────────────────────────────────
+ALTER TABLE "return_submissions" DROP CONSTRAINT IF EXISTS "return_submissions_state_check";
+ALTER TABLE "return_submissions" ADD CONSTRAINT "return_submissions_state_check"
+  CHECK ("state" IN ('awaiting_payment', 'processing', 'accepted', 'failed', 'superseded',
+                     'abandoned', 'cancelled', 'reconciled', 'voided'));
+
+ALTER TABLE "return_submissions" ADD COLUMN IF NOT EXISTS "processing_at" timestamp with time zone;
+ALTER TABLE "return_submissions" ADD COLUMN IF NOT EXISTS "failed_at" timestamp with time zone;
+ALTER TABLE "return_submissions" ADD COLUMN IF NOT EXISTS "failed_reason" text;
+-- The Shopify return this submission created (written with `accepted`).
+ALTER TABLE "return_submissions" ADD COLUMN IF NOT EXISTS "shopify_return_id" text;
+-- R6: the client's submit command (F4-2 writes it; the UNIQUE is here).
+ALTER TABLE "return_submissions" ADD COLUMN IF NOT EXISTS "command_id" uuid;
+-- R1: the run that owns the lifecycle, and the generation it was started for.
+-- Every (re)start is a compare-and-set on the generation; the hook token is
+-- `submission:<id>:g<generation>`.
+ALTER TABLE "return_submissions" ADD COLUMN IF NOT EXISTS "lifecycle_generation" integer NOT NULL DEFAULT 0;
+ALTER TABLE "return_submissions" ADD COLUMN IF NOT EXISTS "workflow_run_id" text;
+
+ALTER TABLE "return_submissions" DROP CONSTRAINT IF EXISTS "return_submissions_processing_at_check";
+ALTER TABLE "return_submissions" ADD CONSTRAINT "return_submissions_processing_at_check"
+  CHECK ("state" <> 'processing' OR "processing_at" IS NOT NULL);
+ALTER TABLE "return_submissions" DROP CONSTRAINT IF EXISTS "return_submissions_failed_check";
+ALTER TABLE "return_submissions" ADD CONSTRAINT "return_submissions_failed_check"
+  CHECK ("state" <> 'failed' OR ("failed_at" IS NOT NULL AND "failed_reason" IS NOT NULL));
+
+-- Ownership is a constraint, not a convention: a shipment names (submission, order).
+CREATE UNIQUE INDEX IF NOT EXISTS "return_submissions_id_order_uq"
+  ON "return_submissions" ("id", "order_id");
+CREATE UNIQUE INDEX IF NOT EXISTS "return_submissions_command_uq"
+  ON "return_submissions" ("order_id", "command_id") WHERE "command_id" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "return_submissions_processing_idx"
+  ON "return_submissions" ("processing_at") WHERE "state" = 'processing';
+
+-- ── return_shipments: the physical return of ONE submission ───────────────
+CREATE TABLE IF NOT EXISTS "return_shipments" (
+  "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  "submission_id" uuid NOT NULL UNIQUE,
+  "order_id" text NOT NULL,
+  "method" text NOT NULL CHECK ("method" IN ('CORREOS', 'AMPHORA', 'SELF')),
+  -- Outcome, written only from effect outcomes (field authority: plan §D).
+  "amphora_return_id" text UNIQUE,
+  -- = submission_id for every booking made by the lifecycle.
+  "amphora_external_id" text UNIQUE,
+  "locator" text,
+  "carrier" text,
+  "carrier_url" text,
+  "status" text,
+  "last_tracking_key" text,
+  "last_tracking_locator" text,
+  "cancelled_at" timestamp with time zone,
+  "created_at" timestamp with time zone NOT NULL DEFAULT now(),
+  CONSTRAINT "return_shipments_submission_fk"
+    FOREIGN KEY ("submission_id", "order_id") REFERENCES "return_submissions" ("id", "order_id"),
+  CONSTRAINT "return_shipments_self_needs_carrier"
+    CHECK ("method" <> 'SELF' OR "locator" IS NULL OR "carrier" IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS "return_shipments_order_idx" ON "return_shipments" ("order_id");
+
+-- ── shipment_effects: one row per external call (R3) ──────────────────────
+-- undispatched → dispatched → confirmed | rejected | unknown → resolved.
+-- `command_key` distinguishes repeatable kinds (notify templates, an approve
+-- per tracking attempt). `generation` + `claim_token` are the dispatch fence:
+-- only the claim that moved the row to `dispatched` may write its outcome.
+CREATE TABLE IF NOT EXISTS "shipment_effects" (
+  "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  "shipment_id" uuid NOT NULL REFERENCES "return_shipments" ("id"),
+  "kind" text NOT NULL
+    CHECK ("kind" IN ('shopify_return', 'correos_label', 'amphora_create', 'amphora_approve', 'notify')),
+  "command_key" text NOT NULL DEFAULT '',
+  "state" text NOT NULL DEFAULT 'undispatched'
+    CHECK ("state" IN ('undispatched', 'dispatched', 'confirmed', 'rejected', 'unknown', 'resolved')),
+  "generation" integer,
+  "claim_token" uuid,
+  "request" jsonb,
+  "external_id" text,
+  "evidence" jsonb,
+  -- D3: set while still undispatched when the service is not configured.
+  "last_error" text,
+  "resolution" text CHECK ("resolution" IN ('confirmed', 'rejected', 'redispatch')),
+  "resolved_by" text,
+  "created_at" timestamp with time zone NOT NULL DEFAULT now(),
+  "dispatched_at" timestamp with time zone,
+  "outcome_at" timestamp with time zone,
+  "resolved_at" timestamp with time zone,
+  CONSTRAINT "shipment_effects_command_uq" UNIQUE ("shipment_id", "kind", "command_key"),
+  CONSTRAINT "shipment_effects_dispatch_check"
+    CHECK ("state" = 'undispatched' OR ("claim_token" IS NOT NULL AND "dispatched_at" IS NOT NULL
+                                        AND "request" IS NOT NULL AND "generation" IS NOT NULL)),
+  CONSTRAINT "shipment_effects_outcome_check"
+    CHECK ("state" IN ('undispatched', 'dispatched') OR "outcome_at" IS NOT NULL),
+  CONSTRAINT "shipment_effects_resolved_check"
+    CHECK ("state" <> 'resolved' OR ("resolution" IS NOT NULL AND "resolved_by" IS NOT NULL
+                                     AND "resolved_at" IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS "shipment_effects_open_idx"
+  ON "shipment_effects" ("shipment_id") WHERE "state" NOT IN ('confirmed', 'rejected', 'resolved');
+
+-- ── tracking_attempts: each SELF tracking submit (R4) ─────────────────────
+CREATE TABLE IF NOT EXISTS "tracking_attempts" (
+  "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  "shipment_id" uuid NOT NULL REFERENCES "return_shipments" ("id"),
+  "locator" text NOT NULL,
+  "carrier" text NOT NULL,
+  "carrier_url" text NOT NULL,
+  "state" text NOT NULL DEFAULT 'submitted' CHECK ("state" IN ('submitted', 'verified', 'rejected')),
+  "decided_by" text,
+  "submitted_at" timestamp with time zone NOT NULL DEFAULT now(),
+  "decided_at" timestamp with time zone,
+  CONSTRAINT "tracking_attempts_decided_check"
+    CHECK ("state" = 'submitted' OR ("decided_by" IS NOT NULL AND "decided_at" IS NOT NULL))
+);
+-- At most one attempt under review or accepted per shipment.
+CREATE UNIQUE INDEX IF NOT EXISTS "tracking_attempts_one_open"
+  ON "tracking_attempts" ("shipment_id") WHERE "state" IN ('submitted', 'verified');
+
+-- ── labels belong to a shipment (NULL only for pre-F4 rows) ───────────────
+ALTER TABLE "return_labels" ADD COLUMN IF NOT EXISTS "shipment_id" uuid REFERENCES "return_shipments" ("id");
+
+-- ── atomic lookup snapshot (plan §B): one row per Shopify line item ───────
+CREATE UNIQUE INDEX IF NOT EXISTS "productsorder_order_line_uq"
+  ON "productsorder" ("order_id", "line_item");

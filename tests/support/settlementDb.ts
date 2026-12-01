@@ -1,10 +1,10 @@
 // An in-process Postgres (PGlite) carrying the REAL settlement migrations, for
 // tests that must run the ledger's SQL rather than a mock of it.
 //
-// `orders` and `productsorder` predate the hand-written migrations, so their
+// `orders`, `productsorder` and `return_labels` predate the hand-written migrations, so their
 // columns are generated from db/schema.ts (names and types only — no FKs, no
 // defaults beyond the primary key). Everything settlement owns comes from the
-// migration files themselves: 0004 (ops_alerts), 0006–0012, 0014, 0016 (0015 is
+// migration files themselves: 0004 (ops_alerts), 0006–0012, 0014, 0016, 0017 (0015 is
 // applied only by the test that proves it).
 import { readFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
@@ -33,6 +33,7 @@ export const MIGRATIONS = [
   "drizzle/0012_reconciliation_void.sql",
   "drizzle/0014_settlement_holds.sql",
   "drizzle/0016_operator_hold.sql",
+  "drizzle/0017_return_lifecycle.sql",
 ];
 
 /**
@@ -44,6 +45,7 @@ export function settlementDatabase() {
   const ready = (async () => {
     await pg.exec(createTableFromSchema(schema.orders));
     await pg.exec(createTableFromSchema(schema.productsOrder));
+    await pg.exec(createTableFromSchema(schema.returnLabels));
     // Production keeps `gift_card_id` for history; db/schema.ts no longer
     // models it (S3 R4), and only the reconciliation reads it, by name.
     await pg.exec(`ALTER TABLE "productsorder" ADD COLUMN IF NOT EXISTS "gift_card_id" text`);
@@ -73,7 +75,8 @@ export function settlementDatabase() {
       DELETE FROM reconciliation_effect_decisions; DELETE FROM legacy_replacement_orders;
       DELETE FROM legacy_replacement_census; DELETE FROM replacement_funding_decisions; DELETE FROM reconciliation_voids;
       DELETE FROM hold_draft_releases; DELETE FROM settlement_holds; DELETE FROM replacement_lines; DELETE FROM settlement_operations;
-      DELETE FROM submission_lines; DELETE FROM return_submissions;
+      DELETE FROM tracking_attempts; DELETE FROM shipment_effects; DELETE FROM return_labels;
+      DELETE FROM return_shipments; DELETE FROM submission_lines; DELETE FROM return_submissions;
       DELETE FROM ops_alerts; DELETE FROM productsorder; DELETE FROM orders;`);
   }
 

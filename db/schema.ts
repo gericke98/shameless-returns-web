@@ -185,6 +185,9 @@ export const returnLabels = pgTable(
     trackingNumber: text("tracking_number").notNull(),
     // Base64 as Correos hands it over, ready to attach to a Postmark message.
     pdfBase64: text("pdf_base64").notNull(),
+    // F4 (drizzle/0017): the shipment this label belongs to. NULL only for
+    // labels made before the lifecycle existed (one per order then).
+    shipmentId: uuid("shipment_id"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -341,6 +344,71 @@ export const returnSubmissions = pgTable("return_submissions", {
   provenance: text("provenance").notNull().default("agreed"),
   // Bumped by every admission; the compare-and-set that serialises them.
   admissionSeq: integer("admission_seq").notNull().default(0),
+  // F4 (drizzle/0017). `processing`: intent recorded, Shopify return not yet
+  // created; `failed`: the lifecycle refused, a human decides.
+  processingAt: timestamp("processing_at", { withTimezone: true }),
+  failedAt: timestamp("failed_at", { withTimezone: true }),
+  failedReason: text("failed_reason"),
+  shopifyReturnId: text("shopify_return_id"),
+  commandId: uuid("command_id"),
+  lifecycleGeneration: integer("lifecycle_generation").notNull().default(0),
+  workflowRunId: text("workflow_run_id"),
+});
+
+// F4 (drizzle/0017): the physical return of ONE submission.
+export const returnShipments = pgTable("return_shipments", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  submissionId: uuid("submission_id").notNull().unique(),
+  orderId: text("order_id").notNull(),
+  method: text("method").notNull(),
+  amphoraReturnId: text("amphora_return_id").unique(),
+  amphoraExternalId: text("amphora_external_id").unique(),
+  locator: text("locator"),
+  carrier: text("carrier"),
+  carrierUrl: text("carrier_url"),
+  status: text("status"),
+  lastTrackingKey: text("last_tracking_key"),
+  lastTrackingLocator: text("last_tracking_locator"),
+  cancelledAt: timestamp("cancelled_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+// F4 (drizzle/0017): one row per external call the lifecycle makes.
+export const shipmentEffects = pgTable(
+  "shipment_effects",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    shipmentId: uuid("shipment_id").notNull(),
+    kind: text("kind").notNull(),
+    commandKey: text("command_key").notNull().default(""),
+    state: text("state").notNull().default("undispatched"),
+    generation: integer("generation"),
+    claimToken: uuid("claim_token"),
+    request: jsonb("request"),
+    externalId: text("external_id"),
+    evidence: jsonb("evidence"),
+    lastError: text("last_error"),
+    resolution: text("resolution"),
+    resolvedBy: text("resolved_by"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    dispatchedAt: timestamp("dispatched_at", { withTimezone: true }),
+    outcomeAt: timestamp("outcome_at", { withTimezone: true }),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+  },
+  (t) => ({ commandUq: unique("shipment_effects_command_uq").on(t.shipmentId, t.kind, t.commandKey) })
+);
+
+// F4 (drizzle/0017): each tracking number a SELF customer submits.
+export const trackingAttempts = pgTable("tracking_attempts", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  shipmentId: uuid("shipment_id").notNull(),
+  locator: text("locator").notNull(),
+  carrier: text("carrier").notNull(),
+  carrierUrl: text("carrier_url").notNull(),
+  state: text("state").notNull().default("submitted"),
+  decidedBy: text("decided_by"),
+  submittedAt: timestamp("submitted_at", { withTimezone: true }).notNull().defaultNow(),
+  decidedAt: timestamp("decided_at", { withTimezone: true }),
 });
 
 export const submissionLines = pgTable(

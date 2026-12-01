@@ -36,6 +36,7 @@ export async function startPg16() {
   const pool = new Pool({ host: "127.0.0.1", port, user: "postgres", database: "postgres", max: 20 });
   await pool.query(createTableFromSchema(schema.orders));
   await pool.query(createTableFromSchema(schema.productsOrder));
+  await pool.query(createTableFromSchema(schema.returnLabels));
   for (const file of MIGRATIONS) await pool.query(readFileSync(file, "utf8"));
   const db = drizzle(pool, { schema });
   /**
@@ -74,7 +75,8 @@ export async function startPg16() {
     await pool.query(`
       DELETE FROM hold_draft_releases; DELETE FROM settlement_holds;
       DELETE FROM replacement_lines; DELETE FROM settlement_operations;
-      DELETE FROM submission_lines; DELETE FROM return_submissions;
+      DELETE FROM tracking_attempts; DELETE FROM shipment_effects; DELETE FROM return_labels;
+      DELETE FROM return_shipments; DELETE FROM submission_lines; DELETE FROM return_submissions;
       DELETE FROM ops_alerts; DELETE FROM productsorder; DELETE FROM orders;`);
   }
 

@@ -70,7 +70,7 @@ describe("claimOrderForCancellation", () => {
     await seedSubmission(env.pg, { lines: [line(1)] });
     await env.pg.query(
       `INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price,
-         quantity, changed, action, confirmed) VALUES (9, '100', 'li', 'p', 't', 'M', 'v', '10.00', 1, false, 'DEVOLUCIÓN', true)`
+         quantity, changed, action, confirmed) VALUES (9, '100', 'li-9', 'p', 't', 'M', 'v', '10.00', 1, false, 'DEVOLUCIÓN', true)`
     );
     expect(await claim()).toMatchObject({ ok: false, reason: "needs-support" });
     expect(await holders()).toEqual([null]);
@@ -83,7 +83,7 @@ describe("claimOrderForCancellation", () => {
     await env.pg.query(
       `INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price,
          quantity, changed, action, confirmed, return_id, return_line_item_id)
-       VALUES (2, '100', 'li', 'p', 't', 'M', 'v', '10.00', 1, false, 'DEVOLUCIÓN', true,
+       VALUES (2, '100', 'li-2', 'p', 't', 'M', 'v', '10.00', 1, false, 'DEVOLUCIÓN', true,
                'gid://shopify/Return/9', 'gid://shopify/ReturnLineItem/2')`
     );
     expect(await claim()).toMatchObject({ ok: false, reason: "needs-support" });

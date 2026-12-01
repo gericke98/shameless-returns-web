@@ -29,7 +29,7 @@ export async function seedSubmission(
       `INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id,
          price, quantity, changed, action, confirmed, return_id, return_line_item_id, transaction_id,
          new_variant_id)
-       VALUES ($1, $2, 'li', 'p', 't', 'M', 'v', '50.00', $3, false, $4, true, 'gid://shopify/Return/1', $5,
+       VALUES ($1, $2, 'li-' || $1::int::text, 'p', 't', 'M', 'v', '50.00', $3, false, $4, true, 'gid://shopify/Return/1', $5,
                'gid://shopify/OrderTransaction/7', $6)
        ON CONFLICT (id) DO NOTHING`,
       [l.productsorderId, orderId, l.quantity, l.action, l.returnLineItemId, l.newVariantId]

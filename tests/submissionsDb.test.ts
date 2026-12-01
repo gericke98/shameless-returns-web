@@ -61,7 +61,7 @@ const stateOf = async (sub: VerifiedSubmission) =>
 
 beforeAll(async () => {
   await pg.exec(`CREATE TABLE productsorder (
-    id serial PRIMARY KEY, order_id text, variant_id text, action text, new_variant_id text,
+    id serial PRIMARY KEY, order_id text, line_item text, variant_id text, action text, new_variant_id text,
     confirmed boolean, return_id text, return_line_item_id text, transaction_id text,
     transaction_amount text, credit boolean)`);
   const migration = readFileSync("drizzle/0006_return_submissions.sql", "utf8");
@@ -72,6 +72,11 @@ beforeAll(async () => {
   const s2 = readFileSync("drizzle/0007_settlement_operations.sql", "utf8");
   await pg.exec(s2);
   await pg.exec(s2);
+  // 0017 (F4) adds columns db/schema.ts now selects, and alters return_labels.
+  await pg.exec(`CREATE TABLE return_labels (id serial PRIMARY KEY, order_id text NOT NULL)`);
+  const f4 = readFileSync("drizzle/0017_return_lifecycle.sql", "utf8");
+  await pg.exec(f4);
+  await pg.exec(f4);
 });
 
 beforeEach(async () => {

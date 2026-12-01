@@ -15,7 +15,7 @@ async function seed(id: number, action: string | null = null) {
   await q(
     `INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price,
        quantity, changed, action, confirmed, return_id, return_line_item_id)
-     VALUES ($1, '100', 'li', 'p', 't', 'M', 'v', '50.00', 1, false, $2, true, 'gid://shopify/Return/1', 'rli')`,
+     VALUES ($1, '100', 'li-' || $1::int::text, 'p', 't', 'M', 'v', '50.00', 1, false, $2, true, 'gid://shopify/Return/1', 'rli')`,
     [id, action]
   );
 }

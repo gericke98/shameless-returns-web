@@ -1,0 +1,336 @@
+// @vitest-environment jsdom
+
+// What the exchange picker in FormProduct (app/[id]/components/dialogForm.tsx)
+// selects — the money path: the hidden `variantId` input is what
+// `setLineSelection` saves as the replacement, and the size <select> plus the
+// product dropdown are what the customer believes they chose. These pin the
+// selection rules so the component can be restructured without moving them:
+//
+//   - a persisted replacement that is still offered is kept;
+//   - one that is not offered falls back to the first offered size of the
+//     same product, in size order; no offered size clears the selection;
+//   - a persisted id the catalogue no longer has leaves nothing selected;
+//   - a fresh exchange starts on the original garment, first offered size;
+//   - switching a return to an exchange seeds that once, and a product the
+//     customer picked is never overwritten;
+//   - the product shown and the variant submitted always belong together.
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { en } from "@/lib/i18n/en";
+import type { Product } from "@/types";
+
+vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: () => {}, refresh: () => {} }) }));
+vi.mock("@/lib/i18n/context", () => ({ useT: () => en, useLocale: () => "en" }));
+vi.mock("@/actions/lines", () => ({ setLineSelection: vi.fn(), clearLineSelection: vi.fn() }));
+
+import { FormProduct } from "@/app/[id]/components/dialogForm";
+import { ProductLineClient } from "@/app/[id]/components/productLineClient";
+
+afterEach(cleanup);
+
+const vgid = (n: string) => `gid://shopify/ProductVariant/${n}`;
+
+function product(
+  id: string,
+  title: string,
+  variants: [title: string, qty: number][],
+  status = "ACTIVE"
+): Product {
+  return {
+    id: `gid://shopify/Product/${id}`,
+    title,
+    status,
+    handle: `p${id}`,
+    description: "",
+    images: { edges: [] },
+    image: { src: "/placeholder.jpg" },
+    variants: {
+      edges: variants.map(([t, qty]) => ({
+        node: { id: vgid(`${id}${t}`), price: "55.00", title: t, inventoryQuantity: qty, grams: 400 },
+      })),
+    },
+  };
+}
+
+// Variants deliberately out of size order: the fallback must sort by size,
+// not take the first in-stock edge.
+const ORIGINAL = product("100", "Original jeans", [["L", 2], ["XS", 0], ["M", 3], ["S", 1]]);
+const OTHER = product("200", "Other jacket", [["XL", 1], ["M", 0], ["S", 4]]);
+const SOLD_OUT = product("300", "Sold-out tee", [["S", 0], ["M", 0]]);
+const DRAFT = product("400", "Draft shirt", [["S", 5]], "DRAFT");
+const CATALOGUE = [ORIGINAL, OTHER, SOLD_OUT, DRAFT];
+
+const line = (over: Record<string, unknown> = {}) =>
+  ({
+    id: 1,
+    lineItemId: "gid://shopify/LineItem/1",
+    orderId: "13217168851270",
+    productId: "100",
+    title: "Original jeans",
+    variant_title: "XS",
+    variant_id: "100XS",
+    price: "55.00",
+    quantity: 1,
+    changed: false,
+    action: "CAMBIO",
+    reason: "TOO_SMALL",
+    notes: null,
+    new_variant_title: null,
+    new_variant_id: null,
+    confirmed: false,
+    return_id: null,
+    refunded: null,
+    credit: null,
+    return_line_item_id: null,
+    transaction_id: null,
+    transaction_amount: null,
+    ...over,
+  }) as never;
+
+function renderForm(orderProduct: never) {
+  return render(
+    <FormProduct
+      product={ORIGINAL}
+      orderProduct={orderProduct}
+      changed={false}
+      setChanged={() => {}}
+      onSuccess={() => {}}
+      allProducts={CATALOGUE}
+      fallbackRatio={null}
+    />
+  );
+}
+
+const field = (name: string) =>
+  document.querySelector(`[name="${name}"]`) as HTMLInputElement | HTMLSelectElement | null;
+/** The variant FormProduct would submit. */
+const submitted = () => field("variantId")!.value;
+/** The product the dropdown shows as chosen. */
+const shownProduct = () => field("newProduct")?.value;
+/** The size the size <select> shows. */
+const shownSize = () => (field("newSize") as HTMLSelectElement | null)?.value;
+
+const chooseAction = (value: string) => fireEvent.change(field("accion")!, { target: { value } });
+const chooseSize = (value: string) => fireEvent.change(field("newSize")!, { target: { value } });
+function pickProduct(title: string) {
+  // The dropdown toggle sits right before the hidden `newProduct` input.
+  fireEvent.click(field("newProduct")!.previousElementSibling as HTMLElement);
+  const list = document.querySelector("div.absolute.z-10") as HTMLElement;
+  fireEvent.click(within(list).getByText(title));
+}
+
+describe("FormProduct — a persisted replacement", () => {
+  it("is kept while it is still offered", () => {
+    renderForm(line({ new_variant_id: vgid("200XL"), new_variant_title: "XL", changed: true }));
+    expect(submitted()).toBe(vgid("200XL"));
+    expect(shownProduct()).toBe(OTHER.id);
+    expect(shownSize()).toBe("XL");
+  });
+
+  it("shows the variant's own title when the persisted title is missing", () => {
+    renderForm(line({ new_variant_id: vgid("200XL"), new_variant_title: null }));
+    expect(submitted()).toBe(vgid("200XL"));
+    expect(shownSize()).toBe("XL");
+  });
+
+  it("falls back to the first offered size of the same product, in size order, when out of stock", () => {
+    renderForm(line({ new_variant_id: vgid("200M"), new_variant_title: "M" }));
+    expect(shownProduct()).toBe(OTHER.id);
+    expect(submitted()).toBe(vgid("200S"));
+    expect(shownSize()).toBe("S");
+  });
+
+  it("clears the selection when the product has no offered size", () => {
+    renderForm(line({ new_variant_id: vgid("300S"), new_variant_title: "S" }));
+    expect(shownProduct()).toBe(SOLD_OUT.id);
+    expect(submitted()).toBe("");
+    expect(shownSize()).toBe("");
+  });
+
+  it("is not offered when its product is not ACTIVE, whatever the stock", () => {
+    renderForm(line({ new_variant_id: vgid("400S"), new_variant_title: "S" }));
+    expect(shownProduct()).toBe(DRAFT.id);
+    expect(submitted()).toBe("");
+  });
+
+  it("leaves nothing selected on the original product when the catalogue no longer has it", () => {
+    renderForm(line({ new_variant_id: vgid("999"), new_variant_title: "S" }));
+    expect(shownProduct()).toBe(ORIGINAL.id);
+    expect(submitted()).toBe("");
+    expect(shownSize()).toBe("XS");
+  });
+
+  it("is not re-seeded when the line is switched to a return and back", () => {
+    renderForm(line({ new_variant_id: vgid("200XL"), new_variant_title: "XL" }));
+    chooseAction("DEVOLUCIÓN");
+    chooseAction("CAMBIO");
+    expect(shownProduct()).toBe(OTHER.id);
+    expect(submitted()).toBe(vgid("200XL"));
+  });
+});
+
+describe("FormProduct — a fresh exchange (nothing persisted)", () => {
+  it("starts on the original garment at its first offered size", () => {
+    renderForm(line());
+    expect(shownProduct()).toBe(ORIGINAL.id);
+    expect(submitted()).toBe(vgid("100S"));
+    expect(shownSize()).toBe("S");
+  });
+
+  it("a return submits no variant until it is switched to an exchange, which seeds the original once", () => {
+    renderForm(line({ action: "DEVOLUCIÓN" }));
+    expect(submitted()).toBe("");
+    chooseAction("CAMBIO");
+    expect(shownProduct()).toBe(ORIGINAL.id);
+    expect(submitted()).toBe(vgid("100S"));
+    expect(shownSize()).toBe("S");
+  });
+
+  it("a size pick changes the submitted variant and is not re-seeded", () => {
+    renderForm(line());
+    chooseSize("L");
+    expect(submitted()).toBe(vgid("100L"));
+    expect(shownSize()).toBe("L");
+    chooseAction("DEVOLUCIÓN");
+    chooseAction("CAMBIO");
+    expect(submitted()).toBe(vgid("100L"));
+    expect(shownSize()).toBe("L");
+  });
+
+  it("a product the customer picks is kept, at its first offered size, and its sizes are selectable", () => {
+    renderForm(line());
+    pickProduct("Other jacket");
+    expect(shownProduct()).toBe(OTHER.id);
+    expect(submitted()).toBe(vgid("200S"));
+    expect(shownSize()).toBe("S");
+    chooseSize("XL");
+    expect(shownProduct()).toBe(OTHER.id);
+    expect(submitted()).toBe(vgid("200XL"));
+    expect(shownSize()).toBe("XL");
+  });
+
+  it("the product shown and the variant submitted stay together across a return/exchange toggle", () => {
+    renderForm(line());
+    pickProduct("Other jacket");
+    chooseSize("XL");
+    chooseAction("DEVOLUCIÓN");
+    chooseAction("CAMBIO");
+    expect(shownProduct()).toBe(OTHER.id);
+    expect(submitted()).toBe(vgid("200XL"));
+    expect(shownSize()).toBe("XL");
+  });
+
+  it("the size select always shows the size that will be submitted", () => {
+    renderForm(line());
+    chooseSize("L");
+    chooseSize(""); // the "Select a size" placeholder
+    expect(submitted()).toBe(vgid("100L"));
+    expect(shownSize()).toBe("L");
+  });
+});
+
+describe("ProductLineClient — the dialog", () => {
+  const open = () => fireEvent.click(screen.getAllByRole("button")[0]);
+
+  it("starts from the persisted selection every time it opens; an unsaved pick is dropped on close", () => {
+    render(
+      <ProductLineClient orderProduct={line()} product={ORIGINAL} allProducts={CATALOGUE} fallbackRatio={null} />
+    );
+    open();
+    expect(shownProduct()).toBe(ORIGINAL.id);
+    pickProduct("Other jacket");
+    expect(shownProduct()).toBe(OTHER.id);
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(field("variantId")).toBeNull();
+    open();
+    expect(shownProduct()).toBe(ORIGINAL.id);
+    expect(submitted()).toBe(vgid("100S"));
+  });
+});
+
+describe("ProductLineClient — the chosen-replacement card", () => {
+  const card = () => screen.queryAllByText("Other jacket").length > 0;
+
+  it("shows the product owning the persisted replacement, and follows the line when it changes", () => {
+    const { rerender } = render(
+      <ProductLineClient
+        orderProduct={line({ changed: true, new_variant_id: vgid("200XL"), new_variant_title: "XL" })}
+        product={ORIGINAL}
+        allProducts={CATALOGUE}
+        fallbackRatio={null}
+      />
+    );
+    expect(card()).toBe(true);
+    // The dialog's own copy of the line shows the same card.
+    fireEvent.click(screen.getAllByRole("button")[0]);
+    const dialogCard = screen.getByRole("dialog").querySelector(".bg-gray-50") as HTMLElement | null;
+    expect(dialogCard?.textContent).toContain("Other jacket");
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+
+    rerender(
+      <ProductLineClient
+        orderProduct={line({ changed: true, new_variant_id: vgid("400S"), new_variant_title: "S" })}
+        product={ORIGINAL}
+        allProducts={CATALOGUE}
+        fallbackRatio={null}
+      />
+    );
+    expect(card()).toBe(false);
+    expect(screen.getByText("Draft shirt")).toBeTruthy();
+
+    rerender(
+      <ProductLineClient
+        orderProduct={line({ changed: true, new_variant_id: null, new_variant_title: null })}
+        product={ORIGINAL}
+        allProducts={CATALOGUE}
+        fallbackRatio={null}
+      />
+    );
+    expect(screen.queryByText("Draft shirt")).toBeNull();
+  });
+
+  it("shows no card for a replacement the catalogue does not have", () => {
+    render(
+      <ProductLineClient
+        orderProduct={line({ changed: true, new_variant_id: vgid("999"), new_variant_title: "S" })}
+        product={ORIGINAL}
+        allProducts={CATALOGUE}
+        fallbackRatio={null}
+      />
+    );
+    for (const p of [OTHER, SOLD_OUT, DRAFT]) expect(screen.queryByText(p.title)).toBeNull();
+    expect(screen.getAllByText(ORIGINAL.title)).toHaveLength(1);
+  });
+
+  it("shows the size change, not a card, for a same-product replacement", () => {
+    render(
+      <ProductLineClient
+        orderProduct={line({ changed: true, new_variant_id: vgid("100L"), new_variant_title: "L" })}
+        product={ORIGINAL}
+        allProducts={CATALOGUE}
+        fallbackRatio={null}
+      />
+    );
+    // ProductInfo prints the original title once (the trigger); a card would print it again.
+    expect(screen.getAllByText("Original jeans")).toHaveLength(1);
+    expect(screen.getByText("L")).toBeTruthy();
+  });
+});
+
+describe("FormSelectSize", () => {
+  it("shows the value its parent holds, and reports a pick without taking it on itself", async () => {
+    const { FormSelectSize } = await import("@/components/formSelectSize");
+    const picked: string[] = [];
+    const options = [{ value: "S", label: "S" }, { value: "M", label: "M" }];
+    const { rerender } = render(
+      <FormSelectSize name="newSize" title="Size" options={options} value="S" onChange={(v) => picked.push(v)} />
+    );
+    expect(shownSize()).toBe("S");
+    chooseSize("M");
+    expect(picked).toEqual(["M"]);
+    expect(shownSize()).toBe("S"); // the parent has not taken it
+    rerender(<FormSelectSize name="newSize" title="Size" options={options} value="M" onChange={(v) => picked.push(v)} />);
+    expect(shownSize()).toBe("M");
+  });
+});

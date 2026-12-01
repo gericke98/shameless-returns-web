@@ -3,13 +3,19 @@ import Image from "next/image";
 import { FormInput } from "../../../components/formInput";
 import { FormSelect } from "../../../components/formSelect";
 import { FormSelectSize } from "../../../components/formSelectSize";
-import { useState, useTransition, useRef, useEffect, useMemo } from "react";
+import { useState, useRef, useEffect, useMemo } from "react";
 import { DialogFooter } from "@/components/ui/dialog";
 import { Product } from "@/types";
 import { productsOrder } from "@/db/schema";
 import { clearLineSelection, setLineSelection } from "@/actions/lines";
 import { sharedRefusalKey, useCallAction } from "@/lib/callAction";
-import { isOfferedProduct } from "@/lib/replacementCatalogue";
+import {
+  offered,
+  openingSelection,
+  seedExchange,
+  selectionIn,
+  type ExchangeSelection,
+} from "@/lib/exchangeSelection";
 import type { ReasonKey } from "@/placeholder";
 import { ACTIONS, REASON_KEYS } from "@/placeholder";
 import { useT } from "@/lib/i18n/context";
@@ -19,16 +25,6 @@ import {
   replacementPriceForVariant,
   type PricedLine,
 } from "@/lib/replacementPricing";
-
-/**
- * What the picker lets the customer choose: a product the server offers
- * (`isOfferedProduct`, ACTIVE), in a size Shopify's mirror shows in stock.
- * The stock number is a DISPLAY HINT only (FX decision 2): the server checks
- * Amphora at save and at submit and refuses what it cannot ship
- * (`replacement-unavailable`, `stock-unreadable`).
- */
-const offered = (product: Product, variant: { inventoryQuantity: number }) =>
-  isOfferedProduct({ productStatus: product.status }) && variant.inventoryQuantity > 0;
 
 type Props = {
   product: Product;
@@ -62,160 +58,25 @@ export const FormProduct = ({
   // the old Spanish sentence, so normalise to a key that actually exists as an
   // option in the select below.
   const [motivo, setMotivo] = useState<string>(toReasonKey(orderProduct.reason));
-  const [size, setSize] = useState<string>(() => {
-    // If there's an existing new_variant_title, check if it has stock
-    if (orderProduct.new_variant_title && orderProduct.new_variant_id) {
-      const existingProduct = allProducts.find((p) =>
-        p.variants.edges.some((v) => v.node.id === orderProduct.new_variant_id)
-      );
-
-      if (existingProduct) {
-        const existingVariant = existingProduct.variants.edges.find(
-          (v) => v.node.id === orderProduct.new_variant_id
-        );
-
-        // Only use existing variant if it has stock
-        if (existingVariant && offered(existingProduct, existingVariant.node)) {
-          return orderProduct.new_variant_title;
-        }
-      }
-    }
-
-    return orderProduct.variant_title;
-  });
-
-  const [variantId, setVariantId] = useState<string>(() => {
-    // If there's an existing new_variant_id, check if it has stock
-    if (orderProduct.new_variant_id) {
-      const existingProduct = allProducts.find((p) =>
-        p.variants.edges.some((v) => v.node.id === orderProduct.new_variant_id)
-      );
-
-      if (existingProduct) {
-        const existingVariant = existingProduct.variants.edges.find(
-          (v) => v.node.id === orderProduct.new_variant_id
-        );
-
-        // Only use existing variant if it has stock
-        if (existingVariant && offered(existingProduct, existingVariant.node)) {
-          return orderProduct.new_variant_id;
-        }
-      }
-    }
-
-    return "";
-  });
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isPending, startTransition] = useTransition();
-  const [new_product_change, setNewProductChange] = useState<Product | null>(
-    () => {
-      // First try to find product with existing new_variant_id
-      const existingProduct = allProducts.find((p) =>
-        p.variants.edges.some((v) => v.node.id === orderProduct.new_variant_id)
-      );
-
-      if (existingProduct) {
-        return existingProduct;
-      }
-
-      // If no existing new_variant_id, default to the ORIGINAL product (not a random in-stock product)
-      // so that when the user selects "Cambio" the dropdown starts on the same item.
-      return product?.id ? product : null;
-    }
+  // The product shown, the size shown and the variant submitted: one value,
+  // computed from the line when the dialog opens (its content mounts on every
+  // open, keyed by line — see ProductDialog). Rules in lib/exchangeSelection.ts.
+  const [selection, setSelection] = useState<ExchangeSelection>(() =>
+    openingSelection(orderProduct, product, allProducts)
   );
+  const { product: new_product_change, variantId, size } = selection;
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
-  const userSelectedNewProductRef = useRef(false);
 
-  // Reset "user selected" guard when moving to a different line item / leaving exchange flow
-  useEffect(() => {
-    userSelectedNewProductRef.current = false;
-  }, [orderProduct.id]);
-
-  useEffect(() => {
-    if (action !== ACTIONS.CHANGE) {
-      userSelectedNewProductRef.current = false;
+  /** Switching to an exchange starts on the original garment, unless something is already chosen. */
+  const handleActionChange = (value: string) => {
+    setAction(value);
+    if (value === ACTIONS.CHANGE) {
+      setSelection((current) => seedExchange(current, orderProduct, product));
     }
-  }, [action]);
-
-  // Sync from persisted selection (DB): orderProduct.new_variant_id
-  useEffect(() => {
-    if (!orderProduct.new_variant_id) return;
-
-    const newProduct = allProducts.find((p) =>
-      p.variants.edges.some((v) => v.node.id === orderProduct.new_variant_id)
-    );
-
-    if (!newProduct) return;
-
-    setNewProductChange(newProduct);
-
-    // Check if the existing variant has stock
-    const existingVariant = newProduct.variants.edges.find(
-      (v) => v.node.id === orderProduct.new_variant_id
-    );
-
-    if (existingVariant && offered(newProduct, existingVariant.node)) {
-      // Keep the existing variant if it has stock
-      setVariantId(orderProduct.new_variant_id);
-      setSize(orderProduct.new_variant_title || existingVariant.node.title);
-      return;
-    }
-
-    // Find a variant with stock in the same product (in size order)
-    const availableVariant = getFirstAvailableVariant(newProduct);
-
-    if (availableVariant) {
-      setVariantId(availableVariant.node.id);
-      setSize(availableVariant.node.title);
-      return;
-    }
-
-    // No variants with stock in this product, clear the selection
-    setVariantId("");
-    setSize("");
-  }, [orderProduct.new_variant_id, orderProduct.new_variant_title, allProducts]);
-
-  // Seed defaults for exchange flow (only when there's no persisted new_variant_id and
-  // only until the user explicitly selects a new product)
-  useEffect(() => {
-    if (action !== ACTIONS.CHANGE) return;
-    if (orderProduct.new_variant_id) return;
-    if (userSelectedNewProductRef.current) return;
-
-    // Default the dropdown to the original product (once; do not overwrite a user's selection)
-    if (product?.id && new_product_change?.id !== product.id) {
-      setNewProductChange(product);
-    }
-
-    // If the user hasn't picked a size/variant yet, default to the first in-stock size
-    // within the (original) product.
-    if (!variantId) {
-      const baseProduct = product?.id ? product : new_product_change;
-      if (!baseProduct) {
-        setVariantId("");
-        setSize("");
-        return;
-      }
-
-      const firstAvailableVariant = getFirstAvailableVariant(baseProduct);
-      if (firstAvailableVariant) {
-        setVariantId(firstAvailableVariant.node.id);
-        setSize(firstAvailableVariant.node.title);
-      } else {
-        // No variants with stock in this product, clear the selection
-        setVariantId("");
-        setSize("");
-      }
-    }
-  }, [
-    action,
-    orderProduct.new_variant_id,
-    product,
-    new_product_change,
-    variantId,
-  ]);
+  };
 
   // Close dropdown when clicking outside
   useEffect(() => {
@@ -326,54 +187,9 @@ export const FormProduct = ({
     }
   };
 
-  // Helper function to get the first available variant with stock in size order
-  const getFirstAvailableVariant = (product: Product) => {
-    // Define size order based on actual size names from the API
-    const sizeOrder = [
-      "X-Small",
-      "XS",
-      "Extra Small",
-      "Small",
-      "S",
-      "Medium",
-      "M",
-      "Large",
-      "L",
-      "Extra large",
-      "XL",
-      "Extra Large",
-      "XXL",
-      "2XL",
-      "Double Extra Large",
-      "XXXL",
-      "3XL",
-      "Triple Extra Large",
-    ];
-
-    // Sort variants by size order
-    const sortedVariants = [...product.variants.edges].sort((a, b) => {
-      const aIndex = sizeOrder.indexOf(a.node.title);
-      const bIndex = sizeOrder.indexOf(b.node.title);
-
-      // If both sizes are in the order, sort by their position
-      if (aIndex !== -1 && bIndex !== -1) {
-        return aIndex - bIndex;
-      }
-
-      // If only one is in the order, prioritize it
-      if (aIndex !== -1) return -1;
-      if (bIndex !== -1) return 1;
-
-      // If neither is in the order, maintain original order
-      return 0;
-    });
-
-    // Find the first variant with stock
-    const firstAvailable = sortedVariants.find((v) => offered(product, v.node));
-
-    return firstAvailable;
-  };
-
+  // A size that is not one of this product's variants (the "Select a size"
+  // placeholder) changes nothing: the select is controlled by `size`, so it
+  // keeps showing the size that will be submitted.
   const handleSizeChange = (value: string) => {
     if (!new_product_change) return;
 
@@ -383,8 +199,7 @@ export const FormProduct = ({
 
     if (newVariant) {
       // Store the full GraphQL ID, not just the numeric part
-      setVariantId(newVariant.id);
-      setSize(value);
+      setSelection({ product: new_product_change, variantId: newVariant.id, size: value });
     }
   };
 
@@ -459,7 +274,7 @@ export const FormProduct = ({
             { value: ACTIONS.RETURN, label: t.dialog.actionReturn },
           ]}
           valueini={action || ACTIONS.CHANGE}
-          onChange={setAction}
+          onChange={handleActionChange}
         />
 
         <FormSelect
@@ -605,24 +420,8 @@ export const FormProduct = ({
                           }`}
                           onClick={() => {
                             if (hasStock) {
-                              userSelectedNewProductRef.current = true;
-                              setNewProductChange(p);
-
-                              // Find the first variant with stock in size order
-                              const firstAvailableVariant =
-                                getFirstAvailableVariant(p);
-
-                              if (firstAvailableVariant) {
-                                // Set the size to the first available variant's title
-                                setSize(firstAvailableVariant.node.title);
-                                // Set the variant ID - store the full GraphQL ID
-                                setVariantId(firstAvailableVariant.node.id);
-                              } else {
-                                // If no variants with stock (shouldn't happen due to hasStock check)
-                                setSize("");
-                                setVariantId("");
-                              }
-
+                              // The picked product at its first offered size.
+                              setSelection(selectionIn(p));
                               setIsDropdownOpen(false);
                             }
                           }}
@@ -696,7 +495,7 @@ export const FormProduct = ({
                 name="newSize"
                 title={t.dialog.newSize}
                 options={sizeStock}
-                valueini={size}
+                value={size}
                 onChange={handleSizeChange}
               />
             )}

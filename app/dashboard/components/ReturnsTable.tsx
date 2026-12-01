@@ -88,7 +88,6 @@ export default function ReturnsTable({ returns }: ReturnTableProps) {
       }
     });
     return Array.from(locators);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [paginatedGroups, statusOverrides]);
 
   useEffect(() => {

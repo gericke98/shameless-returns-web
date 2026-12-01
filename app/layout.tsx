@@ -6,6 +6,7 @@ import { Providers } from "@/components/providers";
 import { ClientErrorReporter } from "@/components/clientErrorReporter";
 import { siteConfig } from "@/lib/config";
 import { LOCALE_COOKIE, readLocale } from "@/lib/i18n";
+import { LocaleProvider } from "@/lib/i18n/context";
 
 export const metadata: Metadata = {
   title: `${siteConfig.name} | ${siteConfig.description}`,
@@ -32,7 +33,12 @@ export default async function RootLayout(
           not a webfont — see tailwind.config.ts. */}
       <body>
         <Providers>
-          <main>{children}</main>
+          {/* Above every route's error boundary, so app/error.tsx speaks the
+              customer's language. Pages that read the locale themselves still
+              resolve the same cookie the same way. */}
+          <LocaleProvider locale={locale}>
+            <main>{children}</main>
+          </LocaleProvider>
           <Toaster />
         </Providers>
         <ClientErrorReporter />

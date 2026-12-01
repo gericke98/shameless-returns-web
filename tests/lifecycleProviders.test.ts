@@ -189,13 +189,15 @@ describe("shopify_return", () => {
     ]);
   });
 
-  it("prepare: a SELF return declares no fee; a paid line Shopify no longer has is an Error before any claim", async () => {
+  it("prepare: a SELF return declares no fee; a paid line Shopify no longer has is a PERMANENT refusal (FatalError) before any claim", async () => {
     await seed("SELF");
     expect((await shopifyReturnEffect(scope).prepare()).input.returnShippingFee.amount.amount).toBe("0.00");
     refundable.fn.mockResolvedValue(new Map([[FLI1, 2]]));
     const thrown = await shopifyReturnEffect(scope).prepare().catch((e) => e);
     expect(thrown).toBeInstanceOf(Error);
-    expect(FatalError.is(thrown)).toBe(false);
+    // Permanent: retrying cannot bring the line back, and a retried Error would fail
+    // the run and make recovery restart it every 15 minutes (T7 plan, Codex C5).
+    expect(FatalError.is(thrown)).toBe(true);
     expect(thrown.message).toMatch(/no longer has/);
   });
 

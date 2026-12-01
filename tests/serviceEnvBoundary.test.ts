@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { readdirSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { extname, join, relative, resolve } from "node:path";
 import ts from "typescript";
 
@@ -36,18 +37,28 @@ const SERVICE_KEYS = new Set([
   "STRIPE_WEBHOOK_SECRET",
 ]);
 
-const SKIP_DIRS = new Set(["node_modules", ".next", ".git", ".vercel", ".superpowers", "scripts", "tests", "docs", "drizzle", "public"]);
+// Paths whose reads are allowed by policy (tooling, tests, docs, SQL, static files).
+const EXCLUDED_ROOTS = new Set(["scripts", "tests", "docs", "drizzle", "public", ".superpowers"]);
 const EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 
-function sourceFiles(dir: string, out: string[] = []): string[] {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.isDirectory()) {
-      if (!SKIP_DIRS.has(entry.name)) sourceFiles(join(dir, entry.name), out);
-    } else if (EXTENSIONS.has(extname(entry.name)) && !entry.name.endsWith(".d.ts")) {
-      out.push(join(dir, entry.name));
-    }
-  }
-  return out;
+/**
+ * The app's source files as GIT sees the repo: tracked, plus new files not yet
+ * added, minus everything .gitignore excludes (build output, node_modules,
+ * agent worktrees). A filesystem walk with a skip list breaks on any directory
+ * nobody listed.
+ */
+function sourceFiles(root: string): string[] {
+  const listed = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  return listed
+    .split("\0")
+    .filter((path) => path && !EXCLUDED_ROOTS.has(path.split("/")[0]))
+    .filter((path) => EXTENSIONS.has(extname(path)) && !path.endsWith(".d.ts"))
+    .map((path) => join(root, path))
+    .filter((path) => existsSync(path)); // a tracked file deleted in the working tree
 }
 
 const isProcessEnv = (node: ts.Node): boolean =>

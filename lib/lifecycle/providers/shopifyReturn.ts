@@ -176,13 +176,13 @@ export function shopifyReturnEffect(scope: LifecycleScope): ProviderEffect<Shopi
         throw new FatalError(`submission ${submissionId} is ${sub.state}: only the lifecycle confirms, and only while processing`);
       }
       const agreed = await agreedLines();
-      if (agreed.length === 0) throw new Error(`submission ${submissionId} has no lines`);
+      if (agreed.length === 0) throw new FatalError(`submission ${submissionId} has no lines`);
 
       // The leg declared to Shopify is the one agreed at checkout: zero for a
       // self-booked return, which pays its own courier.
       const returnFeeEuros = sub.return_method === "SELF" ? 0 : centsToEuros(Number(sub.return_leg_cents));
       const totalOrder = await getOrderTotal(orderId);
-      if (!totalOrder) throw new Error(`Shopify has no order ${orderId}`);
+      if (!totalOrder) throw new FatalError(`Shopify has no order ${orderId}`);
 
       // The fulfillment line items are the ones agreed at checkout; only how
       // many of each Shopify will still take back is read live.
@@ -194,7 +194,7 @@ export function shopifyReturnEffect(scope: LifecycleScope): ProviderEffect<Shopi
         if (!fulfillmentLineItemId || !refundable.has(fulfillmentLineItemId)) {
           // A paid line cannot quietly drop out of its return. Thrown before
           // anything is claimed: nothing has been sent.
-          throw new Error(
+          throw new FatalError(
             `Order ${orderId}: row ${l.productsorder_id} was agreed with fulfillment line item ` +
               `${fulfillmentLineItemId ?? "(none)"}, which Shopify no longer has`
           );
@@ -219,7 +219,7 @@ export function shopifyReturnEffect(scope: LifecycleScope): ProviderEffect<Shopi
         presentment: presentmentRateFromOrder(totalOrder.total_price_set),
       });
       if (input.returnLineItems.length === 0) {
-        throw new Error(`Order ${orderId}: every agreed line is already refunded in Shopify — nothing to return`);
+        throw new FatalError(`Order ${orderId}: every agreed line is already refunded in Shopify — nothing to return`);
       }
       return {
         input,

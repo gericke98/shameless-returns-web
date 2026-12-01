@@ -1,6 +1,7 @@
 // F4-0 runtime spike (plan rev 5, D1). Throwaway: proves Workflow 5.8.1 runs on
 // Next 14.2.4 — a step, a durable sleep, a hook with a deterministic token, and
 // a FatalError — before any F4 code depends on it. Never merged to main.
+// (redeploy marker for run C: resume across deployments)
 import { createHook, FatalError, sleep } from "workflow";
 
 type Resume = { fail: boolean; note: string };

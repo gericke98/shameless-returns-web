@@ -20,7 +20,7 @@ import { returnOutcome } from "@/lib/returnOutcome";
 export const dynamic = "force-dynamic";
 
 export default async function SuccessPage() {
-  const locale = readLocale(cookies().get(LOCALE_COOKIE)?.value);
+  const locale = readLocale((await cookies()).get(LOCALE_COOKIE)?.value);
   const t = dictionaries[locale];
 
   const orderId = await currentOrderId();

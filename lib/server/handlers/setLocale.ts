@@ -18,7 +18,7 @@ export async function setLocaleHandler(
   _ctx: PublicContext,
   input: z.infer<typeof setLocaleInput>
 ): Promise<HandlerResult<{}, never>> {
-  cookies().set(LOCALE_COOKIE, input.locale, {
+  (await cookies()).set(LOCALE_COOKIE, input.locale, {
     path: "/",
     maxAge: 60 * 60 * 24 * 365,
     sameSite: "lax",

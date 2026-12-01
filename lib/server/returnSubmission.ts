@@ -53,7 +53,7 @@ export async function createReturnShipment(id: VerifiedOrderId, method: ReturnMe
  */
 export async function persistOrderLocale(id: VerifiedOrderId) {
   try {
-    const locale = readLocale(cookies().get(LOCALE_COOKIE)?.value);
+    const locale = readLocale((await cookies()).get(LOCALE_COOKIE)?.value);
     await writeDb(id).update(orders).set({ locale }).where(eq(orders.id, id));
   } catch (error) {
     console.error(`Failed to persist locale for order ${id}:`, error);

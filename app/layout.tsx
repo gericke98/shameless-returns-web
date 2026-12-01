@@ -12,17 +12,19 @@ export const metadata: Metadata = {
   description: `${siteConfig.name} | ${siteConfig.description}`,
 };
 
-export default function RootLayout({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
+export default async function RootLayout(
+  {
+    children,
+  }: {
+    children: React.ReactNode;
+  }
+) {
   // The portal is Spanish by default and switchable to English, so `lang` has
   // to follow the same cookie the pages read rather than being hardcoded.
   // `readLocale` falls back to "es" for an absent or junk cookie.
   //
   // The admin pages are English whatever this says — see components/htmlLang.tsx.
-  const locale = readLocale(cookies().get(LOCALE_COOKIE)?.value);
+  const locale = readLocale((await cookies()).get(LOCALE_COOKIE)?.value);
 
   return (
     <html lang={locale}>

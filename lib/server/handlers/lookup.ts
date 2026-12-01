@@ -53,10 +53,11 @@ export async function lookupOrderHandler(
   const email = input.email;
 
   const now = Date.now();
+  const requestHeaders = await headers();
   const ip = clientIpFrom({
-    "x-real-ip": headers().get("x-real-ip"),
-    "x-vercel-forwarded-for": headers().get("x-vercel-forwarded-for"),
-    "x-forwarded-for": headers().get("x-forwarded-for"),
+    "x-real-ip": requestHeaders.get("x-real-ip"),
+    "x-vercel-forwarded-for": requestHeaders.get("x-vercel-forwarded-for"),
+    "x-forwarded-for": requestHeaders.get("x-forwarded-for"),
   });
 
   if (ip && exceedsLookupLimit(await countRecentFailures(ip, now))) {

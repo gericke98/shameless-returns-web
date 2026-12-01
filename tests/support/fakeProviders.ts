@@ -1,0 +1,230 @@
+// The four providers the return lifecycle talks to — Shopify (fetch), Amphora
+// (axios.request), Correos and Postmark (axios.post) — as in-process fakes at
+// the TRANSPORT, for Workflow integration tests: under @workflow/vitest the
+// steps run from a generated bundle in which project-local modules cannot be
+// mocked, so the fakes sit where the bundle leaves the process (global fetch,
+// the axios package). Every request is recorded, so a test counts sends.
+//
+// Shopify answers are projected through `answerQuery` (tests/support/
+// shopifyFake.ts): a reader that forgets to select a field gets it missing,
+// as in production.
+import { answerQuery } from "./shopifyFake";
+
+export type Sent = { provider: "shopify" | "amphora" | "correos" | "postmark"; op: string; body: any };
+
+export type ProviderBehaviour = {
+  /** A customer return REQUESTED in Shopify holds the order's lines (plan §G call 1). */
+  shopifyRequested?: boolean;
+  /** Correos registers the parcel; `pdf: false` = no <Fichero> in the answer (B10). */
+  correos?: { pdf: boolean };
+  /** Postmark refuses (ErrorCode) instead of accepting. */
+  postmarkRefuses?: boolean;
+  /** Postmark answers this HTTP status with no readable outcome (a 5xx: ambiguous). */
+  postmarkStatus?: number;
+  /** Amphora answers the create POST with this HTTP status (default 200). */
+  amphoraCreateStatus?: number;
+  /** Amphora answers the approve PATCH with this HTTP status (default 200). */
+  amphoraApproveStatus?: number;
+  /** Shopify resolves no SKU for any variant. */
+  noSkus?: boolean;
+  /** Shopify no longer has the order's fulfillment line items (`nodes: [null, …]`). */
+  shopifyLinesGone?: boolean;
+};
+
+/**
+ * `... on Type { a b }` → `a b`: an inline fragment's fields, merged into the
+ * enclosing selection (each fixture node is of the one type its query asks
+ * for). `answerQuery` reads plain selection sets only.
+ */
+export function flattenInlineFragments(query: string): string {
+  let text = query;
+  for (;;) {
+    const at = text.search(/\.\.\.\s*on\s+\w+\s*\{/);
+    if (at < 0) return text;
+    const open = text.indexOf("{", at);
+    let depth = 0;
+    let close = open;
+    for (; close < text.length; close++) {
+      if (text[close] === "{") depth++;
+      if (text[close] === "}" && --depth === 0) break;
+    }
+    text = `${text.slice(0, at)} ${text.slice(open + 1, close)} ${text.slice(close + 1)}`;
+  }
+}
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+export function fakeProviders() {
+  const sent: Sent[] = [];
+  const behaviour: ProviderBehaviour = {};
+  const amphoraReturns = new Map<string, any>();
+  let nextReturn = 1;
+  let nextMessage = 1;
+
+  const shopifyRoot = (query: string, variables: any): Record<string, unknown> => {
+    if (query.includes("RefundableByFulfillmentLineItem")) {
+      return {
+        nodes: (variables.ids as string[]).map((id) =>
+          behaviour.shopifyLinesGone ? null : { id, lineItem: { id: `${id}/li`, refundableQuantity: 1 } }
+        ),
+      };
+    }
+    if (query.includes("OrderReturns")) {
+      const nodes = behaviour.shopifyRequested
+        ? [
+            {
+              id: "gid://shopify/Return/77",
+              status: "REQUESTED",
+              returnLineItems: {
+                pageInfo: { hasNextPage: false },
+                nodes: [{ fulfillmentLineItem: { id: "gid://shopify/FulfillmentLineItem/1" } }],
+              },
+            },
+          ]
+        : [];
+      return { order: { returns: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } };
+    }
+    if (query.includes("returnCreate")) {
+      const input = variables.input;
+      return {
+        returnCreate: {
+          return: {
+            id: "gid://shopify/Return/1",
+            name: "#R1",
+            returnLineItems: {
+              nodes: input.returnLineItems.map((l: any, i: number) => ({
+                id: `gid://shopify/ReturnLineItem/${i + 1}`,
+                fulfillmentLineItem: { id: l.fulfillmentLineItemId },
+              })),
+            },
+            exchangeLineItems: { nodes: [] },
+            order: {
+              transactions: [
+                {
+                  id: "gid://shopify/OrderTransaction/1",
+                  kind: "SALE",
+                  status: "SUCCESS",
+                  amountSet: { shopMoney: { amount: "80.00", currencyCode: "EUR" } },
+                },
+              ],
+            },
+          },
+          userErrors: [],
+        },
+      };
+    }
+    if (query.includes("getVariantSkus")) {
+      return {
+        nodes: (variables.ids as string[]).map((id) => (behaviour.noSkus ? { id, sku: null } : { id, sku: `SKU-${id.split("/").pop()}` })),
+      };
+    }
+    throw new Error(`fake Shopify: unexpected query ${query.slice(0, 80)}`);
+  };
+
+  const fetch = async (url: unknown, init?: { body?: string }) => {
+    const href = String(url);
+    const order = href.match(/\/orders\/(\d+)\.json$/);
+    if (order) {
+      sent.push({ provider: "shopify", op: "order", body: order[1] });
+      const money = { amount: "80.00", currency_code: "EUR" };
+      return json({ order: { id: Number(order[1]), total_price_set: { shop_money: money, presentment_money: money } } });
+    }
+    if (href.endsWith("/graphql.json")) {
+      const { query, variables } = JSON.parse(String(init?.body ?? "{}"));
+      const op = String(query).match(/(?:query|mutation)\s+(\w+)/)?.[1] ?? "?";
+      sent.push({ provider: "shopify", op, body: variables });
+      return json({ data: answerQuery(flattenInlineFragments(query), shopifyRoot(query, variables)) });
+    }
+    throw new Error(`fake fetch: unexpected ${href}`);
+  };
+
+  /** axios.post: Correos SOAP and Postmark. */
+  const post = async (url: string, body: any) => {
+    if (url.includes("postmark")) {
+      sent.push({ provider: "postmark", op: String(body?.Tag ?? "email"), body });
+      if (behaviour.postmarkStatus) return { status: behaviour.postmarkStatus, data: "upstream error" };
+      if (behaviour.postmarkRefuses) return { status: 422, data: { ErrorCode: 300, Message: "Invalid 'To'" } };
+      return { status: 200, data: { ErrorCode: 0, MessageID: `pm-${nextMessage++}` } };
+    }
+    if (url.toLowerCase().includes("correos")) {
+      sent.push({ provider: "correos", op: "PreRegistro", body });
+      const fichero = (behaviour.correos?.pdf ?? true) ? "<Fichero>JVBERi0xLjQ=</Fichero>" : "";
+      return {
+        status: 200,
+        data: `<soapenv:Envelope><soapenv:Body><RespuestaPreregistroEnvio><Resultado>0</Resultado><Bulto><CodEnvio>PQ7700001</CodEnvio>${fichero}</Bulto></RespuestaPreregistroEnvio></soapenv:Body></soapenv:Envelope>`,
+      };
+    }
+    throw new Error(`fake axios.post: unexpected ${url}`);
+  };
+
+  /** axios.request: the Amphora Company API. */
+  const request = async (config: { method: string; url: string; params?: any; data?: any }) => {
+    const path = new URL(config.url).pathname;
+    if (config.method === "POST" && path.endsWith("/returns")) {
+      sent.push({ provider: "amphora", op: "create", body: config.data });
+      if (behaviour.amphoraCreateStatus && behaviour.amphoraCreateStatus !== 200) {
+        throw Object.assign(new Error(`Request failed with status code ${behaviour.amphoraCreateStatus}`), {
+          isAxiosError: true,
+          response: { status: behaviour.amphoraCreateStatus, data: { detail: "Invalid properties" } },
+        });
+      }
+      const id = `RET ${nextReturn++}`;
+      const auto = config.data?.auto_approve === true;
+      const ret = {
+        id,
+        external_id: config.data?.return_order?.external_id ?? null,
+        name: config.data?.return_order?.name ?? null,
+        internal_status: auto ? "APROVED" : "PENDING",
+        carrier: auto ? "UPS" : null,
+        carrier_number: auto ? "1Z999" : null,
+        carrier_url: auto ? "https://ups.example/1Z999" : null,
+      };
+      amphoraReturns.set(id, ret);
+      return { data: { return_order: ret } };
+    }
+    const approve = path.match(/\/returns\/([^/]+)\/approve$/);
+    if (config.method === "PATCH" && approve) {
+      const id = decodeURIComponent(approve[1]);
+      sent.push({ provider: "amphora", op: "approve", body: { id, ...config.data } });
+      const status = behaviour.amphoraApproveStatus ?? 200;
+      if (status !== 200) {
+        throw Object.assign(new Error(`Request failed with status code ${status}`), {
+          isAxiosError: true,
+          response: { status, data: { detail: "not approvable" } },
+        });
+      }
+      const ret = { ...amphoraReturns.get(id), id, internal_status: "APROVED", ...config.data?.carrier_data };
+      amphoraReturns.set(id, ret);
+      return { data: { return_order: ret } };
+    }
+    if (config.method === "GET" && path.endsWith("/returns")) {
+      sent.push({ provider: "amphora", op: "list", body: config.params });
+      const ids = String(config.params?.ids ?? "").split(",").filter(Boolean);
+      const name = config.params?.order_names;
+      const return_orders = [...amphoraReturns.values()].filter(
+        (r) => (ids.length === 0 || ids.includes(r.id)) && (name === undefined || r.name === name)
+      );
+      return { data: { return_orders, next_url: null } };
+    }
+    throw new Error(`fake axios.request: unexpected ${config.method} ${config.url}`);
+  };
+
+  const count = (provider: Sent["provider"], op?: string) =>
+    sent.filter((s) => s.provider === provider && (op === undefined || s.op === op)).length;
+
+  return {
+    sent,
+    behaviour,
+    amphoraReturns,
+    fetch,
+    post,
+    request,
+    count,
+    reset() {
+      sent.length = 0;
+      amphoraReturns.clear();
+      for (const k of Object.keys(behaviour)) delete (behaviour as any)[k];
+    },
+  };
+}

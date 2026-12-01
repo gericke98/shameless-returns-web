@@ -44,3 +44,7 @@ next-env.d.ts
 # Playwright MCP scratch output
 .playwright-mcp/
 /.swc
+
+# @workflow/vitest: generated bundle and the local world's data (tests)
+/.workflow-vitest/
+/.workflow-data/

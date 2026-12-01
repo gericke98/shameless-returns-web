@@ -373,3 +373,9 @@ Rev 5 adds no new mechanism; it re-bases rev 4 on the code that will ship and re
 - **D4 — approve rev 4 as the spec** (R1–R7 with Codex's "A" options, §G calls 1–4) plus D1–D3. After approval the
   build runs F4-0 → F4-1 … F4-4 as in §F, each stage with its own suite and one Codex code review; nothing deploys
   until the single cutover (§E).
+
+## Santi's decisions on rev 5 (2026-12-01)
+
+D1 **A** (F4-0 runtime spike first; F3 goes first only if Next 14 fails). D2 **A** (vitest ≥ 3.1 in F4-0).
+D3 **A** (not-configured → `FatalError` before dispatch, effect stays `undispatched` + `last_error` + alert).
+D4 **approved**: rev 4 + rev 5 is the F4 spec. Build starts with F4-0.

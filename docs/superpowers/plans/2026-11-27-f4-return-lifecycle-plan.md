@@ -469,3 +469,16 @@ Done: T1 `4fb86bd`, T2 `17a4f5d`, T3 `036fbcf`+`16a2d90`, T4 `f4da544`, T5 `0445
   receipt sweep likely miss records past page one; the paginated helper exists, but switching auto-approve is money
   tier, so it is a decision, not a drive-by. (b) An unresolved SKU is dropped from the Amphora items as today;
   recommend refusing (FatalError + alert) instead. (c) iad1 vs fra1 function region (F4-0).
+
+### F4-1 T6 finding (2026-12-01) — corrects the F4-0 conclusion
+
+T6 committed on `feat/f4-1-lifecycle`. `next build` FAILS once a **server action** (`actions/return.ts` → submit
+handler) imports `workflow/api`: `@workflow/core/dist/runtime/world.js` — "Cannot get final name for export 'z' of
+@workflow/world-local/node_modules/zod/v4". A **route handler** importing it builds (the webhook alone builds; the F4-0
+spike was a route). Externalising `@workflow/world-local` only moves the error to `world-vercel`; Next 14 ignores
+`serverExternalPackages` that `withWorkflow` sets. So "Workflow runs on Next 14" (F4-0) holds for routes only.
+Decision for Santi: (A) F3 (Next 16) before F4 ships — the plan's own D1 fallback; or (B) externalise both world
+packages under Next 14's key — works against Workflow's bundling, judged PATCH.
+Also from T6: nothing writes `orders.return_method`/`return_submitted_at` on submit any more; their readers (cancel
+eligibility, amphora-sync, amphora webhook, SELF nudges/sweep, self-tracking review + panel, legacy terms,
+claimForCancellation, activeSelfSubmission, db/queries SELF lists) are CUTOVER GATES for F4-2/F4-3.

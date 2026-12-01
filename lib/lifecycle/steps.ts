@@ -8,7 +8,16 @@ import { readQuery, writeDb } from "@/db/drizzle";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import { mayBeConfirmed } from "@/lib/submissionStates";
-import { ensureEffect, runEffect, type EffectResult, type EffectSpec, type LifecycleScope } from "./effects";
+import {
+  applyResolution,
+  ensureEffect,
+  resolutionsToApply,
+  runEffect,
+  type EffectRef,
+  type EffectResult,
+  type EffectSpec,
+  type LifecycleScope,
+} from "./effects";
 import { SELF_ALERT_AFTER_DAYS, SELF_REMINDER_AFTER_DAYS, type LaneMethod, type PlannedEffect } from "./lanes";
 import { labelOnFile } from "./preconditions";
 import { amphoraApproveEffect } from "./providers/amphoraApprove";
@@ -68,9 +77,28 @@ export async function runPlanned(
   shipmentId: string,
   effect: PlannedEffect
 ): Promise<EffectResult> {
+  return runEffect(specOf(scopeOf(job, input), { shipmentId, kind: effect.kind, commandKey: effect.commandKey }));
+}
+
+/** The engine spec of one effect: its kind's provider, its ref, the run's scope. */
+function specOf(scope: LifecycleScope, ref: EffectRef): EffectSpec<unknown> {
+  const provider = providerFor(scope, ref.shipmentId, ref) as Omit<EffectSpec<unknown>, "ref" | "scope">;
+  return { ...provider, ref, scope };
+}
+
+/**
+ * §1c + N3, Codex #2: apply EVERY operator confirmation of this shipment that
+ * is not applied yet — by effect identity, before the run walks its plan — so
+ * none depends on the run reaching that effect (a reminder resolved after a
+ * verified tracking number is never reached again). Returns how many.
+ */
+export async function applyResolutions(job: VerifiedOrderId, input: LifecycleInput, shipmentId: string): Promise<number> {
   const scope = scopeOf(job, input);
-  const provider = providerFor(scope, shipmentId, effect) as Omit<EffectSpec<unknown>, "ref" | "scope">;
-  return runEffect({ ...provider, ref: { shipmentId, kind: effect.kind, commandKey: effect.commandKey }, scope });
+  let applied = 0;
+  for (const ref of await resolutionsToApply(scope, shipmentId)) {
+    if (await applyResolution(specOf(scope, ref))) applied += 1;
+  }
+  return applied;
 }
 
 /** Whether Correos gave us this shipment's label PDF (the same rule recovery reads). */

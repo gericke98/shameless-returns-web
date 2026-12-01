@@ -452,7 +452,7 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
   // §1c + N3: an operator's confirmation is applied once — domain writes or
   // none — and recorded; never by plan position, never skipped for a kind
   // without `onConfirmed`.
-  if (row.state === "resolved" && row.resolution === "confirmed" && row.applied_at === null) return adoptResolved(spec, row);
+  if (awaitsApplication(row)) return adoptResolved(spec, row);
 
   const settled = resultOf(row);
   if (settled) return settled;
@@ -521,6 +521,36 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
       return { status: "unknown", effectId: row.id };
     }
   }
+}
+
+/** The effect is an operator's confirmation whose domain writes have not been applied (§1c). */
+const awaitsApplication = (row: EffectRow) => row.state === "resolved" && row.resolution === "confirmed" && row.applied_at === null;
+
+/**
+ * Apply ONE operator confirmation, by the effect's identity — whether or not
+ * the run would reach that effect (Codex #2: a SELF reminder resolved after a
+ * verified tracking number is never sent again, so "when the plan gets there"
+ * never comes). The same path `runEffect` takes (`adoptResolved` + the kind's
+ * provider spec); never a dispatch. False if the effect does not await it.
+ */
+export async function applyResolution<Req>(spec: EffectSpec<Req>): Promise<boolean> {
+  const row = await loadEffect(spec.scope, spec.ref);
+  if (!row || !awaitsApplication(row)) return false;
+  await adoptResolved(spec, row);
+  return true;
+}
+
+/** The refs of a shipment's effects awaiting application, in a stable order. */
+export async function resolutionsToApply(scope: LifecycleScope, shipmentId: string): Promise<EffectRef[]> {
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT e.kind, e.command_key FROM shipment_effects e
+        JOIN return_shipments sh ON sh.id = e.shipment_id
+       WHERE e.shipment_id = ${shipmentId} AND sh.submission_id = ${scope.submissionId} AND sh.order_id = ${scope.orderId}
+         AND e.state = 'resolved' AND e.resolution = 'confirmed' AND e.applied_at IS NULL
+       ORDER BY e.seq NULLS LAST, e.created_at, e.id`)
+  );
+  return rows.map((r) => ({ shipmentId, kind: r.kind as EffectKind, commandKey: String(r.command_key) }));
 }
 
 /**

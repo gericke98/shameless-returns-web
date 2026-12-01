@@ -34,6 +34,9 @@ export async function returnLifecycle(input: LifecycleInput): Promise<LifecycleO
   const hook = createHook<TrackingWake>({ token: lifecycleToken(input.submissionId, input.generation) });
 
   const plan = await loadPlan(input);
+  // Every operator confirmation is applied first, by effect identity — never
+  // only when the walk below happens to reach that effect (§1c, Codex #2).
+  await applyResolutions(input, plan.shipmentId);
 
   for (const effect of plan.effects) {
     // A CORREOS label email needs the label: Correos may register a parcel and
@@ -125,6 +128,12 @@ async function loadPlan(input: LifecycleInput): Promise<LifecyclePlan> {
   "use step";
   const { steps, job } = await lifecycle(input);
   return steps.loadPlan(job, input);
+}
+
+async function applyResolutions(input: LifecycleInput, shipmentId: string): Promise<number> {
+  "use step";
+  const { steps, job } = await lifecycle(input);
+  return steps.applyResolutions(job, input, shipmentId);
 }
 
 async function runPlanned(input: LifecycleInput, shipmentId: string, effect: PlannedEffect): Promise<EffectResult> {

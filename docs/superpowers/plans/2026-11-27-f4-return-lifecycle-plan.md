@@ -399,3 +399,49 @@ Branch `feat/f4-0-runtime` (`ce6aaee` vitest, `89db17b` spike, throwaway — nev
   query crosses the Atlantic. Workflow inherits this; it is a separate decision for Santi.
 
 Next: F4-1 on a build branch off `main` with `ce6aaee` + the `workflow` install and config (no spike files).
+
+## F4-1 build breakdown (2026-12-01) — from rev 4+5 and a mechanical inventory of `main` @ `f9e606e`
+
+Foundations rules 1–2 apply verbatim (top of file); every task prompt repeats them and asks FOUNDATION vs PATCH.
+Branch `feat/f4-1-lifecycle` (`41d6065` vitest, `a4caeb9` workflow + `withWorkflow`). Build stage only — no deploy.
+
+**Inventory facts that shape the build** (file:line on `f9e606e`):
+- Shopify `returnCreate` happens in `confirmSubmission` (`submissionConfirmation.ts:208`) before any lane; its DB
+  write is a separate statement (`submissionScope.ts:265`), so a crash between them leaves a live return nobody
+  recorded. No provider idempotency key exists for returnCreate or Correos `PreRegistro` (`shipping.ts:230`).
+- AMPHORA intl books with `auto_approve: true` in the create (`amphoraReturn.ts:160-168`) — one call.
+  CORREOS domestic pre-registers on Amphora as create + `PATCH approve` (`amphoraReturn.ts:368,378`), errors swallowed.
+  SELF creates a PENDING Amphora ticket and discards its id (`selfBookedReturn.ts:95-103`).
+- Postmark is called by three copies of an axios sender (`shipping.ts:267`, `amphoraReturn.ts:34`,
+  `selfReturnEmails.ts:25`); none stores the MessageID or sends Metadata.
+- Amphora read-back is unpaginated (`amphora.ts:178-185`).
+- Stripe redelivery after a mid-run crash is a no-op (`webhooks/stripe/route.ts:269-271`): nothing recovers the return.
+- 0 duplicate `(order_id, line_item)` in prod `productsorder` (checked 2026-12-01) → the UNIQUE is safe.
+
+**Decisions made in this breakdown** (follow from the spec; none adds a mechanism):
+- B1 Effects per lane. CORREOS: `shopify_return` → `correos_label` → `notify:label` → `amphora_create` →
+  `amphora_approve` (domestic pre-registration, now recorded and alerted, not swallowed).
+  AMPHORA: `shopify_return` → `amphora_create` (with `auto_approve`, Amphora's own primitive — one effect) →
+  `notify:collection`. SELF: `shopify_return` → `amphora_create` (PENDING, id stored) → `notify:instructions` →
+  hook → `amphora_approve` (keyed by tracking attempt) → `notify:tracking-confirmed` (R4).
+- B2 `processing` replaces today's `accepted` at the two accept writers; `accepted` (+ `accepted_at`) is written only by
+  the `shopify_return` effect's outcome statement, together with `recordConfirmation`. `processing_at` added.
+- B3 OWN for `processing`/`failed` is by `submission_lines.productsorder_id` (no return line item exists yet);
+  for `accepted` it stays by `return_line_item_id` (`rowNotHeldBySettlement`). Both live in `lib/submissionStates.ts`.
+- B4 One Postmark sender `lib/server/postmark.ts` (returns MessageID, sends `Metadata.submission_id`/`effect_id`);
+  per R3 a lost response is still `unknown` — the metadata is for the human resolving it.
+- B5 Lifecycle recovery runs as the first phase of `settlement-recovery` (keeps the cutover drain list at 6 crons).
+- B6 Proofs split by layer (Santi, 2026-12-01): the once-only invariant on the effect functions (PGlite + pg16 race);
+  the workflow body for order/branching; `@workflow/vitest` with in-memory steps for runtime semantics (token
+  dedupe, new run after end, hook resume, FatalError no retry); the real kill-and-resume E2E on the isolated preview.
+- Out of F4-1 (later stages, single deploy): `/success`, command id, Stripe idempotency key, tracking submit,
+  cancellation, dashboard (F4-2); matcher/sync/webhook on stored ids (F4-3); history + cutover (F4-4).
+  Between stages the branch is not deployable — by design.
+
+**Tasks** (sequential, each green on the single-fork suite, committed):
+T1 migration 0017 + `db/schema.ts` + harness list + migration test. T2 `lib/submissionStates.ts`, every reader
+moved, guard test over SQL and TS comparisons. T3 effect engine `lib/lifecycle/effects.ts` (claim, dispatch, outcome,
+reconcile→unknown, not-configured, alerts) + `scripts/resolve-effect.ts`. T4 provider effects split out of the lanes
+(+ pagination fix, + `postmark.ts`). T5 `workflows/returnLifecycle.ts` + run identity/generations (`ensureRun`, CAS).
+T6 intent at the free submit and the webhook; inline confirm/book/revert and `persistReturnMethod` removed.
+T7 recovery phase. T8 integration tests, full suite, whole-branch Codex code review.

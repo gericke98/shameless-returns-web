@@ -14,6 +14,7 @@
 import "dotenv/config";
 import { userInfo } from "node:os";
 import { parseArgs } from "node:util";
+import { describeError, describeErrorWithStack } from "@/lib/describeError";
 
 async function main() {
   const { values } = parseArgs({
@@ -37,7 +38,7 @@ async function main() {
         session: { id: s.id, payment_status: s.payment_status ?? null, amount_total: s.amount_total ?? null, metadata: (s.metadata ?? null) as any },
       };
     } catch (e: any) {
-      return e?.statusCode === 404 ? { ok: true as const, session: null } : { ok: false as const, error: String(e?.message ?? e) };
+      return e?.statusCode === 404 ? { ok: true as const, session: null } : { ok: false as const, error: describeError(e) };
     }
   };
   // Its write capability, minted here (F1 spec §11, G2): the operator running it.
@@ -68,6 +69,6 @@ async function main() {
 main()
   .then(() => process.exit(process.exitCode ?? 0))
   .catch((e) => {
-    console.error(e);
+    console.error(describeErrorWithStack(e));
     process.exit(1);
   });

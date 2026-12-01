@@ -18,7 +18,15 @@ let env: Awaited<ReturnType<typeof startPg16>> | undefined;
 const seen: Array<{ queries: Array<{ text: string; params: unknown[] }>; opts: any }> = [];
 
 vi.mock("@neondatabase/serverless", () => {
-  const sqlFn: any = (text: string, params: unknown[]) => ({ text, params });
+  // @neondatabase/serverless >= 1.0: `sql` is a template tag only (calling it
+  // with a string throws); `sql.query(text, params)` is the parameterised form.
+  const sqlFn: any = (strings: unknown) => {
+    if (!Array.isArray(strings) || !("raw" in strings)) {
+      throw new Error("This function can now be called only as a tagged-template function");
+    }
+    throw new Error("the stand-in only models sql.query");
+  };
+  sqlFn.query = (text: string, params: unknown[]) => ({ text, params });
   sqlFn.transaction = async (queries: Array<{ text: string; params: unknown[] }>, opts: any) => {
     seen.push({ queries, opts });
     if (!env) return queries.map(() => ({ rows: [{ submission_id: "s1" }] }));

@@ -21,14 +21,12 @@ import { activeSelfSubmission, claimTracking } from "@/lib/server/submissionScop
 // Transport bounds only, deliberately above the domain limits
 // (MAX_TRACKING_NUMBER_LENGTH 64, MAX_TRACKING_URL_LENGTH 512): an over-long
 // value is the domain's `too-long` / `invalid-url`, which the portal words.
-export const submitTrackingInput = z
-  .object({
-    expectedOrderId: z.string(),
-    carrierCode: z.string().max(64),
-    trackingNumber: z.string().max(1000),
-    trackingUrl: z.string().max(4000).optional(),
-  })
-  .strict();
+export const submitTrackingInput = z.strictObject({
+  expectedOrderId: z.string(),
+  carrierCode: z.string().max(64),
+  trackingNumber: z.string().max(1000),
+  trackingUrl: z.string().max(4000).optional(),
+});
 
 export type TrackingRefusal =
   | "unknown-carrier"

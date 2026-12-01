@@ -31,6 +31,7 @@
 import "dotenv/config";
 import { parseArgs } from "node:util";
 import { userInfo } from "node:os";
+import { describeErrorWithStack } from "@/lib/describeError";
 
 async function main() {
   const { values } = parseArgs({
@@ -78,4 +79,4 @@ async function main() {
   console.log(`\n${outcome.written ? "" : "DRY: "}${outcome.summary}${outcome.written ? "." : ". Pass --write."}`);
 }
 
-main().then(() => process.exit(process.exitCode ?? 0)).catch((e) => { console.error(e); process.exit(1); });
+main().then(() => process.exit(process.exitCode ?? 0)).catch((e) => { console.error(describeErrorWithStack(e)); process.exit(1); });

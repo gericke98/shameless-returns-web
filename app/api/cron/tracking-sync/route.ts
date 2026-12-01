@@ -14,6 +14,7 @@ import { readLocale } from "@/lib/i18n";
 import { alertOps } from "@/lib/server/opsAlert";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { postmarkEnv, ServiceNotConfigured } from "@/lib/server/serviceEnv";
+import { describeError } from "@/lib/describeError";
 
 /**
  * Tell customers where their return has got to.
@@ -70,7 +71,7 @@ async function sendEmail(payload: Record<string, unknown>): Promise<number> {
     });
     return res.status;
   } catch (error: any) {
-    console.error("[tracking-sync] email error:", error?.response?.data || error?.message || error);
+    console.error("[tracking-sync] email error:", describeError(error));
     return 500;
   }
 }
@@ -270,7 +271,7 @@ export async function GET(req: Request) {
       // One parcel must not stop the sweep — the rest are still owed their news.
       console.error(
         `[tracking-sync] ${order.orderNumber} failed:`,
-        error?.message || error
+        describeError(error)
       );
     }
   }

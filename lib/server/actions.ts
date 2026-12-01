@@ -8,7 +8,7 @@ import "server-only";
 //   export const X = customerAction("X", schema, importedHandler)
 //
 // and the factory, not the handler, reads the credential, validates the input
-// against a `.strict()` zod schema, mints the verified identity and turns an
+// against a strict zod object (`z.strictObject`), mints the verified identity and turns an
 // unexpected throw into a closed `failed` refusal plus a durable ops alert.
 // The handler is an IMPORTED function: an inline one in the action file would
 // be compiled by Next 14.2.4 into a second, unwrapped `$$ACTION_n` endpoint
@@ -25,6 +25,7 @@ import type { ActionResult, HandlerResult } from "@/lib/actionResult";
 import { adminTarget, fromSession, type AdminTarget, type VerifiedOrderId } from "./identity";
 import { orderScope, type OrderScope } from "./orderScope";
 import { enqueueOpsAlert } from "./opsAlertOutbox";
+import { describeError, describeErrorWithStack } from "@/lib/describeError";
 
 export type CustomerContext = { orderId: VerifiedOrderId; order: OrderScope };
 /**
@@ -39,7 +40,7 @@ export type AdminContext = {
 };
 export type PublicContext = Record<string, never>;
 
-type CustomerSchema = z.ZodType<{ expectedOrderId: string } & Record<string, unknown>, z.ZodTypeDef, unknown>;
+type CustomerSchema = z.ZodType<{ expectedOrderId: string } & Record<string, unknown>, unknown>;
 type CustomerInput<S extends CustomerSchema> = Omit<z.infer<S>, "expectedOrderId">;
 
 /**
@@ -57,7 +58,7 @@ function rethrowControlFlow(error: unknown) {
  * cannot be queued.
  */
 async function reportActionError(name: string, orderId: string | null, error: unknown): Promise<void> {
-  const detail = error instanceof Error ? error.stack || error.message : String(error);
+  const detail = describeErrorWithStack(error);
   console.error(`[action-error] ${JSON.stringify({ name, orderId, error: detail })}`);
   try {
     await enqueueOpsAlert({
@@ -77,7 +78,7 @@ async function reportActionError(name: string, orderId: string | null, error: un
       `[action-error-alert-failed] ${JSON.stringify({
         name,
         orderId,
-        error: alertError instanceof Error ? alertError.message : String(alertError),
+        error: describeError(alertError),
       })}`
     );
   }
@@ -115,7 +116,7 @@ export function customerAction<S extends CustomerSchema, V, R extends string>(
 }
 
 /** An admin action: the caller must hold an admin next-auth session. */
-export function adminAction<S extends z.AnyZodObject, V, R extends string>(
+export function adminAction<S extends z.ZodObject, V, R extends string>(
   name: string,
   schema: S,
   handler: (ctx: AdminContext, input: z.infer<S>) => Promise<HandlerResult<V, R>>
@@ -140,7 +141,7 @@ export function adminAction<S extends z.AnyZodObject, V, R extends string>(
 }
 
 /** A public action. Used by exactly `setLocale` (tests/actionBoundary.test.ts, rule 5). */
-export function publicAction<S extends z.AnyZodObject, V, R extends string>(
+export function publicAction<S extends z.ZodObject, V, R extends string>(
   name: string,
   schema: S,
   handler: (ctx: PublicContext, input: z.infer<S>) => Promise<HandlerResult<V, R>>
@@ -164,7 +165,7 @@ export function publicAction<S extends z.AnyZodObject, V, R extends string>(
  * is a server function, and the browser submits them with the form's
  * FormData. They are the transport's, not the customer's: React's own
  * `decodeAction` drops exactly the `$ACTION_`-prefixed keys, and so does this,
- * so the `.strict()` schema sees only what the customer typed.
+ * so the strict schema sees only what the customer typed.
  */
 function formFields(formData: FormData): Record<string, FormDataEntryValue> {
   const fields: Record<string, FormDataEntryValue> = {};
@@ -179,7 +180,7 @@ function formFields(formData: FormData): Record<string, FormDataEntryValue> {
  * formData)`. Used by exactly `lookupOrder`, which still redirects
  * server-side on success. Its state carries an i18n key, never text.
  */
-export function publicFormAction<S extends z.AnyZodObject, State extends { message: MessageKey | null }>(
+export function publicFormAction<S extends z.ZodObject, State extends { message: MessageKey | null }>(
   name: string,
   schema: S,
   handler: (ctx: PublicContext, input: z.infer<S>, prevState: State) => Promise<State>

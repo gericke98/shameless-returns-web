@@ -184,14 +184,14 @@ export async function createInternationalReturn(id: VerifiedOrderId): Promise<nu
     if (!recovered) {
       console.error(
         `Amphora return failed for order ${id} (${order.shippingCountry}) — no collection booked:`,
-        error?.response?.data || error?.message || error
+        describeError(error)
       );
       return 501;
     }
 
     console.error(
       `Amphora return for order ${id}: create call failed but Amphora HAS the collection (${recovered.id}) — treating as booked, not reverting. Original error:`,
-      error?.response?.data || error?.message || error
+      describeError(error)
     );
     ret = recovered;
     alreadyExisted = true;
@@ -296,7 +296,7 @@ export async function createInternationalReturn(id: VerifiedOrderId): Promise<nu
   } catch (error: any) {
     console.error(
       `Amphora return ${id}: COLLECTION IS BOOKED but post-booking steps failed — tracking and/or the customer email may be missing. Needs manual follow-up. Error:`,
-      error?.response?.data || error?.message || error
+      describeError(error)
     );
   }
 
@@ -387,7 +387,7 @@ export async function preregisterDomesticReturn(
   } catch (error: any) {
     console.error(
       `Amphora pre-registration FAILED for order ${order.id} (Correos ${locator}). The customer's return is fine; the warehouse just will not be expecting it. Error:`,
-      error?.response?.data || error?.message || error
+      describeError(error)
     );
   }
 }

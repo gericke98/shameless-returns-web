@@ -24,6 +24,7 @@
  */
 import { readFileSync } from "fs";
 import { join } from "path";
+import { describeError } from "@/lib/describeError";
 
 const AGENT_ENV = join(
   process.env.HOME ?? "",
@@ -294,6 +295,6 @@ async function main() {
 }
 
 main().catch((e) => {
-  console.error("amphora-request-pickup failed:", e?.message ?? e);
+  console.error("amphora-request-pickup failed:", describeError(e));
   process.exitCode = 1;
 });

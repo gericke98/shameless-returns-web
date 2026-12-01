@@ -27,6 +27,7 @@ import { getVariantSkusByIds } from "@/db/queries";
 import { variantGid } from "@/lib/shopifyIds";
 import type { StockRead, StockRow } from "@/lib/stockCoverage";
 import { amphoraEnv, ServiceNotConfigured, type AmphoraEnv } from "./serviceEnv";
+import { describeError } from "@/lib/describeError";
 
 /**
  * Decision 1 (Santi, 2026-11-26): the one Amphora warehouse that ships
@@ -56,7 +57,7 @@ async function inventoryAtWarehouse(): Promise<{ ok: true; rows: any[] } | { ok:
     return { ok: true, rows: levels.filter((row) => String(row?.location_id) === SHOPIFY_WAREHOUSE_ID) };
   } catch (error: any) {
     if (error?.response?.status) return { ok: false, reason: `amphora-http:${error.response.status}` };
-    return { ok: false, reason: `amphora-transport:${String(error?.message ?? error).slice(0, 200)}` };
+    return { ok: false, reason: `amphora-transport:${describeError(error).slice(0, 200)}` };
   }
 }
 
@@ -83,7 +84,7 @@ export async function readAvailable(
   try {
     skus = unique.length ? await getVariantSkusByIds(unique) : {};
   } catch (error: any) {
-    return { ok: false, reason: `shopify-skus:${String(error?.message ?? error).slice(0, 200)}` };
+    return { ok: false, reason: `shopify-skus:${describeError(error).slice(0, 200)}` };
   }
   const skuOf = new Map<string, string>();
   for (const gid of unique) {

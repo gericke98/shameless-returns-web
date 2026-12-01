@@ -9,33 +9,30 @@ import type { CustomerContext } from "@/lib/server/actions";
 
 const field = z.string().max(200);
 
-export const saveAddressInput = z
-  .object({
-    expectedOrderId: z.string(),
-    name: field,
-    address1: field,
-    address2: field.optional(),
-    /** Optional, as it always was (spec §10): not every destination has one. */
-    zip: field.optional(),
-    city: field,
-    province: field.optional(),
-    phone: field.optional(),
-    delivery: z
-      .object({
-        name: field,
-        address1: field,
-        address2: field.optional(),
-        zip: field,
-        city: field,
-        province: field.optional(),
-        country: field,
-      })
-      .strict()
-      .nullable(),
-    /** Whether the form rendered the delivery block (the basket has an exchange). */
-    deliveryBlockOffered: z.boolean(),
-  })
-  .strict();
+export const saveAddressInput = z.strictObject({
+  expectedOrderId: z.string(),
+  name: field,
+  address1: field,
+  address2: field.optional(),
+  /** Optional, as it always was (spec §10): not every destination has one. */
+  zip: field.optional(),
+  city: field,
+  province: field.optional(),
+  phone: field.optional(),
+  delivery: z
+    .strictObject({
+      name: field,
+      address1: field,
+      address2: field.optional(),
+      zip: field,
+      city: field,
+      province: field.optional(),
+      country: field,
+    })
+    .nullable(),
+  /** Whether the form rendered the delivery block (the basket has an exchange). */
+  deliveryBlockOffered: z.boolean(),
+});
 
 export async function saveAddressHandler(
   ctx: CustomerContext,

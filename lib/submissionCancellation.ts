@@ -22,6 +22,7 @@ import {
   submissionOf,
   type CancellationClaimOutcome,
 } from "@/lib/server/submissionScope";
+import { describeErrorWithStack } from "@/lib/describeError";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -215,7 +216,7 @@ export async function cancelShopifyReturn(
     }
     return { success: true };
   } catch (error) {
-    console.error("Fetch error cancelling return:", error);
+    console.error("Fetch error cancelling return:", describeErrorWithStack(error));
     return { success: false, errors: error };
   }
 }

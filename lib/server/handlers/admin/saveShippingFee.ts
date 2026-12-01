@@ -12,15 +12,13 @@ import { ok, refuse, type HandlerResult } from "@/lib/actionResult";
 import type { AdminContext } from "@/lib/server/actions";
 import { parseEurosToCents } from "@/lib/server/parseEurosToCents";
 
-export const saveShippingFeeInput = z
-  .object({
-    country: z.string().max(16),
-    /** The band's upper bound in grams: part of the primary key. */
-    band: z.number(),
-    returnFee: z.string().max(32),
-    exchangeFee: z.string().max(32),
-  })
-  .strict();
+export const saveShippingFeeInput = z.strictObject({
+  country: z.string().max(16),
+  /** The band's upper bound in grams: part of the primary key. */
+  band: z.number(),
+  returnFee: z.string().max(32),
+  exchangeFee: z.string().max(32),
+});
 
 export async function saveShippingFeeHandler(
   ctx: AdminContext,

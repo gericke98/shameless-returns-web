@@ -14,6 +14,7 @@ import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
 import { abandonExpiredSubmissions } from "@/db/submissions";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { systemTarget } from "@/lib/server/identity";
+import { describeError } from "@/lib/describeError";
 
 /**
  * Poll Amphora for return-status changes and act on them.
@@ -94,7 +95,7 @@ export async function GET(req: Request) {
   try {
     abandonedSubmissions = (await abandonExpiredSubmissions(job)).length;
   } catch (error: any) {
-    console.error("[amphora-sync] could not expire submissions:", error?.message || error);
+    console.error("[amphora-sync] could not expire submissions:", describeError(error));
   }
 
   let returns;
@@ -103,7 +104,7 @@ export async function GET(req: Request) {
   } catch (error: any) {
     console.error(
       "[amphora-sync] could not list returns:",
-      error?.response?.data || error?.message || error
+      describeError(error)
     );
     return NextResponse.json({ error: "Amphora unreachable" }, { status: 502 });
   }
@@ -231,10 +232,10 @@ export async function GET(req: Request) {
       // One bad return must not stop the sweep — the others are still owed
       // their notifications.
       failed += 1;
-      if (!firstError) firstError = String(error?.message || error);
+      if (!firstError) firstError = describeError(error);
       console.error(
         `[amphora-sync] ${ret.name ?? ret.id} failed:`,
-        error?.message || error
+        describeError(error)
       );
     }
   }
@@ -305,7 +306,7 @@ export async function GET(req: Request) {
   } catch (error: any) {
     // The Amphora poll above already did its work; a sweep failure must not
     // discard those results.
-    const detail = String(error?.message || error);
+    const detail = describeError(error);
     console.error("[amphora-sync] self-return sweep failed:", detail);
     // A healthy poll with a broken sweep is invisible to the total-failure
     // alert above, and on 2026-09-03 the sweep failed on every run for ~15

@@ -19,6 +19,7 @@ import {
 } from "@/lib/emails";
 import type { Locale } from "@/lib/i18n";
 import { appEnv, postmarkEnv, ServiceNotConfigured } from "./serviceEnv";
+import { describeError } from "@/lib/describeError";
 
 const POSTMARK_API_URL = "https://api.postmarkapp.com/email";
 
@@ -57,7 +58,7 @@ async function sendSelfReturnEmail(
   } catch (error: any) {
     console.error(
       "Self-return email error:",
-      error?.response?.data || error?.message || error
+      describeError(error)
     );
     return 500;
   }

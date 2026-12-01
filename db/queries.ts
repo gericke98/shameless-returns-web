@@ -11,6 +11,7 @@ import type { ReturnCreateInput } from "@/lib/returnPayload";
 import { pickRefundTransaction } from "@/lib/refundTransaction";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { shopifyEnv } from "@/lib/server/serviceEnv";
+import { describeError, describeErrorWithStack } from "@/lib/describeError";
 
 // The shop to call and the headers to call it with. Refuses with
 // `ServiceNotConfigured` when this environment holds no Shopify keys.
@@ -232,7 +233,7 @@ export async function getOrderQuery(orderNumber: string) {
     const data = await response.json();
     return data.orders[0];
   } catch (error) {
-    console.error("Error fetching orders:", error);
+    console.error("Error fetching orders:", describeErrorWithStack(error));
     throw error;
   }
 }
@@ -250,7 +251,7 @@ export async function getOrderTotal(orderId: string) {
     const data = await response.json();
     return data.orders[0];
   } catch (error) {
-    console.error("Error fetching orders:", error);
+    console.error("Error fetching orders:", describeErrorWithStack(error));
     throw error;
   }
 }
@@ -279,7 +280,7 @@ export async function getOrderTransactions(orderId: string) {
     const data = await response.json();
     return data?.data?.order?.transactions ?? null;
   } catch (error) {
-    console.error("getOrderTransactions failed:", error);
+    console.error("getOrderTransactions failed:", describeErrorWithStack(error));
     return null;
   }
 }
@@ -376,7 +377,7 @@ export async function createReturn(input: ReturnCreateInput) {
       },
     };
   } catch (error) {
-    console.error("Fetch error:", error);
+    console.error("Fetch error:", describeErrorWithStack(error));
     return { success: false as const, error };
   }
 }
@@ -461,7 +462,7 @@ export async function getFulfillmentLineItems(fulfillmentId: string) {
 
     return { success: true, data: data.data.fulfillment };
   } catch (error) {
-    console.error("Error:", error);
+    console.error("Error:", describeErrorWithStack(error));
     return { success: false, error };
   }
 }
@@ -553,7 +554,7 @@ export async function getProduct(id: string): Promise<Product> {
 
     return toProduct(data.product);
   } catch (error) {
-    console.error("Error fetching product:", error);
+    console.error("Error fetching product:", describeErrorWithStack(error));
     throw error;
   }
 }
@@ -638,7 +639,7 @@ export async function getVariantsByIds(variantIds: string[]): Promise<Record<str
 
     return variantInfoById;
   } catch (error) {
-    console.error("Error fetching variants:", error);
+    console.error("Error fetching variants:", describeErrorWithStack(error));
     throw error;
   }
 }
@@ -692,7 +693,7 @@ export async function getVariantSkusByIds(
     }
     return skusById;
   } catch (error) {
-    console.error("Error fetching variant SKUs:", error);
+    console.error("Error fetching variant SKUs:", describeErrorWithStack(error));
     throw error;
   }
 }
@@ -763,7 +764,7 @@ export async function getProducts() {
 
     return products;
   } catch (error) {
-    console.error("Error fetching products:", error);
+    console.error("Error fetching products:", describeErrorWithStack(error));
     throw error;
   }
 }
@@ -787,7 +788,7 @@ export async function saveReturnLabel(
   } catch (error: any) {
     console.error(
       `Could not store the label PDF for order ${orderId} (${trackingNumber}) — a re-send will need a new registration:`,
-      error?.message || error
+      describeError(error)
     );
   }
 }

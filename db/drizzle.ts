@@ -61,7 +61,9 @@ export default db;
  */
 const neonTransaction: RunTransaction = async (statements, mode) => {
   const results: any[] = await sql.transaction(
-    statements.map((s) => sql(s.sql, s.params)),
+    // `sql.query(text, params)`: since @neondatabase/serverless 1.0 the HTTP
+    // `sql` function is a template tag only; `query` is its parameterised form.
+    statements.map((s) => sql.query(s.sql, s.params)),
     { fullResults: true, isolationLevel: mode.isolationLevel, readOnly: mode.readOnly }
   );
   return results.map((result) => result?.rows ?? []);

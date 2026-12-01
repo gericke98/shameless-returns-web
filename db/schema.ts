@@ -189,9 +189,9 @@ export const returnLabels = pgTable(
       .notNull()
       .defaultNow(),
   },
-  (table) => ({
-    orderIdx: index("return_labels_order_id_idx").on(table.orderId),
-  })
+  (table) => [
+    index("return_labels_order_id_idx").on(table.orderId),
+  ]
 );
 
 export const users = pgTable("users", {
@@ -228,9 +228,9 @@ export const shippingFees = pgTable(
     exchangeFeeCents: integer("exchange_fee_cents").notNull(),
     updatedAt: timestamp("updated_at").defaultNow().notNull(),
   },
-  (table) => ({
-    pk: primaryKey({ columns: [table.countryCode, table.maxGrams] }),
-  })
+  (table) => [
+    primaryKey({ columns: [table.countryCode, table.maxGrams] }),
+  ]
 );
 
 /**
@@ -251,13 +251,13 @@ export const lookupAttempts = pgTable(
     ip: text("ip").notNull(),
     attemptedAt: timestamp("attempted_at").defaultNow().notNull(),
   },
-  (table) => ({
+  (table) => [
     // The only query is "count rows for this ip since T", so index both.
-    ipAttemptedAtIdx: index("lookup_attempts_ip_attempted_at_idx").on(
+    index("lookup_attempts_ip_attempted_at_idx").on(
       table.ip,
       table.attemptedAt
     ),
-  })
+  ]
 );
 
 /**
@@ -302,9 +302,9 @@ export const receiptShortfalls = pgTable(
     firstAlertAcceptedAt: timestamp("first_alert_accepted_at", { withTimezone: true }),
     reopenCount: integer("reopen_count").notNull().default(0),
   },
-  (table) => ({
-    returnSku: unique("receipt_shortfalls_return_sku_key").on(table.amphoraReturnId, table.sku),
-  })
+  (table) => [
+    unique("receipt_shortfalls_return_sku_key").on(table.amphoraReturnId, table.sku),
+  ]
 );
 
 /**
@@ -365,9 +365,9 @@ export const submissionLines = pgTable(
     // S2: read from the Shopify return at admission and frozen.
     reverseFulfillmentLineItemId: text("reverse_fulfillment_line_item_id"),
   },
-  (table) => ({
-    pk: primaryKey({ columns: [table.submissionId, table.productsorderId] }),
-  })
+  (table) => [
+    primaryKey({ columns: [table.submissionId, table.productsorderId] }),
+  ]
 );
 
 /**
@@ -417,9 +417,9 @@ export const replacementLines = pgTable(
     stripeFundedCents: integer("stripe_funded_cents").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => ({
-    pk: primaryKey({ columns: [table.exchangeOperationId, table.sourceProductsorderId] }),
-  })
+  (table) => [
+    primaryKey({ columns: [table.exchangeOperationId, table.sourceProductsorderId] }),
+  ]
 );
 
 /**

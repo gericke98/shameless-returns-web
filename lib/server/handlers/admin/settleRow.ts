@@ -18,7 +18,7 @@ import type { AdminContext } from "@/lib/server/actions";
 /** Leave the request room to answer; recovery finishes anything admitted. */
 const BUDGET_MS = 45_000;
 
-export const settleRowInput = z.object({ rowId: z.number().int().positive() }).strict();
+export const settleRowInput = z.strictObject({ rowId: z.number().int().positive() });
 
 export async function settleRowHandler(
   ctx: AdminContext,

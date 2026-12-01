@@ -19,6 +19,7 @@ import { revalidatePath } from "next/cache";
 import { headers } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
 import Stripe from "stripe";
+import { describeError, describeErrorWithStack } from "@/lib/describeError";
 
 /** Same third-party chain as the free path (Shopify -> carrier -> Postmark),
  *  so it needs the same headroom as `app/[id]/page.tsx`. A timeout here is
@@ -67,7 +68,7 @@ async function alertPaidButNoReturn(
         : "unknown";
     const currency = (session.currency ?? "eur").toUpperCase();
     const detail =
-      reason instanceof Error ? reason.message : String(reason ?? "unknown");
+      reason === undefined || reason === null ? "unknown" : describeError(reason);
 
     await alertOps(
       `[returns] PAID BUT NO RETURN — ${order?.orderNumber ?? `order ${id}`}`,
@@ -86,7 +87,7 @@ async function alertPaidButNoReturn(
       ].join("\n")
     );
   } catch (alertError) {
-    console.error("Could not raise the paid-but-no-return alert:", alertError);
+    console.error("Could not raise the paid-but-no-return alert:", describeErrorWithStack(alertError));
   }
 }
 
@@ -289,7 +290,7 @@ export async function POST(req: Request) {
               .set({ stripePaymentIntent: paymentIntentId })
               .where(eq(orders.id, id));
           } catch (error) {
-            console.error(`Could not store payment intent for order ${id}:`, error);
+            console.error(`Could not store payment intent for order ${id}:`, describeErrorWithStack(error));
           }
         }
 
@@ -320,12 +321,12 @@ export async function POST(req: Request) {
           );
         }
       } catch (error) {
-        console.error("Error in order processing:", error);
+        console.error("Error in order processing:", describeErrorWithStack(error));
         // Attempt to undo database changes if there was an error
         try {
           await revertFinalOrder(id);
         } catch (undoError) {
-          console.error("Failed to revert database changes:", undoError);
+          console.error("Failed to revert database changes:", describeErrorWithStack(undoError));
           // Worse than the failure being reported: the money is taken, the
           // return may be half-created, and our records now disagree with
           // reality. Say so in the alert rather than reporting only the
@@ -334,8 +335,8 @@ export async function POST(req: Request) {
             id,
             session,
             paymentIntentId,
-            `${error instanceof Error ? error.message : String(error)} — AND the revert then failed (${
-              undoError instanceof Error ? undoError.message : String(undoError)
+            `${describeError(error)} — AND the revert then failed (${
+              describeError(undoError)
             }), so the database may be inconsistent`
           );
           return NextResponse.json({ received: true });
@@ -348,11 +349,11 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ received: true });
   } catch (err) {
-    console.error("Webhook error:", err);
+    console.error("Webhook error:", describeErrorWithStack(err));
     return NextResponse.json(
       {
         error: `Webhook error: ${
-          err instanceof Error ? err.message : "Unknown error"
+          describeError(err)
         }`,
       },
       { status: 400 }

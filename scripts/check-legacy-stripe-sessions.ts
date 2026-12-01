@@ -1,3 +1,4 @@
+import { describeErrorWithStack } from "@/lib/describeError";
 /**
  * S3 R3 precondition — READS Stripe, writes nothing.
  *
@@ -42,6 +43,6 @@ async function main() {
 main()
   .then(() => process.exit(process.exitCode ?? 0))
   .catch((e) => {
-    console.error(e);
+    console.error(describeErrorWithStack(e));
     process.exit(1);
   });

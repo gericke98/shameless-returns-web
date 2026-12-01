@@ -26,6 +26,7 @@ import {
 import { matchReturnsToOrderIds } from "@/lib/amphoraReturnMatch";
 import { observeReturnReceipt, type ObservedLine } from "@/lib/receiptObservation";
 import { dashboardLinkForAlert } from "./serviceEnv";
+import { describeError } from "@/lib/describeError";
 
 export const ESCALATE_AFTER_DAYS = 7;
 const MS_PER_DAY = 86_400_000;
@@ -144,7 +145,7 @@ export async function sweepReceiptShortfalls(
       report.failed += 1;
       console.error(
         `[receipt-shortfalls] ${order.orderNumber ?? order.id} failed:`,
-        error?.message || error
+        describeError(error)
       );
     }
   }

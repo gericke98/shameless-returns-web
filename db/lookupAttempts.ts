@@ -8,6 +8,7 @@ import { and, eq, gte, lt, sql } from "drizzle-orm";
 import db, { lookupAttemptsWriter } from "./drizzle";
 import { lookupAttempts } from "./schema";
 import { LOOKUP_WINDOW_MS, windowStart } from "@/lib/rateLimit";
+import { describeErrorWithStack } from "@/lib/describeError";
 
 /**
  * Failed attempts from this caller inside the current window.
@@ -27,7 +28,7 @@ export async function countRecentFailures(ip: string, now: number): Promise<numb
       );
     return rows[0]?.count ?? 0;
   } catch (error) {
-    console.error("countRecentFailures: failing open", error);
+    console.error("countRecentFailures: failing open", describeErrorWithStack(error));
     return -1;
   }
 }
@@ -49,6 +50,6 @@ export async function recordFailedAttempt(ip: string, now: number): Promise<void
       .delete()
       .where(lt(lookupAttempts.attemptedAt, new Date(now - LOOKUP_WINDOW_MS * 2)));
   } catch (error) {
-    console.error("recordFailedAttempt: could not record", error);
+    console.error("recordFailedAttempt: could not record", describeErrorWithStack(error));
   }
 }

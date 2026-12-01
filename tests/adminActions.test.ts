@@ -49,7 +49,7 @@ vi.mock("@/lib/settlement/settle", () => ({
 const product = { id: 7, variant_id: "v1", price: "9999.00", credit: true, return_id: "r-evil" };
 
 // The client sends only the row id now (F1 §4); anything else is refused by
-// the `.strict()` schema before the handler runs.
+// the strict schema before the handler runs.
 async function click(p: any = product) {
   const { settleRow } = await import("@/actions/refund");
   return settleRow({ rowId: p.id } as any);

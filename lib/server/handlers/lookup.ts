@@ -29,17 +29,16 @@ import { clientIpFrom, exceedsLookupLimit } from "@/lib/rateLimit";
 import { countRecentFailures, recordFailedAttempt } from "@/db/lookupAttempts";
 import type { PublicContext } from "@/lib/server/actions";
 import { verifiedByLookup, type VerifiedOrderId } from "@/lib/server/identity";
+import { describeErrorWithStack } from "@/lib/describeError";
 
 /** The lookup form's state: an i18n key, or nothing to show. */
 export type LookupState = { message: MessageKey | null };
 
-export const lookupOrderInput = z
-  .object({
-    // Field names as the form has always sent them.
-    order: z.string().max(64),
-    email: z.string().max(320),
-  })
-  .strict();
+export const lookupOrderInput = z.strictObject({
+  // Field names as the form has always sent them.
+  order: z.string().max(64),
+  email: z.string().max(320),
+});
 
 const answer = (message: MessageKey): LookupState => ({ message });
 
@@ -172,7 +171,7 @@ async function saveOrderToDatabase(
     const orderItems = order.line_items.filter((item) => item.quantity > 0);
     await insertOrderItems(orderItems, id, exchanges, returns, replacement);
   } catch (error) {
-    console.error("Error saving order to database:", error);
+    console.error("Error saving order to database:", describeErrorWithStack(error));
     throw new Error("Failed to save order data");
   }
 }

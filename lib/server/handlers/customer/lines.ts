@@ -11,7 +11,7 @@ import type { CustomerContext } from "@/lib/server/actions";
 const rowId = z.number().int().positive();
 
 export const setLineSelectionInput = z
-  .object({
+  .strictObject({
     expectedOrderId: z.string(),
     rowId,
     action: z.enum(["CAMBIO", "DEVOLUCIÓN"]),
@@ -19,11 +19,10 @@ export const setLineSelectionInput = z
     notes: z.string().max(1000),
     newVariantId: z.string().min(1).max(200).optional(),
   })
-  .strict()
   // An exchange names its replacement; a plain return names none.
   .refine((v) => (v.action === "CAMBIO") === (v.newVariantId !== undefined));
 
-export const clearLineSelectionInput = z.object({ expectedOrderId: z.string(), rowId }).strict();
+export const clearLineSelectionInput = z.strictObject({ expectedOrderId: z.string(), rowId });
 
 export async function setLineSelectionHandler(
   ctx: CustomerContext,

@@ -27,7 +27,7 @@
     "@stripe/react-stripe-js": "^3.7.0",
     "@stripe/stripe-js": "^7.3.1",
     "@types/bcryptjs": "^3.0.0",
-    "axios": "^1.7.9",
+    "axios": "^1.21.1",
     "bcryptjs": "^3.0.2",
     "class-variance-authority": "^0.7.0",
     "clsx": "^2.1.1",

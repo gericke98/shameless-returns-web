@@ -445,3 +445,27 @@ reconcile→unknown, not-configured, alerts) + `scripts/resolve-effect.ts`. T4 p
 (+ pagination fix, + `postmark.ts`). T5 `workflows/returnLifecycle.ts` + run identity/generations (`ensureRun`, CAS).
 T6 intent at the free submit and the webhook; inline confirm/book/revert and `persistReturnMethod` removed.
 T7 recovery phase. T8 integration tests, full suite, whole-branch Codex code review.
+
+### F4-1 progress and decisions made while building (2026-12-01, branch `feat/f4-1-lifecycle`, not pushed)
+
+Done: T1 `4fb86bd`, T2 `17a4f5d`, T3 `036fbcf`+`16a2d90`, T4 `f4da544`, T5 `0445710`. Suite 166 files / 1819 green
+(single fork), tsc clean, `next build` clean.
+
+- B7 Lifecycle recovery restarts a submission only when its run has ENDED (failed/cancelled, or none recorded) and it
+  still has `undispatched`/`dispatched` effects. A submission with an `unknown` effect is excluded: it waits for a
+  human (`resolve-effect`), and restarting it would only stop again. A run that completed `{stopped}` is not
+  restarted either. This narrows R1's list on purpose.
+- B8 The plan is data: intent writes the lane's effects with `shipment_effects.seq` (1..n, unique per shipment); the
+  run reads them in `seq` order (`lib/lifecycle/lanes.ts` is the one place a lane's order is written). Effects that
+  may not happen (SELF reminder, approve per verified attempt) have `seq` NULL and are created by the run when it
+  decides to. `AMPHORA_DOMESTIC_PREREGISTER` is read once, at intent, and frozen into the plan.
+- B9 Deviation from B1: no `notify:tracking-confirmed` — no such email exists today and writing customer copy is not
+  F4-1's call. SELF ends at `amphora_approve`. To Santi: keep it out, or add the email (copy needed).
+- B10 Correos may register a parcel and return no PDF: `correos_label` is `confirmed` (the parcel exists), and the run
+  stops before `notify:label` with an alert instead of emailing nothing.
+- B11 A refused `notify` alerts and the run continues (the parcel is real); any other refusal stops the run with an
+  alert; a refused `shopify_return` moves the submission to `failed` + alert (money is decided by a human).
+- Open for Santi (from T4): (a) `getAmphoraReturns()` is still unpaginated — amphora-sync, auto-approve and the
+  receipt sweep likely miss records past page one; the paginated helper exists, but switching auto-approve is money
+  tier, so it is a decision, not a drive-by. (b) An unresolved SKU is dropped from the Amphora items as today;
+  recommend refusing (FatalError + alert) instead. (c) iad1 vs fra1 function region (F4-0).

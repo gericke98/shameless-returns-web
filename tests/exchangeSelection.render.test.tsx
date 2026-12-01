@@ -109,10 +109,20 @@ const submitted = () => field("variantId")!.value;
 /** The product the dropdown shows as chosen. */
 const shownProduct = () => field("newProduct")?.value;
 /** The size the size <select> shows. */
-const shownSize = () => (field("newSize") as HTMLSelectElement | null)?.value;
+/** The size label the size <select> shows; "" = the "Select a size" placeholder. */
+const shownSize = () => {
+  const select = field("newSize") as HTMLSelectElement | null;
+  if (!select) return undefined;
+  return select.value === "" ? "" : select.selectedOptions[0]?.textContent ?? "";
+};
 
 const chooseAction = (value: string) => fireEvent.change(field("accion")!, { target: { value } });
-const chooseSize = (value: string) => fireEvent.change(field("newSize")!, { target: { value } });
+/** Choose a size by its label ("" = the placeholder), whatever the option values are. */
+function chooseSize(label: string) {
+  const select = field("newSize") as HTMLSelectElement;
+  const option = label === "" ? null : [...select.options].find((o) => o.textContent === label);
+  fireEvent.change(select, { target: { value: option ? option.value : "" } });
+}
 function pickProduct(title: string) {
   // The dropdown toggle sits right before the hidden `newProduct` input.
   fireEvent.click(field("newProduct")!.previousElementSibling as HTMLElement);
@@ -154,11 +164,11 @@ describe("FormProduct — a persisted replacement", () => {
     expect(submitted()).toBe("");
   });
 
-  it("leaves nothing selected on the original product when the catalogue no longer has it", () => {
+  it("leaves nothing selected on the original product when the catalogue no longer has it — the placeholder, not a label", () => {
     renderForm(line({ new_variant_id: vgid("999"), new_variant_title: "S" }));
     expect(shownProduct()).toBe(ORIGINAL.id);
     expect(submitted()).toBe("");
-    expect(shownSize()).toBe("XS");
+    expect(shownSize()).toBe("");
   });
 
   it("is not re-seeded when the line is switched to a return and back", () => {
@@ -210,6 +220,69 @@ describe("FormProduct — refreshed props for the same open line (Codex P2)", ()
     expect(shownProduct()).toBe(OTHER.id);
     expect(submitted()).toBe(vgid("200XL"));
     expect(shownSize()).toBe("XL");
+  });
+});
+
+describe("FormProduct — intent, not snapshots (Codex re-review)", () => {
+  const form = (orderProduct: never, catalogue: Product[], original = ORIGINAL) => (
+    <FormProduct
+      product={original}
+      orderProduct={orderProduct}
+      changed={false}
+      setChanged={() => {}}
+      onSuccess={() => {}}
+      allProducts={catalogue}
+      fallbackRatio={null}
+    />
+  );
+
+  it("labels the size from the catalogue's current title when a variant is renamed, keeping its id", () => {
+    const { rerender } = render(form(line({ new_variant_id: vgid("200S"), new_variant_title: "S" }), CATALOGUE));
+    expect(shownSize()).toBe("S");
+    // Same variant id, renamed "S" → "Small" in Shopify.
+    const RENAMED: Product = {
+      ...OTHER,
+      variants: {
+        edges: OTHER.variants.edges.map((e) =>
+          e.node.id === vgid("200S") ? { node: { ...e.node, title: "Small" } } : e
+        ),
+      },
+    };
+    rerender(form(line({ new_variant_id: vgid("200S"), new_variant_title: "S" }), [ORIGINAL, RENAMED, SOLD_OUT, DRAFT]));
+    expect(submitted()).toBe(vgid("200S"));
+    expect(shownSize()).toBe("Small");
+  });
+
+  it("recovers a saved replacement the catalogue lacked when it opened, once a refreshed catalogue has it", () => {
+    const LATE = product("500", "Late arrival", [["M", 0], ["S", 3]]);
+    const saved = line({ new_variant_id: vgid("500S"), new_variant_title: "S" });
+    const { rerender } = render(form(saved, CATALOGUE));
+    expect(submitted()).toBe("");
+    rerender(form(saved, [...CATALOGUE, LATE]));
+    expect(shownProduct()).toBe(LATE.id);
+    expect(submitted()).toBe(vgid("500S"));
+    expect(shownSize()).toBe("S");
+  });
+
+  it("an exchange started while the garment is sold out takes the first offered size once it is restocked", () => {
+    const GONE = product("100", "Original jeans", [["L", 0], ["XS", 0], ["M", 0], ["S", 0]]);
+    const BACK = product("100", "Original jeans", [["L", 2], ["XS", 0], ["M", 3], ["S", 0]]);
+    const ret = line({ action: "DEVOLUCIÓN" });
+    const { rerender } = render(form(ret, [GONE, OTHER, SOLD_OUT, DRAFT], GONE));
+    chooseAction("CAMBIO");
+    expect(shownProduct()).toBe(GONE.id);
+    expect(submitted()).toBe("");
+    expect(shownSize()).toBe("");
+    rerender(form(ret, [BACK, OTHER, SOLD_OUT, DRAFT], BACK));
+    expect(submitted()).toBe(vgid("100M"));
+    expect(shownSize()).toBe("M");
+  });
+
+  it("a fresh exchange on a sold-out garment shows the placeholder, never a label, while it submits nothing", () => {
+    const GONE = product("100", "Original jeans", [["L", 0], ["XS", 0], ["M", 0], ["S", 0]]);
+    render(form(line(), [GONE, OTHER, SOLD_OUT, DRAFT], GONE));
+    expect(submitted()).toBe("");
+    expect(shownSize()).toBe("");
   });
 });
 

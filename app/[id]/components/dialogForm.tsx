@@ -11,11 +11,10 @@ import { clearLineSelection, setLineSelection } from "@/actions/lines";
 import { sharedRefusalKey, useCallAction } from "@/lib/callAction";
 import {
   offered,
-  choiceIn,
-  openingChoice,
-  resolveChoice,
+  openingIntent,
+  resolveIntent,
   seedExchange,
-  type ExchangeChoice,
+  type ExchangeIntent,
 } from "@/lib/exchangeSelection";
 import type { ReasonKey } from "@/placeholder";
 import { ACTIONS, REASON_KEYS } from "@/placeholder";
@@ -59,46 +58,42 @@ export const FormProduct = ({
   // the old Spanish sentence, so normalise to a key that actually exists as an
   // option in the select below.
   const [motivo, setMotivo] = useState<string>(toReasonKey(orderProduct.reason));
-  // What was chosen, as ids (lib/exchangeSelection.ts). Starts from the line as
-  // saved, and starts again whenever the line's saved selection changes — the
-  // previous saved selection is kept so the change is noticed during render
+  // What the customer wants, as intent (lib/exchangeSelection.ts). Starts from
+  // the line as saved, and starts again whenever the line's saved selection
+  // changes — the previous saved selection is kept so the change is noticed
+  // during render
   // (https://react.dev/learn/you-might-not-need-an-effect#adjusting-some-state-when-a-prop-changes).
   // A refresh carrying the SAME saved selection keeps the customer's pick.
-  const [choice, setChoice] = useState<ExchangeChoice>(() =>
-    openingChoice(orderProduct, product, allProducts)
-  );
-  const [choiceFrom, setChoiceFrom] = useState({
+  const [intent, setIntent] = useState<ExchangeIntent>(() => openingIntent(orderProduct, product));
+  const [intentFrom, setIntentFrom] = useState({
     id: orderProduct.new_variant_id,
     title: orderProduct.new_variant_title,
   });
   if (
-    choiceFrom.id !== orderProduct.new_variant_id ||
-    choiceFrom.title !== orderProduct.new_variant_title
+    intentFrom.id !== orderProduct.new_variant_id ||
+    intentFrom.title !== orderProduct.new_variant_title
   ) {
-    setChoiceFrom({ id: orderProduct.new_variant_id, title: orderProduct.new_variant_title });
-    setChoice(openingChoice(orderProduct, product, allProducts));
+    setIntentFrom({ id: orderProduct.new_variant_id, title: orderProduct.new_variant_title });
+    setIntent(openingIntent(orderProduct, product));
   }
-  // What is shown and submitted: the choice against the CURRENT catalogue, so a
-  // size that sells out moves to the first offered one, never stays submitted.
-  const { product: new_product_change, variantId, size } = resolveChoice(
-    choice,
-    orderProduct,
+  // What is shown and submitted: the intent against the CURRENT catalogue. The
+  // size select's value is the submitted variant's id and its label that
+  // variant's own title; nothing resolved shows the placeholder and submits "".
+  const { product: new_product_change, variant: chosenVariant } = resolveIntent(
+    intent,
     product,
     allProducts
   );
+  const variantId = chosenVariant?.id ?? "";
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
-  /** Switching to an exchange starts on the original garment, unless something is already chosen. */
+  /** Switching to an exchange starts on the original garment, unless something is already asked for. */
   const handleActionChange = (value: string) => {
     setAction(value);
-    if (value === ACTIONS.CHANGE) {
-      setChoice((current) =>
-        seedExchange(current, resolveChoice(current, orderProduct, product, allProducts), orderProduct, product)
-      );
-    }
+    if (value === ACTIONS.CHANGE) setIntent((current) => seedExchange(current, product));
   };
 
   // Close dropdown when clicking outside
@@ -160,7 +155,7 @@ export const FormProduct = ({
           action: formData.get("accion") as string,
           reason: formData.get("motivo") as string,
           new_variant_id: formData.get("variantId") as string,
-          new_variant_title: formData.get("newSize") as string,
+          new_variant_title: chosenVariant?.title ?? "",
           confirmed: orderProduct.confirmed,
           products: [
             {
@@ -171,7 +166,7 @@ export const FormProduct = ({
               action: formData.get("accion") as string,
               reason: formData.get("motivo") as string,
               new_variant_id: formData.get("variantId") as string,
-              new_variant_title: formData.get("newSize") as string,
+              new_variant_title: chosenVariant?.title ?? "",
               confirmed: orderProduct.confirmed,
             },
           ],
@@ -210,25 +205,19 @@ export const FormProduct = ({
     }
   };
 
-  // A size that is not one of this product's variants (the "Select a size"
-  // placeholder) changes nothing: the select is controlled by `size`, so it
-  // keeps showing the size that will be submitted.
-  const handleSizeChange = (value: string) => {
+  // The select's values are variant ids. The "Select a size" placeholder ("")
+  // is not a variant and changes nothing: the select is controlled by the
+  // resolved variant, so it keeps showing what will be submitted.
+  const handleSizeChange = (id: string) => {
     if (!new_product_change) return;
-
-    const newVariant = new_product_change.variants.edges.find(
-      (v) => v.node.title === value
-    )?.node;
-
-    if (newVariant) {
-      // Store the full GraphQL ID, not just the numeric part
-      setChoice({ productId: new_product_change.id, variantId: newVariant.id, label: "" });
+    if (new_product_change.variants.edges.some((v) => v.node.id === id)) {
+      setIntent({ kind: "picked", productId: new_product_change.id, variantId: id });
     }
   };
 
   const sizeStock =
     new_product_change?.variants.edges.map((variant) => ({
-      value: variant.node.title,
+      value: variant.node.id,
       label: variant.node.title,
       disabled: !offered(new_product_change, variant.node),
     })) || [];
@@ -443,8 +432,8 @@ export const FormProduct = ({
                           }`}
                           onClick={() => {
                             if (hasStock) {
-                              // The picked product at its first offered size.
-                              setChoice(choiceIn(p));
+                              // This product, at whatever size is offered first.
+                              setIntent({ kind: "auto", productId: p.id });
                               setIsDropdownOpen(false);
                             }
                           }}
@@ -518,7 +507,7 @@ export const FormProduct = ({
                 name="newSize"
                 title={t.dialog.newSize}
                 options={sizeStock}
-                value={size}
+                value={variantId}
                 onChange={handleSizeChange}
               />
             )}

@@ -251,7 +251,7 @@ const ProductDialog = ({
           <div className="w-full mt-2">
             {/* Keyed by line: the form's state is that line's selection. It opens
                 on the line as saved and follows it when the saved selection
-                changes (lib/exchangeSelection.ts openingChoice / resolveChoice). */}
+                changes (lib/exchangeSelection.ts openingIntent / resolveIntent). */}
             <FormProduct
               key={orderProduct.id}
               product={product}

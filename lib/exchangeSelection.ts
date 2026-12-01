@@ -3,13 +3,15 @@
 //
 // The picker used to hold these as effects that wrote state after every
 // render (persisted selection → state, "seed the defaults" → state). Now:
-//   - state holds only what was CHOSEN, as ids (`ExchangeChoice`);
-//   - what is SHOWN and SUBMITTED is derived from that choice and the CURRENT
-//     catalogue on every render (`resolveChoice`), so a refreshed catalogue
-//     moves a sold-out size the same way the opening rule does, and the size
-//     shown is always the variant submitted;
-//   - the choice is reset from the line when its persisted selection changes
-//     (`openingChoice`, reconciled during render in dialogForm.tsx), and seeded
+//   - state holds the customer's INTENT, never a result (`ExchangeIntent`):
+//     "the saved variant", "the first offered size of this product", "this
+//     variant", or "nothing yet";
+//   - what is SHOWN and SUBMITTED is resolved from that intent against the
+//     CURRENT catalogue on every render (`resolveIntent`): a variant that
+//     appears, sells out, restocks or is renamed is followed, and the size
+//     shown is always the label of the variant submitted;
+//   - the intent is reset from the line when its saved selection changes
+//     (`openingIntent`, reconciled during render in dialogForm.tsx), and seeded
 //     in the event handler that switches a line to an exchange (`seedExchange`).
 
 import type { Product } from "@/types";
@@ -61,109 +63,98 @@ export const productOwningVariant = (
   variantId ? catalogue.find((p) => p.variants.edges.some((v) => v.node.id === variantId)) : undefined;
 
 /**
- * What the customer (or the line's persisted selection) chose: ids only.
- * Never a Product object — a refreshed catalogue must be read, not a stale copy.
+ * What the customer wants, as ids. Never a resolved result: it is resolved
+ * against the current catalogue on every render.
  */
-export type ExchangeChoice = {
-  productId: string | null;
-  /** The chosen variant; "" = none. */
-  variantId: string;
-  /** The size label shown while no variant is chosen. */
-  label: string;
-};
+export type ExchangeIntent =
+  /** The line's saved replacement. */
+  | { kind: "persisted"; variantId: string }
+  /** The first offered size of this product, whatever is offered right now. */
+  | { kind: "auto"; productId: string | null }
+  /** This size of this product. */
+  | { kind: "picked"; productId: string; variantId: string }
+  /** No replacement asked for (a return not yet switched to an exchange). */
+  | { kind: "none" };
 
 /**
- * What the picker shows and submits, derived from a choice and the current
- * catalogue. One value, because the product shown, the size shown and the
- * variant submitted must never disagree.
+ * What the picker shows and submits. `variant` is the one variant both the
+ * size select shows (its id is the select's value, its title the label) and
+ * the form submits; null = nothing: the placeholder is shown, "" submitted.
  */
 export type ExchangeSelection = {
   product: Product | null;
-  /** What `setLineSelection` saves as the replacement; "" = nothing chosen. */
-  variantId: string;
-  size: string;
+  variant: Variant | null;
 };
-
-/** `product` at its first offered size, or nothing chosen when it has none. */
-export function choiceIn(product: Product | null): ExchangeChoice {
-  const variant = product ? firstOfferedVariant(product) : undefined;
-  return { productId: product?.id ?? null, variantId: variant?.id ?? "", label: "" };
-}
 
 type Line = {
   action: string | null;
-  variant_title: string;
   new_variant_id: string | null;
-  new_variant_title: string | null;
 };
 
 /** The garment being returned, when it is a real catalogue product. */
 const originalOf = (original: Product | null | undefined) => (original?.id ? original : null);
 
-/**
- * The choice the picker opens on, and resets to when the line's persisted
- * selection changes.
- *
- * A persisted replacement is chosen (resolveChoice keeps it while offered,
- * else falls back). A persisted id the catalogue no longer has leaves nothing
- * chosen on the original garment. With nothing persisted, an exchange starts on
- * the original garment at its first offered size, and a return chooses nothing
- * until it is switched to an exchange (`seedExchange`).
- */
-export function openingChoice(
-  line: Line,
-  original: Product | null | undefined,
-  catalogue: Product[]
-): ExchangeChoice {
-  if (line.new_variant_id) {
-    const persisted = productOwningVariant(catalogue, line.new_variant_id);
-    if (persisted) return { productId: persisted.id, variantId: line.new_variant_id, label: "" };
-    return { productId: originalOf(original)?.id ?? null, variantId: "", label: line.variant_title };
-  }
-  if (line.action === ACTIONS.CHANGE) return choiceIn(originalOf(original));
-  return { productId: originalOf(original)?.id ?? null, variantId: "", label: line.variant_title };
+/** The intent the picker opens on, and resets to when the line's saved selection changes. */
+export function openingIntent(line: Line, original: Product | null | undefined): ExchangeIntent {
+  if (line.new_variant_id) return { kind: "persisted", variantId: line.new_variant_id };
+  if (line.action === ACTIONS.CHANGE) return { kind: "auto", productId: originalOf(original)?.id ?? null };
+  return { kind: "none" };
 }
 
+/** `variant` while it is offered, else the first offered size of `product` in size order, else nothing. */
+const offeredOrFirst = (product: Product, variant: Variant | undefined): ExchangeSelection => ({
+  product,
+  variant: variant && offered(product, variant) ? variant : firstOfferedVariant(product) ?? null,
+});
+
 /**
- * What a choice shows and submits against the CURRENT catalogue: the chosen
- * variant while it is offered (labelled with the line's persisted title when
- * it is the persisted one); otherwise the first offered size of the same
- * product in size order; otherwise nothing.
+ * Resolve an intent against the CURRENT catalogue (the original garment is
+ * looked up there first, then as passed):
+ *   - persisted: the product owning the saved variant; that variant while
+ *     offered, else the fallback. Not in the catalogue: nothing chosen on the
+ *     original garment — and recovered as soon as the catalogue has it.
+ *   - auto: the first offered size of the product, re-resolved, so a restock fills it.
+ *   - picked: that variant while offered, else the fallback.
+ *   - none: nothing chosen on the original garment.
  */
-export function resolveChoice(
-  choice: ExchangeChoice,
-  line: Pick<Line, "new_variant_id" | "new_variant_title">,
+export function resolveIntent(
+  intent: ExchangeIntent,
   original: Product | null | undefined,
   catalogue: Product[]
 ): ExchangeSelection {
-  const product = choice.productId
-    ? catalogue.find((p) => p.id === choice.productId) ??
-      (originalOf(original)?.id === choice.productId ? originalOf(original) : null)
-    : null;
-  if (!product || !choice.variantId) return { product, variantId: "", size: choice.label };
+  const byId = (id: string | null) =>
+    id ? catalogue.find((p) => p.id === id) ?? (originalOf(original)?.id === id ? originalOf(original) : null) : null;
+  const originalNow = byId(originalOf(original)?.id ?? null);
+  const variantIn = (product: Product, id: string) =>
+    product.variants.edges.find((v) => v.node.id === id)?.node;
 
-  const variant = product.variants.edges.find((v) => v.node.id === choice.variantId)?.node;
-  if (variant && offered(product, variant)) {
-    const persistedTitle = variant.id === line.new_variant_id ? line.new_variant_title : null;
-    return { product, variantId: variant.id, size: persistedTitle || variant.title };
+  switch (intent.kind) {
+    case "persisted": {
+      const owner =
+        productOwningVariant(catalogue, intent.variantId) ??
+        productOwningVariant(originalNow ? [originalNow] : [], intent.variantId);
+      if (!owner) return { product: originalNow, variant: null };
+      return offeredOrFirst(owner, variantIn(owner, intent.variantId));
+    }
+    case "auto": {
+      const product = byId(intent.productId);
+      return { product, variant: product ? firstOfferedVariant(product) ?? null : null };
+    }
+    case "picked": {
+      const product = byId(intent.productId);
+      if (!product) return { product: null, variant: null };
+      return offeredOrFirst(product, variantIn(product, intent.variantId));
+    }
+    case "none":
+      return { product: originalNow, variant: null };
   }
-  const fallback = firstOfferedVariant(product);
-  return fallback
-    ? { product, variantId: fallback.id, size: fallback.title }
-    : { product, variantId: "", size: "" };
 }
 
 /**
- * The choice after the customer switches the line to an exchange: the
- * original garment at its first offered size, only when nothing is chosen
- * (shown) yet. A persisted replacement or anything the customer chose is kept.
+ * The intent after the customer switches the line to an exchange: the first
+ * offered size of the original garment when no replacement was asked for yet.
+ * A saved replacement or anything the customer chose is kept.
  */
-export function seedExchange(
-  current: ExchangeChoice,
-  shown: ExchangeSelection,
-  line: Pick<Line, "new_variant_id">,
-  original: Product | null | undefined
-): ExchangeChoice {
-  if (line.new_variant_id || shown.variantId) return current;
-  return choiceIn(originalOf(original));
+export function seedExchange(current: ExchangeIntent, original: Product | null | undefined): ExchangeIntent {
+  return current.kind === "none" ? { kind: "auto", productId: originalOf(original)?.id ?? null } : current;
 }

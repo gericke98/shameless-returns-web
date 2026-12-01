@@ -486,3 +486,7 @@ Santi (2026-12-01): **(A) F3 first.** Spike the same day: F4-1 (`be87a72`) with 
 "✓ Compiled successfully", "26 steps, 1 workflow"; the only failures were the expected Next 15/16 API type changes
 (async cookies/headers, revalidateTag arity, redirect/not-found helpers). F3 plan: `feat/f3-next16`
 `docs/superpowers/plans/2026-12-01-f3-next16-plan.md`.
+F3 shipped 2026-12-01 (PR #56, `58e8ae6`, prod on Next 16.4.6). `feat/f4-1-lifecycle` rebased onto it (local, not
+pushed): `next build` passes with the submit server action importing `workflow/api` — "26 steps, 1 workflow"; tsc,
+eslint 0, single-fork 155 files / 1797 tests. The Next 14 blocker is closed. Next in F4-1: T7 (recovery: refuseEffect
+for label-missing as data, SELF resume + deadline sleeps, wiring, tests), T8.

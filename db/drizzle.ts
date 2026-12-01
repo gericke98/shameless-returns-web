@@ -2,6 +2,7 @@ import { neon } from "@neondatabase/serverless";
 import { drizzle } from "drizzle-orm/neon-http";
 import type { SQL } from "drizzle-orm";
 import { transactionsOver, type RunTransaction } from "./transactions";
+import { opsAlertInsert, type OpsAlert } from "./opsAlertInsert";
 import type { WriteCapability } from "@/lib/server/identity";
 
 import * as schema from "./schema";
@@ -117,8 +118,17 @@ function boundTo<T extends typeof schema.opsAlerts | typeof schema.lookupAttempt
   });
 }
 
-/** ops_alerts' writer. Referenced only from db/opsAlerts.ts (tests/actionBoundary.test.ts). */
-export const opsAlertsWriter = boundTo(schema.opsAlerts);
+/**
+ * ops_alerts' writer. Referenced only from db/opsAlerts.ts
+ * (tests/actionBoundary.test.ts). `insertAlert` runs THE outbox insert
+ * (db/opsAlertInsert.ts) alone — the same statement a producer embeds in its
+ * own transaction — and takes no SQL, so it reaches nothing but ops_alerts.
+ */
+export const opsAlertsWriter = Object.freeze({
+  ...boundTo(schema.opsAlerts),
+  insertAlert: async (alert: OpsAlert): Promise<Array<{ id: string }>> =>
+    (await transactions.transact([opsAlertInsert(alert)]))[0] ?? [],
+});
 
 /** lookup_attempts' writer. Referenced only from db/lookupAttempts.ts (tests/actionBoundary.test.ts). */
 export const lookupAttemptsWriter = boundTo(schema.lookupAttempts);

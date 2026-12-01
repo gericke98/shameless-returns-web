@@ -15,6 +15,8 @@ import {
   markOpsAlertAccepted,
   markOpsAlertFailed,
 } from "@/db/opsAlerts";
+import { opsAlertInsert, type OpsAlert } from "@/db/opsAlertInsert";
+import type { SQL } from "drizzle-orm";
 import { alertOps, sendOpsAlert } from "./opsAlert";
 import { describeError } from "@/lib/describeError";
 
@@ -23,14 +25,26 @@ import { describeError } from "@/lib/describeError";
 export const OPS_ALERT_DISPATCH_LIMIT = 5;
 
 /** Record an alert for delivery. True if it is new, false if the key exists. */
-export async function enqueueOpsAlert(alert: {
-  dedupeKey: string;
-  subject: string;
-  body: string;
-}): Promise<boolean> {
+export async function enqueueOpsAlert(alert: OpsAlert): Promise<boolean> {
   const inserted = await insertOpsAlert(alert);
-  if (inserted) console.error(`[ops] queued ${alert.dedupeKey}: ${alert.subject}`);
+  if (inserted) noteQueued(alert);
   return inserted;
+}
+
+/**
+ * The SAME enqueue as one statement, for a producer whose alert must commit
+ * with the change it reports — in its own transaction, or in one statement
+ * with `onlyIf` over a data-modifying CTE — so a crash between the two can
+ * never leave the change without its alert (F4-1 T7 review, Codex #1). Rows
+ * `[{ id }]` when queued; call `noteQueued` then.
+ */
+export function opsAlertStatement(alert: OpsAlert, onlyIf?: SQL): SQL {
+  return opsAlertInsert(alert, onlyIf);
+}
+
+/** The log line every queued alert gets. */
+export function noteQueued(alert: OpsAlert): void {
+  console.error(`[ops] queued ${alert.dedupeKey}: ${alert.subject}`);
 }
 
 /**

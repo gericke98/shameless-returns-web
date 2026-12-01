@@ -45,7 +45,7 @@ import { FatalError, RetryableError } from "workflow";
 import { readQuery, writeDb } from "@/db/drizzle";
 import { lifecycleMayDispatch } from "@/lib/submissionStates";
 import type { VerifiedOrderId } from "@/lib/server/identity";
-import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
+import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
 import { ServiceNotConfigured } from "@/lib/server/serviceEnv";
 
 export type EffectKind = "shopify_return" | "correos_label" | "amphora_create" | "amphora_approve" | "notify";
@@ -180,6 +180,26 @@ export type EffectSpec<Req> = {
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 const writer = (scope: LifecycleScope) => writeDb(scope.job);
+
+type Alert = { dedupeKey: string; subject: string; body: string };
+
+/**
+ * A state change and the alert that reports it, as ONE statement: `change`
+ * (an UPDATE … RETURNING) is a data-modifying CTE, and the outbox insert runs
+ * only if it changed a row. Both commit or neither does, so no crash or failed
+ * insert can leave the state without its alert (Codex #1). True if the change
+ * happened.
+ */
+async function changeWithAlert(scope: LifecycleScope, change: SQL, alert: Alert): Promise<boolean> {
+  const [rows] = await writer(scope).transact([
+    sql`WITH changed AS (${change}),
+             queued AS (${opsAlertStatement(alert, sql`EXISTS (SELECT 1 FROM changed)`)})
+        SELECT (SELECT count(*) FROM changed)::int AS changed, (SELECT count(*) FROM queued)::int AS queued`,
+  ]);
+  const result = rows?.[0] ?? { changed: 0, queued: 0 };
+  if (Number(result.queued) > 0) noteQueued(alert);
+  return Number(result.changed) > 0;
+}
 
 /** Insert the effect if it does not exist (SELF approvals are per tracking attempt). */
 export async function ensureEffect(scope: LifecycleScope, ref: EffectRef): Promise<void> {
@@ -320,81 +340,86 @@ async function release(scope: LifecycleScope, effectId: string, token: string, r
  * like a claim (undispatched, this generation). Null when the guard lost.
  */
 async function recordRefused(scope: LifecycleScope, row: EffectRow, reason: string): Promise<boolean> {
-  const rows = rowsOf(
-    await writer(scope).execute(sql`
+  return changeWithAlert(
+    scope,
+    sql`
       UPDATE shipment_effects e
          SET state = 'refused', last_error = ${reason}, outcome_at = now()
         FROM return_shipments sh, return_submissions s
        WHERE ${owned(scope, row.id)}
-      RETURNING e.id`)
+      RETURNING e.id`,
+    {
+      dedupeKey: `effect-refused:${row.id}`,
+      subject: `RETURN EFFECT REFUSED — ${row.kind} for submission ${scope.submissionId}`,
+      body: [
+        `The return lifecycle refused to send a ${row.kind}${row.command_key ? ` (${row.command_key})` : ""}:`,
+        `something it needs first is not true. Nothing was sent; the lifecycle has stopped.`,
+        ``,
+        `Order:       ${scope.orderId}`,
+        `Submission:  ${scope.submissionId}`,
+        `Effect:      ${row.id}`,
+        `Why:         ${reason}`,
+        ``,
+        `Fix the cause, then let lifecycle recovery send it:`,
+        `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-effect.ts --effect ${row.id} --redispatch --by <you> --evidence "<what you fixed>" --write`,
+      ].join("\n"),
+    }
   );
-  if (rows.length !== 1) return false;
-  await enqueueOpsAlert({
-    dedupeKey: `effect-refused:${row.id}`,
-    subject: `RETURN EFFECT REFUSED — ${row.kind} for submission ${scope.submissionId}`,
-    body: [
-      `The return lifecycle refused to send a ${row.kind}${row.command_key ? ` (${row.command_key})` : ""}:`,
-      `something it needs first is not true. Nothing was sent; the lifecycle has stopped.`,
-      ``,
-      `Order:       ${scope.orderId}`,
-      `Submission:  ${scope.submissionId}`,
-      `Effect:      ${row.id}`,
-      `Why:         ${reason}`,
-      ``,
-      `Fix the cause, then let lifecycle recovery send it:`,
-      `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-effect.ts --effect ${row.id} --redispatch --by <you> --evidence "<what you fixed>" --write`,
-    ].join("\n"),
-  });
-  return true;
 }
 
 /** dispatched → unknown, by whoever holds the row now (re-entry has no token of its own). */
 async function markUnknown(scope: LifecycleScope, row: Pick<EffectRow, "id" | "kind" | "command_key">, reason: string, evidence?: unknown) {
-  await writer(scope).execute(sql`
-    UPDATE shipment_effects
-       SET state = 'unknown', last_error = ${reason},
-           evidence = COALESCE(${evidence === undefined ? null : JSON.stringify(evidence)}::jsonb, evidence),
-           outcome_at = now()
-     WHERE id = ${row.id} AND state = 'dispatched'`);
-  await enqueueOpsAlert({
-    dedupeKey: `effect-unknown:${row.id}`,
-    subject: `RETURN EFFECT UNKNOWN — ${row.kind} for submission ${scope.submissionId}`,
-    body: [
-      `The return lifecycle sent a ${row.kind}${row.command_key ? ` (${row.command_key})` : ""} and cannot`,
-      `tell whether it happened. It will NOT be sent again automatically.`,
-      ``,
-      `Order:       ${scope.orderId}`,
-      `Submission:  ${scope.submissionId}`,
-      `Effect:      ${row.id}`,
-      `Why:         ${reason}`,
-      ``,
-      `Check the provider, then record what is true:`,
-      `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-effect.ts --effect ${row.id} --confirmed <external id> --by <you> --evidence "<what you saw>" --write`,
-      `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-effect.ts --effect ${row.id} --rejected --by <you> --evidence "<what you saw>" --write`,
-      `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-effect.ts --effect ${row.id} --redispatch --by <you> --evidence "<proof it never happened>" --write`,
-    ].join("\n"),
-  });
+  await changeWithAlert(
+    scope,
+    sql`
+      UPDATE shipment_effects
+         SET state = 'unknown', last_error = ${reason},
+             evidence = COALESCE(${evidence === undefined ? null : JSON.stringify(evidence)}::jsonb, evidence),
+             outcome_at = now()
+       WHERE id = ${row.id} AND state = 'dispatched'
+      RETURNING id`,
+    {
+      dedupeKey: `effect-unknown:${row.id}`,
+      subject: `RETURN EFFECT UNKNOWN — ${row.kind} for submission ${scope.submissionId}`,
+      body: [
+        `The return lifecycle sent a ${row.kind}${row.command_key ? ` (${row.command_key})` : ""} and cannot`,
+        `tell whether it happened. It will NOT be sent again automatically.`,
+        ``,
+        `Order:       ${scope.orderId}`,
+        `Submission:  ${scope.submissionId}`,
+        `Effect:      ${row.id}`,
+        `Why:         ${reason}`,
+        ``,
+        `Check the provider, then record what is true:`,
+        `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-effect.ts --effect ${row.id} --confirmed <external id> --by <you> --evidence "<what you saw>" --write`,
+        `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-effect.ts --effect ${row.id} --rejected --by <you> --evidence "<what you saw>" --write`,
+        `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-effect.ts --effect ${row.id} --redispatch --by <you> --evidence "<proof it never happened>" --write`,
+      ].join("\n"),
+    }
+  );
 }
 
 /** D3: the service is not configured here. Nothing left the process. */
 async function markNotConfigured(scope: LifecycleScope, row: EffectRow, error: ServiceNotConfigured) {
   const reason = `not-configured:${error.service}`;
-  await writer(scope).execute(sql`
-    UPDATE shipment_effects SET last_error = ${reason} WHERE id = ${row.id} AND state = 'undispatched'`);
-  await enqueueOpsAlert({
-    dedupeKey: `effect-not-configured:${row.id}`,
-    subject: `RETURN EFFECT NOT CONFIGURED — ${row.kind} for submission ${scope.submissionId}`,
-    body: [
-      `The return lifecycle could not send a ${row.kind}: ${error.message}.`,
-      `Nothing was sent. The effect stays undispatched; the run has ended.`,
-      ``,
-      `Order:       ${scope.orderId}`,
-      `Submission:  ${scope.submissionId}`,
-      `Effect:      ${row.id}`,
-      ``,
-      `Configure the service; lifecycle recovery restarts the run.`,
-    ].join("\n"),
-  });
+  await changeWithAlert(
+    scope,
+    sql`UPDATE shipment_effects SET last_error = ${reason} WHERE id = ${row.id} AND state = 'undispatched' RETURNING id`,
+    {
+      dedupeKey: `effect-not-configured:${row.id}`,
+      subject: `RETURN EFFECT NOT CONFIGURED — ${row.kind} for submission ${scope.submissionId}`,
+      body: [
+        `The return lifecycle could not send a ${row.kind}: ${error.message}.`,
+        `Nothing was sent. The effect stays undispatched; the run has ended.`,
+        ``,
+        `Order:       ${scope.orderId}`,
+        `Submission:  ${scope.submissionId}`,
+        `Effect:      ${row.id}`,
+        ``,
+        `Configure the service; lifecycle recovery restarts the run.`,
+      ].join("\n"),
+    }
+  );
 }
 
 function resultOf(row: EffectRow): EffectResult | null {

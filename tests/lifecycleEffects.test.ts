@@ -429,6 +429,82 @@ describe("refused (T7 §1b)", () => {
   });
 });
 
+// ── Codex #1: a state change and its alert commit together ─────────────────
+// A failing outbox insert stands in for any crash between the two: under the
+// old code the state committed first and the alert was lost.
+describe("a state change and its ops alert are one commit (Codex #1)", () => {
+  beforeAll(async () => {
+    await env.ready;
+  });
+  beforeEach(async () => {
+    await env.reset();
+    await q(`DROP TRIGGER IF EXISTS outbox_down ON ops_alerts`);
+  });
+  const outboxDown = () =>
+    env.pg.exec(`CREATE OR REPLACE FUNCTION outbox_down() RETURNS trigger LANGUAGE plpgsql AS $$
+                   BEGIN RAISE EXCEPTION 'outbox down'; END $$;
+                 CREATE TRIGGER outbox_down BEFORE INSERT ON ops_alerts FOR EACH ROW EXECUTE FUNCTION outbox_down();`);
+  const outboxUp = () => q(`DROP TRIGGER IF EXISTS outbox_down ON ops_alerts`);
+
+  it("refused: no alert, no refusal — the effect stays undispatched and the step retries; then both land", async () => {
+    await seed();
+    const s = spec(async () => ({ kind: "confirmed", externalId: "X", evidence: null }), {
+      prepare: async () => {
+        throw new FatalError("no SKUs resolved");
+      },
+    });
+    await outboxDown();
+    await expect(runEffect(s)).rejects.toThrow(/outbox down/);
+    expect(await effectRow()).toMatchObject({ state: "undispatched" });
+    expect(await alerts()).toEqual([]);
+    await outboxUp();
+    expect(await runEffect(s)).toMatchObject({ status: "rejected", state: "refused" });
+    expect(await alerts()).toEqual([`effect-refused:${(await effectRow()).id}`]);
+    expect(s.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("unknown: a re-entry that cannot queue its alert leaves the row dispatched for the next attempt", async () => {
+    await seed();
+    await q(`UPDATE shipment_effects SET state = 'dispatched', claim_token = gen_random_uuid(), generation = 1,
+               request = '{"x":1}'::jsonb, dispatched_at = now()`);
+    const s = spec(async () => ({ kind: "confirmed", externalId: "NEVER", evidence: null }));
+    await outboxDown();
+    await expect(runEffect(s)).rejects.toThrow(/outbox down/);
+    expect((await effectRow()).state).toBe("dispatched");
+    await outboxUp();
+    expect(await runEffect(s)).toMatchObject({ status: "unknown" });
+    expect(await alerts()).toEqual([`effect-unknown:${(await effectRow()).id}`]);
+    expect(s.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("not configured: last_error and its alert land together", async () => {
+    await seed();
+    const s = spec(async () => ({ kind: "confirmed", externalId: "X", evidence: null }), {
+      prepare: async () => {
+        throw new ServiceNotConfigured("correos" as any, ["CORREOS_USER"]);
+      },
+    });
+    await outboxDown();
+    await expect(runEffect(s)).rejects.toThrow(/outbox down/);
+    expect(await effectRow()).toMatchObject({ state: "undispatched", last_error: null });
+    await outboxUp();
+    await expect(runEffect(s)).rejects.toSatisfy((e: unknown) => FatalError.is(e));
+    expect(await effectRow()).toMatchObject({ last_error: "not-configured:correos" });
+    expect(await alerts()).toEqual([`effect-not-configured:${(await effectRow()).id}`]);
+  });
+
+  it("a change that did not happen queues nothing (the alert is conditional on the change)", async () => {
+    await seed("processing", 2); // generation 1 no longer owns it: the refusal loses
+    const s = spec(async () => ({ kind: "confirmed", externalId: "X", evidence: null }), {
+      prepare: async () => {
+        throw new FatalError("no SKUs resolved");
+      },
+    });
+    await expect(runEffect(s)).rejects.toSatisfy((e: unknown) => FatalError.is(e));
+    expect(await alerts()).toEqual([]);
+  });
+});
+
 // ── T7 §1c + N3: applied_at ────────────────────────────────────────────────
 describe("applied_at (T7 §1c, N3)", () => {
   beforeAll(async () => {

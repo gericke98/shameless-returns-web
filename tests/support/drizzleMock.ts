@@ -8,6 +8,7 @@
 // `module` is read lazily, so a mock whose `default` is a getter over a
 // database started in beforeAll keeps working.
 import { lookupAttempts, opsAlerts } from "@/db/schema";
+import { opsAlertInsert, type OpsAlert } from "@/db/opsAlertInsert";
 
 const boundTo = (handle: () => any, table: unknown) => ({
   insert: () => handle().insert(table),
@@ -30,7 +31,16 @@ export function drizzleModule(module: { default: any; transact?: (s: any[]) => P
     },
     readQuery: (s: any) => (module.readQuery ? module.readQuery(s) : Promise.resolve({ rows: [] })),
     writeDb: (_capability: unknown) => writable(),
-    opsAlertsWriter: boundTo(writable, opsAlerts),
+    opsAlertsWriter: {
+      ...boundTo(writable, opsAlerts),
+      // Production's statement, through the test's transact (or, for a test
+      // that built only a drizzle handle, that handle's execute).
+      insertAlert: async (alert: OpsAlert) => {
+        if (module.transact) return (await module.transact([opsAlertInsert(alert)]))[0] ?? [];
+        const result = await module.default.execute(opsAlertInsert(alert));
+        return result?.rows ?? result ?? [];
+      },
+    },
     lookupAttemptsWriter: boundTo(writable, lookupAttempts),
   };
 }

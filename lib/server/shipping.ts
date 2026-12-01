@@ -25,7 +25,7 @@ import axios from "axios";
 import { eq } from "drizzle-orm";
 import { preregisterDomesticReturn } from "./amphoraReturn";
 import { alertOps } from "./opsAlert";
-import { describeError } from "@/lib/describeError";
+import { describeError, describeErrorWithStack } from "@/lib/describeError";
 import {
   correosLabelEnv,
   correosTrackingEnv,
@@ -255,7 +255,7 @@ async function sendShippingLabel(
 
     return { status: 200, data: response.data };
   } catch (error) {
-    console.error("Shipping label error:", error);
+    console.error("Shipping label error:", describeErrorWithStack(error));
     return { status: 501, error: "Failed to create shipping label" };
   }
 }
@@ -449,7 +449,7 @@ export async function createShippingLabel(id: VerifiedOrderId): Promise<number> 
   } catch (error: any) {
     console.error(
       `Correos label ${trackingNumber} IS REGISTERED for order ${id} but post-registration steps failed — tracking and/or the customer email may be missing. Needs manual follow-up. Error:`,
-      error?.response?.data || error?.message || error
+      describeError(error)
     );
   }
 
@@ -549,7 +549,7 @@ export async function obtainLastStatus(
   } catch (error) {
     // A network failure is not evidence about the parcel. Report "unknown"
     // rather than any status that implies we learned something.
-    console.error(`Error fetching tracking data for ${trackingNumber}:`, error);
+    console.error(`Error fetching tracking data for ${trackingNumber}:`, describeErrorWithStack(error));
     return UNKNOWN_TRACKING;
   }
 }
@@ -608,7 +608,7 @@ export async function readCarrierMovement(
     });
     return carrierMovement(response.data);
   } catch (error) {
-    console.error(`Could not read movement for ${locator}:`, error);
+    console.error(`Could not read movement for ${locator}:`, describeErrorWithStack(error));
     return "unreadable";
   }
 }

@@ -28,6 +28,7 @@ import {
 } from "@/lib/amphoraWebhook";
 import { alertOps } from "@/lib/server/opsAlert";
 import { postmarkEnv } from "@/lib/server/serviceEnv";
+import { describeError } from "@/lib/describeError";
 
 const POSTMARK_API_URL = "https://api.postmarkapp.com/email";
 
@@ -74,7 +75,7 @@ async function sendEmail(payload: Record<string, unknown>): Promise<number> {
   } catch (error: any) {
     console.error(
       "Amphora status email error:",
-      error?.response?.data || error?.message || error
+      describeError(error)
     );
     return 500;
   }

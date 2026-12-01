@@ -14,6 +14,7 @@ import { settleSubmission } from "@/lib/settlement/settle";
 import { alertOps } from "@/lib/server/opsAlert";
 import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
 import { verifyCronRequest } from "@/lib/server/cron";
+import { describeError } from "@/lib/describeError";
 
 /**
  * Settle the returns that are already sitting in the warehouse.
@@ -73,7 +74,7 @@ export async function GET(req: Request) {
   try {
     returns = await getAmphoraReturns();
   } catch (error: any) {
-    console.error("[auto-approve] could not list returns:", error?.message || error);
+    console.error("[auto-approve] could not list returns:", describeError(error));
     return NextResponse.json({ error: "Amphora unreachable" }, { status: 502 });
   }
 
@@ -101,7 +102,7 @@ export async function GET(req: Request) {
   } catch (error: any) {
     // Without this we cannot tell paid from unpaid, and the whole point of the
     // job is not paying twice. Refuse the run.
-    console.error("[auto-approve] could not read Shopify return statuses:", error?.message || error);
+    console.error("[auto-approve] could not read Shopify return statuses:", describeError(error));
     return NextResponse.json({ error: "Shopify unreachable" }, { status: 502 });
   }
 
@@ -119,7 +120,7 @@ export async function GET(req: Request) {
   } catch (error: any) {
     // An unresolved SKU is never eligible, so a failure here would hold every
     // order for a reason that says nothing. Refuse the run instead.
-    console.error("[auto-approve] could not read variant SKUs:", error?.message || error);
+    console.error("[auto-approve] could not read variant SKUs:", describeError(error));
     return NextResponse.json({ error: "Shopify unreachable" }, { status: 502 });
   }
 
@@ -228,7 +229,7 @@ export async function GET(req: Request) {
     } catch (error: any) {
       // One bad order must not stop the sweep — the rest are still owed their
       // money.
-      console.error(`[auto-approve] ${label} failed:`, error?.message || error);
+      console.error(`[auto-approve] ${label} failed:`, describeError(error));
       held.push({ order: label, reason: "threw" });
       // Say only what is true. A throw BEFORE the first `settleSubmission`
       // cannot have moved a cent, and an alert that says otherwise sends
@@ -243,12 +244,12 @@ export async function GET(req: Request) {
               `The daily auto-approve run threw while settling ${label}.`,
               `Every effect is an operation in the settlement ledger, so nothing is paid twice: anything dispatched is judged from Shopify's evidence by the recovery cron.`,
               `Check the order's settlement operations if this repeats.`,
-              `Error: ${error?.message || error}`,
+              `Error: ${describeError(error)}`,
             ].join("\n")
           : [
               `The daily auto-approve run threw while EVALUATING ${label}, before any payout was attempted.`,
               `NO MONEY MOVED and nothing was written. The order is simply held for the next run.`,
-              `Error: ${error?.message || error}`,
+              `Error: ${describeError(error)}`,
             ].join("\n")
       );
     }

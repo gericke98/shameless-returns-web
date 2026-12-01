@@ -14,6 +14,7 @@ import { NextResponse } from "next/server";
 import { CLIENT_ERROR_MAX_BYTES, parseClientErrorReport } from "@/lib/clientErrorReport";
 import { currentOrderId } from "@/lib/orderAccess";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
+import { describeErrorWithStack } from "@/lib/describeError";
 
 export const dynamic = "force-dynamic";
 
@@ -63,7 +64,7 @@ export async function POST(request: Request) {
         ].join("\n"),
       });
     } catch (error) {
-      console.error("[client-error] could not queue the ops alert:", error);
+      console.error("[client-error] could not queue the ops alert:", describeErrorWithStack(error));
     }
   }
 

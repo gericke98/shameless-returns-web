@@ -12,6 +12,7 @@
 // effect happened; the ledger treats it as "stays dispatched".
 
 import { ServiceNotConfigured, shopifyEnv, type ShopifyEnv } from "@/lib/server/serviceEnv";
+import { describeError } from "@/lib/describeError";
 
 /** Every settlement call is made against this version (see the S2 plan). */
 export const SHOPIFY_API_VERSION = "2026-04";
@@ -47,7 +48,7 @@ export async function shopifyGraphQL(
     const body = await response.json();
     return { kind: "answer", body };
   } catch (error: any) {
-    return { kind: "no-answer", error: String(error?.message ?? error) };
+    return { kind: "no-answer", error: describeError(error) };
   }
 }
 

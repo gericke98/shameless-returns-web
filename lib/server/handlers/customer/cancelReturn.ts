@@ -16,6 +16,7 @@ import { alertOps } from "@/lib/server/opsAlert";
 import { postmarkEnv } from "@/lib/server/serviceEnv";
 import { finishCancellation, releaseCancellation } from "@/lib/server/submissionScope";
 import { dictionaries, readLocale } from "@/lib/i18n";
+import { describeError } from "@/lib/describeError";
 
 export const cancelReturnInput = z.strictObject({ expectedOrderId: z.string() });
 
@@ -106,7 +107,7 @@ export async function cancelReturnHandler(
     if (!((order as any)?.returnMethod === "SELF" && missing)) {
       console.error(
         `Cancel aborted for ${orderId}: Amphora would not cancel the return:`,
-        error?.message || error
+        describeError(error)
       );
       // Nothing moved: settlement may have it back.
       await giveBack();
@@ -169,7 +170,7 @@ export async function cancelReturnHandler(
     await alertOps(
       `Order rows NOT reset after cancelling ${(order as any).orderNumber}`,
       `Order ${orderId} was cancelled at the customer's request and refunded, but ` +
-        `finishCancellation threw:\n${error?.message || error}\n\n` +
+        `finishCancellation threw:\n${describeError(error)}\n\n` +
         `The order and/or its lines may still carry confirmed = true and a return_id for a ` +
         `Shopify return that is already cancelled, so the dashboard may show a PHANTOM live ` +
         `return. Its submission stays held by cancellation, so settlement will not pay it; ` +
@@ -215,6 +216,6 @@ async function sendCancellationEmail(order: {
       }
     );
   } catch (error: any) {
-    console.error(`Cancellation email failed for ${order.orderNumber}:`, error?.message);
+    console.error(`Cancellation email failed for ${order.orderNumber}:`, describeError(error));
   }
 }

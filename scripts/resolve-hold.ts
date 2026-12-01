@@ -16,6 +16,7 @@
 import "dotenv/config";
 import { userInfo } from "node:os";
 import { parseArgs } from "node:util";
+import { describeErrorWithStack } from "@/lib/describeError";
 
 async function main() {
   const { values } = parseArgs({
@@ -69,6 +70,6 @@ async function main() {
 main()
   .then(() => process.exit(process.exitCode ?? 0))
   .catch((e) => {
-    console.error(e);
+    console.error(describeErrorWithStack(e));
     process.exit(1);
   });

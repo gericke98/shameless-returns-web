@@ -3,6 +3,7 @@ import { hash } from "bcryptjs";
 import { neon } from "@neondatabase/serverless";
 import { drizzle } from "drizzle-orm/neon-http";
 import { users } from "@/db/schema";
+import { describeErrorWithStack } from "@/lib/describeError";
 
 // Load environment variables
 config();
@@ -24,7 +25,7 @@ async function createAdminUser() {
       hashedPassword,
     });
   } catch (error) {
-    console.error("Error creating admin user:", error);
+    console.error("Error creating admin user:", describeErrorWithStack(error));
   }
 }
 

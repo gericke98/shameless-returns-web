@@ -17,6 +17,7 @@ import {
 } from "@/lib/trackingStatus";
 import { submissionsOfRows } from "@/lib/settlement/ledger";
 import { settlementKeyOf } from "@/lib/dashboardGrouping";
+import { describeErrorWithStack } from "@/lib/describeError";
 
 export const metadata: Metadata = {
   title: "Admin Dashboard | Shameless Returns",
@@ -49,7 +50,7 @@ async function loadReturnRows() {
   try {
     variantInfoById = await getVariantsByIds(variantIds);
   } catch (error) {
-    console.error("Error fetching variant info:", error);
+    console.error("Error fetching variant info:", describeErrorWithStack(error));
   }
 
   // Which submission each row's settle button executes (finding 10).
@@ -117,7 +118,7 @@ async function loadReturnRows() {
         } catch (error) {
           console.error(
             `Error processing new product info for variant ${product.new_variant_id}:`,
-            error
+            describeErrorWithStack(error)
           );
           // Fallback to just the variant title if we can't process it
           newProductInfo = {

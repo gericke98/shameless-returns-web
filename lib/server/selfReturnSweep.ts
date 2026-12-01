@@ -8,6 +8,7 @@ import { nudgeDue, ALERT_AFTER_DAYS } from "@/lib/selfReturnNudges";
 import { sendSelfReturnReminder } from "@/lib/server/selfReturnEmails";
 import { readLocale } from "@/lib/i18n";
 import { alertOps } from "./opsAlert";
+import { describeError } from "@/lib/describeError";
 
 /**
  * Chase self-booked returns that never came back with a tracking number.
@@ -88,7 +89,7 @@ export async function sweepSelfReturns(
       // notification.
       console.error(
         `[self-return-sweep] ${order.orderNumber ?? order.id} failed:`,
-        error?.message || error
+        describeError(error)
       );
     }
   }

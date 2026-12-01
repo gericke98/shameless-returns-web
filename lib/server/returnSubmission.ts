@@ -13,6 +13,7 @@ import { createShippingLabel } from "./shipping";
 import { createInternationalReturn } from "./amphoraReturn";
 import { createSelfBookedReturn } from "./selfBookedReturn";
 import type { VerifiedOrderId } from "./identity";
+import { describeError, describeErrorWithStack } from "@/lib/describeError";
 
 /**
  * Route the physical return. Three lanes:
@@ -56,7 +57,7 @@ export async function persistOrderLocale(id: VerifiedOrderId) {
     const locale = readLocale((await cookies()).get(LOCALE_COOKIE)?.value);
     await writeDb(id).update(orders).set({ locale }).where(eq(orders.id, id));
   } catch (error) {
-    console.error(`Failed to persist locale for order ${id}:`, error);
+    console.error(`Failed to persist locale for order ${id}:`, describeErrorWithStack(error));
   }
 }
 
@@ -93,7 +94,7 @@ export async function persistReturnMethod(id: VerifiedOrderId, method: ReturnMet
         `The customer's chosen return lane (${method}) could not be written to the order.`,
         ``,
         `Order:   ${id}`,
-        `Failure: ${error instanceof Error ? error.message : String(error)}`,
+        `Failure: ${describeError(error)}`,
         ``,
         `The row is the only channel that survives the Stripe redirect, so the`,
         `webhook would have booked the wrong lane. The submit has fallen back to`,

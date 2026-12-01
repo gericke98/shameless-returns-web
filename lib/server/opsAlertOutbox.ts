@@ -16,6 +16,7 @@ import {
   markOpsAlertFailed,
 } from "@/db/opsAlerts";
 import { alertOps, sendOpsAlert } from "./opsAlert";
+import { describeError } from "@/lib/describeError";
 
 /** Rows sent per dispatch. Bounds a Postmark outage to ~5 × 5 s of a cron's
  *  budget; the rest wait for the next run. */
@@ -49,7 +50,7 @@ export async function enqueueOpsAlerts(
       await enqueueOpsAlert(alert);
     } catch (error: any) {
       failed += 1;
-      const detail = String(error?.message || error);
+      const detail = describeError(error);
       console.error(`[ops-outbox] could not queue ${alert.dedupeKey}:`, detail);
       await alertOps(
         alert.subject,

@@ -25,6 +25,7 @@ import { config } from "dotenv";
 config({ path: ".env" });
 
 import { neon } from "@neondatabase/serverless";
+import { describeErrorWithStack } from "@/lib/describeError";
 
 async function main() {
   const args = process.argv.slice(2);
@@ -89,6 +90,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error(error);
+  console.error(describeErrorWithStack(error));
   process.exit(1);
 });

@@ -25,6 +25,7 @@ import {
   persistOrderLocale,
   persistReturnMethod,
 } from "@/lib/server/returnSubmission";
+import { describeError, describeErrorWithStack } from "@/lib/describeError";
 
 export const submitReturnInput = z.strictObject({
   expectedOrderId: z.string(),
@@ -123,7 +124,7 @@ async function alertReturnWithoutLabel(id: VerifiedOrderId, detail: string) {
       ].join("\n")
     );
   } catch (alertError) {
-    console.error("Could not raise the no-label alert:", alertError);
+    console.error("Could not raise the no-label alert:", describeErrorWithStack(alertError));
   }
 }
 
@@ -150,7 +151,7 @@ async function alertSubmitRefused(id: VerifiedOrderId, isCredit: boolean | null,
       ].join("\n"),
     });
   } catch (alertError) {
-    console.error("Could not queue the submit-refused alert:", alertError);
+    console.error("Could not queue the submit-refused alert:", describeErrorWithStack(alertError));
   }
 }
 
@@ -213,20 +214,20 @@ export async function submitReturnHandler(
       await alertReturnWithoutLabel(id, `carrier booking returned ${statusLabel}`);
     }
   } catch (error) {
-    console.error("Error in order processing:", error);
-    const detail = error instanceof Error ? error.message : String(error);
+    console.error("Error in order processing:", describeErrorWithStack(error));
+    const detail = describeError(error);
     // Attempt to undo database changes if there was an error
     try {
       await revertFinalOrder(id);
       await alertReturnWithoutLabel(id, detail);
     } catch (undoError) {
-      console.error("Failed to revert database changes:", undoError);
+      console.error("Failed to revert database changes:", describeErrorWithStack(undoError));
       // Worse than the original failure: our records now disagree with
       // reality as well. Say so, rather than reporting only the first error.
       await alertReturnWithoutLabel(
         id,
         `${detail} — AND the revert then failed (${
-          undoError instanceof Error ? undoError.message : String(undoError)
+          describeError(undoError)
         }), so the database may be inconsistent`
       );
     }

@@ -3,6 +3,7 @@ import { sweepReceiptShortfalls } from "@/lib/server/receiptShortfallSweep";
 import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { systemTarget } from "@/lib/server/identity";
+import { describeError } from "@/lib/describeError";
 
 /**
  * Detect short receipts and queue their ops alerts.
@@ -24,7 +25,7 @@ export async function GET(req: Request) {
   } catch (error: any) {
     // An upstream read failed (Amphora, Shopify, the database): nothing was
     // decided, nothing opened or resolved. The next run starts over.
-    const detail = String(error?.message || error);
+    const detail = describeError(error);
     console.error("[receipt-shortfalls] sweep failed:", detail);
     // A sweep that keeps failing detects nothing, silently. One alert per UTC
     // day of failure: loud enough to notice, not every 15 minutes.

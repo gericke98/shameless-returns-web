@@ -21,6 +21,7 @@ import {
 import { refundSourceFor } from "@/lib/server/replacementOrder";
 import { eq } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
+import { describeErrorWithStack } from "@/lib/describeError";
 
 /**
  * NOT session-gated, deliberately.
@@ -233,7 +234,7 @@ export async function confirmSubmission(sub: VerifiedSubmission) {
   } catch (error) {
     console.error(
       `Order ${id}: refundSourceFor failed after returnCreate succeeded — storing no refund transaction (settlement will alert):`,
-      error
+      describeErrorWithStack(error)
     );
     refundSource = { transactionId: null, transactionAmount: null };
   }

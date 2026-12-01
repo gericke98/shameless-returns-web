@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { dispatchOpsAlerts } from "@/lib/server/opsAlertOutbox";
 import { verifyCronRequest } from "@/lib/server/cron";
+import { describeError } from "@/lib/describeError";
 
 /**
  * Deliver the durable ops-alert outbox (`ops_alerts`).
@@ -23,7 +24,7 @@ export async function GET(req: Request) {
   } catch (error: any) {
     // Rows stay pending and the next run retries them. A 500 makes the failure
     // visible in Vercel's cron view rather than reporting zero sent.
-    console.error("[ops-alerts] dispatch failed:", error?.message || error);
+    console.error("[ops-alerts] dispatch failed:", describeError(error));
     return NextResponse.json({ error: "dispatch failed" }, { status: 500 });
   }
 }

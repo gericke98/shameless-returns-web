@@ -44,6 +44,7 @@ import { feesForCountry, feesForWeight, resolveFee, sameZone, centsToEuros } fro
 import { resolveZone } from "@/lib/zones";
 import { defaultMethodFor, selfBookingOffered } from "@/lib/returnMethods";
 import type { OrderItem, Product } from "@/types";
+import { describeErrorWithStack } from "@/lib/describeError";
 
 const ORDER_ID = "13282550841670";
 
@@ -330,6 +331,6 @@ async function main() {
 main()
   .then(() => process.exit(process.exitCode ?? 0))
   .catch((err) => {
-    console.error(err);
+    console.error(describeErrorWithStack(err));
     process.exit(1);
   });

@@ -25,6 +25,7 @@ import type { ActionResult, HandlerResult } from "@/lib/actionResult";
 import { adminTarget, fromSession, type AdminTarget, type VerifiedOrderId } from "./identity";
 import { orderScope, type OrderScope } from "./orderScope";
 import { enqueueOpsAlert } from "./opsAlertOutbox";
+import { describeError, describeErrorWithStack } from "@/lib/describeError";
 
 export type CustomerContext = { orderId: VerifiedOrderId; order: OrderScope };
 /**
@@ -57,7 +58,7 @@ function rethrowControlFlow(error: unknown) {
  * cannot be queued.
  */
 async function reportActionError(name: string, orderId: string | null, error: unknown): Promise<void> {
-  const detail = error instanceof Error ? error.stack || error.message : String(error);
+  const detail = describeErrorWithStack(error);
   console.error(`[action-error] ${JSON.stringify({ name, orderId, error: detail })}`);
   try {
     await enqueueOpsAlert({
@@ -77,7 +78,7 @@ async function reportActionError(name: string, orderId: string | null, error: un
       `[action-error-alert-failed] ${JSON.stringify({
         name,
         orderId,
-        error: alertError instanceof Error ? alertError.message : String(alertError),
+        error: describeError(alertError),
       })}`
     );
   }

@@ -121,6 +121,7 @@ import {
 import { stripeClient } from "@/lib/stripe";
 import type { Product } from "@/types";
 import type Stripe from "stripe";
+import { describeErrorWithStack } from "@/lib/describeError";
 
 // ---------------------------------------------------------------------------
 // IO — the pure decision logic lives in lib/exchangeOverchargeAudit.ts and is
@@ -667,6 +668,6 @@ async function main() {
 main()
   .then(() => process.exit(0))
   .catch((err) => {
-    console.error("FAILED:", err);
+    console.error("FAILED:", describeErrorWithStack(err));
     process.exit(1);
   });

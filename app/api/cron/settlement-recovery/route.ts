@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { recoverSettlements } from "@/lib/settlement/recovery";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { systemTarget } from "@/lib/server/identity";
+import { describeError } from "@/lib/describeError";
 
 /**
  * Move every settlement operation nobody is moving (S2 plan L5): pending ones
@@ -26,7 +27,7 @@ export async function GET(req: Request) {
   try {
     return NextResponse.json(await recoverSettlements(systemTarget("settlement-recovery"), { deadline: Date.now() + BUDGET_MS }));
   } catch (error: any) {
-    console.error("[settlement-recovery] failed:", error?.message || error);
+    console.error("[settlement-recovery] failed:", describeError(error));
     return NextResponse.json({ error: "recovery failed" }, { status: 500 });
   }
 }

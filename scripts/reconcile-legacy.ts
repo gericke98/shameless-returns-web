@@ -72,6 +72,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { parseArgs } from "node:util";
 import React from "react";
+import { describeError, describeErrorWithStack } from "@/lib/describeError";
 
 // db/queries.ts (the catalogue the legacy terms value lines with) wraps
 // exports in React's request-scoped cache(), absent outside Next.
@@ -248,7 +249,7 @@ async function main() {
         if (!rootReads.has(root)) rootReads.set(root, await reads.readRootRefunds(root));
         r.rootRefunds = rootReads.get(root)!;
       } catch (e: any) {
-        r.rootRefunds = { ok: false, error: `root unresolvable: ${e?.message ?? e}` };
+        r.rootRefunds = { ok: false, error: `root unresolvable: ${describeError(e)}` };
       }
     }
     if (need.giftCard && line.giftCardId) r.giftCard = await reads.readGiftCard(line.giftCardId);
@@ -394,7 +395,7 @@ async function main() {
           }
           stripeRead = { ok: true, sessions };
         } catch (e: any) {
-          stripeRead = { ok: false, error: String(e?.message ?? e) };
+          stripeRead = { ok: false, error: describeError(e) };
         }
       }
       return stripeRead;
@@ -495,6 +496,6 @@ async function main() {
 main()
   .then(() => process.exit(process.exitCode ?? 0))
   .catch((e) => {
-    console.error(e);
+    console.error(describeErrorWithStack(e));
     process.exit(1);
   });

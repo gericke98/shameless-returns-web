@@ -30,6 +30,7 @@ import { readFileSync } from "fs";
 import { join } from "path";
 import { matchReturnsToOrderIds } from "../lib/amphoraReturnMatch";
 import { isInternationalOrder } from "../lib/countries";
+import { describeError } from "@/lib/describeError";
 
 const AGENT_ENV = join(
   process.env.HOME ?? "",
@@ -284,6 +285,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("watch-amphora-carriers failed:", err?.message ?? err);
+  console.error("watch-amphora-carriers failed:", describeError(err));
   process.exitCode = 2;
 });

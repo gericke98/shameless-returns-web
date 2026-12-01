@@ -14,6 +14,7 @@ import "server-only";
 // (a server module) and `tests/refundPayment.test.ts`.
 
 import { stripeClient } from "@/lib/stripe";
+import { describeErrorWithStack } from "@/lib/describeError";
 
 export type RefundOutcome = {
   refunded: boolean;
@@ -103,7 +104,7 @@ export async function refundOrderPayment(
     );
     return { refunded: true };
   } catch (error) {
-    console.error(`Refund failed for order ${order.id}:`, error);
+    console.error(`Refund failed for order ${order.id}:`, describeErrorWithStack(error));
     return { refunded: false, reason: "error" };
   }
 }

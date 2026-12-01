@@ -1,0 +1,293 @@
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { HookNotFoundError } from "workflow/errors";
+import { configureShopify } from "./support/serviceEnv";
+import { settlementDatabase } from "./support/settlementDb";
+
+// F4-1 T7 §5: lifecycle recovery against the REAL 0017 SQL on PGlite, with
+// Workflow's client API (start / getRun / resumeHook) faked at its boundary.
+// One case per clause of the eligibility rule and per run state.
+
+configureShopify();
+process.env.USERNAME_CORREOS = "correos-user";
+process.env.PASSWORD_CORREOS = "correos-pass";
+process.env.CODIGO_ETIQUETADOR_CORREOS = "LBL1";
+process.env.AMPHORA_API_KEY = "amphora-key";
+process.env.AMPHORA_TENANT_ID = "Shameless";
+process.env.POSTMARK_SERVER_TOKEN = "pm-token";
+process.env.NEXT_PUBLIC_APP_URL = "https://returns.example";
+
+const env = settlementDatabase();
+vi.mock("@/db/drizzle", async () =>
+  (await import("./support/drizzleMock")).drizzleModule({
+    get default() {
+      return env.db;
+    },
+    transact: (s: any[]) => env.transact(s),
+    readQuery: (s: any) => env.readQuery(s),
+  } as any)
+);
+vi.mock("react", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react")>()),
+  cache: (fn: unknown) => fn,
+}));
+const wf = vi.hoisted(() => ({
+  status: new Map<string, string>(),
+  start: vi.fn(),
+  resumeHook: vi.fn(),
+}));
+vi.mock("workflow/api", () => ({
+  start: wf.start,
+  getRun: (id: string) => ({ status: Promise.resolve(wf.status.get(id) ?? "running") }),
+  resumeHook: wf.resumeHook,
+}));
+
+import { systemTarget } from "@/lib/server/identity";
+import { plannedEffects, lifecycleToken, type LaneMethod } from "@/lib/lifecycle/lanes";
+import { lifecycleCandidates, recoverLifecycles } from "@/lib/lifecycle/recovery";
+import { wakeLifecycle } from "@/lib/lifecycle/run";
+import { runPlanned } from "@/lib/lifecycle/steps";
+import { resolveEffect } from "@/lib/lifecycle/resolveEffect";
+
+const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
+const mint = (orderId: string) => systemTarget(orderId, "lifecycle-recovery");
+const recover = (limit?: number) => recoverLifecycles(mint, { deadline: Date.now() + 60_000, limit });
+
+const A = { sub: "11111111-1111-4111-8111-111111111111", ship: "33333333-3333-4333-8333-333333333333", order: "100" };
+const B = { sub: "11111111-1111-4111-8111-222222222222", ship: "33333333-3333-4333-8333-444444444444", order: "200" };
+const C = { sub: "11111111-1111-4111-8111-333333333333", ship: "33333333-3333-4333-8333-555555555555", order: "300" };
+const ATTEMPT = "55555555-5555-4555-8555-555555555555";
+
+type Seed = typeof A;
+
+async function seed(t: Seed, method: LaneMethod, opts: { ago?: string; runId?: string | null } = {}) {
+  await q(`INSERT INTO orders (id, order_number, subtotal, email, shipping_name, shipping_address1, shipping_zip,
+             shipping_city, shipping_province, shipping_country, shipping_phone, locale)
+           VALUES ($1, $2, 0, 'ana@example.com', 'Ana Ruiz', 'Calle Mayor 12', '28001', 'Madrid', 'Madrid', 'Spain', '600000000', 'es')`,
+    [t.order, `#${t.order}`]);
+  await q(`INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents,
+             outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
+             stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, lifecycle_generation, workflow_run_id)
+           VALUES ($1, $2, 'processing', 'credit', $3, 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now() - $4::interval, 1, $5)`,
+    [t.sub, t.order, method, opts.ago ?? "1 hour", opts.runId === undefined ? null : opts.runId]);
+  await q(`INSERT INTO return_shipments (id, submission_id, order_id, method) VALUES ($1, $2, $3, $4)`, [t.ship, t.sub, t.order, method]);
+  for (const [i, e] of plannedEffects(method, { domesticPreregister: false }).entries()) {
+    await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key, seq) VALUES ($1, $2, $3, $4)`, [t.ship, e.kind, e.commandKey, i + 1]);
+  }
+}
+
+const set = (t: Seed, kind: string, commandKey: string, state: string, extra = "") =>
+  q(`UPDATE shipment_effects SET state = '${state}', claim_token = gen_random_uuid(), generation = 1, request = '{}'::jsonb,
+       dispatched_at = now() - interval '1 hour', outcome_at = now()${extra}
+     WHERE shipment_id = $1 AND kind = $2 AND command_key = $3`, [t.ship, kind, commandKey]);
+const confirm = (t: Seed, kind: string, commandKey = "") => set(t, kind, commandKey, "confirmed", ", applied_at = now(), external_id = 'X'");
+const ids = async () => (await lifecycleCandidates(50)).map((c) => c.submissionId);
+const sub = async (t: Seed) => (await q(`SELECT * FROM return_submissions WHERE id = $1`, [t.sub]))[0];
+
+beforeAll(async () => {
+  await env.ready;
+});
+beforeEach(async () => {
+  await env.reset();
+  vi.clearAllMocks();
+  wf.status.clear();
+  wf.start.mockImplementation(async (_fn: unknown, [input]: any[]) => ({ runId: `run-${input.submissionId}-g${input.generation}` }));
+});
+
+describe("lifecycle recovery: which submissions are unfinished", () => {
+  it("a planned effect still undispatched, past the 2-minute grace", async () => {
+    await seed(A, "AMPHORA");
+    await seed(B, "AMPHORA", { ago: "1 minute" });
+    expect(await ids()).toEqual([A.sub]);
+  });
+
+  it("every planned effect done (and not SELF) is finished", async () => {
+    await seed(A, "AMPHORA");
+    for (const [k, c] of [["shopify_return", ""], ["amphora_create", ""], ["notify", "collection"]]) await confirm(A, k, c);
+    expect(await ids()).toEqual([]);
+  });
+
+  it("stopped (§2): an unknown or refused planned effect, or a provider's refusal of a non-email — never restarted", async () => {
+    await seed(A, "AMPHORA");
+    await set(A, "shopify_return", "", "unknown");
+    expect(await ids()).toEqual([]);
+    await env.reset();
+    await seed(A, "AMPHORA");
+    await confirm(A, "shopify_return");
+    await q(`UPDATE shipment_effects SET state = 'refused', outcome_at = now(), last_error = 'no SKUs' WHERE kind = 'amphora_create'`);
+    expect(await ids()).toEqual([]);
+  });
+
+  it("rev 1 defect 1: a REJECTED email does not stop it — the rest of the plan still runs", async () => {
+    await seed(A, "CORREOS");
+    await confirm(A, "shopify_return");
+    await confirm(A, "correos_label");
+    await set(A, "notify", "label", "rejected");
+    // Domestic plan without pre-registration ends at notify:label; give it a
+    // later effect to prove the rule, not the plan's length.
+    await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key, seq) VALUES ($1, 'amphora_create', '', 4)`, [A.ship]);
+    expect(await ids()).toEqual([A.sub]);
+    expect((await recover()).started).toEqual([{ submission: A.sub, generation: 1 }]);
+  });
+
+  it("rev 1 defect 2: label confirmed but not on file → skipped; a label stored later resumes it", async () => {
+    await seed(A, "CORREOS");
+    await confirm(A, "shopify_return");
+    await confirm(A, "correos_label");
+    expect(await ids()).toEqual([]);
+    expect(wf.start).not.toHaveBeenCalled();
+    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, created_at) VALUES ($1, 'PQ1', 'JVBERi0x', $2, now())`, [A.order, A.ship]);
+    expect(await ids()).toEqual([A.sub]);
+  });
+
+  it("C3: an operator's unapplied confirmation restarts it — even when the label is missing — and is applied once", async () => {
+    await seed(A, "CORREOS");
+    await confirm(A, "shopify_return");
+    await set(A, "correos_label", "", "unknown");
+    const [{ id }] = await q(`SELECT id FROM shipment_effects WHERE kind = 'correos_label'`);
+    await resolveEffect(systemTarget("resolve-effect"), id, { verb: "confirmed", externalId: "PQ9ES", by: "santi", evidence: "in Correos" }, { write: true });
+    expect(await ids()).toEqual([A.sub]);
+
+    const input = { submissionId: A.sub, orderId: A.order, generation: 1 };
+    const job = systemTarget(A.order, "return-lifecycle");
+    expect(await runPlanned(job, input, A.ship, { kind: "correos_label", commandKey: "" })).toMatchObject({ status: "confirmed", externalId: "PQ9ES" });
+    const [first] = await q(`SELECT applied_at FROM shipment_effects WHERE id = $1`, [id]);
+    expect(first.applied_at).not.toBeNull();
+    expect((await q(`SELECT locator, carrier FROM return_shipments WHERE id = $1`, [A.ship]))[0]).toEqual({ locator: "PQ9ES", carrier: "CORREOS" });
+    await runPlanned(job, input, A.ship, { kind: "correos_label", commandKey: "" });
+    expect((await q(`SELECT applied_at FROM shipment_effects WHERE id = $1`, [id]))[0].applied_at).toEqual(first.applied_at);
+    // Applied, and now the label really is missing: waiting for a human, not restarted.
+    expect(await ids()).toEqual([]);
+  });
+
+  it("N3: an unapplied confirmation of a kind with no domain writes (notify) restarts it once, then it is finished", async () => {
+    await seed(A, "AMPHORA");
+    await confirm(A, "shopify_return");
+    await confirm(A, "amphora_create");
+    await set(A, "notify", "collection", "unknown");
+    const [{ id }] = await q(`SELECT id FROM shipment_effects WHERE kind = 'notify'`);
+    await resolveEffect(systemTarget("resolve-effect"), id, { verb: "confirmed", externalId: "msg-1", by: "santi", evidence: "in Postmark" }, { write: true });
+    expect(await ids()).toEqual([A.sub]);
+    const input = { submissionId: A.sub, orderId: A.order, generation: 1 };
+    expect(await runPlanned(systemTarget(A.order, "return-lifecycle"), input, A.ship, { kind: "notify", commandKey: "collection" })).toMatchObject({
+      status: "confirmed",
+    });
+    expect(await ids()).toEqual([]);
+  });
+
+  it("SELF: unfinished until an approval is confirmed", async () => {
+    await seed(A, "SELF");
+    for (const [k, c] of [["shopify_return", ""], ["amphora_create", ""], ["notify", "instructions"]]) await confirm(A, k, c);
+    expect(await ids()).toEqual([A.sub]);
+    await q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state, decided_by, decided_at)
+             VALUES ($1, $2, 'NX9', 'NACEX', 'u', 'verified', 'ops', now())`, [ATTEMPT, A.ship]);
+    await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key) VALUES ($1, 'amphora_approve', $2)`, [A.ship, ATTEMPT]);
+    await confirm(A, "amphora_approve", ATTEMPT);
+    expect(await ids()).toEqual([]);
+  });
+});
+
+describe("lifecycle recovery: what it does per run state", () => {
+  it("no run recorded → this generation's run is started and recorded", async () => {
+    await seed(A, "AMPHORA");
+    expect((await recover()).started).toEqual([{ submission: A.sub, generation: 1 }]);
+    expect(wf.start.mock.calls[0][2]).toEqual({ experimental_hook: { token: lifecycleToken(A.sub, 1) } });
+    expect(await sub(A)).toMatchObject({ lifecycle_generation: 1, workflow_run_id: `run-${A.sub}-g1` });
+  });
+
+  it("running → skipped", async () => {
+    await seed(A, "AMPHORA", { runId: "r1" });
+    wf.status.set("r1", "running");
+    expect(await recover()).toMatchObject({ started: [], running: 1 });
+    expect(wf.start).not.toHaveBeenCalled();
+  });
+
+  it("C6: pending → the SAME generation is started again (the SDK re-publishes a lost first message)", async () => {
+    await seed(A, "AMPHORA", { runId: "r1" });
+    wf.status.set("r1", "pending");
+    wf.start.mockRejectedValueOnce(Object.assign(new (await import("workflow/errors")).HookConflictError(lifecycleToken(A.sub, 1), "r1")));
+    expect((await recover()).started).toEqual([{ submission: A.sub, generation: 1 }]);
+    expect(wf.start.mock.calls[0][1]).toEqual([{ submissionId: A.sub, orderId: A.order, generation: 1 }]);
+    expect(await sub(A)).toMatchObject({ lifecycle_generation: 1, workflow_run_id: "r1" });
+  });
+
+  it("ended (failed, completed, cancelled) → generation n+1 by compare-and-set, then started", async () => {
+    for (const status of ["failed", "completed", "cancelled"]) {
+      await env.reset();
+      wf.start.mockClear();
+      await seed(A, "AMPHORA", { runId: "r1" });
+      wf.status.set("r1", status);
+      expect((await recover()).started).toEqual([{ submission: A.sub, generation: 2 }]);
+      expect(wf.start.mock.calls[0][2]).toEqual({ experimental_hook: { token: lifecycleToken(A.sub, 2) } });
+      expect(await sub(A)).toMatchObject({ lifecycle_generation: 2, workflow_run_id: `run-${A.sub}-g2` });
+    }
+  });
+
+  it("configuration missing for the next effect → skipped (waitingForConfig), no generation churn", async () => {
+    await seed(A, "AMPHORA", { runId: "r1" });
+    wf.status.set("r1", "failed");
+    await confirm(A, "shopify_return");
+    const saved = process.env.AMPHORA_API_KEY;
+    delete process.env.AMPHORA_API_KEY;
+    try {
+      expect(await recover()).toMatchObject({ started: [], waitingForConfig: [{ submission: A.sub, kind: "amphora_create" }] });
+    } finally {
+      process.env.AMPHORA_API_KEY = saved;
+    }
+    expect(wf.start).not.toHaveBeenCalled();
+    expect(await sub(A)).toMatchObject({ lifecycle_generation: 1 });
+    expect((await recover()).started).toEqual([{ submission: A.sub, generation: 2 }]);
+  });
+
+  it("C4: fair rotation — skipped candidates move to the back; the scan reaches everyone", async () => {
+    for (const [t, run] of [[A, "ra"], [B, "rb"], [C, "rc"]] as const) {
+      await seed(t, "SELF", { runId: run });
+      wf.status.set(run, "running");
+    }
+    const checked = async () =>
+      (await q(`SELECT id FROM return_submissions WHERE lifecycle_checked_at IS NOT NULL ORDER BY id`)).map((r) => r.id);
+    expect(await recover(2)).toMatchObject({ running: 2 });
+    expect(await checked()).toEqual([A.sub, B.sub]);
+    expect((await lifecycleCandidates(2)).map((c) => c.submissionId)).toEqual([C.sub, A.sub]);
+    await recover(2);
+    expect(await checked()).toEqual([A.sub, B.sub, C.sub]);
+  });
+
+  it("C7: a running SELF run with a verified attempt and no approval for it is re-woken from the data", async () => {
+    await seed(A, "SELF", { runId: "r1" });
+    wf.status.set("r1", "running");
+    await q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state, decided_by, decided_at)
+             VALUES ($1, $2, 'NX9', 'NACEX', 'u', 'verified', 'ops', now())`, [ATTEMPT, A.ship]);
+    wf.resumeHook.mockResolvedValue({});
+    expect((await recover()).woken).toEqual([{ submission: A.sub, attempt: ATTEMPT }]);
+    expect(wf.resumeHook).toHaveBeenCalledWith(lifecycleToken(A.sub, 1), { attemptId: ATTEMPT });
+    // Once the run has created the approval effect, nothing more to wake.
+    wf.resumeHook.mockClear();
+    await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key) VALUES ($1, 'amphora_approve', $2)`, [A.ship, ATTEMPT]);
+    expect((await recover()).woken).toEqual([]);
+    expect(wf.resumeHook).not.toHaveBeenCalled();
+  });
+
+  it("a start that fails is reported and alerted (hourly dedupe)", async () => {
+    await seed(A, "AMPHORA");
+    wf.start.mockRejectedValue(new Error("world unavailable"));
+    expect((await recover()).failedToStart).toEqual([{ submission: A.sub, error: "world unavailable" }]);
+    await recover();
+    expect((await q(`SELECT dedupe_key FROM ops_alerts`)).map((r) => r.dedupe_key)).toEqual([
+      expect.stringMatching(/^lifecycle-recovery-failed:/),
+    ]);
+  });
+});
+
+describe("wakeLifecycle (T7 §4 producer contract)", () => {
+  it("resumes the CURRENT generation's start Hook; HookNotFoundError is success (no run alive)", async () => {
+    await seed(A, "SELF");
+    await q(`UPDATE return_submissions SET lifecycle_generation = 3`);
+    wf.resumeHook.mockResolvedValueOnce({});
+    expect(await wakeLifecycle(systemTarget(A.order, "x"), A.sub, ATTEMPT)).toEqual({ woken: true, generation: 3 });
+    expect(wf.resumeHook).toHaveBeenCalledWith(lifecycleToken(A.sub, 3), { attemptId: ATTEMPT });
+    wf.resumeHook.mockRejectedValueOnce(new HookNotFoundError(lifecycleToken(A.sub, 3)));
+    expect(await wakeLifecycle(systemTarget(A.order, "x"), A.sub, ATTEMPT)).toEqual({ woken: false, generation: 3 });
+    wf.resumeHook.mockRejectedValueOnce(new Error("network"));
+    await expect(wakeLifecycle(systemTarget(A.order, "x"), A.sub, ATTEMPT)).rejects.toThrow("network");
+  });
+});

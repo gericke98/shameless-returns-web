@@ -17,6 +17,10 @@
       "schedule": "*/15 * * * *"
     },
     {
+      "path": "/api/cron/lifecycle-recovery",
+      "schedule": "*/15 * * * *"
+    },
+    {
       "path": "/api/cron/auto-approve",
       "schedule": "0 7 * * *"
     },

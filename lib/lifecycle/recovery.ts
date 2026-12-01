@@ -1,25 +1,48 @@
 import "server-only";
-// Lifecycle recovery (F4 plan R1, breakdown B5 + B7): the first phase of
-// settlement-recovery.
+// Lifecycle recovery (F4 plan R1, T7 §5; its own cron, app/api/cron/lifecycle-recovery).
 //
-// A submission's lifecycle is restarted when, and only when, the DATA says it is
-// unfinished and nothing is moving it:
-//   - unfinished: a planned effect is still undispatched/dispatched, or a SELF
-//     shipment has no confirmed approval yet;
-//   - not blocked: no effect waits for a human (unknown, rejected, or resolved
-//     as rejected) — restarting those would only stop again (B7);
-//   - nothing moving it: no run recorded for the current generation, or that run
-//     has ended (completed, failed, cancelled).
-// A recorded run that ended moves the generation n → n+1 (CAS) before the new
-// run starts, so the old run — if it were somehow still alive — can no longer
-// claim an effect. Never by run outcome alone: a run that "completed" because a
-// human was needed is blocked by its effect rows, not by how it ended.
+// A submission's lifecycle is (re)started when, and only when, the DATA says it
+// is unfinished and nothing is moving it.
+//
+// Eligible = the lifecycle may still dispatch for it, it is past a 2-minute
+//   grace (the request that accepted it is starting its run), AND
+//   - unfinished: a planned effect is `undispatched|dispatched`, OR an
+//     operator's confirmation is not applied yet (`resolved/confirmed`,
+//     `applied_at IS NULL`, §1c — whatever its plan position or downstream
+//     prerequisites), OR a SELF shipment has no confirmed approval;
+//   - NOT stopped: no effect matches lanes.ts `stopsLifecycleSql` — the same
+//     rule the run uses (§2);
+//   - NOT waiting for a label: a CORREOS shipment whose label is confirmed and
+//     applied, whose `notify:label` is undispatched, and with no label on file
+//     (preconditions.ts `labelOnFile`, the run's own rule, §3). A label stored
+//     later makes it eligible again.
+//
+// Fair rotation (C4): candidates are read oldest-CHECKED first
+// (`lifecycle_checked_at NULLS FIRST, id`) and stamped as each is checked, so
+// those recovery can only skip (a SELF run waiting for tracking) move to the
+// back and never monopolise the scan.
+//
+// Per candidate:
+//   - its next undispatched effect's provider is not configured here → skip
+//     (waitingForConfig) — no generation churn on a preview without Amphora;
+//   - its run is `running` → skip; a SELF run whose shipment has a `verified`
+//     attempt with no `amphora_approve` for it is re-woken from the data
+//     (round-2 C7: a producer that died between commit and resume);
+//   - `pending` → start the SAME generation: the SDK re-publishes a pending
+//     run's lost first queue message on a duplicate start (C6);
+//   - no run recorded → start this generation (idempotent per token);
+//   - ended (completed, failed, cancelled) → generation n → n+1 (CAS) and
+//     start: the old run, were any step of it still alive, can no longer claim.
 import { sql } from "drizzle-orm";
-import { readQuery } from "@/db/drizzle";
+import { readQuery, writeDb } from "@/db/drizzle";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import { lifecycleMayDispatch } from "@/lib/submissionStates";
-import { advanceGeneration, lifecycleRunState, startLifecycle } from "./run";
+import type { EffectKind } from "./effects";
+import { stopsLifecycleSql } from "./lanes";
+import { labelOnFile } from "./preconditions";
+import { providerConfigured } from "./providers/config";
+import { advanceGeneration, lifecycleRunState, startLifecycle, wakeLifecycle } from "./run";
 
 /** Leave a fresh submission to the request that is starting it. */
 const GRACE = "2 minutes";
@@ -27,17 +50,29 @@ const GRACE = "2 minutes";
 export type LifecycleRecoveryReport = {
   started: Array<{ submission: string; generation: number }>;
   running: number;
+  woken: Array<{ submission: string; attempt: string }>;
+  waitingForConfig: Array<{ submission: string; kind: EffectKind }>;
   failedToStart: Array<{ submission: string; error: string }>;
   budgetExhausted: boolean;
 };
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
-/** Submissions whose lifecycle is unfinished and not waiting for a human. */
-async function unfinishedLifecycles(limit: number) {
+type Candidate = {
+  submissionId: string;
+  orderId: string;
+  method: string;
+  nextKind: EffectKind | null;
+};
+
+/** The eligible submissions, oldest-checked first. */
+export async function lifecycleCandidates(limit: number): Promise<Candidate[]> {
   return rowsOf(
     await readQuery(sql`
-      SELECT s.id, s.order_id
+      SELECT s.id, s.order_id, sh.method,
+             (SELECT e.kind FROM shipment_effects e
+               WHERE e.shipment_id = sh.id AND e.state = 'undispatched'
+               ORDER BY e.seq NULLS LAST, e.created_at, e.id LIMIT 1) AS next_kind
         FROM return_submissions s
         JOIN return_shipments sh ON sh.submission_id = s.id AND sh.order_id = s.order_id
        WHERE ${lifecycleMayDispatch(sql`s`)}
@@ -46,18 +81,53 @@ async function unfinishedLifecycles(limit: number) {
            EXISTS (SELECT 1 FROM shipment_effects e
                     WHERE e.shipment_id = sh.id AND e.seq IS NOT NULL
                       AND e.state IN ('undispatched', 'dispatched'))
+           OR EXISTS (SELECT 1 FROM shipment_effects e
+                       WHERE e.shipment_id = sh.id AND e.state = 'resolved' AND e.resolution = 'confirmed'
+                         AND e.applied_at IS NULL)
            OR (sh.method = 'SELF' AND NOT EXISTS (
                  SELECT 1 FROM shipment_effects e
                   WHERE e.shipment_id = sh.id AND e.kind = 'amphora_approve'
                     AND (e.state = 'confirmed' OR (e.state = 'resolved' AND e.resolution = 'confirmed'))))
          )
-         AND NOT EXISTS (
-           SELECT 1 FROM shipment_effects e
-            WHERE e.shipment_id = sh.id
-              AND (e.state IN ('unknown', 'rejected') OR (e.state = 'resolved' AND e.resolution = 'rejected')))
-       ORDER BY s.processing_at
+         AND NOT EXISTS (SELECT 1 FROM shipment_effects e WHERE e.shipment_id = sh.id AND ${stopsLifecycleSql(sql`e`)})
+         AND NOT (
+           sh.method = 'CORREOS'
+           AND EXISTS (SELECT 1 FROM shipment_effects e
+                        WHERE e.shipment_id = sh.id AND e.kind = 'correos_label' AND e.applied_at IS NOT NULL)
+           AND EXISTS (SELECT 1 FROM shipment_effects e
+                        WHERE e.shipment_id = sh.id AND e.kind = 'notify' AND e.command_key = 'label'
+                          AND e.state = 'undispatched')
+           AND NOT ${labelOnFile(sql`sh`)}
+         )
+       ORDER BY s.lifecycle_checked_at NULLS FIRST, s.id
        LIMIT ${limit}`)
-  ).map((r) => ({ submissionId: String(r.id), orderId: String(r.order_id) }));
+  ).map((r) => ({
+    submissionId: String(r.id),
+    orderId: String(r.order_id),
+    method: String(r.method),
+    nextKind: (r.next_kind ?? null) as EffectKind | null,
+  }));
+}
+
+/** A verified SELF attempt that no approval effect exists for yet (C7 residue). */
+async function unwokenVerifiedAttempt(submissionId: string, orderId: string): Promise<string | null> {
+  const [row] = rowsOf(
+    await readQuery(sql`
+      SELECT t.id FROM tracking_attempts t
+        JOIN return_shipments sh ON sh.id = t.shipment_id
+       WHERE sh.submission_id = ${submissionId} AND sh.order_id = ${orderId} AND sh.method = 'SELF'
+         AND t.state = 'verified'
+         AND NOT EXISTS (SELECT 1 FROM shipment_effects e
+                          WHERE e.shipment_id = sh.id AND e.kind = 'amphora_approve' AND e.command_key = t.id::text)
+       ORDER BY t.decided_at, t.id LIMIT 1`)
+  );
+  return row ? String(row.id) : null;
+}
+
+/** Stamp the candidate as checked: it moves to the back of the next scan. */
+async function stampChecked(job: VerifiedOrderId, submissionId: string) {
+  await writeDb(job).execute(sql`
+    UPDATE return_submissions SET lifecycle_checked_at = now() WHERE id = ${submissionId} AND order_id = ${job}`);
 }
 
 /**
@@ -68,24 +138,43 @@ export async function recoverLifecycles(
   mint: (orderId: string) => VerifiedOrderId,
   options: { deadline: number; limit?: number }
 ): Promise<LifecycleRecoveryReport> {
-  const report: LifecycleRecoveryReport = { started: [], running: 0, failedToStart: [], budgetExhausted: false };
+  const report: LifecycleRecoveryReport = {
+    started: [],
+    running: 0,
+    woken: [],
+    waitingForConfig: [],
+    failedToStart: [],
+    budgetExhausted: false,
+  };
 
-  for (const { submissionId, orderId } of await unfinishedLifecycles(options.limit ?? 50)) {
+  for (const candidate of await lifecycleCandidates(options.limit ?? 50)) {
     if (Date.now() >= options.deadline) {
       report.budgetExhausted = true;
       break;
     }
+    const { submissionId, orderId } = candidate;
     const job = mint(orderId);
     try {
-      const { generation, state } = await lifecycleRunState(submissionId, orderId);
-      if (state === "pending" || state === "running") {
-        report.running++;
+      await stampChecked(job, submissionId);
+      if (candidate.nextKind && !providerConfigured(candidate.nextKind)) {
+        report.waitingForConfig.push({ submission: submissionId, kind: candidate.nextKind });
         continue;
       }
-      // No run recorded: the start never happened or was never recorded, so
-      // this generation's token is still the one to use (idempotent).
+      const { generation, state } = await lifecycleRunState(submissionId, orderId);
+      if (state === "running") {
+        report.running++;
+        if (candidate.method === "SELF") {
+          const attempt = await unwokenVerifiedAttempt(submissionId, orderId);
+          if (attempt && (await wakeLifecycle(job, submissionId, attempt)).woken) {
+            report.woken.push({ submission: submissionId, attempt });
+          }
+        }
+        continue;
+      }
+      // none: the start never happened or was never recorded; pending: its
+      // first message may be lost — both start THIS generation's token again.
       // A recorded run that ended: the next generation.
-      const next = state === "none" ? generation : await advanceGeneration(job, submissionId, generation);
+      const next = state === "none" || state === "pending" ? generation : await advanceGeneration(job, submissionId, generation);
       if (next === null) continue; // someone else moved it first
       await startLifecycle(job, submissionId, next);
       report.started.push({ submission: submissionId, generation: next });

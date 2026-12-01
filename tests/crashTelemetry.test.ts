@@ -29,7 +29,9 @@ vi.mock("@/lib/orderAccess", () => ({
   hasOrderAccess: async () => true,
 }));
 
-vi.mock("next/navigation", () => ({
+vi.mock("next/navigation", async (importOriginal) => ({
+  // The real module (so `unstable_rethrow` is Next's own), only `redirect` faked.
+  ...(await importOriginal<typeof import("next/navigation")>()),
   redirect: (to: string) => {
     throw Object.assign(new Error("NEXT_REDIRECT"), { to });
   },

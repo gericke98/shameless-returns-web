@@ -3,9 +3,9 @@
 # The build is NOT here: `next build` prerenders against real env vars; Vercel's preview build covers it.
 name: ci
 on:
-  pull_request:
-  push:
-    branches: [main]
+  push:            # every branch: same-repo PRs get their run from the branch push
+  pull_request:    # forks
+    types: [opened, synchronize, reopened]
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true

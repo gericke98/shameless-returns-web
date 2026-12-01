@@ -1,8 +1,7 @@
 "use client";
 import Image from "next/image";
 import Link from "next/link";
-import { useEffect } from "react";
-import { useFormState } from "react-dom";
+import { useActionState, useEffect } from "react";
 
 import Logo from "@/public/LOGO_2025.svg";
 import { FormInput } from "@/components/formInput";
@@ -23,7 +22,7 @@ export const InputComponent = () => {
 
   // The server answers with an i18n key, rendered here in the customer's language.
   const initialState: LookupState = { message: null };
-  const [state, formAction] = useFormState(lookupOrder, initialState);
+  const [state, formAction] = useActionState(lookupOrder, initialState);
 
   // Handle server action response
   useEffect(() => {

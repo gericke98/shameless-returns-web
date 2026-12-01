@@ -175,7 +175,7 @@ function formFields(formData: FormData): Record<string, FormDataEntryValue> {
 }
 
 /**
- * A public form action with the `useFormState` signature `(prevState,
+ * A public form action with the `useActionState` signature `(prevState,
  * formData)`. Used by exactly `lookupOrder`, which still redirects
  * server-side on success. Its state carries an i18n key, never text.
  */

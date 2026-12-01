@@ -26,9 +26,9 @@ import { ReturnStatusPanel } from "./components/returnStatusPanel";
 export const maxDuration = 60;
 
 type OrderPageProps = {
-  params: {
+  params: Promise<{
     id: string;
-  };
+  }>;
 };
 
 async function fetchOrderWithProducts(orderId: string) {
@@ -54,7 +54,8 @@ async function fetchOrderWithProducts(orderId: string) {
   };
 }
 
-export default async function OrderPage({ params }: OrderPageProps) {
+export default async function OrderPage(props: OrderPageProps) {
+  const params = await props.params;
   // Before anything is fetched or rendered. orders.id is the raw Shopify order
   // id — sequential and enumerable — and this page renders the customer's name,
   // street address and phone, so possession of the URL cannot be the credential.
@@ -75,7 +76,7 @@ export default async function OrderPage({ params }: OrderPageProps) {
 
   const feeTable = await getFeeTable();
 
-  const locale = readLocale(cookies().get(LOCALE_COOKIE)?.value);
+  const locale = readLocale((await cookies()).get(LOCALE_COOKIE)?.value);
 
   // Computed here for what to SHOW. `cancelReturnFunction` computes it again
   // from its own fresh reads — what this page rendered is a hint, never the

@@ -1,0 +1,30 @@
+# F2's CI gate (foundation plan §F2), added with F3: what must be green before anything merges.
+# Single-fork vitest: the default pool is non-deterministic in this repo (only the single-fork run counts).
+# The build is NOT here: `next build` prerenders against real env vars; Vercel's preview build covers it.
+name: ci
+on:
+  push:            # every branch: same-repo PRs get their run from the branch push
+  pull_request:    # forks
+    types: [opened, synchronize, reopened]
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Typecheck
+        # next-env.d.ts (image/asset module types) and route types are generated, not committed:
+        # `next typegen` writes them without a build (Next's documented CI form).
+        run: npx next typegen && npx tsc --noEmit
+      - name: Lint
+        run: npx eslint .
+      - name: Test (single fork)
+        run: npx vitest run --pool=forks --poolOptions.forks.singleFork=true

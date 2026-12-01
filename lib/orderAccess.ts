@@ -24,7 +24,7 @@ import type { VerifiedOrderId } from "@/lib/server/identity";
 export async function issueOrderAccess(orderId: VerifiedOrderId): Promise<void> {
   const expiresAt = Date.now() + ORDER_SESSION_TTL_MS;
 
-  cookies().set(ORDER_SESSION_COOKIE, signOrderSession(orderId, expiresAt), {
+  (await cookies()).set(ORDER_SESSION_COOKIE, signOrderSession(orderId, expiresAt), {
     httpOnly: true,
     // "lax", not "strict": the customer comes back from Stripe Checkout by a
     // top-level cross-site navigation, and "strict" would withhold the cookie
@@ -44,7 +44,7 @@ export async function issueOrderAccess(orderId: VerifiedOrderId): Promise<void> 
  * never reveals whether an order id names a real order.
  */
 export async function hasOrderAccess(orderId: string): Promise<boolean> {
-  const value = cookies().get(ORDER_SESSION_COOKIE)?.value;
+  const value = (await cookies()).get(ORDER_SESSION_COOKIE)?.value;
   return verifyOrderSession(value, orderId, Date.now());
 }
 
@@ -57,6 +57,6 @@ export async function hasOrderAccess(orderId: string): Promise<boolean> {
  * verification, it just answers "which" instead of "whether".
  */
 export async function currentOrderId(): Promise<string | null> {
-  const value = cookies().get(ORDER_SESSION_COOKIE)?.value;
+  const value = (await cookies()).get(ORDER_SESSION_COOKIE)?.value;
   return readOrderSession(value, Date.now());
 }

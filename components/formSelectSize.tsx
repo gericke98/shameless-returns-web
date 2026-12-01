@@ -1,12 +1,13 @@
 "use client";
-import { useState, ChangeEvent, useEffect } from "react";
+import { useState, ChangeEvent } from "react";
 import { cn } from "@/lib/utils";
 
 interface FormSelectSizeProps {
   name: string;
   title: string;
   options: { value: string; label: string; disabled?: boolean }[];
-  valueini?: string;
+  /** The selected size. Controlled: the parent owns it and updates it from `onChange`. */
+  value: string;
   required?: boolean;
   disabled?: boolean;
   className?: string;
@@ -17,25 +18,16 @@ export const FormSelectSize = ({
   name,
   title,
   options,
-  valueini,
+  value,
   required,
   disabled,
   className,
   onChange,
 }: FormSelectSizeProps) => {
-  const [value, setValue] = useState<string>(valueini || "");
   const [error, setError] = useState<string>("");
-
-  // Update internal state when valueini prop changes
-  useEffect(() => {
-    if (valueini !== undefined) {
-      setValue(valueini);
-    }
-  }, [valueini]);
 
   const handleChange = (e: ChangeEvent<HTMLSelectElement>) => {
     const newValue = e.target.value;
-    setValue(newValue);
     validateInput(newValue);
     onChange?.(newValue);
   };

@@ -30,10 +30,11 @@ function LoadingState() {
  * Home page component
  * Displays the order search form in a centered layout
  */
-type HomeProps = { searchParams?: { session?: string } };
+type HomeProps = { searchParams?: Promise<{ session?: string }> };
 
-const Home = ({ searchParams }: HomeProps) => {
-  const locale = readLocale(cookies().get(LOCALE_COOKIE)?.value);
+const Home = async (props: HomeProps) => {
+  const searchParams = await props.searchParams;
+  const locale = readLocale((await cookies()).get(LOCALE_COOKIE)?.value);
   // Set when /[id] turned someone away — no session, expired, or a session for
   // a different order. One message for all three: it must not reveal whether
   // the id they tried names a real order.

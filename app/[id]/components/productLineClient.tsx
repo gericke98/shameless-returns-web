@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import { useState, useMemo } from "react";
 import {
   Dialog,
   DialogContent,
@@ -23,6 +23,7 @@ import { cn } from "@/lib/utils";
 import { useLocale, useT } from "@/lib/i18n/context";
 import { formatEuros, type Dictionary, type Locale } from "@/lib/i18n";
 import { reasonLabel } from "@/lib/reasons";
+import { productOwningVariant } from "@/lib/exchangeSelection";
 import {
   indexCatalogue,
   replacementPrice,
@@ -187,22 +188,11 @@ const ProductDialog = ({
   t,
   locale,
 }: ProductDialogProps & { t: Dictionary; locale: Locale }) => {
-  const [newProduct, setNewProduct] = useState<Product | null>(null);
-
-  // Find the new product if a change has been made
-  useEffect(() => {
-    if (orderProduct.new_variant_id) {
-      // Find the product that matches the new variant ID
-      const foundProduct = allProducts.find((p) =>
-        p.variants.edges.some((v) => v.node.id === orderProduct.new_variant_id)
-      );
-      if (foundProduct) {
-        setNewProduct(foundProduct);
-      }
-    } else {
-      setNewProduct(null);
-    }
-  }, [orderProduct, allProducts]);
+  // The product owning the persisted replacement, derived from the line.
+  const newProduct = useMemo(
+    () => productOwningVariant(allProducts, orderProduct.new_variant_id) ?? null,
+    [allProducts, orderProduct.new_variant_id]
+  );
 
   const isNewProduct =
     newProduct?.id !== `gid://shopify/Product/${orderProduct.productId}`;
@@ -259,28 +249,17 @@ const ProductDialog = ({
             />
           </div>
           <div className="w-full mt-2">
+            {/* Keyed by line: the form's state is that line's selection. It opens
+                on the line as saved and follows it when the saved selection
+                changes (lib/exchangeSelection.ts openingIntent / resolveIntent). */}
             <FormProduct
+              key={orderProduct.id}
               product={product}
               orderProduct={orderProduct}
               changed={changed}
               setChanged={setChanged}
               onSuccess={onSuccess}
-              onItemChange={(updatedProduct) => {
-                if (onItemChange) {
-                  onItemChange(updatedProduct);
-                }
-                // Update the new product when a change is made
-                if (updatedProduct.new_variant_id) {
-                  const foundProduct = allProducts.find((p) =>
-                    p.variants.edges.some(
-                      (v) => v.node.id === updatedProduct.new_variant_id
-                    )
-                  );
-                  if (foundProduct) {
-                    setNewProduct(foundProduct);
-                  }
-                }
-              }}
+              onItemChange={onItemChange}
               allProducts={allProducts}
               fallbackRatio={fallbackRatio}
             />
@@ -302,27 +281,16 @@ export const ProductLineClient = ({
   const locale = useLocale();
   const [changed, setChanged] = useState<boolean>(false);
   const [open, setOpen] = useState<boolean>(false);
-  const [newProduct, setNewProduct] = useState<Product | null>(null);
-
-  // Find the new product if a change has been made
-  useEffect(() => {
-    if (orderProduct.new_variant_id) {
-      // Find the product that matches the new variant ID
-      const foundProduct = allProducts.find((p) =>
-        p.variants.edges.some((v) => v.node.id === orderProduct.new_variant_id)
-      );
-      if (foundProduct) {
-        setNewProduct(foundProduct);
-      }
-    } else {
-      setNewProduct(null);
-    }
-  }, [orderProduct, allProducts]);
+  // The product owning the persisted replacement, derived from the line.
+  const newProduct = useMemo(
+    () => productOwningVariant(allProducts, orderProduct.new_variant_id) ?? null,
+    [allProducts, orderProduct.new_variant_id]
+  );
 
   const isNewProduct =
     newProduct?.id !== `gid://shopify/Product/${orderProduct.productId}`;
   const imageSrc = product?.image?.src || "/placeholder.jpg";
-  const imageAlt = product.title || "Product image";
+  const imageAlt = product?.title || "Product image";
 
   // Same reasoning as ProductDialog's copy above: hoisted, and priced
   // against this line's own pairing rather than the catalogue's raw price.
@@ -358,7 +326,7 @@ export const ProductLineClient = ({
             height={140}
           />
           <ProductInfo
-            title={product.title}
+            title={product?.title ?? ""}
             variant={orderProduct.variant_title}
             price={orderProduct.price}
             action={orderProduct.action}
@@ -391,23 +359,7 @@ export const ProductLineClient = ({
               onItemChange(updatedItem);
             }
           }}
-          onItemChange={(updatedProduct) => {
-            if (onItemChange) {
-              onItemChange(updatedProduct);
-            }
-            // Update the new product when a change is made
-            if (updatedProduct.new_variant_id) {
-              const foundProduct = allProducts.find((p) =>
-                p.variants.edges.some(
-                  (v) => v.node.id === updatedProduct.new_variant_id
-                )
-              );
-
-              if (foundProduct) {
-                setNewProduct(foundProduct);
-              }
-            }
-          }}
+          onItemChange={onItemChange}
           allProducts={allProducts}
           fallbackRatio={fallbackRatio}
           t={t}

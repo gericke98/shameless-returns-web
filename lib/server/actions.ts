@@ -17,8 +17,7 @@ import "server-only";
 // The factories are synchronous and return the action closure; the session,
 // the admin session and the cookies are read on EACH call, inside it.
 import { z } from "zod";
-import { isRedirectError } from "next/dist/client/components/redirect";
-import { isNotFoundError } from "next/dist/client/components/not-found";
+import { unstable_rethrow } from "next/navigation";
 import { currentOrderId } from "@/lib/orderAccess";
 import { adminEmail } from "@/lib/requireAdmin";
 import type { MessageKey } from "@/lib/i18n";
@@ -43,9 +42,13 @@ export type PublicContext = Record<string, never>;
 type CustomerSchema = z.ZodType<{ expectedOrderId: string } & Record<string, unknown>, z.ZodTypeDef, unknown>;
 type CustomerInput<S extends CustomerSchema> = Omit<z.infer<S>, "expectedOrderId">;
 
-/** Rethrow Next's control-flow errors (redirect, notFound): they are not failures. */
+/**
+ * Rethrow Next's control-flow errors (redirect, notFound, …): they are not
+ * failures. Next's public API for exactly this (`unstable_rethrow`); the
+ * private `next/dist/...` helpers used before are gone in Next 16.
+ */
 function rethrowControlFlow(error: unknown) {
-  if (isRedirectError(error) || isNotFoundError(error)) throw error;
+  unstable_rethrow(error);
 }
 
 /**
@@ -172,7 +175,7 @@ function formFields(formData: FormData): Record<string, FormDataEntryValue> {
 }
 
 /**
- * A public form action with the `useFormState` signature `(prevState,
+ * A public form action with the `useActionState` signature `(prevState,
  * formData)`. Used by exactly `lookupOrder`, which still redirects
  * server-side on success. Its state carries an i18n key, never text.
  */

@@ -64,3 +64,19 @@ describe("variantGid", () => {
     );
   });
 });
+
+describe("productGid", () => {
+  it("builds the same GID from a bare id, a GID, or a double-prefixed GID", async () => {
+    const { productGid } = await import("@/lib/shopifyIds");
+    const gid = "gid://shopify/Product/15296978026822";
+    expect(productGid("15296978026822")).toBe(gid);
+    expect(productGid(15296978026822)).toBe(gid);
+    expect(productGid(gid)).toBe(gid);
+    expect(productGid(`gid://shopify/Product/${gid}`)).toBe(gid);
+  });
+
+  it("refuses what is not a product id", async () => {
+    const { productGid } = await import("@/lib/shopifyIds");
+    for (const bad of [null, undefined, "", "0x1", "gid://shopify/ProductVariant/1"]) expect(productGid(bad)).toBeNull();
+  });
+});

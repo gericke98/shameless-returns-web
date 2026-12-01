@@ -1,3 +1,4 @@
+import Link from "next/link";
 export default function EmptyState() {
   return (
     <div className="bg-white shadow-sm rounded-lg p-8 text-center">
@@ -24,12 +25,12 @@ export default function EmptyState() {
         Get started by creating a new return.
       </p>
       <div className="mt-6">
-        <a
+        <Link
           href="/"
           className="inline-flex items-center px-4 py-2 border border-transparent shadow-sm text-sm font-medium rounded-md text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500"
         >
           Create Return
-        </a>
+        </Link>
       </div>
     </div>
   );

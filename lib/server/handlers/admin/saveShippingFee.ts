@@ -1,6 +1,6 @@
 import "server-only";
 // The shipping-fee table editor (F1 spec §4 `saveShippingFee`).
-import { revalidateTag } from "next/cache";
+import { updateTag } from "next/cache";
 import { z } from "zod";
 import { writeDb } from "@/db/drizzle";
 import { SHIPPING_FEES_TAG } from "@/db/fees";
@@ -57,6 +57,8 @@ export async function saveShippingFeeHandler(
       set: { returnFeeCents, exchangeFeeCents, updatedAt: new Date() },
     });
 
-  revalidateTag(SHIPPING_FEES_TAG);
+  // Read-your-own-writes: the next request prices with the new fee (Next 16's
+  // Server Action form of what revalidateTag(tag) did on Next 14).
+  updateTag(SHIPPING_FEES_TAG);
   return ok({});
 }

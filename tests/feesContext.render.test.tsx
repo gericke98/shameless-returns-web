@@ -9,7 +9,7 @@
 // falls back to the stored address.
 
 import { afterEach, describe, expect, it } from "vitest";
-import { render, screen, act, cleanup } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup } from "@testing-library/react";
 import { FeesProvider, useFeeLegs, useDeliveryDraft } from "@/app/[id]/feesContext";
 import { DEFAULT_FEE_KEY, UNBOUNDED_MAX_GRAMS, resolveFee, type FeeTable } from "@/lib/fees";
 
@@ -48,15 +48,31 @@ const ORDER = {
   deliveryCountry: null,
 } as any;
 
-let setDraftRef: (d: any) => void = () => {};
+const US_DRAFT = {
+  name: "Ana Ruiz",
+  address1: "120 Broadway",
+  address2: null,
+  zip: "10271",
+  city: "New York",
+  province: "NY",
+  country: "US",
+};
 
+/** Sets the draft the way the app does: from an event handler. */
 function Probe() {
   const legs = useFeeLegs();
   const { setDraft } = useDeliveryDraft();
-  setDraftRef = setDraft;
   const { feeCents } = resolveFee(legs, { hasItems: true, netAmount: 0, grams: 500 });
-  return <span data-testid="fee">{feeCents}</span>;
+  return (
+    <>
+      <span data-testid="fee">{feeCents}</span>
+      <button onClick={() => setDraft(US_DRAFT)}>deliver to US</button>
+      <button onClick={() => setDraft(null)}>clear draft</button>
+    </>
+  );
 }
+
+const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
 
 describe("FeesProvider", () => {
   it("prices both legs in the collection zone with no draft", () => {
@@ -74,17 +90,7 @@ describe("FeesProvider", () => {
         <Probe />
       </FeesProvider>
     );
-    act(() => {
-      setDraftRef({
-        name: "Ana Ruiz",
-        address1: "120 Broadway",
-        address2: null,
-        zip: "10271",
-        city: "New York",
-        province: "NY",
-        country: "US",
-      });
-    });
+    click("deliver to US");
     // 500 collected in Spain + 1296 delivered to the US.
     expect(screen.getByTestId("fee").textContent).toBe("1796");
   });
@@ -95,18 +101,8 @@ describe("FeesProvider", () => {
         <Probe />
       </FeesProvider>
     );
-    act(() => {
-      setDraftRef({
-        name: "Ana Ruiz",
-        address1: "120 Broadway",
-        address2: null,
-        zip: "10271",
-        city: "New York",
-        province: "NY",
-        country: "US",
-      });
-    });
-    act(() => setDraftRef(null));
+    click("deliver to US");
+    click("clear draft");
     expect(screen.getByTestId("fee").textContent).toBe("850");
   });
 });

@@ -1,14 +1,8 @@
 "use client";
 
-import { startTransition, useEffect, useState } from "react";
+import { startTransition, useEffect } from "react";
 import { useRouter } from "next/navigation";
-import {
-  DEFAULT_LOCALE,
-  LOCALE_COOKIE,
-  dictionaries,
-  readLocale,
-  type Locale,
-} from "@/lib/i18n";
+import { useT } from "@/lib/i18n/context";
 import { reportClientError } from "@/lib/reportClientError";
 
 /**
@@ -30,21 +24,11 @@ export default function Error({
   error: Error & { digest?: string };
   reset: () => void;
 }) {
-  // The locale lives in a cookie that is not httpOnly (lib/server/handlers/setLocale.ts
-  // sets it without that flag), so a client component can read it. It is read in an
-  // effect rather than during render because this component can be rendered on
-  // the server, where `document` does not exist — a lazy initializer reading
-  // document.cookie would be a hydration mismatch. The one-frame Spanish
-  // default is the correct fallback anyway.
-  const [locale, setLocale] = useState<Locale>(DEFAULT_LOCALE);
+  // The root layout provides the locale it resolved from the `locale` cookie
+  // (app/layout.tsx), above this boundary, so the crash screen is in the
+  // customer's language from its first frame — on the server too.
+  const t = useT();
   const router = useRouter();
-
-  useEffect(() => {
-    const match = document.cookie.match(
-      new RegExp(`(?:^|; )${LOCALE_COOKIE}=([^;]*)`)
-    );
-    setLocale(readLocale(match ? decodeURIComponent(match[1]) : null));
-  }, []);
 
   useEffect(() => {
     console.error("Unhandled error rendered by app/error.tsx:", error);
@@ -52,8 +36,6 @@ export default function Error({
     // only trace was their console — #312973 left nothing we could read.
     reportClientError("boundary", error);
   }, [error]);
-
-  const t = dictionaries[locale];
 
   return (
     <main className="min-h-screen grid place-items-center bg-brand-paper">

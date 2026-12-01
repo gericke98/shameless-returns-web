@@ -97,6 +97,8 @@ describe("refundableQuantities: absence only from a complete answer", () => {
 
   it.each([
     ["HTTP 503", () => new Response("upstream unavailable", { status: 503 })],
+    // A non-2xx body is never an answer, however complete it looks.
+    ["HTTP 500 with a well-formed body", () => json(500, { data: { nodes: [null, null] } })],
     ["GraphQL errors (throttled)", () => json(200, { errors: [{ message: "Throttled", extensions: { code: "THROTTLED" } }] })],
     ["no data.nodes", () => json(200, { data: {} })],
     ["fewer nodes than ids", () => json(200, { data: { nodes: [node(FLI1, 1)] } })],

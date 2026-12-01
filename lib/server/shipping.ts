@@ -58,12 +58,12 @@ type ShippingResponse = {
 };
 
 // Constants
-const CORREOS_API_URL =
+export const CORREOS_API_URL =
   "https://preregistroenvios.correos.es/preregistroenvios";
 const POSTMARK_API_URL = "https://api.postmarkapp.com/email";
 
 // Helper functions
-function parseShippingName(fullName: string) {
+export function parseShippingName(fullName: string) {
   const parts = fullName.split(" ");
   let name = parts.slice(0, parts.length - 2).join(" ");
   let firstSurname = parts[parts.length - 2];
@@ -146,7 +146,7 @@ function generateCustomsBlock(order: any): string {
  * Pinned by tests/correosDestination.test.ts — nothing else would notice this
  * drifting again.
  */
-function generateSoapBody(order: any, name: string, firstSurname: string, labellerCode: string) {
+export function generateSoapBody(order: any, name: string, firstSurname: string, labellerCode: string) {
   const number = extractAddressNumber(order.shippingAddress1);
 
   return `

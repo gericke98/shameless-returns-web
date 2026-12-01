@@ -2,7 +2,7 @@ import "server-only";
 import axios from "axios";
 // Base, tenant, key and shop: refuses with `ServiceNotConfigured` when this
 // environment holds no Amphora keys.
-import { amphoraEnv } from "./serviceEnv";
+import { amphoraEnv, type AmphoraEnv } from "./serviceEnv";
 
 /**
  * Amphora Logistics Company API client (international returns/exchanges).
@@ -21,10 +21,19 @@ import { amphoraEnv } from "./serviceEnv";
 async function amphoraRequest<T = any>(
   method: "GET" | "POST" | "PATCH",
   path: string,
-  opts: { query?: Record<string, string>; body?: unknown } = {},
+  opts: { query?: Record<string, string>; body?: unknown; timeout?: number } = {},
 ): Promise<T> {
   const cfg = amphoraEnv();
-  const url = `${cfg.base}/${encodeURIComponent(cfg.tenant)}${path}`;
+  return amphoraCall<T>(cfg, method, `${cfg.base}/${encodeURIComponent(cfg.tenant)}${path}`, opts);
+}
+
+/** One request to an absolute Company API URL (a path above, or a `next_url`). */
+async function amphoraCall<T = any>(
+  cfg: AmphoraEnv,
+  method: "GET" | "POST" | "PATCH",
+  url: string,
+  opts: { query?: Record<string, string>; body?: unknown; timeout?: number } = {},
+): Promise<T> {
   const res = await axios.request<T>({
     method,
     url,
@@ -35,9 +44,53 @@ async function amphoraRequest<T = any>(
       Accept: "application/json",
       ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
     },
+    // No timeout unless the caller sets one (the lifecycle's effects do:
+    // a timeout there is an answer — "ambiguous" — not a hang).
+    ...(opts.timeout ? { timeout: opts.timeout } : {}),
     // Let callers decide on non-2xx via thrown error (axios throws by default).
   });
   return res.data;
+}
+
+/**
+ * Where the next page of a listing is, or null at the end.
+ *
+ * Company API pagination (company-api.yaml, tag "Pagination"): a listing
+ * returns `next_url` while results remain and `null` at the end; the client
+ * requests the URL it was given. The spec's example is a path under the API
+ * base (`/{company_id}/orders?created_after=…`); live responses are followed as
+ * absolute URLs (shameless-agent/tools/amph_scan.py). Both are accepted, and
+ * nothing else: an absolute URL on another origin would carry our API key
+ * there, and any other shape is refused rather than guessed at.
+ */
+export function nextAmphoraPage(base: string, next: unknown): string | null {
+  if (next === null || next === undefined || next === "") return null;
+  if (typeof next !== "string") throw new Error(`Amphora next_url is not a string: ${JSON.stringify(next)}`);
+  const origin = new URL(base).origin;
+  let url: URL;
+  if (/^https?:\/\//i.test(next)) url = new URL(next);
+  else if (next.startsWith("/")) url = new URL(`${base.replace(/\/+$/, "")}${next}`);
+  else throw new Error(`Amphora next_url has an unknown shape: ${next}`);
+  if (url.origin !== origin) throw new Error(`Amphora next_url ${next} leaves ${origin}`);
+  return url.toString();
+}
+
+/** Every page of `GET /returns` for this filter, following `next_url` to the end. */
+async function getAllReturnPages(query: Record<string, string>): Promise<AmphoraReturn[]> {
+  const cfg = amphoraEnv();
+  type Page = { return_orders?: AmphoraReturn[]; returns?: AmphoraReturn[]; next_url?: string | null };
+  const all: AmphoraReturn[] = [];
+  const seen = new Set<string>();
+  let page = await amphoraCall<Page>(cfg, "GET", `${cfg.base}/${encodeURIComponent(cfg.tenant)}/returns`, { query });
+  for (;;) {
+    all.push(...(page.return_orders ?? page.returns ?? []));
+    const next = nextAmphoraPage(cfg.base, page.next_url);
+    if (!next) return all;
+    // A cursor that repeats would loop forever: a provider fault, said out loud.
+    if (seen.has(next)) throw new Error(`Amphora next_url repeated: ${next}`);
+    seen.add(next);
+    page = await amphoraCall<Page>(cfg, "GET", next);
+  }
 }
 
 // ── Types (subset of the fields we use) ──────────────────────────────────────
@@ -175,13 +228,17 @@ export async function getAmphoraReturns(createdAfter?: string): Promise<AmphoraR
   return data.return_orders ?? data.returns ?? [];
 }
 
+/** Every return for one order name, across ALL pages (F4 R3: a read-back that
+ *  stops at page one can miss the record it is looking for). */
 export async function getAmphoraReturnsByOrderName(orderName: string): Promise<AmphoraReturn[]> {
-  const data = await amphoraRequest<{ return_orders?: AmphoraReturn[]; returns?: AmphoraReturn[] }>(
-    "GET",
-    "/returns",
-    { query: { order_names: orderName } },
-  );
-  return data.return_orders ?? data.returns ?? [];
+  return getAllReturnPages({ order_names: orderName });
+}
+
+/** The returns with these Amphora ids (max 50 per the spec), across all pages. */
+export async function getAmphoraReturnsByIds(ids: readonly string[]): Promise<AmphoraReturn[]> {
+  if (ids.length === 0) return [];
+  if (ids.length > 50) throw new Error(`getAmphoraReturnsByIds: ${ids.length} ids, the API takes at most 50`);
+  return getAllReturnPages({ ids: ids.join(",") });
 }
 
 // ── Writes (create real returns/collections — never call during discovery) ───
@@ -233,9 +290,15 @@ export function buildCreateReturnBody(
 /** Create a return (Amphora arranges carrier + garment collection). */
 export async function createAmphoraReturn(input: CreateReturnInput): Promise<AmphoraReturn> {
   const cfg = amphoraEnv();
-  const data = await amphoraRequest<{ return_order: AmphoraReturn }>("POST", "/returns", {
-    body: buildCreateReturnBody(input, cfg.shopName),
-  });
+  return postAmphoraReturnBody(buildCreateReturnBody(input, cfg.shopName));
+}
+
+/** `POST /returns` with a body already built (the lifecycle freezes it first). */
+export async function postAmphoraReturnBody(
+  body: ReturnType<typeof buildCreateReturnBody>,
+  opts: { timeout?: number } = {}
+): Promise<AmphoraReturn> {
+  const data = await amphoraRequest<{ return_order: AmphoraReturn }>("POST", "/returns", { body, ...opts });
   return data.return_order;
 }
 
@@ -268,12 +331,13 @@ export type AmphoraCarrierData = {
 
 export async function approveAmphoraReturn(
   returnId: string,
-  carrierData?: AmphoraCarrierData
+  carrierData?: AmphoraCarrierData,
+  opts: { timeout?: number } = {}
 ): Promise<AmphoraReturn> {
   const data = await amphoraRequest<{ return_order: AmphoraReturn }>(
     "PATCH",
     `/returns/${encodeURIComponent(returnId)}/approve`,
-    { body: carrierData ? { carrier_data: carrierData } : {} },
+    { body: carrierData ? { carrier_data: carrierData } : {}, ...opts },
   );
   return data.return_order;
 }

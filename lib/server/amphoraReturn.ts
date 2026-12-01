@@ -21,6 +21,7 @@ import {
   type AmphoraReturn,
 } from "./amphora";
 import { describeError } from "@/lib/describeError";
+import { correosTrackingUrl } from "@/lib/correosLabel";
 import { postmarkEnv, ServiceNotConfigured } from "./serviceEnv";
 
 const POSTMARK_API_URL = "https://api.postmarkapp.com/email";
@@ -378,7 +379,7 @@ export async function preregisterDomesticReturn(
     await approveAmphoraReturn(created.id, {
       carrier: "CORREOS",
       carrier_number: locator,
-      carrier_url: `https://www.correos.es/es/es/herramientas/localizador/envios/detalle?tracking-number=${encodeURIComponent(locator)}`,
+      carrier_url: correosTrackingUrl(locator),
     });
 
     console.log(

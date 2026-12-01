@@ -1,0 +1,108 @@
+import "server-only";
+// The `correos_label` effect (F4 plan rev 3 §A step 2, R3; F4-1 B1, T4): one
+// Correos PreRegistro for a CORREOS shipment.
+//
+// No reconcile and no re-booking: a Correos pre-registration cannot be
+// cancelled (memory: correos-labels-cannot-be-cancelled) and the service has
+// no correlation key, so a lost answer becomes `unknown` for a human.
+import axios from "axios";
+import { sql } from "drizzle-orm";
+import { FatalError } from "workflow";
+import { getOrderByIdFresh } from "@/db/queries";
+import { correosTrackingUrl, extractLabelPdf } from "@/lib/correosLabel";
+import type { DispatchOutcome, LifecycleScope } from "@/lib/lifecycle/effects";
+import { correosLabelEnv, ServiceNotConfigured } from "@/lib/server/serviceEnv";
+import { CORREOS_API_URL, generateSoapBody, parseShippingName } from "@/lib/server/shipping";
+import { classifyTransportError, describeBody, PROVIDER_TIMEOUT_MS, type ProviderEffect } from "./common";
+
+/** The frozen request: the SOAP envelope exactly as sent, and whose it is. */
+export type CorreosLabelRequest = { orderId: string; body: string };
+
+export type CorreosLabelEvidence = { resultado: 0; codEnvio: string; fichero: boolean };
+
+/**
+ * What a PreRegistro answer means. Correos answers HTTP 200 for business
+ * errors too, so the body decides: `<Resultado>0</Resultado>` with a
+ * `<CodEnvio>` is a registered parcel; any other Resultado registered nothing.
+ */
+export function classifyPreRegistro(status: number, data: unknown): DispatchOutcome {
+  if (status >= 500) return { kind: "ambiguous", reason: `Correos ${status}`, evidence: { body: describeBody(data) } };
+  if (status >= 400) return { kind: "rejected", reason: `Correos ${status}: ${describeBody(data)}`, evidence: { status } };
+  const body = typeof data === "string" ? data : "";
+  const resultado = body.match(/<Resultado>(.*?)<\/Resultado>/)?.[1];
+  if (resultado === undefined) {
+    return { kind: "ambiguous", reason: `Correos ${status}: no <Resultado> in the answer`, evidence: { body: describeBody(data) } };
+  }
+  if (resultado !== "0") {
+    const descError = body.match(/<DescError>([\s\S]*?)<\/DescError>/)?.[1]?.trim() ?? "Unknown Correos error";
+    const errorCode = body.match(/<Error>([\s\S]*?)<\/Error>/)?.[1]?.trim() ?? null;
+    return { kind: "rejected", reason: descError, evidence: { resultado, error: errorCode } };
+  }
+  const codEnvio = body.match(/<CodEnvio>(.*?)<\/CodEnvio>/)?.[1];
+  if (!codEnvio) return { kind: "ambiguous", reason: "Correos Resultado 0 with no <CodEnvio>", evidence: { body: describeBody(data) } };
+  const pdfBase64 = extractLabelPdf(body);
+  const evidence: CorreosLabelEvidence = { resultado: 0, codEnvio, fichero: pdfBase64 !== null };
+  return { kind: "confirmed", externalId: codEnvio, evidence, payload: { pdfBase64 } };
+}
+
+export function correosLabelEffect(scope: LifecycleScope, shipmentId: string): ProviderEffect<CorreosLabelRequest> {
+  const { submissionId, orderId } = scope;
+  return {
+    async prepare() {
+      const { labellerCode } = correosLabelEnv(); // D3: refuses before anything is claimed
+      const order = await getOrderByIdFresh(orderId);
+      if (!order) throw new FatalError(`order ${orderId} does not exist`);
+      const { name, firstSurname } = parseShippingName(order.shippingName);
+      return { orderId, body: generateSoapBody(order, name, firstSurname, labellerCode) };
+    },
+
+    async dispatch(request) {
+      let credentials;
+      try {
+        credentials = correosLabelEnv();
+      } catch (error) {
+        if (error instanceof ServiceNotConfigured) return { kind: "not-sent", reason: error.message };
+        throw error;
+      }
+      let response;
+      try {
+        response = await axios.post(CORREOS_API_URL, request.body, {
+          headers: { "Content-Type": "text/xml; charset=utf-8", SOAPAction: "PreRegistro" },
+          auth: { username: credentials.username, password: credentials.password },
+          timeout: PROVIDER_TIMEOUT_MS,
+          responseType: "text",
+          validateStatus: () => true,
+        });
+      } catch (error) {
+        return classifyTransportError(error);
+      }
+      return classifyPreRegistro(response.status, response.data);
+    },
+
+    onConfirmed(outcome, guard) {
+      const codEnvio = String(outcome.externalId);
+      const pdfBase64 = (outcome.payload as { pdfBase64?: string | null } | undefined)?.pdfBase64 ?? null;
+      const shipment = sql`sh.id = ${shipmentId} AND sh.submission_id = ${submissionId} AND sh.order_id = ${orderId}`;
+      return [
+        // The label belongs to the shipment. Correos hands the PDF over once:
+        // without a <Fichero> there is nothing to file (and notify:label refuses).
+        ...(pdfBase64
+          ? [
+              sql`
+                INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, created_at)
+                SELECT sh.order_id, ${codEnvio}, ${pdfBase64}, sh.id, now()
+                  FROM return_shipments sh
+                 WHERE ${shipment} AND ${guard}
+                   AND NOT EXISTS (SELECT 1 FROM return_labels l
+                                    WHERE l.shipment_id = sh.id AND l.tracking_number = ${codEnvio})`,
+            ]
+          : []),
+        // Correos owns a CORREOS shipment's carrier data (plan §D).
+        sql`
+          UPDATE return_shipments sh
+             SET locator = ${codEnvio}, carrier = 'CORREOS', carrier_url = ${correosTrackingUrl(codEnvio)}
+           WHERE ${shipment} AND ${guard}`,
+      ];
+    },
+  };
+}

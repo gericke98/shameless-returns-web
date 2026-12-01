@@ -21,3 +21,11 @@
 export function extractLabelPdf(soapBody: string): string | null {
   return String(soapBody ?? "").match(/<Fichero>(.*?)<\/Fichero>/)?.[1] ?? null;
 }
+
+/**
+ * The public Correos tracking page for a CodEnvio — the URL the domestic lane
+ * gives Amphora as `carrier_url` and stores on the shipment.
+ */
+export function correosTrackingUrl(codEnvio: string): string {
+  return `https://www.correos.es/es/es/herramientas/localizador/envios/detalle?tracking-number=${encodeURIComponent(codEnvio)}`;
+}

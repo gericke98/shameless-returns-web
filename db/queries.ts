@@ -286,22 +286,10 @@ export async function getOrderTransactions(orderId: string) {
 }
 
 /**
- * Create ONE Shopify return for a whole submission.
- *
- * Was called once per line, which gave order #310756 two returns for one
- * parcel and charged the return shipping fee twice. The payload is built by
- * `buildReturnInput` (pure, tested); this function only talks to Shopify.
- *
- * Sent as GraphQL VARIABLES rather than an interpolated document. The previous
- * version pasted the customer's free-text note into the mutation string and
- * relied on JSON.stringify to quote it — correct, but one edit away from an
- * injection into a document that creates returns and moves money.
+ * The `returnCreate` document: today's confirm path (`createReturn`) and the
+ * lifecycle's `shopify_return` effect send the same one.
  */
-export async function createReturn(input: ReturnCreateInput) {
-  const session = createSession();
-  const shopifyGraphQLUrl = `${session.shopUrl}/admin/api/2025-01/graphql.json`;
-
-  const query = `
+export const RETURN_CREATE_MUTATION = `
       mutation CreateReturn($input: ReturnInput!) {
         returnCreate(returnInput: $input) {
           return {
@@ -335,6 +323,56 @@ export async function createReturn(input: ReturnCreateInput) {
         }
       }
     `;
+
+/** A Shopify Admin GraphQL answer as received: the HTTP status and the parsed
+ *  body (undefined when the body was not JSON). */
+export type ShopifyGraphQLResponse = { status: number; body: any };
+
+/**
+ * One Admin GraphQL call (2025-01), returning what came back rather than
+ * deciding what it means — the lifecycle classifies it (sent or not, refused
+ * or ambiguous). A transport failure THROWS: whether the request left is the
+ * caller's question, answered from the error.
+ */
+export async function shopifyGraphQL(
+  query: string,
+  variables: Record<string, unknown>,
+  opts: { timeoutMs?: number } = {}
+): Promise<ShopifyGraphQLResponse> {
+  const session = createSession();
+  const response = await fetch(`${session.shopUrl}/admin/api/2025-01/graphql.json`, {
+    method: "POST",
+    headers: session.headers,
+    body: JSON.stringify({ query, variables }),
+    ...(opts.timeoutMs ? { signal: AbortSignal.timeout(opts.timeoutMs) } : {}),
+  });
+  const text = await response.text();
+  let body: any;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = undefined;
+  }
+  return { status: response.status, body };
+}
+
+/**
+ * Create ONE Shopify return for a whole submission.
+ *
+ * Was called once per line, which gave order #310756 two returns for one
+ * parcel and charged the return shipping fee twice. The payload is built by
+ * `buildReturnInput` (pure, tested); this function only talks to Shopify.
+ *
+ * Sent as GraphQL VARIABLES rather than an interpolated document. The previous
+ * version pasted the customer's free-text note into the mutation string and
+ * relied on JSON.stringify to quote it — correct, but one edit away from an
+ * injection into a document that creates returns and moves money.
+ */
+export async function createReturn(input: ReturnCreateInput) {
+  const session = createSession();
+  const shopifyGraphQLUrl = `${session.shopUrl}/admin/api/2025-01/graphql.json`;
+
+  const query = RETURN_CREATE_MUTATION;
 
   try {
     const response = await fetch(shopifyGraphQLUrl, {

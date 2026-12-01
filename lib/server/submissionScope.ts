@@ -241,6 +241,21 @@ export async function acceptPaidSubmission(
   };
 }
 
+/** What a confirmation writes: the Shopify return and, per line, its ids. */
+export type ConfirmationInput = {
+  returnId: string;
+  transactionId: string | null;
+  transactionAmount: string | null;
+  /** The submission's tender is `credit`. A boolean, or SQL computing it (the
+   *  lifecycle's outcome statement reads the submission's own tender). */
+  credit: boolean | SQL;
+  lines: ReadonlyArray<{
+    productsorderId: number;
+    fulfillmentLineItemId: string;
+    returnLineItemId: string;
+  }>;
+};
+
 /**
  * Write the Shopify return onto the submission's lines AND onto the
  * productsorder rows, by row id, in one statement. `action` and
@@ -251,27 +266,22 @@ export async function acceptPaidSubmission(
  * submission row is this order's, and a productsorder row only when it is this
  * order's own (`p.order_id`). A line naming another order's row changes
  * nothing there.
+ *
+ * The statement itself, so the lifecycle's `shopify_return` outcome (F4-1 T4)
+ * can run it in the same transaction as its `confirmed` and with its claim
+ * `guard`: with a guard that does not hold, no line is written, and so no row.
  */
-export async function recordConfirmation(
-  sub: VerifiedSubmission,
-  input: {
-    returnId: string;
-    transactionId: string | null;
-    transactionAmount: string | null;
-    credit: boolean;
-    lines: ReadonlyArray<{
-      productsorderId: number;
-      fulfillmentLineItemId: string;
-      returnLineItemId: string;
-    }>;
-  }
-): Promise<number[]> {
+export function recordConfirmationStatement(
+  sub: { id: string; orderId: string },
+  input: ConfirmationInput,
+  guard?: SQL
+): SQL {
   const values = input.lines.map((l) => ({
     productsorder_id: l.productsorderId,
     fulfillment_line_item_id: l.fulfillmentLineItemId,
     return_line_item_id: l.returnLineItemId,
   }));
-  const result = await writeDb(sub).execute(sql`
+  return sql`
     WITH v AS (
       SELECT * FROM jsonb_to_recordset(${JSON.stringify(values)}::jsonb) AS v(
         productsorder_id integer, fulfillment_line_item_id text, return_line_item_id text)
@@ -284,7 +294,8 @@ export async function recordConfirmation(
        WHERE s.submission_id = ${sub.id}
          AND EXISTS (SELECT 1 FROM return_submissions r
                       WHERE r.id = ${sub.id} AND r.order_id = ${sub.orderId})
-         AND s.productsorder_id = v.productsorder_id
+         AND s.productsorder_id = v.productsorder_id${guard ? sql`
+         AND ${guard}` : sql``}
       RETURNING s.productsorder_id, s.action, s.new_variant_id, s.return_line_item_id
     )
     UPDATE productsorder p
@@ -300,7 +311,15 @@ export async function recordConfirmation(
      WHERE p.id = sl.productsorder_id
        AND p.order_id = ${sub.orderId}
     RETURNING p.id
-  `);
+  `;
+}
+
+/** `recordConfirmationStatement`, run on its own (today's confirm path). */
+export async function recordConfirmation(
+  sub: VerifiedSubmission,
+  input: ConfirmationInput & { credit: boolean }
+): Promise<number[]> {
+  const result = await writeDb(sub).execute(recordConfirmationStatement(sub, input));
   return rowsOf(result).map((r) => Number(r.id));
 }
 

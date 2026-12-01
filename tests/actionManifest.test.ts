@@ -31,6 +31,18 @@ const APPROVED: Record<string, string[]> = {
 };
 
 
+// `npm run build` runs this file right after `next build` with
+// REQUIRE_ACTION_MANIFEST=1, so every deploy (preview and production) proves the
+// list; there a missing manifest FAILS instead of skipping. A plain `vitest run`
+// without a build still skips.
+const REQUIRED = process.env.REQUIRE_ACTION_MANIFEST === "1";
+
+describe("the build's manifest", () => {
+  it.runIf(REQUIRED)("exists when the build requires the check", () => {
+    expect(existsSync(MANIFEST)).toBe(true);
+  });
+});
+
 describe.skipIf(!existsSync(MANIFEST))("the built server-action endpoints", () => {
   it("are exactly the approved list", () => {
     const manifest = JSON.parse(readFileSync(MANIFEST, "utf8"));

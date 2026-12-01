@@ -7,7 +7,7 @@
   },
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "next build && REQUIRE_ACTION_MANIFEST=1 vitest run tests/actionManifest.test.ts",
     "start": "next start",
     "lint": "eslint .",
     "test": "vitest run",

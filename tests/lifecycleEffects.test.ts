@@ -147,8 +147,8 @@ describe("runEffect", () => {
   it("a refusal is recorded as rejected", async () => {
     await seed();
     const s = spec(async () => ({ kind: "rejected", reason: "invalid postcode", evidence: { code: 7 } }));
-    expect(await runEffect(s)).toEqual({ status: "rejected", reason: "invalid postcode" });
-    expect(await runEffect(s)).toEqual({ status: "rejected", reason: "invalid postcode" });
+    expect(await runEffect(s)).toEqual({ status: "rejected", reason: "invalid postcode", state: "rejected" });
+    expect(await runEffect(s)).toEqual({ status: "rejected", reason: "invalid postcode", state: "rejected" });
     expect(s.dispatch).toHaveBeenCalledTimes(1);
   });
 
@@ -267,6 +267,7 @@ describe("resolveEffect (an operator decides an unknown effect)", () => {
 
   it("redispatch: back to undispatched with the old request kept as evidence; the next run sends", async () => {
     const id = await unknownEffect();
+    await q(`UPDATE shipment_effects SET dispatched_at = now() - interval '31 minutes'`); // past the send fence (§1a)
     await resolveEffect(job, id, { verb: "redispatch", by: "santi", evidence: "Correos has no such parcel" }, { write: true });
     const row = await effectRow();
     expect(row).toMatchObject({ state: "undispatched", claim_token: null, resolution: "redispatch", resolved_by: "santi" });
@@ -274,5 +275,204 @@ describe("resolveEffect (an operator decides an unknown effect)", () => {
     const s = spec(async () => ({ kind: "confirmed", externalId: "PQ2ES", evidence: null }));
     expect(await runEffect(s)).toMatchObject({ status: "confirmed", externalId: "PQ2ES" });
     expect(s.dispatch).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ── T7 §1a: the send fence ─────────────────────────────────────────────────
+describe("send fence (T7 §1a)", () => {
+  beforeAll(async () => {
+    await env.ready;
+  });
+  beforeEach(async () => {
+    await env.reset();
+  });
+
+  /** An earlier invocation claimed; a re-entry finds it dispatched and marks it unknown. */
+  async function unknownAfterReentry() {
+    await seed();
+    await q(`UPDATE shipment_effects SET state = 'dispatched', claim_token = gen_random_uuid(), generation = 1,
+               request = '{"x":1}'::jsonb, dispatched_at = now()`);
+    expect(await runEffect(spec(async () => ({ kind: "confirmed", externalId: "NEVER", evidence: null })))).toMatchObject({
+      status: "unknown",
+    });
+    return (await effectRow()).id as string;
+  }
+
+  it("--redispatch is refused inside dispatched_at + 30 min, read from the row; allowed after it", async () => {
+    const id = await unknownAfterReentry();
+    const decide = () => resolveEffect(job, id, { verb: "redispatch", by: "santi", evidence: "nothing at Correos" }, { write: true });
+    expect(await decide()).toMatchObject({ ok: false, reason: expect.stringMatching(/sender may still be alive/) });
+    expect((await effectRow()).state).toBe("unknown");
+    // 29 minutes in: still inside.
+    await q(`UPDATE shipment_effects SET dispatched_at = now() - interval '29 minutes'`);
+    expect(await decide()).toMatchObject({ ok: false });
+    expect((await effectRow()).state).toBe("unknown");
+    // 30 minutes and a second: outside.
+    await q(`UPDATE shipment_effects SET dispatched_at = now() - interval '1801 seconds'`);
+    expect(await decide()).toMatchObject({ ok: true, written: true });
+    expect((await effectRow()).state).toBe("undispatched");
+  });
+
+  it("the fence is in the UPDATE itself: a row read outside the fence but re-dispatched since is not reset", async () => {
+    const id = await unknownAfterReentry();
+    await q(`UPDATE shipment_effects SET dispatched_at = now() - interval '31 minutes'`);
+    // Between the read and the write, a fresh dispatch of the same row happened.
+    const original = env.readQuery;
+    let raced = false;
+    (env as any).readQuery = async (s: any) => {
+      const out = await original(s);
+      if (!raced) {
+        raced = true;
+        await q(`UPDATE shipment_effects SET dispatched_at = now()`);
+      }
+      return out;
+    };
+    try {
+      expect(await resolveEffect(job, id, { verb: "redispatch", by: "santi", evidence: "x" }, { write: true })).toMatchObject({ ok: false });
+    } finally {
+      (env as any).readQuery = original;
+    }
+    expect((await effectRow()).state).toBe("unknown");
+  });
+
+  it("a slow-but-alive claimant's confirmed lands over `unknown`: state, domain writes and applied_at", async () => {
+    await seed();
+    const late = spec(
+      async () => {
+        // While this sender is still in its call, a re-entry (another
+        // invocation of the step) marks the row unknown.
+        await runEffect(spec(async () => ({ kind: "confirmed", externalId: "NEVER", evidence: null })));
+        expect((await effectRow()).state).toBe("unknown");
+        return { kind: "confirmed", externalId: "PQ7ES", evidence: { late: true } };
+      },
+      { onConfirmed: (o: any, guard: any) => [sql`UPDATE return_shipments SET locator = ${o.externalId} WHERE id = ${SHIP} AND ${guard}`] }
+    );
+    expect(await runEffect(late)).toMatchObject({ status: "confirmed", externalId: "PQ7ES" });
+    const row = await effectRow();
+    expect(row).toMatchObject({ state: "confirmed", external_id: "PQ7ES" });
+    expect(row.applied_at).not.toBeNull();
+    expect((await q(`SELECT locator FROM return_shipments`))[0].locator).toBe("PQ7ES");
+  });
+
+  it("a slow claimant's rejection also clears `unknown`", async () => {
+    await seed();
+    const late = spec(async () => {
+      await runEffect(spec(async () => ({ kind: "confirmed", externalId: "NEVER", evidence: null })));
+      return { kind: "rejected", reason: "invalid postcode", evidence: null };
+    });
+    expect(await runEffect(late)).toEqual({ status: "rejected", reason: "invalid postcode", state: "rejected" });
+    expect((await effectRow()).state).toBe("rejected");
+  });
+
+  it("a claimant's outcome never overwrites an operator's resolution", async () => {
+    await seed();
+    const late = spec(
+      async () => {
+        await runEffect(spec(async () => ({ kind: "confirmed", externalId: "NEVER", evidence: null })));
+        const id = (await effectRow()).id;
+        await resolveEffect(job, id, { verb: "rejected", by: "santi", evidence: "nothing at Correos" }, { write: true });
+        return { kind: "confirmed", externalId: "LATE", evidence: null };
+      },
+      { onConfirmed: (o: any, guard: any) => [sql`UPDATE return_shipments SET locator = ${o.externalId} WHERE id = ${SHIP} AND ${guard}`] }
+    );
+    expect(await runEffect(late)).toMatchObject({ status: "rejected", state: "resolved" });
+    expect(await effectRow()).toMatchObject({ state: "resolved", resolution: "rejected", external_id: null, applied_at: null });
+    expect((await q(`SELECT locator FROM return_shipments`))[0].locator).toBeNull();
+  });
+});
+
+// ── T7 §1b: refused ────────────────────────────────────────────────────────
+describe("refused (T7 §1b)", () => {
+  beforeAll(async () => {
+    await env.ready;
+  });
+  beforeEach(async () => {
+    await env.reset();
+  });
+
+  const refusing = (dispatch = async () => ({ kind: "confirmed", externalId: "SENT", evidence: null })) =>
+    spec(dispatch, {
+      prepare: vi.fn(async () => {
+        throw new FatalError("submission x: no SKUs resolved for its lines");
+      }),
+    });
+
+  it("a FatalError from prepare is a permanent refusal: refused, alerted, never dispatched", async () => {
+    await seed();
+    const s = refusing();
+    expect(await runEffect(s)).toEqual({ status: "rejected", reason: "submission x: no SKUs resolved for its lines", state: "refused" });
+    expect(await runEffect(s)).toMatchObject({ status: "rejected", state: "refused" });
+    expect(s.prepare).toHaveBeenCalledTimes(1);
+    expect(s.dispatch).not.toHaveBeenCalled();
+    const row = await effectRow();
+    expect(row).toMatchObject({ state: "refused", last_error: "submission x: no SKUs resolved for its lines", claim_token: null });
+    expect(await alerts()).toEqual([`effect-refused:${row.id}`]);
+  });
+
+  it("a stale generation cannot record a refusal either", async () => {
+    await seed("processing", 2);
+    await expect(runEffect(refusing())).rejects.toSatisfy((e: unknown) => FatalError.is(e));
+    expect((await effectRow()).state).toBe("undispatched");
+    expect(await alerts()).toEqual([]);
+  });
+
+  it("--redispatch takes a refused effect at once (nothing was sent, no fence); --confirmed/--rejected do not", async () => {
+    await seed();
+    await runEffect(refusing());
+    const id = (await effectRow()).id;
+    expect(await resolveEffect(job, id, { verb: "confirmed", externalId: "X", by: "santi", evidence: "x" }, { write: true })).toMatchObject({ ok: false });
+    expect(await resolveEffect(job, id, { verb: "rejected", by: "santi", evidence: "x" }, { write: true })).toMatchObject({ ok: false });
+    expect(await resolveEffect(job, id, { verb: "redispatch", by: "santi", evidence: "SKU fixed" }, { write: true })).toMatchObject({ ok: true, written: true });
+    expect(await effectRow()).toMatchObject({ state: "undispatched", resolution: "redispatch" });
+    const s = spec(async () => ({ kind: "confirmed", externalId: "RET 1", evidence: null }));
+    expect(await runEffect(s)).toMatchObject({ status: "confirmed", externalId: "RET 1" });
+  });
+});
+
+// ── T7 §1c + N3: applied_at ────────────────────────────────────────────────
+describe("applied_at (T7 §1c, N3)", () => {
+  beforeAll(async () => {
+    await env.ready;
+  });
+  beforeEach(async () => {
+    await env.reset();
+  });
+
+  async function operatorConfirmed() {
+    await seed();
+    await runEffect(spec(async () => ({ kind: "ambiguous", reason: "timeout after send" })));
+    const id = (await effectRow()).id;
+    await resolveEffect(job, id, { verb: "confirmed", externalId: "PQ9ES", by: "santi", evidence: "in Correos portal" }, { write: true });
+    expect((await effectRow()).applied_at).toBeNull();
+  }
+
+  it("a dispatched confirmation is applied in the same transaction", async () => {
+    await seed();
+    await runEffect(spec(async () => ({ kind: "confirmed", externalId: "PQ1ES", evidence: null })));
+    expect((await effectRow()).applied_at).not.toBeNull();
+  });
+
+  it("an operator's confirmation is applied once by the next run, with its domain writes, keeping the audit", async () => {
+    await operatorConfirmed();
+    const adopt = vi.fn(async (externalId: string) => ({ externalId, evidence: { read: true } }));
+    const writes = vi.fn((o: any, guard: any) => [sql`UPDATE return_shipments SET locator = ${o.externalId} WHERE id = ${SHIP} AND ${guard}`]);
+    const s = spec(async () => ({ kind: "confirmed", externalId: "NEVER", evidence: null }), { adopt, onConfirmed: writes });
+    expect(await runEffect(s)).toMatchObject({ status: "confirmed", externalId: "PQ9ES" });
+    expect(await runEffect(s)).toMatchObject({ status: "confirmed", externalId: "PQ9ES" });
+    expect(adopt).toHaveBeenCalledTimes(1);
+    expect(writes).toHaveBeenCalledTimes(1);
+    const row = await effectRow();
+    expect(row.applied_at).not.toBeNull();
+    expect(row.evidence.operator).toMatchObject({ decision: "confirmed", by: "santi" });
+    expect((await q(`SELECT locator FROM return_shipments`))[0].locator).toBe("PQ9ES");
+    expect(s.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("N3: a kind with no onConfirmed (notify, approve) is marked applied too — never left unfinished", async () => {
+    await operatorConfirmed();
+    const s = spec(async () => ({ kind: "confirmed", externalId: "NEVER", evidence: null })); // no adopt, no onConfirmed
+    expect(await runEffect(s)).toMatchObject({ status: "confirmed", externalId: "PQ9ES" });
+    expect((await effectRow()).applied_at).not.toBeNull();
+    expect(s.dispatch).not.toHaveBeenCalled();
   });
 });

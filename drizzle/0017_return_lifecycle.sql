@@ -37,6 +37,10 @@ ALTER TABLE "return_submissions" ADD COLUMN IF NOT EXISTS "command_id" uuid;
 -- `submission:<id>:g<generation>`.
 ALTER TABLE "return_submissions" ADD COLUMN IF NOT EXISTS "lifecycle_generation" integer NOT NULL DEFAULT 0;
 ALTER TABLE "return_submissions" ADD COLUMN IF NOT EXISTS "workflow_run_id" text;
+-- T7 §5: lifecycle recovery's fair rotation. Stamped each time recovery checks
+-- the submission, and recovery scans oldest-checked first, so submissions it
+-- can only skip (a SELF run waiting for tracking) never monopolise the scan.
+ALTER TABLE "return_submissions" ADD COLUMN IF NOT EXISTS "lifecycle_checked_at" timestamp with time zone;
 
 ALTER TABLE "return_submissions" DROP CONSTRAINT IF EXISTS "return_submissions_processing_at_check";
 ALTER TABLE "return_submissions" ADD CONSTRAINT "return_submissions_processing_at_check"
@@ -79,7 +83,9 @@ CREATE TABLE IF NOT EXISTS "return_shipments" (
 CREATE INDEX IF NOT EXISTS "return_shipments_order_idx" ON "return_shipments" ("order_id");
 
 -- ── shipment_effects: one row per external call (R3) ──────────────────────
--- undispatched → dispatched → confirmed | rejected | unknown → resolved.
+-- undispatched → dispatched → confirmed | rejected | unknown → resolved,
+-- and undispatched → refused (T7 §1b: OUR prerequisite failed before anything
+-- was claimed — never dispatched; also a claim guard that withheld it, §1d).
 -- `command_key` distinguishes repeatable kinds (notify templates, an approve
 -- per tracking attempt). `generation` + `claim_token` are the dispatch fence:
 -- only the claim that moved the row to `dispatched` may write its outcome.
@@ -94,7 +100,7 @@ CREATE TABLE IF NOT EXISTS "shipment_effects" (
   -- approval per verified tracking attempt).
   "seq" smallint CHECK ("seq" > 0),
   "state" text NOT NULL DEFAULT 'undispatched'
-    CHECK ("state" IN ('undispatched', 'dispatched', 'confirmed', 'rejected', 'unknown', 'resolved')),
+    CHECK ("state" IN ('undispatched', 'dispatched', 'confirmed', 'rejected', 'unknown', 'resolved', 'refused')),
   "generation" integer,
   "claim_token" uuid,
   "request" jsonb,
@@ -108,15 +114,21 @@ CREATE TABLE IF NOT EXISTS "shipment_effects" (
   "dispatched_at" timestamp with time zone,
   "outcome_at" timestamp with time zone,
   "resolved_at" timestamp with time zone,
+  -- T7 §1c: the confirmation's domain writes (`onConfirmed`) landed. Set in the
+  -- same transaction as `confirmed`; NULL after an operator's `--confirmed`
+  -- until the next run applies it (adoptResolved), whatever the plan position.
+  "applied_at" timestamp with time zone,
   CONSTRAINT "shipment_effects_command_uq" UNIQUE ("shipment_id", "kind", "command_key"),
   CONSTRAINT "shipment_effects_dispatch_check"
-    CHECK ("state" = 'undispatched' OR ("claim_token" IS NOT NULL AND "dispatched_at" IS NOT NULL
+    CHECK ("state" IN ('undispatched', 'refused') OR ("claim_token" IS NOT NULL AND "dispatched_at" IS NOT NULL
                                         AND "request" IS NOT NULL AND "generation" IS NOT NULL)),
   CONSTRAINT "shipment_effects_outcome_check"
     CHECK ("state" IN ('undispatched', 'dispatched') OR "outcome_at" IS NOT NULL),
   CONSTRAINT "shipment_effects_resolved_check"
     CHECK ("state" <> 'resolved' OR ("resolution" IS NOT NULL AND "resolved_by" IS NOT NULL
-                                     AND "resolved_at" IS NOT NULL))
+                                     AND "resolved_at" IS NOT NULL)),
+  CONSTRAINT "shipment_effects_applied_check"
+    CHECK ("applied_at" IS NULL OR "state" IN ('confirmed', 'resolved'))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS "shipment_effects_seq_uq"
   ON "shipment_effects" ("shipment_id", "seq") WHERE "seq" IS NOT NULL;

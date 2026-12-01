@@ -11,9 +11,20 @@ import "server-only";
 //                              undispatched and the next run sends it
 // Every decision keeps the frozen request and the earlier evidence, and adds
 // the operator's. Lifecycle recovery restarts the run afterwards (R1).
+//
+// The send fence (T7 §1a): `--redispatch` of an `unknown` effect is refused
+// until the row's own `dispatched_at + SEND_FENCE_SECONDS`. The original
+// sender may still be alive until then (a step can outlive its run), and a
+// second send while it is would be the duplicate this whole table exists to
+// prevent. Decided by the database's clock, inside the UPDATE itself.
+//
+// A `refused` effect (T7 §1b: our own prerequisite failed, nothing was ever
+// sent) takes only `--redispatch`, once the cause is fixed: there is no sender
+// to fence and nothing at the provider to confirm or reject.
 import { sql } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { SystemTarget } from "@/lib/server/identity";
+import { SEND_FENCE_SECONDS } from "./effects";
 
 export type EffectDecision =
   | { verb: "confirmed"; externalId: string; by: string; evidence: string }
@@ -25,6 +36,12 @@ export type ResolveEffectResult =
   | { ok: false; reason: string };
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
+const fence = sql`make_interval(secs => ${SEND_FENCE_SECONDS})`;
+
+const insideFence = (effectId: string, until: unknown) =>
+  `effect ${effectId} was dispatched less than ${SEND_FENCE_SECONDS / 60} minutes ago: its sender may still be ` +
+  `alive. --redispatch is allowed from ${until instanceof Date ? until.toISOString() : String(until)}`;
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function resolveEffect(
@@ -42,12 +59,21 @@ export async function resolveEffect(
 
   const [row] = rowsOf(
     await readQuery(sql`
-      SELECT e.id, e.kind, e.command_key, e.state, e.request, e.last_error, sh.submission_id, sh.order_id
+      SELECT e.id, e.kind, e.command_key, e.state, e.request, e.last_error, sh.submission_id, sh.order_id,
+             e.dispatched_at + ${fence} AS fence_until, e.dispatched_at + ${fence} > now() AS inside_fence
         FROM shipment_effects e JOIN return_shipments sh ON sh.id = e.shipment_id
        WHERE e.id = ${effectId}`)
   );
   if (!row) return { ok: false, reason: `no effect ${effectId}` };
-  if (row.state !== "unknown") return { ok: false, reason: `effect ${effectId} is ${row.state}, not unknown` };
+  if (row.state === "refused") {
+    if (decision.verb !== "redispatch") {
+      return { ok: false, reason: `effect ${effectId} is refused (nothing was sent): only --redispatch, once the cause is fixed` };
+    }
+  } else if (row.state !== "unknown") {
+    return { ok: false, reason: `effect ${effectId} is ${row.state}, not unknown` };
+  } else if (decision.verb === "redispatch" && row.inside_fence !== false) {
+    return { ok: false, reason: insideFence(effectId, row.fence_until) };
+  }
 
   const record = JSON.stringify({
     decision: decision.verb,
@@ -65,6 +91,8 @@ export async function resolveEffect(
   ].join("\n");
   if (!opts.write) return { ok: true, written: false, summary };
 
+  const redispatchable = sql`(state = 'refused'
+         OR (state = 'unknown' AND dispatched_at IS NOT NULL AND dispatched_at + ${fence} <= now()))`;
   const statement =
     decision.verb === "redispatch"
       ? sql`
@@ -74,8 +102,8 @@ export async function resolveEffect(
                  resolution = 'redispatch', resolved_by = ${decision.by}, resolved_at = now(),
                  last_error = NULL,
                  evidence = jsonb_build_object('operator', ${record}::jsonb, 'redispatched_request', request,
-                                               'before', evidence)
-           WHERE id = ${effectId} AND state = 'unknown'
+                                               'before', evidence, 'previous_state', state)
+           WHERE id = ${effectId} AND ${redispatchable}
           RETURNING id`
       : sql`
           UPDATE shipment_effects
@@ -86,6 +114,6 @@ export async function resolveEffect(
            WHERE id = ${effectId} AND state = 'unknown'
           RETURNING id`;
   const written = rowsOf(await writeDb(job).execute(statement)).length === 1;
-  if (!written) return { ok: false, reason: `effect ${effectId} changed while deciding; read it again` };
+  if (!written) return { ok: false, reason: `effect ${effectId} changed while deciding (or its send fence still holds); read it again` };
   return { ok: true, written: true, summary };
 }

@@ -6,8 +6,8 @@ import "server-only";
 // `shipment_effects`, and goes through `runEffect` here:
 //
 //   undispatched ──claim──▶ dispatched ──outcome──▶ confirmed | rejected | unknown
-//                                                                    │ (a human)
-//                                                                    ▼
+//        │                                                           │ (a human)
+//        └──our prerequisite failed / claim guard──▶ refused         ▼
 //                                                                 resolved
 //
 // The claim is ONE guarded UPDATE written BEFORE the call: it freezes the
@@ -21,6 +21,21 @@ import "server-only";
 //     scripts/resolve-effect.ts. Correos labels cannot be cancelled and Shopify
 //     returns cannot be un-created, so "probably didn't happen" is never a
 //     reason to send again.
+//
+// The send fence (T7 §1a, Santi 2026-12-01). A step invocation can outlive its
+// run (cancellation is cooperative, delivery at-least-once) and the SDK pins
+// its combined flow handler at maxDuration "max", so no lease of ours bounds a
+// sender. Instead:
+//   (i)  re-entry marks a `dispatched` row `unknown` at once and alerts —
+//        nothing is ever re-sent automatically;
+//   (ii) the claimant's own outcome write is guarded by its claim_token and
+//        `state IN ('dispatched', 'unknown')`: a slow-but-alive sender's truth
+//        clears the `unknown`; an operator's decision (`resolved`) is never
+//        overwritten;
+//   (iii) an operator's `--redispatch` is refused until the row's own
+//        `dispatched_at + SEND_FENCE` (lib/lifecycle/resolveEffect.ts), above
+//        Vercel's documented ceiling for any function — read from the row, so
+//        it holds across deployments.
 //
 // Workflow's event log is the orchestration record; this table is the record
 // of what was done to the outside world — the one the portal, the dashboard
@@ -45,12 +60,31 @@ export type EffectRef = { shipmentId: string; kind: EffectKind; commandKey: stri
  */
 export type LifecycleScope = { submissionId: string; orderId: string; generation: number; job: VerifiedOrderId };
 
+export type EffectState = "undispatched" | "dispatched" | "confirmed" | "rejected" | "unknown" | "resolved" | "refused";
+export const EFFECT_STATES: readonly EffectState[] = [
+  "undispatched",
+  "dispatched",
+  "confirmed",
+  "rejected",
+  "unknown",
+  "resolved",
+  "refused",
+];
+
+/**
+ * T7 §1a: how long after a claim's `dispatched_at` its sender may still be
+ * alive. Above Vercel's documented function ceiling (800 s for "max", 1800 s
+ * for the per-function beta); tests/lifecycleFence.test.ts holds it above
+ * every maxDuration this repo configures.
+ */
+export const SEND_FENCE_SECONDS = 30 * 60;
+
 export type EffectRow = {
   id: string;
   shipment_id: string;
   kind: EffectKind;
   command_key: string;
-  state: "undispatched" | "dispatched" | "confirmed" | "rejected" | "unknown" | "resolved";
+  state: EffectState;
   generation: number | null;
   claim_token: string | null;
   request: unknown;
@@ -58,6 +92,9 @@ export type EffectRow = {
   evidence: unknown;
   last_error: string | null;
   resolution: "confirmed" | "rejected" | "redispatch" | null;
+  seq: number | null;
+  dispatched_at: Date | string | null;
+  applied_at: Date | string | null;
 };
 
 /**
@@ -84,10 +121,18 @@ export type DispatchOutcome =
 /** Provider evidence found for a `dispatched` effect with no recorded outcome. */
 export type ReconcileOutcome = { kind: "confirmed"; externalId: string | null; evidence: unknown } | { kind: "absent" };
 
-/** What the lifecycle gets back. `unknown` and `rejected` are answers, not throws. */
+/**
+ * What the lifecycle gets back. `unknown`, `rejected` and `withheld` are
+ * answers, not throws. A rejection says whose "no" it was (`state`): the
+ * provider's (`rejected`), an operator's (`resolved`), or OURS (`refused`: a
+ * prerequisite failed before anything was claimed) — lanes.ts `resultStops`
+ * decides from that whether the lifecycle stops (T7 §2, N2).
+ * `withheld`: a claim guard said this effect must not be sent now (§1d).
+ */
 export type EffectResult =
   | { status: "confirmed"; externalId: string | null; evidence: unknown }
-  | { status: "rejected"; reason: string }
+  | { status: "rejected"; reason: string; state: "rejected" | "resolved" | "refused" }
+  | { status: "withheld"; reason: string }
   | { status: "unknown"; effectId: string };
 
 export type EffectSpec<Req> = {
@@ -97,23 +142,38 @@ export type EffectSpec<Req> = {
    * Build the frozen request. Reads configuration first: a
    * `ServiceNotConfigured` here (a preview without that provider, D3) leaves the
    * effect `undispatched` with `last_error`, alerts, and ends the run — nothing
-   * left the process, so it is never `unknown`.
+   * left the process, so it is never `unknown`. A `FatalError` is a permanent
+   * refusal of THIS effect (wrong order of effects, no resolvable SKU, an
+   * approve for a non-verified attempt): the effect becomes `refused` with
+   * `last_error`, ops is alerted, and it is never dispatched (T7 §1b). Any
+   * other throw is a failed read: Workflow retries the step.
    */
   prepare: () => Promise<Req>;
+  /**
+   * T7 §1d: a condition the claim itself must satisfy, evaluated AFTER the
+   * effect's shipment row is locked (`sh` is that row), in the claim's fresh
+   * READ COMMITTED snapshot. False → the effect is `refused` ("withheld:
+   * <reason>", no alert) and the run gets `withheld`. A writer that could make
+   * it false takes the same shipment lock first (the producer contract in
+   * lanes.ts), so the claim's commit is the send boundary.
+   */
+  claimGuard?: { holds: SQL; reason: string };
   dispatch: (request: Req, effectId: string) => Promise<DispatchOutcome>;
   /** Only for providers with a correlation key (Amphora: external_id). */
   reconcile?: (row: EffectRow) => Promise<ReconcileOutcome>;
   /**
    * Domain writes that must land in the SAME transaction as `confirmed` (e.g.
-   * the Shopify return's ids and the submission's `accepted`). Each statement
-   * must include `guard`, so it changes nothing unless this claim still holds.
+   * the Shopify return's ids and the submission's `accepted`), recorded as
+   * applied (`applied_at`, T7 §1c). Each statement must include `guard`, so it
+   * changes nothing unless this claim still holds.
    */
   onConfirmed?: (outcome: { externalId: string | null; evidence: unknown; payload?: unknown }, guard: SQL) => SQL[];
   /**
    * An operator resolved this effect `confirmed` (scripts/resolve-effect.ts)
    * with only the provider's id: read the provider by that id — a read, never a
    * send — so `onConfirmed` can write what a dispatch would have written.
-   * Applied on every re-entry; `onConfirmed` statements must be idempotent.
+   * Applied once, by the next run, with `applied_at` (guarded `applied_at IS
+   * NULL`); `onConfirmed` statements must still be idempotent.
    */
   adopt?: (externalId: string) => Promise<{ externalId: string | null; evidence: unknown }>;
 };
@@ -145,32 +205,71 @@ export async function loadEffect(scope: LifecycleScope, ref: EffectRef): Promise
 }
 
 /**
- * Claim: undispatched → dispatched, for THIS generation only, with the request
- * frozen. One statement; the row's state and the submission's generation
- * decide who wins, never a prior read.
+ * `e` is still undispatched and THIS generation owns its submission (R1): the
+ * condition every claim — and every refusal — is written under.
  */
-async function claim(scope: LifecycleScope, effectId: string, request: unknown): Promise<string | null> {
+const owned = (scope: LifecycleScope, effectId: string) => sql`
+         e.id = ${effectId} AND e.state = 'undispatched'
+         AND sh.id = e.shipment_id AND sh.submission_id = ${scope.submissionId} AND sh.order_id = ${scope.orderId}
+         AND s.id = sh.submission_id AND s.order_id = sh.order_id
+         AND s.lifecycle_generation = ${scope.generation}
+         AND ${lifecycleMayDispatch(sql`s`)}`;
+
+type ClaimResult = { kind: "claimed"; token: string } | { kind: "withheld"; reason: string } | { kind: "lost" };
+
+/**
+ * Claim: undispatched → dispatched, for THIS generation only, with the request
+ * frozen. ONE transaction: lock the effect's shipment row, then the guarded
+ * UPDATE — the row's state, the submission's generation and the claim guard
+ * (§1d, evaluated after the lock in a fresh snapshot) decide who wins, never a
+ * prior read. A failed claim guard records `refused` ("withheld: …") in the
+ * same transaction.
+ */
+async function claim<Req>(spec: EffectSpec<Req>, effectId: string, request: unknown): Promise<ClaimResult> {
+  const { scope } = spec;
   const token = crypto.randomUUID();
-  const rows = rowsOf(
-    await writer(scope).execute(sql`
+  const guard = spec.claimGuard;
+  const withheld = guard ? `withheld: ${guard.reason}` : null;
+  const results = await writer(scope).transact([
+    sql`SELECT sh.id FROM return_shipments sh
+         WHERE sh.id = ${spec.ref.shipmentId} AND sh.submission_id = ${scope.submissionId}
+           AND sh.order_id = ${scope.orderId}
+           FOR UPDATE`,
+    sql`
       UPDATE shipment_effects e
          SET state = 'dispatched', claim_token = ${token}, generation = ${scope.generation},
              request = ${JSON.stringify(request ?? null)}::jsonb, dispatched_at = now(), last_error = NULL
         FROM return_shipments sh, return_submissions s
-       WHERE e.id = ${effectId} AND e.state = 'undispatched'
-         AND sh.id = e.shipment_id AND sh.submission_id = ${scope.submissionId} AND sh.order_id = ${scope.orderId}
-         AND s.id = sh.submission_id AND s.order_id = sh.order_id
-         AND s.lifecycle_generation = ${scope.generation}
-         AND ${lifecycleMayDispatch(sql`s`)}
-      RETURNING e.claim_token`)
-  );
-  return rows.length === 1 ? String(rows[0].claim_token) : null;
+       WHERE ${owned(scope, effectId)}
+         ${guard ? sql`AND (${guard.holds})` : sql``}
+      RETURNING e.claim_token`,
+    ...(guard
+      ? [
+          sql`
+            UPDATE shipment_effects e
+               SET state = 'refused', last_error = ${withheld}, outcome_at = now()
+              FROM return_shipments sh, return_submissions s
+             WHERE ${owned(scope, effectId)}
+               AND NOT (${guard.holds})
+            RETURNING e.id`,
+        ]
+      : []),
+  ]);
+  const claimed = results[1] ?? [];
+  if (claimed.length === 1) return { kind: "claimed", token: String(claimed[0].claim_token) };
+  if (guard && (results[2] ?? []).length === 1) return { kind: "withheld", reason: guard.reason };
+  return { kind: "lost" };
 }
 
-/** The claim still holds: the guard every outcome write carries. */
+/**
+ * The claim still holds: the guard every outcome write carries. `unknown`
+ * too: a re-entry may have marked it while this sender was still alive, and
+ * the sender's truth clears it (§1a ii). Never `resolved` — a human decided.
+ */
+const CLAIMANT_STATES = sql.raw(`'dispatched', 'unknown'`);
 const holds = (effectId: string, token: string) =>
   sql`EXISTS (SELECT 1 FROM shipment_effects g
-               WHERE g.id = ${effectId} AND g.claim_token = ${token} AND g.state = 'dispatched')`;
+               WHERE g.id = ${effectId} AND g.claim_token = ${token} AND g.state IN (${CLAIMANT_STATES}))`;
 
 async function recordConfirmed<Req>(
   spec: EffectSpec<Req>,
@@ -186,20 +285,25 @@ async function recordConfirmed<Req>(
     sql`
       UPDATE shipment_effects
          SET state = 'confirmed', external_id = ${outcome.externalId},
-             evidence = ${JSON.stringify(outcome.evidence ?? null)}::jsonb, outcome_at = now()
-       WHERE id = ${effectId} AND claim_token = ${token} AND state = 'dispatched'
+             evidence = ${JSON.stringify(outcome.evidence ?? null)}::jsonb, outcome_at = now(),
+             applied_at = now()
+       WHERE id = ${effectId} AND claim_token = ${token} AND state IN (${CLAIMANT_STATES})
       RETURNING id`,
   ];
   const results = await writer(spec.scope).transact(statements);
   return (results[results.length - 1] ?? []).length === 1;
 }
 
-async function recordRejected(scope: LifecycleScope, effectId: string, token: string, reason: string, evidence: unknown) {
-  await writer(scope).execute(sql`
-    UPDATE shipment_effects
-       SET state = 'rejected', last_error = ${reason},
-           evidence = ${JSON.stringify(evidence ?? null)}::jsonb, outcome_at = now()
-     WHERE id = ${effectId} AND claim_token = ${token} AND state = 'dispatched'`);
+async function recordRejected(scope: LifecycleScope, effectId: string, token: string, reason: string, evidence: unknown): Promise<boolean> {
+  const rows = rowsOf(
+    await writer(scope).execute(sql`
+      UPDATE shipment_effects
+         SET state = 'rejected', last_error = ${reason},
+             evidence = ${JSON.stringify(evidence ?? null)}::jsonb, outcome_at = now()
+       WHERE id = ${effectId} AND claim_token = ${token} AND state IN (${CLAIMANT_STATES})
+      RETURNING id`)
+  );
+  return rows.length === 1;
 }
 
 /** Provably not sent: give the claim back so a retry can claim afresh. */
@@ -207,8 +311,41 @@ async function release(scope: LifecycleScope, effectId: string, token: string, r
   await writer(scope).execute(sql`
     UPDATE shipment_effects
        SET state = 'undispatched', claim_token = NULL, generation = NULL, request = NULL,
-           dispatched_at = NULL, last_error = ${reason}
-     WHERE id = ${effectId} AND claim_token = ${token} AND state = 'dispatched'`);
+           dispatched_at = NULL, outcome_at = NULL, last_error = ${reason}
+     WHERE id = ${effectId} AND claim_token = ${token} AND state IN (${CLAIMANT_STATES})`);
+}
+
+/**
+ * T7 §1b: OUR prerequisite for this effect failed — never dispatched. Guarded
+ * like a claim (undispatched, this generation). Null when the guard lost.
+ */
+async function recordRefused(scope: LifecycleScope, row: EffectRow, reason: string): Promise<boolean> {
+  const rows = rowsOf(
+    await writer(scope).execute(sql`
+      UPDATE shipment_effects e
+         SET state = 'refused', last_error = ${reason}, outcome_at = now()
+        FROM return_shipments sh, return_submissions s
+       WHERE ${owned(scope, row.id)}
+      RETURNING e.id`)
+  );
+  if (rows.length !== 1) return false;
+  await enqueueOpsAlert({
+    dedupeKey: `effect-refused:${row.id}`,
+    subject: `RETURN EFFECT REFUSED — ${row.kind} for submission ${scope.submissionId}`,
+    body: [
+      `The return lifecycle refused to send a ${row.kind}${row.command_key ? ` (${row.command_key})` : ""}:`,
+      `something it needs first is not true. Nothing was sent; the lifecycle has stopped.`,
+      ``,
+      `Order:       ${scope.orderId}`,
+      `Submission:  ${scope.submissionId}`,
+      `Effect:      ${row.id}`,
+      `Why:         ${reason}`,
+      ``,
+      `Fix the cause, then let lifecycle recovery send it:`,
+      `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-effect.ts --effect ${row.id} --redispatch --by <you> --evidence "<what you fixed>" --write`,
+    ].join("\n"),
+  });
+  return true;
 }
 
 /** dispatched → unknown, by whoever holds the row now (re-entry has no token of its own). */
@@ -262,11 +399,14 @@ async function markNotConfigured(scope: LifecycleScope, row: EffectRow, error: S
 
 function resultOf(row: EffectRow): EffectResult | null {
   if (row.state === "confirmed") return { status: "confirmed", externalId: row.external_id, evidence: row.evidence };
-  if (row.state === "rejected") return { status: "rejected", reason: row.last_error ?? "rejected" };
+  if (row.state === "rejected") return { status: "rejected", reason: row.last_error ?? "rejected", state: "rejected" };
+  if (row.state === "refused") return { status: "rejected", reason: row.last_error ?? "refused", state: "refused" };
   if (row.state === "unknown") return { status: "unknown", effectId: row.id };
   if (row.state === "resolved") {
     if (row.resolution === "confirmed") return { status: "confirmed", externalId: row.external_id, evidence: row.evidence };
-    if (row.resolution === "rejected") return { status: "rejected", reason: row.last_error ?? "rejected by operator" };
+    if (row.resolution === "rejected") {
+      return { status: "rejected", reason: row.last_error ?? "rejected by operator", state: "resolved" };
+    }
   }
   return null;
 }
@@ -284,7 +424,10 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
     );
   }
 
-  if (row.state === "resolved" && row.resolution === "confirmed" && spec.onConfirmed) return adoptResolved(spec, row);
+  // §1c + N3: an operator's confirmation is applied once — domain writes or
+  // none — and recorded; never by plan position, never skipped for a kind
+  // without `onConfirmed`.
+  if (row.state === "resolved" && row.resolution === "confirmed" && row.applied_at === null) return adoptResolved(spec, row);
 
   const settled = resultOf(row);
   if (settled) return settled;
@@ -300,19 +443,18 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
       await markNotConfigured(spec.scope, row, error);
       throw new FatalError(`not-configured:${error.service}`);
     }
+    if (FatalError.is(error)) {
+      const reason = error.message;
+      if (await recordRefused(spec.scope, row, reason)) return { status: "rejected", reason, state: "refused" };
+      return afterLostClaim(spec, row);
+    }
     throw error; // a read failed before anything was claimed: Workflow retries the step
   }
 
-  const token = await claim(spec.scope, row.id, request);
-  if (!token) {
-    const now = await loadEffect(spec.scope, spec.ref);
-    if (now && now.state !== "undispatched") return resultOf(now) ?? reenter(spec, now);
-    // Still undispatched, so the claim lost on the generation or the submission
-    // state: this run is no longer the lifecycle's owner.
-    throw new FatalError(
-      `effect ${row.id}: generation ${spec.scope.generation} no longer owns submission ${spec.scope.submissionId}`
-    );
-  }
+  const claimed = await claim(spec, row.id, request);
+  if (claimed.kind === "withheld") return { status: "withheld", reason: claimed.reason };
+  if (claimed.kind === "lost") return afterLostClaim(spec, row);
+  const token = claimed.token;
 
   let outcome: DispatchOutcome;
   try {
@@ -330,9 +472,13 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
       const now = await loadEffect(spec.scope, spec.ref);
       return (now && resultOf(now)) ?? { status: "unknown", effectId: row.id };
     }
-    case "rejected":
-      await recordRejected(spec.scope, row.id, token, outcome.reason, outcome.evidence);
-      return { status: "rejected", reason: outcome.reason };
+    case "rejected": {
+      if (await recordRejected(spec.scope, row.id, token, outcome.reason, outcome.evidence)) {
+        return { status: "rejected", reason: outcome.reason, state: "rejected" };
+      }
+      const now = await loadEffect(spec.scope, spec.ref);
+      return (now && resultOf(now)) ?? { status: "unknown", effectId: row.id };
+    }
     case "not-sent":
       await release(spec.scope, row.id, token, `not-sent: ${outcome.reason}`);
       throw new RetryableError(`effect ${row.id} not sent: ${outcome.reason}`, {
@@ -352,6 +498,20 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
   }
 }
 
+/**
+ * The claim (or refusal) wrote nothing: someone else moved the effect, or this
+ * generation no longer owns the submission.
+ */
+async function afterLostClaim<Req>(spec: EffectSpec<Req>, row: EffectRow): Promise<EffectResult> {
+  const now = await loadEffect(spec.scope, spec.ref);
+  if (now && now.state !== "undispatched") return resultOf(now) ?? reenter(spec, now);
+  // Still undispatched, so the claim lost on the generation or the submission
+  // state: this run is no longer the lifecycle's owner.
+  throw new FatalError(
+    `effect ${row.id}: generation ${spec.scope.generation} no longer owns submission ${spec.scope.submissionId}`
+  );
+}
+
 /** An earlier attempt dispatched and recorded no outcome. Never send again. */
 async function reenter<Req>(spec: EffectSpec<Req>, row: EffectRow): Promise<EffectResult> {
   if (spec.reconcile && row.claim_token) {
@@ -368,15 +528,21 @@ async function reenter<Req>(spec: EffectSpec<Req>, row: EffectRow): Promise<Effe
   return { status: "unknown", effectId: row.id };
 }
 
-/** Apply a confirmed operator resolution's domain writes (see `adopt`). */
+/**
+ * Apply a confirmed operator resolution (§1c, N3): its domain writes — zero
+ * or more (see `adopt`) — and `applied_at`, in ONE transaction, guarded
+ * `applied_at IS NULL` so it lands once. The operator's audit stays in
+ * `evidence`; the provider's read-back is not written over it.
+ */
 async function adoptResolved<Req>(spec: EffectSpec<Req>, row: EffectRow): Promise<EffectResult> {
   if (!row.external_id) throw new FatalError(`effect ${row.id}: resolved confirmed with no external id`);
   const outcome = spec.adopt ? await spec.adopt(row.external_id) : { externalId: row.external_id, evidence: row.evidence };
-  const guard = sql`EXISTS (SELECT 1 FROM shipment_effects g
-                             WHERE g.id = ${row.id} AND g.state = 'resolved' AND g.resolution = 'confirmed')`;
+  const unapplied = sql`g.id = ${row.id} AND g.state = 'resolved' AND g.resolution = 'confirmed' AND g.applied_at IS NULL`;
+  const guard = sql`EXISTS (SELECT 1 FROM shipment_effects g WHERE ${unapplied})`;
   await writer(spec.scope).transact([
     sql`SELECT id FROM shipment_effects WHERE id = ${row.id} FOR UPDATE`,
-    ...spec.onConfirmed!(outcome, guard),
+    ...(spec.onConfirmed?.(outcome, guard) ?? []),
+    sql`UPDATE shipment_effects g SET applied_at = now() WHERE ${unapplied}`,
   ]);
   return { status: "confirmed", externalId: outcome.externalId, evidence: outcome.evidence };
 }

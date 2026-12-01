@@ -353,6 +353,8 @@ export const returnSubmissions = pgTable("return_submissions", {
   commandId: uuid("command_id"),
   lifecycleGeneration: integer("lifecycle_generation").notNull().default(0),
   workflowRunId: text("workflow_run_id"),
+  // T7 §5: when lifecycle recovery last checked it (fair rotation).
+  lifecycleCheckedAt: timestamp("lifecycle_checked_at", { withTimezone: true }),
 });
 
 // F4 (drizzle/0017): the physical return of ONE submission.
@@ -396,6 +398,8 @@ export const shipmentEffects = pgTable(
     dispatchedAt: timestamp("dispatched_at", { withTimezone: true }),
     outcomeAt: timestamp("outcome_at", { withTimezone: true }),
     resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+    // T7 §1c: the confirmation's domain writes landed.
+    appliedAt: timestamp("applied_at", { withTimezone: true }),
   },
   (t) => ({ commandUq: unique("shipment_effects_command_uq").on(t.shipmentId, t.kind, t.commandKey) })
 );

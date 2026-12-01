@@ -63,11 +63,16 @@ const REFUNDABLE = `
  * mutation (#310828; lib/returnPayload.ts drops it).
  *
  * An id Shopify no longer knows is ABSENT from the map, so the caller can tell
- * "gone" from "nothing left to return".
+ * "gone" from "nothing left to return" — and the lifecycle refuses a return
+ * for a gone line permanently (4d85c70). So absence comes only from a
+ * COMPLETE, authoritative answer: HTTP success, no GraphQL errors, and
+ * `nodes` answering every id asked, in order (`null` = no such node). A
+ * failed or incomplete response THROWS an ordinary Error — retryable, never
+ * read as "gone" (F4-1 T7 review, Codex #4).
  */
 export async function refundableQuantities(
   fulfillmentLineItemIds: readonly string[]
-): Promise<Map<string, number | null>> {
+): Promise<Map<string, number>> {
   const { adminToken, shopUrl } = shopifyEnv();
   const response = await fetch(
     `${shopUrl}/admin/api/2025-01/graphql.json`,
@@ -77,13 +82,28 @@ export async function refundableQuantities(
       body: JSON.stringify({ query: REFUNDABLE, variables: { ids: fulfillmentLineItemIds } }),
     }
   );
+  if (!response.ok) throw new Error(`refundableQuantities: Shopify answered HTTP ${response.status}`);
   const body = await response.json();
   if (body?.errors?.length) {
     throw new Error(`refundableQuantities: ${JSON.stringify(body.errors)}`);
   }
-  const found = new Map<string, number | null>();
-  for (const node of body?.data?.nodes ?? []) {
-    if (node?.id) found.set(node.id, node.lineItem?.refundableQuantity ?? null);
+  const nodes = body?.data?.nodes;
+  if (!Array.isArray(nodes) || nodes.length !== fulfillmentLineItemIds.length) {
+    throw new Error(
+      `refundableQuantities: incomplete answer (asked ${fulfillmentLineItemIds.length} ids, got ` +
+        `${Array.isArray(nodes) ? nodes.length : "no"} nodes)`
+    );
   }
+  const found = new Map<string, number>();
+  nodes.forEach((node: any, i: number) => {
+    const asked = fulfillmentLineItemIds[i];
+    if (node === null) return; // Shopify has no node with this id
+    if (node?.id === undefined) return; // a node, but not a FulfillmentLineItem
+    const quantity = node.lineItem?.refundableQuantity;
+    if (node.id !== asked || typeof quantity !== "number") {
+      throw new Error(`refundableQuantities: incomplete answer for ${asked}: ${JSON.stringify(node)}`);
+    }
+    found.set(asked, quantity);
+  });
   return found;
 }

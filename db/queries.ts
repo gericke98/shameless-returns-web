@@ -238,18 +238,33 @@ export async function getOrderQuery(orderNumber: string) {
   }
 }
 
+/**
+ * The order, read BY ITS ID (REST `orders/{id}.json`), or null when Shopify
+ * answers that it has no such order (404).
+ *
+ * Null is an authoritative answer — the lifecycle refuses a return for it
+ * permanently (4d85c70) — so only Shopify's own "not found" produces it: any
+ * other failure, or a 200 without an order, THROWS (retryable). It used to be
+ * a search (`orders.json?query=id:…`), whose empty result also meant "not
+ * open", "not indexed yet" or "the filter was ignored" — never proof of
+ * absence (F4-1 T7 review, Codex #4).
+ */
 export async function getOrderTotal(orderId: string) {
+  if (!/^\d+$/.test(orderId)) throw new Error(`getOrderTotal: "${orderId}" is not a Shopify order id`);
   const session = createSession();
-  // El %23 es lo mismo que poner #
-  const url = `${session.shopUrl}/admin/api/2024-04/orders.json?query=id:${orderId}`;
+  const url = `${session.shopUrl}/admin/api/2024-04/orders/${orderId}.json`;
 
   try {
     const response = await fetch(url, { headers: session.headers });
+    if (response.status === 404) return null;
     if (!response.ok) {
       throw new Error(`HTTP error! status: ${response.status}`);
     }
     const data = await response.json();
-    return data.orders[0];
+    if (!data?.order || String(data.order.id) !== orderId) {
+      throw new Error(`getOrderTotal: Shopify answered 200 without order ${orderId}`);
+    }
+    return data.order;
   } catch (error) {
     console.error("Error fetching orders:", describeErrorWithStack(error));
     throw error;

@@ -1,6 +1,6 @@
 # F2a — A preview can never act on production
 
-Status: PLAN 2026-11-27 against `main` @ `76ee0a2`. Part of F2 (`2026-11-24-foundation-plan.md`), moved before F4 by
+Status: **DONE 2026-12-01** (code #55 `f9e606e`; env steps a–c 2026-11-30/12-01; check passed on preview `dpl_3eyFBBKJpuXHGHKKELgiVFdeETw4`). Plan was 2026-11-27 against `main` @ `76ee0a2`. Part of F2 (`2026-11-24-foundation-plan.md`), moved before F4 by
 Santi 2026-11-27. Tier: code LIGHT (no production behaviour change), environment changes HEAVY-careful (each Vercel
 env write listed and confirmed with Santi before it runs). Foundations rules 1–2 apply verbatim (see the foundation
 plan): root cause, reuse official primitives (Neon–Vercel integration, Vercel env scopes, Stripe test mode, Postmark
@@ -49,3 +49,18 @@ a. Santi: Neon–Vercel integration on project `dry-firefly-81844312`, "create a
   Amphora or Correos (logs).
 - Production unchanged: suite green, deploy, one portal lookup + the 15-min crons healthy.
 - One Codex code review of the diff.
+
+## Outcome (2026-12-01)
+
+- a. Neon–Vercel integration ("Link Existing Neon Account") on `dry-firefly-81844312`, scoped to shameless-returns-web;
+  prod branch `main`/`ShamelessReturns`/`Shamelessdb_owner`, dev branch `vercel-dev`, auto-delete obsolete branches.
+  It could not be limited to Preview: before connecting, the existing `DATABASE_URL` was narrowed to Production only, so
+  the integration left Production's value untouched (verified by hash) and only added `DATABASE_URL_UNPOOLED` there.
+- b. Postmark sandbox server "Returns Preview (sandbox)" (21331938) + Stripe test secret key on Preview (stored Secret).
+  `STRIPE_WEBHOOK_SECRET` deliberately absent on Preview until a stable preview URL exists (F4 branch).
+- c. Preview scope removed from every Correos, Postmark, Stripe, Amphora key and from the unread
+  `NEXT_PUBLIC_ACCESS_TOKEN/SHOP_URL/API_KEY/SECRET_KEY`, `GMAIL_*`, `REFRESH_TOKEN`. Preview keeps only `ADMIN_*`,
+  `NEXTAUTH_*`, `NEXT_PUBLIC_APP_URL`, `CRON_SECRET` (+ the injected DB). Step 4 (delete unread vars everywhere) NOT done.
+- Check: preview DB host `ep-fancy-hill` ≠ prod `ep-tight-tooth`; lookup refused "Missing Shopify access token or shop
+  URL"; its ops alert row landed in the preview branch, prod rows 0. Postmark sandbox delivery not yet observed.
+- Still shared with prod on Preview (not in this plan): `ADMIN_*`, `NEXTAUTH_*`. Preview branches copy prod data.

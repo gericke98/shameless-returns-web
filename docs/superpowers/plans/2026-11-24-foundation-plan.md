@@ -122,8 +122,9 @@ order Amphora imports, e.g. a real Shopify order under a fulfillment hold, be co
 
 ## Order and why
 F1 → F4 → F2 → F3 → F5 → F6 (Santi, 2026-11-25: F4 moved up after #313026). F1 first because two holes are live and its foundation is small.
-F2 before any HEAVY change so every phase ships through checks. F3 before F4 so the durable
-lifecycle is built on the framework it will live on.
+F2 before any HEAVY change so every phase ships through checks. ~~F3 before F4 so the durable
+lifecycle is built on the framework it will live on.~~ *Superseded by the 2026-11-25 order above (F4 first); whether
+Workflow runs on Next 14 is settled by F4-0 (F4 plan rev 5, D1).*
 
 ## Decisions (Santi, 2026-11-24)
 1. **F4 runtime: Vercel Workflow** (`workflow` 5.8.0, GA; `@workflow/next` peer `next >13`). Workflow

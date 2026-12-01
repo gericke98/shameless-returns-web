@@ -317,3 +317,59 @@ session id, so an interrupted creation resumes the same session.
 (registration_id, submission_id)`. `legacy.ts` recording a pre-ledger submission inserts its shipment in the same
 statement, linked to a registration ONLY if a `registration_links` row for that Shopify return exists; else refused
 for a human.
+
+---
+
+# REV 5 — refresh against `main` @ `f9e606e` (2026-12-01)
+
+Foundations (verbatim, Santi 17 Oct 2026): *1. Fix the root cause. Never a heuristic, tie-breaker, special case, flag,
+retry, regex over words, "until phase N" stopgap, or workaround for an existing weakness. If the root fix is bigger
+than the ask, say so and do the root fix (or stop and ask) — never ship the patch silently. 2. Before designing
+anything, read the official skills and docs for what already exists, and reuse it instead of rebuilding.*
+
+Status: rev 4 + this refresh. Codex plan rounds: 2 of 2 used, plus the extra pass (review3), all answered in rev 4.
+Rev 5 adds no new mechanism; it re-bases rev 4 on the code that will ship and records what changed underneath it.
+
+## What changed since `76ee0a2`
+
+- **F2a shipped** (#55 code, env 2026-11-30/12-01). Every service key is read only through `lib/server/serviceEnv.ts`
+  (`shopifyEnv/amphoraEnv/correosEnv/postmarkEnv/stripeEnv` → config or `ServiceNotConfigured`). Ten files this plan
+  names changed only in how they read keys (tracking-sync, both webhooks, `db/queries.ts`, `amphora.ts`,
+  `amphoraReturn.ts`, `submitTracking.ts`, `settlement/{recovery,run,shopify}.ts`); no behaviour the plan relies on moved.
+  Preview deployments now get their own Neon branch (`preview/<git-branch>`, Neon–Vercel integration) and carry no
+  Shopify/Amphora/Correos key, a Postmark **sandbox** token and a Stripe **test** key. Check passed 2026-12-01 on
+  `dpl_3eyFBBKJpuXHGHKKELgiVFdeETw4`. This satisfies R5's prerequisite.
+- **Re-anchored citations** (same text, new line): `amphora.ts:200` → `:178` (`getAmphoraReturnsByOrderName`, R3
+  pagination fix); `amphoraReturn.ts:373` → `:378` (`approveAmphoraReturn(created.id…)`). The other 7 cited lines are unchanged.
+- **New evidence for R6 / §A** — 3rd "crash screen after a booked return": #313706 (13602691612998), 2026-11-30
+  21:11:41Z, iPhone Safari, submit POST ~20 s, submission accepted 21:11:24Z, DHL booked, email Delivered 21:11:43Z.
+  Cause is explicit in `app/[id]/components/buttons/asyncButton.tsx:71` (`if (outcome.kind === "unknown") throw`),
+  deferred to F4 on purpose. Same shape as #313180 and 13597426581830.
+
+## What the official docs say that rev 4 did not (workflow 5.8.1 / @workflow/next 5.1.7, read from the packages)
+
+1. **Next 14.** `@workflow/next` declares `next >13`; the guides are written for Next 16 (`next.config.ts`, `proxy.ts`),
+   and lifecycle hooks register reliably only on **Next ≥ 16.3** (`observability/lifecycle-hooks.mdx`). Nothing in
+   the docs proves the transform + `/.well-known/workflow/v1/*` routes on Next 14.2.4 with `next.config.mjs`.
+   The foundation plan's "F3 before F4" line was written before Santi's 2026-11-25 order (F4 first) and is now marked as superseded.
+2. **Tests.** `@workflow/vitest` (in-process integration tests, the §F "kill after returnCreate" proof) needs
+   **vitest ≥ 3.1 and vite ≥ 6**; the repo is on vitest 2.1.9.
+3. **Preview behaviour of steps.** On a preview a step calling Shopify/Amphora/Correos gets `ServiceNotConfigured`
+   before any request leaves. Rev 4 does not say what the effect row records for that.
+
+## Decisions for Santi (rev 5)
+
+- **D1 — runtime proof before building.** Build stage **F4-0**: on a branch, `workflow` + `withWorkflow` in
+  `next.config.mjs`, `middleware.ts` matcher already excludes Workflow paths (`middleware.ts:29`), one throwaway
+  workflow with a step, a `sleep`, a hook and a `FatalError`; deploy to a preview (now isolated); prove start →
+  resume after redeploy → hook resume → `getRun` status, and `workflow inspect runs --backend vercel`.
+  **A:** F4-0 first; if Next 14 fails, F3 (Next 16) goes before F4 and this plan waits. **B:** do F3 first regardless.
+- **D2 — test tooling.** F4-0 also moves the suite to vitest ≥ 3.1 (test-only change; the single-fork suite must stay
+  green, revert-proved on one test). **A:** yes, in F4-0. **B:** skip `@workflow/vitest`, test steps as plain
+  functions and prove orchestration only on the preview.
+- **D3 — a step whose service is not configured** throws `FatalError` BEFORE dispatch, and its effect stays
+  `undispatched` with `last_error = 'not-configured:<service>'` + outbox alert; it is never `unknown` (nothing left
+  the process). **A:** as written. **B:** treat as `rejected`.
+- **D4 — approve rev 4 as the spec** (R1–R7 with Codex's "A" options, §G calls 1–4) plus D1–D3. After approval the
+  build runs F4-0 → F4-1 … F4-4 as in §F, each stage with its own suite and one Codex code review; nothing deploys
+  until the single cutover (§E).

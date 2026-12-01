@@ -482,3 +482,7 @@ packages under Next 14's key — works against Workflow's bundling, judged PATCH
 Also from T6: nothing writes `orders.return_method`/`return_submitted_at` on submit any more; their readers (cancel
 eligibility, amphora-sync, amphora webhook, SELF nudges/sweep, self-tracking review + panel, legacy terms,
 claimForCancellation, activeSelfSubmission, db/queries SELF lists) are CUTOVER GATES for F4-2/F4-3.
+Santi (2026-12-01): **(A) F3 first.** Spike the same day: F4-1 (`be87a72`) with next 16.4.6 + react 19 → Turbopack
+"✓ Compiled successfully", "26 steps, 1 workflow"; the only failures were the expected Next 15/16 API type changes
+(async cookies/headers, revalidateTag arity, redirect/not-found helpers). F3 plan: `feat/f3-next16`
+`docs/superpowers/plans/2026-12-01-f3-next16-plan.md`.

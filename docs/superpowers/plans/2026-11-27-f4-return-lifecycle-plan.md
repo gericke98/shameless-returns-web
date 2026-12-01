@@ -499,3 +499,15 @@ settlement-recovery — a hang there cannot starve settlements; drain list 6 →
 re-entry marks `unknown` at once; the claimant's late truth may clear `unknown`; `--redispatch` refused until
 `dispatched_at + 30 min`. New in 0017 (unapplied, edited in place): state `refused`, `applied_at`,
 `return_submissions.lifecycle_checked_at`.
+
+### F4-1 T7 built (2026-12-01, `feat/f4-1-lifecycle` @ `2e43c6d`, local)
+Commits `3515b4e`…`164d59f` (spec §1–§6), `4d85c70` (coordinator: permanent shopifyReturn conditions → FatalError;
+boundary scan via git), `8b14265`…`2e43c6d` (Codex code review, 4 findings, all reproduced + fixed: refusal/unknown/
+not-configured commit with their alert in ONE statement; `applyResolutions` by effect identity before the plan walk;
+notify config declared once per template incl. app URL; Shopify reads: failed/incomplete → retryable, only an
+authoritative answer refuses). `getOrderTotal` now reads `orders/{id}.json` (404 → null) instead of
+`orders.json?query=id:` — **UNVERIFIED whether the old search ever returned the right order; it is live on main via
+submissionProposal/submissionConfirmation — read-only probe pending (needs prod Shopify creds; run by Santi).**
+Suite 161 files / 1859 green, tsc 0, build "28 steps, 1 workflow". Open for Santi: `insertAlert` on the ops_alerts-only
+writer (takes an alert object, never SQL; type-tested) — revisit as a builder insert-select after P2 (drizzle 0.45).
+Next: T8 (@workflow/vitest body runs, pg16 claim-vs-tracking race, whole-branch Codex review).

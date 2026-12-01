@@ -69,6 +69,16 @@ const LIFECYCLE_ACTIVE: States = ["processing", "accepted"];
 const OWN_BY_ROW: States = ["processing", "failed"];
 /** B3: owns its lines by the Shopify return line item it carries. */
 const OWN_BY_RETURN_LINE: States = ["accepted"];
+/**
+ * F4-1 T6: a Stripe redelivery of the session that took this submission past
+ * the pre-payment fence — every state except `awaiting_payment` and the
+ * discarded proposals (`superseded`, `abandoned`). Listed, not computed, so a
+ * new state is a decision here (tests/lifecycleIntent.test.ts pins the list
+ * against SUBMISSION_STATES).
+ */
+const PAST_PAYMENT_FENCE: States = ["processing", "accepted", "failed", "cancelled", "reconciled", "voided"];
+/** F4-1 T6: intent is recorded and the Shopify return is not — a redelivery (re)starts its run. */
+const AWAITS_LIFECYCLE: States = ["processing"];
 
 // ── SQL ────────────────────────────────────────────────────────────────────
 
@@ -168,11 +178,12 @@ export const isReconciliationRecordState = member(RECORD);
 /** S3, over a state. */
 export const isReconciledState = member(RECONCILED);
 /**
- * Exactly `accepted`, for the two readers whose question today is literally
- * "is it accepted" and which F4-1 T6 re-decides with the lifecycle:
- * `confirmSubmission` (becomes CONF, processing) and the Stripe webhook's
- * duplicate check in `acceptPaidSubmission` (becomes PAID).
+ * The Stripe webhook's duplicate (`acceptPaidSubmission`): the payment for
+ * this session already moved the submission past the pre-payment fence, so a
+ * redelivery changes nothing. The caller also requires the SAME session.
  */
-export const isAccepted = member(["accepted"]);
+export const isPastPaymentFence = member(PAST_PAYMENT_FENCE);
+/** A redelivery of its payment (re)starts the lifecycle run (idempotent per generation). */
+export const awaitsLifecycle = member(AWAITS_LIFECYCLE);
 /** A cancellation finished it. */
 export const isCancelled = member(CANCELLED);

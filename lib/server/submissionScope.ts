@@ -20,13 +20,14 @@ import db, { readQuery, writeDb } from "@/db/drizzle";
 import { orders, returnSubmissions, submissionLines } from "@/db/schema";
 import type { Agreement } from "@/lib/agreement";
 import type { PaidOutcome, PaymentEvidence, SubmissionLineInput } from "@/db/submissions";
+import { domesticPreregisterFromEnv, lanePlanCte, shipmentAndEffects } from "@/lib/lifecycle/intent";
 import {
   awaitingPayment,
   cancellableAccepted,
   holdsRow,
-  isAccepted,
   isCancelled,
   isDiscardedProposal,
+  isPastPaymentFence,
   takesTracking,
 } from "@/lib/submissionStates";
 import { boundSubmission, type VerifiedOrderId, type VerifiedSubmission } from "./identity";
@@ -185,49 +186,73 @@ export async function attachStripeSession(sub: VerifiedSubmission, sessionId: st
   return rowsOf(result).length === 1;
 }
 
-/** Accept a submission that owes Stripe nothing. False if it was not awaiting. */
-export async function acceptFreeSubmission(sub: VerifiedSubmission): Promise<boolean> {
+/**
+ * Intent (F4 plan rev 3 §A, B2, B8): ONE statement that takes the submission
+ * from awaiting-payment to `processing` under `guard` AND writes its one
+ * shipment (the submission's own `return_method`) and that lane's planned
+ * effects (lib/lifecycle/intent.ts). Atomic on neon-http: data-modifying CTEs
+ * are one statement, so either all of it happened or none of it did. The
+ * insert CTEs read `acc`, so a guard that does not hold inserts nothing.
+ *
+ * The domestic pre-registration flag is read here, once, and frozen into the
+ * plan. Returns the lifecycle generation to start, or null if the guard did
+ * not hold.
+ */
+async function recordIntent(
+  sub: VerifiedSubmission,
+  set: SQL,
+  guard: SQL
+): Promise<{ generation: number } | null> {
   const result = await writeDb(sub).execute(sql`
-    UPDATE return_submissions SET state = 'accepted', accepted_at = now()
-     WHERE id = ${sub.id} AND order_id = ${sub.orderId}
-       AND ${awaitingPayment(sql`return_submissions`)} AND stripe_charge_cents = 0
-    RETURNING id
+    WITH ${lanePlanCte({ domesticPreregister: domesticPreregisterFromEnv() })},
+      acc AS (
+        UPDATE return_submissions
+           SET state = 'processing', processing_at = now()${set}
+         WHERE id = ${sub.id} AND order_id = ${sub.orderId}
+           AND ${awaitingPayment(sql`return_submissions`)}
+           AND ${guard}
+        RETURNING id, order_id, return_method, lifecycle_generation
+      ),
+      ${shipmentAndEffects}
+    SELECT acc.lifecycle_generation, (SELECT count(*) FROM eff)::int AS effects FROM acc
   `);
-  return rowsOf(result).length === 1;
+  const row = rowsOf(result)[0];
+  return row ? { generation: Number(row.lifecycle_generation) } : null;
+}
+
+/** Accept a submission that owes Stripe nothing. Null if it was not awaiting. */
+export async function acceptFreeSubmission(sub: VerifiedSubmission): Promise<{ generation: number } | null> {
+  return recordIntent(sub, sql``, sql`stripe_charge_cents = 0`);
 }
 
 /**
  * Accept a paid submission — only when the payment is exactly the one it
  * asked for: this session, this amount, EUR, paid. Everything is in the
  * WHERE clause, so the check and the transition are one atomic step; a
- * redelivered webhook finds the row already accepted and changes nothing.
+ * redelivered webhook finds the row past the pre-payment fence and changes
+ * nothing (`duplicate`, with where it is now).
  */
 export async function acceptPaidSubmission(
   sub: VerifiedSubmission,
   evidence: PaymentEvidence
 ): Promise<PaidOutcome> {
-  const result = await writeDb(sub).execute(sql`
-    UPDATE return_submissions
-       SET state = 'accepted', accepted_at = now(),
-           stripe_payment_intent = ${evidence.paymentIntent}
-     WHERE id = ${sub.id}
-       AND order_id = ${sub.orderId}
-       AND ${awaitingPayment(sql`return_submissions`)}
-       AND stripe_session_id = ${evidence.sessionId}
-       AND stripe_charge_cents = ${evidence.amountTotal ?? -1}
-       AND ${String(evidence.currency ?? "").toLowerCase()} = 'eur'
-       AND ${evidence.paymentStatus ?? ""} = 'paid'
-    RETURNING id
-  `);
-  if (rowsOf(result).length === 1) return { kind: "accepted" };
+  const accepted = await recordIntent(
+    sub,
+    sql`, stripe_payment_intent = ${evidence.paymentIntent}`,
+    sql`stripe_session_id = ${evidence.sessionId}
+           AND stripe_charge_cents = ${evidence.amountTotal ?? -1}
+           AND ${String(evidence.currency ?? "").toLowerCase()} = 'eur'
+           AND ${evidence.paymentStatus ?? ""} = 'paid'`
+  );
+  if (accepted) return { kind: "accepted", generation: accepted.generation };
 
   const [row] = await db
     .select()
     .from(returnSubmissions)
     .where(and(eq(returnSubmissions.id, sub.id), eq(returnSubmissions.orderId, sub.orderId)));
   if (!row) return { kind: "unknown-submission" };
-  if (isAccepted(row.state) && row.stripeSessionId === evidence.sessionId) {
-    return { kind: "duplicate" };
+  if (isPastPaymentFence(row.state) && row.stripeSessionId === evidence.sessionId) {
+    return { kind: "duplicate", state: row.state, generation: row.lifecycleGeneration };
   }
   if (isDiscardedProposal(row.state)) {
     return { kind: "superseded", state: row.state };

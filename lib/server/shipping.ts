@@ -1,13 +1,6 @@
 import "server-only";
 import type { VerifiedOrderId } from "./identity";
-import db, { writeDb } from "@/db/drizzle";
-import {
-  getLatestReturnLabel,
-  getOrderById,
-  getOrderByIdFresh,
-  saveReturnLabel,
-} from "@/db/queries";
-import { orders } from "@/db/schema";
+import { getLatestReturnLabel, getOrderByIdFresh } from "@/db/queries";
 import { base64img } from "@/placeholder";
 import { buildCorreosEmail, type ExchangeInfo } from "@/lib/emails";
 import { exchangeFromProducts } from "@/lib/exchange";
@@ -19,19 +12,13 @@ import {
   type CarrierMovement,
   type TrackingStatus,
 } from "@/lib/trackingStatus";
-import { extractLabelPdf } from "@/lib/correosLabel";
 import { readLocale, type Locale } from "@/lib/i18n";
 import axios from "axios";
-import { eq } from "drizzle-orm";
-import { preregisterDomesticReturn } from "./amphoraReturn";
-import { alertOps } from "./opsAlert";
 import { describeError, describeErrorWithStack } from "@/lib/describeError";
 import {
-  correosLabelEnv,
   correosTrackingEnv,
   postmarkEnv,
   ServiceNotConfigured,
-  type CorreosLabelEnv,
   type CorreosTrackingEnv,
 } from "./serviceEnv";
 
@@ -210,56 +197,6 @@ export function generateSoapBody(order: any, name: string, firstSurname: string,
     </soapenv:Envelope>`;
 }
 
-async function sendShippingLabel(
-  order: any,
-  name: string,
-  firstSurname: string
-): Promise<ShippingResponse> {
-  let correos: CorreosLabelEnv;
-  try {
-    correos = correosLabelEnv();
-  } catch (error) {
-    // Nothing was sent to Correos: refuse before building the envelope.
-    if (error instanceof ServiceNotConfigured) return { status: 502, error: error.message };
-    throw error;
-  }
-  const { username, password } = correos;
-  const soapBody = generateSoapBody(order, name, firstSurname, correos.labellerCode);
-
-  try {
-    const response = await axios.post(CORREOS_API_URL, soapBody, {
-      headers: {
-        "Content-Type": "text/xml; charset=utf-8",
-        SOAPAction: "PreRegistro",
-      },
-      auth: { username, password },
-    });
-
-    // Correos returns HTTP 200 even for business errors: a rejected shipment
-    // has <Resultado>1</Resultado> with a <BultoError>/<DescError> and no
-    // <CodEnvio>. Detect that here so callers don't mistake it for success.
-    const body = String(response.data);
-    const resultado = body.match(/<Resultado>(.*?)<\/Resultado>/)?.[1];
-    const hasTracking = /<CodEnvio>(.*?)<\/CodEnvio>/.test(body);
-
-    if (resultado !== "0" || !hasTracking) {
-      const descError =
-        body.match(/<DescError>([\s\S]*?)<\/DescError>/)?.[1]?.trim() ??
-        "Unknown Correos error";
-      const errorCode = body.match(/<Error>([\s\S]*?)<\/Error>/)?.[1]?.trim();
-      console.error(
-        `Correos rejected shipment (Resultado=${resultado}, Error=${errorCode}): ${descError}`
-      );
-      return { status: 501, error: descError };
-    }
-
-    return { status: 200, data: response.data };
-  } catch (error) {
-    console.error("Shipping label error:", describeErrorWithStack(error));
-    return { status: 501, error: "Failed to create shipping label" };
-  }
-}
-
 /**
  * Takes the PDF itself rather than the SOAP envelope it arrived in, so a
  * re-send from `return_labels` and a first send from Correos are the same code.
@@ -317,143 +254,6 @@ async function sendEmail(
     console.error("Email error:", detail);
     return { status: 500, error: `Postmark refused the message: ${detail}` };
   }
-}
-
-/**
- * NOT session-gated, deliberately.
- *
- * Reached from two callers: `returnFunction` (a customer with a portal session)
- * and the Stripe webhook (`app/api/webhooks/stripe/route.ts`), which is an
- * inbound request from Stripe with NO cookies, authenticated by signature
- * verification instead.
- *
- * Adding a portal-session check here would break every PAID return: the payment
- * would succeed and the return would never be created. The gate belongs on the
- * customer entry points — see docs/superpowers/specs/2026-07-27-portal-session-design.md
- */
-export async function createShippingLabel(id: VerifiedOrderId): Promise<number> {
-  const order = await getOrderById(id);
-  if (!order) return 404;
-
-  // Idempotency, the same guard `updateFinalOrder` applies to the Shopify
-  // return — and for the same reason, one step later.
-  //
-  // Order #311148 resubmitted five times on 2026-08-10, three seconds apart,
-  // and got five "Tu devolución se ha creado correctamente" emails in eleven
-  // seconds, each with its own Return_label.pdf. Nothing here checked, so that
-  // is five pre-registered parcels and five charges for one box, of which our
-  // database kept only the last — the other four are live at Correos and
-  // invisible to us.
-  //
-  // A stored locator means this parcel already has a label. Report success: the
-  // outcome the caller wants is already true, and /success shows the customer
-  // the tracking we hold. Deliberately no second email — they were sent one
-  // when the label was registered, and the duplicate is the complaint.
-  if (order.locator) {
-    console.warn(
-      `Order ${id}: Correos label ${order.locator} already registered for this parcel — skipping creation (duplicate submit or webhook redelivery).`
-    );
-    return 200;
-  }
-
-  const { name, firstSurname } = parseShippingName(order.shippingName);
-  const shippingResponse = await sendShippingLabel(order, name, firstSurname);
-  if (shippingResponse.status !== 200) {
-    console.error(
-      `Shipping label failed for order ${id} (${order.shippingZip} ${order.shippingProvince}): ${shippingResponse.error}`
-    );
-    return shippingResponse.status;
-  }
-  // Extraigo el tracking number
-  const trackingMatch = shippingResponse.data.match(
-    /<CodEnvio>(.*?)<\/CodEnvio>/
-  );
-  const trackingNumber = trackingMatch ? trackingMatch[1] : null;
-
-  if (!trackingNumber) {
-    console.error(`Failed to extract tracking number for order ${id}`);
-    return 500;
-  }
-  // The label is REGISTERED at Correos from here on. Both callers revert the
-  // database whenever this returns anything but 200, and that revert cannot
-  // un-register a label — it only hides a live return from the dashboard
-  // (getReturns filters on `confirmed`) and leaves the customer with nothing.
-  // So every failure below is logged for follow-up and swallowed: the return
-  // exists, which is what the status code reports.
-  try {
-    await writeDb(id)
-      .update(orders)
-      .set({ locator: trackingNumber })
-      .where(eq(orders.id, id));
-
-    // File the PDF BEFORE emailing it. Correos hands the label over exactly
-    // once and we cannot ask for it again, so if the email fails we still want
-    // the means to re-send without registering a second parcel.
-    const labelPdf = extractLabelPdf(shippingResponse.data);
-    if (labelPdf) {
-      await saveReturnLabel(id, trackingNumber, labelPdf);
-    }
-
-    // Language the customer chose in the portal, persisted on the order when the
-    // return was created (see actions/return.ts). `readLocale` falls back to "es".
-    const emailResponse = labelPdf
-      ? await sendEmail(
-          labelPdf,
-          order.email,
-          name,
-          readLocale(order.locale),
-          exchangeFromProducts((order as any).products)
-        )
-      : {
-          status: 500,
-          error:
-            "Correos returned no <Fichero>, so there is no label PDF to attach — the parcel IS registered",
-        };
-    if (emailResponse.status !== 200) {
-      console.error(
-        `Correos label ${trackingNumber} registered for order ${id} but the confirmation email failed (status ${emailResponse.status}). Customer needs the label sending manually.`
-      );
-
-      // Swallowing this is correct — the parcel is registered and reporting
-      // failure would revert a live return. Swallowing it QUIETLY is what let
-      // six customers go three days with a return they had never been told
-      // about. The log line above expires in about an hour; this does not.
-      await alertOps(
-        `[returns] LABEL BUT NO EMAIL — ${order.orderNumber}`,
-        [
-          `A Correos label is registered and the customer has not been told.`,
-          ``,
-          `Order:     ${order.orderNumber} (id ${id})`,
-          `Customer:  ${order.email}`,
-          `Tracking:  ${trackingNumber}`,
-          ``,
-          `Failure:   ${emailResponse.error ?? `email status ${emailResponse.status}`}`,
-          ``,
-          `The return itself is fine — Shopify, the label and the warehouse`,
-          `pre-registration all exist. The customer is simply holding a parcel`,
-          `they cannot send. We do not store the label PDF, so it cannot be`,
-          `re-sent from the dashboard: re-register the label or fetch the PDF`,
-          `from Correos for this tracking number, then email it.`,
-        ].join("\n")
-      );
-    }
-
-    // Tell the warehouse a parcel is coming. Amphora receives every box, but
-    // for a Spanish return it only ever found out on arrival — so nothing was
-    // expected and nothing could be reconciled. Registered as EXTERNAL: they
-    // record the return and our Correos tracking, and ship nothing themselves.
-    //
-    // Last, and best-effort: the label exists and the customer has been
-    // emailed, so a warehouse-side failure must not touch either.
-    await preregisterDomesticReturn(order as any, trackingNumber);
-  } catch (error: any) {
-    console.error(
-      `Correos label ${trackingNumber} IS REGISTERED for order ${id} but post-registration steps failed — tracking and/or the customer email may be missing. Needs manual follow-up. Error:`,
-      describeError(error)
-    );
-  }
-
-  return 200;
 }
 
 /**

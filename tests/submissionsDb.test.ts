@@ -80,7 +80,9 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  await pg.exec("DELETE FROM submission_lines; DELETE FROM return_submissions; DELETE FROM productsorder");
+  await pg.exec(
+    "DELETE FROM shipment_effects; DELETE FROM return_shipments; DELETE FROM submission_lines; DELETE FROM return_submissions; DELETE FROM productsorder"
+  );
 });
 
 describe("db/submissions against Postgres", () => {
@@ -130,9 +132,9 @@ describe("db/submissions against Postgres", () => {
     expect(await acceptPaidSubmission(id, { ...evidence, paymentStatus: "unpaid" })).toMatchObject({ kind: "mismatch" });
     expect(await stateOf(id)).toBe("awaiting_payment");
 
-    expect(await acceptPaidSubmission(id, evidence)).toEqual({ kind: "accepted" });
-    expect(await acceptPaidSubmission(id, evidence)).toEqual({ kind: "duplicate" });
-    expect(await stateOf(id)).toBe("accepted");
+    expect(await acceptPaidSubmission(id, evidence)).toEqual({ kind: "accepted", generation: 0 });
+    expect(await acceptPaidSubmission(id, evidence)).toEqual({ kind: "duplicate", state: "processing", generation: 0 });
+    expect(await stateOf(id)).toBe("processing");
   });
 
   it("does not accept a payment for a superseded submission", async () => {
@@ -157,9 +159,9 @@ describe("db/submissions against Postgres", () => {
     const free = await propose("o1");
     const owing = await propose("o2", [line(1, "CAMBIO", 4000, 6000)]);
 
-    expect(await acceptFreeSubmission(free)).toBe(true);
-    expect(await acceptFreeSubmission(free)).toBe(false);
-    expect(await acceptFreeSubmission(owing)).toBe(false);
+    expect(await acceptFreeSubmission(free)).toEqual({ generation: 0 });
+    expect(await acceptFreeSubmission(free)).toBeNull();
+    expect(await acceptFreeSubmission(owing)).toBeNull();
   });
 
   it("abandons only awaiting submissions older than 25 hours", async () => {
@@ -296,7 +298,8 @@ describe("db/submissions against Postgres", () => {
     const forged = vsub("o2", sub.id);
 
     expect(await attachStripeSession(forged, "cs_x")).toBe(false);
-    expect(await acceptFreeSubmission(forged)).toBe(false);
+    expect(await acceptFreeSubmission(forged)).toBeNull();
     expect(await stateOf(sub)).toBe("awaiting_payment");
+    expect((await pg.query("SELECT 1 FROM return_shipments")).rows).toHaveLength(0);
   });
 });

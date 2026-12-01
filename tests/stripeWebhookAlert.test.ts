@@ -1,21 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-// The webhook catches every downstream failure, reverts the database, and
-// returns 200. Stripe therefore sees a healthy endpoint, no retry is scheduled,
-// and the only trace is a `console.error` in logs Vercel keeps for about an
-// hour. Order #310741 sat in exactly that state for TEN DAYS — paid, no return,
-// no collection, no email — and was found because the customer wrote in twice,
-// not because anything told us.
+// The Stripe webhook (F4-1 T6): it records intent (acceptPaidSubmission — ONE
+// statement: processing + shipment + planned effects) and starts the return
+// lifecycle run. The Shopify return, the booking and the email are the run's
+// effects, never this handler's.
 //
-// The revert makes it worse than a plain crash: it puts the row back to
-// "nothing submitted", so the order also disappears from the dashboard. After
-// the revert there is no evidence left anywhere that the customer paid, except
-// in Stripe.
-//
-// So every path where the money is captured but the return is not created must
-// reach a human. These tests pin that, and pin that the alert carries what a
-// human actually needs to act: the order, the customer, and the PaymentIntent
-// to refund.
+// Order #310741 sat TEN DAYS paid with no return because the only trace of a
+// failure was a `console.error`. So a delivery that fails before intent is
+// recorded must still reach a human, with what a human needs to act: the
+// order, the customer, the amount and the PaymentIntent. And a payment that is
+// not the one the submission asked for is never accepted.
 
 vi.mock("react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react")>();
@@ -27,25 +21,20 @@ const ORDER: any = {
   orderNumber: "#310741",
   email: "coeneleanor@gmail.com",
   shippingCountry: "United States",
-  // What the revert actually left behind. Empty = a clean revert; a line
-  // carrying a return_id = a revert that was refused because the Shopify
-  // return is real.
   products: [],
 };
 
 const alerts: Array<{ subject: string; body: string }> = [];
 const behaviour: {
-  confirmThrows: boolean;
-  labelStatus: number;
+  acceptThrows: boolean;
+  startThrows: boolean;
   outcome: { kind: string; [k: string]: unknown };
   submissionId: string | null;
-  agreedMethod: string;
 } = {
-  confirmThrows: false,
-  labelStatus: 200,
-  outcome: { kind: "accepted" },
+  acceptThrows: false,
+  startThrows: false,
+  outcome: { kind: "accepted", generation: 0 },
   submissionId: "sub-1",
-  agreedMethod: "CORREOS",
 };
 
 const calls: string[] = [];
@@ -57,15 +46,11 @@ vi.mock("@/lib/server/opsAlert", () => ({
   },
 }));
 
-vi.mock("@/lib/submissionConfirmation", () => ({
-  confirmSubmission: async (sub: { id: string }) => {
-    calls.push(`confirm:${sub.id}`);
-    if (behaviour.confirmThrows) {
-      throw new Error("returnCreate failed: The presentment currency of the order needs to be used.");
-    }
-  },
-  revertFinalOrder: async (id: string) => {
-    calls.push(`revert:${id}`);
+vi.mock("@/lib/lifecycle/run", () => ({
+  startLifecycle: async (orderId: string, submissionId: string, generation: number) => {
+    calls.push(`start:${orderId}:${submissionId}:g${generation}`);
+    if (behaviour.startThrows) throw new Error("workflow world unreachable");
+    return { runId: "wrun_1", recorded: true };
   },
 }));
 
@@ -80,40 +65,13 @@ vi.mock("@/lib/server/submissionScope", () => ({
   submissionOf: async (orderId: string, id: string) => ({ id, orderId }),
   acceptPaidSubmission: async (sub: { id: string }, evidence: { sessionId: string }) => {
     calls.push(`accept:${sub.id}:${evidence.sessionId}`);
+    if (behaviour.acceptThrows) throw new Error("Neon: connection terminated unexpectedly");
     return behaviour.outcome;
-  },
-  loadSubmission: async (sub: { id: string }) => ({
-    submission: { id: sub.id, returnMethod: behaviour.agreedMethod },
-    lines: [],
-  }),
-}));
-
-vi.mock("@/lib/server/shipping", () => ({
-  createShippingLabel: async () => {
-    calls.push("book:CORREOS");
-    return behaviour.labelStatus;
-  },
-}));
-
-vi.mock("@/lib/server/amphoraReturn", () => ({
-  createInternationalReturn: async () => {
-    calls.push("book:AMPHORA");
-    return behaviour.labelStatus;
-  },
-  isInternationalOrder: () => false,
-}));
-
-vi.mock("@/lib/server/selfBookedReturn", () => ({
-  createSelfBookedReturn: async () => {
-    calls.push("book:SELF");
-    return behaviour.labelStatus;
   },
 }));
 
 vi.mock("@/db/queries", () => ({
   getOrderById: async () => ORDER,
-  // The alert reads the order AFTER the revert ran, so it must not be served
-  // the request-scoped cached copy from before it.
   getOrderByIdFresh: async () => ORDER,
 }));
 
@@ -163,166 +121,126 @@ async function post() {
   return POST(new Request("https://x/api/webhooks/stripe", { method: "POST", body: "{}" }) as any);
 }
 
+const ORDER_ID = "13158935429446";
+
 beforeEach(() => {
   alerts.length = 0;
   calls.length = 0;
   outbox.length = 0;
-  behaviour.confirmThrows = false;
-  behaviour.labelStatus = 200;
-  behaviour.outcome = { kind: "accepted" };
+  behaviour.acceptThrows = false;
+  behaviour.startThrows = false;
+  behaviour.outcome = { kind: "accepted", generation: 0 };
   behaviour.submissionId = "sub-1";
-  behaviour.agreedMethod = "CORREOS";
   ORDER.products = [];
   // The route reads the signing secret through serviceEnv; the client is mocked.
   process.env.STRIPE_WEBHOOK_SECRET = "whsec_x";
   vi.resetModules();
 });
 
-describe("the Stripe webhook alerts when money is taken and no return exists", () => {
-  it("stays silent on the happy path", async () => {
-    await post();
+describe("the Stripe webhook records intent and starts the lifecycle", () => {
+  it("accepts the session's own submission, stores the intent, then starts that submission's run", async () => {
+    const res: any = await post();
+
+    expect(res.status).toBe(200);
+    expect(calls).toEqual([
+      "accept:sub-1:cs_test_1",
+      "store-intent:pi_3U0QOAJSZ88eqCu00q2IRbdy",
+      `start:${ORDER_ID}:sub-1:g0`,
+    ]);
     expect(alerts).toHaveLength(0);
+    expect(outbox).toHaveLength(0);
   });
 
-  it("alerts when the return pipeline throws", async () => {
-    // #310741 exactly: returnCreate rejected, the confirm threw, the catch
-    // reverted, and nobody heard about it for ten days.
-    behaviour.confirmThrows = true;
+  it("starts the run for the generation the accept returned", async () => {
+    behaviour.outcome = { kind: "accepted", generation: 3 };
 
     await post();
 
-    expect(alerts).toHaveLength(1);
-    expect(alerts[0].subject).toContain("#310741");
+    expect(calls).toContain(`start:${ORDER_ID}:sub-1:g3`);
   });
 
-  it("alerts when the carrier booking fails and the return is reverted", async () => {
-    behaviour.labelStatus = 500;
-
-    await post();
-
-    expect(alerts).toHaveLength(1);
-    expect(alerts[0].subject).toContain("#310741");
-  });
-
-  it("carries what a human needs to act: customer, amount and PaymentIntent", async () => {
-    // Without the intent id, refunding means a human searching Stripe by hand
-    // for a charge whose order row has just been reverted out of existence.
-    behaviour.confirmThrows = true;
-
-    await post();
-
-    const body = alerts[0].body;
-    expect(body).toContain("coeneleanor@gmail.com");
-    expect(body).toContain("pi_3U0QOAJSZ88eqCu00q2IRbdy");
-    expect(body).toContain("34.96");
-    // The underlying cause, so the alert is diagnosable on its own.
-    expect(body).toContain("presentment currency");
-  });
-
-  it("still returns 200, so Stripe does not retry behind the alert", async () => {
-    // Changing the status code changes Stripe's retry behaviour for every
-    // failure mode at once. Pinned deliberately: if that is ever revisited it
-    // should be a decision, not a side effect of touching this handler.
-    behaviour.confirmThrows = true;
+  it("a run that cannot be started is logged only: intent is recorded, recovery owns it, Stripe gets 200", async () => {
+    behaviour.startThrows = true;
 
     const res: any = await post();
 
     expect(res.status).toBe(200);
+    expect(alerts).toHaveLength(0);
+    expect(outbox).toHaveLength(0);
   });
 
-  it("alerts even when the revert itself fails", async () => {
-    // The worst state: money taken, return possibly half-created, and the
-    // database now disagreeing with reality. This must never be the quiet one.
-    behaviour.confirmThrows = true;
-    const { alertOps } = await import("@/lib/server/opsAlert");
-    expect(typeof alertOps).toBe("function");
+  it("a redelivery that finds the submission still processing starts its run (idempotent per generation)", async () => {
+    // The first delivery recorded intent and died before start().
+    behaviour.outcome = { kind: "duplicate", state: "processing", generation: 1 };
 
-    await post();
+    const res: any = await post();
 
-    expect(alerts.length).toBeGreaterThanOrEqual(1);
+    expect(res.status).toBe(200);
+    expect(calls).toEqual(["accept:sub-1:cs_test_1", `start:${ORDER_ID}:sub-1:g1`]);
+    expect(outbox).toHaveLength(0);
+    expect(alerts).toHaveLength(0);
+  });
+
+  it("a redelivery for a submission past processing does nothing at all", async () => {
+    for (const state of ["accepted", "failed", "cancelled"]) {
+      calls.length = 0;
+      behaviour.outcome = { kind: "duplicate", state, generation: 0 };
+      vi.resetModules();
+
+      const res: any = await post();
+
+      expect(res.status).toBe(200);
+      expect(calls).toEqual(["accept:sub-1:cs_test_1"]);
+    }
+    expect(outbox).toHaveLength(0);
+    expect(alerts).toHaveLength(0);
   });
 });
 
-describe("the alert must describe the state that actually exists", () => {
-  // Order #311329 (2026-08-21). A paid Netherlands exchange: the Amphora
-  // booking reported 501, the webhook reverted — and the per-line revert
-  // REFUSED, because every line carried a live Shopify return. The alert said
-  // "The database has been reverted, so this order looks unsubmitted" and
-  // "the portal will ask the customer to pay a second time". Both were false.
-  // The return, the collection, the carrier and the customer's confirmation
-  // email all existed.
-  //
-  // A responder who believed it would have refunded a customer whose exchange
-  // was already booked, or re-run a return that was already there.
-  const live = () => {
-    ORDER.products = [
-      { confirmed: true, return_id: "gid://shopify/Return/57356845382" },
-    ];
-  };
+describe("a delivery that fails before intent is recorded reaches a human", () => {
+  it("alerts, with what a human needs to act: customer, amount, PaymentIntent and the cause", async () => {
+    behaviour.acceptThrows = true;
 
-  it("does not claim a revert that was refused", async () => {
-    live();
-    behaviour.labelStatus = 501;
+    const res: any = await post();
+
+    // Changing the status code changes Stripe's retry behaviour for every
+    // failure mode at once. Pinned deliberately: if that is ever revisited it
+    // should be a decision, not a side effect of touching this handler.
+    expect(res.status).toBe(200);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].subject).toContain("#310741");
+    const body = alerts[0].body;
+    expect(body).toContain("coeneleanor@gmail.com");
+    expect(body).toContain("pi_3U0QOAJSZ88eqCu00q2IRbdy");
+    expect(body).toContain("34.96");
+    expect(body).toContain("connection terminated");
+    expect(calls.some((c) => c.startsWith("start:"))).toBe(false);
+  });
+
+  it("tells the responder how to read which of the two outcomes happened, not that anything was reverted", async () => {
+    behaviour.acceptThrows = true;
 
     await post();
 
+    expect(alerts[0].body).toContain("awaiting_payment");
+    expect(alerts[0].body).toContain("processing");
     expect(alerts[0].body).not.toContain("has been reverted");
   });
-
-  it("does not threaten a second charge when the return is still live", async () => {
-    live();
-    behaviour.labelStatus = 501;
-
-    await post();
-
-    expect(alerts[0].body).not.toContain("pay a second time");
-  });
-
-  it("says the Shopify return survived, and names it", async () => {
-    live();
-    behaviour.labelStatus = 501;
-
-    await post();
-
-    expect(alerts[0].body).toContain("gid://shopify/Return/57356845382");
-  });
-
-  it("still gives the old guidance when the revert genuinely undid everything", async () => {
-    // Nothing confirmed: the row really is back to "unsubmitted", and the
-    // original warning is the correct one.
-    ORDER.products = [{ confirmed: false, return_id: null }];
-    behaviour.labelStatus = 501;
-
-    await post();
-
-    expect(alerts[0].body).toContain("pay a second time");
-  });
 });
 
-describe("the webhook confirms only the submission the customer paid for", () => {
-  it("accepts the session's own submission, then confirms that submission", async () => {
-    await post();
-
-    expect(calls.slice(0, 3)).toEqual([
-      "accept:sub-1:cs_test_1",
-      "store-intent:pi_3U0QOAJSZ88eqCu00q2IRbdy",
-      "confirm:sub-1",
-    ]);
-  });
-
-  it("confirms nothing and raises one alert when the payment is for a replaced checkout", async () => {
+describe("the webhook accepts only the submission the customer paid for", () => {
+  it("starts nothing and raises one alert when the payment is for a replaced checkout", async () => {
     // Customer opened checkout in two tabs and paid the older one.
     behaviour.outcome = { kind: "superseded", state: "superseded" };
 
     const res: any = await post();
 
     expect(res.status).toBe(200);
-    expect(calls.some((c) => c.startsWith("confirm:"))).toBe(false);
-    expect(calls.some((c) => c.startsWith("revert:"))).toBe(false);
+    expect(calls.some((c) => c.startsWith("start:"))).toBe(false);
     expect(outbox).toHaveLength(1);
     expect(outbox[0].dedupeKey).toBe("paid-unconfirmed:cs_test_1");
     expect(outbox[0].body).toContain("pi_3U0QOAJSZ88eqCu00q2IRbdy");
-    // Not the PAID BUT NO RETURN alert: nothing was reverted, nothing failed.
+    // Not the PAID BUT NO RETURN alert: nothing failed.
     expect(alerts).toHaveLength(0);
   });
 
@@ -336,48 +254,31 @@ describe("the webhook confirms only the submission the customer paid for", () =>
     expect(calls.some((c) => c.startsWith("store-intent:"))).toBe(false);
   });
 
-  it("confirms nothing when the amount paid is not the amount agreed", async () => {
+  it("starts nothing when the amount paid is not the amount agreed", async () => {
     behaviour.outcome = { kind: "mismatch", detail: "amount=2500/3496" };
 
     await post();
 
-    expect(calls.some((c) => c.startsWith("confirm:"))).toBe(false);
+    expect(calls.some((c) => c.startsWith("start:"))).toBe(false);
     expect(outbox[0].body).toContain("amount=2500/3496");
   });
 
-  it("does nothing at all on a redelivery of an accepted payment", async () => {
-    // The first delivery owns the confirmation and the booking; running them
-    // again from a concurrent redelivery could book a second carrier.
-    behaviour.outcome = { kind: "duplicate" };
-
-    const res: any = await post();
-
-    expect(res.status).toBe(200);
-    expect(calls).toEqual(["accept:sub-1:cs_test_1"]);
-    expect(outbox).toHaveLength(0);
-    expect(alerts).toHaveLength(0);
-  });
-
-  it("books the lane the submission agreed, not the one the order row says now", async () => {
-    // The customer paid the SELF fee; a second tab has since written AMPHORA
-    // to the order row (and its own proposal then failed).
-    ORDER.returnMethod = "AMPHORA";
-    behaviour.agreedMethod = "SELF";
+  it("starts nothing for a submission the order does not have", async () => {
+    behaviour.outcome = { kind: "unknown-submission" };
 
     await post();
 
-    expect(calls).toContain("book:SELF");
-    expect(calls).not.toContain("book:AMPHORA");
-    delete ORDER.returnMethod;
+    expect(calls.some((c) => c.startsWith("start:"))).toBe(false);
+    expect(outbox.map((a) => a.dedupeKey)).toEqual(["paid-unconfirmed:cs_test_1"]);
   });
 
-  it("a paid session naming no submission confirms nothing and alerts payment-unbound (S3 R3)", async () => {
+  it("a paid session naming no submission starts nothing and alerts payment-unbound (S3 R3)", async () => {
     behaviour.submissionId = null;
 
     const res = await post();
 
     expect(res.status).toBe(200);
-    // Nothing accepted, stored, confirmed, booked or reverted.
+    // Nothing accepted, stored or started.
     expect(calls).toEqual([]);
     expect(outbox.map((a) => a.dedupeKey)).toEqual(["payment-unbound:cs_test_1"]);
   });

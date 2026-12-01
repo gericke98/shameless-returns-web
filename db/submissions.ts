@@ -29,9 +29,15 @@ export type PaymentEvidence = {
   paymentIntent: string | null;
 };
 
+/**
+ * What a Stripe payment did to its submission. `accepted` and `duplicate`
+ * carry the lifecycle generation the run must be started for (F4 R1); a
+ * `duplicate` also says where the submission is now, so a redelivery can
+ * (re)start a run that a crash between intent and start never started.
+ */
 export type PaidOutcome =
-  | { kind: "accepted" }
-  | { kind: "duplicate" }
+  | { kind: "accepted"; generation: number }
+  | { kind: "duplicate"; state: string; generation: number }
   | { kind: "superseded"; state: string }
   | { kind: "mismatch"; detail: string }
   | { kind: "unknown-submission" };

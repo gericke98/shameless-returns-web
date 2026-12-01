@@ -1,17 +1,14 @@
-import { createShippingLabel } from "@/lib/server/shipping";
-import { createInternationalReturn } from "@/lib/server/amphoraReturn";
-import { createSelfBookedReturn } from "@/lib/server/selfBookedReturn";
 import { alertOps } from "@/lib/server/opsAlert";
-import { confirmSubmission, revertFinalOrder } from "@/lib/submissionConfirmation";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import type { PaidOutcome } from "@/db/submissions";
-import { verifiedByStripeSignature } from "@/lib/server/identity";
-import { acceptPaidSubmission, loadSubmission, submissionOf } from "@/lib/server/submissionScope";
+import { verifiedByStripeSignature, type VerifiedOrderId } from "@/lib/server/identity";
+import { acceptPaidSubmission, submissionOf } from "@/lib/server/submissionScope";
+import { startLifecycle } from "@/lib/lifecycle/run";
+import { awaitsLifecycle } from "@/lib/submissionStates";
 import db, { writeDb } from "@/db/drizzle";
 import { getOrderById, getOrderByIdFresh } from "@/db/queries";
 import { orders } from "@/db/schema";
 import { parseCheckoutMetadata } from "@/lib/checkoutMetadata";
-import type { ReturnMethod } from "@/lib/returnMethods";
 import { stripeClient } from "@/lib/stripe";
 import { stripeWebhookEnv } from "@/lib/server/serviceEnv";
 import { eq } from "drizzle-orm";
@@ -21,28 +18,25 @@ import { NextRequest, NextResponse } from "next/server";
 import Stripe from "stripe";
 import { describeError, describeErrorWithStack } from "@/lib/describeError";
 
-/** Same third-party chain as the free path (Shopify -> carrier -> Postmark),
- *  so it needs the same headroom as `app/[id]/page.tsx`. A timeout here is
- *  worse: Stripe has already taken the money. */
+/** The webhook records intent and starts the lifecycle run; the Shopify ->
+ *  carrier -> Postmark chain runs in Workflow steps, not here. The headroom is
+ *  kept: a timeout here is worse, since Stripe has already taken the money. */
 export const maxDuration = 60;
 
 /**
- * Tell a human that we took the money and produced no return.
+ * Tell a human that we took the money and this delivery recorded no return.
  *
- * This handler catches every downstream failure, reverts, and answers 200. That
- * combination is silent by construction: Stripe sees a healthy endpoint so it
- * schedules no retry, and the revert puts the row back to "nothing submitted"
- * so the order also drops out of the dashboard. The only trace was a
- * `console.error` in logs Vercel keeps for about an hour.
+ * Reached only when the delivery failed before or while recording intent (the
+ * submission lookup or the accept statement threw). The accept is ONE
+ * statement, so either the submission moved to `processing` with its shipment
+ * and planned effects — and the lifecycle owns it from there (recovery starts
+ * a run that did not start) — or nothing moved. This handler answers 200, so
+ * Stripe will not redeliver: a human reads which of the two happened.
  *
- * Order #310741 lived in that state for ten days — paid, no Shopify return, no
- * collection, no email — and surfaced only because the customer wrote in twice.
- * After the revert, Stripe was the single place the payment still existed.
- *
- * So the alert carries what a human needs to act without reconstructing any of
- * it: which order, which customer, how much, and the PaymentIntent to refund.
- * Best-effort throughout — this is the fallback path, and it must never be able
- * to throw over the failure it is reporting.
+ * Order #310741 lived ten days paid with no return because the only trace was
+ * a `console.error`; this alert carries what a human needs to act without
+ * reconstructing it: which order, which customer, how much, the PaymentIntent.
+ * Best-effort throughout — it must never throw over the failure it reports.
  */
 async function alertPaidButNoReturn(
   id: string,
@@ -53,8 +47,6 @@ async function alertPaidButNoReturn(
   try {
     let order: Awaited<ReturnType<typeof getOrderById>> | null = null;
     try {
-      // Fresh, not the request-scoped cached copy: this runs AFTER the revert,
-      // and the whole point is to report what the revert actually left behind.
       order = await getOrderByIdFresh(id);
     } catch {
       // Reporting beats accuracy here: an alert naming only the raw id is far
@@ -73,17 +65,24 @@ async function alertPaidButNoReturn(
     await alertOps(
       `[returns] PAID BUT NO RETURN — ${order?.orderNumber ?? `order ${id}`}`,
       [
-        `The customer's card was charged and no return exists for it.`,
+        `The customer's card was charged and this webhook delivery failed before`,
+        `it could record the return.`,
         ``,
         `Order:     ${order?.orderNumber ?? "(unknown)"} (id ${id})`,
         `Customer:  ${order?.email ?? "(unknown)"}`,
         `Country:   ${order?.shippingCountry ?? "(unknown)"}`,
         `Charged:   ${amount} ${currency}`,
+        `Session:   ${session.id}`,
         `Refund:    ${paymentIntentId ?? "(no PaymentIntent on the session)"}`,
         ``,
         `Failure:   ${detail}`,
         ``,
-        ...survivingReturn(order),
+        `Check the order's submission for this session (return_submissions):`,
+        `  - processing or later: the return WAS recorded and its lifecycle owns`,
+        `    it — do not refund and do not re-run;`,
+        `  - still awaiting_payment: nothing was recorded. Stripe will not`,
+        `    redeliver (we answered 200): honour it by hand or refund it —`,
+        `    not both, and do not let the customer pay twice.`,
       ].join("\n")
     );
   } catch (alertError) {
@@ -92,48 +91,16 @@ async function alertPaidButNoReturn(
 }
 
 /**
- * What the revert actually left behind, in the alert's own words.
- *
- * `revertFinalOrder` REFUSES to revert any line already carrying a Shopify
- * return (the #310957 lesson), so "the database has been reverted" is false
- * whenever the return was created before the booking failed — which is the
- * normal ordering. Order #311329 (2026-08-21) was alerted with that text while
- * its return, its Amphora collection, its DHL tracking and its confirmation
- * email were all alive and correct, and the alert told the responder to refund
- * the customer or re-run the return. Both would have been wrong.
- *
- * An alert that misdescribes the damage is worse than a quiet failure: it sends
- * a human to break something that works.
+ * Start (or find) the submission's lifecycle run. A failure is logged only:
+ * intent is recorded, so lifecycle recovery (B7) starts the run; Stripe still
+ * gets its 200.
  */
-function survivingReturn(
-  order:
-    | { products?: Array<{ confirmed?: boolean | null; return_id?: string | null }> }
-    | null
-    | undefined
-): string[] {
-  const live = (order?.products ?? []).filter(
-    (line) => line?.confirmed === true && line?.return_id
-  );
-
-  if (live.length === 0) {
-    return [
-      `The database has been reverted, so this order looks unsubmitted in the`,
-      `dashboard and the portal will ask the customer to pay a second time.`,
-      `Either re-run the return for the existing payment or refund it —`,
-      `do not leave it, and do not let them pay twice.`,
-    ];
+async function startRun(id: VerifiedOrderId, submissionId: string, generation: number) {
+  try {
+    await startLifecycle(id, submissionId, generation);
+  } catch (error) {
+    console.error(`Stripe webhook: lifecycle not started for submission ${submissionId} (recovery owns it):`, describeErrorWithStack(error));
   }
-
-  return [
-    `The revert was REFUSED: this order still carries a live Shopify return.`,
-    ...live.map((line) => `  ${line.return_id}`),
-    ``,
-    `So the customer is NOT back at square one, and the portal will not ask`,
-    `them to pay again. Do not refund and do not re-run blindly — check what`,
-    `actually exists first: the Shopify return above, whether the carrier was`,
-    `booked (orders.locator / orders.carrier), and whether the customer was`,
-    `emailed. The 15-minute Amphora sync may have reconciled it already.`,
-  ];
 }
 
 /**
@@ -264,10 +231,15 @@ export async function POST(req: Request) {
             })
           : { kind: "unknown-submission" };
 
-        // A redelivery of a payment already accepted: the first delivery owns
-        // the confirmation and the booking. Running them again could race it
-        // into a second carrier booking.
+        // A redelivery of a payment already taken: nothing is accepted twice.
+        // A submission still in `processing` may be one whose first delivery
+        // died between intent and starting its run, so the redelivery starts
+        // it — idempotent per generation (lib/lifecycle/run.ts): if the run
+        // exists, this finds it.
         if (outcome.kind === "duplicate") {
+          if (submission && awaitsLifecycle(outcome.state)) {
+            await startRun(id, submission.id, outcome.generation);
+          }
           return NextResponse.json({ received: true });
         }
         if (outcome.kind !== "accepted" || !submission) {
@@ -294,53 +266,15 @@ export async function POST(req: Request) {
           }
         }
 
-        // The lane is the one agreed and paid for, not whatever the order row
-        // says by now: another tab can have changed it since checkout.
-        const agreed = await loadSubmission(submission);
-        if (!agreed) throw new Error(`order ${id}: submission ${submissionId} vanished after acceptance`);
-        const method = agreed.submission.returnMethod as ReturnMethod;
-
-        // // First update the database
-        await confirmSubmission(submission);
-        // // // Then create the return shipment (Correos label or Amphora collection)
-        const statusLabel =
-          method === "SELF"
-            ? await createSelfBookedReturn(id)
-            : method === "AMPHORA"
-              ? await createInternationalReturn(id)
-              : await createShippingLabel(id);
-        if (statusLabel !== 200) {
-          // If label creation fails, undo database changes
-          await revertFinalOrder(id);
-          console.error("Failed to create shipping label");
-          await alertPaidButNoReturn(
-            id,
-            session,
-            paymentIntentId,
-            `carrier booking returned ${statusLabel} (${method})`
-          );
-        }
+        // Intent is recorded (processing + shipment + the agreed lane's planned
+        // effects, one statement). The lifecycle run does the rest: the Shopify
+        // return, the booking, the email.
+        await startRun(id, submission.id, outcome.generation);
       } catch (error) {
+        // Before intent was recorded (the submission lookup or the accept
+        // itself failed), or while alerting: the payment is taken and this
+        // delivery recorded nothing we can rely on.
         console.error("Error in order processing:", describeErrorWithStack(error));
-        // Attempt to undo database changes if there was an error
-        try {
-          await revertFinalOrder(id);
-        } catch (undoError) {
-          console.error("Failed to revert database changes:", describeErrorWithStack(undoError));
-          // Worse than the failure being reported: the money is taken, the
-          // return may be half-created, and our records now disagree with
-          // reality. Say so in the alert rather than reporting only the
-          // original error.
-          await alertPaidButNoReturn(
-            id,
-            session,
-            paymentIntentId,
-            `${describeError(error)} — AND the revert then failed (${
-              describeError(undoError)
-            }), so the database may be inconsistent`
-          );
-          return NextResponse.json({ received: true });
-        }
         await alertPaidButNoReturn(id, session, paymentIntentId, error);
       }
 

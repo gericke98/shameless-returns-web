@@ -11,21 +11,16 @@ import { defaultMethodFor, resolveReturnMethod, type ReturnMethod } from "@/lib/
 import { loadBasket } from "@/lib/loadBasket";
 import { resolveFee } from "@/lib/fees";
 import { feeLegsForOrder } from "@/lib/feeLegs";
-import { confirmSubmission, revertFinalOrder } from "@/lib/submissionConfirmation";
 import type { ProposalRefusal } from "@/lib/submissionProposal";
 import { ok, refuse, type HandlerResult } from "@/lib/actionResult";
 import type { CustomerContext } from "@/lib/server/actions";
 import type { VerifiedOrderId } from "@/lib/server/identity";
-import { alertOps } from "@/lib/server/opsAlert";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import { createStripeUrl } from "@/lib/server/payments";
 import { acceptFreeSubmission } from "@/lib/server/submissionScope";
-import {
-  createReturnShipment,
-  persistOrderLocale,
-  persistReturnMethod,
-} from "@/lib/server/returnSubmission";
-import { describeError, describeErrorWithStack } from "@/lib/describeError";
+import { persistOrderLocale } from "@/lib/server/returnSubmission";
+import { startLifecycle } from "@/lib/lifecycle/run";
+import { describeErrorWithStack } from "@/lib/describeError";
 
 export const submitReturnInput = z.strictObject({
   expectedOrderId: z.string(),
@@ -75,60 +70,6 @@ async function decideMethod(id: VerifiedOrderId, claimed: ReturnMethod): Promise
 }
 
 /**
- * The free lane's equivalent of the webhook's `alertPaidButNoReturn`.
- *
- * Order #311174, 2026-08-12 07:39:36Z: the Shopify return was created, the
- * Correos booking failed, and the customer was sent to /success. The only
- * trace was a `console.error` in logs Vercel keeps for about an hour, so this
- * surfaced eight days later, from the customer, and by then the reason Correos
- * refused was long gone.
- *
- * There is no charge to refund here — that is the whole difference from the
- * paid path — but the customer is in a worse position than an untouched one:
- * they believe the return is booked. So the alert has to say that plainly,
- * because nobody should be waiting for them to complain.
- *
- * Best effort, and never allowed to throw: this is already the failure path,
- * and the customer must still be sent to /success.
- */
-async function alertReturnWithoutLabel(id: VerifiedOrderId, detail: string) {
-  try {
-    let order: Awaited<ReturnType<typeof getOrderById>> | null = null;
-    try {
-      order = await getOrderById(id);
-    } catch {
-      // An alert naming only the raw id beats no alert because the lookup that
-      // just failed is still failing.
-    }
-
-    await alertOps(
-      `[returns] NO LABEL — ${order?.orderNumber ?? `order ${id}`}`,
-      [
-        `A return was submitted and no carrier booking exists for it.`,
-        ``,
-        `Order:     ${order?.orderNumber ?? "(unknown)"} (id ${id})`,
-        `Customer:  ${order?.email ?? "(unknown)"}`,
-        `Country:   ${order?.shippingCountry ?? "(unknown)"}`,
-        `Postcode:  ${order?.shippingZip ?? "(unknown)"}`,
-        ``,
-        `Failure:   ${detail}`,
-        ``,
-        `Nothing was charged. The customer was still shown /success, so they`,
-        `believe the return is booked and will not necessarily write in —`,
-        `do not wait for them to.`,
-        ``,
-        `The revert refuses any row that already carries a Shopify return, so`,
-        `the return is probably live with no label against it. Check the order,`,
-        `then re-run the booking — a fresh label is a real, uncancellable`,
-        `parcel, so book exactly one and email it.`,
-      ].join("\n")
-    );
-  } catch (alertError) {
-    console.error("Could not raise the no-label alert:", describeErrorWithStack(alertError));
-  }
-}
-
-/**
  * The submit was refused before anything was booked or charged. The portal's
  * own gate (lib/portalWizard) should make that unreachable, so reaching it
  * means the client and server drifted: ops hears about it durably, since
@@ -167,18 +108,10 @@ export async function submitReturnHandler(
   // the webhook, which reads the column from the database.
   await persistOrderLocale(id);
 
-  // Resolved and persisted before createStripeUrl for the same reason as the
-  // locale above: the webhook has no session and no client state, so the row
-  // is the only channel that survives the redirect.
-  let method = await decideMethod(id, input.method);
-  // If the write did not land, the webhook cannot know the customer chose SELF
-  // — it will read a null column and book the address-derived lane. Pricing
-  // must follow the lane we will actually book, or the customer pays the
-  // outbound leg only and then gets a full Correos/Amphora booking on top.
-  if (!(await persistReturnMethod(id, method)) && method === "SELF") {
-    const order = await getOrderById(id);
-    method = defaultMethodFor(order?.shippingCountry, process.env.AMPHORA_INTL_RETURNS_ENABLED === "true");
-  }
+  // The lane is decided server-side and saved ON THE SUBMISSION by
+  // createStripeUrl (its `return_method`): the webhook and the lifecycle read
+  // it from there, so nothing has to survive the Stripe redirect on the order.
+  const method = await decideMethod(id, input.method);
 
   // Whether the customer owes anything is decided server-side, inside
   // createStripeUrl, which also saves the agreement as a submission. A null
@@ -197,40 +130,19 @@ export async function submitReturnHandler(
   }
   if (checkout.url) return ok({ navigate: checkout.url });
 
+  // Nothing to pay: record intent (processing + its shipment + the lane's
+  // planned effects, one statement), then start the lifecycle run that does the
+  // work. The customer is sent to /success either way: once intent is
+  // recorded, lifecycle recovery (B7) starts a run that did not start here.
   const submission = checkout.submission;
+  const accepted = await acceptFreeSubmission(submission);
+  if (!accepted) {
+    throw new Error(`submission ${submission.id} could not be accepted (no longer awaiting)`);
+  }
   try {
-    // Nothing to pay.
-    if (!(await acceptFreeSubmission(submission))) {
-      throw new Error(`submission ${submission.id} could not be accepted (no longer awaiting)`);
-    }
-    // First update the database
-    await confirmSubmission(submission);
-    // Then create the return shipment (Correos label, Amphora collection, or self-booked)
-    const statusLabel = await createReturnShipment(id, method);
-    if (statusLabel !== 200) {
-      // If label creation fails, undo database changes
-      await revertFinalOrder(id);
-      console.error("Failed to create shipping label");
-      await alertReturnWithoutLabel(id, `carrier booking returned ${statusLabel}`);
-    }
+    await startLifecycle(id, submission.id, accepted.generation);
   } catch (error) {
-    console.error("Error in order processing:", describeErrorWithStack(error));
-    const detail = describeError(error);
-    // Attempt to undo database changes if there was an error
-    try {
-      await revertFinalOrder(id);
-      await alertReturnWithoutLabel(id, detail);
-    } catch (undoError) {
-      console.error("Failed to revert database changes:", describeErrorWithStack(undoError));
-      // Worse than the original failure: our records now disagree with
-      // reality as well. Say so, rather than reporting only the first error.
-      await alertReturnWithoutLabel(
-        id,
-        `${detail} — AND the revert then failed (${
-          describeError(undoError)
-        }), so the database may be inconsistent`
-      );
-    }
+    console.error(`submitReturn: lifecycle not started for submission ${submission.id} (recovery owns it):`, describeErrorWithStack(error));
   }
   return ok({ navigate: "/success" });
 }

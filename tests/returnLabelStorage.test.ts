@@ -36,9 +36,6 @@ const TRACKING = "PQAZXT9800005460128110J";
 const PDF = "JVBERi0xLjQK";
 
 const CORREOS_OK = `<Resultado>0</Resultado><CodEnvio>${TRACKING}</CodEnvio><Fichero>${PDF}</Fichero>`;
-// Registered, tracking issued, no label. `sendShippingLabel` reports success.
-const CORREOS_NO_PDF = `<Resultado>0</Resultado><CodEnvio>${TRACKING}</CodEnvio>`;
-const CORREOS_REJECTED = `<Resultado>1</Resultado><DescError>Invalid postcode</DescError>`;
 
 const behaviour = { correos: CORREOS_OK, emailFails: false };
 const saved: { orderId: string; trackingNumber: string; pdfBase64: string }[] = [];
@@ -86,61 +83,10 @@ beforeEach(() => {
   process.env.USERNAME_CORREOS = "user";
   process.env.PASSWORD_CORREOS = "pass";
   process.env.CODIGO_ETIQUETADOR_CORREOS = "AZXT";
-  process.env.AMPHORA_DOMESTIC_PREREGISTER = "off";
 });
 
-describe("storing the label PDF", () => {
-  it("keeps the PDF against the tracking number it belongs to", async () => {
-    const { createShippingLabel } = await load();
-
-    await createShippingLabel(vid(ORDER.id));
-
-    expect(saved).toEqual([
-      { orderId: ORDER.id, trackingNumber: TRACKING, pdfBase64: PDF },
-    ]);
-  });
-
-  it("attaches the same PDF it stored", async () => {
-    const { createShippingLabel } = await load();
-
-    await createShippingLabel(vid(ORDER.id));
-
-    const attachment = posted[0]?.Attachments?.find(
-      (a: any) => a.Name === "Return_label.pdf"
-    );
-    expect(attachment?.Content).toBe(PDF);
-  });
-
-  it("stores the PDF even when the email then fails", async () => {
-    // The whole point: the send failing is exactly when we will need it again.
-    behaviour.emailFails = true;
-    const { createShippingLabel } = await load();
-
-    await createShippingLabel(vid(ORDER.id));
-
-    expect(saved).toHaveLength(1);
-  });
-
-  it("stores nothing when Correos returned no label", async () => {
-    behaviour.correos = CORREOS_NO_PDF;
-    const { createShippingLabel } = await load();
-
-    await createShippingLabel(vid(ORDER.id));
-
-    expect(saved).toHaveLength(0);
-    // And it must not send an email claiming a label is attached.
-    expect(posted).toHaveLength(0);
-  });
-
-  it("stores nothing when Correos rejected the shipment", async () => {
-    behaviour.correos = CORREOS_REJECTED;
-    const { createShippingLabel } = await load();
-
-    await createShippingLabel(vid(ORDER.id));
-
-    expect(saved).toHaveLength(0);
-  });
-});
+// Storing the PDF at registration is the lifecycle's correos_label effect now
+// (tests/lifecycleProviders.test.ts, "the label is filed under the shipment").
 
 describe("re-sending a stored label", () => {
   it("emails the stored PDF without touching Correos", async () => {
@@ -188,6 +134,6 @@ describe("extractLabelPdf", () => {
 
   it("returns null when the response carries no label", async () => {
     const { extractLabelPdf } = await import("@/lib/correosLabel");
-    expect(extractLabelPdf(CORREOS_NO_PDF)).toBeNull();
+    expect(extractLabelPdf(`<Resultado>0</Resultado><CodEnvio>${TRACKING}</CodEnvio>`)).toBeNull();
   });
 });

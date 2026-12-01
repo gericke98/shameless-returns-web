@@ -1,14 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { vid, vsub, adminCtx } from "./support/verified";
+import { adminCtx } from "./support/verified";
 import { acceptedSubmission, refundableFrom } from "./submissionFixture";
 
 // The return fee is collected in TWO places, and self-booking has to be
 // subtracted from both.
 //
 //   1. `createStripeUrl` — the pre-payment point. Already correct.
-//   2. settlement — `confirmSubmission` declares `returnShippingFee` on the
-//      Shopify return, and `validateReturn` deducts the leg from the refund or
-//      the gift card.
+//   2. the Shopify return declares `returnShippingFee` (the lifecycle's
+//      shopify_return effect), and settlement deducts the leg from the refund
+//      or the gift card.
 //
 // With only (1) fixed, a self-booked pure return is advertised as free, charged
 // nothing up front, and shown an undocked refund figure — and then settlement
@@ -156,11 +156,6 @@ async function settleLine(product: Record<string, any>) {
   await settleRowHandler(adminCtx("ops@example.com"), { rowId: Number(product.id) });
 }
 
-async function createTheShopifyReturn() {
-  const { confirmSubmission } = await import("@/lib/submissionConfirmation");
-  await confirmSubmission(vsub(ORDER.id, "sub-1"));
-}
-
 beforeEach(() => {
   agreed.returnMethod = "CORREOS";
   agreed.returnLegCents = 650;
@@ -240,45 +235,8 @@ describe("settling a self-booked return", () => {
     expect(await paidFor(false, "credit")).toEqual([["gift_card", creditTotal(4350)]]);
   });
 
-  it("declares a zero return-shipping fee on the Shopify return", async () => {
-    // The other half of the same deduction: Shopify applies
-    // `returnShippingFee` when the return is refunded, so leaving it at the
-    // full leg docks the customer there instead.
-    agreed.returnMethod = "SELF";
-
-    await createTheShopifyReturn();
-
-    expect(returnInputs).toHaveLength(1);
-    expect(returnInputs[0].returnShippingFee).toEqual({
-      amount: { amount: "0.00", currencyCode: "EUR" },
-    });
-  });
-
-  it("takes the lane from the submission, not from the order row", async () => {
-    // Regression guard. The order row (and its request-cached snapshot, which
-    // on the free path still says null) can disagree with what the customer
-    // agreed to; the submission is the agreement. Here the row says CORREOS
-    // and the submission says SELF: the declared leg must be the agreed 0.00.
-    ORDER.returnMethod = "CORREOS";
-    cachedIsStale.value = true;
-    agreed.returnMethod = "SELF";
-
-    await createTheShopifyReturn();
-
-    expect(returnInputs).toHaveLength(1);
-    expect(returnInputs[0].returnShippingFee).toEqual({
-      amount: { amount: "0.00", currencyCode: "EUR" },
-    });
-  });
-
-  it("still declares the full leg for a return we shipped ourselves", async () => {
-    agreed.returnMethod = "CORREOS";
-
-    await createTheShopifyReturn();
-
-    expect(returnInputs).toHaveLength(1);
-    expect(returnInputs[0].returnShippingFee).toEqual({
-      amount: { amount: "6.50", currencyCode: "EUR" },
-    });
-  });
+  // The Shopify-side half (a SELF return declares a 0.00 returnShippingFee,
+  // taken from the submission, not the order row) is the lifecycle's
+  // shopify_return effect: tests/lifecycleProviders.test.ts, "prepare: a SELF
+  // return declares no fee".
 });

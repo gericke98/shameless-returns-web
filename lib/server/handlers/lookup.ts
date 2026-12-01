@@ -21,7 +21,7 @@ import {
 } from "@/utils/order-utils";
 import { orderExists, saveOrderDetails, saveOrderItem } from "@/db/repository";
 import { planReplacementOrder, type ReplacementPlan } from "@/lib/server/replacementOrder";
-import { isInternationalOrder } from "@/lib/server/amphoraReturn";
+import { isInternationalOrder } from "@/lib/countries";
 import { normalizeCountry } from "@/lib/countries";
 import { issueOrderAccess } from "@/lib/orderAccess";
 import type { MessageKey } from "@/lib/i18n";

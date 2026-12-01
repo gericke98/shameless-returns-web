@@ -1,7 +1,8 @@
 import "server-only";
-// ONE Postmark sender (F4-1 B4, T4). Replaces the three axios copies in
-// shipping.ts, amphoraReturn.ts and selfReturnEmails.ts once T6 rewires them;
-// they stay until then.
+// ONE Postmark sender (F4-1 B4, T4) for the return lifecycle. Two older axios
+// copies remain for callers outside it: shipping.ts `resendReturnLabel` (the
+// operator's re-send script) and selfReturnEmails.ts (the SELF sweep's
+// reminder, the ops panel's rejection) — they move when those callers do.
 //
 // It classifies instead of answering a status code, and it always stamps
 // `Metadata` {submission_id, effect_id}: Postmark's 200 is not proof of

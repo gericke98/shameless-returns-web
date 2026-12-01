@@ -12,6 +12,8 @@
 import type { EffectKind } from "./effects";
 
 export type LaneMethod = "CORREOS" | "AMPHORA" | "SELF";
+/** Every lane, exactly as return_shipments' `method` CHECK lists them (drizzle/0017). */
+export const LANE_METHODS: readonly LaneMethod[] = ["CORREOS", "AMPHORA", "SELF"];
 export type PlannedEffect = { kind: EffectKind; commandKey: string };
 
 /** The approval of a domestic Correos parcel's Amphora pre-registration. */

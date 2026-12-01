@@ -89,6 +89,10 @@ CREATE TABLE IF NOT EXISTS "shipment_effects" (
   "kind" text NOT NULL
     CHECK ("kind" IN ('shopify_return', 'correos_label', 'amphora_create', 'amphora_approve', 'notify')),
   "command_key" text NOT NULL DEFAULT '',
+  -- The lane's plan, in order, written at intent (lib/lifecycle/lanes.ts).
+  -- NULL for effects the run creates when it decides to (a SELF reminder, an
+  -- approval per verified tracking attempt).
+  "seq" smallint CHECK ("seq" > 0),
   "state" text NOT NULL DEFAULT 'undispatched'
     CHECK ("state" IN ('undispatched', 'dispatched', 'confirmed', 'rejected', 'unknown', 'resolved')),
   "generation" integer,
@@ -114,6 +118,8 @@ CREATE TABLE IF NOT EXISTS "shipment_effects" (
     CHECK ("state" <> 'resolved' OR ("resolution" IS NOT NULL AND "resolved_by" IS NOT NULL
                                      AND "resolved_at" IS NOT NULL))
 );
+CREATE UNIQUE INDEX IF NOT EXISTS "shipment_effects_seq_uq"
+  ON "shipment_effects" ("shipment_id", "seq") WHERE "seq" IS NOT NULL;
 CREATE INDEX IF NOT EXISTS "shipment_effects_open_idx"
   ON "shipment_effects" ("shipment_id") WHERE "state" NOT IN ('confirmed', 'rejected', 'resolved');
 

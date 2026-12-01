@@ -381,6 +381,8 @@ export const shipmentEffects = pgTable(
     shipmentId: uuid("shipment_id").notNull(),
     kind: text("kind").notNull(),
     commandKey: text("command_key").notNull().default(""),
+    // The lane's plan order (NULL: created by the run when it decided to).
+    seq: smallint("seq"),
     state: text("state").notNull().default("undispatched"),
     generation: integer("generation"),
     claimToken: uuid("claim_token"),

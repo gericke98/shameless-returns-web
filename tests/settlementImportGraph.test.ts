@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -38,10 +39,18 @@ function isUseServer(text: string): boolean {
   return /^["']use server["'];?$/.test(code[0] ?? "");
 }
 
-const EFFECTS = `(@\\/lib\\/settlement\\/effects|\\.\\/effects|\\.\\.\\/settlement\\/effects)`;
-const importsEffects = (_path: string, text: string) =>
-  // `… from "x"`, a bare `import "x"`, and a dynamic `import("x")`.
-  new RegExp(`(from|import)\\s*\\(?\\s*["']${EFFECTS}["']`).test(text);
+const EFFECTS_MODULE = "lib/settlement/effects";
+// Every specifier of `… from "x"`, a bare `import "x"`, and a dynamic
+// `import("x")`, resolved against the importing file — so lib/lifecycle's own
+// "./effects" is not mistaken for the settlement one.
+const SPECIFIER = /(?:from|import)\s*\(?\s*["']([^"']+)["']/g;
+const resolveSpecifier = (file: string, spec: string): string | null => {
+  if (spec.startsWith("@/")) return spec.slice(2).replace(/\.tsx?$/, "");
+  if (spec.startsWith(".")) return posix.normalize(posix.join(posix.dirname(file), spec)).replace(/\.tsx?$/, "");
+  return null;
+};
+const importsEffects = (path: string, text: string) =>
+  Array.from(text.matchAll(SPECIFIER)).some((m) => resolveSpecifier(path, m[1]) === EFFECTS_MODULE);
 
 // A mutation's field call, as written in a GraphQL document: `name(arg: $var`.
 // draftOrderDelete included (finding 9): releasing a stock hold, by the

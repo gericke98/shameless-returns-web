@@ -22,9 +22,10 @@ import type { VerifiedOrderId } from "@/lib/server/identity";
 import { sendSelfTrackingRejected } from "@/lib/server/selfReturnEmails";
 import { alertOps } from "@/lib/server/opsAlert";
 
-export const reviewSelfTrackingInput = z
-  .object({ orderId: z.string().min(1).max(64), submissionId: z.string().min(1).max(64) })
-  .strict();
+export const reviewSelfTrackingInput = z.strictObject({
+  orderId: z.string().min(1).max(64),
+  submissionId: z.string().min(1).max(64),
+});
 type ReviewInput = z.infer<typeof reviewSelfTrackingInput>;
 
 const pendingSubmission = (id: VerifiedOrderId, submissionId: string) =>

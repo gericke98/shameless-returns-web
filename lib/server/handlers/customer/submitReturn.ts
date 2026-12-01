@@ -26,15 +26,13 @@ import {
   persistReturnMethod,
 } from "@/lib/server/returnSubmission";
 
-export const submitReturnInput = z
-  .object({
-    expectedOrderId: z.string(),
-    /** Null when no payout step was shown (nothing comes back to the customer). */
-    payout: z.enum(["refund", "credit"]).nullable(),
-    /** A claim: the server resolves the real lane (`decideMethod`). */
-    method: z.enum(["CORREOS", "AMPHORA", "SELF"]),
-  })
-  .strict();
+export const submitReturnInput = z.strictObject({
+  expectedOrderId: z.string(),
+  /** Null when no payout step was shown (nothing comes back to the customer). */
+  payout: z.enum(["refund", "credit"]).nullable(),
+  /** A claim: the server resolves the real lane (`decideMethod`). */
+  method: z.enum(["CORREOS", "AMPHORA", "SELF"]),
+});
 
 export type SubmitReturnRefusal = ProposalRefusal;
 

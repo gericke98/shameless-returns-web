@@ -12,7 +12,7 @@ import { LOCALE_COOKIE, LOCALES } from "@/lib/i18n";
 import { ok, type HandlerResult } from "@/lib/actionResult";
 import type { PublicContext } from "@/lib/server/actions";
 
-export const setLocaleInput = z.object({ locale: z.enum(LOCALES as ["es", "en"]) }).strict();
+export const setLocaleInput = z.strictObject({ locale: z.enum(LOCALES as ["es", "en"]) });
 
 export async function setLocaleHandler(
   _ctx: PublicContext,

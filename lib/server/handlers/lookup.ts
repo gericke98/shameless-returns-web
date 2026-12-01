@@ -33,13 +33,11 @@ import { verifiedByLookup, type VerifiedOrderId } from "@/lib/server/identity";
 /** The lookup form's state: an i18n key, or nothing to show. */
 export type LookupState = { message: MessageKey | null };
 
-export const lookupOrderInput = z
-  .object({
-    // Field names as the form has always sent them.
-    order: z.string().max(64),
-    email: z.string().max(320),
-  })
-  .strict();
+export const lookupOrderInput = z.strictObject({
+  // Field names as the form has always sent them.
+  order: z.string().max(64),
+  email: z.string().max(320),
+});
 
 const answer = (message: MessageKey): LookupState => ({ message });
 

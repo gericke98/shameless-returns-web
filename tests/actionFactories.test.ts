@@ -101,6 +101,16 @@ describe("customer actions", () => {
     expect(ran).toEqual([]);
   });
 
+  it("answer invalid-input for an extra field inside the delivery block", async () => {
+    session.orderId = A;
+    const { saveAddress } = await import("@/actions/address");
+    const delivery = { name: "N", address1: "A", zip: "1", city: "C", country: "PT" };
+    const base = { expectedOrderId: A, name: "N", address1: "A", city: "C", deliveryBlockOffered: true };
+    expect(await saveAddress({ ...base, delivery: { ...delivery, orderId: B } } as any)).toEqual({ ok: false, reason: "invalid-input" });
+    expect(ran).toEqual([]);
+    expect(await saveAddress({ ...base, delivery })).toEqual({ ok: true, value: {} });
+  });
+
   it("run the handler for the session's own order", async () => {
     session.orderId = A;
     for (const [name, action, input] of await customer(A)) {
@@ -119,12 +129,34 @@ describe("admin actions", () => {
     expect(ran).toEqual([]);
   });
 
+  it("answer invalid-input for an extra field, and run nothing", async () => {
+    session.admin = "ops@example.com";
+    for (const [name, action, input] of await admin()) {
+      expect([name, await action({ ...input, admin: "someone-else" })]).toEqual([name, { ok: false, reason: "invalid-input" }]);
+    }
+    expect(ran).toEqual([]);
+  });
+
   it("run the handler for an admin", async () => {
     session.admin = "ops@example.com";
     for (const [name, action, input] of await admin()) {
       expect([name, await action(input)]).toEqual([name, { ok: true, value: {} }]);
     }
     expect(ran).toHaveLength(4);
+  });
+});
+
+describe("public actions", () => {
+  it("answer invalid-input for an extra field", async () => {
+    const { setLocale } = await import("@/actions/locale");
+    expect(await setLocale({ locale: "en", orderId: A } as any)).toEqual({ ok: false, reason: "invalid-input" });
+
+    const { lookupOrder } = await import("@/actions/order");
+    const form = new FormData();
+    form.set("order", "1001");
+    form.set("email", "a@example.com");
+    form.set("orderId", A);
+    expect(await lookupOrder({ message: null }, form)).toEqual({ message: "lookup.invalidInput" });
   });
 });
 
@@ -155,7 +187,7 @@ describe("an unexpected throw", () => {
     const { customerAction } = await import("@/lib/server/actions");
     const { z } = await import("zod");
     session.orderId = A;
-    const action = customerAction("redirects", z.object({ expectedOrderId: z.string() }).strict(), async () =>
+    const action = customerAction("redirects", z.strictObject({ expectedOrderId: z.string() }), async () =>
       redirect("/elsewhere")
     );
     await expect(action({ expectedOrderId: A })).rejects.toThrow("NEXT_REDIRECT");

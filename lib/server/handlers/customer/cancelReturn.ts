@@ -17,7 +17,7 @@ import { postmarkEnv } from "@/lib/server/serviceEnv";
 import { finishCancellation, releaseCancellation } from "@/lib/server/submissionScope";
 import { dictionaries, readLocale } from "@/lib/i18n";
 
-export const cancelReturnInput = z.object({ expectedOrderId: z.string() }).strict();
+export const cancelReturnInput = z.strictObject({ expectedOrderId: z.string() });
 
 export type CancelRefusal = CancelBlockedReason | "carrier-cancel-failed" | "needs-support";
 

@@ -290,7 +290,7 @@ export const ProductLineClient = ({
   const isNewProduct =
     newProduct?.id !== `gid://shopify/Product/${orderProduct.productId}`;
   const imageSrc = product?.image?.src || "/placeholder.jpg";
-  const imageAlt = product.title || "Product image";
+  const imageAlt = product?.title || "Product image";
 
   // Same reasoning as ProductDialog's copy above: hoisted, and priced
   // against this line's own pairing rather than the catalogue's raw price.
@@ -326,7 +326,7 @@ export const ProductLineClient = ({
             height={140}
           />
           <ProductInfo
-            title={product.title}
+            title={product?.title ?? ""}
             variant={orderProduct.variant_title}
             price={orderProduct.price}
             action={orderProduct.action}

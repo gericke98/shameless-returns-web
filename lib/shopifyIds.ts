@@ -57,3 +57,23 @@ export function variantGid(
 
   return `${VARIANT_PREFIX}${numeric}`;
 }
+
+const PRODUCT_PREFIX = "gid://shopify/Product/";
+
+/**
+ * A product id as a Shopify global id, from either shape — or null when the
+ * input cannot be resolved to one. `productsorder.product_id` is bare; the
+ * catalogue's ids are GIDs. Same contract as `variantGid`.
+ */
+export function productGid(
+  id: string | number | null | undefined
+): string | null {
+  const raw = String(id ?? "").trim();
+  if (!raw) return null;
+  const numeric = raw.replace(
+    new RegExp(`^(?:${PRODUCT_PREFIX.replace(/\//g, "\\/")})+`),
+    ""
+  );
+  if (!/^\d+$/.test(numeric)) return null;
+  return `${PRODUCT_PREFIX}${numeric}`;
+}

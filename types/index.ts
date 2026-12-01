@@ -184,7 +184,9 @@ export type ButtonProps = {
 
 export type ProductLineProps = {
   orderProduct: typeof productsOrder.$inferSelect;
-  product: Product;
+  /** The line's product as the page loaded it (`OrderItem.newp`); null when it
+   *  was not loaded. Never a stand-in object: identity is `orderProduct.productId`. */
+  product: Product | null;
   onItemChange?: (updatedItem: typeof productsOrder.$inferSelect) => void;
   allProducts: Product[];
   /**

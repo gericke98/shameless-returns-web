@@ -58,18 +58,7 @@ const FirstWindowBase = ({
             <ProductLineClient
               key={product.id}
               orderProduct={product}
-              product={
-                product.newp || {
-                  id: "0",
-                  title: "",
-                  status: "",
-                  handle: "",
-                  description: "",
-                  images: { edges: [] },
-                  variants: { edges: [] },
-                  image: { src: "/placeholder.jpg" },
-                }
-              }
+              product={product.newp ?? null}
               allProducts={allProducts}
               fallbackRatio={fallbackRatio}
               onItemChange={onItemChange}

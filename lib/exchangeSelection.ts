@@ -16,6 +16,7 @@
 
 import type { Product } from "@/types";
 import { isOfferedProduct } from "@/lib/replacementCatalogue";
+import { productGid } from "@/lib/shopifyIds";
 import { ACTIONS } from "@/placeholder";
 
 type Variant = Product["variants"]["edges"][number]["node"];
@@ -69,7 +70,7 @@ export const productOwningVariant = (
 export type ExchangeIntent =
   /** The line's saved replacement. */
   | { kind: "persisted"; variantId: string }
-  /** The first offered size of this product, whatever is offered right now. */
+  /** The first offered size of this product (a product GID), whatever is offered right now. */
   | { kind: "auto"; productId: string | null }
   /** This size of this product. */
   | { kind: "picked"; productId: string; variantId: string }
@@ -87,17 +88,22 @@ export type ExchangeSelection = {
 };
 
 type Line = {
+  /** The product the line was bought as (bare id, `productsorder.product_id`): the original garment's stable identity. */
+  productId: string;
   action: string | null;
   new_variant_id: string | null;
 };
 
-/** The garment being returned, when it is a real catalogue product. */
-const originalOf = (original: Product | null | undefined) => (original?.id ? original : null);
+/**
+ * The original garment's identity, from the line itself — never from the id
+ * of whatever product object was loaded for it, which may be missing.
+ */
+const originalId = (line: Pick<Line, "productId">) => productGid(line.productId);
 
 /** The intent the picker opens on, and resets to when the line's saved selection changes. */
-export function openingIntent(line: Line, original: Product | null | undefined): ExchangeIntent {
+export function openingIntent(line: Line): ExchangeIntent {
   if (line.new_variant_id) return { kind: "persisted", variantId: line.new_variant_id };
-  if (line.action === ACTIONS.CHANGE) return { kind: "auto", productId: originalOf(original)?.id ?? null };
+  if (line.action === ACTIONS.CHANGE) return { kind: "auto", productId: originalId(line) };
   return { kind: "none" };
 }
 
@@ -108,23 +114,26 @@ const offeredOrFirst = (product: Product, variant: Variant | undefined): Exchang
 });
 
 /**
- * Resolve an intent against the CURRENT catalogue (the original garment is
- * looked up there first, then as passed):
+ * Resolve an intent against the CURRENT catalogue. A product is looked up by
+ * id in the catalogue, then in `loaded` (the original garment as the page
+ * loaded it, null when it was not) when the ids match:
  *   - persisted: the product owning the saved variant; that variant while
- *     offered, else the fallback. Not in the catalogue: nothing chosen on the
- *     original garment — and recovered as soon as the catalogue has it.
- *   - auto: the first offered size of the product, re-resolved, so a restock fills it.
+ *     offered, else the fallback. Not found: nothing chosen on the original
+ *     garment — and recovered as soon as the catalogue has it.
+ *   - auto: the first offered size of the product, re-resolved, so a restock
+ *     (or the product arriving in refreshed props) fills it.
  *   - picked: that variant while offered, else the fallback.
  *   - none: nothing chosen on the original garment.
  */
 export function resolveIntent(
   intent: ExchangeIntent,
-  original: Product | null | undefined,
+  line: Pick<Line, "productId">,
+  loaded: Product | null | undefined,
   catalogue: Product[]
 ): ExchangeSelection {
   const byId = (id: string | null) =>
-    id ? catalogue.find((p) => p.id === id) ?? (originalOf(original)?.id === id ? originalOf(original) : null) : null;
-  const originalNow = byId(originalOf(original)?.id ?? null);
+    id ? catalogue.find((p) => p.id === id) ?? (loaded?.id === id ? loaded : null) : null;
+  const originalNow = byId(originalId(line));
   const variantIn = (product: Product, id: string) =>
     product.variants.edges.find((v) => v.node.id === id)?.node;
 
@@ -155,6 +164,6 @@ export function resolveIntent(
  * offered size of the original garment when no replacement was asked for yet.
  * A saved replacement or anything the customer chose is kept.
  */
-export function seedExchange(current: ExchangeIntent, original: Product | null | undefined): ExchangeIntent {
-  return current.kind === "none" ? { kind: "auto", productId: originalOf(original)?.id ?? null } : current;
+export function seedExchange(current: ExchangeIntent, line: Pick<Line, "productId">): ExchangeIntent {
+  return current.kind === "none" ? { kind: "auto", productId: originalId(line) } : current;
 }

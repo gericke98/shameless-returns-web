@@ -27,7 +27,9 @@ import {
 } from "@/lib/replacementPricing";
 
 type Props = {
-  product: Product;
+  /** The original garment as the page loaded it; null when it was not. Its
+   *  identity comes from `orderProduct.productId`, never from this object. */
+  product: Product | null;
   orderProduct: typeof productsOrder.$inferSelect;
   changed: boolean;
   setChanged: React.Dispatch<React.SetStateAction<boolean>>;
@@ -64,23 +66,20 @@ export const FormProduct = ({
   // during render
   // (https://react.dev/learn/you-might-not-need-an-effect#adjusting-some-state-when-a-prop-changes).
   // A refresh carrying the SAME saved selection keeps the customer's pick.
-  const [intent, setIntent] = useState<ExchangeIntent>(() => openingIntent(orderProduct, product));
-  const [intentFrom, setIntentFrom] = useState({
-    id: orderProduct.new_variant_id,
-    title: orderProduct.new_variant_title,
-  });
-  if (
-    intentFrom.id !== orderProduct.new_variant_id ||
-    intentFrom.title !== orderProduct.new_variant_title
-  ) {
-    setIntentFrom({ id: orderProduct.new_variant_id, title: orderProduct.new_variant_title });
-    setIntent(openingIntent(orderProduct, product));
+  const [intent, setIntent] = useState<ExchangeIntent>(() => openingIntent(orderProduct));
+  // Keyed on the saved variant ID only: its title is display data, and a
+  // label-only refresh must not throw away the customer's unsaved pick.
+  const [intentFrom, setIntentFrom] = useState(orderProduct.new_variant_id);
+  if (intentFrom !== orderProduct.new_variant_id) {
+    setIntentFrom(orderProduct.new_variant_id);
+    setIntent(openingIntent(orderProduct));
   }
   // What is shown and submitted: the intent against the CURRENT catalogue. The
   // size select's value is the submitted variant's id and its label that
   // variant's own title; nothing resolved shows the placeholder and submits "".
   const { product: new_product_change, variant: chosenVariant } = resolveIntent(
     intent,
+    orderProduct,
     product,
     allProducts
   );
@@ -93,7 +92,7 @@ export const FormProduct = ({
   /** Switching to an exchange starts on the original garment, unless something is already asked for. */
   const handleActionChange = (value: string) => {
     setAction(value);
-    if (value === ACTIONS.CHANGE) setIntent((current) => seedExchange(current, product));
+    if (value === ACTIONS.CHANGE) setIntent((current) => seedExchange(current, orderProduct));
   };
 
   // Close dropdown when clicking outside

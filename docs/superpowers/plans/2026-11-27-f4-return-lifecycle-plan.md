@@ -379,3 +379,23 @@ Rev 5 adds no new mechanism; it re-bases rev 4 on the code that will ship and re
 D1 **A** (F4-0 runtime spike first; F3 goes first only if Next 14 fails). D2 **A** (vitest ≥ 3.1 in F4-0).
 D3 **A** (not-configured → `FatalError` before dispatch, effect stays `undispatched` + `last_error` + alert).
 D4 **approved**: rev 4 + rev 5 is the F4 spec. Build starts with F4-0.
+
+## F4-0 result (2026-12-01) — Workflow 5.8.1 runs on Next 14.2.4: D1 settled, F3 is NOT a prerequisite
+
+Branch `feat/f4-0-runtime` (`ce6aaee` vitest, `89db17b` spike, throwaway — never merged). Previews isolated (F2a).
+- **Tooling (D2):** vitest 2.1.9 → 3.2.7 + vite 6.4.6. Suite 160 files / 1752 tests green single-fork before and
+  after; revert proof: breaking `returnOutcome`'s MISSING branch fails 2/9.
+- **Build:** `withWorkflow(nextConfig)` in `next.config.mjs` + `using` declarations compile on Next 14.2.4; routes
+  `/.well-known/workflow/v1/flow` and `/webhook/[token]` emitted; `middleware.ts` matcher needs no change.
+- **Run A** (`wrun_…6GAM`, preview `dpl_37qv…`): step → `sleep("15s")` (16 s observed) → hook → step → `completed`.
+  A second `start` with the same `experimental_hook` token returned the same run (`HookConflictError`, duplicate).
+- **Run B** (`…K1G9`): `FatalError` in a step → run `failed`, exactly one attempt (no retry).
+  Restarting with the same token after B ended created a NEW run (`…5G1Z`): **tokens are released when a run ends**
+  — confirms Codex X-1; R1's Postgres-held generation + CAS is required, not optional.
+- **Run C** (`…5P3C`): started on `dpl_37qv…`, waited on its hook across a redeploy (`dpl_8KRQ…`), resumed through the
+  NEW deployment's route, `completed`; its steps ran on the original deployment — runs are pinned (R5 drain rule).
+- **Drain gate:** `npx workflow inspect runs --backend vercel [-e preview]` lists runs with status; production: none.
+- Observation (not F4): the project's functions run in `iad1` (project default) while Neon is `eu-central-1`; every
+  query crosses the Atlantic. Workflow inherits this; it is a separate decision for Santi.
+
+Next: F4-1 on a build branch off `main` with `ce6aaee` + the `workflow` install and config (no spike files).

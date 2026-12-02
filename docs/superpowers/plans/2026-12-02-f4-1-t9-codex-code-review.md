@@ -108,3 +108,4 @@ Open for Santi (from the fix round):
 2. The effect claim does not check a cancellation hold: a SELF `amphora_create` can dispatch after cancel read `none`.
 3. `lib/amphoraWebhook.ts` derives our order from the `SHP ` prefix (name fallback for `RET`); should look up the stored id.
 4. F3: if the confirmation's own provider is unconfigured, recovery restarts the run every tick.
+**Decided 2026-12-02 (Santi):** (1) backfill stored Amphora ids at cutover (script after 0017, by-id confirmation, unresolved listed for ops); (2)–(4) all built in F4-1 (claim guard refuses under a cancellation hold; webhook resolves by stored id; recovery gates on the confirmation's own provider). Build round G1–G4 delegated.

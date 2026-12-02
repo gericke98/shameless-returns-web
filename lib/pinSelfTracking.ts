@@ -6,12 +6,16 @@
 // (actions/selfTrackingReview). carrier_number and carrier_url are pinned
 // WRITE-ONCE at approve, so the caller has already won the database claim
 // that makes this the only call for the order.
-import { amphoraOrderIdFromShopifyId, approveAmphoraReturn } from "@/lib/server/amphora";
+import { approveAmphoraReturn } from "@/lib/server/amphora";
+import { storedAmphoraReturns } from "@/lib/server/amphoraReturnOf";
+import type { VerifiedOrderId } from "@/lib/server/identity";
 import { alertOps } from "@/lib/server/opsAlert";
 import { describeError } from "@/lib/describeError";
 
 export type PinnableTracking = {
-  id: string;
+  id: VerifiedOrderId;
+  /** The self-booked submission the tracking was claimed for: its STORED Amphora return is approved (F7). */
+  submissionId: string;
   orderNumber: string;
   email: string | null;
   carrier: string;
@@ -25,7 +29,13 @@ export type PinnableTracking = {
  */
 export async function pinSelfTracking(t: PinnableTracking): Promise<boolean> {
   try {
-    await approveAmphoraReturn(amphoraOrderIdFromShopifyId(t.id), {
+    // The id Amphora gave this submission's return, as stored — never derived
+    // from the order (#313313: Amphora issues `RET <n>` as well as `SHP <id>`).
+    const found = (await storedAmphoraReturns(t.id, [t.submissionId])).get(t.submissionId);
+    if (found?.kind !== "stored") {
+      throw new Error(`no Amphora return stored for submission ${t.submissionId}: ${found ? found.why : "not read"}`);
+    }
+    await approveAmphoraReturn(found.returnId, {
       carrier: t.carrier,
       carrier_number: t.number,
       carrier_url: t.carrierUrl,
@@ -37,7 +47,7 @@ export async function pinSelfTracking(t: PinnableTracking): Promise<boolean> {
       [
         `A verified tracking number was not accepted by the warehouse.`,
         ``,
-        `Order:     ${t.orderNumber} (id ${t.id})`,
+        `Order:     ${t.orderNumber} (id ${t.id}, submission ${t.submissionId})`,
         `Customer:  ${t.email}`,
         `Carrier:   ${t.carrier}`,
         `Tracking:  ${t.number}`,

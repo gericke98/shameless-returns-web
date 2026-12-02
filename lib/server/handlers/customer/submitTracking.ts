@@ -164,6 +164,7 @@ export async function submitTrackingHandler(
 
   await pinSelfTracking({
     id,
+    submissionId: submission.id,
     orderNumber: order.orderNumber,
     email: order.email,
     carrier: carrier.code,

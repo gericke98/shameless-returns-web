@@ -79,6 +79,18 @@ vi.mock("@/db/queries", () => ({
   getOrderById: async () => order,
 }));
 
+// F7: the submission's Amphora return as our data stores it — a `RET …` id
+// Amphora issued, which no derivation from the order would produce (#313313).
+const STORED_RET = "RET 179614317731942304";
+let storedReturn: any = { kind: "stored", returnId: STORED_RET };
+const storedReads: Array<{ orderId: string; ids: string[] }> = [];
+vi.mock("@/lib/server/amphoraReturnOf", () => ({
+  storedAmphoraReturns: async (orderId: string, ids: string[]) => {
+    storedReads.push({ orderId, ids });
+    return new Map(ids.map((id) => [id, storedReturn]));
+  },
+}));
+
 vi.mock("@/lib/server/amphora", async (importOriginal) => {
   const actual = await importOriginal<any>();
   return {
@@ -103,6 +115,8 @@ async function submit(carrier = "DHL", number = "JD0123456789", url?: unknown) {
 
 beforeEach(() => {
   approved.length = 0;
+  storedReads.length = 0;
+  storedReturn = { kind: "stored", returnId: STORED_RET };
   written.length = 0;
   access = true;
   raceLoser = false;
@@ -142,6 +156,9 @@ describe("submitReturnTracking", () => {
 
     expect(lookedUp).toEqual([{ verifier: "correos", number: "PQ0B7K0000043680128110B" }]);
     expect(approved).toHaveLength(1);
+    // (F7 b) the stored id of THIS submission's return, never `SHP <order id>`.
+    expect(storedReads).toEqual([{ orderId: order.id, ids: ["sub-1"] }]);
+    expect(approved[0].id).toBe(STORED_RET);
     expect(approved[0].data).toEqual({
       carrier: "CORREOS",
       carrier_number: "PQ0B7K0000043680128110B",
@@ -407,5 +424,14 @@ describe("submitTracking needs an identified self-booked submission (F1 §4)", (
       reason: "invalid-input",
     });
     expect(written).toHaveLength(0);
+  });
+});
+
+describe("submitReturnTracking — no stored Amphora return (F7)", () => {
+  it("approves nothing and alerts: the id is never derived from the order", async () => {
+    storedReturn = { kind: "missing", why: "shipment S (SELF) stores no Amphora return id; amphora_create is unknown" };
+    await expect(submit("CORREOS", "PQ0B7K0000043680128110B")).resolves.toEqual({ ok: true, value: { pending: false } });
+    expect(approved).toHaveLength(0);
+    expect(alerts.some((a: any) => JSON.stringify(a).includes("stores no Amphora return id"))).toBe(true);
   });
 });

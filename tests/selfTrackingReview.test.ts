@@ -128,7 +128,7 @@ describe("confirmSelfTracking", () => {
     expect(row.trackingVerifiedBy).toBe("ops@example.com");
     expect(row.trackingVerifiedAt).toBeInstanceOf(Date);
     expect(pinned).toEqual([
-      expect.objectContaining({ carrier: "OTHER", number: "#311595", carrierUrl: "https://example.com/t" }),
+      expect.objectContaining({ id: row.id, submissionId: SHOWN, carrier: "OTHER", number: "#311595", carrierUrl: "https://example.com/t" }),
     ]);
   });
 

@@ -61,7 +61,8 @@ export async function confirmSelfTrackingHandler(
   if (!claimed) return refuse("not-pending");
 
   const pinned = await pinSelfTracking({
-    id: claimed.id,
+    id,
+    submissionId,
     orderNumber: claimed.orderNumber,
     email: claimed.email,
     // Never null on a row with a locator (the orders check constraint).

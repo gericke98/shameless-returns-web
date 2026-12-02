@@ -40,6 +40,9 @@ const calls = {
   sequence: [] as string[],
 };
 
+/** sub-1's return as Amphora issued it: a `RET …` id, not derivable from the order (#313313). */
+const RET = "RET 179614317731942304";
+
 const behaviour = {
   access: true,
   movement: "not-moved" as "moved" | "not-moved" | "unreadable",
@@ -54,7 +57,13 @@ const behaviour = {
   emailFails: false,
   // What the ownership claim answers (S2 plan L2): settlement may hold it.
   claim: oneMember() as any,
+  // F7: each submission's Amphora return as our data stores it (lib/server/amphoraReturnOf.ts).
+  stored: storedFor() as Record<string, any>,
 };
+
+function storedFor(): Record<string, any> {
+  return { "sub-1": { kind: "stored", returnId: RET } };
+}
 
 const ORDER: Record<string, any> = {};
 
@@ -155,8 +164,11 @@ vi.mock("@/lib/server/shipping", () => ({
     return behaviour.movement;
   },
 }));
+vi.mock("@/lib/server/amphoraReturnOf", () => ({
+  storedAmphoraReturns: async (_orderId: string, ids: string[]) =>
+    new Map(ids.map((id) => [id, behaviour.stored[id] ?? { kind: "missing", why: `test: nothing stored for ${id}` }])),
+}));
 vi.mock("@/lib/server/amphora", () => ({
-  amphoraOrderIdFromShopifyId: (id: string) => `SHP ${id}`,
   cancelAmphoraReturn: async (id: string) => {
     if (behaviour.amphoraFails) {
       const error: any = new Error("amphora cancel failed");
@@ -213,6 +225,7 @@ beforeEach(() => {
   behaviour.resetFails = false;
   behaviour.emailFails = false;
   behaviour.claim = oneMember();
+  behaviour.stored = storedFor();
   for (const key of Object.keys(ORDER)) delete ORDER[key];
   Object.assign(ORDER, freshOrder());
   process.env.POSTMARK_SERVER_TOKEN = "test-token";
@@ -229,9 +242,9 @@ describe("cancelling an eligible return", () => {
     expect(calls.memoizedRead).toHaveLength(0);
   });
 
-  it("cancels the Amphora return for that order", async () => {
+  it("(F7 a) cancels the Amphora return by the id Amphora gave us and we stored — never `SHP <order>`", async () => {
     await cancel();
-    expect(calls.amphoraCancel).toEqual(["SHP 13217168851270"]);
+    expect(calls.amphoraCancel).toEqual([RET]);
   });
 
   it("cancels the Shopify return the lines carry", async () => {
@@ -349,12 +362,18 @@ describe("ownership of the submission (S2 plan L2)", () => {
         { submission: { id: "sub-c", orderId: "13217168851270" }, returnId: "gid://shopify/Return/3", payment: { kind: "none" } },
       ],
     };
+    behaviour.stored = {
+      "sub-a": { kind: "stored", returnId: "RET 1" },
+      "sub-b": { kind: "stored", returnId: "SHP 13217168851270" },
+      "sub-c": { kind: "none", why: "SELF, never created" },
+    };
     expect(await cancel()).toEqual({ ok: true, value: {} });
+    expect(calls.amphoraCancel).toEqual(["RET 1", "SHP 13217168851270"]);
     expect(calls.shopifyCancel).toEqual(["gid://shopify/Return/1", "gid://shopify/Return/2", "gid://shopify/Return/3"]);
     expect(calls.refundKey).toEqual(["sub-a", "sub-b"]);
     expect(calls.refundIntent).toEqual(["pi_a", "pi_b"]);
     expect(calls.sequence).toEqual([
-      "claim", "amphora", "shopify", "shopify", "shopify", "refund", "refund", "reset", "email",
+      "claim", "amphora", "amphora", "shopify", "shopify", "shopify", "refund", "refund", "reset", "email",
     ]);
   });
 
@@ -363,6 +382,7 @@ describe("ownership of the submission (S2 plan L2)", () => {
       ok: true,
       members: [{ submission: { id: "sub-l", orderId: "13217168851270" }, returnId: "gid://shopify/Return/1", payment: { kind: "order-payment" } }],
     };
+    behaviour.stored = { "sub-l": { kind: "stored", returnId: "RET 2" } };
     await cancel();
     expect(calls.refundKey).toEqual(["sub-l"]);
     expect(calls.refundIntent).toEqual(["pi_stored"]);
@@ -379,48 +399,51 @@ describe("when a step fails", () => {
     expect(calls.reset).toHaveLength(0);
   });
 
-  it("still cancels a self-booked return whose Amphora ticket was never opened (404)", async () => {
-    // createSelfBookedReturn alerts and continues when the create fails, so
-    // there is nothing on Amphora's side to cancel. Treating the 404 as fatal
-    // would trap the customer in a return that exists only on our side.
+  it("(F7 c) a SELF submission whose Amphora create never happened: continues WITHOUT calling Amphora (decided from the data)", async () => {
+    // A self-booked return is only cancellable before the customer posts it
+    // (a null locator; cancelEligibility).
     ORDER.returnMethod = "SELF";
-    // A self-booked return is only cancellable BEFORE the customer posts it,
-    // which is exactly a null locator: `cancelEligibility` treats tracking on a
-    // SELF row as "already in the network" and blocks. `freshOrder()` carries a
-    // Correos locator, which is not a state a self-booked return can be in
-    // while it is still cancellable.
     ORDER.locator = null;
-    behaviour.amphoraFails = true;
-    behaviour.amphoraFailureStatus = 404;
+    behaviour.stored = { "sub-1": { kind: "none", why: "SELF shipment: amphora_create is refused" } };
 
     expect(await cancel()).toEqual({ ok: true, value: {} });
     expect(calls.amphoraCancel).toHaveLength(0);
+    expect(calls.sequence).not.toContain("amphora");
     expect(calls.refund).toEqual([ORDER.id]);
     expect(calls.reset).toEqual([ORDER.id]);
   });
 
-  it("still aborts a self-booked return when Amphora fails for any other reason (500)", async () => {
-    // A warehouse still expecting a parcel is exactly what step 1 guards —
-    // the SELF exemption is narrow to the 404 case only.
-    ORDER.returnMethod = "SELF";
-    // Not yet posted — see the 404 case above.
-    ORDER.locator = null;
+  it("(F7 d) no stored Amphora return on a non-SELF submission: refused and alerted, before anything external", async () => {
+    behaviour.stored = { "sub-1": { kind: "missing", why: "shipment S (AMPHORA) stores no Amphora return id; amphora_create is unknown" } };
+
+    expect(await cancel()).toEqual({ ok: false, reason: "carrier-cancel-failed" });
+    expect(calls.sequence).toEqual(["claim", "release-claim"]);
+    expect(calls.amphoraCancel).toHaveLength(0);
+    expect(calls.refund).toHaveLength(0);
+    expect(calls.opsAlert.some((a) => a.includes("no stored Amphora return") && a.includes("amphora_create is unknown"))).toBe(true);
+  });
+
+  it("(F7 e) a 404 on the stored id is a failure — refused, nothing refunded — for SELF too", async () => {
+    for (const method of ["SELF", "CORREOS"]) {
+      for (const key of Object.keys(calls)) (calls as any)[key].length = 0;
+      Object.assign(ORDER, freshOrder(), { returnMethod: method, locator: method === "SELF" ? null : "PQ1ES" });
+      behaviour.amphoraFails = true;
+      behaviour.amphoraFailureStatus = 404;
+
+      expect(await cancel()).toEqual({ ok: false, reason: "carrier-cancel-failed" });
+      expect(calls.refund).toHaveLength(0);
+      expect(calls.reset).toHaveLength(0);
+      expect(calls.release).toEqual(["sub-1"]);
+    }
+  });
+
+  it("still aborts when Amphora fails for any other reason (500)", async () => {
     behaviour.amphoraFails = true;
     behaviour.amphoraFailureStatus = 500;
 
     expect(await cancel()).toEqual({ ok: false, reason: "carrier-cancel-failed" });
     expect(calls.refund).toHaveLength(0);
     expect(calls.reset).toHaveLength(0);
-  });
-
-  it("still aborts a non-self-booked return on a 404, even though the status matches", async () => {
-    // The exemption is scoped to returnMethod === "SELF"; a 404 on a
-    // Correos/Amphora-booked return is still a real, unexplained failure.
-    behaviour.amphoraFails = true;
-    behaviour.amphoraFailureStatus = 404;
-
-    expect(await cancel()).toEqual({ ok: false, reason: "carrier-cancel-failed" });
-    expect(calls.refund).toHaveLength(0);
   });
 
   it("still refunds when Shopify will not cancel, and alerts a human", async () => {

@@ -176,6 +176,11 @@ export type CreateOrderInput = {
  * #310443 → "SHP 13125264638278"). Our `orders.id` IS that Shopify id, so we can
  * derive the Amphora order id with no network call and no dependence on
  * Amphora's `/orders` retention window. Prefer this over `resolveAmphoraOrderId`.
+ *
+ * An ORDER reference only (a return's `order_id` field), never a RETURN id:
+ * Amphora issues return ids as `SHP <id>` or `RET <n>` (#313313, 2026-12-02).
+ * Act on a return by the id Amphora gave us and we stored
+ * (lib/server/amphoraReturnOf.ts).
  */
 export function amphoraOrderIdFromShopifyId(shopifyOrderId: string): string {
   return `SHP ${shopifyOrderId}`;

@@ -10,7 +10,8 @@ import { cancelEligibility, type CancelBlockedReason } from "@/lib/cancelEligibi
 import { ok, refuse, type HandlerResult } from "@/lib/actionResult";
 import type { CustomerContext } from "@/lib/server/actions";
 import { readCarrierMovement } from "@/lib/server/shipping";
-import { amphoraOrderIdFromShopifyId, cancelAmphoraReturn } from "@/lib/server/amphora";
+import { cancelAmphoraReturn } from "@/lib/server/amphora";
+import { storedAmphoraReturns } from "@/lib/server/amphoraReturnOf";
 import { refundOrderPayment } from "@/lib/server/refundPayment";
 import { alertOps } from "@/lib/server/opsAlert";
 import { postmarkEnv } from "@/lib/server/serviceEnv";
@@ -34,7 +35,10 @@ const POSTMARK_API_URL = "https://api.postmarkapp.com/email";
  *                      its own Shopify return and payment, and take them all
  *                      from settlement (S2 plan L2). Refused, before anything
  *                      external, when any of that cannot be established.
- *   1. Amphora cancel  — FATAL. The only booking either lane lets us release.
+ *   1. Amphora cancel  — FATAL. The only booking either lane lets us release:
+ *                        each submission's STORED Amphora return id; a missing
+ *                        one (other than a SELF create that never happened)
+ *                        refuses and alerts.
  *   2. Shopify cancel  — each submission's OWN return; continue on failure,
  *                        alert a human.
  *   3. Stripe refund   — each submission's OWN payment, key
@@ -95,27 +99,51 @@ export async function cancelReturnHandler(
   };
 
   // 1. FATAL. Nothing below runs if the warehouse still expects the parcel.
-  try {
-    await cancelAmphoraReturn(amphoraOrderIdFromShopifyId(orderId));
-  } catch (error: any) {
-    // A self-booked return whose ticket was never opened has nothing for
-    // Amphora to cancel — createSelfBookedReturn alerts and continues when the
-    // create fails. Treating that 404 as fatal would trap the customer in a
-    // return that exists only on our side. Any other failure stays fatal: the
-    // warehouse still expecting a parcel is exactly what step 1 guards.
-    const missing = error?.response?.status === 404;
-    if (!((order as any)?.returnMethod === "SELF" && missing)) {
+  //    Each submission's OWN Amphora return, by the id Amphora gave us and we
+  //    stored — never derived from the order (#313313: `SHP <order>` was
+  //    cancelled while Amphora's return was `RET …`). A missing id is a fact
+  //    to act on, decided from the data before anything external (F7).
+  const stored = await storedAmphoraReturns(orderId, submissions.map((s) => s.id));
+  const unknown = members
+    .map((m) => ({ submission: m.submission.id, found: stored.get(m.submission.id) }))
+    .filter((x) => x.found?.kind !== "stored" && x.found?.kind !== "none");
+  if (unknown.length > 0) {
+    await alertOps(
+      `Cancellation REFUSED — no stored Amphora return (${(order as any)?.orderNumber})`,
+      `A customer asked to cancel the return on order ${orderId}. Nothing was cancelled or refunded: ` +
+        `the Amphora return to cancel is not known from our data.\n` +
+        unknown.map((x) => `  ${x.submission}: ${x.found?.kind === "missing" ? x.found.why : "not read"}`).join("\n") +
+        `\n\nFind the return in Amphora by this order, then cancel by hand.`
+    );
+    await giveBack();
+    return refuse("carrier-cancel-failed");
+  }
+  const cancelled: string[] = [];
+  for (const member of members) {
+    const found = stored.get(member.submission.id)!;
+    if (found.kind !== "stored") continue; // SELF, never created at Amphora: nothing to cancel
+    try {
+      await cancelAmphoraReturn(found.returnId);
+      cancelled.push(found.returnId);
+    } catch (error: any) {
+      // Any failure, a 404 included: the id is the one Amphora gave us, so
+      // "not found" is not "nothing to cancel".
       console.error(
-        `Cancel aborted for ${orderId}: Amphora would not cancel the return:`,
+        `Cancel aborted for ${orderId}: Amphora would not cancel return ${found.returnId}:`,
         describeError(error)
       );
-      // Nothing moved: settlement may have it back.
+      if (cancelled.length > 0) {
+        await alertOps(
+          `Cancellation STOPPED half-way — Amphora (${(order as any)?.orderNumber})`,
+          `Order ${orderId}: Amphora cancelled ${cancelled.join(", ")} but refused ${found.returnId} ` +
+            `(${describeError(error)}). Nothing was refunded and the customer was told it could not be cancelled. ` +
+            `Decide by hand.`
+        );
+      }
+      // Nothing else moved: settlement may have it back.
       await giveBack();
       return refuse("carrier-cancel-failed");
     }
-    console.warn(
-      `Order ${orderId}: no Amphora ticket to cancel for a self-booked return — continuing.`
-    );
   }
 
   // 2. Each submission's OWN Shopify return. Continue on failure — an open

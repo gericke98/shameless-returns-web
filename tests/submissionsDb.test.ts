@@ -96,11 +96,16 @@ beforeAll(async () => {
   const f4 = readFileSync("drizzle/0017_return_lifecycle.sql", "utf8");
   await pg.exec(f4);
   await pg.exec(f4);
+  // 0018 (F4-4a): a shipment travels in a parcel registration, written at
+  // intent. It binds receipt_shortfalls (0005) and productsorder's order.
+  await pg.exec(`CREATE TABLE IF NOT EXISTS orders (id text PRIMARY KEY)`);
+  await pg.exec(readFileSync("drizzle/0005_receipt_shortfalls.sql", "utf8"));
+  await pg.exec(readFileSync("drizzle/0018_parcel_registrations.sql", "utf8"));
 });
 
 beforeEach(async () => {
   await pg.exec(
-    "DELETE FROM shipment_effects; DELETE FROM return_shipments; DELETE FROM submission_lines; DELETE FROM return_submissions; DELETE FROM productsorder"
+    "DELETE FROM shipment_effects; DELETE FROM return_shipments; DELETE FROM registration_links; DELETE FROM parcel_registrations; DELETE FROM submission_lines; DELETE FROM return_submissions; DELETE FROM productsorder"
   );
 });
 

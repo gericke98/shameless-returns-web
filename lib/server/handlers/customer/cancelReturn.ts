@@ -119,9 +119,14 @@ export async function cancelReturnHandler(
     return refuse("carrier-cancel-failed");
   }
   const cancelled: string[] = [];
+  // F4-4a: the Amphora record is the PARCEL's, so each is cancelled ONCE —
+  // never once per member submission (a shared parcel was refused above).
+  const seen = new Set<string>();
   for (const member of members) {
     const found = stored.get(member.submission.id)!;
     if (found.kind !== "stored") continue; // SELF, never created at Amphora: nothing to cancel
+    if (seen.has(found.returnId)) continue;
+    seen.add(found.returnId);
     try {
       await cancelAmphoraReturn(found.returnId);
       cancelled.push(found.returnId);

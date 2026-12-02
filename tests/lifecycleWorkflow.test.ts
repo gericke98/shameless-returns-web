@@ -51,6 +51,7 @@ vi.mock("axios", async (importOriginal) => {
 import { plannedEffects } from "@/lib/lifecycle/lanes";
 import { lifecycleCandidates } from "@/lib/lifecycle/recovery";
 import { returnLifecycle } from "@/workflows/returnLifecycle";
+import { insertShipment } from "./support/parcelShipment";
 
 const SUB = "11111111-1111-4111-8111-111111111111";
 const SHIP = "33333333-3333-4333-8333-333333333333";
@@ -67,7 +68,7 @@ async function seedSelf() {
              outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
              stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, accepted_at, lifecycle_generation)
            VALUES ($1, '100', 'accepted', 'credit', 'SELF', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, now() - interval '12 days', now(), 1)`, [SUB]);
-  await q(`INSERT INTO return_shipments (id, submission_id, order_id, method, amphora_return_id) VALUES ($1, $2, '100', 'SELF', 'RET 9')`, [SHIP, SUB]);
+  await insertShipment(q, { id: SHIP, submissionId: SUB, orderId: "100", method: "SELF", amphoraReturnId: "RET 9" });
   for (const [i, e] of plannedEffects("SELF", { domesticPreregister: true }).entries()) {
     await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key, seq, state, claim_token, generation, request,
                dispatched_at, outcome_at, applied_at, external_id)

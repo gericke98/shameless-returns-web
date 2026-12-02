@@ -411,7 +411,7 @@ export async function recordConfirmation(
  * - `settled`: settlement holds it, has planned operations for it, or it is
  *   no longer an accepted submission.
  */
-export type CancellationClaimOutcome = "claimed" | "in-transit" | "cancelled" | "held" | "settled";
+export type CancellationClaimOutcome = "claimed" | "in-transit" | "cancelled" | "held" | "settled" | "shared-parcel";
 
 /** Take the submission for cancellation, or say exactly why not. */
 export async function claimForCancellation(sub: VerifiedSubmission): Promise<CancellationClaimOutcome> {
@@ -423,21 +423,27 @@ export async function claimForCancellation(sub: VerifiedSubmission): Promise<Can
   // (3) reads, still under the lock, why (2) did or did not take it, so the
   // answer is the state the decision was made on, not a later read.
   //
-  // (0) first takes its return shipment's row lock (none before the
-  // lifecycle), the lock every lifecycle effect claim takes first
-  // (lib/lifecycle/effects.ts claim): the hold and a claim serialise there,
-  // so no effect is claimed behind a hold, and a claim in flight finishes
-  // before the hold is taken and its effect is read (gap a). Shipment before
-  // submission, the claim's order, so the two never wait on each other in
-  // reverse.
-  const [, , claimed, why] = await writeDb(sub).transact([
+  // F4-4a R3-5: the one lock order — submission, its shipment, the parcel it
+  // travels in — the prefix every lifecycle effect claim takes
+  // (lib/lifecycle/effects.ts lifecycleLockPrefix): the hold and a claim
+  // serialise there, so no effect is claimed behind a hold, and a claim in
+  // flight finishes before the hold is taken and its effect is read (gap a).
+  // A submission whose parcel has another live shipment is a SHARED legacy
+  // parcel: the customer cannot cancel part of it (S3, R3-9) — refused as
+  // `shared-parcel` (needs support; an operator runs `registration-ops cancel`).
+  const [, , , claimed, why] = await writeDb(sub).transact([
+    sql`
+      SELECT id FROM return_submissions
+       WHERE id = ${sub.id} AND order_id = ${sub.orderId}
+       FOR UPDATE`,
     sql`
       SELECT id FROM return_shipments
        WHERE submission_id = ${sub.id} AND order_id = ${sub.orderId}
        FOR UPDATE`,
     sql`
-      SELECT id FROM return_submissions
-       WHERE id = ${sub.id} AND order_id = ${sub.orderId}
+      SELECT r.id FROM parcel_registrations r
+       WHERE r.id = (SELECT sh.registration_id FROM return_shipments sh
+                      WHERE sh.submission_id = ${sub.id} AND sh.order_id = ${sub.orderId})
        FOR UPDATE`,
     sql`
       UPDATE return_submissions
@@ -454,6 +460,7 @@ export async function claimForCancellation(sub: VerifiedSubmission): Promise<Can
                           WHERE o.id = ${sub.orderId}
                             AND o.return_method = 'SELF'
                             AND o.locator IS NOT NULL)
+         AND NOT ${sharedParcel(sql`return_submissions.id`)}
       RETURNING id`,
     sql`
       SELECT s.state, s.holder,
@@ -462,18 +469,32 @@ export async function claimForCancellation(sub: VerifiedSubmission): Promise<Can
                         AND o.locator IS NOT NULL) AS in_transit,
              EXISTS (SELECT 1 FROM settlement_holds h
                       WHERE h.submission_id = s.id
-                        AND (h.resolved_at IS NULL OR h.resolution = 'manual')) AS held
+                        AND (h.resolved_at IS NULL OR h.resolution = 'manual')) AS held,
+             ${sharedParcel(sql`s.id`)} AS shared
         FROM return_submissions s
        WHERE s.id = ${sub.id} AND s.order_id = ${sub.orderId}`,
   ]);
   if ((claimed ?? []).length === 1) return "claimed";
   const row = (why ?? [])[0];
   if (!row) throw new Error(`submission ${sub.id} of order ${sub.orderId} vanished under its own lock`);
+  if (row.shared === true && isCancellableState(row)) return "shared-parcel";
   if (row.in_transit === true) return "in-transit";
   if (isCancelled(row.state) || row.holder === "cancellation") return "cancelled";
   if (row.held === true) return "held";
   return "settled";
 }
+
+/** The submission's parcel has another LIVE shipment (a shared legacy parcel, F4-4a K6/S3). */
+function sharedParcel(submissionId: SQL): SQL {
+  return sql`EXISTS (SELECT 1 FROM return_shipments mine
+                       JOIN return_shipments other
+                         ON other.registration_id = mine.registration_id AND other.id <> mine.id
+                        AND other.cancelled_at IS NULL
+                      WHERE mine.submission_id = ${submissionId})`;
+}
+
+/** Not yet cancelled nor held by anyone: the shared-parcel refusal is the reason it was not taken. */
+const isCancellableState = (row: { state: string; holder: string | null }) => !isCancelled(row.state) && row.holder === null;
 
 /** Amphora refused, so nothing moved: give the submission back. */
 export async function releaseCancellation(sub: VerifiedSubmission): Promise<void> {

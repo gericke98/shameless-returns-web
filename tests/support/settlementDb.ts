@@ -24,6 +24,7 @@ function createTableFromSchema(table: PgTable): string {
 
 export const MIGRATIONS = [
   "drizzle/0004_ops_alerts.sql",
+  "drizzle/0005_receipt_shortfalls.sql",
   "drizzle/0006_return_submissions.sql",
   "drizzle/0007_settlement_operations.sql",
   "drizzle/0008_settlement_lease_generation.sql",
@@ -34,7 +35,20 @@ export const MIGRATIONS = [
   "drizzle/0014_settlement_holds.sql",
   "drizzle/0016_operator_hold.sql",
   "drizzle/0017_return_lifecycle.sql",
+  "drizzle/0018_parcel_registrations.sql",
 ];
+
+/**
+ * F4-4a's tables, emptied before the F4-1 ones they reference. TRUNCATE, not
+ * DELETE: the write-once tables refuse DELETE by trigger, and TRUNCATE fires
+ * no row trigger.
+ */
+export const PARCEL_TABLES_RESET = `
+  TRUNCATE receipt_reservations, parcel_investigations, line_dispositions, parcel_dispositions,
+           cutover_evidence, notification_history, order_return_snapshots, registration_commands,
+           receipt_shortfalls, parcel_lines;`;
+export const PARCEL_LINKS_RESET = `
+  DELETE FROM registration_links; DELETE FROM parcel_registrations; DELETE FROM parcel_decisions;`;
 
 /**
  * Production's `transact` / `readQuery` (db/transactions.ts) over a PGlite
@@ -59,7 +73,14 @@ export function pgliteTransactions(pg: PGlite) {
  * Synchronous so a `vi.mock` factory can close over it; await `ready` (in a
  * `beforeAll`) before the first query.
  */
-export function settlementDatabase() {
+export function settlementDatabase(opts: { through?: string } = {}) {
+  // `through`: stop after the migration whose file name starts with it — for a
+  // test of an EARLIER migration's own SQL (e.g. drizzle/0017 before 0018
+  // relocated its physical columns). Every other test runs the full chain.
+  const last = opts.through ? MIGRATIONS.findIndex((f) => f.startsWith(`drizzle/${opts.through}`)) : MIGRATIONS.length - 1;
+  if (last < 0) throw new Error(`no migration ${opts.through}`);
+  const migrations = MIGRATIONS.slice(0, last + 1);
+  const withParcels = migrations.includes("drizzle/0018_parcel_registrations.sql");
   const pg = new PGlite();
   const ready = (async () => {
     await pg.exec(createTableFromSchema(schema.orders));
@@ -68,7 +89,7 @@ export function settlementDatabase() {
     // Production keeps `gift_card_id` for history; db/schema.ts no longer
     // models it (S3 R4), and only the reconciliation reads it, by name.
     await pg.exec(`ALTER TABLE "productsorder" ADD COLUMN IF NOT EXISTS "gift_card_id" text`);
-    for (const file of MIGRATIONS) await pg.exec(readFileSync(file, "utf8"));
+    for (const file of migrations) await pg.exec(readFileSync(file, "utf8"));
   })();
   const db = drizzle(pg, { schema });
 
@@ -80,8 +101,9 @@ export function settlementDatabase() {
       DELETE FROM reconciliation_effect_decisions; DELETE FROM legacy_replacement_orders;
       DELETE FROM legacy_replacement_census; DELETE FROM replacement_funding_decisions; DELETE FROM reconciliation_voids;
       DELETE FROM hold_draft_releases; DELETE FROM settlement_holds; DELETE FROM replacement_lines; DELETE FROM settlement_operations;
+      ${withParcels ? PARCEL_TABLES_RESET : ""}
       DELETE FROM tracking_attempts; DELETE FROM shipment_effects; DELETE FROM return_labels;
-      DELETE FROM return_shipments; DELETE FROM submission_lines; DELETE FROM return_submissions;
+      DELETE FROM return_shipments; ${withParcels ? PARCEL_LINKS_RESET : ""} DELETE FROM submission_lines; DELETE FROM return_submissions;
       DELETE FROM ops_alerts; DELETE FROM productsorder; DELETE FROM orders;`);
   }
 

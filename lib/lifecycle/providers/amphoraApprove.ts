@@ -8,7 +8,7 @@ import "server-only";
 // amphora-pins-carrier-number): a second approve 422s and nothing can repoint
 // it. So a 422 is decided by reading the return back — never by the words of
 // the error — and so is a dispatch with no recorded outcome.
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { FatalError } from "workflow";
 import { readQuery } from "@/db/drizzle";
 import { correosTrackingUrl } from "@/lib/correosLabel";
@@ -19,7 +19,17 @@ import { amphoraEvidence, classifyAmphoraError } from "./amphoraCreate";
 import { providerConfig } from "./config";
 import { describeBody, httpAnswerOf, PROVIDER_TIMEOUT_MS, rowsOf, type ProviderEffect } from "./common";
 
-export type AmphoraApproveRequest = { returnId: string; carrierData: AmphoraCarrierData };
+/**
+ * The frozen request. `registrationId` is the parcel it approves; a SELF
+ * approval also carries the tracking attempt it was prepared from, which the
+ * claim guard re-checks under the parcel lock (F4-4a R3-5).
+ */
+export type AmphoraApproveRequest = {
+  returnId: string;
+  carrierData: AmphoraCarrierData;
+  registrationId?: string;
+  trackingAttemptId?: string;
+};
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -30,6 +40,34 @@ async function approvedWithOurs(request: AmphoraApproveRequest) {
   return { ret, ours };
 }
 
+/**
+ * F4-4a R3-5 / K6: evaluated by the claim AFTER the submission, shipment and
+ * registration locks (effects.ts `lifecycleLockPrefix`), over the claim's
+ * `sh` (this shipment). An approval pins the PARCEL's carrier number
+ * write-once, so it is sent only while
+ *   - the parcel is live and this shipment is its ONLY live shipment (a shared
+ *     legacy parcel's physical commands are an operator's, R3-9);
+ *   - for SELF (keyed by a tracking attempt): that attempt is still `verified`
+ *     and of a shipment of THIS parcel — an attempt superseded or rejected
+ *     between prepare and claim withholds the send.
+ */
+export function approveClaimGuard(commandKey: string): { holds: SQL; reason: string } {
+  const attempt = UUID.test(commandKey)
+    ? sql`AND (sh.method <> 'SELF' OR EXISTS (
+            SELECT 1 FROM tracking_attempts t JOIN return_shipments ash ON ash.id = t.shipment_id
+             WHERE t.id = ${commandKey}::uuid AND t.state = 'verified' AND ash.registration_id = sh.registration_id))`
+    : sql`AND sh.method <> 'SELF'`;
+  return {
+    holds: sql`EXISTS (SELECT 1 FROM parcel_registrations r
+                        WHERE r.id = sh.registration_id AND r.order_id = sh.order_id AND r.state = 'live')
+               AND sh.cancelled_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM return_shipments o
+                                WHERE o.registration_id = sh.registration_id AND o.id <> sh.id AND o.cancelled_at IS NULL)
+               ${attempt}`,
+    reason: "the parcel is not live, is shared, or the tracking attempt is no longer the verified one",
+  };
+}
+
 export function amphoraApproveEffect(
   scope: LifecycleScope,
   shipmentId: string,
@@ -37,11 +75,15 @@ export function amphoraApproveEffect(
 ): ProviderEffect<AmphoraApproveRequest> {
   const { submissionId, orderId } = scope;
   return {
+    claimGuard: approveClaimGuard(commandKey),
     async prepare() {
       providerConfig("amphora_approve"); // D3: refuses before anything is claimed
+      // F4-4a: the Amphora record and the locator are the PARCEL's.
       const [shipment] = rowsOf(
         await readQuery(sql`
-          SELECT sh.method, sh.amphora_return_id, sh.locator FROM return_shipments sh
+          SELECT sh.method, sh.registration_id, r.amphora_return_id, r.locator
+            FROM return_shipments sh
+            JOIN parcel_registrations r ON r.id = sh.registration_id AND r.order_id = sh.order_id
            WHERE sh.id = ${shipmentId} AND sh.submission_id = ${submissionId} AND sh.order_id = ${orderId}`)
       );
       if (!shipment) throw new FatalError(`shipment ${shipmentId} is not submission ${submissionId}'s`);
@@ -57,7 +99,11 @@ export function amphoraApproveEffect(
         }
         if (!shipment.locator) throw new FatalError(`shipment ${shipmentId} has no Correos label yet: correos_label comes first`);
         const locator = String(shipment.locator);
-        return { returnId, carrierData: { carrier: "CORREOS", carrier_number: locator, carrier_url: correosTrackingUrl(locator) } };
+        return {
+          returnId,
+          registrationId: String(shipment.registration_id),
+          carrierData: { carrier: "CORREOS", carrier_number: locator, carrier_url: correosTrackingUrl(locator) },
+        };
       }
       if (shipment.method === "SELF") {
         if (!UUID.test(commandKey)) throw new FatalError(`a SELF approval is keyed by its tracking attempt id (got ${commandKey})`);
@@ -70,6 +116,8 @@ export function amphoraApproveEffect(
         if (attempt.state !== "verified") throw new FatalError(`tracking attempt ${commandKey} is ${attempt.state}, not verified`);
         return {
           returnId,
+          registrationId: String(shipment.registration_id),
+          trackingAttemptId: commandKey,
           carrierData: { carrier: String(attempt.carrier), carrier_number: String(attempt.locator), carrier_url: String(attempt.carrier_url) },
         };
       }

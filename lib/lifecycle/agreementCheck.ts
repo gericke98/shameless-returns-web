@@ -20,12 +20,12 @@ import { parseShippingName, requiresCustomsData, type CorreosParcelLine, type Co
 /** Correos accepts at most this many DATOSADUANA lines (Santi, 2026-12-01: more is refused whole). */
 export const MAX_CUSTOMS_LINES = 5;
 
-/** One agreed line as checked: its identity, the agreed quantity, and its SKU when Amphora needs one. */
+/** One agreed line as checked: its identity, the agreed quantity, and its SKU (every lane, F4-4a). */
 export type CheckedLine = {
   productsorderId: number;
   fulfillmentLineItemId: string;
   quantity: number;
-  sku: string | null;
+  sku: string;
   variantId: string;
   action: string | null;
   reason: string | null;
@@ -95,15 +95,16 @@ export async function checkAgreement(scope: LifecycleScope, shipmentId: string):
     }
   }
 
-  // Amphora's items are SKUs: every original variant resolves, or nothing is booked.
-  let skus: Record<string, string> = {};
-  if (planned.has("amphora_create")) {
-    const variants = agreed.filter((l) => l.variant_id !== null && l.variant_id !== undefined).map((l) => String(l.variant_id));
-    skus = variants.length ? await variantSkus(variants) : {};
-    for (const l of agreed) {
-      if (l.variant_id === null || l.variant_id === undefined) continue;
-      if (!skus[String(l.variant_id)]) problem(l.productsorder_id, `variant ${l.variant_id} resolves to no SKU`);
-    }
+  // Every lane (F4-4a [F5]): the parcel's membership (`parcel_lines.sku NOT
+  // NULL`, written with the Shopify return) and Amphora's items are SKUs, so
+  // every original variant resolves, or nothing is booked — whether or not
+  // this lane books Amphora (a CORREOS return without pre-registration is
+  // still a parcel the warehouse counts by SKU).
+  const variants = agreed.filter((l) => l.variant_id !== null && l.variant_id !== undefined).map((l) => String(l.variant_id));
+  const skus: Record<string, string> = variants.length ? await variantSkus(variants) : {};
+  for (const l of agreed) {
+    if (l.variant_id === null || l.variant_id === undefined) continue;
+    if (!skus[String(l.variant_id)]) problem(l.productsorder_id, `variant ${l.variant_id} resolves to no SKU`);
   }
 
   // Correos: the sender is read ONCE; customs follow from that sender.
@@ -155,7 +156,7 @@ export async function checkAgreement(scope: LifecycleScope, shipmentId: string):
       productsorderId: Number(l.productsorder_id),
       fulfillmentLineItemId: String(l.fulfillment_line_item_id),
       quantity: Number(l.quantity),
-      sku: planned.has("amphora_create") ? skus[String(l.variant_id)] : null,
+      sku: skus[String(l.variant_id)],
       variantId: String(l.variant_id),
       action: l.action ?? null,
       reason: l.reason ?? null,

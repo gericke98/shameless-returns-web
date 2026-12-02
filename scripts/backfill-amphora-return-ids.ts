@@ -1,8 +1,10 @@
 /**
  * F4-1 G1 — cutover: record the Amphora return id of every pre-lifecycle
  * submission a customer may still cancel (lib/server/backfillAmphoraReturnIds.ts).
- * Run inside the cutover pause, AFTER drizzle/0017. Dry-run by default; --write
- * to apply. Rerunning is a no-op for every submission already written.
+ * F4-4a (S1): READ-ONLY. It lists what Amphora holds for each pre-lifecycle
+ * submission; the census sheet (scripts/registration-ops.ts sheet) uses the
+ * same read as its suggestion, and only `registration-ops decide` records a
+ * parcel. --write is refused.
  *
  *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/backfill-amphora-return-ids.ts [--write]
  *
@@ -27,7 +29,7 @@ async function main() {
   const ops = report.outcomes.filter((o) => o.kind === "ops");
   console.log(`${report.candidates} pre-lifecycle submission(s) in scope.`);
   for (const o of done) {
-    console.log(`  ${o.kind === "written" ? "WROTE" : "would write"}  ${o.candidate.submissionId}  order ${o.candidate.orderId} (${o.candidate.orderName})  ${o.candidate.method}  → ${o.returnId}`);
+    console.log(`  suggest  ${o.candidate.submissionId}  order ${o.candidate.orderId} (${o.candidate.orderName})  ${o.candidate.method}  → ${o.returnId}`);
   }
   if (ops.length > 0) {
     console.log(`\nFOR OPS — ${ops.length} submission(s) not written:`);

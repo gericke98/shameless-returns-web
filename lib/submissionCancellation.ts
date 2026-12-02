@@ -55,8 +55,14 @@ export type CancellationClaim =
  * `CancelBlockedReason` the portal already explains; a submission another
  * cancellation took is no return left to cancel here.
  */
-const CLAIM_REFUSAL: Record<Exclude<CancellationClaimOutcome, "claimed">, "in-transit" | "already-settled" | "no-return"> = {
+const CLAIM_REFUSAL: Record<
+  Exclude<CancellationClaimOutcome, "claimed">,
+  "in-transit" | "already-settled" | "no-return" | "needs-support"
+> = {
   "in-transit": "in-transit",
+  // F4-4a S3/R3-9: a shared legacy parcel is cancelled whole, by an operator
+  // (`registration-ops cancel`); the customer cannot cancel part of it.
+  "shared-parcel": "needs-support",
   settled: "already-settled",
   // An operator is deciding it (a settlement hold): to the customer, it is
   // already being processed.
@@ -178,7 +184,17 @@ export async function claimOrderForCancellation(
     const outcome = await claimForCancellation(m.submission);
     if (outcome !== "claimed") {
       for (const back of taken) await releaseCancellation(back);
-      return { ok: false, reason: CLAIM_REFUSAL[outcome] };
+      if (outcome === "shared-parcel") {
+        return {
+          ok: false,
+          reason: "needs-support",
+          detail:
+            `submission ${m.submission.id} travels in a parcel with other live submissions: ` +
+            `only the whole parcel is cancelled, by registration-ops cancel`,
+        };
+      }
+      const reason = CLAIM_REFUSAL[outcome] as "already-settled" | "no-return" | "in-transit";
+      return { ok: false, reason };
     }
     taken.push(m.submission);
   }

@@ -3,6 +3,7 @@ import { sql } from "drizzle-orm";
 import { FatalError } from "workflow";
 import { settlementDatabase } from "./support/settlementDb";
 import { configureShopify } from "./support/serviceEnv";
+import { insertShipment } from "./support/parcelShipment";
 
 // The provider effects of the return lifecycle (F4-1 T4), against the REAL
 // 0017 SQL on PGlite and the real effect engine: each kind's classification,
@@ -66,7 +67,7 @@ import { RETURN_CREATE_MUTATION } from "@/db/queries";
 import { shopifyReturnEffect } from "@/lib/lifecycle/providers/shopifyReturn";
 import { correosLabelEffect } from "@/lib/lifecycle/providers/correosLabel";
 import { amphoraCreateEffect } from "@/lib/lifecycle/providers/amphoraCreate";
-import { amphoraApproveEffect } from "@/lib/lifecycle/providers/amphoraApprove";
+import { approveClaimGuard, amphoraApproveEffect } from "@/lib/lifecycle/providers/amphoraApprove";
 import { notifyEffect, render } from "@/lib/lifecycle/providers/notify";
 import { DOMESTIC_APPROVAL_KEY } from "@/lib/lifecycle/lanes";
 import { classifyPostmark } from "@/lib/server/postmark";
@@ -107,8 +108,7 @@ async function seedSubmission(id: string, orderId: string, shipmentId: string, m
              outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
              stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, lifecycle_generation)
            VALUES ($1, $2, $3, 'credit', $4, 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now(), 1)`, [id, orderId, state, method]);
-  await q(`INSERT INTO return_shipments (id, submission_id, order_id, method) VALUES ($1, $2, $3, $4)`,
-    [shipmentId, id, orderId, method]);
+  await insertShipment(q, { id: shipmentId, submissionId: id, orderId, method });
 }
 
 /**
@@ -194,6 +194,8 @@ describe("shopify_return", () => {
   beforeEach(() => {
     shopify.total.mockResolvedValue({ id: 100, total_price_set: { shop_money: { amount: "80", currency_code: "EUR" }, presentment_money: { amount: "80", currency_code: "EUR" } } });
     refundable.fn.mockResolvedValue(new Map([[FLI1, 2], [FLI2, 1]]));
+    // F4-4a [F5]: every lane resolves and freezes its SKUs.
+    shopify.skus.mockImplementation(async (ids: string[]) => Object.fromEntries(ids.map((id) => [id, `SKU-${id}`])));
   });
 
   it("prepare freezes today's returnCreate input from the agreement, with the row ↔ fulfillment map", async () => {
@@ -208,12 +210,13 @@ describe("shopify_return", () => {
       returnShippingFee: { amount: { amount: "5.00", currencyCode: "EUR" } },
     });
     expect(req.lines).toEqual([
-      { productsorderId: 1, fulfillmentLineItemId: FLI1, quantity: 1, sku: null },
-      { productsorderId: 2, fulfillmentLineItemId: FLI2, quantity: 1, sku: null },
+      { productsorderId: 1, fulfillmentLineItemId: FLI1, quantity: 1, sku: "SKU-111" },
+      { productsorderId: 2, fulfillmentLineItemId: FLI2, quantity: 1, sku: "SKU-222" },
     ]);
-    // No correos_label and no amphora_create planned for this shipment yet: nothing to book, no SKU read.
+    // No correos_label and no amphora_create planned for this shipment yet:
+    // nothing to book — but the SKUs are frozen for every lane (F4-4a [F5]).
     expect(req.booking).toBeNull();
-    expect(shopify.skus).not.toHaveBeenCalled();
+    expect(shopify.skus).toHaveBeenCalledTimes(1);
   });
 
   it("prepare: a SELF return declares no fee; a paid line Shopify no longer has is a PERMANENT refusal (FatalError) before any claim", async () => {
@@ -318,6 +321,18 @@ describe("shopify_return", () => {
       { id: 3, confirmed: null, return_id: null, return_line_item_id: null, transaction_id: null, action: null, new_variant_id: null, credit: null },
     ]);
     expect((await q(`SELECT state FROM return_submissions WHERE id = $1`, [OTHER_SUB]))[0].state).toBe("processing");
+    // F4-4a: the parcel's membership lands in the SAME transaction — each line
+    // with its return line item and frozen SKU, owned by this submission —
+    // and the link learns the Shopify return.
+    expect(await q(`SELECT pl.productsorder_id, pl.submission_id, pl.shopify_return_line_item_id, pl.sku, pl.quantity, pl.source
+                      FROM parcel_lines pl JOIN return_shipments sh ON sh.registration_id = pl.registration_id
+                     WHERE sh.id = $1 ORDER BY 1`, [SHIP])).toEqual([
+      { productsorder_id: 1, submission_id: SUB, shopify_return_line_item_id: "gid://shopify/ReturnLineItem/A", sku: "SKU-111", quantity: 1, source: "checked_request" },
+      { productsorder_id: 2, submission_id: SUB, shopify_return_line_item_id: "gid://shopify/ReturnLineItem/B", sku: "SKU-222", quantity: 1, source: "checked_request" },
+    ]);
+    expect(await q(`SELECT k.shopify_return_id, k.decided_by FROM registration_links k
+                      JOIN return_shipments sh ON sh.registration_id = k.registration_id AND sh.submission_id = k.submission_id
+                     WHERE sh.id = $1`, [SHIP])).toEqual([{ shopify_return_id: "gid://shopify/Return/9", decided_by: "lifecycle" }]);
   });
 
   it("onConfirmed writes nothing when the guard does not hold", async () => {
@@ -327,6 +342,8 @@ describe("shopify_return", () => {
     expect((await q(`SELECT state FROM return_submissions WHERE id = $1`, [SUB]))[0].state).toBe("processing");
     expect((await q(`SELECT return_line_item_id FROM submission_lines WHERE productsorder_id = 1`))[0].return_line_item_id).toBeNull();
     expect((await q(`SELECT confirmed FROM productsorder WHERE id = 1`))[0].confirmed).toBeNull();
+    expect(await q(`SELECT * FROM parcel_lines`)).toEqual([]);
+    expect(await q(`SELECT shopify_return_id FROM registration_links WHERE shopify_return_id IS NOT NULL`)).toEqual([]);
   });
 
   it("adopt reads the return by id and refuses one on another order", async () => {
@@ -494,6 +511,8 @@ describe("T9.5 (F4/F5, R1-5/6/7): check once, freeze what was checked, accept on
   beforeEach(() => {
     shopify.total.mockResolvedValue({ id: 100, total_price_set: { shop_money: { amount: "80", currency_code: "EUR" }, presentment_money: { amount: "80", currency_code: "EUR" } } });
     refundable.fn.mockResolvedValue(new Map([[FLI1, 2], [FLI2, 1]]));
+    // F4-4a [F5]: every lane resolves and freezes its SKUs.
+    shopify.skus.mockImplementation(async (ids: string[]) => Object.fromEntries(ids.map((id) => [id, `SKU-${id}`])));
   });
 
   it("(b) one line with refundable quantity 0: no returnCreate, the submission failed, the alert names the row", async () => {
@@ -605,7 +624,7 @@ describe("T9.6 (F6): parcel contents and exchange from THIS submission's lines",
     await q(`UPDATE submission_lines SET action = 'DEVOLUCIÓN', new_variant_id = NULL, new_variant_title = NULL WHERE submission_id = $1`, [SUB]);
     // The order's row carries the other submission's exchange.
     await q(`UPDATE productsorder SET action = 'CAMBIO', new_variant_title = 'L' WHERE id = 1`);
-    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, created_at) VALUES ('100', 'PQ1', 'JVBERi0x', $1, now())`, [SHIP]);
+    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, registration_id, created_at) VALUES ('100', 'PQ1', 'JVBERi0x', $1, (SELECT registration_id FROM return_shipments WHERE id = $1), now())`, [SHIP]);
     const req = await notifyEffect(scope, SHIP, "label").prepare();
     expect((req.vars as any).exchange).toBeNull();
   });
@@ -653,7 +672,7 @@ describe("correos_label", () => {
     expect(await q(`SELECT order_id, tracking_number, pdf_base64, shipment_id FROM return_labels`)).toEqual([
       { order_id: "100", tracking_number: "PQ123ES", pdf_base64: "JVBERi0x", shipment_id: SHIP },
     ]);
-    expect(await q(`SELECT id, locator, carrier, carrier_url FROM return_shipments ORDER BY id`)).toEqual([
+    expect(await q(`SELECT sh.id, r.locator, r.carrier, r.carrier_url FROM parcel_registrations r JOIN return_shipments sh ON sh.registration_id = r.id ORDER BY sh.id`)).toEqual([
       { id: SHIP, locator: "PQ123ES", carrier: "CORREOS", carrier_url: "https://www.correos.es/es/es/herramientas/localizador/envios/detalle?tracking-number=PQ123ES" },
       { id: OTHER_SHIP, locator: null, carrier: null, carrier_url: null },
     ]);
@@ -684,7 +703,7 @@ describe("correos_label", () => {
     await env.transact(correosLabelEffect(scope, SHIP).onConfirmed!({ externalId: "PQ1", evidence: null, payload: { pdfBase64: "X" } }, NEVER, CORREOS_REQ));
     await env.transact(correosLabelEffect(scope, OTHER_SHIP).onConfirmed!({ externalId: "PQ2", evidence: null, payload: { pdfBase64: "X" } }, sql`true`, CORREOS_REQ));
     expect(await q(`SELECT * FROM return_labels`)).toEqual([]);
-    expect(await q(`SELECT locator FROM return_shipments WHERE locator IS NOT NULL`)).toEqual([]);
+    expect(await q(`SELECT locator FROM parcel_registrations WHERE locator IS NOT NULL`)).toEqual([]);
     expect(await q(`SELECT dedupe_key FROM ops_alerts`)).toEqual([]);
   });
 });
@@ -758,7 +777,7 @@ describe("amphora_create", () => {
     ]);
     expect(await run("amphora_create", "", amphoraCreateEffect(scope, SHIP))).toMatchObject({ status: "confirmed", externalId: "RET 7" });
     expect(amphora.byName).toHaveBeenCalledWith("#100");
-    expect(await q(`SELECT id, amphora_return_id, amphora_external_id, locator, carrier, carrier_url FROM return_shipments ORDER BY id`)).toEqual([
+    expect(await q(`SELECT sh.id, r.amphora_return_id, r.amphora_external_id, r.locator, r.carrier, r.carrier_url FROM parcel_registrations r JOIN return_shipments sh ON sh.registration_id = r.id ORDER BY sh.id`)).toEqual([
       { id: SHIP, amphora_return_id: "RET 7", amphora_external_id: SUB, locator: "JD1", carrier: "DHL", carrier_url: "https://dhl/JD1" },
       { id: OTHER_SHIP, amphora_return_id: null, amphora_external_id: null, locator: null, carrier: null, carrier_url: null },
     ]);
@@ -784,7 +803,7 @@ describe("amphora_create", () => {
     expect(amphora.byIds).toHaveBeenCalledWith(["RET 7"]);
     expect(await effect("amphora_create")).toMatchObject({ state: "resolved", resolution: "confirmed", external_id: "RET 7" });
     expect((await effect("amphora_create")).applied_at).not.toBeNull();
-    expect((await q(`SELECT amphora_return_id FROM return_shipments WHERE id = $1`, [SHIP]))[0].amphora_return_id).toBe("RET 7");
+    expect((await q(`SELECT r.amphora_return_id FROM parcel_registrations r JOIN return_shipments sh ON sh.registration_id = r.id WHERE sh.id = $1`, [SHIP]))[0].amphora_return_id).toBe("RET 7");
     expect((await q(`SELECT dedupe_key FROM ops_alerts`)).map((r: any) => r.dedupe_key)).not.toContainEqual(expect.stringMatching(/^effect-unknown:/));
   });
 
@@ -818,9 +837,9 @@ describe("amphora_create", () => {
     await seed("CORREOS");
     const evidence = { carrier: "UPS", carrier_number: "1Z", carrier_url: "u", status: "PENDING" };
     await env.transact(amphoraCreateEffect(scope, SHIP).onConfirmed!({ externalId: "RET 2", evidence }, NEVER, AMPHORA_REQ));
-    expect((await q(`SELECT amphora_return_id FROM return_shipments WHERE id = $1`, [SHIP]))[0].amphora_return_id).toBeNull();
+    expect((await q(`SELECT r.amphora_return_id FROM parcel_registrations r JOIN return_shipments sh ON sh.registration_id = r.id WHERE sh.id = $1`, [SHIP]))[0].amphora_return_id).toBeNull();
     await env.transact(amphoraCreateEffect(scope, SHIP).onConfirmed!({ externalId: "RET 2", evidence }, sql`true`, AMPHORA_REQ));
-    expect((await q(`SELECT amphora_return_id, locator, carrier FROM return_shipments WHERE id = $1`, [SHIP]))[0])
+    expect((await q(`SELECT r.amphora_return_id, r.locator, r.carrier FROM parcel_registrations r JOIN return_shipments sh ON sh.registration_id = r.id WHERE sh.id = $1`, [SHIP]))[0])
       .toEqual({ amphora_return_id: "RET 2", locator: null, carrier: null });
   });
 });
@@ -835,17 +854,62 @@ describe("amphora_approve", () => {
 
   it("CORREOS: the shipment's Correos locator; SELF: the verified tracking attempt", async () => {
     await seed("CORREOS");
-    await q(`UPDATE return_shipments SET amphora_return_id = 'RET 3', locator = 'PQ1' WHERE id = $1`, [SHIP]);
-    expect(await amphoraApproveEffect(scope, SHIP, DOMESTIC_APPROVAL_KEY).prepare()).toEqual(correosRequest);
+    await q(`UPDATE parcel_registrations SET amphora_return_id = 'RET 3', locator = 'PQ1', carrier = 'CORREOS' WHERE id = (SELECT registration_id FROM return_shipments WHERE id = $1)`, [SHIP]);
+    const reg = async () => (await q(`SELECT registration_id FROM return_shipments WHERE id = $1`, [SHIP]))[0].registration_id;
+    expect(await amphoraApproveEffect(scope, SHIP, DOMESTIC_APPROVAL_KEY).prepare()).toEqual({ ...correosRequest, registrationId: await reg() });
     await env.reset();
     await seed("SELF");
-    await q(`UPDATE return_shipments SET amphora_return_id = 'RET 4' WHERE id = $1`, [SHIP]);
+    await q(`UPDATE parcel_registrations SET amphora_return_id = 'RET 4' WHERE id = (SELECT registration_id FROM return_shipments WHERE id = $1)`, [SHIP]);
     await q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state) VALUES ($1, $2, 'NX9', 'NACEX', 'https://nacex/NX9', 'submitted')`, [ATTEMPT, SHIP]);
     await expect(amphoraApproveEffect(scope, SHIP, ATTEMPT).prepare()).rejects.toSatisfy((e: unknown) => FatalError.is(e));
     await q(`UPDATE tracking_attempts SET state = 'verified', decided_by = 'ops', decided_at = now()`);
     expect(await amphoraApproveEffect(scope, SHIP, ATTEMPT).prepare()).toEqual({
-      returnId: "RET 4", carrierData: { carrier: "NACEX", carrier_number: "NX9", carrier_url: "https://nacex/NX9" },
+      returnId: "RET 4",
+      registrationId: await reg(),
+      trackingAttemptId: ATTEMPT,
+      carrierData: { carrier: "NACEX", carrier_number: "NX9", carrier_url: "https://nacex/NX9" },
     });
+  });
+
+  // F4-4a R3-5 / K6: the approval pins the PARCEL's carrier number write-once,
+  // so the claim (after the submission → shipment → registration locks)
+  // re-checks the parcel is live, unshared, and — for SELF — that the
+  // attempt is still the verified one of this parcel.
+  it("claim guard: withheld when the parcel is not live, is shared, or the SELF attempt is no longer verified", async () => {
+    await seed("SELF");
+    await q(`UPDATE parcel_registrations SET amphora_return_id = 'RET 4' WHERE id = (SELECT registration_id FROM return_shipments WHERE id = $1)`, [SHIP]);
+    await q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state, decided_by, decided_at)
+             VALUES ($1, $2, 'NX9', 'NACEX', 'https://nacex/NX9', 'verified', 'ops', now())`, [ATTEMPT, SHIP]);
+    amphora.approve.mockResolvedValue({ id: "RET 4", internal_status: "APROVED" });
+    const holds = async () => {
+      const g = approveClaimGuard(ATTEMPT);
+      const rows: any = await env.readQuery(sql`SELECT (${g.holds}) AS ok FROM return_shipments sh WHERE sh.id = ${SHIP}`);
+      return (rows.rows ?? rows)[0].ok;
+    };
+    expect(await holds()).toBe(true);
+    await q(`UPDATE tracking_attempts SET state = 'rejected'`);
+    expect(await holds()).toBe(false);
+    await q(`UPDATE tracking_attempts SET state = 'verified'`);
+    await q(`UPDATE parcel_registrations SET state = 'cancelled', cancelled_at = now()`);
+    expect(await holds()).toBe(false);
+  });
+
+  it("claim guard, end to end: a rejected SELF attempt is withheld at the claim — Amphora is never called", async () => {
+    await seed("SELF");
+    await q(`UPDATE parcel_registrations SET amphora_return_id = 'RET 4' WHERE id = (SELECT registration_id FROM return_shipments WHERE id = $1)`, [SHIP]);
+    await q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state, decided_by, decided_at)
+             VALUES ($1, $2, 'NX9', 'NACEX', 'https://nacex/NX9', 'verified', 'ops', now())`, [ATTEMPT, SHIP]);
+    const provider = amphoraApproveEffect(scope, SHIP, ATTEMPT);
+    const prepared = provider.prepare;
+    // The attempt is rejected between prepare and claim.
+    (provider as any).prepare = async () => {
+      const req = await prepared();
+      await q(`UPDATE tracking_attempts SET state = 'rejected'`);
+      return req;
+    };
+    const out = await run("amphora_approve", ATTEMPT, provider);
+    expect(out).toMatchObject({ status: "withheld" });
+    expect(amphora.approve).not.toHaveBeenCalled();
   });
 
   it("classifies every answer; a 422 is decided by reading the return back", async () => {
@@ -891,7 +955,7 @@ describe("notify", () => {
 
   it("label: the request names the label, never the PDF or the HTML; dispatch attaches it and stores the MessageID", async () => {
     await seed();
-    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, created_at) VALUES ('100', 'PQ1', 'JVBERi0x', $1, now())`, [SHIP]);
+    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, registration_id, created_at) VALUES ('100', 'PQ1', 'JVBERi0x', $1, (SELECT registration_id FROM return_shipments WHERE id = $1), now())`, [SHIP]);
     http.post.mockResolvedValueOnce({ status: 200, data: { ErrorCode: 0, MessageID: "msg-42" } });
     expect(await run("notify", "label", notifyEffect(scope, SHIP, "label"))).toMatchObject({ status: "confirmed", externalId: "msg-42" });
 

@@ -466,8 +466,8 @@ describe("(e) every way the body stops", () => {
     expect(await lifecycleCandidates(10)).toEqual([]);
 
     // Ops stores the label (re-downloaded from Correos for the SAME CodEnvio).
-    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, created_at)
-             VALUES ($1, 'PQ7700001', 'JVBERi0x', $2, now())`, [ORDER, shipmentId]);
+    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, registration_id, created_at)
+             VALUES ($1, 'PQ7700001', 'JVBERi0x', $2, (SELECT registration_id FROM return_shipments WHERE id = $2), now())`, [ORDER, shipmentId]);
     expect((await recoverLifecycles(mint, { deadline: Date.now() + 30_000 })).started).toEqual([
       { submission: sub.id, generation: generation + 1 },
     ]);
@@ -573,8 +573,8 @@ describe("(T9.7, F7) OUR refusal of a notify stops the run", () => {
   it("CORREOS with pre-registration, two labels on file: notify refused, the run stops — no Amphora call, amphora_approve never dispatched", async () => {
     const { sub, generation, shipmentId } = await lifecycle("CORREOS");
     // A label already on file for this shipment: Correos files a second one, so which to send is a human's call.
-    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, created_at)
-             VALUES ($1, 'PQ0000000', 'JVBERi0x', $2, now())`, [ORDER, shipmentId]);
+    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, registration_id, created_at)
+             VALUES ($1, 'PQ0000000', 'JVBERi0x', $2, (SELECT registration_id FROM return_shipments WHERE id = $2), now())`, [ORDER, shipmentId]);
 
     const run = await begin(sub.id, generation);
     expect(await run.returnValue).toEqual({ stopped: "notify refused" });

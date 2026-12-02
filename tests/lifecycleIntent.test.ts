@@ -171,6 +171,14 @@ describe("intent: accept = processing + one shipment + the lane's planned effect
 
     expect(await shipments(sub)).toHaveLength(1);
     expect(await allEffects()).toHaveLength(3);
+    // F4-4a: the intent records the parcel the shipment travels in — one
+    // lifecycle registration, linked by the lifecycle, of this order — once.
+    expect(await q(`SELECT r.order_id, r.origin, r.state, k.submission_id, k.decided_by, k.shopify_return_id
+                      FROM return_shipments sh
+                      JOIN parcel_registrations r ON r.id = sh.registration_id
+                      JOIN registration_links k ON k.registration_id = r.id AND k.submission_id = sh.submission_id`))
+      .toEqual([{ order_id: "100", origin: "lifecycle", state: "live", submission_id: sub.id, decided_by: "lifecycle", shopify_return_id: null }]);
+    expect(await q(`SELECT count(*)::int AS n FROM parcel_registrations`)).toEqual([{ n: 1 }]);
   });
 
   it("a free accept never takes a submission that owes Stripe, and inserts nothing for it", async () => {
@@ -260,6 +268,14 @@ describe("intent on the paid path (the Stripe webhook)", () => {
 
     expect(await shipments(sub)).toHaveLength(1);
     expect(await allEffects()).toHaveLength(3);
+    // F4-4a: the intent records the parcel the shipment travels in — one
+    // lifecycle registration, linked by the lifecycle, of this order — once.
+    expect(await q(`SELECT r.order_id, r.origin, r.state, k.submission_id, k.decided_by, k.shopify_return_id
+                      FROM return_shipments sh
+                      JOIN parcel_registrations r ON r.id = sh.registration_id
+                      JOIN registration_links k ON k.registration_id = r.id AND k.submission_id = sh.submission_id`))
+      .toEqual([{ order_id: "100", origin: "lifecycle", state: "live", submission_id: sub.id, decided_by: "lifecycle", shopify_return_id: null }]);
+    expect(await q(`SELECT count(*)::int AS n FROM parcel_registrations`)).toEqual([{ n: 1 }]);
   });
 
   it("a different session on a submission already taken is a mismatch, not a duplicate", async () => {

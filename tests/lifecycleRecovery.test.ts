@@ -47,6 +47,7 @@ import { lifecycleCandidates, recoverLifecycles } from "@/lib/lifecycle/recovery
 import { wakeLifecycle } from "@/lib/lifecycle/run";
 import { applyResolutions, runPlanned } from "@/lib/lifecycle/steps";
 import { resolveEffect } from "@/lib/lifecycle/resolveEffect";
+import { insertShipment } from "./support/parcelShipment";
 
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
 const mint = (orderId: string) => systemTarget(orderId, "lifecycle-recovery");
@@ -69,7 +70,7 @@ async function seed(t: Seed, method: LaneMethod, opts: { ago?: string; runId?: s
              stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, lifecycle_generation, workflow_run_id)
            VALUES ($1, $2, 'processing', 'credit', $3, 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now() - $4::interval, 1, $5)`,
     [t.sub, t.order, method, opts.ago ?? "1 hour", opts.runId === undefined ? null : opts.runId]);
-  await q(`INSERT INTO return_shipments (id, submission_id, order_id, method) VALUES ($1, $2, $3, $4)`, [t.ship, t.sub, t.order, method]);
+  await insertShipment(q, { id: t.ship, submissionId: t.sub, orderId: t.order, method });
   for (const [i, e] of plannedEffects(method, { domesticPreregister: false }).entries()) {
     await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key, seq) VALUES ($1, $2, $3, $4)`, [t.ship, e.kind, e.commandKey, i + 1]);
   }
@@ -138,7 +139,7 @@ describe("lifecycle recovery: which submissions are unfinished", () => {
     await confirm(A, "correos_label");
     expect(await ids()).toEqual([]);
     expect(wf.start).not.toHaveBeenCalled();
-    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, created_at) VALUES ($1, 'PQ1', 'JVBERi0x', $2, now())`, [A.order, A.ship]);
+    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, registration_id, created_at) VALUES ($1, 'PQ1', 'JVBERi0x', $2, (SELECT registration_id FROM return_shipments WHERE id = $2), now())`, [A.order, A.ship]);
     expect(await ids()).toEqual([A.sub]);
   });
 
@@ -155,7 +156,7 @@ describe("lifecycle recovery: which submissions are unfinished", () => {
     expect(await runPlanned(job, input, A.ship, { kind: "correos_label", commandKey: "" })).toMatchObject({ status: "confirmed", externalId: "PQ9ES" });
     const [first] = await q(`SELECT applied_at FROM shipment_effects WHERE id = $1`, [id]);
     expect(first.applied_at).not.toBeNull();
-    expect((await q(`SELECT locator, carrier FROM return_shipments WHERE id = $1`, [A.ship]))[0]).toEqual({ locator: "PQ9ES", carrier: "CORREOS" });
+    expect((await q(`SELECT r.locator, r.carrier FROM parcel_registrations r JOIN return_shipments sh ON sh.registration_id = r.id WHERE sh.id = $1`, [A.ship]))[0]).toEqual({ locator: "PQ9ES", carrier: "CORREOS" });
     await runPlanned(job, input, A.ship, { kind: "correos_label", commandKey: "" });
     expect((await q(`SELECT applied_at FROM shipment_effects WHERE id = $1`, [id]))[0].applied_at).toEqual(first.applied_at);
     // Applied, and now the label really is missing: waiting for a human, not restarted.

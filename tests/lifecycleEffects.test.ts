@@ -6,6 +6,7 @@ import { ServiceNotConfigured } from "@/lib/server/serviceEnv";
 import { ensureEffect, loadEffect, runEffect } from "@/lib/lifecycle/effects";
 import { resolveEffect } from "@/lib/lifecycle/resolveEffect";
 import { systemTarget } from "@/lib/server/identity";
+import { insertShipment } from "./support/parcelShipment";
 
 // The effect engine (lib/lifecycle/effects.ts) against the REAL 0017 SQL on
 // PGlite: the claim is the only thing that lets a provider be called, and a
@@ -36,7 +37,7 @@ async function seed(state = "processing", generation = 1) {
      stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, accepted_at, lifecycle_generation)
      VALUES ('${SUB}', '100', '${state}', 'refund', 'CORREOS', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, now(),
              ${state === "accepted" ? "now()" : "NULL"}, ${generation})`);
-  await q(`INSERT INTO return_shipments (id, submission_id, order_id, method) VALUES ('${SHIP}', '${SUB}', '100', 'CORREOS')`);
+  await insertShipment(q, { id: SHIP, submissionId: SUB, orderId: "100", method: "CORREOS" });
   await ensureEffect(scope, ref);
 }
 
@@ -92,12 +93,12 @@ describe("runEffect", () => {
     const s = spec(async () => ({ kind: "confirmed", externalId: "NEVER", evidence: null }), {
       reconcile: async () => ({ kind: "confirmed", externalId: "RET 42", evidence: { found: true } }),
       onConfirmed: (o: any, guard: any) => [
-        sql`UPDATE return_shipments SET amphora_return_id = ${o.externalId} WHERE id = ${SHIP} AND ${guard}`,
+        sql`UPDATE parcel_registrations r SET amphora_return_id = ${o.externalId} FROM return_shipments sh WHERE sh.registration_id = r.id AND sh.id = ${SHIP} AND ${guard}`,
       ],
     });
     expect(await runEffect(s)).toMatchObject({ status: "confirmed", externalId: "RET 42" });
     expect(s.dispatch).not.toHaveBeenCalled();
-    expect((await q(`SELECT amphora_return_id FROM return_shipments`))[0].amphora_return_id).toBe("RET 42");
+    expect((await q(`SELECT amphora_return_id FROM parcel_registrations`))[0].amphora_return_id).toBe("RET 42");
   });
 
   it("a provider answer that may have happened is unknown, never retried", async () => {
@@ -125,11 +126,11 @@ describe("runEffect", () => {
     await seed();
     const s = spec(async () => ({ kind: "confirmed", externalId: "PQ1ES", evidence: { code: 0 }, payload: { pdf: "JVBERi0" } }), {
       onConfirmed: (o: any, guard: any) => [
-        sql`UPDATE return_shipments SET locator = ${o.payload.pdf} WHERE id = ${SHIP} AND ${guard}`,
+        sql`UPDATE return_shipments SET last_tracking_locator = ${o.payload.pdf} WHERE id = ${SHIP} AND ${guard}`,
       ],
     });
     await runEffect(s);
-    expect((await q(`SELECT locator FROM return_shipments`))[0].locator).toBe("JVBERi0");
+    expect((await q(`SELECT last_tracking_locator FROM return_shipments`))[0].last_tracking_locator).toBe("JVBERi0");
     expect((await effectRow()).evidence).toEqual({ code: 0 });
   });
 
@@ -192,12 +193,12 @@ describe("runEffect", () => {
       },
       {
         onConfirmed: (o: any, guard: any) => [
-          sql`UPDATE return_shipments SET locator = ${o.externalId} WHERE id = ${SHIP} AND ${guard}`,
+          sql`UPDATE return_shipments SET last_tracking_locator = ${o.externalId} WHERE id = ${SHIP} AND ${guard}`,
         ],
       }
     );
     expect(await runEffect(s)).toMatchObject({ status: "rejected" });
-    expect((await q(`SELECT locator FROM return_shipments`))[0].locator).toBeNull();
+    expect((await q(`SELECT last_tracking_locator FROM return_shipments`))[0].last_tracking_locator).toBeNull();
   });
 
   it("an effect of another submission's shipment is invisible", async () => {
@@ -248,13 +249,13 @@ describe("resolveEffect (an operator decides an unknown effect)", () => {
     const s = spec(async () => ({ kind: "confirmed", externalId: "NEVER", evidence: null }), {
       adopt,
       onConfirmed: (o: any, guard: any) => [
-        sql`UPDATE return_shipments SET locator = ${o.externalId} WHERE id = ${SHIP} AND ${guard}`,
+        sql`UPDATE return_shipments SET last_tracking_locator = ${o.externalId} WHERE id = ${SHIP} AND ${guard}`,
       ],
     });
     expect(await runEffect(s)).toMatchObject({ status: "confirmed", externalId: "PQ9ES" });
     expect(s.dispatch).not.toHaveBeenCalled();
     expect(adopt).toHaveBeenCalledWith("PQ9ES", expect.anything());
-    expect((await q(`SELECT locator FROM return_shipments`))[0].locator).toBe("PQ9ES");
+    expect((await q(`SELECT last_tracking_locator FROM return_shipments`))[0].last_tracking_locator).toBe("PQ9ES");
   });
 
   it("rejected: final, the run gets a rejection", async () => {
@@ -345,13 +346,13 @@ describe("send fence (T7 §1a)", () => {
         expect((await effectRow()).state).toBe("unknown");
         return { kind: "confirmed", externalId: "PQ7ES", evidence: { late: true } };
       },
-      { onConfirmed: (o: any, guard: any) => [sql`UPDATE return_shipments SET locator = ${o.externalId} WHERE id = ${SHIP} AND ${guard}`] }
+      { onConfirmed: (o: any, guard: any) => [sql`UPDATE return_shipments SET last_tracking_locator = ${o.externalId} WHERE id = ${SHIP} AND ${guard}`] }
     );
     expect(await runEffect(late)).toMatchObject({ status: "confirmed", externalId: "PQ7ES" });
     const row = await effectRow();
     expect(row).toMatchObject({ state: "confirmed", external_id: "PQ7ES" });
     expect(row.applied_at).not.toBeNull();
-    expect((await q(`SELECT locator FROM return_shipments`))[0].locator).toBe("PQ7ES");
+    expect((await q(`SELECT last_tracking_locator FROM return_shipments`))[0].last_tracking_locator).toBe("PQ7ES");
   });
 
   it("a slow claimant's rejection also clears `unknown`", async () => {
@@ -373,11 +374,11 @@ describe("send fence (T7 §1a)", () => {
         await resolveEffect(job, id, { verb: "rejected", by: "santi", evidence: "nothing at Correos" }, { write: true });
         return { kind: "confirmed", externalId: "LATE", evidence: null };
       },
-      { onConfirmed: (o: any, guard: any) => [sql`UPDATE return_shipments SET locator = ${o.externalId} WHERE id = ${SHIP} AND ${guard}`] }
+      { onConfirmed: (o: any, guard: any) => [sql`UPDATE return_shipments SET last_tracking_locator = ${o.externalId} WHERE id = ${SHIP} AND ${guard}`] }
     );
     expect(await runEffect(late)).toMatchObject({ status: "rejected", state: "resolved" });
     expect(await effectRow()).toMatchObject({ state: "resolved", resolution: "rejected", external_id: null, applied_at: null });
-    expect((await q(`SELECT locator FROM return_shipments`))[0].locator).toBeNull();
+    expect((await q(`SELECT last_tracking_locator FROM return_shipments`))[0].last_tracking_locator).toBeNull();
   });
 });
 
@@ -555,7 +556,7 @@ describe("applied_at (T7 §1c, N3)", () => {
   it("an operator's confirmation is applied once by the next run, with its domain writes, keeping the audit", async () => {
     await operatorConfirmed();
     const adopt = vi.fn(async (externalId: string) => ({ externalId, evidence: { read: true } }));
-    const writes = vi.fn((o: any, guard: any) => [sql`UPDATE return_shipments SET locator = ${o.externalId} WHERE id = ${SHIP} AND ${guard}`]);
+    const writes = vi.fn((o: any, guard: any) => [sql`UPDATE return_shipments SET last_tracking_locator = ${o.externalId} WHERE id = ${SHIP} AND ${guard}`]);
     const s = spec(async () => ({ kind: "confirmed", externalId: "NEVER", evidence: null }), { adopt, onConfirmed: writes });
     expect(await runEffect(s)).toMatchObject({ status: "confirmed", externalId: "PQ9ES" });
     expect(await runEffect(s)).toMatchObject({ status: "confirmed", externalId: "PQ9ES" });
@@ -564,7 +565,7 @@ describe("applied_at (T7 §1c, N3)", () => {
     const row = await effectRow();
     expect(row.applied_at).not.toBeNull();
     expect(row.evidence.operator).toMatchObject({ decision: "confirmed", by: "santi" });
-    expect((await q(`SELECT locator FROM return_shipments`))[0].locator).toBe("PQ9ES");
+    expect((await q(`SELECT last_tracking_locator FROM return_shipments`))[0].last_tracking_locator).toBe("PQ9ES");
     expect(s.dispatch).not.toHaveBeenCalled();
   });
 

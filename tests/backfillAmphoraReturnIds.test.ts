@@ -59,7 +59,7 @@ const ret = (id: string, orderId: string, status = "PENDING", externalId: string
   internal_status: status,
   name: `#${orderId}`,
 });
-const shipments = () => q(`SELECT submission_id, order_id, method, amphora_return_id, amphora_external_id FROM return_shipments ORDER BY submission_id`);
+const shipments = () => q(`SELECT submission_id, order_id, method FROM return_shipments ORDER BY submission_id`);
 
 beforeAll(async () => {
   await env.ready;
@@ -70,30 +70,31 @@ beforeEach(async () => {
 });
 
 describe("backfill-amphora-return-ids", () => {
-  it("one live record, confirmed by id: writes the shipment row from the submission's own data; the cancel then finds it", async () => {
+  it("one live record, confirmed by id: SUGGESTS it and writes nothing (F4-4a S1: a parcel is a human decision)", async () => {
     await legacy(1, "100", "SELF");
     amphora.byName = amphora.byId = [ret("RET 1", "100")];
 
     const dry = await backfillAmphoraReturnIds(mint, { write: false });
     expect(dry.outcomes).toEqual([expect.objectContaining({ kind: "would-write", returnId: "RET 1" })]);
     expect(await shipments()).toEqual([]);
+    expect(amphora.nameCalls).toEqual([["#100"]]);
+    expect(amphora.idCalls).toEqual([["RET 1"]]);
+    // Nothing is stored, so a cancellation still refuses it until ops decides.
+    expect((await storedAmphoraReturns(vid("100"), [sub(1)])).get(sub(1))).toMatchObject({ kind: "missing" });
+  });
 
-    const out = await backfillAmphoraReturnIds(mint, { write: true });
-    expect(out.outcomes).toEqual([expect.objectContaining({ kind: "written", returnId: "RET 1" })]);
-    expect(await shipments()).toEqual([
-      { submission_id: sub(1), order_id: "100", method: "SELF", amphora_return_id: "RET 1", amphora_external_id: null },
-    ]);
-    expect(amphora.nameCalls).toEqual([["#100"], ["#100"]]);
-    expect(amphora.idCalls).toEqual([["RET 1"], ["RET 1"]]);
-    // What G1 is for: the cancellation now acts on the stored id.
-    expect((await storedAmphoraReturns(vid("100"), [sub(1)])).get(sub(1))).toEqual({ kind: "stored", returnId: "RET 1" });
+  it("--write is refused: no legacy parcel is recorded without a decision", async () => {
+    await legacy(1, "100", "SELF");
+    amphora.byName = amphora.byId = [ret("RET 1", "100")];
+    await expect(backfillAmphoraReturnIds(mint, { write: true })).rejects.toThrow(/registration-ops sheet → decide/);
+    expect(await shipments()).toEqual([]);
   });
 
   it("zero live records (none, or only finished ones): writes nothing, lists it for ops", async () => {
     await legacy(1, "100", "CORREOS");
     await legacy(2, "200");
     amphora.byName = amphora.byId = [ret("SHP 200", "200", "FINISHED")];
-    const out = await backfillAmphoraReturnIds(mint, { write: true });
+    const out = await backfillAmphoraReturnIds(mint, { write: false });
     expect(out.outcomes.map((o) => o.kind)).toEqual(["ops", "ops"]);
     expect(out.outcomes.map((o) => (o as any).why)).toEqual([
       "Amphora has no live return of ours for this order",
@@ -105,18 +106,16 @@ describe("backfill-amphora-return-ids", () => {
   it("H1 (i): our RET plus Amphora's SHP shadow (external_id null): the shadow is not ours — RET is written", async () => {
     await legacy(1, "100");
     amphora.byName = amphora.byId = [ret("RET 1", "100", "APROVED"), ret("SHP 100", "100", "PENDING", null)];
-    const out = await backfillAmphoraReturnIds(mint, { write: true });
-    expect(out.outcomes).toEqual([expect.objectContaining({ kind: "written", returnId: "RET 1" })]);
+    const out = await backfillAmphoraReturnIds(mint, { write: false });
+    expect(out.outcomes).toEqual([expect.objectContaining({ kind: "would-write", returnId: "RET 1" })]);
     expect(amphora.idCalls).toEqual([["RET 1"]]); // the shadow is not even confirmed
-    expect(await shipments()).toEqual([
-      { submission_id: sub(1), order_id: "100", method: "AMPHORA", amphora_return_id: "RET 1", amphora_external_id: null },
-    ]);
+    expect(await shipments()).toEqual([]);
   });
 
   it("H1 (ii): two live records carrying our external_id: writes nothing, lists both for ops", async () => {
     await legacy(1, "100");
     amphora.byName = amphora.byId = [ret("RET 1", "100", "APROVED"), ret("RET 2", "100", "PENDING"), ret("SHP 100", "100", "PENDING", null)];
-    const out = await backfillAmphoraReturnIds(mint, { write: true });
+    const out = await backfillAmphoraReturnIds(mint, { write: false });
     expect(out.outcomes).toEqual([
       expect.objectContaining({ kind: "ops", why: "Amphora has 2 live returns of ours for this order", returnIds: [
         "RET 1 (APROVED, external_id 100)",
@@ -129,7 +128,7 @@ describe("backfill-amphora-return-ids", () => {
   it("only a shadow (external_id null) for the order: not ours — zero, for ops", async () => {
     await legacy(1, "100");
     amphora.byName = amphora.byId = [ret("SHP 100", "100", "PENDING", null)];
-    const out = await backfillAmphoraReturnIds(mint, { write: true });
+    const out = await backfillAmphoraReturnIds(mint, { write: false });
     expect(out.outcomes).toEqual([expect.objectContaining({ kind: "ops", why: "Amphora has no live return of ours for this order" })]);
     expect(await shipments()).toEqual([]);
   });
@@ -138,7 +137,7 @@ describe("backfill-amphora-return-ids", () => {
     await legacy(1, "100");
     amphora.byName = [ret("RET 1", "100", "PENDING")];
     amphora.byId = []; // cancelled: gone from the API
-    const out = await backfillAmphoraReturnIds(mint, { write: true });
+    const out = await backfillAmphoraReturnIds(mint, { write: false });
     expect(out.outcomes).toEqual([
       expect.objectContaining({ kind: "ops", why: "the order-name view showed RET 1 (PENDING), the by-id read confirms none live" }),
     ]);
@@ -146,22 +145,8 @@ describe("backfill-amphora-return-ids", () => {
 
     // And finished by id although the name view still says PENDING: not live either.
     amphora.byId = [ret("RET 1", "100", "FINISHED")];
-    expect((await backfillAmphoraReturnIds(mint, { write: true })).outcomes.map((o) => o.kind)).toEqual(["ops"]);
+    expect((await backfillAmphoraReturnIds(mint, { write: false })).outcomes.map((o) => o.kind)).toEqual(["ops"]);
     expect(await shipments()).toEqual([]);
-  });
-
-  it("rerun: a no-op — the written submission has left the scope, nothing is read or written again", async () => {
-    await legacy(1, "100");
-    amphora.byName = amphora.byId = [ret("RET 1", "100")];
-    await backfillAmphoraReturnIds(mint, { write: true });
-    const before = await shipments();
-    amphora.nameCalls = [];
-    amphora.idCalls = [];
-
-    const again = await backfillAmphoraReturnIds(mint, { write: true });
-    expect(again).toEqual({ candidates: 0, outcomes: [] });
-    expect(amphora.nameCalls).toEqual([]);
-    expect(await shipments()).toEqual(before);
   });
 
   it("scope: only accepted, unsettled, shipment-less submissions; a lane no shipment can carry goes to ops", async () => {
@@ -173,7 +158,7 @@ describe("backfill-amphora-return-ids", () => {
     await q(`INSERT INTO settlement_operations (id, submission_id, kind, scope_key, request)
              VALUES (gen_random_uuid(), $1, 'process_refund', $2, '{}'::jsonb)`, [sub(4), `money:${sub(4)}:1`]);
     amphora.byName = amphora.byId = [ret("RET 1", "100"), ret("RET 2", "200"), ret("RET 4", "400")];
-    const out = await backfillAmphoraReturnIds(mint, { write: true });
+    const out = await backfillAmphoraReturnIds(mint, { write: false });
     expect(out.candidates).toBe(1);
     expect(out.outcomes).toEqual([
       expect.objectContaining({ kind: "ops", why: 'its lane "LEGACY" is not one a shipment can carry (CORREOS, AMPHORA, SELF)' }),
@@ -181,11 +166,4 @@ describe("backfill-amphora-return-ids", () => {
     expect(await shipments()).toEqual([]);
   });
 
-  it("a backfilled shipment is never picked up by lifecycle recovery (no processing_at, no effects)", async () => {
-    await legacy(1, "100", "SELF");
-    amphora.byName = amphora.byId = [ret("RET 1", "100")];
-    await backfillAmphoraReturnIds(mint, { write: true });
-    const { lifecycleCandidates } = await import("@/lib/lifecycle/recovery");
-    expect(await lifecycleCandidates(50)).toEqual([]);
-  });
 });

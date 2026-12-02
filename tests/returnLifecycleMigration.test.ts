@@ -7,7 +7,9 @@ import { HOLDS_LINES, SUBMISSION_STATES } from "@/lib/submissionStates";
 // not only the code's — ownership, the effect dispatch fence, one open tracking
 // attempt, one productsorder row per Shopify line item.
 
-const env = settlementDatabase();
+// 0017 as it shipped: 0018 moves the physical columns (and their checks) to
+// parcel_registrations, which tests/parcelRegistrationsMigration.test.ts covers.
+const env = settlementDatabase({ through: "0017" });
 const q = async (sql: string, params: any[] = []) => (await env.pg.query<any>(sql, params)).rows;
 
 const SUB = "11111111-1111-4111-8111-111111111111";

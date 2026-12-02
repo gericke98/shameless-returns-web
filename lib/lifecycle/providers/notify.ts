@@ -103,7 +103,8 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, template
         // A shipment has ONE Correos label (correos_label never re-books).
         const labels = rowsOf(
           await readQuery(sql`
-            SELECT l.id FROM return_labels l JOIN return_shipments sh ON sh.id = l.shipment_id
+            SELECT l.id FROM return_labels l
+              JOIN return_shipments sh ON sh.id = l.shipment_id AND sh.registration_id = l.registration_id
              WHERE ${shipmentScope} AND l.order_id = ${orderId}`)
         );
         if (labels.length === 0) {
@@ -115,7 +116,11 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, template
         vars = { template, name: parseShippingName(order.shippingName).name, exchange };
       } else if (template === "collection") {
         const [shipment] = rowsOf(
-          await readQuery(sql`SELECT sh.locator, sh.carrier_url FROM return_shipments sh WHERE ${shipmentScope}`)
+          // F4-4a: the carrier data is the parcel's (its registration).
+          await readQuery(sql`
+            SELECT r.locator, r.carrier_url FROM return_shipments sh
+              JOIN parcel_registrations r ON r.id = sh.registration_id AND r.order_id = sh.order_id
+             WHERE ${shipmentScope}`)
         );
         if (!shipment) throw new FatalError(`shipment ${shipmentId} is not submission ${submissionId}'s`);
         vars = {
@@ -140,7 +145,8 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, template
         try {
           rows = rowsOf(
             await readQuery(sql`
-              SELECT l.pdf_base64 FROM return_labels l JOIN return_shipments sh ON sh.id = l.shipment_id
+              SELECT l.pdf_base64 FROM return_labels l
+                JOIN return_shipments sh ON sh.id = l.shipment_id AND sh.registration_id = l.registration_id
                WHERE l.id = ${request.labelId ?? -1} AND l.order_id = ${orderId} AND ${shipmentScope}`)
           );
         } catch (error) {

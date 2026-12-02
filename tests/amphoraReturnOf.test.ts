@@ -18,7 +18,15 @@ vi.mock("@/db/drizzle", async () =>
 );
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
 
-import { shipmentOfAmphoraReturn, storedAmphoraReturns } from "@/lib/server/amphoraReturnOf";
+import {
+  registrationOfAmphoraReturn,
+  shipmentOfAmphoraReturn,
+  soleLiveMemberOfLiveParcel,
+  storedAmphoraReturns,
+} from "@/lib/server/amphoraReturnOf";
+import { claimForCancellation } from "@/lib/server/submissionScope";
+import { vsub } from "./support/verified";
+import { insertShipment } from "./support/parcelShipment";
 
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
 const ORDER = "100";
@@ -39,8 +47,7 @@ async function submission(n: number, orderId = ORDER) {
 }
 /** A shipment of `method` whose amphora_create is in `state` (or not planned), storing `returnId` (or not). */
 async function shipment(n: number, method: string, create: string | null, returnId: string | null = null, resolution: string | null = null) {
-  await q(`INSERT INTO return_shipments (id, submission_id, order_id, method, amphora_return_id) VALUES ($1, $2, $3, $4, $5)`,
-    [ship(n), sub(n), ORDER, method, returnId]);
+  await insertShipment(q, { id: ship(n), submissionId: sub(n), orderId: ORDER, method, amphoraReturnId: returnId });
   if (create === null) return;
   await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key, seq) VALUES ($1, 'amphora_create', '', 2)`, [ship(n)]);
   if (create === "undispatched") return;
@@ -115,5 +122,49 @@ describe("shipmentOfAmphoraReturn (gap b: the webhook's only way in)", () => {
     expect(await shipmentOfAmphoraReturn(`SHP ${ORDER}`)).toEqual({ submissionId: sub(2), orderId: ORDER });
     expect(await shipmentOfAmphoraReturn("RET 1")).toBeNull();
     expect(await shipmentOfAmphoraReturn("")).toBeNull();
+  });
+});
+
+// F4-4a: the Amphora record is the PARCEL's. A parcel shared by two
+// submissions (a legacy decision) names no single submission, is never
+// approved from outside the lifecycle, and is never part-cancelled.
+describe("a shared parcel (F4-4a K6/S3)", () => {
+  async function shared() {
+    await submission(1);
+    await shipment(1, "AMPHORA", "confirmed", "RET 77");
+    await submission(2);
+    const [{ registration_id }] = await q(`SELECT registration_id FROM return_shipments WHERE id = $1`, [ship(1)]);
+    await q(`INSERT INTO registration_links (registration_id, order_id, submission_id, decided_by) VALUES ($1, $2, $3, 'lifecycle')`,
+      [registration_id, ORDER, sub(2)]);
+    await q(`INSERT INTO return_shipments (id, submission_id, order_id, method, registration_id) VALUES ($1, $2, $3, 'AMPHORA', $4)`,
+      [ship(2), sub(2), ORDER, registration_id]);
+    return String(registration_id);
+  }
+
+  it("the webhook's lookup names the parcel and both members, and no single submission", async () => {
+    const reg = await shared();
+    expect(await registrationOfAmphoraReturn("RET 77")).toEqual({ registrationId: reg, orderId: ORDER, submissionIds: [sub(1), sub(2)] });
+    expect(await shipmentOfAmphoraReturn("RET 77")).toBeNull();
+  });
+
+  it("soleLiveMemberOfLiveParcel: true for a parcel of one, false when shared or cancelled", async () => {
+    await submission(3);
+    await shipment(3, "SELF", null, "RET 3");
+    expect(await soleLiveMemberOfLiveParcel(vid(ORDER), sub(3))).toBe(true);
+    await q(`UPDATE parcel_registrations SET state = 'cancelled', cancelled_at = now()
+              WHERE id = (SELECT registration_id FROM return_shipments WHERE id = $1)`, [ship(3)]);
+    expect(await soleLiveMemberOfLiveParcel(vid(ORDER), sub(3))).toBe(false);
+    await shared();
+    expect(await soleLiveMemberOfLiveParcel(vid(ORDER), sub(1))).toBe(false);
+  });
+
+  it("a customer cannot cancel part of a shared parcel: shared-parcel, nothing held", async () => {
+    await shared();
+    await q(`UPDATE return_submissions SET state = 'accepted', accepted_at = now() WHERE id IN ($1, $2)`, [sub(1), sub(2)]);
+    expect(await claimForCancellation(vsub(ORDER, sub(1)))).toBe("shared-parcel");
+    expect(await q(`SELECT holder FROM return_submissions WHERE id = $1`, [sub(1)])).toEqual([{ holder: null }]);
+    // Once the other member's shipment is cancelled, the parcel is this submission's alone.
+    await q(`UPDATE return_shipments SET cancelled_at = now() WHERE id = $1`, [ship(2)]);
+    expect(await claimForCancellation(vsub(ORDER, sub(1)))).toBe("claimed");
   });
 });

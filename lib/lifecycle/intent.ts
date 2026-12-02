@@ -49,15 +49,33 @@ export function lanePlanCte(opts: { domesticPreregister: boolean }): SQL {
 
 /**
  * The CTEs that follow an accept CTE named `acc` (which RETURNS the accepted
- * submission's `id`, `order_id`, `return_method`): `sh` inserts its one
- * shipment, `eff` inserts the lane's planned effects (undispatched; the
- * generation is written by the claim, lib/lifecycle/effects.ts). Both read
- * `acc`, so when the accept matched nothing, nothing is inserted.
+ * submission's `id`, `order_id`, `return_method`): `reg` inserts the parcel
+ * this submission will travel in (F4-4a: a lifecycle submission is always its
+ * own new parcel), `link` records the membership (`decided_by = 'lifecycle'`;
+ * its Shopify return id is written by the confirmation), `sh` inserts its one
+ * shipment naming that parcel, `eff` inserts the lane's planned effects
+ * (undispatched; the generation is written by the claim,
+ * lib/lifecycle/effects.ts). All read `acc`, so when the accept matched
+ * nothing, nothing is inserted. The ids are minted here so the four rows
+ * name each other explicitly.
  */
 export const shipmentAndEffects = sql`
+      ids AS (
+        SELECT acc.id AS submission_id, acc.order_id, acc.return_method, gen_random_uuid() AS registration_id FROM acc
+      ),
+      reg AS (
+        INSERT INTO parcel_registrations (id, order_id, origin)
+        SELECT ids.registration_id, ids.order_id, 'lifecycle' FROM ids
+        RETURNING id
+      ),
+      link AS (
+        INSERT INTO registration_links (registration_id, submission_id, order_id, decided_by)
+        SELECT ids.registration_id, ids.submission_id, ids.order_id, 'lifecycle' FROM ids
+        RETURNING 1
+      ),
       sh AS (
-        INSERT INTO return_shipments (submission_id, order_id, method)
-        SELECT acc.id, acc.order_id, acc.return_method FROM acc
+        INSERT INTO return_shipments (submission_id, order_id, method, registration_id)
+        SELECT ids.submission_id, ids.order_id, ids.return_method, ids.registration_id FROM ids
         RETURNING id, method
       ),
       eff AS (

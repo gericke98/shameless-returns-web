@@ -84,11 +84,14 @@ vi.mock("@/db/queries", () => ({
 const STORED_RET = "RET 179614317731942304";
 let storedReturn: any = { kind: "stored", returnId: STORED_RET };
 const storedReads: Array<{ orderId: string; ids: string[] }> = [];
+// F4-4a: the parcel guard read under the parcel lock (live, sole member).
+let parcelApprovable = true;
 vi.mock("@/lib/server/amphoraReturnOf", () => ({
   storedAmphoraReturns: async (orderId: string, ids: string[]) => {
     storedReads.push({ orderId, ids });
     return new Map(ids.map((id) => [id, storedReturn]));
   },
+  soleLiveMemberOfLiveParcel: async () => parcelApprovable,
 }));
 
 vi.mock("@/lib/server/amphora", async (importOriginal) => {
@@ -117,6 +120,7 @@ beforeEach(() => {
   approved.length = 0;
   storedReads.length = 0;
   storedReturn = { kind: "stored", returnId: STORED_RET };
+  parcelApprovable = true;
   written.length = 0;
   access = true;
   raceLoser = false;
@@ -128,6 +132,15 @@ beforeEach(() => {
   order.locator = null;
   order.carrier = null;
   order.returnMethod = "SELF";
+});
+
+describe("submitReturnTracking — the parcel guard (F4-4a)", () => {
+  it("a parcel that is not live or is shared is never approved from here: ops is alerted instead", async () => {
+    parcelApprovable = false;
+    await expect(submit("CORREOS", "PQ0B7K0000043680128110B")).resolves.toEqual({ ok: true, value: { pending: false } });
+    expect(approved).toEqual([]);
+    expect(alerts.map((a: any) => a.body ?? a.text ?? JSON.stringify(a)).join("\n")).toMatch(/not live or is shared/);
+  });
 });
 
 describe("submitReturnTracking", () => {

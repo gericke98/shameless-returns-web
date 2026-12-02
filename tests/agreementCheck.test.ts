@@ -26,6 +26,7 @@ vi.mock("@/lib/lifecycle/variantSkus", () => ({ variantSkus: shopify.skus }));
 
 import { checkAgreement, MAX_CUSTOMS_LINES } from "@/lib/lifecycle/agreementCheck";
 import { systemTarget } from "@/lib/server/identity";
+import { insertShipment } from "./support/parcelShipment";
 
 const SUB = "11111111-1111-4111-8111-111111111111";
 const SHIP = "33333333-3333-4333-8333-333333333333";
@@ -50,7 +51,7 @@ async function seed(opts: { zip?: string; rows?: number; lines: Line[]; kinds: s
              outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
              stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, lifecycle_generation)
            VALUES ($1, '100', 'processing', 'credit', 'CORREOS', 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now(), 1)`, [SUB]);
-  await q(`INSERT INTO return_shipments (id, submission_id, order_id, method) VALUES ($1, $2, '100', 'CORREOS')`, [SHIP, SUB]);
+  await insertShipment(q, { id: SHIP, submissionId: SUB, orderId: "100", method: "CORREOS" });
   for (const l of opts.lines) {
     await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
                quantity, action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
@@ -168,11 +169,19 @@ describe("checkAgreement (T9.5 a): one refusal per problem, each naming its row"
     expect(checked.booking!.parcel[0]).toEqual({ productsorderId: 1, quantity: 1, title: "TEE 1", unitPrice: 30 });
   });
 
-  it("no correos_label and no amphora_create planned: no booking, no SKU read", async () => {
+  // F4-4a [F5]: the SKU is the parcel's membership, so it is resolved and
+  // frozen for EVERY lane — a CORREOS return without pre-registration included.
+  it("no correos_label and no amphora_create planned: no booking, but the SKU is still resolved", async () => {
     await seed({ lines: [{ row: 1 }], kinds: [] });
     const checked = await checkAgreement(scope, SHIP);
     expect(checked.booking).toBeNull();
-    expect(checked.lines[0].sku).toBeNull();
-    expect(shopify.skus).not.toHaveBeenCalled();
+    expect(checked.lines[0].sku).toBe("SKU-101");
+    expect(shopify.skus).toHaveBeenCalledTimes(1);
+  });
+
+  it("a lane with no Amphora create still refuses a line whose variant resolves to no SKU", async () => {
+    await seed({ lines: [{ row: 1 }], kinds: ["correos_label"] });
+    shopify.skus.mockResolvedValue({});
+    expect(await refusal()).toMatch(/row 1: variant 101 resolves to no SKU/);
   });
 });

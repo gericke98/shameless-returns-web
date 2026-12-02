@@ -332,6 +332,32 @@ const owned = (scope: LifecycleScope, effectId: string) => sql`
          AND s.lifecycle_generation = ${scope.generation}
          AND ${lifecycleMayDispatch(sql`s`)}`;
 
+/**
+ * F4-4a R3-5: the one lock order, everywhere —
+ *   submission → shipment(s) ORDER BY id → registration → effect / command → ops rows.
+ * The prefix every effect claim, confirmation and adoption takes before it
+ * touches its effect: this submission, its shipment, the parcel that shipment
+ * travels in. A cancellation, an admission, an observer and an operator take
+ * the same prefix (lib/server/submissionScope.ts, lib/settlement/ledger.ts,
+ * lib/parcels/locks.ts), so no two of them ever wait on each other in reverse.
+ */
+export function lifecycleLockPrefix(scope: { submissionId: string; orderId: string }, shipmentId: string): SQL[] {
+  return [
+    sql`SELECT s.id FROM return_submissions s
+         WHERE s.id = ${scope.submissionId} AND s.order_id = ${scope.orderId}
+           FOR UPDATE`,
+    sql`SELECT sh.id FROM return_shipments sh
+         WHERE sh.id = ${shipmentId} AND sh.submission_id = ${scope.submissionId}
+           AND sh.order_id = ${scope.orderId}
+           FOR UPDATE`,
+    sql`SELECT r.id FROM parcel_registrations r
+         WHERE r.id = (SELECT sh.registration_id FROM return_shipments sh
+                        WHERE sh.id = ${shipmentId} AND sh.submission_id = ${scope.submissionId})
+           AND r.order_id = ${scope.orderId}
+           FOR UPDATE`,
+  ];
+}
+
 type ClaimResult = { kind: "claimed"; token: string } | { kind: "withheld"; reason: string } | { kind: "lost" };
 
 /**
@@ -347,15 +373,15 @@ async function claim<Req>(spec: EffectSpec<Req>, effectId: string, request: unkn
   const token = crypto.randomUUID();
   const guard = spec.claimGuard;
   const withheld = guard ? `withheld: ${guard.reason}` : null;
+  const prefix = lifecycleLockPrefix(scope, spec.ref.shipmentId);
   const results = await writer(scope).transact([
-    // The shipment row. A cancellation takes this same lock before its hold
-    // (submissionScope.ts claimForCancellation), so the two serialise: the
-    // guard below sees a hold committed before it, and a hold taken after
-    // waits for this claim and then reads it dispatched (gap a).
-    sql`SELECT sh.id FROM return_shipments sh
-         WHERE sh.id = ${spec.ref.shipmentId} AND sh.submission_id = ${scope.submissionId}
-           AND sh.order_id = ${scope.orderId}
-           FOR UPDATE`,
+    // Submission, shipment, registration (R3-5). A cancellation takes this
+    // same prefix before its hold (submissionScope.ts claimForCancellation),
+    // so the two serialise: the guard below sees a hold committed before it,
+    // and a hold taken after waits for this claim and then reads it
+    // dispatched (gap a). An observer of the parcel locks it after the same
+    // shipments, so a guard reading the registration reads it settled.
+    ...prefix,
     sql`
       UPDATE shipment_effects e
          SET state = 'dispatched', claim_token = ${token}, generation = ${scope.generation},
@@ -376,9 +402,9 @@ async function claim<Req>(spec: EffectSpec<Req>, effectId: string, request: unkn
         ]
       : []),
   ]);
-  const claimed = results[1] ?? [];
+  const claimed = results[prefix.length] ?? [];
   if (claimed.length === 1) return { kind: "claimed", token: String(claimed[0].claim_token) };
-  if (guard && (results[2] ?? []).length === 1) return { kind: "withheld", reason: guard.reason };
+  if (guard && (results[prefix.length + 1] ?? []).length === 1) return { kind: "withheld", reason: guard.reason };
   return { kind: "lost" };
 }
 
@@ -401,7 +427,10 @@ async function recordConfirmed<Req>(
 ): Promise<boolean> {
   const guard = holds(effectId, token);
   const statements = [
-    // The lock: anyone else touching this effect waits for this transaction.
+    // R3-5: submission, shipment, registration, then the effect — anyone else
+    // touching this effect or its parcel waits for this transaction, and
+    // `onConfirmed` (which may update the submission) holds every lock it needs.
+    ...lifecycleLockPrefix(spec.scope, spec.ref.shipmentId),
     sql`SELECT id FROM shipment_effects WHERE id = ${effectId} FOR UPDATE`,
     ...(spec.onConfirmed?.(outcome, guard, request) ?? []),
     sql`
@@ -844,6 +873,7 @@ async function adoptResolved<Req>(spec: EffectSpec<Req>, row: EffectRow): Promis
 
   const guard = sql`EXISTS (SELECT 1 FROM shipment_effects g WHERE ${unapplied})`;
   const results = await writer(spec.scope).transact([
+    ...lifecycleLockPrefix(spec.scope, spec.ref.shipmentId),
     sql`SELECT id FROM shipment_effects WHERE id = ${row.id} FOR UPDATE`,
     ...(spec.onConfirmed?.(outcome, guard, request) ?? []),
     sql`UPDATE shipment_effects g SET applied_at = now() WHERE ${unapplied} RETURNING g.id`,

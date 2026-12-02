@@ -143,21 +143,26 @@ export function amphoraCreateEffect(scope: LifecycleScope, shipmentId: string): 
 
     onConfirmed(outcome, guard) {
       const evidence = outcome.evidence as AmphoraReturnEvidence;
-      const shipment = sql`id = ${shipmentId} AND submission_id = ${submissionId} AND order_id = ${orderId}`;
+      // F4-4a: the Amphora record is the PARCEL's — the registration this
+      // shipment travels in (a lifecycle shipment is its parcel's only member).
+      const parcel = sql`r.id = sh.registration_id AND r.order_id = sh.order_id
+                         AND sh.id = ${shipmentId} AND sh.submission_id = ${submissionId} AND sh.order_id = ${orderId}`;
       return [
         sql`
-          UPDATE return_shipments
+          UPDATE parcel_registrations r
              SET amphora_return_id = ${outcome.externalId}, amphora_external_id = ${submissionId}
-           WHERE ${shipment} AND ${guard}`,
+            FROM return_shipments sh
+           WHERE ${parcel} AND ${guard}`,
         // Amphora owns the carrier data of an AMPHORA shipment (plan §D); a
         // fresh create may not have it yet (the status sync fills it later).
         ...(evidence?.carrier_number
           ? [
               sql`
-                UPDATE return_shipments
+                UPDATE parcel_registrations r
                    SET locator = ${evidence.carrier_number}, carrier = ${evidence.carrier},
                        carrier_url = ${evidence.carrier_url}
-                 WHERE ${shipment} AND method = 'AMPHORA' AND ${guard}`,
+                  FROM return_shipments sh
+                 WHERE ${parcel} AND sh.method = 'AMPHORA' AND ${guard}`,
             ]
           : []),
       ];

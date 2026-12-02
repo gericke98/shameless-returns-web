@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { getTableConfig, type PgTable } from "drizzle-orm/pg-core";
 import { transactionsOver, type RunTransaction } from "@/db/transactions";
 import * as schema from "@/db/schema";
-import { MIGRATIONS } from "./settlementDb";
+import { MIGRATIONS, PARCEL_LINKS_RESET, PARCEL_TABLES_RESET } from "./settlementDb";
 
 const BIN = process.env.PG16_BIN ?? "/opt/homebrew/opt/postgresql@16/bin";
 export const pg16Available = existsSync(join(BIN, "pg_ctl")) && existsSync(join(BIN, "initdb"));
@@ -75,8 +75,9 @@ export async function startPg16() {
     await pool.query(`
       DELETE FROM hold_draft_releases; DELETE FROM settlement_holds;
       DELETE FROM replacement_lines; DELETE FROM settlement_operations;
+      ${PARCEL_TABLES_RESET}
       DELETE FROM tracking_attempts; DELETE FROM shipment_effects; DELETE FROM return_labels;
-      DELETE FROM return_shipments; DELETE FROM submission_lines; DELETE FROM return_submissions;
+      DELETE FROM return_shipments; ${PARCEL_LINKS_RESET} DELETE FROM submission_lines; DELETE FROM return_submissions;
       DELETE FROM ops_alerts; DELETE FROM productsorder; DELETE FROM orders;`);
   }
 

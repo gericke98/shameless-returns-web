@@ -33,6 +33,7 @@ import { ensureEffect, runEffect } from "@/lib/lifecycle/effects";
 import { shopifyReturnEffect } from "@/lib/lifecycle/providers/shopifyReturn";
 import { variantSkus } from "@/lib/lifecycle/variantSkus";
 import { systemTarget } from "@/lib/server/identity";
+import { insertShipment } from "./support/parcelShipment";
 
 const SUB = "11111111-1111-4111-8111-111111111111";
 const SHIP = "33333333-3333-4333-8333-333333333333";
@@ -71,7 +72,7 @@ async function seed(opts: { amphora?: boolean } = {}) {
              outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
              stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, lifecycle_generation)
            VALUES ($1, '100', 'processing', 'credit', 'CORREOS', 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now(), 1)`, [SUB]);
-  await q(`INSERT INTO return_shipments (id, submission_id, order_id, method) VALUES ($1, $2, '100', 'CORREOS')`, [SHIP, SUB]);
+  await insertShipment(q, { id: SHIP, submissionId: SUB, orderId: "100", method: "CORREOS" });
   const line = `INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
                   quantity, action, new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
                 VALUES ($1, (SELECT state FROM return_submissions WHERE id = $1), $2, $3, $4, 1, 'DEVOLUCIÓN', NULL, 0, 0, 0, 0)`;

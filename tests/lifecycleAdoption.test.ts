@@ -6,6 +6,7 @@ import { ensureEffect, runEffect } from "@/lib/lifecycle/effects";
 import { lifecycleCandidates } from "@/lib/lifecycle/recovery";
 import { resolveEffect } from "@/lib/lifecycle/resolveEffect";
 import { systemTarget } from "@/lib/server/identity";
+import { insertShipment } from "./support/parcelShipment";
 
 // F4-1 T9.3 (F2 + R1-4): every confirmed answer is APPLIED before it is
 // returned, and an adoption is bound to ONE operator decision (resolution_id).
@@ -35,13 +36,13 @@ async function seed() {
      stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, lifecycle_generation)
      VALUES ('${SUB}', '100', 'processing', 'refund', 'AMPHORA', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
              now() - interval '10 minutes', 1)`);
-  await q(`INSERT INTO return_shipments (id, submission_id, order_id, method) VALUES ('${SHIP}', '${SUB}', '100', 'AMPHORA')`);
+  await insertShipment(q, { id: SHIP, submissionId: SUB, orderId: "100", method: "AMPHORA" });
   await ensureEffect(scope, ref);
   await q(`UPDATE shipment_effects SET seq = 2 WHERE kind = 'amphora_create'`);
 }
 const row = async () => (await q(`SELECT * FROM shipment_effects WHERE kind = 'amphora_create'`))[0];
 const alerts = async () => (await q(`SELECT dedupe_key FROM ops_alerts ORDER BY created_at, dedupe_key`)).map((r) => r.dedupe_key);
-const amphoraId = async () => (await q(`SELECT amphora_return_id FROM return_shipments`))[0].amphora_return_id;
+const amphoraId = async () => (await q(`SELECT amphora_return_id FROM parcel_registrations`))[0].amphora_return_id;
 
 /** The provider spec: onConfirmed writes the Amphora return id, guarded. */
 const spec = (over: Record<string, unknown> = {}): any => ({
@@ -51,7 +52,7 @@ const spec = (over: Record<string, unknown> = {}): any => ({
   dispatch: vi.fn(async () => ({ kind: "confirmed", externalId: "NEVER", evidence: null })),
   adopt: vi.fn(async (externalId: string) => ({ externalId, evidence: { read: externalId } })),
   onConfirmed: (o: any, guard: any) => [
-    sql`UPDATE return_shipments SET amphora_return_id = ${o.externalId} WHERE id = ${SHIP} AND ${guard}`,
+    sql`UPDATE parcel_registrations r SET amphora_return_id = ${o.externalId} FROM return_shipments sh WHERE sh.registration_id = r.id AND sh.id = ${SHIP} AND ${guard}`,
   ],
   ...over,
 });

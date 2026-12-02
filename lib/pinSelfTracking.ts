@@ -7,7 +7,7 @@
 // WRITE-ONCE at approve, so the caller has already won the database claim
 // that makes this the only call for the order.
 import { approveAmphoraReturn } from "@/lib/server/amphora";
-import { storedAmphoraReturns } from "@/lib/server/amphoraReturnOf";
+import { soleLiveMemberOfLiveParcel, storedAmphoraReturns } from "@/lib/server/amphoraReturnOf";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { alertOps } from "@/lib/server/opsAlert";
 import { describeError } from "@/lib/describeError";
@@ -34,6 +34,14 @@ export async function pinSelfTracking(t: PinnableTracking): Promise<boolean> {
     const found = (await storedAmphoraReturns(t.id, [t.submissionId])).get(t.submissionId);
     if (found?.kind !== "stored") {
       throw new Error(`no Amphora return stored for submission ${t.submissionId}: ${found ? found.why : "not read"}`);
+    }
+    // F4-4a R3-5: the same guard the lifecycle's amphora_approve claim holds
+    // (providers/amphoraApprove.ts approveClaimGuard), read under the
+    // submission → shipment → registration locks: the parcel is live and
+    // this submission's shipment is its only live member. Otherwise the
+    // carrier number is pinned by an operator, never from here.
+    if (!(await soleLiveMemberOfLiveParcel(t.id, t.submissionId))) {
+      throw new Error(`submission ${t.submissionId}'s parcel is not live or is shared: approve it by hand`);
     }
     await approveAmphoraReturn(found.returnId, {
       carrier: t.carrier,

@@ -100,19 +100,22 @@ export function correosLabelEffect(scope: LifecycleScope, shipmentId: string): P
         ...(pdfBase64
           ? [
               sql`
-                INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, created_at)
-                SELECT sh.order_id, ${codEnvio}, ${pdfBase64}, sh.id, now()
+                INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, registration_id, created_at)
+                SELECT sh.order_id, ${codEnvio}, ${pdfBase64}, sh.id, sh.registration_id, now()
                   FROM return_shipments sh
                  WHERE ${shipment} AND ${guard}
                    AND NOT EXISTS (SELECT 1 FROM return_labels l
                                     WHERE l.shipment_id = sh.id AND l.tracking_number = ${codEnvio})`,
             ]
           : []),
-        // Correos owns a CORREOS shipment's carrier data (plan §D).
+        // Correos owns a CORREOS parcel's carrier data (plan §D) — the
+        // registration's; a new label is a new parcel, never an edit (R3-8).
         sql`
-          UPDATE return_shipments sh
+          UPDATE parcel_registrations r
              SET locator = ${codEnvio}, carrier = 'CORREOS', carrier_url = ${correosTrackingUrl(codEnvio)}
-           WHERE ${shipment} AND ${guard}`,
+            FROM return_shipments sh
+           WHERE r.id = sh.registration_id AND r.order_id = sh.order_id AND r.locator IS NULL
+             AND ${shipment} AND ${guard}`,
         // B10, T9.4: a registered parcel with no label on file stops the run
         // before the label email; ops hears it with the confirmation itself
         // (dispatch or an operator's adoption), not from a later step.

@@ -7,7 +7,7 @@ import "server-only";
 // resubmission was refused ("Already exists one return with this id").
 //
 // The id Amphora answered is written by the lifecycle's amphora_create
-// (`return_shipments.amphora_return_id`, providers/amphoraCreate.ts
+// (`parcel_registrations.amphora_return_id` since F4-4a, providers/amphoraCreate.ts
 // `onConfirmed`). What else the data says when there is none:
 //   - `none`: a SELF shipment whose amphora_create never created anything —
 //     still undispatched, or ended refused / rejected / operator-rejected —
@@ -16,7 +16,7 @@ import "server-only";
 //     is unknown or in flight, a confirmed create with no stored id). Not a
 //     reason to guess an id: the caller refuses and alerts.
 import { sql } from "drizzle-orm";
-import { readQuery } from "@/db/drizzle";
+import { readQuery, writeDb } from "@/db/drizzle";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 
 export type StoredAmphoraReturn =
@@ -36,10 +36,11 @@ export async function storedAmphoraReturns(
 ): Promise<Map<string, StoredAmphoraReturn>> {
   const rows = rowsOf(
     await readQuery(sql`
-      SELECT s.id AS submission_id, sh.id AS shipment_id, sh.method, sh.amphora_return_id,
+      SELECT s.id AS submission_id, sh.id AS shipment_id, sh.method, sh.registration_id, r.amphora_return_id,
              e.state AS create_state, e.resolution AS create_resolution
         FROM return_submissions s
         LEFT JOIN return_shipments sh ON sh.submission_id = s.id AND sh.order_id = s.order_id
+        LEFT JOIN parcel_registrations r ON r.id = sh.registration_id AND r.order_id = sh.order_id
         LEFT JOIN shipment_effects e ON e.shipment_id = sh.id AND e.kind = 'amphora_create'
        WHERE s.order_id = ${orderId}
          AND s.id IN (SELECT (jsonb_array_elements_text(${JSON.stringify(submissionIds)}::jsonb))::uuid)`)
@@ -82,18 +83,66 @@ export async function storedAmphoraReturns(
 
 /**
  * Gap b: the submission and order whose shipment STORED this Amphora return id
- * (exact match on `return_shipments.amphora_return_id`, UNIQUE). Null when no
- * shipment stores it — the caller treats that as an orphan, never as a reason
+ * (its registration's `amphora_return_id`, UNIQUE), when that parcel has ONE
+ * member submission. Null when no parcel stores it — the caller treats that as an orphan, never as a reason
  * to parse an order id out of the return id or match by order name.
  */
 export async function shipmentOfAmphoraReturn(
   returnId: string
 ): Promise<{ submissionId: string; orderId: string } | null> {
+  const parcel = await registrationOfAmphoraReturn(returnId);
+  // A parcel with several member submissions names no single one: the caller
+  // acts on the registration (registrationOfAmphoraReturn) or not at all.
+  if (!parcel || parcel.submissionIds.length !== 1) return null;
+  return { submissionId: parcel.submissionIds[0], orderId: parcel.orderId };
+}
+
+/**
+ * F4-4a: the PARCEL that stores this Amphora return id (exact match on
+ * `parcel_registrations.amphora_return_id`, UNIQUE), with its live member
+ * submissions in id order. Null when no registration stores it — an orphan,
+ * never a reason to parse an order id out of the return id.
+ */
+export async function registrationOfAmphoraReturn(
+  returnId: string
+): Promise<{ registrationId: string; orderId: string; submissionIds: string[] } | null> {
   if (returnId === "") return null;
-  const [row] = rowsOf(
+  const rows = rowsOf(
     await readQuery(sql`
-      SELECT sh.submission_id, sh.order_id FROM return_shipments sh
-       WHERE sh.amphora_return_id = ${returnId}`)
+      SELECT r.id AS registration_id, r.order_id, sh.submission_id
+        FROM parcel_registrations r
+        LEFT JOIN return_shipments sh ON sh.registration_id = r.id AND sh.order_id = r.order_id
+       WHERE r.amphora_return_id = ${returnId}
+       ORDER BY sh.submission_id`)
   );
-  return row ? { submissionId: String(row.submission_id), orderId: String(row.order_id) } : null;
+  if (rows.length === 0) return null;
+  return {
+    registrationId: String(rows[0].registration_id),
+    orderId: String(rows[0].order_id),
+    submissionIds: rows.filter((r) => r.submission_id !== null).map((r) => String(r.submission_id)),
+  };
+}
+
+/**
+ * F4-4a R3-5 / K6, for a pin made OUTSIDE the lifecycle's effect engine
+ * (lib/pinSelfTracking.ts): read under the submission → shipment →
+ * registration locks, true only while the submission's parcel is live and its
+ * shipment is the parcel's only live member — the same condition the
+ * lifecycle's amphora_approve claim guard holds (providers/amphoraApprove.ts).
+ */
+export async function soleLiveMemberOfLiveParcel(orderId: VerifiedOrderId, submissionId: string): Promise<boolean> {
+  const results = await writeDb(orderId).transact([
+    sql`SELECT id FROM return_submissions WHERE id = ${submissionId} AND order_id = ${orderId} FOR UPDATE`,
+    sql`SELECT id FROM return_shipments WHERE submission_id = ${submissionId} AND order_id = ${orderId} FOR UPDATE`,
+    sql`SELECT r.id FROM parcel_registrations r
+         WHERE r.id = (SELECT registration_id FROM return_shipments WHERE submission_id = ${submissionId})
+         FOR UPDATE`,
+    sql`SELECT 1 FROM return_shipments sh
+          JOIN parcel_registrations r ON r.id = sh.registration_id AND r.order_id = sh.order_id
+         WHERE sh.submission_id = ${submissionId} AND sh.order_id = ${orderId}
+           AND r.state = 'live' AND sh.cancelled_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM return_shipments o
+                            WHERE o.registration_id = sh.registration_id AND o.id <> sh.id AND o.cancelled_at IS NULL)`,
+  ]);
+  return (results[3] ?? []).length === 1;
 }

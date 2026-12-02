@@ -50,6 +50,7 @@ import { plannedEffects, resultStops, DOMESTIC_APPROVAL_KEY, type LaneMethod } f
 import { labelStored, runPlanned, selfNudge, selfWaitState } from "@/lib/lifecycle/steps";
 import { lifecycleCandidates } from "@/lib/lifecycle/recovery";
 import { effectConfigured } from "@/lib/lifecycle/providers/config";
+import { insertShipment } from "./support/parcelShipment";
 
 const SUB = "11111111-1111-4111-8111-111111111111";
 const SHIP = "33333333-3333-4333-8333-333333333333";
@@ -68,7 +69,7 @@ async function seed(method: LaneMethod, processingAgo = "1 hour") {
              stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, accepted_at, lifecycle_generation)
            VALUES ($1, '100', 'accepted', 'credit', $2, 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now() - $3::interval, now(), 1)`,
     [SUB, method, processingAgo]);
-  await q(`INSERT INTO return_shipments (id, submission_id, order_id, method) VALUES ($1, $2, '100', $3)`, [SHIP, SUB, method]);
+  await insertShipment(q, { id: SHIP, submissionId: SUB, orderId: "100", method });
   const plan = plannedEffects(method, { domesticPreregister: true });
   for (const [i, e] of plan.entries()) {
     await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key, seq) VALUES ($1, $2, $3, $4)`, [SHIP, e.kind, e.commandKey, i + 1]);
@@ -99,7 +100,7 @@ describe("C2: the domestic approval through the frozen lane plan", () => {
     expect(approve.commandKey).toBe(DOMESTIC_APPROVAL_KEY);
     for (const kind of ["shopify_return", "correos_label", "amphora_create"]) await confirm(kind);
     await confirm("notify", "label");
-    await q(`UPDATE return_shipments SET amphora_return_id = 'RET 3', locator = 'PQ1'`);
+    await q(`UPDATE parcel_registrations SET amphora_return_id = 'RET 3', locator = 'PQ1', carrier = 'CORREOS'`);
     amphora.approve.mockResolvedValueOnce({ id: "RET 3", internal_status: "APROVED", carrier: "CORREOS", carrier_number: "PQ1" });
 
     expect(await runPlanned(job, input, SHIP, approve)).toMatchObject({ status: "confirmed", externalId: "RET 3" });
@@ -114,9 +115,10 @@ describe("N2: OUR refusal stops the lifecycle — two label rows never reach the
     const plan = await seed("CORREOS");
     await confirm("shopify_return");
     await confirm("correos_label", "", "PQ1");
-    await q(`UPDATE return_shipments SET locator = 'PQ1'`);
-    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, created_at)
-             VALUES ('100', 'PQ1', 'JVBERi0x', $1, now()), ('100', 'PQ2', 'JVBERi0y', $1, now())`, [SHIP]);
+    await q(`UPDATE parcel_registrations SET locator = 'PQ1', carrier = 'CORREOS'`);
+    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, registration_id, created_at)
+             VALUES ('100', 'PQ1', 'JVBERi0x', $1, (SELECT registration_id FROM return_shipments WHERE id = $1), now()),
+                    ('100', 'PQ2', 'JVBERi0y', $1, (SELECT registration_id FROM return_shipments WHERE id = $1), now())`, [SHIP]);
     expect(await labelStored(job, input, SHIP)).toBe(true);
 
     const notify = plan.find((e) => e.kind === "notify")!;
@@ -136,7 +138,7 @@ describe("N2: OUR refusal stops the lifecycle — two label rows never reach the
     const plan = await seed("CORREOS");
     await confirm("shopify_return");
     await confirm("correos_label", "", "PQ1");
-    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, created_at) VALUES ('100', 'PQ1', 'JVBERi0x', $1, now())`, [SHIP]);
+    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, registration_id, created_at) VALUES ('100', 'PQ1', 'JVBERi0x', $1, (SELECT registration_id FROM return_shipments WHERE id = $1), now())`, [SHIP]);
     http.post.mockResolvedValueOnce({ status: 422, data: { ErrorCode: 300, Message: "Invalid 'To'" } });
     const result = await runPlanned(job, input, SHIP, plan.find((e) => e.kind === "notify")!);
     expect(result).toMatchObject({ status: "rejected", state: "rejected" });

@@ -22,7 +22,7 @@ import { classifyTransportError, describeBody, PROVIDER_TIMEOUT_MS, rowsOf, type
 import { describeErrorWithStack } from "@/lib/describeError";
 
 /** One checked line, frozen (T9.5): its row, its fulfillment line item, the agreed quantity, its SKU. */
-export type FrozenLine = { productsorderId: number; fulfillmentLineItemId: string; quantity: number; sku: string | null };
+export type FrozenLine = { productsorderId: number; fulfillmentLineItemId: string; quantity: number; sku: string };
 
 /**
  * The frozen request (T9.5, R1-5/R1-7): what is sent, the checked lines, and
@@ -46,6 +46,21 @@ export type ShopifyReturnEvidence = {
 };
 
 const orderGid = (orderId: string) => `gid://shopify/Order/${orderId}`;
+
+/**
+ * F4-4a: each checked line joined to its return line item by row (never by
+ * position). A line the matched return does not carry was already refused by
+ * `completeMapping`, so every row here has both.
+ */
+export function parcelLinesOf(lines: readonly FrozenLine[], confirmed: readonly ConfirmedLine[]) {
+  const byRow = new Map(confirmed.map((c) => [c.productsorderId, c.returnLineItemId]));
+  return lines.map((l) => ({
+    productsorder_id: l.productsorderId,
+    return_line_item_id: byRow.get(l.productsorderId) ?? null,
+    sku: l.sku,
+    quantity: l.quantity,
+  }));
+}
 
 /** A return customer-requested in Shopify (Inbox) and not yet opened by the merchant. */
 const REQUESTED = "REQUESTED";
@@ -373,6 +388,31 @@ export function shopifyReturnEffect(scope: LifecycleScope, shipmentId: string): 
           UPDATE return_shipments
              SET booking = ${request.booking === null ? null : JSON.stringify(request.booking)}::jsonb
            WHERE id = ${shipmentId} AND submission_id = ${submissionId} AND order_id = ${orderId}
+             AND ${guard}`,
+        // (d) F4-4a: the parcel's membership, in the SAME transaction as the
+        // return — every checked line with its return line item and its
+        // frozen SKU (every lane, agreementCheck), owned by this submission;
+        // and the link learns its Shopify return. On dispatch AND adoption:
+        // both pass the frozen request and the matched return lines here.
+        sql`
+          INSERT INTO parcel_lines (registration_id, registration_state, order_id, productsorder_id, submission_id,
+                                    shopify_return_line_item_id, sku, quantity, source)
+          SELECT r.id, r.state, r.order_id, v.productsorder_id, ${submissionId}::uuid, v.return_line_item_id,
+                 v.sku, v.quantity, 'checked_request'
+            FROM jsonb_to_recordset(${JSON.stringify(parcelLinesOf(request.lines, evidence.lines))}::jsonb)
+                 AS v(productsorder_id integer, return_line_item_id text, sku text, quantity integer),
+                 return_shipments sh
+            JOIN parcel_registrations r ON r.id = sh.registration_id AND r.order_id = sh.order_id
+           WHERE sh.id = ${shipmentId} AND sh.submission_id = ${submissionId} AND sh.order_id = ${orderId}
+             AND ${guard}
+          ON CONFLICT (registration_id, productsorder_id) DO NOTHING`,
+        sql`
+          UPDATE registration_links k
+             SET shopify_return_id = ${returnId}
+            FROM return_shipments sh
+           WHERE k.registration_id = sh.registration_id AND k.submission_id = sh.submission_id
+             AND sh.id = ${shipmentId} AND sh.submission_id = ${submissionId} AND sh.order_id = ${orderId}
+             AND k.decided_by = 'lifecycle'
              AND ${guard}`,
         // (b) accepted is written only here, with the Shopify return (B2).
         sql`

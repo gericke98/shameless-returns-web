@@ -27,10 +27,14 @@ import "server-only";
 //   3. exactly one → write the shipment row (submission id, order id, lane,
 //      that return id). Zero, or more than one, or a record another
 //      submission also claims → write nothing, list it for ops.
-// Idempotent: a written submission has a shipment and leaves the scope; the
-// insert itself re-checks the scope and never overwrites.
+// F4-4a (rev 3, Santi S1 2026-12-02): every legacy parcel link is a HUMAN
+// decision on a prefilled sheet — nothing auto-links. So this no longer
+// writes: what it finds ("would-write") is the SUGGESTION the census sheet
+// (scripts/registration-ops.ts sheet) prefills, and a parcel is recorded only
+// by `registration-ops decide` through recordLegacyParcel. `write: true` is
+// refused, so no caller can create a legacy parcel without a decision.
 import { sql } from "drizzle-orm";
-import { readQuery, writeDb } from "@/db/drizzle";
+import { readQuery } from "@/db/drizzle";
 import { getAmphoraReturnsByIds, getAmphoraReturnsByOrderNames, type AmphoraReturn } from "@/lib/server/amphora";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { cancellableAccepted } from "@/lib/submissionStates";
@@ -46,7 +50,7 @@ const PAGE = 50;
 export type BackfillCandidate = { submissionId: string; orderId: string; orderName: string | null; method: string };
 
 export type BackfillOutcome =
-  | { kind: "written" | "would-write"; candidate: BackfillCandidate; returnId: string }
+  | { kind: "would-write"; candidate: BackfillCandidate; returnId: string }
   | { kind: "ops"; candidate: BackfillCandidate; why: string; returnIds: string[] };
 
 export type BackfillReport = { candidates: number; outcomes: BackfillOutcome[] };
@@ -89,6 +93,11 @@ export async function backfillAmphoraReturnIds(
   mint: (orderId: string) => VerifiedOrderId,
   options: { write: boolean }
 ): Promise<BackfillReport> {
+  if (options.write) {
+    throw new Error(
+      "backfill-amphora-return-ids no longer writes (F4-4a S1): record parcels with registration-ops sheet → decide"
+    );
+  }
   const candidates = await backfillCandidates();
   const outcomes: BackfillOutcome[] = [];
   const ops = (candidate: BackfillCandidate, why: string, returnIds: string[] = []) =>
@@ -146,23 +155,7 @@ export async function backfillAmphoraReturnIds(
       ops(c, `return ${returnId} is the one live record of ${claimants.get(returnId)} submissions of this order`, [returnId]);
       continue;
     }
-    if (!options.write) {
-      outcomes.push({ kind: "would-write", candidate: c, returnId });
-      continue;
-    }
-    const written = rowsOf(
-      await writeDb(mint(c.orderId)).execute(sql`
-        INSERT INTO return_shipments (submission_id, order_id, method, amphora_return_id)
-        SELECT s.id, s.order_id, s.return_method, ${returnId}
-          FROM return_submissions s
-         WHERE s.id = ${c.submissionId} AND s.order_id = ${c.orderId}
-           AND ${cancellableAccepted(sql`s`)}
-           AND NOT EXISTS (SELECT 1 FROM return_shipments sh WHERE sh.submission_id = s.id)
-        ON CONFLICT DO NOTHING
-        RETURNING id`)
-    );
-    if (written.length === 1) outcomes.push({ kind: "written", candidate: c, returnId });
-    else ops(c, `not written: the submission left the scope, or return ${returnId} is already stored on another shipment`, [returnId]);
+    outcomes.push({ kind: "would-write", candidate: c, returnId });
   }
   return { candidates: candidates.length, outcomes };
 }

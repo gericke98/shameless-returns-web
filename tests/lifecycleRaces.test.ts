@@ -75,7 +75,7 @@ process.env.NEXT_PUBLIC_APP_URL = "https://returns.example";
 
 const ORDER = "100";
 const job = vid(ORDER);
-/** The claim's first statement (it takes the shipment lock); matched without its FOR UPDATE so a revert still pauses there. */
+/** The claim's shipment lock (after the submission lock, R3-5); matched without its FOR UPDATE so a revert still pauses there. */
 const LOCKS_SHIPMENT = (s: Statement) => /^\s*SELECT sh\.id FROM return_shipments sh/.test(s.sql);
 
 describe.skipIf(!pg16Available)("lifecycle claims under two connections (PostgreSQL 16)", () => {
@@ -102,7 +102,8 @@ describe.skipIf(!pg16Available)("lifecycle claims under two connections (Postgre
           }
         }
         await client.query("COMMIT");
-        if (statements.some(IS_CLAIM)) commits.push(out[1]?.length ? "claim" : "claim-lost-or-withheld");
+        const claimAt = statements.findIndex(IS_CLAIM);
+        if (claimAt >= 0) commits.push(out[claimAt]?.length ? "claim" : "claim-lost-or-withheld");
         return out;
       } catch (error) {
         await client.query("ROLLBACK");
@@ -203,7 +204,12 @@ describe.skipIf(!pg16Available)("lifecycle claims under two connections (Postgre
     expect(await q(`SELECT state FROM tracking_attempts`)).toEqual([{ state: "submitted" }]);
   });
 
-  it("two generations race one effect's claim: the old one is paused holding the lock while the next one is installed — exactly one dispatch", async () => {
+  // F4-4a R3-5: the claim takes the SUBMISSION lock first (effects.ts
+  // lifecycleLockPrefix), and installing a generation updates that row — so
+  // the install now waits for a claim in flight instead of overtaking it. The
+  // old generation's claim commits and sends; the install then proceeds, and
+  // the new generation finds the effect confirmed. Still exactly one dispatch.
+  it("two generations race one effect's claim: the install waits for the old claim holding the submission lock — exactly one dispatch", async () => {
     const { sub, generation, shipmentId, input } = await selfShipment();
     const { runEffect } = await import("@/lib/lifecycle/effects");
     const { advanceGeneration } = await import("@/lib/lifecycle/run");
@@ -220,22 +226,17 @@ describe.skipIf(!pg16Available)("lifecycle claims under two connections (Postgre
     });
 
     const paused = gate(LOCKS_SHIPMENT);
-    const old = runEffect(spec(generation)).then(
-      (r) => ({ ok: r }),
-      (e) => ({ error: String(e?.message ?? e) })
-    );
-    await paused.reached;
-    expect(await advanceGeneration(job, sub.id, generation)).toBe(generation + 1);
-    const next = runEffect(spec(generation + 1));
-    expect(await stillWaiting(next)).toBe(true); // the new claim waits on the shipment lock
+    const old = runEffect(spec(generation));
+    await paused.reached; // the claim holds the submission AND shipment rows
+    const install = advanceGeneration(job, sub.id, generation);
+    expect(await stillWaiting(install)).toBe(true); // the install waits on the submission lock
     paused.release();
 
-    expect(await old).toEqual({ error: expect.stringMatching(/no longer owns submission/) });
-    expect(await next).toMatchObject({ status: "confirmed", externalId: `msg-${generation + 1}` });
-    expect(dispatched).toEqual([generation + 1]);
-    expect(await q(`SELECT state, generation FROM shipment_effects WHERE id = $1`, [effect.id])).toEqual([
-      { state: "confirmed", generation: generation + 1 },
-    ]);
+    expect(await old).toMatchObject({ status: "confirmed", externalId: `msg-${generation}` });
+    expect(await install).toBe(generation + 1);
+    expect(await runEffect(spec(generation + 1))).toMatchObject({ status: "confirmed", externalId: `msg-${generation}` });
+    expect(dispatched).toEqual([generation]);
+    expect(await q(`SELECT state FROM shipment_effects WHERE id = $1`, [effect.id])).toEqual([{ state: "confirmed" }]);
     void input;
   });
 

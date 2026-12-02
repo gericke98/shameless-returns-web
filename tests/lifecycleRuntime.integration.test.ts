@@ -569,3 +569,29 @@ describe("(T9.5 f, R1-5) a lost Shopify answer, then an operator's confirmation:
   });
 });
 
+describe("(T9.7, F7) OUR refusal of a notify stops the run", () => {
+  it("CORREOS with pre-registration, two labels on file: notify refused, the run stops — no Amphora call, amphora_approve never dispatched", async () => {
+    const { sub, generation, shipmentId } = await lifecycle("CORREOS");
+    // A label already on file for this shipment: Correos files a second one, so which to send is a human's call.
+    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, created_at)
+             VALUES ($1, 'PQ0000000', 'JVBERi0x', $2, now())`, [ORDER, shipmentId]);
+
+    const run = await begin(sub.id, generation);
+    expect(await run.returnValue).toEqual({ stopped: "notify refused" });
+
+    expect((await effects()).map((e) => [e.kind, e.state])).toEqual([
+      ["shopify_return", "confirmed"],
+      ["correos_label", "confirmed"],
+      ["notify", "refused"],
+      ["amphora_create", "undispatched"],
+      ["amphora_approve", "undispatched"],
+    ]);
+    expect(await q(`SELECT count(*)::int AS n FROM return_labels WHERE shipment_id = $1`, [shipmentId])).toEqual([{ n: 2 }]);
+    expect(providers.count("amphora")).toBe(0);
+    expect(providers.count("postmark")).toBe(0);
+    const notify = (await effects()).find((e) => e.kind === "notify");
+    expect(await alerts()).toContain(`effect-refused:${notify.id}`);
+    expect((await submission(sub.id)).state).toBe("accepted");
+  });
+});
+

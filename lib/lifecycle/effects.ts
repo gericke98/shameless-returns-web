@@ -348,10 +348,15 @@ async function claim<Req>(spec: EffectSpec<Req>, effectId: string, request: unkn
   const guard = spec.claimGuard;
   const withheld = guard ? `withheld: ${guard.reason}` : null;
   const results = await writer(scope).transact([
+    // The shipment row, and the submission's row in SHARE mode: a
+    // cancellation taking its hold (an UPDATE of that row) and this claim are
+    // serialised, so the guard below sees a hold committed before it, and a
+    // hold taken after it waits for this claim and then sees it dispatched.
     sql`SELECT sh.id FROM return_shipments sh
+          JOIN return_submissions s ON s.id = sh.submission_id AND s.order_id = sh.order_id
          WHERE sh.id = ${spec.ref.shipmentId} AND sh.submission_id = ${scope.submissionId}
            AND sh.order_id = ${scope.orderId}
-           FOR UPDATE`,
+           FOR UPDATE OF sh FOR SHARE OF s`,
     sql`
       UPDATE shipment_effects e
          SET state = 'dispatched', claim_token = ${token}, generation = ${scope.generation},

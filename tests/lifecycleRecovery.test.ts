@@ -177,6 +177,14 @@ describe("lifecycle recovery: which submissions are unfinished", () => {
     expect(await ids()).toEqual([]);
   });
 
+  it("gap a: a submission a cancellation holds is not restarted (its effects may not be claimed)", async () => {
+    await seed(A, "AMPHORA");
+    await q(`UPDATE return_submissions SET holder = 'cancellation', holder_since = now() WHERE id = $1`, [A.sub]);
+    expect(await ids()).toEqual([]);
+    await q(`UPDATE return_submissions SET holder = NULL, holder_since = NULL WHERE id = $1`, [A.sub]);
+    expect(await ids()).toEqual([A.sub]);
+  });
+
   it("SELF: unfinished until an approval is confirmed", async () => {
     await seed(A, "SELF");
     for (const [k, c] of [["shopify_return", ""], ["amphora_create", ""], ["notify", "instructions"]]) await confirm(A, k, c);

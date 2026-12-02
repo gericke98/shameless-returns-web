@@ -149,8 +149,16 @@ export const acceptedOrReconciled = (s: SQL) => stateIn(s, ACCEPTED_OR_RECONCILE
  *  return exists (accepted). */
 export const takesTracking = (s: SQL) => stateIn(s, TRACKING);
 
-/** F4 R1: an effect may be claimed for this submission (lib/lifecycle/effects.ts). */
-export const lifecycleMayDispatch = (s: SQL) => stateIn(s, LIFECYCLE_ACTIVE);
+/**
+ * F4 R1: an effect may be claimed for this submission (lib/lifecycle/effects.ts),
+ * and recovery may (re)start its run. Not while a customer cancellation holds
+ * it (`holder = 'cancellation'`, S2): the cancellation decides what exists at
+ * the providers from our data (lib/server/amphoraReturnOf.ts), so nothing may
+ * be sent behind it (gap a). A cancelled submission is no longer in
+ * LIFECYCLE_ACTIVE.
+ */
+export const lifecycleMayDispatch = (s: SQL) =>
+  sql`(${stateIn(s, LIFECYCLE_ACTIVE)} AND ${s}.holder IS DISTINCT FROM 'cancellation')`;
 /** R1-8: a failed submission (resolveEffect refuses decisions on its effects). */
 export const failedSubmission = (s: SQL) => stateIn(s, FAILED);
 

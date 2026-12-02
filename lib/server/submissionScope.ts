@@ -422,7 +422,19 @@ export async function claimForCancellation(sub: VerifiedSubmission): Promise<Can
   // `in-transit` (cancelEligibility), here enforced where the two serialize.
   // (3) reads, still under the lock, why (2) did or did not take it, so the
   // answer is the state the decision was made on, not a later read.
-  const [, claimed, why] = await writeDb(sub).transact([
+  //
+  // (0) first takes its return shipment's row lock (none before the
+  // lifecycle), the lock every lifecycle effect claim takes first
+  // (lib/lifecycle/effects.ts claim): the hold and a claim serialise there,
+  // so no effect is claimed behind a hold, and a claim in flight finishes
+  // before the hold is taken and its effect is read (gap a). Shipment before
+  // submission, the claim's order, so the two never wait on each other in
+  // reverse.
+  const [, , claimed, why] = await writeDb(sub).transact([
+    sql`
+      SELECT id FROM return_shipments
+       WHERE submission_id = ${sub.id} AND order_id = ${sub.orderId}
+       FOR UPDATE`,
     sql`
       SELECT id FROM return_submissions
        WHERE id = ${sub.id} AND order_id = ${sub.orderId}

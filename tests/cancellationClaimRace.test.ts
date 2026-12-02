@@ -122,7 +122,7 @@ describe.skipIf(!pg16Available)("a cancellation hold and a lifecycle claim under
     const hold = claimForCancellation(sub);
     await held.reached; // the cancellation's transaction holds the submission (not committed)
     const claim = runCreate();
-    expect(await stillWaiting(claim)).toBe(true); // the claim waits on the submission row
+    expect(await stillWaiting(claim)).toBe(true); // the claim waits on the shipment row the hold locked
 
     held.release();
     expect(await hold).toBe("claimed");
@@ -149,7 +149,7 @@ describe.skipIf(!pg16Available)("a cancellation hold and a lifecycle claim under
     const claim = runCreate();
     await held.reached; // the claim's transaction has the effect dispatched (not committed)
     const hold = claimForCancellation(sub);
-    expect(await stillWaiting(hold)).toBe(true); // the hold waits on the claim's share lock
+    expect(await stillWaiting(hold)).toBe(true); // the hold waits on the shipment row the claim locked
 
     held.release();
     expect(await claim).toMatchObject({ status: "unknown" });

@@ -1,0 +1,96 @@
+# F4-1 T9 — Codex code review (one round, against the approved T9 plan)
+
+Diff `9bdfd5b..45d2ac1`. Coordinator's own gates on 45d2ac1: tsc 0, eslint 0/0, single-fork 171 files / 1955 passed (1 skipped), build 26 steps / 1 workflow.
+
+**NOT SHIP for T9 as part of F4-1.** I found two high-priority defects, three implementation/test gaps, and one minor spec mismatch. No files were edited.
+
+1. **P1 — PATCH: an incomplete SKU response permanently fails the submission.**  
+   [agreementCheck.ts:102](/Users/santiagogerickeparga/Proyectos/1_Shameless/shameless-returns-web/lib/lifecycle/agreementCheck.ts:102), [queries.ts:755](/Users/santiagogerickeparga/Proyectos/1_Shameless/shameless-returns-web/db/queries.ts:755).
+
+   `getVariantSkusByIds` treats missing `data.nodes`, or an incomplete node list, as absent SKUs. `checkAgreement` turns that into a `FatalError`.
+
+   **Scenario:** a processing submission has valid variants and refundable quantities → Shopify answers HTTP 200 with `{data:{}}` → the reader returns `{}` → the real engine records `refused` and changes the submission to `failed`. Recovery and operator redispatch are then unavailable, although no authoritative response established a missing SKU.
+
+   **Reproduced through the real reader, check, engine and migration.** This is a **defect the spec missed in the reused reader**: an unsuccessful read becomes a definitive refusal.
+
+2. **P1 — PATCH: stale-checkout settlement can consume the entire Amphora cron invocation.**  
+   [checkoutSettlement.ts:181](/Users/santiagogerickeparga/Proyectos/1_Shameless/shameless-returns-web/lib/server/checkoutSettlement.ts:181), [checkoutSettlement.ts:298](/Users/santiagogerickeparga/Proyectos/1_Shameless/shameless-returns-web/lib/server/checkoutSettlement.ts:298), [route.ts:101](/Users/santiagogerickeparga/Proyectos/1_Shameless/shameless-returns-web/app/api/cron/amphora-sync/route.ts:101).
+
+   The deadline is checked only between candidates. It is never passed into or enforced around Stripe retrieve/expire calls. The installed Stripe client defaults to an **80-second request timeout**, while this cron has `maxDuration = 60`.
+
+   **Scenario:** one stale proposal is selected → its first Stripe read stalls → the invocation reaches its platform limit before `getAmphoraReturns` runs → all Amphora status processing and the SELF sweep are skipped. The advertised 15-second allocation provides no bound.
+
+   An in-memory check exceeded its supplied deadline and still reported `budgetExhausted: false`. This is a **defect the spec missed in deadline enforcement**.
+
+3. **P2 — PATCH: downstream configuration still blocks independent resolution application.**  
+   [recovery.ts:170](/Users/santiagogerickeparga/Proyectos/1_Shameless/shameless-returns-web/lib/lifecycle/recovery.ts:170).
+
+   The candidate query now includes unapplied confirmations independently, but `recoverLifecycles` still requires the next undispatched effect’s configuration before starting any run.
+
+   **Scenario:** Shopify is `resolved/confirmed`, `applied_at = NULL`; Amphora create is next and its credentials are absent → recovery selects the submission, then skips it for Amphora configuration → Shopify’s resolution remains unapplied despite Shopify being readable.
+
+   **Reproduced:** zero run starts and `applied_at` remained null. This **violates T9.3’s independent application obligation**.
+
+4. **P2 — PATCH: the ambiguous/reconcile path bypasses the required completion path.**  
+   [effects.ts:680](/Users/santiagogerickeparga/Proyectos/1_Shameless/shameless-returns-web/lib/lifecycle/effects.ts:680).
+
+   When reconciliation finds confirmation but `recordConfirmed` loses its guard, execution falls through to `markUnknown` and returns a fabricated `unknown` answer. It does not reload through `finish`.
+
+   **Scenario:** Amphora dispatch is ambiguous → reconciliation finds its return → another invocation marks the effect unknown and an operator confirms it → the claimant’s confirmation loses to `resolved` → the claimant returns `unknown`, with the operator confirmation still unapplied.
+
+   **Reproduced:** authoritative row `resolved/confirmed`, `applied_at = NULL`, zero adoption calls. This **violates T9.3’s single-exit requirement** and unnecessarily stops the run.
+
+5. **P2 — PATCH: the required paid-checkout race is not established by these tests.**  
+   [checkoutSettlementRaces.test.ts:160](/Users/santiagogerickeparga/Proyectos/1_Shameless/shameless-returns-web/tests/checkoutSettlementRaces.test.ts:160), [checkoutSettlementRaces.test.ts:190](/Users/santiagogerickeparga/Proyectos/1_Shameless/shameless-returns-web/tests/checkoutSettlementRaces.test.ts:190).
+
+   “Webhook accepts first” awaits acceptance completely before starting B. It exercises no overlapping transactions. “B supersedes first” bypasses `proposeAgreement` and directly supersedes an already-paid A; it explicitly expects A to lose its lines.
+
+   **Failure scenario the gate cannot detect:** expiry/settlement protection regresses → B releases paid A while its webhook is pending → the B-first test still passes because it expects that outcome, while the other test remains sequential.
+
+   This **violates T9.2’s required two-connection verification that a paid session is never released**. The missing B-first revert proof is not separately an explicit requirement.
+
+6. **P3 — PATCH: the lifecycle’s SKU read remains on the retired API version.**  
+   [queries.ts:728](/Users/santiagogerickeparga/Proyectos/1_Shameless/shameless-returns-web/db/queries.ts:728), called by [agreementCheck.ts:102](/Users/santiagogerickeparga/Proyectos/1_Shameless/shameless-returns-web/lib/lifecycle/agreementCheck.ts:102).
+
+   An Amphora-planned agreement sends its SKU query to `2025-01`, rather than the approved explicit `2026-01` endpoint. This **violates round-2 closure R2-1**. I am not claiming a current behavioral difference from Shopify’s fall-forward behavior.
+
+The seven declared deviations judge as follows:
+
+| Deviation | Judgment |
+|---|---|
+| 1. Proposal transaction and legacy catch landed in T9.1 | Accepted; commit placement does not change the approved mechanism. |
+| 2. Sequential acceptance race; B-first proof limitations | Not accepted as satisfying the required race gate; finding 5. |
+| 3. SOAP/customs work moved into T9.5; customs reads frozen sender | Accepted; it preserves the checked booking. |
+| 4. Frozen-data revert proof exercised at `onConfirmed` | Accepted; that is the shared application boundary, including adoption. |
+| 5. `completeMapping` placement and notification cast | Accepted; the cast does not change the structurally compatible exchange data. |
+| 6. Retired SKU endpoint; shared mutation gained fields | Endpoint deviation rejected. Mutation sharing itself is acceptable; the quantity field exists in the [official 2026-01 schema](https://shopify.dev/docs/api/admin-graphql/2026-01/objects/ReturnLineItem). |
+| 7. Refuse every decision on a failed parent | Required by approved T9.4, not a new deviation. |
+
+Per approved mechanism:
+
+| Mechanism | Judgment and evidence |
+|---|---|
+| Holder index and cascading state FK | **FOUNDATION** — `drizzle/0017_return_lifecycle.sql:86`. |
+| Two-statement proposal replacement | **FOUNDATION** — `lib/server/submissionScope.ts:122`. |
+| Stripe status evidence, session CAS and shared acceptance | **FOUNDATION** — `lib/server/checkoutSettlement.ts:194`; deadline enforcement remains **PATCH**, finding 2. |
+| `settledOf` / `finish` application boundary | **PATCH** — `lib/lifecycle/effects.ts:680`; one losing confirmation path bypasses it. |
+| Resolution-ID fencing | **FOUNDATION** — `lib/lifecycle/effects.ts:779`. |
+| Independent unapplied-confirmation recovery | **PATCH** — `lib/lifecycle/recovery.ts:170`; downstream configuration still gates it. |
+| Atomic terminal outcome, consequence and alerts | **FOUNDATION** — `lib/lifecycle/effects.ts:214`. |
+| Failed-parent decision refusal and release instructions | **FOUNDATION** — `lib/lifecycle/resolveEffect.ts:80`. |
+| Confirmation-time missing-label alert | **FOUNDATION** — `lib/lifecycle/providers/correosLabel.ts:119`. |
+| Whole-agreement preflight | **PATCH** — `lib/lifecycle/agreementCheck.ts:102`; incomplete SKU evidence becomes definitive refusal. |
+| Frozen request propagated through confirmation/adoption | **FOUNDATION** — `lib/lifecycle/providers/shopifyReturn.ts:363`. |
+| Complete identity/quantity mapping and pagination | **FOUNDATION** — `lib/lifecycle/providers/shopifyReturn.ts:111`. |
+| Total return payload construction | **FOUNDATION** — `lib/returnPayload.ts:166`. |
+| Submission-scoped parcel and exchange | **FOUNDATION** — `lib/lifecycle/agreementCheck.ts:139`, `lib/lifecycle/providers/notify.ts:88`. |
+| Transactional migration inside cutover barrier | **FOUNDATION** — `drizzle/0017_return_lifecycle.sql:24`. |
+| Distinct fixture row identities | **FOUNDATION** — `tests/submissionsDb.test.ts:58`. |
+| Real-runtime two-label stop test | **FOUNDATION** — `tests/lifecycleRuntime.integration.test.ts:569`. |
+| Explicit lifecycle API-version pin | **PATCH** — `db/queries.ts:728`; incomplete adoption of the required pin. |
+
+The official primitives fit the approved design: [Stripe expiration](https://docs.stripe.com/api/checkout/sessions/expire), [PostgreSQL statements and transactions](https://www.postgresql.org/docs/16/queries-with.html), and the installed Workflow start-hook, step and error APIs. No replacement agent framework is needed.
+
+I read the approved plan, all three prior reviews, the diff, all 55 touched files, and their tests. **No requested local input was unavailable.** `.claude/skills/` does not exist. Full Shopify schema validation was unavailable because the toolkit entry call required approval under an approval-never policy; the versioned quantity documentation opened successfully.
+
+TypeScript and ESLint on the reviewed production files passed. Four focused in-memory checks reproduced findings 1–4. I did not run the full suite, pg16 cluster tests or artifact-producing build under the read-only restriction. Git status remained clean; `diff --check` reported two added blank lines at EOF.

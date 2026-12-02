@@ -7,9 +7,10 @@ import { transactionsOver, type Statement } from "@/db/transactions";
 // F4-1 T9.2, layer "races": one holder per line under TWO real connections
 // (PostgreSQL 16, local and throwaway — tests/support/pg16.ts).
 //
-// 1. The webhook accepting A races B's proposal superseding A (the database
-//    half: supersede by (id, session), then insert B with X). Whichever takes
-//    A's row first wins; X is never held twice and a paid A never loses X.
+// 1. The webhook accepting a PAID A races B's proposal (the real entry point,
+//    proposeAgreement), each transaction held open while the other runs on a
+//    second connection, in both orders. Whichever takes A's row first, the
+//    paid A is accepted once and never loses X; B is refused.
 // 2. The abandonment job and the webhook both apply the same completed
 //    session: one acceptance, one duplicate — one shipment, X held once.
 
@@ -70,7 +71,8 @@ vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).driz
 
 const ORDER = "100";
 const X = 1001;
-const SUPERSEDES = (s: Statement) => /SET state = 'superseded'/.test(s.sql);
+/** The first write that takes A's row: an acceptance (submissionScope.ts recordIntent → processing) or a supersede. */
+const TAKES_A = (s: Statement) => s.sql.includes("SET state = 'processing'") || s.sql.includes("SET state = 'superseded'");
 
 describe.skipIf(!pg16Available)("one holder per line under two connections (PostgreSQL 16)", () => {
   let env: Awaited<ReturnType<typeof startPg16>>;
@@ -78,7 +80,13 @@ describe.skipIf(!pg16Available)("one holder per line under two connections (Post
 
   beforeAll(async () => {
     env = await startPg16();
-    target.db = env.db;
+    // A one-statement write (`writeDb(..).execute`, e.g. the acceptance) runs
+    // as its own transaction on its own connection, as Neon runs it — here
+    // through the same gated BEGIN … COMMIT, so a race can hold it open.
+    target.db = new Proxy(env.db, {
+      get: (db, key) =>
+        key === "execute" ? async (statement: any) => ({ rows: (await target.transact([statement]))[0] ?? [] }) : Reflect.get(db, key),
+    });
     target.readQuery = (s) => env.readQuery(s);
     target.transact = transactionsOver(async (statements, mode) => {
       const client = await env.pool.connect();
@@ -136,11 +144,14 @@ describe.skipIf(!pg16Available)("one holder per line under two connections (Post
     stripeSessions.set("cs_A", session);
     return { a, session };
   }
-  /** B's database half: supersede A by its id and session, then insert B with X. */
-  async function proposeB(aId: string) {
-    const { proposeSubmission } = await import("@/lib/server/submissionScope");
+  const stillWaiting = (p: Promise<unknown>, ms = 300) =>
+    Promise.race([p.then(() => false, () => false), new Promise<boolean>((r) => setTimeout(() => r(true), ms))]);
+
+  /** B, proposed through the real entry point: A's session is settled on Stripe's evidence first. */
+  async function proposeAgreementB() {
+    const { proposeAgreement } = await import("@/lib/server/checkoutSettlement");
     const { buildAgreement } = await import("@/lib/agreement");
-    return proposeSubmission(vid(ORDER), {
+    return proposeAgreement(vid(ORDER), {
       returnMethod: "CORREOS",
       agreement: buildAgreement({
         lines: [{ id: X, action: "DEVOLUCIÓN", quantity: 1, returnedCents: 3000, replacementCents: 0, degraded: false }],
@@ -151,46 +162,52 @@ describe.skipIf(!pg16Available)("one holder per line under two connections (Post
         tender: "refund",
       }),
       lines: [{ productsorderId: X, shopifyLineItemId: "L1", fulfillmentLineItemId: "gid://shopify/FulfillmentLineItem/1", newVariantId: null, newVariantTitle: null, reason: "size", notes: null }],
-      supersede: { id: aId, stripeSessionId: "cs_A" },
     });
   }
-  const stillWaiting = (p: Promise<unknown>, ms = 300) =>
-    Promise.race([p.then(() => false, () => false), new Promise<boolean>((r) => setTimeout(() => r(true), ms))]);
+  /** After either order: the paid A is accepted once and still holds X; B was refused and exists nowhere. */
+  async function paidAKeepsItsLines(aId: string) {
+    expect(await q(`SELECT state FROM return_submissions WHERE id = $1`, [aId])).toEqual([{ state: "processing" }]);
+    expect(await holdersOfX()).toEqual([{ submission_id: aId, submission_state: "processing" }]);
+    expect(await q(`SELECT count(*)::int AS n FROM return_submissions`)).toEqual([{ n: 1 }]);
+    expect(await q(`SELECT count(*)::int AS n FROM return_shipments`)).toEqual([{ n: 1 }]);
+    expect(alerts).toEqual([]);
+  }
 
-  it("B supersedes A first: the webhook waits on A's row, then finds it superseded — X held once, by B", async () => {
+  it("the webhook's acceptance of A is held open while B proposes: B waits on A's row, then is refused — A keeps X", async () => {
     const { a, session } = await paidProposal();
     const { applyCheckoutPayment } = await import("@/lib/server/checkoutSettlement");
     const { submissionOf } = await import("@/lib/server/submissionScope");
     const sub = await submissionOf(vid(ORDER), a.id);
 
-    const paused = gate(SUPERSEDES);
-    const b = proposeB(a.id);
-    await paused.reached; // B's transaction holds A's row (superseded, not committed)
+    const held = gate(TAKES_A);
     const webhook = applyCheckoutPayment(vid(ORDER), sub, session as any);
-    expect(await stillWaiting(webhook)).toBe(true);
+    await held.reached; // the webhook's transaction has A's row (processing, not committed)
+    const b = proposeAgreementB();
+    expect(await stillWaiting(b)).toBe(true); // B's connection waits on A's row
 
-    paused.release();
-    const proposed = await b;
-    expect(proposed.ok).toBe(true);
-    expect(await webhook).toEqual({ kind: "superseded", state: "superseded" });
-    expect(alerts.map((x) => x.dedupeKey)).toEqual(["paid-unconfirmed:cs_A"]);
-    expect(await holdersOfX()).toEqual([{ submission_id: (proposed as any).submission.id, submission_state: "awaiting_payment" }]);
-    expect(started).toEqual([]);
+    held.release();
+    expect(await webhook).toMatchObject({ kind: "accepted" });
+    expect(await b).toEqual({ ok: false, reason: "submission-in-progress" });
+    await paidAKeepsItsLines(a.id);
   });
 
-  it("the webhook accepts A first: B's supersede finds A no longer awaiting, and B conflicts — X held once, by A", async () => {
+  it("B reaches A's row first while the webhook's acceptance is pending: the webhook waits, B is refused — A keeps X", async () => {
     const { a, session } = await paidProposal();
     const { applyCheckoutPayment } = await import("@/lib/server/checkoutSettlement");
     const { submissionOf } = await import("@/lib/server/submissionScope");
     const sub = await submissionOf(vid(ORDER), a.id);
 
-    // The acceptance is one statement (acceptPaidSubmission); it commits before
-    // B's transaction reads A, so B's compare-and-set supersedes nothing and
-    // only the one-holder index stands between B and X.
-    expect(await applyCheckoutPayment(vid(ORDER), sub, session as any)).toMatchObject({ kind: "accepted" });
-    expect(await proposeB(a.id)).toEqual({ ok: false, conflict: true });
-    expect(await holdersOfX()).toEqual([{ submission_id: a.id, submission_state: "processing" }]);
-    expect(await q(`SELECT count(*)::int AS n FROM return_submissions`)).toEqual([{ n: 1 }]);
+    // B's first write to A's row (its own settlement of A: Stripe says complete) is held open.
+    const held = gate(TAKES_A);
+    const b = proposeAgreementB();
+    await held.reached;
+    const webhook = applyCheckoutPayment(vid(ORDER), sub, session as any);
+    expect(await stillWaiting(webhook)).toBe(true); // the webhook's connection waits on A's row
+
+    held.release();
+    expect(await b).toEqual({ ok: false, reason: "submission-in-progress" });
+    expect(await webhook).toMatchObject({ kind: "duplicate", state: "processing" });
+    await paidAKeepsItsLines(a.id);
   });
 
   it("the abandonment job and the webhook apply one completed session together: one acceptance, one duplicate", async () => {

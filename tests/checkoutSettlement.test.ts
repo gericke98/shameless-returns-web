@@ -99,6 +99,7 @@ const proposalInput = {
       shopifyLineItemId: "L1",
       fulfillmentLineItemId: "gid://shopify/FulfillmentLineItem/1",
       newVariantId: "gid://shopify/ProductVariant/999",
+      newVariantTitle: "M",
       reason: "size",
       notes: null,
     },

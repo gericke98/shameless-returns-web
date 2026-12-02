@@ -159,15 +159,15 @@ function insertLines(lines: ReturnType<typeof lineRecords>) {
   return sql`lines AS (
         INSERT INTO submission_lines (
           submission_id, submission_state, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
-          quantity, action, new_variant_id, reason, notes, returned_cents,
+          quantity, action, new_variant_id, new_variant_title, reason, notes, returned_cents,
           replacement_cents, pay_cents, stripe_funded_cents)
         SELECT ins.id, ins.state, l.productsorder_id, l.shopify_line_item_id, l.fulfillment_line_item_id,
-               l.quantity, l.action, l.new_variant_id, l.reason, l.notes, l.returned_cents,
+               l.quantity, l.action, l.new_variant_id, l.new_variant_title, l.reason, l.notes, l.returned_cents,
                l.replacement_cents, l.pay_cents, l.stripe_funded_cents
           FROM ins, jsonb_to_recordset(${JSON.stringify(lines)}::jsonb) AS l(
             productsorder_id integer, shopify_line_item_id text,
             fulfillment_line_item_id text, quantity integer, action text,
-            new_variant_id text, reason text, notes text, returned_cents integer,
+            new_variant_id text, new_variant_title text, reason text, notes text, returned_cents integer,
             replacement_cents integer, pay_cents integer, stripe_funded_cents integer)
         RETURNING 1
       )`;
@@ -185,6 +185,7 @@ function lineRecords(a: Agreement, meta: readonly SubmissionLineInput[]) {
       quantity: line.quantity,
       action: line.action,
       new_variant_id: line.action === "CAMBIO" ? meta.newVariantId : null,
+      new_variant_title: line.action === "CAMBIO" ? meta.newVariantTitle : null,
       reason: meta.reason,
       notes: meta.notes,
       returned_cents: line.returnedCents,

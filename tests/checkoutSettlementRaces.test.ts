@@ -150,7 +150,7 @@ describe.skipIf(!pg16Available)("one holder per line under two connections (Post
         selfBooked: false,
         tender: "refund",
       }),
-      lines: [{ productsorderId: X, shopifyLineItemId: "L1", fulfillmentLineItemId: "gid://shopify/FulfillmentLineItem/1", newVariantId: null, reason: "size", notes: null }],
+      lines: [{ productsorderId: X, shopifyLineItemId: "L1", fulfillmentLineItemId: "gid://shopify/FulfillmentLineItem/1", newVariantId: null, newVariantTitle: null, reason: "size", notes: null }],
       supersede: { id: aId, stripeSessionId: "cs_A" },
     });
   }

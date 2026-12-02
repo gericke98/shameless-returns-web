@@ -51,6 +51,7 @@ export async function propose(orderId: string, method: LaneMethod, paid = false)
       shopifyLineItemId: `L${i + 1}`,
       fulfillmentLineItemId: FLI(i + 1),
       newVariantId: l.action === "CAMBIO" ? "gid://shopify/ProductVariant/999" : null,
+      newVariantTitle: l.action === "CAMBIO" ? "XL" : null,
       reason: "size",
       notes: null,
     })),

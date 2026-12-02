@@ -17,6 +17,8 @@ export type SubmissionLineInput = {
   /** Resolved before checkout: the garment the Shopify return will name. */
   fulfillmentLineItemId: string;
   newVariantId: string | null;
+  /** The replacement's title as the customer chose it (F4-1 T9.6): the exchange the emails name. */
+  newVariantTitle: string | null;
   reason: string | null;
   notes: string | null;
 };

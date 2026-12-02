@@ -88,6 +88,7 @@ async function currentAgreement(orderId: VerifiedOrderId, isCredit: boolean | nu
       shopifyLineItemId: lineItemId,
       fulfillmentLineItemId,
       newVariantId: row?.new_variant_id ?? null,
+      newVariantTitle: row?.new_variant_title ?? null,
       reason: row?.reason ?? null,
       notes: row?.notes ?? null,
     };

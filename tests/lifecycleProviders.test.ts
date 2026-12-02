@@ -129,6 +129,8 @@ async function seed(method = "CORREOS", state = "processing") {
                   quantity, action, new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
                 VALUES ($1, (SELECT state FROM return_submissions WHERE id = $1), $2, $3, $4, $5, $6, $7, 0, 0, 0, 0)`;
   await q(line, [SUB, 1, "L1", FLI1, 1, "CAMBIO", "gid://shopify/ProductVariant/999"]);
+  // The replacement the customer chose at proposal (T9.6).
+  await q(`UPDATE submission_lines SET new_variant_title = 'M' WHERE submission_id = $1 AND productsorder_id = 1`, [SUB]);
   await q(line, [SUB, 2, "L2", FLI2, 1, "DEVOLUCIÓN", null]);
   await q(line, [OTHER_SUB, 3, "L3", "gid://shopify/FulfillmentLineItem/3", 1, "DEVOLUCIÓN", null]);
 }
@@ -565,6 +567,50 @@ describe("T9.5 (F4/F5, R1-5/6/7): check once, freeze what was checked, accept on
   });
 });
 
+// ── T9.6: the parcel and the exchange are this submission's lines ─────────
+
+describe("T9.6 (F6): parcel contents and exchange from THIS submission's lines", () => {
+  const ok = (body: unknown) => ({ status: 200, body });
+  const noReturns = ok({ data: { order: { returns: { pageInfo: { hasNextPage: false }, nodes: [] } } } });
+  const tx = { transactions: [{ id: "gid://shopify/OrderTransaction/7", kind: "SALE", status: "SUCCESS", amountSet: { shopMoney: { amount: "80.00" } } }] };
+
+  beforeEach(() => {
+    shopify.total.mockResolvedValue({ id: 100, total_price_set: { shop_money: { amount: "80", currency_code: "EUR" }, presentment_money: { amount: "80", currency_code: "EUR" } } });
+  });
+
+  it("(a) a Canary Islands order with 3 rows, returning 1 at quantity 1: exactly one DATOSADUANA, Cantidad 1", async () => {
+    await seed();
+    // Order 100 has 3 rows (row 1 bought twice); this submission returns ONE of row 1.
+    await q(`INSERT INTO productsorder (id, line_item, order_id, product_id, title, variant_title, variant_id, price, quantity, changed)
+             VALUES (4, 'L4', '100', 'P4', 'SOCK', 'U', '444', '10', 3, false)`);
+    await q(`DELETE FROM submission_lines WHERE submission_id = $1 AND productsorder_id = 2`, [SUB]);
+    await q(`UPDATE orders SET shipping_zip = '35001' WHERE id = '100'`);
+    await ensureEffect(scope, { shipmentId: SHIP, kind: "correos_label", commandKey: "" });
+    refundable.fn.mockResolvedValue(new Map([[FLI1, 2]]));
+    shopify.graphql.mockResolvedValueOnce(noReturns).mockResolvedValueOnce(
+      ok({ data: { returnCreate: { userErrors: [], return: { id: "gid://shopify/Return/9", order: tx,
+        returnLineItems: { pageInfo: { hasNextPage: false }, nodes: [{ id: "A", quantity: 1, fulfillmentLineItem: { id: FLI1 } }] } } } } })
+    );
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope, SHIP))).toMatchObject({ status: "confirmed" });
+
+    const { body } = await correosLabelEffect(scope, SHIP).prepare();
+    expect(body.match(/<DATOSADUANA>/g)).toHaveLength(1);
+    expect(body).toMatch(/<DATOSADUANA>\s*<Cantidad>1<\/Cantidad>\s*<Descripcion>TEE<\/Descripcion>/);
+    expect(body).not.toContain("SOCK");
+    expect(body).not.toContain("PANTS");
+  });
+
+  it("(b) a refund submission on an order where ANOTHER submission exchanged a row: no exchange in the email", async () => {
+    await seed();
+    await q(`UPDATE submission_lines SET action = 'DEVOLUCIÓN', new_variant_id = NULL, new_variant_title = NULL WHERE submission_id = $1`, [SUB]);
+    // The order's row carries the other submission's exchange.
+    await q(`UPDATE productsorder SET action = 'CAMBIO', new_variant_title = 'L' WHERE id = 1`);
+    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, shipment_id, created_at) VALUES ('100', 'PQ1', 'JVBERi0x', $1, now())`, [SHIP]);
+    const req = await notifyEffect(scope, SHIP, "label").prepare();
+    expect((req.vars as any).exchange).toBeNull();
+  });
+});
+
 // ── correos_label ──────────────────────────────────────────────────────────
 
 describe("correos_label", () => {
@@ -810,13 +856,15 @@ describe("notify", () => {
 
     const row = await effect("notify");
     expect(row).toMatchObject({ command_key: "label", external_id: "msg-42" });
-    expect(row.request).toMatchObject({ template: "label", to: "100@example.com", locale: "es", subject: buildCorreosEmail("Ana", "es", null).Subject });
+    const exchange = { replacements: ["TEE — M"] };
+    expect(row.request).toMatchObject({ template: "label", to: "100@example.com", locale: "es", subject: buildCorreosEmail("Ana", "es", exchange).Subject });
+    expect(row.request.vars.exchange).toEqual(exchange);
     expect(JSON.stringify(row.request)).not.toContain("JVBERi0x");
     expect(JSON.stringify(row.request)).not.toContain("<div");
 
     const [, body] = http.post.mock.calls[0];
     expect(body.Metadata).toEqual({ submission_id: SUB, effect_id: row.id });
-    expect(body.HtmlBody).toBe(buildCorreosEmail("Ana", "es", null).HtmlBody);
+    expect(body.HtmlBody).toBe(buildCorreosEmail("Ana", "es", exchange).HtmlBody);
     expect(body.Attachments[0]).toEqual({ Name: "Return_label.pdf", Content: "JVBERi0x", ContentType: "application/pdf" });
     expect(body.To).toBe("100@example.com");
   });

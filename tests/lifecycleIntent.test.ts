@@ -59,6 +59,7 @@ async function propose(orderId: string, method: LaneMethod, paid = false): Promi
       shopifyLineItemId: `li-${l.id}`,
       fulfillmentLineItemId: `gid://shopify/FulfillmentLineItem/${l.id}`,
       newVariantId: l.action === "CAMBIO" ? "gid://shopify/ProductVariant/9" : null,
+      newVariantTitle: l.action === "CAMBIO" ? "M" : null,
       reason: "size",
       notes: null,
     })),

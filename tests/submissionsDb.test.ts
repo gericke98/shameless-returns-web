@@ -36,6 +36,7 @@ const meta = (id: number, newVariantId: string | null = null) => ({
   shopifyLineItemId: `li-${id}`,
   fulfillmentLineItemId: `gid://shopify/FulfillmentLineItem/${id}`,
   newVariantId,
+  newVariantTitle: newVariantId ? "M" : null,
   reason: "size",
   notes: null,
 });

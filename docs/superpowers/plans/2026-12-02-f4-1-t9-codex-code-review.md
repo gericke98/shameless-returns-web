@@ -94,3 +94,17 @@ The official primitives fit the approved design: [Stripe expiration](https://doc
 I read the approved plan, all three prior reviews, the diff, all 55 touched files, and their tests. **No requested local input was unavailable.** `.claude/skills/` does not exist. Full Shopify schema validation was unavailable because the toolkit entry call required approval under an approval-never policy; the versioned quantity documentation opened successfully.
 
 TypeScript and ESLint on the reviewed production files passed. Four focused in-memory checks reproduced findings 1–4. I did not run the full suite, pg16 cluster tests or artifact-producing build under the read-only restriction. Git status remained clean; `diff --check` reported two added blank lines at EOF.
+
+## Fix round (2026-12-02) — all six findings closed, plus F7
+Commits on `feat/f4-1-lifecycle`: 7b9de0c (F1+F6 lifecycle SKU reader on 2026-01; absence only from a complete answer,
+anything else retries), d669a79 (F2 per-call Stripe timeout = remaining budget, `maxNetworkRetries: 0`), 6c75ae2 (F3
+config gate skipped while a confirmation is unapplied), ade6060 (F4 lost outcome → reload → `finish`; `markUnknown`
+fenced by claim token), d804975 (F5 two-connection overlapping races, both orders; the "A loses lines" test deleted),
+492d151 (EOF), 4729b02 (F7 #313313: cancel + SELF pin use `return_shipments.amphora_return_id`; SELF-404 tolerance gone).
+Each with a revert proof (see agent report). Coordinator's gates on 4729b02: tsc 0, eslint 0, diff --check clean,
+single-fork 173 files / 1980 passed, build 26 steps / 1 workflow. All mechanisms judged FOUNDATION.
+Open for Santi (from the fix round):
+1. Pre-lifecycle submissions have no `return_shipments` row → customer cancel refuses + alerts after cutover.
+2. The effect claim does not check a cancellation hold: a SELF `amphora_create` can dispatch after cancel read `none`.
+3. `lib/amphoraWebhook.ts` derives our order from the `SHP ` prefix (name fallback for `RET`); should look up the stored id.
+4. F3: if the confirmation's own provider is unconfigured, recovery restarts the run every tick.

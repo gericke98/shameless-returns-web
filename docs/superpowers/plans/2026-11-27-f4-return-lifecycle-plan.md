@@ -564,4 +564,4 @@ pre-registration ("Already exists one return with this id"). Repaired by hand (R
 On `feat/f4-1-lifecycle`, create/approve already use `return_shipments.amphora_return_id`, but **cancellation
 (`lib/server/handlers/customer/cancelReturn.ts:99`) and the SELF tracking pin (`lib/pinSelfTracking.ts:28`) still derive
 `SHP <order id>`**. Proposed (FOUNDATION, rule 4): both read the stored id; a missing id is a fact to alert on, not a
-404 to tolerate. Not yet in T9 scope — decision pending.
+404 to tolerate. **Decided 2026-12-02 (Santi): in F4-1**, built as T9 fix F7 (cancel + SELF pin read `return_shipments.amphora_return_id`; SELF-404 tolerance removed; missing id on a non-SELF submission refuses + alerts).

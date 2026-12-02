@@ -90,9 +90,9 @@ describe("Codex #2: an operator's confirmation is applied by effect identity, no
     // The reminder went out, its outcome was lost (unknown), and an operator
     // confirmed it from Postmark — after which the customer's tracking was verified.
     await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key, state, claim_token, generation, request,
-               dispatched_at, outcome_at, external_id, resolution, resolved_by, resolved_at)
+               dispatched_at, outcome_at, external_id, resolution, resolution_id, resolved_by, resolved_at)
              VALUES ($1, 'notify', 'reminder', 'resolved', gen_random_uuid(), 1, '{}'::jsonb, now(), now(),
-                     'pm-msg-1', 'confirmed', 'santi', now())`, [SHIP]);
+                     'pm-msg-1', 'confirmed', gen_random_uuid(), 'santi', now())`, [SHIP]);
     await q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state, decided_by, decided_at)
              VALUES ($1, $2, 'NX9', 'NACEX', 'https://nacex/NX9', 'verified', 'ops', now())`, [ATTEMPT, SHIP]);
     amphora.approve.mockResolvedValueOnce({ id: "RET 9", internal_status: "APROVED", carrier: "NACEX", carrier_number: "NX9" });

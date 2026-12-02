@@ -5,17 +5,20 @@ import "server-only";
 // is unfinished and nothing is moving it.
 //
 // Eligible = the lifecycle may still dispatch for it, it is past a 2-minute
-//   grace (the request that accepted it is starting its run), AND
-//   - unfinished: a planned effect is `undispatched|dispatched`, OR an
-//     operator's confirmation is not applied yet (`resolved/confirmed`,
-//     `applied_at IS NULL`, §1c — whatever its plan position or downstream
-//     prerequisites), OR a SELF shipment has no confirmed approval;
-//   - NOT stopped: no effect matches lanes.ts `stopsLifecycleSql` — the same
-//     rule the run uses (§2);
-//   - NOT waiting for a label: a CORREOS shipment whose label is confirmed and
-//     applied, whose `notify:label` is undispatched, and with no label on file
-//     (preconditions.ts `labelOnFile`, the run's own rule, §3). A label stored
-//     later makes it eligible again.
+//   grace (the request that accepted it is starting its run), AND EITHER
+//   - (unfinished AND NOT stopped AND NOT waiting for a label), where
+//     - unfinished: a planned effect is `undispatched|dispatched`, OR a SELF
+//       shipment has no confirmed approval;
+//     - NOT stopped: no effect matches lanes.ts `stopsLifecycleSql` — the same
+//       rule the run uses (§2);
+//     - NOT waiting for a label: a CORREOS shipment whose label is confirmed
+//       and applied, whose `notify:label` is undispatched, and with no label
+//       on file (preconditions.ts `labelOnFile`, the run's own rule, §3). A
+//       label stored later makes it eligible again;
+//   - OR an operator's confirmation is not applied yet (`resolved/confirmed`,
+//     `applied_at IS NULL`, §1c — whatever its plan position, whatever stopped
+//     the run, F4-1 T9.3): the run applies it and stops again. Once applied
+//     (or refused back to `unknown`) it is no longer a reason.
 //
 // Fair rotation (C4): candidates are read oldest-CHECKED first
 // (`lifecycle_checked_at NULLS FIRST, id`) and stamped as each is checked, so
@@ -80,26 +83,32 @@ export async function lifecycleCandidates(limit: number): Promise<Candidate[]> {
        WHERE ${lifecycleMayDispatch(sql`s`)}
          AND s.processing_at < now() - ${GRACE}::interval
          AND (
-           EXISTS (SELECT 1 FROM shipment_effects e
-                    WHERE e.shipment_id = sh.id AND e.seq IS NOT NULL
-                      AND e.state IN ('undispatched', 'dispatched'))
+           (
+             (
+               EXISTS (SELECT 1 FROM shipment_effects e
+                        WHERE e.shipment_id = sh.id AND e.seq IS NOT NULL
+                          AND e.state IN ('undispatched', 'dispatched'))
+               OR (sh.method = 'SELF' AND NOT EXISTS (
+                     SELECT 1 FROM shipment_effects e
+                      WHERE e.shipment_id = sh.id AND e.kind = 'amphora_approve'
+                        AND (e.state = 'confirmed' OR (e.state = 'resolved' AND e.resolution = 'confirmed'))))
+             )
+             AND NOT EXISTS (SELECT 1 FROM shipment_effects e WHERE e.shipment_id = sh.id AND ${stopsLifecycleSql(sql`e`)})
+             AND NOT (
+               sh.method = 'CORREOS'
+               AND EXISTS (SELECT 1 FROM shipment_effects e
+                            WHERE e.shipment_id = sh.id AND e.kind = 'correos_label' AND e.applied_at IS NOT NULL)
+               AND EXISTS (SELECT 1 FROM shipment_effects e
+                            WHERE e.shipment_id = sh.id AND e.kind = 'notify' AND e.command_key = 'label'
+                              AND e.state = 'undispatched')
+               AND NOT ${labelOnFile(sql`sh`)}
+             )
+           )
+           -- T9.3: an operator's confirmation not applied yet is work, whatever
+           -- else stopped the run (a stopped run applies resolutions and stops).
            OR EXISTS (SELECT 1 FROM shipment_effects e
                        WHERE e.shipment_id = sh.id AND e.state = 'resolved' AND e.resolution = 'confirmed'
                          AND e.applied_at IS NULL)
-           OR (sh.method = 'SELF' AND NOT EXISTS (
-                 SELECT 1 FROM shipment_effects e
-                  WHERE e.shipment_id = sh.id AND e.kind = 'amphora_approve'
-                    AND (e.state = 'confirmed' OR (e.state = 'resolved' AND e.resolution = 'confirmed'))))
-         )
-         AND NOT EXISTS (SELECT 1 FROM shipment_effects e WHERE e.shipment_id = sh.id AND ${stopsLifecycleSql(sql`e`)})
-         AND NOT (
-           sh.method = 'CORREOS'
-           AND EXISTS (SELECT 1 FROM shipment_effects e
-                        WHERE e.shipment_id = sh.id AND e.kind = 'correos_label' AND e.applied_at IS NOT NULL)
-           AND EXISTS (SELECT 1 FROM shipment_effects e
-                        WHERE e.shipment_id = sh.id AND e.kind = 'notify' AND e.command_key = 'label'
-                          AND e.state = 'undispatched')
-           AND NOT ${labelOnFile(sql`sh`)}
          )
        ORDER BY s.lifecycle_checked_at NULLS FIRST, s.id
        LIMIT ${limit}`)

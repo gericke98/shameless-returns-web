@@ -10,7 +10,9 @@ import "server-only";
 //   --redispatch               provably never happened: the effect goes back to
 //                              undispatched and the next run sends it
 // Every decision keeps the frozen request and the earlier evidence, and adds
-// the operator's. Lifecycle recovery restarts the run afterwards (R1).
+// the operator's. Every decision gets its own `resolution_id` (F4-1 T9.3,
+// R1-4), the identity an adoption is bound to; the previous one is kept in
+// `evidence`. Lifecycle recovery restarts the run afterwards (R1).
 //
 // The send fence (T7 §1a): `--redispatch` of an `unknown` effect is refused
 // until the row's own `dispatched_at + SEND_FENCE_SECONDS`. The original
@@ -99,18 +101,21 @@ export async function resolveEffect(
           UPDATE shipment_effects
              SET state = 'undispatched', claim_token = NULL, generation = NULL, request = NULL,
                  dispatched_at = NULL, outcome_at = NULL, external_id = NULL,
-                 resolution = 'redispatch', resolved_by = ${decision.by}, resolved_at = now(),
+                 resolution = 'redispatch', resolution_id = gen_random_uuid(),
+                 resolved_by = ${decision.by}, resolved_at = now(),
                  last_error = NULL,
                  evidence = jsonb_build_object('operator', ${record}::jsonb, 'redispatched_request', request,
-                                               'before', evidence, 'previous_state', state)
+                                               'before', evidence, 'previous_state', state,
+                                               'previous_resolution_id', resolution_id)
            WHERE id = ${effectId} AND ${redispatchable}
           RETURNING id`
       : sql`
           UPDATE shipment_effects
-             SET state = 'resolved', resolution = ${decision.verb},
+             SET state = 'resolved', resolution = ${decision.verb}, resolution_id = gen_random_uuid(),
                  external_id = ${decision.verb === "confirmed" ? decision.externalId : null},
                  resolved_by = ${decision.by}, resolved_at = now(),
-                 evidence = jsonb_build_object('operator', ${record}::jsonb, 'before', evidence)
+                 evidence = jsonb_build_object('operator', ${record}::jsonb, 'before', evidence,
+                                               'previous_resolution_id', resolution_id)
            WHERE id = ${effectId} AND state = 'unknown'
           RETURNING id`;
   const written = rowsOf(await writeDb(job).execute(statement)).length === 1;

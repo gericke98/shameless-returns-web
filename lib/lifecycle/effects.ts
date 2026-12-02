@@ -92,6 +92,8 @@ export type EffectRow = {
   evidence: unknown;
   last_error: string | null;
   resolution: "confirmed" | "rejected" | "redispatch" | null;
+  /** One id per operator decision (resolveEffect.ts): what an adoption is bound to (T9.3, R1-4). */
+  resolution_id: string | null;
   seq: number | null;
   dispatched_at: Date | string | null;
   applied_at: Date | string | null;
@@ -422,18 +424,50 @@ async function markNotConfigured(scope: LifecycleScope, row: EffectRow, error: S
   );
 }
 
-function resultOf(row: EffectRow): EffectResult | null {
+/**
+ * What a row says, settled (F4-1 T9.3): an outcome, or an operator's
+ * confirmation that still awaits application — a type no caller can return
+ * as an `EffectResult`, so an unapplied confirmation is never answered
+ * `confirmed` (`finish` applies it first). Null while there is no outcome yet
+ * (`undispatched`, `dispatched`).
+ */
+type Settled = EffectResult | { status: "awaits-application"; row: EffectRow };
+
+function settledOf(row: EffectRow): Settled | null {
   if (row.state === "confirmed") return { status: "confirmed", externalId: row.external_id, evidence: row.evidence };
   if (row.state === "rejected") return { status: "rejected", reason: row.last_error ?? "rejected", state: "rejected" };
   if (row.state === "refused") return { status: "rejected", reason: row.last_error ?? "refused", state: "refused" };
   if (row.state === "unknown") return { status: "unknown", effectId: row.id };
   if (row.state === "resolved") {
-    if (row.resolution === "confirmed") return { status: "confirmed", externalId: row.external_id, evidence: row.evidence };
+    if (row.resolution === "confirmed") {
+      return row.applied_at === null
+        ? { status: "awaits-application", row }
+        : { status: "confirmed", externalId: row.external_id, evidence: row.evidence };
+    }
     if (row.resolution === "rejected") {
       return { status: "rejected", reason: row.last_error ?? "rejected by operator", state: "resolved" };
     }
   }
   return null;
+}
+
+/**
+ * The single exit (T9.3): what is true of the effect NOW, as an answer. An
+ * operator's unapplied confirmation is applied first (`adoptResolved`); a row
+ * still `dispatched` is re-entered (never re-sent); a row that cannot be read
+ * is `unknown`. Only `runEffect` itself goes on to send an `undispatched` row,
+ * so one here (the claim lost on the generation — `afterLostClaim`) is not
+ * this run's to answer.
+ */
+async function finish<Req>(spec: EffectSpec<Req>, row: EffectRow | null, effectId: string): Promise<EffectResult> {
+  if (!row) return { status: "unknown", effectId };
+  const settled = settledOf(row);
+  if (settled?.status === "awaits-application") return adoptResolved(spec, settled.row);
+  if (settled) return settled;
+  if (row.state === "dispatched") return reenter(spec, row);
+  throw new FatalError(
+    `effect ${row.id}: generation ${spec.scope.generation} no longer owns submission ${spec.scope.submissionId}`
+  );
 }
 
 /**
@@ -451,13 +485,8 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
 
   // §1c + N3: an operator's confirmation is applied once — domain writes or
   // none — and recorded; never by plan position, never skipped for a kind
-  // without `onConfirmed`.
-  if (awaitsApplication(row)) return adoptResolved(spec, row);
-
-  const settled = resultOf(row);
-  if (settled) return settled;
-
-  if (row.state === "dispatched") return reenter(spec, row);
+  // without `onConfirmed`. Every answer below goes through `finish`.
+  if (row.state !== "undispatched") return finish(spec, row, row.id);
 
   // undispatched
   let request: Req;
@@ -493,16 +522,14 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
       if (await recordConfirmed(spec, row.id, token, outcome)) {
         return { status: "confirmed", externalId: outcome.externalId, evidence: outcome.evidence };
       }
-      // The claim no longer holds (an operator acted): read what is true now.
-      const now = await loadEffect(spec.scope, spec.ref);
-      return (now && resultOf(now)) ?? { status: "unknown", effectId: row.id };
+      // The claim no longer holds (an operator acted): what is true now, applied.
+      return afterLostOutcome(spec, row.id);
     }
     case "rejected": {
       if (await recordRejected(spec.scope, row.id, token, outcome.reason, outcome.evidence)) {
         return { status: "rejected", reason: outcome.reason, state: "rejected" };
       }
-      const now = await loadEffect(spec.scope, spec.ref);
-      return (now && resultOf(now)) ?? { status: "unknown", effectId: row.id };
+      return afterLostOutcome(spec, row.id);
     }
     case "not-sent":
       await release(spec.scope, row.id, token, `not-sent: ${outcome.reason}`);
@@ -523,8 +550,21 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
   }
 }
 
+/**
+ * This sender's outcome write matched nothing: its claim no longer holds (an
+ * operator decided, or a later claim owns the row). Answer what is true now
+ * through `finish` — except a row that is `dispatched` (or `undispatched`)
+ * again, which belongs to a later claim this sender must not touch: `unknown`,
+ * written by no one.
+ */
+async function afterLostOutcome<Req>(spec: EffectSpec<Req>, effectId: string): Promise<EffectResult> {
+  const now = await loadEffect(spec.scope, spec.ref);
+  if (now?.state === "dispatched" || now?.state === "undispatched") return { status: "unknown", effectId };
+  return finish(spec, now, effectId);
+}
+
 /** The effect is an operator's confirmation whose domain writes have not been applied (§1c). */
-const awaitsApplication = (row: EffectRow) => row.state === "resolved" && row.resolution === "confirmed" && row.applied_at === null;
+const awaitsApplication = (row: EffectRow) => settledOf(row)?.status === "awaits-application";
 
 /**
  * Apply ONE operator confirmation, by the effect's identity — whether or not
@@ -558,13 +598,10 @@ export async function resolutionsToApply(scope: LifecycleScope, shipmentId: stri
  * generation no longer owns the submission.
  */
 async function afterLostClaim<Req>(spec: EffectSpec<Req>, row: EffectRow): Promise<EffectResult> {
-  const now = await loadEffect(spec.scope, spec.ref);
-  if (now && now.state !== "undispatched") return resultOf(now) ?? reenter(spec, now);
-  // Still undispatched, so the claim lost on the generation or the submission
-  // state: this run is no longer the lifecycle's owner.
-  throw new FatalError(
-    `effect ${row.id}: generation ${spec.scope.generation} no longer owns submission ${spec.scope.submissionId}`
-  );
+  // Still undispatched means the claim lost on the generation or the
+  // submission state: this run is no longer the lifecycle's owner (`finish`
+  // says so).
+  return finish(spec, await loadEffect(spec.scope, spec.ref), row.id);
 }
 
 /** An earlier attempt dispatched and recorded no outcome. Never send again. */
@@ -575,8 +612,7 @@ async function reenter<Req>(spec: EffectSpec<Req>, row: EffectRow): Promise<Effe
       if (await recordConfirmed(spec, row.id, row.claim_token, found)) {
         return { status: "confirmed", externalId: found.externalId, evidence: found.evidence };
       }
-      const now = await loadEffect(spec.scope, spec.ref);
-      return (now && resultOf(now)) ?? { status: "unknown", effectId: row.id };
+      return afterLostOutcome(spec, row.id);
     }
   }
   await markUnknown(spec.scope, row, "dispatched by an earlier attempt with no recorded outcome; provider evidence does not show it");
@@ -585,19 +621,82 @@ async function reenter<Req>(spec: EffectSpec<Req>, row: EffectRow): Promise<Effe
 
 /**
  * Apply a confirmed operator resolution (§1c, N3): its domain writes — zero
- * or more (see `adopt`) — and `applied_at`, in ONE transaction, guarded
- * `applied_at IS NULL` so it lands once. The operator's audit stays in
+ * or more (see `adopt`) — and `applied_at`, in ONE transaction. Bound to ONE
+ * decision (T9.3, R1-4): every statement carries `resolution_id = R` with
+ * "resolved, confirmed, not applied", so a stale adopter — whose provider read
+ * outlived a newer decision — writes nothing. A write that returns no row
+ * means a newer decision or another adopter won: read again and `finish`;
+ * nothing is answered from a stale read. The operator's audit stays in
  * `evidence`; the provider's read-back is not written over it.
+ *
+ * A provider read that contradicts the operator (`adopt` throws a
+ * FatalError) is `resolved → unknown` under the same R guard, with its alert
+ * (`adoption-refused:<R>`) in the same statement: never a failure of the
+ * submission, never a restart loop — a human decides again.
  */
 async function adoptResolved<Req>(spec: EffectSpec<Req>, row: EffectRow): Promise<EffectResult> {
   if (!row.external_id) throw new FatalError(`effect ${row.id}: resolved confirmed with no external id`);
-  const outcome = spec.adopt ? await spec.adopt(row.external_id) : { externalId: row.external_id, evidence: row.evidence };
-  const unapplied = sql`g.id = ${row.id} AND g.state = 'resolved' AND g.resolution = 'confirmed' AND g.applied_at IS NULL`;
+  if (!row.resolution_id) throw new FatalError(`effect ${row.id}: resolved confirmed with no resolution id`);
+  const R = row.resolution_id;
+  const unapplied = sql`g.id = ${row.id} AND g.resolution_id = ${R}
+                        AND g.state = 'resolved' AND g.resolution = 'confirmed' AND g.applied_at IS NULL`;
+
+  let outcome: { externalId: string | null; evidence: unknown };
+  try {
+    outcome = spec.adopt ? await spec.adopt(row.external_id) : { externalId: row.external_id, evidence: row.evidence };
+  } catch (error) {
+    if (!FatalError.is(error)) throw error; // a failed read: Workflow retries the step
+    const reason = `adoption refused: ${error.message}`;
+    await changeWithAlert(
+      spec.scope,
+      sql`
+        UPDATE shipment_effects g SET state = 'unknown', last_error = ${reason}, outcome_at = now()
+         WHERE ${unapplied}
+        RETURNING g.id`,
+      {
+        dedupeKey: `adoption-refused:${R}`,
+        subject: `RETURN EFFECT ADOPTION REFUSED — ${row.kind} for submission ${spec.scope.submissionId}`,
+        body: [
+          `An operator recorded ${row.kind}${row.command_key ? ` (${row.command_key})` : ""} as confirmed with`,
+          `id ${row.external_id}, and the provider's own record contradicts it. Nothing was applied;`,
+          `the effect is unknown again and the lifecycle waits for a new decision.`,
+          ``,
+          `Order:       ${spec.scope.orderId}`,
+          `Submission:  ${spec.scope.submissionId}`,
+          `Effect:      ${row.id}`,
+          `Why:         ${error.message}`,
+          ``,
+          `Check the provider, then record what is true:`,
+          `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-effect.ts --effect ${row.id} --confirmed <external id> --by <you> --evidence "<what you saw>" --write`,
+          `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-effect.ts --effect ${row.id} --rejected --by <you> --evidence "<what you saw>" --write`,
+        ].join("\n"),
+      }
+    );
+    return afterStaleAdoption(spec, row);
+  }
+
   const guard = sql`EXISTS (SELECT 1 FROM shipment_effects g WHERE ${unapplied})`;
-  await writer(spec.scope).transact([
+  const results = await writer(spec.scope).transact([
     sql`SELECT id FROM shipment_effects WHERE id = ${row.id} FOR UPDATE`,
     ...(spec.onConfirmed?.(outcome, guard) ?? []),
-    sql`UPDATE shipment_effects g SET applied_at = now() WHERE ${unapplied}`,
+    sql`UPDATE shipment_effects g SET applied_at = now() WHERE ${unapplied} RETURNING g.id`,
   ]);
-  return { status: "confirmed", externalId: outcome.externalId, evidence: outcome.evidence };
+  if ((results[results.length - 1] ?? []).length === 1) {
+    return { status: "confirmed", externalId: outcome.externalId, evidence: outcome.evidence };
+  }
+  return afterStaleAdoption(spec, row);
+}
+
+/**
+ * An adoption's guarded write returned no row, or its refusal did: read
+ * again. A newer decision is answered (and applied) on its own terms; a row
+ * that still shows THIS decision unapplied cannot be — the guard would have
+ * held — so it is an error, never a loop.
+ */
+async function afterStaleAdoption<Req>(spec: EffectSpec<Req>, row: EffectRow): Promise<EffectResult> {
+  const now = await loadEffect(spec.scope, spec.ref);
+  if (now && settledOf(now)?.status === "awaits-application" && now.resolution_id === row.resolution_id) {
+    throw new Error(`effect ${row.id}: decision ${row.resolution_id} is unapplied but its guarded write matched nothing`);
+  }
+  return finish(spec, now, row.id);
 }

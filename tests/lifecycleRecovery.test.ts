@@ -310,6 +310,27 @@ describe("lifecycle recovery: what it does per run state", () => {
     }
   });
 
+  it("gap c: an unapplied confirmation whose OWN provider is not configured waits for config — no restart on any tick", async () => {
+    await seed(A, "AMPHORA", { runId: "r1" });
+    wf.status.set("r1", "failed");
+    await set(A, "shopify_return", "", "unknown");
+    const [{ id }] = await q(`SELECT id FROM shipment_effects WHERE kind = 'shopify_return'`);
+    await resolveEffect(systemTarget("resolve-effect"), id, { verb: "confirmed", externalId: "gid://shopify/Return/9", by: "santi", evidence: "in Shopify" }, { write: true });
+    const saved = process.env.SHOPIFY_ADMIN_TOKEN;
+    delete process.env.SHOPIFY_ADMIN_TOKEN;
+    try {
+      for (let tick = 0; tick < 3; tick++) {
+        expect(await recover()).toMatchObject({ started: [], waitingForConfig: [{ submission: A.sub, kind: "shopify_return", commandKey: "" }] });
+      }
+    } finally {
+      process.env.SHOPIFY_ADMIN_TOKEN = saved;
+    }
+    expect(wf.start).not.toHaveBeenCalled();
+    expect(await sub(A)).toMatchObject({ lifecycle_generation: 1 });
+    // Configured again: the run is started to apply it.
+    expect((await recover()).started).toEqual([{ submission: A.sub, generation: 2 }]);
+  });
+
   it("C4: fair rotation — skipped candidates move to the back; the scan reaches everyone", async () => {
     for (const [t, run] of [[A, "ra"], [B, "rb"], [C, "rc"]] as const) {
       await seed(t, "SELF", { runId: run });

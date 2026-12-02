@@ -26,12 +26,14 @@ import "server-only";
 // back and never monopolise the scan.
 //
 // Per candidate:
-//   - its next undispatched effect's provider is not configured here, and it
-//     has no operator confirmation to apply → skip (waitingForConfig) — no
-//     generation churn on a preview without Amphora. The gate is about
-//     DISPATCHING new effects only: an unapplied confirmation is applied by the
-//     run first (workflows/returnLifecycle.ts `applyResolutions`), whatever the
-//     next effect needs (Codex T9 review #3);
+//   - configuration is asked of what the run will do FIRST → skip
+//     (waitingForConfig) when it is missing — no generation churn on a preview
+//     without Amphora:
+//       - an operator's confirmation awaiting application is applied first
+//         (workflows/returnLifecycle.ts `applyResolutions`), so the gate is the
+//         configuration of THOSE confirmations' own providers, whatever the
+//         next effect needs (Codex T9 review #3; gap c);
+//       - otherwise, the next undispatched effect's;
 //   - its run is `running` → skip; a SELF run whose shipment has a `verified`
 //     attempt with no `amphora_approve` for it is re-woken from the data
 //     (round-2 C7: a producer that died between commit and resume);
@@ -71,8 +73,8 @@ type Candidate = {
   method: string;
   /** The effect the run would send next (its first undispatched one), if any. */
   next: { kind: EffectKind; commandKey: string } | null;
-  /** An operator's confirmation on this shipment is not applied yet (§1c, T9.3). */
-  unapplied: boolean;
+  /** The operator confirmations on this shipment not applied yet (§1c, T9.3), in apply order. */
+  unapplied: Array<{ kind: EffectKind; commandKey: string }>;
 };
 
 /** The eligible submissions, oldest-checked first. */
@@ -81,9 +83,11 @@ export async function lifecycleCandidates(limit: number): Promise<Candidate[]> {
     await readQuery(sql`
       SELECT s.id, s.order_id, sh.method,
              next_effect.kind AS next_kind, next_effect.command_key AS next_command_key,
-             EXISTS (SELECT 1 FROM shipment_effects e
-                      WHERE e.shipment_id = sh.id AND e.state = 'resolved' AND e.resolution = 'confirmed'
-                        AND e.applied_at IS NULL) AS unapplied
+             COALESCE((SELECT json_agg(json_build_object('kind', e.kind, 'commandKey', e.command_key)
+                                       ORDER BY e.seq NULLS LAST, e.created_at, e.id)
+                         FROM shipment_effects e
+                        WHERE e.shipment_id = sh.id AND e.state = 'resolved' AND e.resolution = 'confirmed'
+                          AND e.applied_at IS NULL), '[]'::json) AS unapplied
         FROM return_submissions s
         JOIN return_shipments sh ON sh.submission_id = s.id AND sh.order_id = s.order_id
         LEFT JOIN LATERAL (SELECT e.kind, e.command_key FROM shipment_effects e
@@ -126,7 +130,10 @@ export async function lifecycleCandidates(limit: number): Promise<Candidate[]> {
     orderId: String(r.order_id),
     method: String(r.method),
     next: r.next_kind ? { kind: r.next_kind as EffectKind, commandKey: String(r.next_command_key) } : null,
-    unapplied: r.unapplied === true,
+    unapplied: (typeof r.unapplied === "string" ? JSON.parse(r.unapplied) : r.unapplied ?? []).map((u: any) => ({
+      kind: u.kind as EffectKind,
+      commandKey: String(u.commandKey),
+    })),
   }));
 }
 
@@ -177,9 +184,11 @@ export async function recoverLifecycles(
     const job = mint(orderId);
     try {
       await stampChecked(job, submissionId);
-      // Dispatching waits for configuration; applying a confirmation does not.
-      if (candidate.next && !candidate.unapplied && !effectConfigured(candidate.next)) {
-        report.waitingForConfig.push({ submission: submissionId, ...candidate.next });
+      // What the run does first needs its configuration here (see the header).
+      const first = candidate.unapplied.length > 0 ? candidate.unapplied : candidate.next ? [candidate.next] : [];
+      const unconfigured = first.find((effect) => !effectConfigured(effect));
+      if (unconfigured) {
+        report.waitingForConfig.push({ submission: submissionId, ...unconfigured });
         continue;
       }
       const { generation, state } = await lifecycleRunState(submissionId, orderId);

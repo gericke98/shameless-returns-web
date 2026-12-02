@@ -239,6 +239,13 @@ export async function getAmphoraReturnsByOrderName(orderName: string): Promise<A
   return getAllReturnPages({ order_names: orderName });
 }
 
+/** The returns of these order names (max 50 per the spec), across all pages. */
+export async function getAmphoraReturnsByOrderNames(orderNames: readonly string[]): Promise<AmphoraReturn[]> {
+  if (orderNames.length === 0) return [];
+  if (orderNames.length > 50) throw new Error(`getAmphoraReturnsByOrderNames: ${orderNames.length} names, the API takes at most 50`);
+  return getAllReturnPages({ order_names: orderNames.join(",") });
+}
+
 /** The returns with these Amphora ids (max 50 per the spec), across all pages. */
 export async function getAmphoraReturnsByIds(ids: readonly string[]): Promise<AmphoraReturn[]> {
   if (ids.length === 0) return [];

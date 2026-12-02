@@ -533,3 +533,18 @@ Left for the isolated-preview kill-and-resume E2E: the Vercel world (atomic star
 a real function kill + replay, multi-day sleep, Neon HTTP transactions under concurrency, real provider answers, the
 recovery cron (schedule, 80 s budget), real Stripe signatures. Untested: `WorkflowStartError` (unknown start outcome);
 the local world never produces it, and recovery's same-generation start would resolve it via HookConflictError.
+
+### F4-1 whole-branch Codex review (2026-12-01, on `9bdfd5b`) → NOT SHIP; fix round T9
+Full output: `2026-12-01-f4-1-branch-codex-review.md`. 7 findings, all PATCH. Coordinator re-read the code and
+confirmed 1, 2, 4, 5; 3 and 6 reproduced by Codex, not yet re-checked; 7 is a test gap.
+1 (blocker) a `processing` submission does not exclude another proposal/checkout for the same lines (only index:
+one AWAITING per order) — F4 widens main's seconds-long window to the lifecycle's duration. 2 a claimant's lost write
+returns a resolved-confirmed effect as `confirmed` without `adoptResolved` (effects.ts:497). 3 a terminal provider
+outcome and the submission's `failed`/alert are not one durable boundary. 4 shopify_return drops a non-refundable
+agreed line and confirms. 5 amphora_create drops an unresolved SKU and confirms. 6 Correos customs + email contents read
+the whole order, not this submission's lines. 7 the two-label test never runs the body.
+**Decisions (Santi, 2026-12-01):** (D-T9a) an agreed return that cannot be done IN FULL (a line not refundable in
+Shopify, or a SKU that does not resolve) is refused WHOLE with an ops alert naming the lines — nothing partial is ever
+booked; supersedes the "SKUs as today" carry-over and the open "dropped-SKU policy". (D-T9b) whenever the Shopify return
+cannot be created — Shopify's rejection OR our own refusal — the submission becomes `failed`, with its alert in the same
+statement; supersedes the T8 open point (own refusal left it `processing`).

@@ -188,6 +188,9 @@ export const returnLabels = pgTable(
     // F4 (drizzle/0017): the shipment this label belongs to. NULL only for
     // labels made before the lifecycle existed (one per order then).
     shipmentId: uuid("shipment_id"),
+    // F4-4a (drizzle/0018): the parcel this label is for; legacy labels are
+    // bound by the cutover's census decision.
+    registrationId: uuid("registration_id"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -363,12 +366,9 @@ export const returnShipments = pgTable("return_shipments", {
   submissionId: uuid("submission_id").notNull().unique(),
   orderId: text("order_id").notNull(),
   method: text("method").notNull(),
-  amphoraReturnId: text("amphora_return_id").unique(),
-  amphoraExternalId: text("amphora_external_id").unique(),
-  locator: text("locator"),
-  carrier: text("carrier"),
-  carrierUrl: text("carrier_url"),
-  status: text("status"),
+  // F4-4a (drizzle/0018): the parcel this submission travels in. The physical
+  // facts (Amphora ids, locator, carrier, status) are the registration's.
+  registrationId: uuid("registration_id").notNull(),
   lastTrackingKey: text("last_tracking_key"),
   lastTrackingLocator: text("last_tracking_locator"),
   cancelledAt: timestamp("cancelled_at", { withTimezone: true }),
@@ -416,6 +416,8 @@ export const trackingAttempts = pgTable("tracking_attempts", {
   carrier: text("carrier").notNull(),
   carrierUrl: text("carrier_url").notNull(),
   state: text("state").notNull().default("submitted"),
+  // F4-4a: portal | legacy_order | amphora_override (drizzle/0018).
+  source: text("source").notNull().default("portal"),
   decidedBy: text("decided_by"),
   submittedAt: timestamp("submitted_at", { withTimezone: true }).notNull().defaultNow(),
   decidedAt: timestamp("decided_at", { withTimezone: true }),
@@ -579,6 +581,163 @@ export const legacyReplacementCensus = pgTable("legacy_replacement_census", {
   ordersFound: integer("orders_found").notNull(),
   runBy: text("run_by").notNull(),
   completedAt: timestamp("completed_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+// ── F4-4a (drizzle/0018): parcel registrations ─────────────────────────────
+
+/** An operator's parcel decision (registration-ops decide/link). */
+export const parcelDecisions = pgTable("parcel_decisions", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  orderId: text("order_id").notNull(),
+  payload: jsonb("payload").notNull(),
+  decidedBy: text("decided_by").notNull(),
+  evidence: jsonb("evidence").notNull(),
+  decidedAt: timestamp("decided_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/** The physical parcel: one Amphora record and/or one label. */
+export const parcelRegistrations = pgTable("parcel_registrations", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  orderId: text("order_id").notNull(),
+  origin: text("origin").notNull(),
+  state: text("state").notNull().default("live"),
+  decisionId: uuid("decision_id"),
+  amphoraReturnId: text("amphora_return_id").unique(),
+  amphoraExternalId: text("amphora_external_id").unique(),
+  locator: text("locator"),
+  carrier: text("carrier"),
+  carrierUrl: text("carrier_url"),
+  status: text("status"),
+  receivedItems: jsonb("received_items").$type<Record<string, number>>(),
+  receivedObservedAt: timestamp("received_observed_at", { withTimezone: true }),
+  awaitingRegistrationSince: timestamp("awaiting_registration_since", { withTimezone: true }),
+  cancelledAt: timestamp("cancelled_at", { withTimezone: true }),
+  supersededBy: uuid("superseded_by"),
+  supersededAt: timestamp("superseded_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const registrationLinks = pgTable(
+  "registration_links",
+  {
+    registrationId: uuid("registration_id").notNull(),
+    submissionId: uuid("submission_id").notNull(),
+    orderId: text("order_id").notNull(),
+    shopifyReturnId: text("shopify_return_id"),
+    decidedBy: text("decided_by").notNull(),
+    decisionId: uuid("decision_id"),
+    evidence: jsonb("evidence"),
+    decidedAt: timestamp("decided_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.registrationId, t.submissionId] })]
+);
+
+export const parcelLines = pgTable(
+  "parcel_lines",
+  {
+    registrationId: uuid("registration_id").notNull(),
+    registrationState: text("registration_state").notNull(),
+    orderId: text("order_id").notNull(),
+    productsorderId: integer("productsorder_id").notNull(),
+    submissionId: uuid("submission_id"),
+    shopifyReturnLineItemId: text("shopify_return_line_item_id").notNull(),
+    sku: text("sku").notNull(),
+    quantity: integer("quantity").notNull(),
+    source: text("source").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.registrationId, t.productsorderId] })]
+);
+
+export const receiptReservations = pgTable("receipt_reservations", {
+  productsorderId: integer("productsorder_id").primaryKey(),
+  registrationId: uuid("registration_id").notNull(),
+  orderId: text("order_id").notNull(),
+  sku: text("sku").notNull(),
+  units: integer("units").notNull(),
+  source: text("source").notNull(),
+  decidedBy: text("decided_by"),
+  evidence: jsonb("evidence"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const orderReturnSnapshots = pgTable("order_return_snapshots", {
+  orderId: text("order_id").primaryKey(),
+  orderColumns: jsonb("order_columns").notNull(),
+  labels: jsonb("labels").notNull(),
+  takenAt: timestamp("taken_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const notificationHistory = pgTable("notification_history", {
+  orderId: text("order_id").primaryKey(),
+  registrationId: uuid("registration_id"),
+  key: text("key"),
+  locator: text("locator"),
+  nudgeStage: smallint("nudge_stage").notNull(),
+  source: text("source").notNull(),
+  copiedAt: timestamp("copied_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const parcelInvestigations = pgTable("parcel_investigations", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  subjectKey: text("subject_key").notNull(),
+  registrationId: uuid("registration_id"),
+  submissionId: uuid("submission_id"),
+  orderId: text("order_id").notNull(),
+  cause: text("cause").notNull(),
+  detail: text("detail"),
+  blockedSince: timestamp("blocked_since", { withTimezone: true }).notNull(),
+  alertStage: smallint("alert_stage").notNull().default(0),
+  firstAlertAcceptedAt: timestamp("first_alert_accepted_at", { withTimezone: true }),
+  resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+  resolution: text("resolution"),
+  resolutionRef: text("resolution_ref"),
+  resolvedBy: text("resolved_by"),
+  resolutionEvidence: jsonb("resolution_evidence"),
+});
+
+export const lineDispositions = pgTable("line_dispositions", {
+  productsorderId: integer("productsorder_id").primaryKey(),
+  orderId: text("order_id").notNull(),
+  disposition: text("disposition").notNull(),
+  evidence: jsonb("evidence").notNull(),
+  decidedBy: text("decided_by").notNull(),
+  decidedAt: timestamp("decided_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const parcelDispositions = pgTable("parcel_dispositions", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  orderId: text("order_id").notNull(),
+  subjectKind: text("subject_kind").notNull(),
+  subjectId: text("subject_id").notNull(),
+  disposition: text("disposition").notNull(),
+  evidence: jsonb("evidence").notNull(),
+  decidedBy: text("decided_by").notNull(),
+  decidedAt: timestamp("decided_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const cutoverEvidence = pgTable("cutover_evidence", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  orderId: text("order_id").notNull(),
+  subjectKind: text("subject_kind").notNull(),
+  subjectId: text("subject_id").notNull(),
+  payload: jsonb("payload").notNull(),
+  readAt: timestamp("read_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const registrationCommands = pgTable("registration_commands", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  registrationId: uuid("registration_id").notNull(),
+  orderId: text("order_id").notNull(),
+  kind: text("kind").notNull(),
+  members: uuid("members").array().notNull(),
+  state: text("state").notNull().default("undispatched"),
+  claimToken: uuid("claim_token"),
+  dispatchedAt: timestamp("dispatched_at", { withTimezone: true }),
+  outcome: jsonb("outcome"),
+  outcomeAt: timestamp("outcome_at", { withTimezone: true }),
+  decidedBy: text("decided_by").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
 // APPLYING SCHEMA CHANGES — do NOT run `npx drizzle-kit push:pg`.

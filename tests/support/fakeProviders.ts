@@ -29,6 +29,8 @@ export type ProviderBehaviour = {
   noSkus?: boolean;
   /** Shopify no longer has the order's fulfillment line items (`nodes: [null, …]`). */
   shopifyLinesGone?: boolean;
+  /** returnCreate creates the return, then its answer is lost (HTTP 502): the effect becomes unknown. */
+  shopifyCreateLost?: boolean;
 };
 
 /**
@@ -59,6 +61,8 @@ export function fakeProviders() {
   const sent: Sent[] = [];
   const behaviour: ProviderBehaviour = {};
   const amphoraReturns = new Map<string, any>();
+  /** Shopify returns created, by id (read back by `ReturnById`). */
+  const shopifyReturns = new Map<string, any>();
   let nextReturn = 1;
   let nextMessage = 1;
 
@@ -85,16 +89,21 @@ export function fakeProviders() {
         : [];
       return { order: { returns: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } };
     }
+    if (query.includes("ReturnById")) {
+      const ret = shopifyReturns.get(variables.id);
+      return { node: ret ?? null };
+    }
     if (query.includes("returnCreate")) {
       const input = variables.input;
-      return {
-        returnCreate: {
-          return: {
+      const created = {
             id: "gid://shopify/Return/1",
             name: "#R1",
             returnLineItems: {
+              pageInfo: { hasNextPage: false, endCursor: null },
               nodes: input.returnLineItems.map((l: any, i: number) => ({
                 id: `gid://shopify/ReturnLineItem/${i + 1}`,
+                // Shopify returns what it was asked to (2026-01 ReturnLineItemType.quantity).
+                quantity: l.quantity,
                 fulfillmentLineItem: { id: l.fulfillmentLineItemId },
               })),
             },
@@ -109,10 +118,9 @@ export function fakeProviders() {
                 },
               ],
             },
-          },
-          userErrors: [],
-        },
-      };
+          };
+      shopifyReturns.set(created.id, { ...created, order: { ...created.order, id: input.orderId } });
+      return { returnCreate: { return: created, userErrors: [] } };
     }
     if (query.includes("getVariantSkus")) {
       return {
@@ -134,6 +142,10 @@ export function fakeProviders() {
       const { query, variables } = JSON.parse(String(init?.body ?? "{}"));
       const op = String(query).match(/(?:query|mutation)\s+(\w+)/)?.[1] ?? "?";
       sent.push({ provider: "shopify", op, body: variables });
+      if (op === "CreateReturn" && behaviour.shopifyCreateLost) {
+        shopifyRoot(query, variables); // it happened; the answer never arrives
+        return json({ errors: "upstream" }, 502);
+      }
       return json({ data: answerQuery(flattenInlineFragments(query), shopifyRoot(query, variables)) });
     }
     throw new Error(`fake fetch: unexpected ${href}`);
@@ -224,6 +236,7 @@ export function fakeProviders() {
     reset() {
       sent.length = 0;
       amphoraReturns.clear();
+      shopifyReturns.clear();
       for (const k of Object.keys(behaviour)) delete (behaviour as any)[k];
     },
   };

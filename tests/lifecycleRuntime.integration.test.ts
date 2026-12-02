@@ -49,6 +49,8 @@ import { returnLifecycle } from "@/workflows/returnLifecycle";
 import { DOMESTIC_APPROVAL_KEY, lifecycleToken, type LaneMethod } from "@/lib/lifecycle/lanes";
 import { advanceGeneration, startLifecycle, wakeLifecycle } from "@/lib/lifecycle/run";
 import { lifecycleCandidates, recoverLifecycles } from "@/lib/lifecycle/recovery";
+import { resolveEffect } from "@/lib/lifecycle/resolveEffect";
+import { systemTarget } from "@/lib/server/identity";
 import { processingSubmission } from "./support/lifecycleFixture";
 import { vid } from "./support/verified";
 
@@ -394,20 +396,23 @@ describe("(e) every way the body stops", () => {
     expect(await lifecycleCandidates(10)).toEqual([]);
   });
 
-  it("refused: OUR prerequisite fails (no SKU resolves) — never sent, alerted, the run stops", async () => {
+  it("(T9.5 c) a SKU that does not resolve: the agreement is refused before the Shopify return — nothing is sent anywhere", async () => {
     const { sub, generation } = await lifecycle("AMPHORA");
     providers.behaviour.noSkus = true;
 
     const run = await begin(sub.id, generation);
-    expect(await run.returnValue).toEqual({ stopped: "amphora_create refused" });
+    expect(await run.returnValue).toEqual({ stopped: expect.stringMatching(/^failed: .*resolves to no SKU/) });
 
-    expect(providers.count("amphora", "create")).toBe(0);
+    expect(providers.count("shopify", "CreateReturn")).toBe(0);
+    expect(providers.count("amphora")).toBe(0);
+    expect(providers.count("correos")).toBe(0);
     expect(providers.count("postmark")).toBe(0);
-    expect((await effects()).find((e) => e.kind === "amphora_create")).toMatchObject({
+    expect((await effects()).find((e) => e.kind === "shopify_return")).toMatchObject({
       state: "refused",
-      last_error: expect.stringMatching(/no SKUs resolved/),
+      last_error: expect.stringMatching(/row \d+: variant \S+ resolves to no SKU/),
     });
-    expect((await alerts()).some((k) => k.startsWith("effect-refused:"))).toBe(true);
+    expect((await submission(sub.id)).state).toBe("failed");
+    expect(await alerts()).toContain(`submission-failed:${sub.id}`);
   });
 
   it("rejected (not a notify): the provider's no stops the run with an alert", async () => {
@@ -510,3 +515,57 @@ describe("(e) every way the body stops", () => {
     expect(await lifecycleCandidates(10)).toEqual([]);
   });
 });
+
+describe("(T9.5 f, R1-5) a lost Shopify answer, then an operator's confirmation: the FROZEN check is what is applied", () => {
+  it.each([
+    { lane: "CORREOS" as const, booking: true, sku: true },
+    { lane: "AMPHORA" as const, booking: false, sku: true },
+    { lane: "SELF" as const, booking: false, sku: true },
+  ])("$lane: sl.sku and sh.booking come from the frozen request, every downstream effect books in full, no refundable read during adoption", async (c) => {
+    const { sub, generation, shipmentId } = await lifecycle(c.lane);
+    providers.behaviour.shopifyCreateLost = true;
+
+    const g0 = await begin(sub.id, generation);
+    expect(await g0.returnValue).toEqual({ stopped: "shopify_return unknown" });
+    expect(providers.count("shopify", "CreateReturn")).toBe(1);
+    const refundableReads = providers.count("shopify", "RefundableByFulfillmentLineItem");
+    const skuReads = providers.count("shopify", "getVariantSkus");
+    expect(refundableReads).toBe(1);
+
+    // Ops sees the return in the Shopify admin and confirms it.
+    const shopifyReturn = (await effects()).find((e) => e.kind === "shopify_return");
+    expect(
+      await resolveEffect(systemTarget("resolve-effect"), shopifyReturn.id, { verb: "confirmed", externalId: "gid://shopify/Return/1", by: "ops", evidence: "seen in admin" }, { write: true })
+    ).toMatchObject({ ok: true, written: true });
+    providers.behaviour.shopifyCreateLost = false;
+
+    await processingAgo(sub.id, 3 * 60_000);
+    expect((await recoverLifecycles(mint, { deadline: Date.now() + 30_000 })).started).toEqual([
+      { submission: sub.id, generation: generation + 1 },
+    ]);
+    const g1 = getRun((await submission(sub.id)).workflow_run_id);
+    live.push(g1.runId);
+    if (c.lane === "SELF") await waitForSleep(g1);
+    else expect(await g1.returnValue).toEqual({ done: true });
+
+    // Adoption read the return by id and NEVER re-ran the live checks.
+    expect(providers.count("shopify", "ReturnById")).toBe(1);
+    expect(providers.count("shopify", "RefundableByFulfillmentLineItem")).toBe(refundableReads);
+    expect(providers.count("shopify", "getVariantSkus")).toBe(skuReads);
+    expect(providers.count("shopify", "CreateReturn")).toBe(1);
+    expect((await submission(sub.id)).state).toBe("accepted");
+
+    const lines = await q(`SELECT productsorder_id, sku, return_line_item_id FROM submission_lines WHERE submission_id = $1 ORDER BY 1`, [sub.id]);
+    expect(lines.map((l) => l.sku)).toEqual(c.sku ? ["SKU-111", "SKU-222"] : [null, null]);
+    expect(lines.every((l) => l.return_line_item_id)).toBe(true);
+    const [sh] = await q(`SELECT booking FROM return_shipments WHERE id = $1`, [shipmentId]);
+    if (c.booking) expect(sh.booking).toMatchObject({ sender: { zip: "28001" }, customsRequired: false, parcel: [{ quantity: 1 }, { quantity: 1 }] });
+    else expect(sh.booking).toBeNull();
+
+    // Every downstream effect booked in full: Amphora has BOTH SKUs; Correos labelled once.
+    const create = providers.sent.find((x) => x.provider === "amphora" && x.op === "create");
+    expect(create?.body.return_order.items).toEqual([{ sku: "SKU-111", quantity: 1 }, { sku: "SKU-222", quantity: 1 }]);
+    expect(providers.count("correos")).toBe(c.lane === "CORREOS" ? 1 : 0);
+  });
+});
+

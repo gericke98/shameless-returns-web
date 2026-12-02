@@ -12,7 +12,6 @@ import "server-only";
 import { sql } from "drizzle-orm";
 import { FatalError } from "workflow";
 import { readQuery } from "@/db/drizzle";
-import { getVariantSkusByIds } from "@/db/queries";
 import type { DispatchOutcome, LifecycleScope } from "@/lib/lifecycle/effects";
 import {
   amphoraOrderIdFromShopifyId,
@@ -79,34 +78,25 @@ export function amphoraCreateEffect(scope: LifecycleScope, shipmentId: string): 
       const [order] = rowsOf(await readQuery(sql`SELECT o.order_number, o.email FROM orders o WHERE o.id = ${orderId}`));
       if (!order) throw new FatalError(`order ${orderId} does not exist`);
 
-      // The garments going back: each agreed line's ORIGINAL variant (the
-      // productsorder row's — `submission_lines.new_variant_id` is the
-      // replacement) and the AGREED quantity. Rows by id, never by variant.
+      // The garments going back: each agreed line's SKU as checked and frozen
+      // with the Shopify return (T9.5, D-T9a) and the AGREED quantity. Rows by
+      // id, never by variant; never a second SKU lookup.
       const lines = rowsOf(
         await readQuery(sql`
-          SELECT sl.productsorder_id, sl.quantity, p.variant_id
+          SELECT sl.productsorder_id, sl.quantity, sl.sku
             FROM submission_lines sl
             JOIN return_submissions s ON s.id = sl.submission_id AND s.order_id = ${orderId}
-            LEFT JOIN productsorder p ON p.id = sl.productsorder_id AND p.order_id = ${orderId}
            WHERE sl.submission_id = ${submissionId}
            ORDER BY sl.productsorder_id`)
       );
-      if (lines.length === 0) throw new Error(`submission ${submissionId} has no lines`);
-      const orphan = lines.find((l) => l.variant_id === null || l.variant_id === undefined);
-      if (orphan) throw new FatalError(`line ${orphan.productsorder_id} of submission ${submissionId} has no row on order ${orderId}`);
-
-      // SKUs as today: Amphora's SKU is the Shopify variant SKU; a line whose
-      // SKU does not resolve is left out (logged). None resolving is a
-      // permanent refusal of this effect (T7 §1b): `refused`, alerted, never
-      // retried until someone fixes the SKUs and redispatches it.
-      const skus = await getVariantSkusByIds(lines.map((l) => String(l.variant_id)));
-      const items = lines
-        .map((l) => ({ sku: skus[String(l.variant_id)], quantity: Number(l.quantity) }))
-        .filter((i) => i.sku);
-      if (items.length === 0) throw new FatalError(`submission ${submissionId}: no SKUs resolved for its lines`);
-      if (items.length !== lines.length) {
-        console.error(`Amphora return: resolved ${items.length}/${lines.length} SKUs for submission ${submissionId}`);
+      if (lines.length === 0) throw new FatalError(`submission ${submissionId} has no lines`);
+      const unchecked = lines.filter((l) => !l.sku);
+      if (unchecked.length > 0) {
+        throw new FatalError(
+          `submission ${submissionId}: rows ${unchecked.map((l) => l.productsorder_id).join(", ")} carry no checked SKU`
+        );
       }
+      const items = lines.map((l) => ({ sku: String(l.sku), quantity: Number(l.quantity) }));
 
       const body = buildCreateReturnBody(
         {

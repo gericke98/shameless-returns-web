@@ -82,6 +82,10 @@ const FLI2 = "gid://shopify/FulfillmentLineItem/2";
 const scope = { submissionId: SUB, orderId: "100", generation: 1, job: systemTarget("100", "return-lifecycle") };
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
 const NEVER = sql`false`;
+/** A frozen shopify_return request for row 1 alone (onConfirmed/adopt receive it, T9.5). */
+const FROZEN: any = { input: {}, lines: [{ productsorderId: 1, fulfillmentLineItemId: FLI1, quantity: 1, sku: null }], booking: null };
+const CORREOS_REQ: any = { orderId: "100", body: "<x/>" };
+const AMPHORA_REQ: any = { method: "CORREOS", orderName: "#100", body: {} };
 
 const axiosError = (status: number | null, data?: unknown, code?: string) =>
   Object.assign(new Error(status ? `Request failed with status code ${status}` : `${code}`), {
@@ -129,6 +133,23 @@ async function seed(method = "CORREOS", state = "processing") {
   await q(line, [OTHER_SUB, 3, "L3", "gid://shopify/FulfillmentLineItem/3", 1, "DEVOLUCIÓN", null]);
 }
 
+/** The checked booking T9.5 freezes for order 100 (row 1 + row 2). */
+const BOOKING = {
+  sender: { name: "Ana", firstSurname: "Ruiz", address1: "Calle Mayor 12", city: "Madrid", province: "Madrid", zip: "28001", phone: "600000000", email: "100@example.com" },
+  customsRequired: false,
+  parcel: [
+    { productsorderId: 1, quantity: 1, title: "TEE", unitPrice: 30 },
+    { productsorderId: 2, quantity: 1, title: "PANTS", unitPrice: 50 },
+  ],
+};
+
+/** What a confirmed shopify_return froze downstream (T9.5): each line's SKU and the booking. */
+async function frozen(booking: unknown = BOOKING) {
+  await q(`UPDATE submission_lines SET sku = 'SKU-' || (SELECT p.variant_id FROM productsorder p WHERE p.id = productsorder_id)
+            WHERE submission_id = $1`, [SUB]);
+  await q(`UPDATE return_shipments SET booking = $2::jsonb WHERE id = $1`, [SHIP, JSON.stringify(booking)]);
+}
+
 const run = async (kind: any, commandKey: string, provider: any) => {
   const ref = { shipmentId: SHIP, kind, commandKey };
   await ensureEffect(scope, ref);
@@ -158,8 +179,8 @@ describe("shopify_return", () => {
           // Echoed in the opposite order: matching must be by fulfillment line item.
           returnLineItems: {
             nodes: [
-              { id: "gid://shopify/ReturnLineItem/B", fulfillmentLineItem: { id: FLI2 } },
-              { id: "gid://shopify/ReturnLineItem/A", fulfillmentLineItem: { id: FLI1 } },
+              { id: "gid://shopify/ReturnLineItem/B", quantity: 1, fulfillmentLineItem: { id: FLI2 } },
+              { id: "gid://shopify/ReturnLineItem/A", quantity: 1, fulfillmentLineItem: { id: FLI1 } },
             ],
           },
           order: { transactions: [{ id: "gid://shopify/OrderTransaction/7", kind: "SALE", status: "SUCCESS", amountSet: { shopMoney: { amount: "80.00" } } }] },
@@ -175,7 +196,7 @@ describe("shopify_return", () => {
 
   it("prepare freezes today's returnCreate input from the agreement, with the row ↔ fulfillment map", async () => {
     await seed();
-    const req = await shopifyReturnEffect(scope).prepare();
+    const req = await shopifyReturnEffect(scope, SHIP).prepare();
     expect(req.input).toMatchObject({
       orderId: "gid://shopify/Order/100",
       returnLineItems: [
@@ -185,16 +206,19 @@ describe("shopify_return", () => {
       returnShippingFee: { amount: { amount: "5.00", currencyCode: "EUR" } },
     });
     expect(req.lines).toEqual([
-      { productsorderId: 1, fulfillmentLineItemId: FLI1 },
-      { productsorderId: 2, fulfillmentLineItemId: FLI2 },
+      { productsorderId: 1, fulfillmentLineItemId: FLI1, quantity: 1, sku: null },
+      { productsorderId: 2, fulfillmentLineItemId: FLI2, quantity: 1, sku: null },
     ]);
+    // No correos_label and no amphora_create planned for this shipment yet: nothing to book, no SKU read.
+    expect(req.booking).toBeNull();
+    expect(shopify.skus).not.toHaveBeenCalled();
   });
 
   it("prepare: a SELF return declares no fee; a paid line Shopify no longer has is a PERMANENT refusal (FatalError) before any claim", async () => {
     await seed("SELF");
-    expect((await shopifyReturnEffect(scope).prepare()).input.returnShippingFee.amount.amount).toBe("0.00");
+    expect((await shopifyReturnEffect(scope, SHIP).prepare()).input.returnShippingFee.amount.amount).toBe("0.00");
     refundable.fn.mockResolvedValue(new Map([[FLI1, 2]]));
-    const thrown = await shopifyReturnEffect(scope).prepare().catch((e) => e);
+    const thrown = await shopifyReturnEffect(scope, SHIP).prepare().catch((e) => e);
     expect(thrown).toBeInstanceOf(Error);
     // Permanent: retrying cannot bring the line back, and a retried Error would fail
     // the run and make recovery restart it every 15 minutes (T7 plan, Codex C5).
@@ -205,7 +229,7 @@ describe("shopify_return", () => {
   it("prepare refuses a submission that is not processing", async () => {
     await seed();
     await q(`UPDATE return_submissions SET state = 'accepted', accepted_at = now() WHERE id = $1`, [SUB]);
-    await expect(shopifyReturnEffect(scope).prepare()).rejects.toSatisfy((e: unknown) => FatalError.is(e));
+    await expect(shopifyReturnEffect(scope, SHIP).prepare()).rejects.toSatisfy((e: unknown) => FatalError.is(e));
   });
 
   it("a customer REQUESTED return holding an agreed line → rejected, and returnCreate is never sent", async () => {
@@ -215,7 +239,7 @@ describe("shopify_return", () => {
         { id: "gid://shopify/Return/R1", status: "REQUESTED", returnLineItems: { pageInfo: { hasNextPage: false }, nodes: [{ fulfillmentLineItem: { id: FLI2 } }] } },
       ] } } } })
     );
-    expect(await run("shopify_return", "", shopifyReturnEffect(scope))).toEqual({ status: "rejected", reason: "shopify-request-open", state: "rejected" });
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope, SHIP))).toEqual({ status: "rejected", reason: "shopify-request-open", state: "rejected" });
     expect(shopify.graphql).toHaveBeenCalledTimes(1);
     expect(shopify.graphql.mock.calls.some((c) => c[0] === RETURN_CREATE_MUTATION)).toBe(false);
     expect((await effect("shopify_return")).evidence).toEqual({ returnIds: ["gid://shopify/Return/R1"] });
@@ -232,26 +256,26 @@ describe("shopify_return", () => {
 
   it("a REQUESTED return on other lines, or an OPEN one on ours, does not block", async () => {
     await seed();
-    const dispatch = shopifyReturnEffect(scope).dispatch;
+    const dispatch = shopifyReturnEffect(scope, SHIP).dispatch;
     shopify.graphql
       .mockResolvedValueOnce(ok({ data: { order: { returns: { pageInfo: { hasNextPage: false }, nodes: [
         { id: "R1", status: "REQUESTED", returnLineItems: { nodes: [{ fulfillmentLineItem: { id: "gid://shopify/FulfillmentLineItem/77" } }] } },
         { id: "R2", status: "OPEN", returnLineItems: { nodes: [{ fulfillmentLineItem: { id: FLI1 } }] } },
       ] } } } }))
       .mockResolvedValueOnce(created);
-    const req = await shopifyReturnEffect(scope).prepare();
+    const req = await shopifyReturnEffect(scope, SHIP).prepare();
     expect(await dispatch(req, "e")).toMatchObject({ kind: "confirmed", externalId: "gid://shopify/Return/9" });
   });
 
   it("classifies every answer to returnCreate", async () => {
     await seed();
-    const req = await shopifyReturnEffect(scope).prepare();
+    const req = await shopifyReturnEffect(scope, SHIP).prepare();
     const after = async (answer: any) => {
       shopify.graphql.mockReset();
       shopify.graphql.mockResolvedValueOnce(noReturns);
       if (answer instanceof Error) shopify.graphql.mockRejectedValueOnce(answer);
       else shopify.graphql.mockResolvedValueOnce(answer);
-      return shopifyReturnEffect(scope).dispatch(req, "e");
+      return shopifyReturnEffect(scope, SHIP).dispatch(req, "e");
     };
     expect(await after(ok({ data: { returnCreate: { return: null, userErrors: [{ message: "Return line item has an invalid quantity." }] } } })))
       .toMatchObject({ kind: "rejected", reason: "Return line item has an invalid quantity." });
@@ -279,7 +303,7 @@ describe("shopify_return", () => {
   it("confirmed: one transaction records the lines by fulfillment line item and accepts the submission", async () => {
     await seed();
     shopify.graphql.mockResolvedValueOnce(noReturns).mockResolvedValueOnce(created);
-    expect(await run("shopify_return", "", shopifyReturnEffect(scope))).toMatchObject({ status: "confirmed", externalId: "gid://shopify/Return/9" });
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope, SHIP))).toMatchObject({ status: "confirmed", externalId: "gid://shopify/Return/9" });
     const [sub] = await q(`SELECT state, accepted_at, shopify_return_id FROM return_submissions WHERE id = $1`, [SUB]);
     expect(sub).toMatchObject({ state: "accepted", shopify_return_id: "gid://shopify/Return/9" });
     expect(sub.accepted_at).not.toBeNull();
@@ -297,7 +321,7 @@ describe("shopify_return", () => {
   it("onConfirmed writes nothing when the guard does not hold", async () => {
     await seed();
     const evidence = { returnLineItems: [], refundSource: { transactionId: "T", transactionAmount: "1" }, lines: [{ productsorderId: 1, fulfillmentLineItemId: FLI1, returnLineItemId: "A" }] };
-    await env.transact(shopifyReturnEffect(scope).onConfirmed!({ externalId: "R", evidence }, NEVER));
+    await env.transact(shopifyReturnEffect(scope, SHIP).onConfirmed!({ externalId: "R", evidence }, NEVER, FROZEN));
     expect((await q(`SELECT state FROM return_submissions WHERE id = $1`, [SUB]))[0].state).toBe("processing");
     expect((await q(`SELECT return_line_item_id FROM submission_lines WHERE productsorder_id = 1`))[0].return_line_item_id).toBeNull();
     expect((await q(`SELECT confirmed FROM productsorder WHERE id = 1`))[0].confirmed).toBeNull();
@@ -305,14 +329,14 @@ describe("shopify_return", () => {
 
   it("adopt reads the return by id and refuses one on another order", async () => {
     await seed();
-    const node = (orderId: string) => ok({ data: { node: { id: "gid://shopify/Return/9", order: { id: `gid://shopify/Order/${orderId}`, transactions: [] }, returnLineItems: { nodes: [{ id: "A", fulfillmentLineItem: { id: FLI1 } }] } } } });
+    const node = (orderId: string) => ok({ data: { node: { id: "gid://shopify/Return/9", order: { id: `gid://shopify/Order/${orderId}`, transactions: [] }, returnLineItems: { pageInfo: { hasNextPage: false }, nodes: [{ id: "A", quantity: 1, fulfillmentLineItem: { id: FLI1 } }] } } } });
     shopify.graphql.mockResolvedValueOnce(node("100"));
-    expect(await shopifyReturnEffect(scope).adopt!("gid://shopify/Return/9")).toMatchObject({
+    expect(await shopifyReturnEffect(scope, SHIP).adopt!("gid://shopify/Return/9", FROZEN)).toMatchObject({
       externalId: "gid://shopify/Return/9",
       evidence: { lines: [{ productsorderId: 1, fulfillmentLineItemId: FLI1, returnLineItemId: "A" }] },
     });
     shopify.graphql.mockResolvedValueOnce(node("200"));
-    await expect(shopifyReturnEffect(scope).adopt!("gid://shopify/Return/9")).rejects.toSatisfy((e: unknown) => FatalError.is(e));
+    await expect(shopifyReturnEffect(scope, SHIP).adopt!("gid://shopify/Return/9", FROZEN)).rejects.toSatisfy((e: unknown) => FatalError.is(e));
   });
 });
 
@@ -328,9 +352,9 @@ describe("T9.4 (F3, R1-2, R1-8): a refused Shopify return fails its submission i
         userErrors: [],
         return: {
           id: "gid://shopify/Return/9",
-          returnLineItems: { nodes: [
-            { id: "gid://shopify/ReturnLineItem/A", fulfillmentLineItem: { id: FLI1 } },
-            { id: "gid://shopify/ReturnLineItem/B", fulfillmentLineItem: { id: FLI2 } },
+          returnLineItems: { pageInfo: { hasNextPage: false }, nodes: [
+            { id: "gid://shopify/ReturnLineItem/A", quantity: 1, fulfillmentLineItem: { id: FLI1 } },
+            { id: "gid://shopify/ReturnLineItem/B", quantity: 1, fulfillmentLineItem: { id: FLI2 } },
           ] },
           order: { transactions: [{ id: "gid://shopify/OrderTransaction/7", kind: "SALE", status: "SUCCESS", amountSet: { shopMoney: { amount: "80.00" } } }] },
         },
@@ -357,7 +381,7 @@ describe("T9.4 (F3, R1-2, R1-8): a refused Shopify return fails its submission i
   async function unknownReturn() {
     await seed();
     shopify.graphql.mockResolvedValueOnce(noReturns).mockRejectedValueOnce(timeout);
-    expect(await run("shopify_return", "", shopifyReturnEffect(scope))).toMatchObject({ status: "unknown" });
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope, SHIP))).toMatchObject({ status: "unknown" });
     return String((await effect("shopify_return")).id);
   }
 
@@ -365,7 +389,7 @@ describe("T9.4 (F3, R1-2, R1-8): a refused Shopify return fails its submission i
     await seed();
     await outboxDown();
     shopify.graphql.mockResolvedValueOnce(noReturns).mockResolvedValueOnce(rejectedAnswer);
-    await expect(run("shopify_return", "", shopifyReturnEffect(scope))).rejects.toThrow(/outbox down/);
+    await expect(run("shopify_return", "", shopifyReturnEffect(scope, SHIP))).rejects.toThrow(/outbox down/);
     expect((await effect("shopify_return")).state).toBe("dispatched");
     expect(await subState()).toEqual({ state: "processing", failed_reason: null });
     expect(await keys()).toEqual([]);
@@ -374,7 +398,7 @@ describe("T9.4 (F3, R1-2, R1-8): a refused Shopify return fails its submission i
     await env.reset();
     await seed();
     shopify.graphql.mockResolvedValueOnce(noReturns).mockResolvedValueOnce(rejectedAnswer);
-    expect(await run("shopify_return", "", shopifyReturnEffect(scope))).toMatchObject({ status: "rejected", state: "rejected" });
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope, SHIP))).toMatchObject({ status: "rejected", state: "rejected" });
     const id = (await effect("shopify_return")).id;
     expect(await subState()).toEqual({ state: "failed", failed_reason: "Return line item has an invalid quantity." });
     expect(await keys()).toEqual([`effect-rejected:${id}`, `submission-failed:${SUB}`]);
@@ -385,7 +409,7 @@ describe("T9.4 (F3, R1-2, R1-8): a refused Shopify return fails its submission i
   it("(b) OUR refusal (an agreed line is gone): the submission is failed and alerted; nothing tells a human to redispatch", async () => {
     await seed();
     refundable.fn.mockResolvedValue(new Map([[FLI1, 2]]));
-    expect(await run("shopify_return", "", shopifyReturnEffect(scope))).toMatchObject({ status: "rejected", state: "refused" });
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope, SHIP))).toMatchObject({ status: "rejected", state: "refused" });
     const id = (await effect("shopify_return")).id;
     expect((await subState()).state).toBe("failed");
     expect(await keys()).toEqual([`effect-refused:${id}`, `submission-failed:${SUB}`]);
@@ -409,11 +433,11 @@ describe("T9.4 (F3, R1-2, R1-8): a refused Shopify return fails its submission i
     await seed();
     shopify.graphql.mockResolvedValueOnce(noReturns).mockImplementationOnce(async () => {
       // The engine's own re-entry (a step retry) declares it unknown while this claimant is still out.
-      expect(await run("shopify_return", "", shopifyReturnEffect(scope))).toMatchObject({ status: "unknown" });
+      expect(await run("shopify_return", "", shopifyReturnEffect(scope, SHIP))).toMatchObject({ status: "unknown" });
       expect((await subState()).state).toBe("processing");
       return created;
     });
-    expect(await run("shopify_return", "", shopifyReturnEffect(scope))).toMatchObject({ status: "confirmed" });
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope, SHIP))).toMatchObject({ status: "confirmed" });
     expect((await subState()).state).toBe("accepted");
     expect(await q(`SELECT productsorder_id, return_line_item_id FROM submission_lines WHERE submission_id = $1 ORDER BY 1`, [SUB]))
       .toEqual([{ productsorder_id: 1, return_line_item_id: "gid://shopify/ReturnLineItem/A" }, { productsorder_id: 2, return_line_item_id: "gid://shopify/ReturnLineItem/B" }]);
@@ -429,9 +453,9 @@ describe("T9.4 (F3, R1-2, R1-8): a refused Shopify return fails its submission i
     shopify.graphql.mockResolvedValueOnce(ok({ data: { node: {
       id: "gid://shopify/Return/9",
       order: { id: "gid://shopify/Order/100", transactions: [] },
-      returnLineItems: { nodes: [{ id: "A", fulfillmentLineItem: { id: FLI1 } }, { id: "B", fulfillmentLineItem: { id: FLI2 } }] },
+      returnLineItems: { pageInfo: { hasNextPage: false }, nodes: [{ id: "A", quantity: 1, fulfillmentLineItem: { id: FLI1 } }, { id: "B", quantity: 1, fulfillmentLineItem: { id: FLI2 } }] },
     } } }));
-    expect(await run("shopify_return", "", shopifyReturnEffect(scope))).toMatchObject({ status: "confirmed", externalId: "gid://shopify/Return/9" });
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope, SHIP))).toMatchObject({ status: "confirmed", externalId: "gid://shopify/Return/9" });
     expect((await subState()).state).toBe("accepted");
     expect((await keys()).filter((k) => k.startsWith("submission-failed"))).toEqual([]);
   });
@@ -439,7 +463,7 @@ describe("T9.4 (F3, R1-2, R1-8): a refused Shopify return fails its submission i
   it("(i) a failed submission takes no decision: --redispatch, --confirmed and --rejected are refused and the row is unchanged", async () => {
     await seed();
     refundable.fn.mockResolvedValue(new Map([[FLI1, 2]]));
-    await run("shopify_return", "", shopifyReturnEffect(scope));
+    await run("shopify_return", "", shopifyReturnEffect(scope, SHIP));
     const before = await effect("shopify_return");
     expect(before.state).toBe("refused");
     const reason = `submission ${SUB} is failed — its money is decided by hand and its lines are released by the audited release (F4-2); the customer resubmits`;
@@ -454,6 +478,93 @@ describe("T9.4 (F3, R1-2, R1-8): a refused Shopify return fails its submission i
   });
 });
 
+// ── T9.5: the checked agreement is the only input ─────────────────────────
+
+describe("T9.5 (F4/F5, R1-5/6/7): check once, freeze what was checked, accept only a complete return", () => {
+  const ok = (body: unknown) => ({ status: 200, body });
+  const noReturns = ok({ data: { order: { returns: { pageInfo: { hasNextPage: false }, nodes: [] } } } });
+  const tx = { transactions: [{ id: "gid://shopify/OrderTransaction/7", kind: "SALE", status: "SUCCESS", amountSet: { shopMoney: { amount: "80.00" } } }] };
+  const node = (id: string, fli: string, quantity = 1) => ({ id, quantity, fulfillmentLineItem: { id: fli } });
+  const createdWith = (nodes: any[], pageInfo: any = { hasNextPage: false }) =>
+    ok({ data: { returnCreate: { userErrors: [], return: { id: "gid://shopify/Return/9", returnLineItems: { pageInfo, nodes }, order: tx } } } });
+  const subState = async () => (await q(`SELECT state FROM return_submissions WHERE id = $1`, [SUB]))[0].state;
+
+  beforeEach(() => {
+    shopify.total.mockResolvedValue({ id: 100, total_price_set: { shop_money: { amount: "80", currency_code: "EUR" }, presentment_money: { amount: "80", currency_code: "EUR" } } });
+    refundable.fn.mockResolvedValue(new Map([[FLI1, 2], [FLI2, 1]]));
+  });
+
+  it("(b) one line with refundable quantity 0: no returnCreate, the submission failed, the alert names the row", async () => {
+    await seed();
+    refundable.fn.mockResolvedValue(new Map([[FLI1, 2], [FLI2, 0]]));
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope, SHIP))).toMatchObject({ status: "rejected", state: "refused" });
+    expect(shopify.graphql).not.toHaveBeenCalled();
+    expect(await subState()).toBe("failed");
+    const bodies = (await q(`SELECT body FROM ops_alerts`)).map((r: any) => String(r.body));
+    expect(bodies.some((b) => b.includes("row 2: Shopify will take back 0, the agreement returns 1"))).toBe(true);
+  });
+
+  it.each([
+    { name: "a short quantity", nodes: [node("A", FLI1), node("B", FLI2, 0)], says: /row 2: Shopify returns 0, agreed 1/ },
+    { name: "a duplicate", nodes: [node("A", FLI1), node("B", FLI2), node("C", FLI2)], says: /row 2: 2 return line items/ },
+    { name: "an extra line", nodes: [node("A", FLI1), node("B", FLI2), node("X", "gid://shopify/FulfillmentLineItem/3")], says: /unexpected return line item\(s\) X/ },
+    { name: "a missing line", nodes: [node("A", FLI1)], says: /row 2: no return line item/ },
+  ])("(d) the same ids with $name: unknown, never accepted", async ({ nodes, says }) => {
+    await seed();
+    shopify.graphql.mockResolvedValueOnce(noReturns).mockResolvedValueOnce(createdWith(nodes));
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope, SHIP))).toMatchObject({ status: "unknown" });
+    expect((await effect("shopify_return")).last_error).toMatch(says);
+    expect(await subState()).toBe("processing");
+  });
+
+  it("(d) a return whose lines span 2 pages is read to the end: complete, accepted", async () => {
+    await seed();
+    shopify.graphql
+      .mockResolvedValueOnce(noReturns)
+      .mockResolvedValueOnce(createdWith([node("A", FLI1)], { hasNextPage: true, endCursor: "c1" }))
+      .mockResolvedValueOnce(ok({ data: { node: { id: "gid://shopify/Return/9", order: { id: "gid://shopify/Order/100", ...tx }, returnLineItems: { pageInfo: { hasNextPage: false }, nodes: [node("B", FLI2)] } } } }));
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope, SHIP))).toMatchObject({ status: "confirmed" });
+    expect(shopify.graphql.mock.calls[2][1]).toEqual({ id: "gid://shopify/Return/9", after: "c1" });
+    expect(await subState()).toBe("accepted");
+    expect(await q(`SELECT productsorder_id, return_line_item_id FROM submission_lines WHERE submission_id = $1 ORDER BY 1`, [SUB]))
+      .toEqual([{ productsorder_id: 1, return_line_item_id: "A" }, { productsorder_id: 2, return_line_item_id: "B" }]);
+  });
+
+  it("(d) a page that cannot be read is unknown, never a partial mapping", async () => {
+    await seed();
+    shopify.graphql
+      .mockResolvedValueOnce(noReturns)
+      .mockResolvedValueOnce(createdWith([node("A", FLI1)], { hasNextPage: true, endCursor: "c1" }))
+      .mockResolvedValueOnce({ status: 502, body: undefined });
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope, SHIP))).toMatchObject({ status: "unknown" });
+    expect(await subState()).toBe("processing");
+  });
+
+  it("(g, R1-7) checked with a mainland zip and 6 lines; the zip then becomes 35xxx: the envelope carries the CHECKED sender, no customs", async () => {
+    await seed();
+    for (const id of [4, 5, 6, 7]) {
+      await q(`INSERT INTO productsorder (id, line_item, order_id, product_id, title, variant_title, variant_id, price, quantity, changed)
+               VALUES ($1, $2, '100', 'P', 'SOCK', 'U', $3, '10', 1, false)`, [id, `L${id}`, String(400 + id)]);
+      await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
+                 quantity, action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
+               VALUES ($1, 'processing', $2, $3, $4, 1, 'DEVOLUCIÓN', 0, 0, 0, 0)`, [SUB, id, `L${id}`, `gid://shopify/FulfillmentLineItem/${id}`]);
+    }
+    await ensureEffect(scope, { shipmentId: SHIP, kind: "correos_label", commandKey: "" });
+    const flis = [FLI1, FLI2, ...[4, 5, 6, 7].map((id) => `gid://shopify/FulfillmentLineItem/${id}`)];
+    refundable.fn.mockResolvedValue(new Map(flis.map((f) => [f, 1])));
+    shopify.graphql.mockResolvedValueOnce(noReturns).mockResolvedValueOnce(createdWith(flis.map((f, i) => node(`N${i}`, f))));
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope, SHIP))).toMatchObject({ status: "confirmed" });
+
+    // The customer edits the address to the Canary Islands after the check.
+    await q(`UPDATE orders SET shipping_zip = '35001', shipping_address1 = 'Calle Nueva 1' WHERE id = '100'`);
+    const req = await correosLabelEffect(scope, SHIP).prepare();
+    expect(req.body).toContain("<CP>28001</CP>");
+    expect(req.body).toContain("<Direccion>Calle Mayor 12</Direccion>");
+    expect(req.body).not.toContain("35001");
+    expect(req.body).not.toContain("<Aduana>");
+  });
+});
+
 // ── correos_label ──────────────────────────────────────────────────────────
 
 describe("correos_label", () => {
@@ -465,8 +576,9 @@ describe("correos_label", () => {
     return correosLabelEffect(scope, SHIP).dispatch({ orderId: "100", body: "<x/>" }, "e");
   };
 
-  it("prepare freezes today's PreRegistro envelope from the order's address", async () => {
+  it("prepare builds the PreRegistro envelope from the checked booking, never the order", async () => {
     await seed();
+    await frozen();
     const req = await correosLabelEffect(scope, SHIP).prepare();
     expect(req.orderId).toBe("100");
     expect(req.body).toContain("<CodEtiquetador>LBL1</CodEtiquetador>");
@@ -489,6 +601,7 @@ describe("correos_label", () => {
 
   it("confirmed: the label is filed under the shipment and the shipment takes the Correos tracking", async () => {
     await seed();
+    await frozen();
     http.post.mockResolvedValueOnce({ status: 200, data: registered });
     expect(await run("correos_label", "", correosLabelEffect(scope, SHIP))).toMatchObject({ status: "confirmed", externalId: "PQ123ES" });
     expect(await q(`SELECT order_id, tracking_number, pdf_base64, shipment_id FROM return_labels`)).toEqual([
@@ -504,6 +617,7 @@ describe("correos_label", () => {
 
   it("(T9.4 d) registered with no PDF: the label-missing alert is queued with the confirmation itself; a PDF queues none", async () => {
     await seed();
+    await frozen();
     http.post.mockResolvedValueOnce({ status: 200, data: `<Resultado>0</Resultado><CodEnvio>PQ123ES</CodEnvio>` });
     expect(await run("correos_label", "", correosLabelEffect(scope, SHIP))).toMatchObject({ status: "confirmed", externalId: "PQ123ES" });
     expect(await q(`SELECT * FROM return_labels`)).toEqual([]);
@@ -513,6 +627,7 @@ describe("correos_label", () => {
 
     await env.reset();
     await seed();
+    await frozen();
     http.post.mockResolvedValueOnce({ status: 200, data: registered });
     await run("correos_label", "", correosLabelEffect(scope, SHIP));
     expect(await q(`SELECT dedupe_key FROM ops_alerts`)).toEqual([]);
@@ -520,8 +635,8 @@ describe("correos_label", () => {
 
   it("writes nothing when the guard does not hold, and nothing on another submission's shipment", async () => {
     await seed();
-    await env.transact(correosLabelEffect(scope, SHIP).onConfirmed!({ externalId: "PQ1", evidence: null, payload: { pdfBase64: "X" } }, NEVER));
-    await env.transact(correosLabelEffect(scope, OTHER_SHIP).onConfirmed!({ externalId: "PQ2", evidence: null, payload: { pdfBase64: "X" } }, sql`true`));
+    await env.transact(correosLabelEffect(scope, SHIP).onConfirmed!({ externalId: "PQ1", evidence: null, payload: { pdfBase64: "X" } }, NEVER, CORREOS_REQ));
+    await env.transact(correosLabelEffect(scope, OTHER_SHIP).onConfirmed!({ externalId: "PQ2", evidence: null, payload: { pdfBase64: "X" } }, sql`true`, CORREOS_REQ));
     expect(await q(`SELECT * FROM return_labels`)).toEqual([]);
     expect(await q(`SELECT locator FROM return_shipments WHERE locator IS NOT NULL`)).toEqual([]);
     expect(await q(`SELECT dedupe_key FROM ops_alerts`)).toEqual([]);
@@ -531,14 +646,11 @@ describe("correos_label", () => {
 // ── amphora_create ─────────────────────────────────────────────────────────
 
 describe("amphora_create", () => {
-  beforeEach(() => {
-    shopify.skus.mockResolvedValue({ "111": "SKU-111", "222": "SKU-222", "999": "SKU-999" });
-  });
-
-  it("items are each line's ORIGINAL variant at the AGREED quantity; external_id is the submission", async () => {
+  it("(T9.5 e) items are the FROZEN SKUs at the AGREED quantities, never a second lookup; external_id is the submission", async () => {
     await seed("AMPHORA");
+    await frozen();
     const req = await amphoraCreateEffect(scope, SHIP).prepare();
-    expect(shopify.skus).toHaveBeenCalledWith(["111", "222"]);
+    expect(shopify.skus).not.toHaveBeenCalled();
     expect(req).toMatchObject({
       method: "AMPHORA",
       orderName: "#100",
@@ -555,11 +667,19 @@ describe("amphora_create", () => {
     });
   });
 
+  it("a line with no checked SKU refuses the create (FatalError), whatever Shopify says today", async () => {
+    await seed("AMPHORA");
+    shopify.skus.mockResolvedValue({ "111": "SKU-111", "222": "SKU-222" });
+    await expect(amphoraCreateEffect(scope, SHIP).prepare()).rejects.toSatisfy((e: unknown) => FatalError.is(e) && /rows 1, 2 carry no checked SKU/.test(String((e as Error).message)));
+  });
+
   it("CORREOS and SELF are created PENDING (no auto_approve)", async () => {
     await seed("CORREOS");
+    await frozen();
     expect((await amphoraCreateEffect(scope, SHIP).prepare()).body).not.toHaveProperty("auto_approve");
     await env.reset();
     await seed("SELF");
+    await frozen();
     expect((await amphoraCreateEffect(scope, SHIP).prepare()).body).not.toHaveProperty("auto_approve");
   });
 
@@ -583,6 +703,7 @@ describe("amphora_create", () => {
 
   it("an ambiguous create is read back by external_id = submission id, never by order", async () => {
     await seed("AMPHORA");
+    await frozen();
     amphora.post.mockRejectedValueOnce(axiosError(504, {}));
     amphora.byName.mockResolvedValueOnce([
       { id: "SHP 100", external_id: null, internal_status: "PENDING" },
@@ -599,6 +720,7 @@ describe("amphora_create", () => {
 
   it("no record with our external_id → unknown, never a second create", async () => {
     await seed("AMPHORA");
+    await frozen();
     amphora.post.mockRejectedValueOnce(axiosError(504, {}));
     amphora.byName.mockResolvedValueOnce([{ id: "RET 0", external_id: "100" }]);
     expect(await run("amphora_create", "", amphoraCreateEffect(scope, SHIP))).toMatchObject({ status: "unknown" });
@@ -608,9 +730,9 @@ describe("amphora_create", () => {
   it("only an AMPHORA shipment takes Amphora's carrier data; the guard gates every write", async () => {
     await seed("CORREOS");
     const evidence = { carrier: "UPS", carrier_number: "1Z", carrier_url: "u", status: "PENDING" };
-    await env.transact(amphoraCreateEffect(scope, SHIP).onConfirmed!({ externalId: "RET 2", evidence }, NEVER));
+    await env.transact(amphoraCreateEffect(scope, SHIP).onConfirmed!({ externalId: "RET 2", evidence }, NEVER, AMPHORA_REQ));
     expect((await q(`SELECT amphora_return_id FROM return_shipments WHERE id = $1`, [SHIP]))[0].amphora_return_id).toBeNull();
-    await env.transact(amphoraCreateEffect(scope, SHIP).onConfirmed!({ externalId: "RET 2", evidence }, sql`true`));
+    await env.transact(amphoraCreateEffect(scope, SHIP).onConfirmed!({ externalId: "RET 2", evidence }, sql`true`, AMPHORA_REQ));
     expect((await q(`SELECT amphora_return_id, locator, carrier FROM return_shipments WHERE id = $1`, [SHIP]))[0])
       .toEqual({ amphora_return_id: "RET 2", locator: null, carrier: null });
   });

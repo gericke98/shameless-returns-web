@@ -310,9 +310,14 @@ export const RETURN_CREATE_MUTATION = `
           return {
             id
             name
-            returnLineItems(first: 25) {
+            # Every line, with how many of it Shopify is returning (2026-01
+            # ReturnLineItemType.quantity: Int!), read to the last page: the
+            # lifecycle accepts a return only when it is exactly the agreement.
+            returnLineItems(first: 250) {
+              pageInfo { hasNextPage endCursor }
               nodes {
                 id
+                quantity
                 ... on ReturnLineItem {
                   fulfillmentLineItem { id }
                 }
@@ -339,12 +344,21 @@ export const RETURN_CREATE_MUTATION = `
       }
     `;
 
+/**
+ * The Admin API version the return lifecycle speaks (F4-1 T9.5, R2-1): an
+ * explicit SUPPORTED version. `2025-01` was retired and Shopify already served
+ * it as `2026-01` (fall-forward), so pinning it changes no behaviour. The
+ * lifecycle's documents rely on 2026-01's `ReturnLineItemType.quantity: Int!`
+ * ("the quantity being returned").
+ */
+export const SHOPIFY_LIFECYCLE_API_VERSION = "2026-01";
+
 /** A Shopify Admin GraphQL answer as received: the HTTP status and the parsed
  *  body (undefined when the body was not JSON). */
 export type ShopifyGraphQLResponse = { status: number; body: any };
 
 /**
- * One Admin GraphQL call (2025-01), returning what came back rather than
+ * One Admin GraphQL call (SHOPIFY_LIFECYCLE_API_VERSION), returning what came back rather than
  * deciding what it means — the lifecycle classifies it (sent or not, refused
  * or ambiguous). A transport failure THROWS: whether the request left is the
  * caller's question, answered from the error.
@@ -355,7 +369,7 @@ export async function shopifyGraphQL(
   opts: { timeoutMs?: number } = {}
 ): Promise<ShopifyGraphQLResponse> {
   const session = createSession();
-  const response = await fetch(`${session.shopUrl}/admin/api/2025-01/graphql.json`, {
+  const response = await fetch(`${session.shopUrl}/admin/api/${SHOPIFY_LIFECYCLE_API_VERSION}/graphql.json`, {
     method: "POST",
     headers: session.headers,
     body: JSON.stringify({ query, variables }),

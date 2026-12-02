@@ -175,7 +175,7 @@ describe("an adoption is bound to ONE decision (R1-4)", () => {
     // Adopter 1's R1 read now returns (the old answer).
     first.release({ externalId: "RET 1", evidence: { read: "RET 1" } });
     expect(await adopter1).toMatchObject({ status: "confirmed", externalId: "RET 2" });
-    expect(adopt1).toHaveBeenNthCalledWith(2, "RET 2");
+    expect(adopt1).toHaveBeenNthCalledWith(2, "RET 2", { order: "100" });
     expect(await amphoraId()).toBe("RET 2");
     expect(await row()).toMatchObject({ state: "resolved", resolution_id: R2 });
     expect((await row()).applied_at).not.toBeNull();

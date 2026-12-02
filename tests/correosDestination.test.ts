@@ -40,7 +40,17 @@ vi.mock("@/db/drizzle", () => ({ default: {}, writeDb: () => ({}) }));
 async function registerLabel() {
   const { generateSoapBody, parseShippingName } = await import("@/lib/server/shipping");
   const { name, firstSurname } = parseShippingName(ORDER.shippingName);
-  soapBody = generateSoapBody(ORDER, name, firstSurname, "AZXT");
+  const sender = {
+    name,
+    firstSurname,
+    address1: ORDER.shippingAddress1,
+    city: ORDER.shippingCity,
+    province: ORDER.shippingProvince,
+    zip: ORDER.shippingZip,
+    phone: ORDER.shippingPhone,
+    email: ORDER.email,
+  };
+  soapBody = generateSoapBody(sender, [{ productsorderId: 1, quantity: 1, title: "TEE", unitPrice: 30 }], "AZXT");
 }
 
 beforeEach(() => {

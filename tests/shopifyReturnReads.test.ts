@@ -75,7 +75,7 @@ async function seed() {
 
 const ref = { shipmentId: SHIP, kind: "shopify_return" as const, commandKey: "" };
 const send = vi.fn();
-const run = () => runEffect({ ref, scope, ...shopifyReturnEffect(scope), dispatch: send } as any);
+const run = () => runEffect({ ref, scope, ...shopifyReturnEffect(scope, SHIP), dispatch: send } as any);
 const effect = async () => (await q(`SELECT state, last_error FROM shipment_effects WHERE kind = 'shopify_return'`))[0];
 
 beforeAll(async () => {

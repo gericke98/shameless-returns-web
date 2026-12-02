@@ -168,9 +168,11 @@ export type EffectSpec<Req> = {
    * Domain writes that must land in the SAME transaction as `confirmed` (e.g.
    * the Shopify return's ids and the submission's `accepted`), recorded as
    * applied (`applied_at`, T7 §1c). Each statement must include `guard`, so it
-   * changes nothing unless this claim still holds.
+   * changes nothing unless this claim still holds. `request` is the FROZEN
+   * request (F4-1 T9.5, R1-5): the claimant's own, or `row.request` on
+   * re-entry, reconcile and adoption — what was checked is what is applied.
    */
-  onConfirmed?: (outcome: { externalId: string | null; evidence: unknown; payload?: unknown }, guard: SQL) => SQL[];
+  onConfirmed?: (outcome: { externalId: string | null; evidence: unknown; payload?: unknown }, guard: SQL, request: Req) => SQL[];
   /**
    * An operator resolved this effect `confirmed` (scripts/resolve-effect.ts)
    * with only the provider's id: read the provider by that id — a read, never a
@@ -178,7 +180,7 @@ export type EffectSpec<Req> = {
    * Applied once, by the next run, with `applied_at` (guarded `applied_at IS
    * NULL`); `onConfirmed` statements must still be idempotent.
    */
-  adopt?: (externalId: string) => Promise<{ externalId: string | null; evidence: unknown }>;
+  adopt?: (externalId: string, request: Req) => Promise<{ externalId: string | null; evidence: unknown }>;
 };
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -390,13 +392,14 @@ async function recordConfirmed<Req>(
   spec: EffectSpec<Req>,
   effectId: string,
   token: string,
-  outcome: { externalId: string | null; evidence: unknown; payload?: unknown }
+  outcome: { externalId: string | null; evidence: unknown; payload?: unknown },
+  request: Req
 ): Promise<boolean> {
   const guard = holds(effectId, token);
   const statements = [
     // The lock: anyone else touching this effect waits for this transaction.
     sql`SELECT id FROM shipment_effects WHERE id = ${effectId} FOR UPDATE`,
-    ...(spec.onConfirmed?.(outcome, guard) ?? []),
+    ...(spec.onConfirmed?.(outcome, guard, request) ?? []),
     sql`
       UPDATE shipment_effects
          SET state = 'confirmed', external_id = ${outcome.externalId},
@@ -653,7 +656,7 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
 
   switch (outcome.kind) {
     case "confirmed": {
-      if (await recordConfirmed(spec, row.id, token, outcome)) {
+      if (await recordConfirmed(spec, row.id, token, outcome, request)) {
         return { status: "confirmed", externalId: outcome.externalId, evidence: outcome.evidence };
       }
       // The claim no longer holds (an operator acted): what is true now, applied.
@@ -674,7 +677,7 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
       // A provider with a correlation key can tell us now (R3: Amphora).
       if (spec.reconcile) {
         const found = await spec.reconcile({ ...row, state: "dispatched", claim_token: token, request });
-        if (found.kind === "confirmed" && (await recordConfirmed(spec, row.id, token, found))) {
+        if (found.kind === "confirmed" && (await recordConfirmed(spec, row.id, token, found, request))) {
           return { status: "confirmed", externalId: found.externalId, evidence: found.evidence };
         }
       }
@@ -743,7 +746,7 @@ async function reenter<Req>(spec: EffectSpec<Req>, row: EffectRow): Promise<Effe
   if (spec.reconcile && row.claim_token) {
     const found = await spec.reconcile(row);
     if (found.kind === "confirmed") {
-      if (await recordConfirmed(spec, row.id, row.claim_token, found)) {
+      if (await recordConfirmed(spec, row.id, row.claim_token, found, row.request as Req)) {
         return { status: "confirmed", externalId: found.externalId, evidence: found.evidence };
       }
       return afterLostOutcome(spec, row.id);
@@ -771,13 +774,16 @@ async function reenter<Req>(spec: EffectSpec<Req>, row: EffectRow): Promise<Effe
 async function adoptResolved<Req>(spec: EffectSpec<Req>, row: EffectRow): Promise<EffectResult> {
   if (!row.external_id) throw new FatalError(`effect ${row.id}: resolved confirmed with no external id`);
   if (!row.resolution_id) throw new FatalError(`effect ${row.id}: resolved confirmed with no resolution id`);
+  // dispatch_check: an effect that left `undispatched` carries its frozen request.
+  if (row.request === null || row.request === undefined) throw new FatalError(`effect ${row.id}: resolved confirmed with no frozen request`);
+  const request = row.request as Req;
   const R = row.resolution_id;
   const unapplied = sql`g.id = ${row.id} AND g.resolution_id = ${R}
                         AND g.state = 'resolved' AND g.resolution = 'confirmed' AND g.applied_at IS NULL`;
 
   let outcome: { externalId: string | null; evidence: unknown };
   try {
-    outcome = spec.adopt ? await spec.adopt(row.external_id) : { externalId: row.external_id, evidence: row.evidence };
+    outcome = spec.adopt ? await spec.adopt(row.external_id, request) : { externalId: row.external_id, evidence: row.evidence };
   } catch (error) {
     if (!FatalError.is(error)) throw error; // a failed read: Workflow retries the step
     const reason = `adoption refused: ${error.message}`;
@@ -812,7 +818,7 @@ async function adoptResolved<Req>(spec: EffectSpec<Req>, row: EffectRow): Promis
   const guard = sql`EXISTS (SELECT 1 FROM shipment_effects g WHERE ${unapplied})`;
   const results = await writer(spec.scope).transact([
     sql`SELECT id FROM shipment_effects WHERE id = ${row.id} FOR UPDATE`,
-    ...(spec.onConfirmed?.(outcome, guard) ?? []),
+    ...(spec.onConfirmed?.(outcome, guard, request) ?? []),
     sql`UPDATE shipment_effects g SET applied_at = now() WHERE ${unapplied} RETURNING g.id`,
   ]);
   if ((results[results.length - 1] ?? []).length === 1) {

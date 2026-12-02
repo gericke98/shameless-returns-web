@@ -74,37 +74,52 @@ function escapeXml(value: string): string {
     .replace(/>/g, "&gt;");
 }
 
+/** The customer sending the parcel back, as checked and frozen (F4-1 T9.5, `return_shipments.booking`). */
+export type CorreosSender = {
+  name: string;
+  firstSurname: string;
+  address1: string;
+  city: string;
+  province: string;
+  zip: string;
+  phone: string;
+  email: string;
+};
+
+/** One line of the parcel: a `submission_lines` row at its AGREED quantity (never the order's products). */
+export type CorreosParcelLine = { productsorderId: number; quantity: number; title: string; unitPrice: number };
+
 /**
  * Correos requires CN23 customs data when a parcel crosses the EU customs
  * boundary. Our senders ship to a mainland warehouse, so this is needed only
  * when the SENDER is in the Canary Islands (35xxx / 38xxx), Ceuta (51xxx) or
  * Melilla (52xxx). Balearic Islands and the mainland are inside the EU customs
- * territory and must NOT include customs data.
+ * territory and must NOT include customs data. The one rule both the agreement
+ * check and the envelope apply, to the same frozen sender.
  */
-function requiresCustomsData(order: any): boolean {
-  const zip = String(order.shippingZip ?? "").trim();
+export function requiresCustomsData(sender: Pick<CorreosSender, "zip">): boolean {
+  const zip = String(sender.zip ?? "").trim();
   return /^(35|38|51|52)/.test(zip);
 }
 
 /**
  * Builds the <Aduana> CN23 block injected inside <Envio>. Empty string when
  * customs data is not required. Verified against the Correos preregistro API:
- * TipoEnvio=4 (returned goods) + one <DATOSADUANA> line per product.
+ * TipoEnvio=4 (returned goods) + one <DATOSADUANA> line per parcel line.
+ * Never truncates: the agreement check refused any customs parcel with more
+ * than 5 lines (Correos' limit) before anything was booked.
  */
-function generateCustomsBlock(order: any): string {
-  if (!requiresCustomsData(order)) return "";
+function generateCustomsBlock(sender: CorreosSender, parcel: readonly CorreosParcelLine[]): string {
+  if (!requiresCustomsData(sender)) return "";
 
-  const products = Array.isArray(order.products) ? order.products : [];
-  // Correos accepts up to 5 DATOSADUANA lines.
-  const lines = products
-    .slice(0, 5)
+  const lines = parcel
     .map(
-      (p: any) => `
+      (p) => `
               <DATOSADUANA>
-                <Cantidad>${p.quantity ?? 1}</Cantidad>
+                <Cantidad>${p.quantity}</Cantidad>
                 <Descripcion>${escapeXml(String(p.title ?? "").slice(0, 100))}</Descripcion>
                 <Pesoneto>500</Pesoneto>
-                <Valorneto>${Math.max(1, Math.round(Number(p.price) || 0))}</Valorneto>
+                <Valorneto>${Math.max(1, Math.round(Number(p.unitPrice) || 0))}</Valorneto>
                 <PaisOrigen>ES</PaisOrigen>
               </DATOSADUANA>`
     )
@@ -119,7 +134,8 @@ function generateCustomsBlock(order: any): string {
 }
 
 /**
- * The pre-registration payload.
+ * The pre-registration payload, built from the checked booking only (F4-1
+ * T9.5/T9.6): the frozen sender and this submission's parcel lines.
  *
  * `Remitente` is the customer sending the parcel back; `Destinatario` is where
  * it physically goes — Amphora, the 3PL that receives every return. That block
@@ -133,8 +149,8 @@ function generateCustomsBlock(order: any): string {
  * Pinned by tests/correosDestination.test.ts — nothing else would notice this
  * drifting again.
  */
-export function generateSoapBody(order: any, name: string, firstSurname: string, labellerCode: string) {
-  const number = extractAddressNumber(order.shippingAddress1);
+export function generateSoapBody(sender: CorreosSender, parcel: readonly CorreosParcelLine[], labellerCode: string) {
+  const number = extractAddressNumber(sender.address1);
 
   return `
     <soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns="http://www.correos.es/iris6/services/preregistroetiquetas">
@@ -146,18 +162,18 @@ export function generateSoapBody(order: any, name: string, firstSurname: string,
           <ModDevEtiqueta>2</ModDevEtiqueta>
           <Remitente>
             <Identificacion>
-              <Nombre>${name}</Nombre>
-              <Apellido1>${firstSurname}</Apellido1>
+              <Nombre>${sender.name}</Nombre>
+              <Apellido1>${sender.firstSurname}</Apellido1>
             </Identificacion>
             <DatosDireccion>
-              <Direccion>${order.shippingAddress1}</Direccion>
+              <Direccion>${sender.address1}</Direccion>
               <Numero>${number}</Numero>
-              <Localidad>${order.shippingCity}</Localidad>
-              <Provincia>${order.shippingProvince}</Provincia>
+              <Localidad>${sender.city}</Localidad>
+              <Provincia>${sender.province}</Provincia>
             </DatosDireccion>
-            <CP>${order.shippingZip}</CP>
-            <Telefonocontacto>${order.shippingPhone}</Telefonocontacto>
-            <Email>${order.email}</Email>
+            <CP>${sender.zip}</CP>
+            <Telefonocontacto>${sender.phone}</Telefonocontacto>
+            <Email>${sender.email}</Email>
           </Remitente>
           <Destinatario>
             <Identificacion>
@@ -190,7 +206,7 @@ export function generateSoapBody(order: any, name: string, firstSurname: string,
             </Pesos>
             <Largo>30</Largo>
             <Alto>1</Alto>
-            <Ancho>20</Ancho>${generateCustomsBlock(order)}
+            <Ancho>20</Ancho>${generateCustomsBlock(sender, parcel)}
           </Envio>
         </PreregistroEnvio>
       </soapenv:Body>

@@ -8,15 +8,16 @@ import "server-only";
 import axios from "axios";
 import { sql } from "drizzle-orm";
 import { FatalError } from "workflow";
-import { getOrderByIdFresh } from "@/db/queries";
+import { readQuery } from "@/db/drizzle";
+import type { Booking } from "@/lib/lifecycle/agreementCheck";
 import { correosTrackingUrl, extractLabelPdf } from "@/lib/correosLabel";
 import type { DispatchOutcome, LifecycleScope } from "@/lib/lifecycle/effects";
 import { opsAlertStatement } from "@/lib/server/opsAlertOutbox";
 import { ServiceNotConfigured } from "@/lib/server/serviceEnv";
 import { labelOnFile } from "../preconditions";
-import { CORREOS_API_URL, generateSoapBody, parseShippingName } from "@/lib/server/shipping";
+import { CORREOS_API_URL, generateSoapBody } from "@/lib/server/shipping";
 import { providerConfig } from "./config";
-import { classifyTransportError, describeBody, PROVIDER_TIMEOUT_MS, type ProviderEffect } from "./common";
+import { classifyTransportError, describeBody, PROVIDER_TIMEOUT_MS, rowsOf, type ProviderEffect } from "./common";
 
 /** The frozen request: the SOAP envelope exactly as sent, and whose it is. */
 export type CorreosLabelRequest = { orderId: string; body: string };
@@ -53,10 +54,17 @@ export function correosLabelEffect(scope: LifecycleScope, shipmentId: string): P
   return {
     async prepare() {
       const { labellerCode } = providerConfig("correos_label"); // D3: refuses before anything is claimed
-      const order = await getOrderByIdFresh(orderId);
-      if (!order) throw new FatalError(`order ${orderId} does not exist`);
-      const { name, firstSurname } = parseShippingName(order.shippingName);
-      return { orderId, body: generateSoapBody(order, name, firstSurname, labellerCode) };
+      // R1-7: the envelope is built from the booking checked and frozen with
+      // the Shopify return (T9.5) — never a fresh read of the order, so an
+      // address edited since cannot change a booking in flight.
+      const [shipment] = rowsOf(
+        await readQuery(sql`
+          SELECT sh.booking FROM return_shipments sh
+           WHERE sh.id = ${shipmentId} AND sh.submission_id = ${submissionId} AND sh.order_id = ${orderId}`)
+      );
+      const booking = shipment?.booking as Booking | null | undefined;
+      if (!booking) throw new FatalError(`shipment ${shipmentId} has no checked booking: its Shopify return is not confirmed`);
+      return { orderId, body: generateSoapBody(booking.sender, booking.parcel, labellerCode) };
     },
 
     async dispatch(request) {

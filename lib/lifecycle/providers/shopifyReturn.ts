@@ -10,16 +10,10 @@ import { FatalError } from "workflow";
 import { readQuery } from "@/db/drizzle";
 import { getOrderByIdFresh, getOrderTotal, RETURN_CREATE_MUTATION, shopifyGraphQL, type ShopifyGraphQLResponse } from "@/db/queries";
 import { centsToEuros } from "@/lib/fees";
-import { refundableQuantities } from "@/lib/fulfillmentLines";
+import { checkAgreement, type Booking } from "@/lib/lifecycle/agreementCheck";
 import type { DispatchOutcome, LifecycleScope } from "@/lib/lifecycle/effects";
 import { pickRefundTransaction } from "@/lib/refundTransaction";
-import {
-  buildReturnInput,
-  matchReturnLineItems,
-  presentmentRateFromOrder,
-  type ReturnableLine,
-  type ReturnCreateInput,
-} from "@/lib/returnPayload";
+import { buildReturnInput, presentmentRateFromOrder, type ReturnCreateInput } from "@/lib/returnPayload";
 import { refundSourceFor } from "@/lib/server/replacementOrder";
 import { recordConfirmationStatement } from "@/lib/server/submissionScope";
 import { isConfirmable, mayBeConfirmed } from "@/lib/submissionStates";
@@ -27,10 +21,19 @@ import { providerConfig } from "./config";
 import { classifyTransportError, describeBody, PROVIDER_TIMEOUT_MS, rowsOf, type ProviderEffect } from "./common";
 import { describeErrorWithStack } from "@/lib/describeError";
 
-/** The frozen request: what is sent, and which row each fulfillment line is. */
+/** One checked line, frozen (T9.5): its row, its fulfillment line item, the agreed quantity, its SKU. */
+export type FrozenLine = { productsorderId: number; fulfillmentLineItemId: string; quantity: number; sku: string | null };
+
+/**
+ * The frozen request (T9.5, R1-5/R1-7): what is sent, the checked lines, and
+ * — when the plan books a Correos label — the checked booking. It is the ONLY
+ * input downstream: `onConfirmed` writes `submission_lines.sku` and
+ * `return_shipments.booking` from it, on every path (dispatch, adoption).
+ */
 export type ShopifyReturnRequest = {
   input: ReturnCreateInput;
-  lines: Array<{ productsorderId: number; fulfillmentLineItemId: string }>;
+  lines: FrozenLine[];
+  booking: Booking | null;
 };
 
 export type ConfirmedLine = { productsorderId: number; fulfillmentLineItemId: string; returnLineItemId: string };
@@ -65,8 +68,13 @@ const ORDER_RETURNS = `
   }
 `;
 
+// Admin API 2026-01 (db/queries.ts SHOPIFY_LIFECYCLE_API_VERSION):
+// `ReturnLineItemType.quantity: Int!` — "the quantity being returned"
+// (shopify.dev/docs/api/admin-graphql/2026-01/interfaces/ReturnLineItemType,
+// and objects/ReturnLineItem). It is what `completeMapping` checks against the
+// agreed quantity; `returnLineItems` is a connection, read to its last page.
 const RETURN_BY_ID = `
-  query ReturnById($id: ID!) {
+  query ReturnById($id: ID!, $after: String) {
     node(id: $id) {
       ... on Return {
         id
@@ -74,19 +82,61 @@ const RETURN_BY_ID = `
           id
           transactions(first: 10) { id kind status amountSet { shopMoney { amount currencyCode } } }
         }
-        returnLineItems(first: 250) {
-          nodes { id ... on ReturnLineItem { fulfillmentLineItem { id } } }
+        returnLineItems(first: 250, after: $after) {
+          pageInfo { hasNextPage endCursor }
+          nodes { id quantity ... on ReturnLineItem { fulfillmentLineItem { id } } }
         }
       }
     }
   }
 `;
 
+type ReturnLineNode = { id: string; quantity?: number | null; fulfillmentLineItem?: { id?: string | null } | null };
+
 type ReturnNode = {
   id: string;
   order?: { id?: string; transactions?: unknown } | null;
-  returnLineItems?: { nodes?: Array<{ id: string; fulfillmentLineItem?: { id?: string | null } | null }> } | null;
+  returnLineItems?: {
+    pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } | null;
+    nodes?: ReturnLineNode[];
+  } | null;
 };
+
+/**
+ * R1-6: the created return carries EXACTLY the checked lines — identities AND
+ * agreed quantities. Every request line has exactly one node with its
+ * fulfillment line item and `quantity === line.quantity`, and no node is left
+ * over. Pure. A missing line, a short quantity, a duplicate or an unexpected
+ * line fails it, naming the row and the reason.
+ */
+export function completeMapping(
+  lines: readonly Pick<FrozenLine, "productsorderId" | "fulfillmentLineItemId" | "quantity">[],
+  nodes: readonly ReturnLineNode[]
+): { ok: true; lines: ConfirmedLine[] } | { ok: false; reason: string } {
+  const byFli = new Map<string, ReturnLineNode[]>();
+  for (const n of nodes) {
+    const fli = n?.fulfillmentLineItem?.id ?? "";
+    byFli.set(fli, [...(byFli.get(fli) ?? []), n]);
+  }
+  const problems: string[] = [];
+  const confirmed: ConfirmedLine[] = [];
+  const asked = new Set<string>();
+  for (const l of lines) {
+    asked.add(l.fulfillmentLineItemId);
+    const found = byFli.get(l.fulfillmentLineItemId) ?? [];
+    if (found.length === 0) problems.push(`row ${l.productsorderId}: no return line item for ${l.fulfillmentLineItemId}`);
+    else if (found.length > 1) problems.push(`row ${l.productsorderId}: ${found.length} return line items for ${l.fulfillmentLineItemId}`);
+    else if (found[0].quantity !== l.quantity) {
+      problems.push(`row ${l.productsorderId}: Shopify returns ${found[0].quantity ?? "no quantity"}, agreed ${l.quantity}`);
+    } else {
+      confirmed.push({ productsorderId: l.productsorderId, fulfillmentLineItemId: l.fulfillmentLineItemId, returnLineItemId: found[0].id });
+    }
+  }
+  for (const [fli, found] of Array.from(byFli.entries())) {
+    if (!asked.has(fli)) problems.push(`unexpected return line item(s) ${found.map((n) => n.id).join(", ")} for ${fli || "(none)"}`);
+  }
+  return problems.length ? { ok: false, reason: problems.join("; ") } : { ok: true, lines: confirmed };
+}
 
 /**
  * What Shopify's answer to a GraphQL call means, before looking at the data:
@@ -114,26 +164,34 @@ export function classifyGraphQL(
   return { kind: "answer", data: res.body.data };
 }
 
-export function shopifyReturnEffect(scope: LifecycleScope): ProviderEffect<ShopifyReturnRequest> {
+export function shopifyReturnEffect(scope: LifecycleScope, shipmentId: string): ProviderEffect<ShopifyReturnRequest> {
   const { submissionId, orderId } = scope;
 
-  /** The submission's agreed lines, scoped to its order. */
-  async function agreedLines() {
-    return rowsOf(
-      await readQuery(sql`
-        SELECT sl.productsorder_id, sl.fulfillment_line_item_id, sl.quantity, sl.action,
-               sl.reason, sl.notes, sl.new_variant_id, p.variant_id
-          FROM submission_lines sl
-          JOIN return_submissions s ON s.id = sl.submission_id AND s.order_id = ${orderId}
-          LEFT JOIN productsorder p ON p.id = sl.productsorder_id AND p.order_id = ${orderId}
-         WHERE sl.submission_id = ${submissionId}
-         ORDER BY sl.productsorder_id`)
-    );
+  /**
+   * Every return line item of a created return: the nodes it came with, then
+   * the remaining pages by id. Null when a page could not be read.
+   */
+  async function allLineNodes(ret: ReturnNode): Promise<ReturnLineNode[] | null> {
+    const nodes = [...(ret.returnLineItems?.nodes ?? [])];
+    let page = ret.returnLineItems?.pageInfo;
+    while (page?.hasNextPage) {
+      let res: ShopifyGraphQLResponse;
+      try {
+        res = await shopifyGraphQL(RETURN_BY_ID, { id: ret.id, after: page.endCursor ?? null }, { timeoutMs: PROVIDER_TIMEOUT_MS });
+      } catch {
+        return null;
+      }
+      const read = classifyGraphQL(res);
+      const next: ReturnNode | undefined = read.kind === "answer" ? read.data?.node : undefined;
+      if (!next?.returnLineItems) return null;
+      nodes.push(...(next.returnLineItems.nodes ?? []));
+      page = next.returnLineItems.pageInfo;
+    }
+    return nodes;
   }
 
-  /** The evidence of a created return: its lines matched to our rows, and the refund source. */
-  async function evidenceOf(ret: ReturnNode, lines: ShopifyReturnRequest["lines"]): Promise<ShopifyReturnEvidence> {
-    const nodes = ret.returnLineItems?.nodes ?? [];
+  /** The evidence of a created return: its complete line mapping, and the refund source. */
+  async function evidenceOf(ret: ReturnNode, nodes: ReturnLineNode[], lines: ConfirmedLine[]): Promise<ShopifyReturnEvidence> {
     const tx = pickRefundTransaction(ret.order?.transactions as any);
     const fromReturn = { transactionId: tx?.id ?? null, transactionAmount: tx?.amountSet?.shopMoney?.amount ?? null };
     // As confirmSubmission does today: the return exists, so a failure to find
@@ -146,20 +204,10 @@ export function shopifyReturnEffect(scope: LifecycleScope): ProviderEffect<Shopi
       console.error(`Order ${orderId}: refundSourceFor failed after returnCreate — storing no refund transaction:`, describeErrorWithStack(error));
       refundSource = { transactionId: null, transactionAmount: null };
     }
-    const asReturnable: ReturnableLine[] = lines.map((l) => ({ ...l, variant_id: "" }));
-    const byFulfillment = matchReturnLineItems(nodes, asReturnable);
-    const confirmed = lines.flatMap((l) => {
-      const returnLineItemId = byFulfillment[l.fulfillmentLineItemId];
-      if (!returnLineItemId) {
-        console.error(`Order ${orderId}: Shopify returned no return line item for row ${l.productsorderId} — row left unconfirmed`);
-        return [];
-      }
-      return [{ productsorderId: l.productsorderId, fulfillmentLineItemId: l.fulfillmentLineItemId, returnLineItemId }];
-    });
     return {
       returnLineItems: nodes.map((n) => ({ id: n.id, fulfillmentLineItemId: n.fulfillmentLineItem?.id ?? null })),
       refundSource,
-      lines: confirmed,
+      lines,
     };
   }
 
@@ -176,8 +224,10 @@ export function shopifyReturnEffect(scope: LifecycleScope): ProviderEffect<Shopi
       if (!isConfirmable(String(sub.state))) {
         throw new FatalError(`submission ${submissionId} is ${sub.state}: only the lifecycle confirms, and only while processing`);
       }
-      const agreed = await agreedLines();
-      if (agreed.length === 0) throw new FatalError(`submission ${submissionId} has no lines`);
+      // D-T9a: the WHOLE agreement is checked once, here, before the first
+      // dispatch of every lane; any problem refuses it (FatalError → refused,
+      // failed, alerted with the rows). What was checked is frozen below.
+      const checked = await checkAgreement(scope, shipmentId);
 
       // The leg declared to Shopify is the one agreed at checkout: zero for a
       // self-booked return, which pays its own courier.
@@ -185,46 +235,35 @@ export function shopifyReturnEffect(scope: LifecycleScope): ProviderEffect<Shopi
       const totalOrder = await getOrderTotal(orderId);
       if (!totalOrder) throw new FatalError(`Shopify has no order ${orderId}`);
 
-      // The fulfillment line items are the ones agreed at checkout; only how
-      // many of each Shopify will still take back is read live.
-      const refundable = await refundableQuantities(
-        agreed.map((l) => String(l.fulfillment_line_item_id ?? "")).filter(Boolean)
-      );
-      const lines: ReturnableLine[] = agreed.map((l) => {
-        const fulfillmentLineItemId: string | null = l.fulfillment_line_item_id ?? null;
-        if (!fulfillmentLineItemId || !refundable.has(fulfillmentLineItemId)) {
-          // A paid line cannot quietly drop out of its return. Thrown before
-          // anything is claimed: nothing has been sent.
-          throw new FatalError(
-            `Order ${orderId}: row ${l.productsorder_id} was agreed with fulfillment line item ` +
-              `${fulfillmentLineItemId ?? "(none)"}, which Shopify no longer has`
-          );
-        }
-        return {
-          productsorderId: Number(l.productsorder_id),
-          variant_id: String(l.variant_id ?? ""),
-          fulfillmentLineItemId,
-          quantity: Number(l.quantity),
-          refundableQuantity: refundable.get(fulfillmentLineItemId) ?? null,
-          action: l.action,
-          reason: l.reason ?? undefined,
-          notes: l.notes ?? undefined,
-          new_variant_id: l.new_variant_id ?? undefined,
-        };
-      });
-
       // ONE return for the whole parcel, in the order's presentment currency;
-      // native exchanges stay behind NATIVE_EXCHANGES (lib/submissionConfirmation.ts).
-      const input = buildReturnInput(String(totalOrder.id), lines, returnFeeEuros, {
-        includeExchangeItems: process.env.NATIVE_EXCHANGES === "true",
-        presentment: presentmentRateFromOrder(totalOrder.total_price_set),
-      });
-      if (input.returnLineItems.length === 0) {
-        throw new FatalError(`Order ${orderId}: every agreed line is already refunded in Shopify — nothing to return`);
-      }
+      // native exchanges stay behind NATIVE_EXCHANGES.
+      const input = buildReturnInput(
+        String(totalOrder.id),
+        checked.lines.map((l) => ({
+          productsorderId: l.productsorderId,
+          variant_id: l.variantId,
+          fulfillmentLineItemId: l.fulfillmentLineItemId,
+          quantity: l.quantity,
+          action: l.action,
+          reason: l.reason,
+          notes: l.notes,
+          new_variant_id: l.newVariantId,
+        })),
+        returnFeeEuros,
+        {
+          includeExchangeItems: process.env.NATIVE_EXCHANGES === "true",
+          presentment: presentmentRateFromOrder(totalOrder.total_price_set),
+        }
+      );
       return {
         input,
-        lines: lines.map((l) => ({ productsorderId: l.productsorderId!, fulfillmentLineItemId: l.fulfillmentLineItemId! })),
+        lines: checked.lines.map((l) => ({
+          productsorderId: l.productsorderId,
+          fulfillmentLineItemId: l.fulfillmentLineItemId,
+          quantity: l.quantity,
+          sku: l.sku,
+        })),
+        booking: checked.booking,
       };
     },
 
@@ -275,11 +314,17 @@ export function shopifyReturnEffect(scope: LifecycleScope): ProviderEffect<Shopi
       }
       const ret: ReturnNode | undefined = answer.data?.returnCreate?.return;
       if (!ret?.id) return { kind: "ambiguous", reason: "returnCreate answered with no return and no userErrors", evidence: { body: describeBody(res.body) } };
-      return { kind: "confirmed", externalId: ret.id, evidence: await evidenceOf(ret, request.lines) };
+      // R1-6: a return is accepted only when it carries exactly the checked
+      // lines at the agreed quantities; anything else is for a human (unknown).
+      const nodes = await allLineNodes(ret);
+      if (!nodes) return { kind: "ambiguous", reason: `return ${ret.id}: a page of its line items could not be read`, evidence: { returnId: ret.id } };
+      const mapping = completeMapping(request.lines, nodes);
+      if (!mapping.ok) return { kind: "ambiguous", reason: `return ${ret.id} does not match the agreement: ${mapping.reason}`, evidence: { returnId: ret.id } };
+      return { kind: "confirmed", externalId: ret.id, evidence: await evidenceOf(ret, nodes, mapping.lines) };
     },
 
-    async adopt(returnId) {
-      const res = await shopifyGraphQL(RETURN_BY_ID, { id: returnId }, { timeoutMs: PROVIDER_TIMEOUT_MS });
+    async adopt(returnId, request) {
+      const res = await shopifyGraphQL(RETURN_BY_ID, { id: returnId, after: null }, { timeoutMs: PROVIDER_TIMEOUT_MS });
       const read = classifyGraphQL(res);
       if (read.kind !== "answer") throw new Error(`could not read Shopify return ${returnId}: ${read.reason}`);
       const ret: ReturnNode | undefined = read.data?.node;
@@ -287,13 +332,16 @@ export function shopifyReturnEffect(scope: LifecycleScope): ProviderEffect<Shopi
       if (ret.order?.id !== orderGid(orderId)) {
         throw new FatalError(`Shopify return ${returnId} belongs to ${ret.order?.id ?? "(no order)"}, not order ${orderId}`);
       }
-      const lines = (await agreedLines())
-        .filter((l) => l.fulfillment_line_item_id)
-        .map((l) => ({ productsorderId: Number(l.productsorder_id), fulfillmentLineItemId: String(l.fulfillment_line_item_id) }));
-      return { externalId: ret.id, evidence: await evidenceOf(ret, lines) };
+      // The FROZEN lines (R1-5): never a fresh read of the agreement, and never
+      // the live refundable check — the adopted return already consumed it.
+      const nodes = await allLineNodes(ret);
+      if (!nodes) throw new Error(`could not read every line item of Shopify return ${returnId}`);
+      const mapping = completeMapping(request.lines, nodes);
+      if (!mapping.ok) throw new FatalError(`Shopify return ${returnId} does not match the agreement: ${mapping.reason}`);
+      return { externalId: ret.id, evidence: await evidenceOf(ret, nodes, mapping.lines) };
     },
 
-    onConfirmed(outcome, guard) {
+    onConfirmed(outcome, guard, request) {
       const evidence = outcome.evidence as ShopifyReturnEvidence;
       const returnId = String(outcome.externalId);
       const tenderIsCredit: SQL = sql`(SELECT r.tender = 'credit' FROM return_submissions r
@@ -311,6 +359,21 @@ export function shopifyReturnEffect(scope: LifecycleScope): ProviderEffect<Shopi
           },
           guard
         ),
+        // (c) what was checked, frozen onto the rows downstream effects read
+        // (T9.5): each line's SKU (Amphora) and the Correos booking.
+        ...request.lines.map(
+          (l) => sql`
+            UPDATE submission_lines
+               SET sku = ${l.sku}
+             WHERE submission_id = ${submissionId} AND productsorder_id = ${l.productsorderId}
+               AND EXISTS (SELECT 1 FROM return_submissions r WHERE r.id = ${submissionId} AND r.order_id = ${orderId})
+               AND ${guard}`
+        ),
+        sql`
+          UPDATE return_shipments
+             SET booking = ${request.booking === null ? null : JSON.stringify(request.booking)}::jsonb
+           WHERE id = ${shipmentId} AND submission_id = ${submissionId} AND order_id = ${orderId}
+             AND ${guard}`,
         // (b) accepted is written only here, with the Shopify return (B2).
         sql`
           UPDATE return_submissions

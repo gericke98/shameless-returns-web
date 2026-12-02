@@ -57,7 +57,7 @@ export async function loadPlan(job: VerifiedOrderId, input: LifecycleInput): Pro
 function providerFor(scope: LifecycleScope, shipmentId: string, effect: PlannedEffect) {
   switch (effect.kind) {
     case "shopify_return":
-      return shopifyReturnEffect(scope);
+      return shopifyReturnEffect(scope, shipmentId);
     case "correos_label":
       return correosLabelEffect(scope, shipmentId);
     case "amphora_create":

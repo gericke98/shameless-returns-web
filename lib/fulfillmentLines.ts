@@ -3,7 +3,7 @@
 //
 // NOT a "use server" module: every export of one is a callable endpoint, and
 // these are internal steps of a submission, gated by their callers.
-import { getFulfillmentLineItems } from "@/db/queries";
+import { getFulfillmentLineItems, SHOPIFY_LIFECYCLE_API_VERSION } from "@/db/queries";
 import type { FulfillmentLineItem, OrderData } from "@/types";
 import { shopifyEnv } from "@/lib/server/serviceEnv";
 
@@ -60,7 +60,7 @@ const REFUNDABLE = `
  * How many of each fulfillment line item Shopify will still take back, read
  * live at confirm time. Zero once the line has been refunded — including by a
  * 0.00 refund booked in the admin — and sending a return for it fails the whole
- * mutation (#310828; lib/returnPayload.ts drops it).
+ * mutation (#310828; lib/lifecycle/agreementCheck.ts refuses the agreement).
  *
  * An id Shopify no longer knows is ABSENT from the map, so the caller can tell
  * "gone" from "nothing left to return" — and the lifecycle refuses a return
@@ -75,7 +75,7 @@ export async function refundableQuantities(
 ): Promise<Map<string, number>> {
   const { adminToken, shopUrl } = shopifyEnv();
   const response = await fetch(
-    `${shopUrl}/admin/api/2025-01/graphql.json`,
+    `${shopUrl}/admin/api/${SHOPIFY_LIFECYCLE_API_VERSION}/graphql.json`,
     {
       method: "POST",
       headers: { "X-Shopify-Access-Token": adminToken, "Content-Type": "application/json" },

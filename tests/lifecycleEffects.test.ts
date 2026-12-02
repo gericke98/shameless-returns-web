@@ -253,7 +253,7 @@ describe("resolveEffect (an operator decides an unknown effect)", () => {
     });
     expect(await runEffect(s)).toMatchObject({ status: "confirmed", externalId: "PQ9ES" });
     expect(s.dispatch).not.toHaveBeenCalled();
-    expect(adopt).toHaveBeenCalledWith("PQ9ES");
+    expect(adopt).toHaveBeenCalledWith("PQ9ES", expect.anything());
     expect((await q(`SELECT locator FROM return_shipments`))[0].locator).toBe("PQ9ES");
   });
 

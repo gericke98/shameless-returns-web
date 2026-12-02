@@ -1,6 +1,8 @@
 import { timingSafeEqual } from "crypto";
 import { NextResponse } from "next/server";
 import { getOrderByIdFresh } from "@/db/queries";
+import { describeError } from "@/lib/describeError";
+import { getAmphoraReturnsByIds } from "@/lib/server/amphora";
 import { shipmentOfAmphoraReturn } from "@/lib/server/amphoraReturnOf";
 import { applyReturnStatus } from "@/lib/server/amphoraStatusSync";
 import { verifiedByAmphoraSecret } from "@/lib/server/identity";
@@ -52,6 +54,29 @@ function authorize(req: Request): "ok" | "invalid" | ServiceNotConfigured {
   return timingSafeEqual(a, b) ? "ok" : "invalid";
 }
 
+/**
+ * H3: an id no shipment stores. The webhook body carries no `external_id`, so
+ * the record is read by id: a null `external_id` is Amphora's own Shopify-
+ * channel record (only our POST sets it) — logged, null returned, no alert.
+ * Anything else — ours but unstored, absent, or a failed read — is the reason
+ * to alert: an unknown id is never dropped silently.
+ */
+async function unstoredReturn(returnId: string): Promise<string | null> {
+  if (returnId === "") return "the payload carries no return id";
+  let record: { external_id: string | null } | undefined;
+  try {
+    record = (await getAmphoraReturnsByIds([returnId])).find((r) => r.id === returnId);
+  } catch (error) {
+    return `no return shipment stores this id, and reading it from Amphora failed: ${describeError(error)}`;
+  }
+  if (!record) return "no return shipment stores this id, and Amphora has no return with it";
+  if (record.external_id === null || record.external_id === undefined || record.external_id.trim() === "") {
+    console.log(`[amphora-webhook] return ${returnId} is Amphora's own channel record (no external_id) — ignoring`);
+    return null;
+  }
+  return `no return shipment stores this id, but Amphora's record carries our external_id ${record.external_id}`;
+}
+
 export async function POST(req: Request) {
   const auth = authorize(req);
   if (auth instanceof ServiceNotConfigured) {
@@ -79,9 +104,8 @@ export async function POST(req: Request) {
 
   // Gap b: the return is ours only if a shipment STORED its id (the id
   // Amphora answered our create with — `RET …` or `SHP …`, never derived).
-  // No prefix parsing, no order-name fallback. Anything else is an orphan:
-  // logged and alerted (once per return id), and a 200 — a non-200 would
-  // have Amphora retry an unmatchable event forever.
+  // No prefix parsing, no order-name fallback. Anything else is an orphan,
+  // and always a 200 — a non-200 would have Amphora retry it forever.
   const returnId = typeof payload.id === "string" ? payload.id.trim() : "";
   const shipment = await shipmentOfAmphoraReturn(returnId);
   const order = shipment ? await getOrderByIdFresh(shipment.orderId) : null;
@@ -89,7 +113,8 @@ export async function POST(req: Request) {
   if (!shipment || !order) {
     const why = shipment
       ? `its shipment (submission ${shipment.submissionId}) names order ${shipment.orderId}, which is not in orders`
-      : `no return shipment stores this return id`;
+      : await unstoredReturn(returnId);
+    if (why === null) return NextResponse.json({ message: "ignored" });
     console.warn(`[amphora-webhook] orphan return ${returnId || "(no id)"}: ${why}`);
     await enqueueOpsAlert({
       dedupeKey: `amphora-webhook-orphan:${returnId || "(no id)"}`,
@@ -104,7 +129,6 @@ export async function POST(req: Request) {
         ``,
         `If it is one of ours (a return created before the lifecycle, or by hand), record`,
         `its id on the submission's shipment (scripts/backfill-amphora-return-ids.ts).`,
-        `A return from Amphora's own Shopify channel is not ours: nothing to do.`,
       ].join("\n"),
     });
     return NextResponse.json({ message: "ignored" });

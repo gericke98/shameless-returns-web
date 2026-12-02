@@ -41,6 +41,19 @@ const stored = new Map<string, { submissionId: string; orderId: string }>();
 vi.mock("@/lib/server/amphoraReturnOf", () => ({
   shipmentOfAmphoraReturn: async (id: string) => stored.get(id) ?? null,
 }));
+// H3: Amphora's by-id read of an unstored return (the webhook body has no external_id).
+const amphoraById: { records: Array<{ id: string; external_id: string | null }>; fail: Error | null; calls: string[][] } = {
+  records: [],
+  fail: null,
+  calls: [],
+};
+vi.mock("@/lib/server/amphora", () => ({
+  getAmphoraReturnsByIds: async (ids: string[]) => {
+    amphoraById.calls.push([...ids]);
+    if (amphoraById.fail) throw amphoraById.fail;
+    return amphoraById.records.filter((r) => ids.includes(r.id));
+  },
+}));
 const queued: Array<{ dedupeKey: string; subject: string; body: string }> = [];
 vi.mock("@/lib/server/opsAlertOutbox", () => ({
   enqueueOpsAlert: async (a: any) => (queued.push(a), true),
@@ -104,6 +117,7 @@ beforeEach(() => {
   alerts.length = 0;
   queued.length = 0;
   orderReads.length = 0;
+  Object.assign(amphoraById, { records: [], fail: null, calls: [] });
   stored.clear();
   stored.set("SHP 13194624794950", { submissionId: "sub-shp", orderId: ORDER.id });
   found.order = { ...ORDER };
@@ -178,7 +192,7 @@ describe("POST /api/webhooks/amphora", () => {
     expect(emails).toHaveLength(0);
   });
 
-  it("returns 200 for a return that is not ours — logged and alerted as an orphan", async () => {
+  it("returns 200 for an unstored return Amphora cannot find by id — logged and alerted as an orphan", async () => {
     stored.clear();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
@@ -225,6 +239,49 @@ describe("POST /api/webhooks/amphora", () => {
     expect(orderReads).toEqual([]);
     expect(writes).toHaveLength(0);
     expect(queued).toHaveLength(1);
+  });
+
+  it("H3: an unstored RET whose Amphora record carries our external_id → ops alert", async () => {
+    stored.clear();
+    amphoraById.records = [{ id: "RET 5", external_id: ORDER.id }];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect((await post({ fulfillment_return: { id: "RET 5", internal_status: "APROVED" } }, "s3cret")).status).toBe(200);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(amphoraById.calls).toEqual([["RET 5"]]);
+    expect(writes).toHaveLength(0);
+    expect(queued).toEqual([expect.objectContaining({ dedupeKey: "amphora-webhook-orphan:RET 5" })]);
+    expect(queued[0].body).toContain(`carries our external_id ${ORDER.id}`);
+  });
+
+  it("H3: an unstored SHP shadow (external_id null) is Amphora's channel record → logged, no alert", async () => {
+    stored.clear();
+    amphoraById.records = [{ id: "SHP 13194624794950", external_id: null }];
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      expect((await post(TRACKING, "s3cret")).status).toBe(200);
+      expect(log.mock.calls.join(" ")).toContain("Amphora's own channel record");
+    } finally {
+      log.mockRestore();
+    }
+    expect(writes).toHaveLength(0);
+    expect(emails).toHaveLength(0);
+    expect(queued).toEqual([]);
+  });
+
+  it("H3: the by-id read fails → ops alert (an unknown id is never dropped)", async () => {
+    stored.clear();
+    amphoraById.fail = new Error("Amphora 503");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect((await post(TRACKING, "s3cret")).status).toBe(200);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(queued).toHaveLength(1);
+    expect(queued[0].body).toContain("reading it from Amphora failed: Amphora 503");
   });
 
   it("a stored id whose order row is gone is an orphan too", async () => {

@@ -120,9 +120,9 @@ async function seed(method = "CORREOS", state = "processing") {
                   (3, 'L3', '200', 'P3', 'CAP', 'U', '333', '20', 1, false, NULL)`);
   await seedSubmission(SUB, "100", SHIP, method, state);
   await seedSubmission(OTHER_SUB, "200", OTHER_SHIP, method);
-  const line = `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
+  const line = `INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
                   quantity, action, new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, 0, 0)`;
+                VALUES ($1, (SELECT state FROM return_submissions WHERE id = $1), $2, $3, $4, $5, $6, $7, 0, 0, 0, 0)`;
   await q(line, [SUB, 1, "L1", FLI1, 1, "CAMBIO", "gid://shopify/ProductVariant/999"]);
   await q(line, [SUB, 2, "L2", FLI2, 1, "DEVOLUCIÓN", null]);
   await q(line, [OTHER_SUB, 3, "L3", "gid://shopify/FulfillmentLineItem/3", 1, "DEVOLUCIÓN", null]);

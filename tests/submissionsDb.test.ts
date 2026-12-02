@@ -15,7 +15,11 @@ import { vid, vsub, sys } from "./support/verified";
 
 const pg = new PGlite();
 const db = drizzle(pg, { schema });
-vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).drizzleModule(await (() => ({ default: db }))()));
+vi.mock("@/db/drizzle", async () => {
+  const { pgliteTransactions } = await import("./support/settlementDb");
+  const { transact, readQuery } = pgliteTransactions(pg);
+  return (await import("./support/drizzleMock")).drizzleModule({ default: db, transact, readQuery });
+});
 
 const repo = async () => ({ ...(await import("@/lib/server/submissionScope")), ...(await import("@/db/submissions")) });
 
@@ -45,7 +49,14 @@ const agreementFor = (lines: ValuedLine[]) =>
     tender: "refund",
   });
 
-async function propose(orderId: string, lines = [line(1, "DEVOLUCIÓN", 5000)]) {
+/**
+ * Each order's own stable productsorder ids (T9 R1-9): a row belongs to ONE
+ * order, so two orders never propose the same row. A collision appears only in
+ * the tests that are about collisions (one holder per line, drizzle/0017).
+ */
+const rowId = (orderId: string, n: number) => Number(orderId.replace(/\D/g, "")) * 1000 + n;
+
+async function propose(orderId: string, lines = [line(rowId(orderId, 1), "DEVOLUCIÓN", 5000)]) {
   const { proposeSubmission } = await repo();
   const result = await proposeSubmission(vid(orderId), {
     returnMethod: "CORREOS",
@@ -157,7 +168,7 @@ describe("db/submissions against Postgres", () => {
   it("accepts a free submission, and never one that owes Stripe", async () => {
     const { acceptFreeSubmission } = await repo();
     const free = await propose("o1");
-    const owing = await propose("o2", [line(1, "CAMBIO", 4000, 6000)]);
+    const owing = await propose("o2", [line(rowId("o2", 1), "CAMBIO", 4000, 6000)]);
 
     expect(await acceptFreeSubmission(free)).toEqual({ generation: 0 });
     expect(await acceptFreeSubmission(free)).toBeNull();
@@ -243,7 +254,7 @@ describe("db/submissions against Postgres", () => {
     const { recordConfirmation } = await repo();
     await pg.exec(`INSERT INTO productsorder (id, order_id, variant_id, action, credit)
       VALUES (1, 'o1', 'v', 'DEVOLUCIÓN', true)`);
-    const id = await propose("o1");
+    const id = await propose("o1", [line(1, "DEVOLUCIÓN", 5000)]);
 
     await recordConfirmation(id, {
       returnId: "gid://shopify/Return/1",

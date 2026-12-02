@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
+import { HOLDS_LINES, SUBMISSION_STATES } from "@/lib/submissionStates";
 
 // F4 migration (drizzle/0017): the lifecycle's invariants are the database's,
 // not only the code's — ownership, the effect dispatch fence, one open tracking
@@ -126,5 +127,52 @@ describe("drizzle/0017 return lifecycle", () => {
          VALUES ('L1', '100', 'P', 't', 'v', 'V', '10', 1, false)`);
     await row();
     expect(await violated(row())).toMatch(/order_line_uq/);
+  });
+  // ── T9.1: one holder per productsorder line ──────────────────────────────
+  const line = (sub: string, po: number) =>
+    q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity,
+         action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
+       VALUES ('${sub}', (SELECT state FROM return_submissions WHERE id = '${sub}'), ${po}, 'L', 1, 'DEVOLUCIÓN', 0, 0, 0, 0)`);
+  const OTHER = "66666666-6666-4666-8666-666666666666";
+
+  it("the one-holder index's predicate is exactly HOLDS_LINES (lib/submissionStates.ts)", async () => {
+    const [index] = await q(`SELECT indexdef FROM pg_indexes WHERE indexname = 'submission_lines_one_holder'`);
+    expect(index.indexdef).toMatch(/UNIQUE INDEX submission_lines_one_holder ON public\.submission_lines USING btree \(productsorder_id\) WHERE/);
+    const predicate = String(index.indexdef).slice(String(index.indexdef).indexOf(" WHERE "));
+    const named = SUBMISSION_STATES.filter((state) => predicate.includes(`'${state}'`));
+    expect(named).toEqual([...HOLDS_LINES]);
+  });
+
+  it("a line carries its submission's state: written with it, and every state change cascades to it", async () => {
+    await submission("awaiting_payment");
+    expect(await violated(q(`INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity,
+         action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
+       VALUES ('${SUB}', 1, 'L', 1, 'DEVOLUCIÓN', 0, 0, 0, 0)`))).toMatch(/submission_state|not-null|null value/i);
+    expect(await violated(q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id,
+         quantity, action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
+       VALUES ('${SUB}', 'accepted', 1, 'L', 1, 'DEVOLUCIÓN', 0, 0, 0, 0)`))).toMatch(/state_fk/);
+    await line(SUB, 1);
+    await q(`UPDATE return_submissions SET state = 'processing', processing_at = now()`);
+    expect(await q(`SELECT submission_state FROM submission_lines`)).toEqual([{ submission_state: "processing" }]);
+    await q(`DELETE FROM return_submissions`);
+    expect(await q(`SELECT 1 FROM submission_lines`)).toEqual([]);
+  });
+
+  it("a line held by one submission cannot be taken by another; released lines can", async () => {
+    await submission("processing", { processing_at: "now()" });
+    await line(SUB, 1);
+    await submission("awaiting_payment", {}, OTHER);
+    expect(await violated(line(OTHER, 1))).toMatch(/one_holder/);
+    await q(`UPDATE return_submissions SET state = 'failed', failed_at = now(), failed_reason = 'x' WHERE id = '${SUB}'`);
+    expect(await violated(line(OTHER, 1))).toMatch(/one_holder/);
+    await q(`UPDATE return_submissions SET state = 'cancelled' WHERE id = '${SUB}'`);
+    await line(OTHER, 1);
+    // A state change that would make two holders is refused at the parent.
+    await q(`UPDATE return_submissions SET state = 'superseded' WHERE id = '${OTHER}'`);
+    await submission("awaiting_payment", {}, "77777777-7777-4777-8777-777777777777", "300");
+    await line("77777777-7777-4777-8777-777777777777", 1);
+    expect(await violated(q(`UPDATE return_submissions SET state = 'awaiting_payment' WHERE id = '${OTHER}'`))).toMatch(
+      /one_holder|one_awaiting/
+    );
   });
 });

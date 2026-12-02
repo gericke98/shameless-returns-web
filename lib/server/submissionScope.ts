@@ -53,12 +53,19 @@ const isUniqueViolation = (error: any) => (error?.code ?? error?.cause?.code) ==
 
 /**
  * Record a new agreement for the order and supersede any earlier one still
- * awaiting payment, in one statement.
+ * awaiting payment, in ONE transaction of TWO statements (F4-1 T9.1):
  *
- * `ins` reads `sup`, so the supersede runs to completion before the insert —
- * that ordering is what lets the new row pass the one-awaiting-per-order
- * index. Two proposals racing for the same order cannot both pass it: the
- * loser gets a unique violation, reported as `conflict`.
+ *   1. supersede the earlier proposal;
+ *   2. insert the new one and its lines.
+ *
+ * Two statements, not one: a line's `submission_state` follows its
+ * submission's state by a cascading foreign key, and a referential action runs
+ * at the END of the statement that changed the parent — while the one-holder
+ * index is checked as each line is inserted. In one statement the superseded
+ * proposal would still hold its lines when the new ones arrive. Two proposals
+ * racing for the same order cannot both pass the one-awaiting index, and no
+ * proposal can take a line another submission holds (the one-holder index):
+ * either is a unique violation, reported as `conflict`.
  */
 export async function proposeSubmission(
   orderId: VerifiedOrderId,
@@ -68,28 +75,27 @@ export async function proposeSubmission(
   const lines = lineRecords(input.agreement, input.lines);
 
   try {
-    const result = await writeDb(orderId).execute(sql`
-      WITH sup AS (
+    const [, inserted] = await writeDb(orderId).transact([
+      sql`
         UPDATE return_submissions SET state = 'superseded'
          WHERE order_id = ${orderId} AND ${awaitingPayment(sql`return_submissions`)}
-        RETURNING 1
-      ),
-      ins AS (
-        INSERT INTO return_submissions (
-          order_id, tender, return_method, return_leg_cents, outbound_leg_cents,
-          charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
-          stripe_charge_cents, waived_cents, owed_cents, residual_cents)
-        SELECT ${orderId}, ${a.tender}, ${input.returnMethod}, ${a.returnLegCents},
-               ${a.outboundLegCents}, ${a.chargedFeeCents}, ${a.returnedValueCents},
-               ${a.replacementValueCents}, ${a.netCents}, ${a.stripeChargeCents},
-               ${a.waivedCents}, ${a.owedCents}, ${a.residualCents}
-          FROM (SELECT count(*) FROM sup) AS superseded
-        RETURNING id
-      ),
-      ${insertLines(lines)}
-      SELECT id, (SELECT count(*) FROM lines)::int AS line_count FROM ins
-    `);
-    return { ok: true, submission: boundSubmission(orderId, insertedId(result, lines.length)) };
+        RETURNING id`,
+      sql`
+        WITH ins AS (
+          INSERT INTO return_submissions (
+            order_id, tender, return_method, return_leg_cents, outbound_leg_cents,
+            charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
+            stripe_charge_cents, waived_cents, owed_cents, residual_cents)
+          VALUES (${orderId}, ${a.tender}, ${input.returnMethod}, ${a.returnLegCents},
+                  ${a.outboundLegCents}, ${a.chargedFeeCents}, ${a.returnedValueCents},
+                  ${a.replacementValueCents}, ${a.netCents}, ${a.stripeChargeCents},
+                  ${a.waivedCents}, ${a.owedCents}, ${a.residualCents})
+          RETURNING id, state
+        ),
+        ${insertLines(lines)}
+        SELECT id, (SELECT count(*) FROM lines)::int AS line_count FROM ins`,
+    ]);
+    return { ok: true, submission: boundSubmission(orderId, insertedId(inserted, lines.length)) };
   } catch (error: any) {
     if (isUniqueViolation(error)) return { ok: false, conflict: true };
     throw error;
@@ -104,14 +110,17 @@ function insertedId(result: unknown, expected: number): string {
   return String(row.id);
 }
 
-/** The `lines` CTE: inserts every line of the submission `ins` returned. */
+/**
+ * The `lines` CTE: inserts every line of the submission `ins` returned, with
+ * the state `ins` returned (the one-holder index reads it, T9.1).
+ */
 function insertLines(lines: ReturnType<typeof lineRecords>) {
   return sql`lines AS (
         INSERT INTO submission_lines (
-          submission_id, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
+          submission_id, submission_state, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
           quantity, action, new_variant_id, reason, notes, returned_cents,
           replacement_cents, pay_cents, stripe_funded_cents)
-        SELECT ins.id, l.productsorder_id, l.shopify_line_item_id, l.fulfillment_line_item_id,
+        SELECT ins.id, ins.state, l.productsorder_id, l.shopify_line_item_id, l.fulfillment_line_item_id,
                l.quantity, l.action, l.new_variant_id, l.reason, l.notes, l.returned_cents,
                l.replacement_cents, l.pay_cents, l.stripe_funded_cents
           FROM ins, jsonb_to_recordset(${JSON.stringify(lines)}::jsonb) AS l(

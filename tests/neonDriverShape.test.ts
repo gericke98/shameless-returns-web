@@ -69,8 +69,11 @@ describe("db/drizzle on the real Neon driver (network stubbed)", () => {
     expect(result.rows).toEqual([{ echo: "z" }]);
   });
 
-  // drizzle-orm >= 0.44 wraps every driver error in DrizzleQueryError, with the
-  // driver's error (and its Postgres code) on `.cause`.
+  // proposeSubmission runs through `transact` (F4-1 T9.1: two statements, one
+  // transaction), which is the driver's own transaction call: the driver's
+  // error arrives as itself, with its Postgres code (drizzle's `execute` path
+  // would wrap it in DrizzleQueryError with the code on `.cause`;
+  // isUniqueViolation reads both).
   it("a unique violation still reads as proposeSubmission's conflict", async () => {
     const { proposeSubmission } = await import("@/lib/server/submissionScope");
     const { buildAgreement } = await import("@/lib/agreement");
@@ -85,6 +88,6 @@ describe("db/drizzle on the real Neon driver (network stubbed)", () => {
     expect(await proposeSubmission(vid("o1"), input)).toEqual({ ok: false, conflict: true });
 
     failNext.error = { message: "deadlock detected", code: "40P01" };
-    await expect(proposeSubmission(vid("o1"), input)).rejects.toMatchObject({ cause: { code: "40P01" } });
+    await expect(proposeSubmission(vid("o1"), input)).rejects.toMatchObject({ code: "40P01" });
   });
 });

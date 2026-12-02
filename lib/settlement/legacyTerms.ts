@@ -143,8 +143,12 @@ export const noStandingReconciliation = (ids: number[]) => sql`NOT EXISTS (
 
 /**
  * The `ins` and `lines` CTEs: the submission (in `state`) and its lines,
- * inserted only when `guard` holds. Callers follow them with their own CTEs
- * and a final SELECT.
+ * inserted only when `guard` holds. Each line carries the state `ins` returned
+ * (drizzle/0017's one-holder index reads it, T9.1): an `accepted` legacy
+ * submission holds its lines, so a line another submission holds is refused
+ * by the database (a 23505 on `submission_lines_one_holder`, which legacy.ts
+ * reports as a refusal for a human); a `reconciled` record holds none. Callers
+ * follow them with their own CTEs and a final SELECT.
  */
 export function legacySubmissionCtes(
   order: Order,
@@ -166,14 +170,14 @@ export function legacySubmissionCtes(
                ${a.returnedValueCents}, ${a.replacementValueCents}, ${a.netCents},
                ${a.stripeChargeCents}, ${a.waivedCents}, ${a.owedCents}, ${a.residualCents}, now()
          WHERE ${guard}
-        RETURNING id
+        RETURNING id, state
       ),
       lines AS (
         INSERT INTO submission_lines (
-          submission_id, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
+          submission_id, submission_state, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
           return_line_item_id, quantity, action, new_variant_id, reason, notes, returned_cents,
           replacement_cents, pay_cents, stripe_funded_cents)
-        SELECT ins.id, l.productsorder_id, l.shopify_line_item_id, l.fulfillment_line_item_id,
+        SELECT ins.id, ins.state, l.productsorder_id, l.shopify_line_item_id, l.fulfillment_line_item_id,
                l.return_line_item_id, l.quantity, l.action, l.new_variant_id, l.reason, l.notes,
                l.returned_cents, l.replacement_cents, l.pay_cents, l.stripe_funded_cents
           FROM ins, jsonb_to_recordset(${JSON.stringify(terms.lines)}::jsonb) AS l(

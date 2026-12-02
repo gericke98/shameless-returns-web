@@ -65,9 +65,9 @@ async function seed() {
              stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, lifecycle_generation)
            VALUES ($1, '100', 'processing', 'credit', 'CORREOS', 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now(), 1)`, [SUB]);
   await q(`INSERT INTO return_shipments (id, submission_id, order_id, method) VALUES ($1, $2, '100', 'CORREOS')`, [SHIP, SUB]);
-  const line = `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
+  const line = `INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
                   quantity, action, new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
-                VALUES ($1, $2, $3, $4, 1, 'DEVOLUCIÓN', NULL, 0, 0, 0, 0)`;
+                VALUES ($1, (SELECT state FROM return_submissions WHERE id = $1), $2, $3, $4, 1, 'DEVOLUCIÓN', NULL, 0, 0, 0, 0)`;
   await q(line, [SUB, 1, "L1", FLI1]);
   await q(line, [SUB, 2, "L2", FLI2]);
   await ensureEffect(scope, ref);

@@ -18,7 +18,11 @@ vi.mock("react", async (importOriginal) => {
 
 const pg = new PGlite();
 const db = drizzle(pg, { schema });
-vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).drizzleModule(await (() => ({ default: db }))()));
+vi.mock("@/db/drizzle", async () => {
+  const { pgliteTransactions } = await import("./support/settlementDb");
+  const { transact, readQuery } = pgliteTransactions(pg);
+  return (await import("./support/drizzleMock")).drizzleModule({ default: db, transact, readQuery });
+});
 
 const order = {
   id: "13221047697734",
@@ -78,6 +82,10 @@ async function checkout() {
 beforeAll(async () => {
   await pg.exec(readFileSync("drizzle/0006_return_submissions.sql", "utf8"));
   await pg.exec(readFileSync("drizzle/0007_settlement_operations.sql", "utf8"));
+  // 0017 (F4): the lines carry their submission's state (the one-holder index).
+  await pg.exec(`CREATE TABLE return_labels (id serial PRIMARY KEY, order_id text NOT NULL)`);
+  await pg.exec(`CREATE TABLE productsorder (id serial PRIMARY KEY, order_id text, line_item text)`);
+  await pg.exec(readFileSync("drizzle/0017_return_lifecycle.sql", "utf8"));
 });
 
 beforeEach(async () => {

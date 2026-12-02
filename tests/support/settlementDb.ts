@@ -37,6 +37,25 @@ export const MIGRATIONS = [
 ];
 
 /**
+ * Production's `transact` / `readQuery` (db/transactions.ts) over a PGlite
+ * handle: the driver-level transaction is one PGlite transaction in the mode
+ * asked for; everything above the driver is production's own.
+ */
+export function pgliteTransactions(pg: PGlite) {
+  const pgliteTransaction: RunTransaction = async (statements, mode) => {
+    if (mode.isolationLevel !== "ReadCommitted") throw new Error(`unsupported isolation ${mode.isolationLevel}`);
+    const result = await pg.transaction(async (tx) => {
+      await tx.exec(`SET TRANSACTION ISOLATION LEVEL READ COMMITTED${mode.readOnly ? " READ ONLY" : ""}`);
+      const out: any[][] = [];
+      for (const s of statements) out.push((await tx.query<any>(s.sql, s.params as any[])).rows);
+      return out;
+    });
+    return result ?? [];
+  };
+  return transactionsOver(pgliteTransaction);
+}
+
+/**
  * Synchronous so a `vi.mock` factory can close over it; await `ready` (in a
  * `beforeAll`) before the first query.
  */
@@ -53,21 +72,7 @@ export function settlementDatabase() {
   })();
   const db = drizzle(pg, { schema });
 
-  /**
-   * The driver-level transaction on PGlite: one transaction in the mode asked
-   * for. Everything above the driver is production's own (db/transactions.ts).
-   */
-  const pgliteTransaction: RunTransaction = async (statements, mode) => {
-    if (mode.isolationLevel !== "ReadCommitted") throw new Error(`unsupported isolation ${mode.isolationLevel}`);
-    const result = await pg.transaction(async (tx) => {
-      await tx.exec(`SET TRANSACTION ISOLATION LEVEL READ COMMITTED${mode.readOnly ? " READ ONLY" : ""}`);
-      const out: any[][] = [];
-      for (const s of statements) out.push((await tx.query<any>(s.sql, s.params as any[])).rows);
-      return out;
-    });
-    return result ?? [];
-  };
-  const { transact, readQuery } = transactionsOver(pgliteTransaction);
+  const { transact, readQuery } = pgliteTransactions(pg);
 
   async function reset() {
     await pg.exec(`

@@ -16,6 +16,7 @@
 //   | question                          | states                                            |
 //   |-----------------------------------|---------------------------------------------------|
 //   | OWN  owns its lines               | processing, accepted, failed                      |
+//   | HOLD holds its lines (one holder) | awaiting_payment + OWN                            |
 //   | CONF may be confirmed (Shopify)   | processing (by the lifecycle only)                |
 //   | PAID payment taken                | processing, accepted, failed, cancelled w/ intent |
 //   | SETTLE settlement-eligible        | accepted                                          |
@@ -79,6 +80,14 @@ const OWN_BY_RETURN_LINE: States = ["accepted"];
 const PAST_PAYMENT_FENCE: States = ["processing", "accepted", "failed", "cancelled", "reconciled", "voided"];
 /** F4-1 T6: intent is recorded and the Shopify return is not — a redelivery (re)starts its run. */
 const AWAITS_LIFECYCLE: States = ["processing"];
+/**
+ * F4-1 T9.1: the states whose submission HOLDS its lines — a proposal that may
+ * still be paid, and every submission that owns them. drizzle/0017's partial
+ * UNIQUE `submission_lines_one_holder` allows one such submission per
+ * productsorder line; tests/returnLifecycleMigration.test.ts compares that
+ * index's predicate with this list.
+ */
+export const HOLDS_LINES: States = [...AWAITING, ...OWN];
 
 // ── SQL ────────────────────────────────────────────────────────────────────
 
@@ -88,6 +97,9 @@ const stateNotIn = (s: SQL, states: States) => sql`${s}.state NOT IN (${literals
 
 /** OWN: the submission owns its lines (no edit, no legacy, no other submission). */
 export const ownsItsLines = (s: SQL) => stateIn(s, OWN);
+
+/** HOLD: the submission holds its lines (the one-holder index's predicate). */
+export const holdsItsLines = (s: SQL) => stateIn(s, HOLDS_LINES);
 
 /** CONF: the lifecycle may create its Shopify return. */
 export const mayBeConfirmed = (s: SQL) => stateIn(s, CONF);
@@ -159,6 +171,8 @@ const member = (states: States) => (state: string) => (states as readonly string
 
 /** OWN, over a state. */
 export const isLineOwner = member(OWN);
+/** HOLD, over a state. */
+export const isLineHolder = member(HOLDS_LINES);
 /** CONF, over a state. */
 export const isConfirmable = member(CONF);
 /** PAID, over a state and the PaymentIntent the submission stored. */

@@ -39,7 +39,10 @@ const line = (id: number, action: "DEVOLUCIÓN" | "CAMBIO", cents: number, repl 
 /** Free: a pure return. Paid: an exchange that owes 25.00 EUR. */
 async function propose(orderId: string, method: LaneMethod, paid = false): Promise<VerifiedSubmission> {
   const { proposeSubmission } = await scope();
-  const lines = paid ? [line(1, "CAMBIO", 4000, 6000)] : [line(1, "DEVOLUCIÓN", 5000)];
+  // Each order its own productsorder row (T9 R1-9): a row belongs to one order,
+  // and drizzle/0017 lets only one submission hold it.
+  const row = Number(orderId) * 10 + 1;
+  const lines = paid ? [line(row, "CAMBIO", 4000, 6000)] : [line(row, "DEVOLUCIÓN", 5000)];
   const result = await proposeSubmission(vid(orderId), {
     returnMethod: method,
     agreement: buildAgreement({

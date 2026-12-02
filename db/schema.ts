@@ -372,6 +372,8 @@ export const returnShipments = pgTable("return_shipments", {
   lastTrackingKey: text("last_tracking_key"),
   lastTrackingLocator: text("last_tracking_locator"),
   cancelledAt: timestamp("cancelled_at", { withTimezone: true }),
+  // T9.5: the sender and parcel the agreement check verified (Correos reads only this).
+  booking: jsonb("booking"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -394,6 +396,8 @@ export const shipmentEffects = pgTable(
     lastError: text("last_error"),
     resolution: text("resolution"),
     resolvedBy: text("resolved_by"),
+    // T9.3: one id per operator decision; adoption is fenced by it.
+    resolutionId: uuid("resolution_id"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     dispatchedAt: timestamp("dispatched_at", { withTimezone: true }),
     outcomeAt: timestamp("outcome_at", { withTimezone: true }),
@@ -438,6 +442,13 @@ export const submissionLines = pgTable(
     settledAt: timestamp("settled_at", { withTimezone: true }),
     // S2: read from the Shopify return at admission and frozen.
     reverseFulfillmentLineItemId: text("reverse_fulfillment_line_item_id"),
+    // T9.1: the submission's state, carried by a cascading foreign key; the
+    // partial UNIQUE `submission_lines_one_holder` reads it (drizzle/0017).
+    submissionState: text("submission_state").notNull(),
+    // T9.5: the SKU frozen with the Shopify return.
+    sku: text("sku"),
+    // T9.6: the replacement's title, written at proposal.
+    newVariantTitle: text("new_variant_title"),
   },
   (table) => [
     primaryKey({ columns: [table.submissionId, table.productsorderId] }),

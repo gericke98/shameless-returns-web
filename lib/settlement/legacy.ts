@@ -48,23 +48,40 @@ type Order = typeof orders.$inferSelect;
 const appDeps: LegacyDeps = { feeTable: getFeeTable, catalogue: getProducts as () => Promise<Product[]> };
 
 /**
+ * A line another submission holds (drizzle/0017 `submission_lines_one_holder`,
+ * F4-1 T9.1): the database refused the legacy submission. Not a retry and not
+ * a guess — a human decides which submission the garment belongs to.
+ */
+const LINE_HELD = "line-held-by-another-submission";
+const isOneHolderViolation = (error: any) =>
+  (error?.code ?? error?.cause?.code) === "23505" &&
+  (error?.constraint ?? error?.cause?.constraint) === "submission_lines_one_holder";
+
+/**
  * Two statements, one transaction: lock the rows, then insert only if no
  * accepted submission and no standing reconciliation record covers any of
  * them. The insert takes a fresh snapshot after the lock, so two concurrent
- * recorders cannot both insert.
+ * recorders cannot both insert. A line another submission holds is refused by
+ * the database: `LINE_HELD`, nothing written.
  */
-async function insertAccepted(orderId: VerifiedOrderId, order: Order, terms: LegacyTerms): Promise<void> {
+async function insertAccepted(orderId: VerifiedOrderId, order: Order, terms: LegacyTerms): Promise<string | null> {
   if (order.id !== orderId) throw new Error(`legacy submission for order ${order.id} recorded under ${orderId}`);
   const ids = terms.lines.map((l) => l.productsorder_id);
-  await writeDb(orderId).transact([
-    sql`SELECT id FROM productsorder WHERE id IN ${idListOf(ids)} FOR UPDATE`,
-    sql`WITH ${legacySubmissionCtes(
-      order,
-      terms,
-      "accepted",
-      sql`${noOwningSubmission(ids)} AND ${noStandingReconciliation(ids)}`
-    )} SELECT count(*)::int AS n FROM ins`,
-  ]);
+  try {
+    await writeDb(orderId).transact([
+      sql`SELECT id FROM productsorder WHERE id IN ${idListOf(ids)} FOR UPDATE`,
+      sql`WITH ${legacySubmissionCtes(
+        order,
+        terms,
+        "accepted",
+        sql`${noOwningSubmission(ids)} AND ${noStandingReconciliation(ids)}`
+      )} SELECT count(*)::int AS n FROM ins`,
+    ]);
+  } catch (error) {
+    if (isOneHolderViolation(error)) return LINE_HELD;
+    throw error;
+  }
+  return null;
 }
 
 /**
@@ -113,7 +130,8 @@ async function recordLegacySubmissionFor(orderId: VerifiedOrderId, productsorder
 
   const built = await legacyTerms(order, basket, all, appDeps);
   if (!built.ok) return built;
-  await insertAccepted(orderId, order, built.terms);
+  const refused = await insertAccepted(orderId, order, built.terms);
+  if (refused) return { ok: false, held: refused };
 
   const recorded = await submissionOfRow(productsorderId);
   return recorded ? { ok: true, submissionId: recorded } : { ok: false, held: "legacy-not-recorded" };
@@ -200,24 +218,29 @@ export async function recordApprovedLegacySubmission(cap: WriteCapability, appro
                ON a.productsorder_id = ANY (o.members)
             WHERE o.state <> 'rejected'
               AND NOT (a.basis = 'swap' AND o.state = 'done' AND o.kind = 'exchange_order'))`;
-  await writeDb(cap).transact([
-    sql`SELECT id FROM productsorder WHERE id IN ${idListOf(ids)} FOR UPDATE`,
-    sql`WITH ${legacySubmissionCtes(
-      order,
-      built.terms,
-      "accepted",
-      sql`${noOwningSubmission(ids)} AND ${stillHeld}`,
-      submissionId
-    )},
-      approvals AS (
-        INSERT INTO settlement_approvals (productsorder_id, submission_id, basis, amount_cents, cap_cents, approved_by)
-        SELECT a.productsorder_id, ins.id, a.basis, a.amount_cents, a.cap_cents, a.approved_by
-          FROM ins, jsonb_to_recordset(${JSON.stringify(records)}::jsonb) AS a(
-            productsorder_id integer, basis text, amount_cents integer, cap_cents integer, approved_by text)
-        RETURNING 1
-      )
-      SELECT (SELECT count(*) FROM ins)::int AS n, (SELECT count(*) FROM approvals)::int AS a`,
-  ]);
+  try {
+    await writeDb(cap).transact([
+      sql`SELECT id FROM productsorder WHERE id IN ${idListOf(ids)} FOR UPDATE`,
+      sql`WITH ${legacySubmissionCtes(
+        order,
+        built.terms,
+        "accepted",
+        sql`${noOwningSubmission(ids)} AND ${stillHeld}`,
+        submissionId
+      )},
+        approvals AS (
+          INSERT INTO settlement_approvals (productsorder_id, submission_id, basis, amount_cents, cap_cents, approved_by)
+          SELECT a.productsorder_id, ins.id, a.basis, a.amount_cents, a.cap_cents, a.approved_by
+            FROM ins, jsonb_to_recordset(${JSON.stringify(records)}::jsonb) AS a(
+              productsorder_id integer, basis text, amount_cents integer, cap_cents integer, approved_by text)
+          RETURNING 1
+        )
+        SELECT (SELECT count(*) FROM ins)::int AS n, (SELECT count(*) FROM approvals)::int AS a`,
+    ]);
+  } catch (error) {
+    if (isOneHolderViolation(error)) return { ok: false, held: LINE_HELD };
+    throw error;
+  }
   const recorded = await submissionOfRow(ids[0]);
   return recorded === submissionId ? { ok: true, submissionId } : { ok: false, held: "legacy-not-recorded" };
 }

@@ -14,10 +14,24 @@
 -- return not yet created) and `failed` (the lifecycle refused; a human decides).
 -- `accepted` is now written only together with the Shopify return.
 --
--- Additive: new tables, new nullable columns, a widened CHECK, two UNIQUEs that
--- production data already satisfies (0 duplicate (order_id, line_item) on
--- 2026-12-01). Old code neither reads nor writes any of it. Applied by hand,
--- BEFORE deploy; re-running it is harmless.
+-- A line has ONE holder (F4-1 T9.1): each `submission_lines` row carries its
+-- submission's state (`submission_state`), kept equal to it by a cascading
+-- foreign key on (submission_id, state), and a partial UNIQUE allows one row
+-- per productsorder line among the submissions that hold their lines
+-- (awaiting_payment, processing, accepted, failed — lib/submissionStates.ts
+-- HOLDS_LINES). The database refuses a second holder for every writer.
+--
+-- NOT additive, NOT safe for old code (T9 plan rev 2, R1-3): `submission_state`
+-- is NOT NULL, so the pre-F4 proposal and legacy inserts, which do not write
+-- it, fail with 23502 once this has run. It therefore runs ONLY inside the
+-- cutover barrier (Vercel project paused, every writer drained, the
+-- duplicate-holder checks re-run and empty), as ONE transaction, and the F4
+-- build is deployed before writers come back:
+--   psql -X --set=ON_ERROR_STOP=on --single-transaction -f drizzle/0017_return_lifecycle.sql
+-- Proceed only on exit 0 AND the information_schema / pg_indexes verification.
+-- The two UNIQUEs on existing data were checked on prod 2026-12-01 (0 duplicate
+-- (order_id, line_item)); the one-holder check is cutover steps 2 and 4.
+-- Applied by hand; re-running it is harmless.
 
 -- ── return_submissions ────────────────────────────────────────────────────
 ALTER TABLE "return_submissions" DROP CONSTRAINT IF EXISTS "return_submissions_state_check";
@@ -56,6 +70,35 @@ CREATE UNIQUE INDEX IF NOT EXISTS "return_submissions_command_uq"
   ON "return_submissions" ("order_id", "command_id") WHERE "command_id" IS NOT NULL;
 CREATE INDEX IF NOT EXISTS "return_submissions_processing_idx"
   ON "return_submissions" ("processing_at") WHERE "state" = 'processing';
+-- T9.1: the target of submission_lines' state foreign key (below).
+CREATE UNIQUE INDEX IF NOT EXISTS "return_submissions_id_state_uq"
+  ON "return_submissions" ("id", "state");
+
+-- ── submission_lines: one holder per productsorder line (T9.1) ────────────
+-- `submission_state` is its submission's state, never written apart from it:
+-- every insert writes the state the submission row has (the proposal from
+-- `ins RETURNING state`, the legacy recorders likewise), and the foreign key
+-- carries every later state change to the lines (ON UPDATE CASCADE runs at the
+-- end of the statement that changed the submission). So the partial UNIQUE
+-- below sees exactly which submissions hold their lines.
+ALTER TABLE "submission_lines" ADD COLUMN IF NOT EXISTS "submission_state" text;
+UPDATE "submission_lines" sl SET "submission_state" = s."state"
+  FROM "return_submissions" s
+ WHERE s."id" = sl."submission_id" AND sl."submission_state" IS DISTINCT FROM s."state";
+ALTER TABLE "submission_lines" ALTER COLUMN "submission_state" SET NOT NULL;
+ALTER TABLE "submission_lines" DROP CONSTRAINT IF EXISTS "submission_lines_state_fk";
+ALTER TABLE "submission_lines" ADD CONSTRAINT "submission_lines_state_fk"
+  FOREIGN KEY ("submission_id", "submission_state") REFERENCES "return_submissions" ("id", "state")
+  ON UPDATE CASCADE ON DELETE CASCADE;
+CREATE UNIQUE INDEX IF NOT EXISTS "submission_lines_one_holder"
+  ON "submission_lines" ("productsorder_id")
+  WHERE "submission_state" IN ('awaiting_payment', 'processing', 'accepted', 'failed');
+-- T9.5: the SKU the agreement check resolved, frozen when the Shopify return is
+-- confirmed (the only SKU Amphora is ever sent).
+ALTER TABLE "submission_lines" ADD COLUMN IF NOT EXISTS "sku" text;
+-- T9.6: the replacement's title, agreement data written at proposal (the
+-- exchange block of the customer's email).
+ALTER TABLE "submission_lines" ADD COLUMN IF NOT EXISTS "new_variant_title" text;
 
 -- ── return_shipments: the physical return of ONE submission ───────────────
 CREATE TABLE IF NOT EXISTS "return_shipments" (
@@ -74,6 +117,9 @@ CREATE TABLE IF NOT EXISTS "return_shipments" (
   "last_tracking_key" text,
   "last_tracking_locator" text,
   "cancelled_at" timestamp with time zone,
+  -- T9.5 (R1-7): the sender and parcel the agreement check verified, frozen
+  -- with the Shopify return; the Correos label is built from this alone.
+  "booking" jsonb,
   "created_at" timestamp with time zone NOT NULL DEFAULT now(),
   CONSTRAINT "return_shipments_submission_fk"
     FOREIGN KEY ("submission_id", "order_id") REFERENCES "return_submissions" ("id", "order_id"),
@@ -110,6 +156,10 @@ CREATE TABLE IF NOT EXISTS "shipment_effects" (
   "last_error" text,
   "resolution" text CHECK ("resolution" IN ('confirmed', 'rejected', 'redispatch')),
   "resolved_by" text,
+  -- T9.3 (R1-4): one id per operator decision (scripts/resolve-effect.ts). An
+  -- adoption and a contradicted adoption are fenced by it, so a stale actor
+  -- can never apply or refuse a newer decision.
+  "resolution_id" uuid,
   "created_at" timestamp with time zone NOT NULL DEFAULT now(),
   "dispatched_at" timestamp with time zone,
   "outcome_at" timestamp with time zone,

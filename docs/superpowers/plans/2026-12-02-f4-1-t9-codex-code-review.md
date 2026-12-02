@@ -125,3 +125,11 @@ per-ORDER and join by `SHP <id>`; moving them to stored ids is a per-submission 
 **Decided 2026-12-02 (Santi): H2 = readers go per submission.** amphora-sync, auto-approve and the shortfall sweep resolve
 each return by `return_shipments.amphora_return_id`, per submission; cutover gate = backfill ops list worked to empty.
 HEAVY tier: one plan (from a mechanical inventory at `0b7fa3c`) → Codex plan review (≤2 rounds) → build.
+**Placement (2026-12-02):** H2 is F4-3 as already planned (rev 3 §F: "F4-3 matcher/sync/webhook by stored ids + field
+authority"; §D field authority), and the single-deploy cutover means F4-1 never ships without it. So it is not an F4-1
+blocker: F4-1 is complete at `0b7fa3c` (every F4-1 mechanism FOUNDATION; the matcher's `SHP` parse is F4-3's to remove).
+Santi's "readers go per submission" decision is F4-3's design input. Mechanical inventory for the F4-3 plan:
+`2026-12-02-f4-3-reader-inventory.md` (at `0b7fa3c`). Facts it adds to F4-3: `getAmphoraReturns` reads ONE page
+(no `next_url`); nothing writes `return_shipments.status/last_tracking_*/cancelled_at` yet; per-order status readers
+are `cancelEligibility`, dashboard, `trackingStatus` (portal panel) and tracking-sync (Correos) — F4-2's;
+`receipt_shortfalls` has no submission column; legacy submissions recorded lazily after cutover get no shipment row.

@@ -197,3 +197,106 @@ suite green single-fork; build "26 steps, 1 workflow".
 - **K5 (new)** receipt is decided in aggregate per registration and SKU; a split of a short SKU is a human allocation.
 - **K6 (new)** registration-wide physical commands belong to the sole live shipment; shared registrations go to
   support.
+
+---
+
+# REV 3 — Codex r2 (cap reached) answered; Santi's decisions 2026-12-02. SUPERSEDES rev 2 where it differs.
+
+**Santi:** (S1) every legacy parcel link is a HUMAN decision on a prefilled sheet, nothing auto-links; (S2) exchange
+residuals are decided BEFORE cutover (approve-file amount, or a recorded no-payment disposition); (S3) shared legacy
+parcels cancel at PARCEL level only, by one audited registration command; partial cancel is refused.
+
+## R3-1 Receipt units are reserved, write-once, capacity-checked [Codex r2 #1, K5]
+- `receipt_reservations (productsorder_id PK, registration_id, order_id, sku, units > 0, source, decided_by NULL,
+  created_at)`; FK `(registration_id, productsorder_id)` → `parcel_lines`. `source` = `historical` (cutover: a line
+  settled before the ledger or by a `done` operation) | `admission` | `allocation` (operator). One reservation per
+  line, never deleted or released: a rejected payment keeps it, recovery resends money only (`ledger.ts:1158`), and a
+  later money-only obligation (residual, approval) reuses it.
+- Capacity, per (registration, SKU): `received − Σ reservations`. A BEFORE INSERT trigger locks the registration row
+  and refuses a non-`historical` reservation that exceeds capacity (historical ones are the past; they may make
+  capacity negative, which holds everyone else as short).
+- Admission (`ledger.ts:345`, the real writer) inserts the reservations of the EXPANDED unit in its CAS transaction,
+  and only when `capacity ≥ all unreserved unsettled demand of that SKU on the registration` (no ordering decides who
+  is paid). Otherwise the outcome is `short`; a human splits it with `registration-ops allocate` (reservations,
+  same trigger).
+- Money-only payments on a CLOSED Shopify return (approved legacy, `plan.ts:173`) need an existing reservation for
+  the line; they never reserve again and never process goods. CLOSED-with-payable-lines is an investigation only when
+  a payable line has NO reservation.
+
+## R3-2 Complete census and human links [r2 #2, S1, K4 replaced]
+- Census per order, independently enumerated: Shopify `order.returns` (ALL, by order id, all pages — not our row
+  pointers), each read by id with its manifest; Amphora records by `order_names` (all pages) plus each by id (incl. RET
+  records via their `order_id` field); every `return_labels` row and `orders.locator`. Stored in `cutover_evidence`.
+- `registration-ops sheet` writes one CSV row per discovered return / Amphora record / label with a SUGGESTED
+  registration (suggestion only). The operator edits and runs `registration-ops decide --file <csv> --by <name>`; each
+  row becomes a decision (`decision_id`, operator, evidence ids). Nothing links without a decision row.
+- Postcondition (replaces rev 2 7c): every discovered return, Amphora record and label belongs to exactly one
+  registration OR has a `parcel_dispositions` row (`never-shipped` | `historical-settled` | `duplicate-record`) with
+  operator + evidence; plus manifest ↔ `parcel_lines` both ways for every linked return.
+
+## R3-3 Obligations, terminality, executable repairs [r2 #3, #4, S2]
+- Terminal for postcondition (a) only: a live submission; a `done` reconciliation op **with no admissible residual**;
+  or a disposition whose transaction also makes the row inadmissible (`legacySubmissionCtes` / `noOwningSubmission`
+  refuse rows with a `line_dispositions` row — tested).
+- Residuals (S2): the dry run lists every line where `approvalBasisOf` (`reconcile.ts:654`) admits a payment; each
+  needs an approval via the existing `--approve-file` (becomes a legacy submission through `recordLegacyParcel`) or a
+  `line_dispositions` `no-payment-decided`. Postcondition (i): no listed residual without one.
+- Dispositions: `not-a-return`, `paid-outside`, `no-payment-decided` (terminal); `return-recreated` is REMOVED — a
+  recreated return is re-linked (`set-line-action` / normal identity) and then follows the normal path.
+- Repairs per refusal class: `null-action` → existing `set-line-action`; foreign-return `needs-human` → a link
+  decision (R3-2); `line-held` by a stale `awaiting_payment` submission → existing abandonment transition (session
+  expired, verified at Stripe) via `registration-ops release-stale --submission`; held by any other live submission →
+  that submission owns the line (no repair; postcondition (a) is satisfied by it). `resolve-operation` / `resolve-hold`
+  are NOT used for line-held.
+
+## R3-4 Field authority at cutover [r2 #5]
+CORREOS registrations: `locator` and `carrier='correos'` from the label/snapshot; Amphora's carrier is ignored and
+logged (`cutover_evidence`), exactly as approved §D. AMPHORA/SELF: carrier from the Amphora by-id read / attempt.
+Test: conflicting Amphora carrier on a CORREOS registration keeps Correos.
+
+## R3-5 Lock sequences (replaces rev 2 §3) [r2 #6]
+Order: **submission → shipment(s) ORDER BY id → registration → effect / registration_command → ops rows.**
+- claim: submission, shipment, registration, then the effect UPDATE.
+- confirmation (`effects.ts:402`) and adoption/resolve-effect: submission, shipment, registration, effect, then
+  `onConfirmed` (which may update the submission — already locked).
+- cancellation and the registration command: every member submission ORDER BY id, their shipments, the registration.
+- admission: submission (existing), its shipment, the registration, then reservations.
+- observer (webhook/sync): the registration's live member submissions, shipments, registration.
+- SELF approve gets a `claimGuard`: the frozen request carries `tracking_attempt_id`; the guard (after the locks)
+  requires that attempt `verified`, of this registration, and the registration `live` — else `refused`.
+  `pinSelfTracking.ts` (direct approve) goes through the same guard or is removed.
+- F4-3 still owns provider-refresh freshness.
+
+## R3-6 Investigations [r2 #7]
+`parcel_investigations (id uuid PK, subject_key text NOT NULL` (`reg:<id>` or `reg:<id>:sub:<id>`)`, cause,
+blocked_since NOT NULL` (set once, on first observation of that cause, never updated)`, alert_stage, resolved_at,
+resolution` (`settled` | `disposition:<id>` | `transferred:<investigation id>`)`)`; partial UNIQUE `(subject_key,
+cause) WHERE resolved_at IS NULL`. Clocks run from `blocked_since` for every cause (not from observation stamps).
+Also mapped: unreadable Shopify read, missing return identity, any other admission refusal.
+
+## R3-7 Ownership constraints [r2 #8]
+`parcel_lines` FK `(registration_id, submission_id)` → `registration_links` (MATCH SIMPLE). `submission_id` is the
+historical owner and is NOT cleared at settlement (rev 2 postcondition (d)'s "non-NULL for a settled row" dropped);
+NULL only for lines no submission ever owned. Test: same-order, wrong-registration line refused.
+
+## R3-8 Labels, reissue, writer inventory [r2 #9]
+`return_labels.registration_id` (FK `(registration_id, order_id)`); new labels write it; legacy labels are bound by
+the census decision (R3-2). A reissued label = operator `registration-ops reissue` creating a new registration and
+moving the shipment's `registration_id` in one transaction; the old registration becomes `superseded` (state value
+added; uniqueness is for `live` only) and keeps its labels, lines and links as history.
+Added to §7's list: `settlement/ledger.ts` (admission reservations, finalization), `reconcileLedger.ts`,
+`scripts/reconcile-legacy.ts`, `db/schema.ts`, `db/queries.ts` (SELF/label queries), `lifecycle/preconditions.ts`
+(`labelOnFile` → by registration), `pinSelfTracking.ts`.
+
+## R3-9 Registration command [r2 #10, S3]
+`registration_commands (id, registration_id, kind 'amphora_cancel', members uuid[], state, claim_token,
+dispatched_at, outcome jsonb, decided_by)` reusing the effect-engine states and fence. `registration-ops cancel
+--registration --by` claims every member's cancellation hold (lock order R3-5), dispatches the Amphora cancel once,
+records the outcome, then cancels all members. A customer cancel of a member of a registration with ≥2 live
+shipments is refused `needs-support`. Partial cancel does not exist.
+
+## R3-10 Migration ordering [K2]
+Check application state by `information_schema` for every 0017 object on prod and each live preview branch
+(recorded). In one transaction: create tables/columns nullable → backfill registrations from existing shipments (if
+any) → bind the 5 open shortfalls (cutover step) → add CHECK / NOT NULL / FKs → drop moved columns. The DDL part that
+needs census decisions runs after the cutover script; the gate is the postconditions.

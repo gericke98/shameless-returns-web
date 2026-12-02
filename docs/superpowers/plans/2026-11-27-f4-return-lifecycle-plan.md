@@ -581,6 +581,6 @@ return is absent), and on exactly ONE live record inserts the shipment row (subm
 `return_method`, `amphora_return_id`) — from the submission's own data, never overwriting. Zero, several, a record
 two submissions would both claim, or a `return_method` outside CORREOS/AMPHORA/SELF: nothing written, listed for ops.
 `amphora_external_id` stays NULL. A backfilled row has no `processing_at` and no effects, so recovery never runs it.
-Expect for ops: orders with a `RET` API return AND Amphora's own `SHP` shadow (two live records); CORREOS returns
+Expect for ops (after H1 `6a6ecae`, a `RET` of ours plus Amphora's null-external_id `SHP` shadow is WRITTEN, not listed): CORREOS returns
 booked without pre-registration and SELF returns with no ticket (zero records) — those have nothing at Amphora to
 cancel, but cancellation still refuses them ("no shipment recorded") until ops records them by hand.

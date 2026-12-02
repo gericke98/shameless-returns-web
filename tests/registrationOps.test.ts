@@ -1,0 +1,148 @@
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { settlementDatabase } from "./support/settlementDb";
+import { seedSubmission } from "./support/settlementSeed";
+import { line } from "./support/planFixtures";
+import { sys } from "./support/verified";
+
+// F4-4a §6 table / R3-8 / R3-9: registration-ops commands on the real SQL.
+// Amphora and Shopify are injected fakes.
+
+vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
+const env = settlementDatabase();
+vi.mock("@/db/drizzle", async () =>
+  (await import("./support/drizzleMock")).drizzleModule({
+    get default() {
+      return env.db;
+    },
+    transact: (s: any[]) => env.transact(s),
+    readQuery: (s: any) => env.readQuery(s),
+  } as any)
+);
+
+const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
+const ops = () => import("@/lib/parcels/ops");
+const W = { write: true };
+
+/** Two accepted submissions of order 100 in ONE parcel (A's registration). */
+async function sharedParcel() {
+  const a = await seedSubmission(env.pg, { lines: [line(1)], parcel: { received: "none" } });
+  const b = await seedSubmission(env.pg, { lines: [line(2)], parcel: false });
+  const reg = a.registrationId!;
+  await q(`INSERT INTO registration_links (registration_id, order_id, submission_id, shopify_return_id, decided_by)
+           VALUES ($1, '100', $2, 'gid://shopify/Return/1', 'lifecycle')`, [reg, b.id]);
+  await q(`INSERT INTO return_shipments (submission_id, order_id, method, registration_id) VALUES ($1, '100', 'AMPHORA', $2)`, [b.id, reg]);
+  await q(`INSERT INTO parcel_lines (registration_id, registration_state, order_id, productsorder_id, submission_id,
+             shopify_return_line_item_id, sku, quantity, source)
+           VALUES ($1, 'live', '100', 2, $2, $3, 'SKU-1', 1, 'checked_request')`, [reg, b.id, b.lines[0].returnLineItemId]);
+  return { a, b, reg };
+}
+
+const cancels = { amphora: [] as string[], shopify: [] as string[], answer: { kind: "confirmed" } as any };
+const providers = {
+  amphoraCancel: async (id: string) => {
+    cancels.amphora.push(id);
+    return cancels.answer;
+  },
+  shopifyCancel: async (gid: string) => {
+    cancels.shopify.push(gid);
+    return { ok: true };
+  },
+};
+
+beforeAll(async () => {
+  await env.ready;
+});
+beforeEach(async () => {
+  await env.reset();
+  Object.assign(cancels, { amphora: [], shopify: [], answer: { kind: "confirmed" } });
+});
+
+describe("registration-ops cancel (R3-9)", () => {
+  it("cancels the WHOLE parcel with ONE Amphora cancel", async () => {
+    const { a, b, reg } = await sharedParcel();
+    const out = await (await ops()).cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W);
+    expect(out).toMatch(/^cancelled parcel/);
+    expect(cancels.amphora).toEqual([`RET ${reg}`]);
+    expect(cancels.shopify).toEqual(["gid://shopify/Return/1", "gid://shopify/Return/1"]);
+    expect(await q(`SELECT state FROM return_submissions WHERE id IN ($1, $2)`, [a.id, b.id])).toEqual([{ state: "cancelled" }, { state: "cancelled" }]);
+    expect(await q(`SELECT state FROM parcel_registrations WHERE id = $1`, [reg])).toEqual([{ state: "cancelled" }]);
+    // The cascade frees the rows: no live parcel line remains.
+    expect(await q(`SELECT count(*)::int AS n FROM parcel_lines WHERE registration_state = 'live'`)).toEqual([{ n: 0 }]);
+    expect(await q(`SELECT state FROM registration_commands`)).toEqual([{ state: "confirmed" }]);
+  });
+
+  it("Amphora refuses: nothing cancelled, every hold given back", async () => {
+    const { a, b, reg } = await sharedParcel();
+    cancels.answer = { kind: "rejected", detail: "HTTP 422" };
+    expect(await (await ops()).cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/refused/);
+    expect(await q(`SELECT state, holder FROM return_submissions WHERE id IN ($1, $2)`, [a.id, b.id])).toEqual([
+      { state: "accepted", holder: null },
+      { state: "accepted", holder: null },
+    ]);
+    expect(cancels.shopify).toEqual([]);
+  });
+
+  it("a member settlement already acts on refuses the whole parcel — nothing claimed, nothing dispatched", async () => {
+    const { b, reg } = await sharedParcel();
+    await q(`INSERT INTO settlement_operations (id, submission_id, kind, scope_key, request) VALUES (gen_random_uuid(), $1, 'process_refund', 'money:x', '{}')`, [b.id]);
+    expect(await (await ops()).cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/^refused: cancel-refused/);
+    expect(cancels.amphora).toEqual([]);
+    expect(await q(`SELECT count(*)::int AS n FROM return_submissions WHERE holder IS NOT NULL`)).toEqual([{ n: 0 }]);
+    expect(await q(`SELECT count(*)::int AS n FROM registration_commands`)).toEqual([{ n: 0 }]);
+  });
+
+  it("an unknown outcome keeps the holds and is never dispatched twice", async () => {
+    const { reg } = await sharedParcel();
+    cancels.answer = { kind: "unknown", detail: "timeout" };
+    expect(await (await ops()).cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/unknown/);
+    expect(await (await ops()).cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/^refused/);
+    expect(cancels.amphora).toHaveLength(1);
+  });
+});
+
+describe("registration-ops allocate / reissue / link / investigations", () => {
+  it("allocate is capped by what was received (the trigger), and refuses beyond it", async () => {
+    const { reg } = await sharedParcel();
+    await q(`UPDATE parcel_registrations SET status = 'RECEIVED', received_items = '{"SKU-1": 1}', received_observed_at = now() WHERE id = $1`, [reg]);
+    const o = await ops();
+    expect(await o.allocate(sys as any, { registrationId: reg, sku: "SKU-1", rows: [{ productsorderId: 1, units: 1 }], by: "santi", evidence: "photo" }, W)).toMatch(/^allocated/);
+    expect(await o.allocate(sys as any, { registrationId: reg, sku: "SKU-1", rows: [{ productsorderId: 2, units: 1 }], by: "santi", evidence: "photo" }, W)).toMatch(/^refused/);
+  });
+
+  it("reissue supersedes the old parcel (history kept) and moves the shipments and unreserved lines to a new one", async () => {
+    const { a, reg } = await sharedParcel();
+    const out = await (await ops()).reissue(sys as any, { registrationId: reg, labelId: null, locator: "PQ2", carrier: "CORREOS", by: "santi", evidence: "label lost" }, W);
+    const next = out.split(" by ")[1];
+    expect(await q(`SELECT state, superseded_by FROM parcel_registrations WHERE id = $1`, [reg])).toEqual([{ state: "superseded", superseded_by: next }]);
+    expect(await q(`SELECT registration_id FROM return_shipments WHERE submission_id = $1`, [a.id])).toEqual([{ registration_id: next }]);
+    expect(await q(`SELECT registration_id, productsorder_id FROM parcel_lines WHERE registration_state = 'live' ORDER BY productsorder_id`)).toEqual([
+      { registration_id: next, productsorder_id: 1 },
+      { registration_id: next, productsorder_id: 2 },
+    ]);
+    expect(await q(`SELECT count(*)::int AS n FROM parcel_lines WHERE registration_id = $1`, [reg])).toEqual([{ n: 2 }]);
+  });
+
+  it("dry run writes nothing", async () => {
+    const { reg } = await sharedParcel();
+    expect(await (await ops()).reissue(sys as any, { registrationId: reg, labelId: null, locator: null, carrier: null, by: "s", evidence: "e" }, { write: false })).toMatch(/^would/);
+    expect(await q(`SELECT state FROM parcel_registrations WHERE id = $1`, [reg])).toEqual([{ state: "live" }]);
+  });
+
+  it("resolve-investigation needs evidence and names what ended it", async () => {
+    const { reg } = await sharedParcel();
+    const [{ id }] = await q(`INSERT INTO parcel_investigations (subject_key, registration_id, order_id, cause, blocked_since)
+                              VALUES ('reg:' || $1::text, $1::uuid, '100', 'not_counted', now()) RETURNING id`, [reg]);
+    const o = await ops();
+    await expect(o.resolveInvestigation(sys as any, { investigationId: id, resolution: "settled", by: "santi", evidence: "" }, W)).rejects.toThrow(/--evidence/);
+    expect(await o.resolveInvestigation(sys as any, { investigationId: id, resolution: "disposition", by: "santi", evidence: "x" }, W)).toMatch(/names its id/);
+    expect(await o.resolveInvestigation(sys as any, { investigationId: id, resolution: "transferred:abc", by: "santi", evidence: "moved" }, W)).toMatch(/^resolved/);
+    expect(await q(`SELECT resolution, resolution_ref FROM parcel_investigations WHERE id = $1`, [id])).toEqual([{ resolution: "transferred", resolution_ref: "abc" }]);
+  });
+
+  it("release-stale only settles an awaiting_payment holder, on the settler's (Stripe's) word", async () => {
+    const { a } = await sharedParcel();
+    const settle = vi.fn(async () => ({ kind: "released" as const }));
+    expect(await (await ops()).releaseStale({ submissionId: a.id, by: "santi" }, settle, W)).toMatch(/not awaiting payment/);
+    expect(settle).not.toHaveBeenCalled();
+  });
+});

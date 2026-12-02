@@ -1,0 +1,299 @@
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { settlementDatabase } from "./support/settlementDb";
+import { sys } from "./support/verified";
+
+// F4-4a §6/§8 + rev 3: the cutover on PGlite fixtures of each prod shape —
+// CORREOS (label), AMPHORA, SELF with an Amphora ticket and an order-level
+// locator, an ancient row with no return identity, two Shopify returns in one
+// Amphora record, and a manifest mismatch. Shopify and Amphora are fakes
+// injected as providers; the legacy terms are a fixed price (tested on their
+// own). Real SQL for everything else (every migration through 0018).
+
+vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
+const env = settlementDatabase();
+vi.mock("@/db/drizzle", async () =>
+  (await import("./support/drizzleMock")).drizzleModule({
+    get default() {
+      return env.db;
+    },
+    transact: (s: any[]) => env.transact(s),
+    readQuery: (s: any) => env.readQuery(s),
+  } as any)
+);
+vi.mock("@/lib/settlement/legacyTerms", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/settlement/legacyTerms")>();
+  return {
+    ...actual,
+    legacyTerms: async (_order: unknown, basket: any[]) => ({
+      ok: true,
+      terms: {
+        tender: basket[0].credit ? "credit" : "refund",
+        agreement: {
+          returnLegCents: 500, outboundLegCents: 0, chargedFeeCents: 500, returnedValueCents: 5000 * basket.length,
+          replacementValueCents: 0, netCents: 5000 * basket.length - 500, stripeChargeCents: 0, waivedCents: 0,
+          owedCents: 5000 * basket.length - 500, residualCents: 0,
+        },
+        lines: basket.map((r) => ({
+          productsorder_id: r.id, shopify_line_item_id: `li-${r.id}`, fulfillment_line_item_id: `gid://shopify/FulfillmentLineItem/${r.id}`,
+          return_line_item_id: r.return_line_item_id, quantity: r.quantity, action: r.action, new_variant_id: null,
+          reason: null, notes: null, returned_cents: 5000, replacement_cents: 0, pay_cents: 4500, stripe_funded_cents: 0,
+        })),
+      },
+    }),
+  };
+});
+
+const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
+const gid = (n: string) => `gid://shopify/Return/${n}`;
+const rli = (id: number) => `gid://shopify/ReturnLineItem/${id}`;
+
+// ── the fakes ────────────────────────────────────────────────────────────────
+const world = {
+  returns: {} as Record<string, Array<{ id: string; status: string; lines: Array<{ returnLineItemId: string; quantity: number; sku: string }> }>>,
+  amphora: [] as any[],
+  reads: 0,
+};
+const providers = {
+  orderReturns: async (orderGid: string) => {
+    world.reads += 1;
+    return { ok: true as const, returns: world.returns[orderGid.split("/").pop()!] ?? [] };
+  },
+  amphoraByOrderNames: async (names: string[]) => world.amphora.filter((r) => names.includes(r.name)),
+  amphoraByIds: async (ids: string[]) => world.amphora.filter((r) => ids.includes(r.id)),
+};
+const record = (id: string, orderId: string) => ({
+  id, order_id: `SHP ${orderId}`, external_id: orderId, name: `#${orderId}`, internal_status: "RECEIVED", items: [],
+});
+
+async function order(id: string, over: { method?: string; locator?: string; carrier?: string } = {}) {
+  await q(
+    `INSERT INTO orders (id, order_number, return_method, locator, carrier, carrier_url) VALUES ($1, $2, $3, $4, $5, $6)`,
+    [id, `#${id}`, over.method ?? null, over.locator ?? null, over.carrier ?? null, over.locator ? "https://track" : null]
+  );
+}
+async function row(id: number, orderId: string, returnId: string | null) {
+  await q(
+    `INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price, quantity, changed,
+       action, confirmed, return_id, return_line_item_id, refunded, credit)
+     VALUES ($1, $2, $3, 'p', 't', 'M', 'v', '50.00', 1, false, 'DEVOLUCIÓN', true, $4, $5, false, false)`,
+    [id, orderId, `li-${id}`, returnId, returnId ? rli(id) : null]
+  );
+}
+const manifestOf = (ids: number[]) => ids.map((id) => ({ returnLineItemId: rli(id), quantity: 1, sku: `SKU-${id}` }));
+
+/** Each prod shape. */
+async function fixtures() {
+  // CORREOS: a label, no Amphora record.
+  await order("200");
+  await row(21, "200", gid("200"));
+  await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64) VALUES ('200', 'PQ200', 'x')`);
+  world.returns["200"] = [{ id: gid("200"), status: "OPEN", lines: manifestOf([21]) }];
+  // AMPHORA.
+  await order("300");
+  await row(31, "300", gid("300"));
+  world.returns["300"] = [{ id: gid("300"), status: "OPEN", lines: manifestOf([31]) }];
+  // SELF: an Amphora ticket and the customer's tracking on the order.
+  await order("400", { method: "SELF", locator: "TRK400", carrier: "NACEX" });
+  await row(41, "400", gid("400"));
+  world.returns["400"] = [{ id: gid("400"), status: "OPEN", lines: manifestOf([41]) }];
+  // Ancient: confirmed, no return identity at all.
+  await order("500");
+  await row(51, "500", null);
+  // Two Shopify returns in ONE Amphora record.
+  await order("600");
+  await row(61, "600", gid("600a"));
+  await row(62, "600", gid("600b"));
+  world.returns["600"] = [
+    { id: gid("600a"), status: "OPEN", lines: manifestOf([61]) },
+    { id: gid("600b"), status: "OPEN", lines: manifestOf([62]) },
+  ];
+  // Manifest mismatch: Shopify lists a line no row of ours carries.
+  await order("700");
+  await row(71, "700", gid("700"));
+  world.returns["700"] = [{ id: gid("700"), status: "OPEN", lines: manifestOf([71, 79]) }];
+  world.amphora = [record("RET 300", "300"), record("RET 400", "400"), record("RET 600", "600")];
+}
+
+const cutover = async (write: boolean, residual: number[] = []) =>
+  (await import("@/lib/parcels/cutover")).runCutover(sys as any, providers, { write, residual });
+const ops = () => import("@/lib/parcels/ops");
+
+/** The operator's sheet: the suggestion taken, edited where a human must decide. */
+async function operatorSheet(): Promise<string> {
+  const { sheet, parseSheet, SHEET_COLUMNS } = await ops();
+  const rows = parseSheet(await sheet());
+  for (const r of rows) {
+    r.parcel = r.order_id === "600" ? "600-1" : r.suggested_parcel;
+    if (r.order_id === "600") {
+      r.method = "AMPHORA";
+      r.amphora_return_id = "RET 600";
+    }
+    if (r.order_id === "400") r.method = "SELF";
+    // No record and no label: the operator names the lane (no suggestion exists).
+    if (r.order_id === "700") r.method = "CORREOS";
+  }
+  return [SHEET_COLUMNS.join(","), ...rows.map((r) => SHEET_COLUMNS.map((c) => r[c]).join(","))].join("\n") + "\n";
+}
+
+/** Everything the cutover writes, for the twice-identical check. */
+const state = async () => ({
+  evidence: await q(`SELECT subject_kind, subject_id, payload FROM cutover_evidence ORDER BY subject_kind, subject_id`),
+  registrations: await q(`SELECT order_id, origin, state, amphora_return_id, locator, carrier FROM parcel_registrations ORDER BY order_id, amphora_return_id`),
+  links: await q(`SELECT order_id, shopify_return_id, decided_by FROM registration_links ORDER BY order_id, shopify_return_id`),
+  lines: await q(`SELECT order_id, productsorder_id, sku, quantity FROM parcel_lines ORDER BY productsorder_id`),
+  submissions: await q(`SELECT order_id, state, provenance FROM return_submissions ORDER BY order_id`),
+  shipments: await q(`SELECT order_id, method FROM return_shipments ORDER BY order_id`),
+  snapshots: await q(`SELECT order_id, order_columns FROM order_return_snapshots ORDER BY order_id`),
+  attempts: await q(`SELECT t.locator, t.carrier, t.source FROM tracking_attempts t ORDER BY t.locator`),
+  labels: await q(`SELECT id, registration_id IS NOT NULL AS bound FROM return_labels ORDER BY id`),
+});
+
+/** The full cutover to a state where every postcondition holds. */
+async function cutOver() {
+  await cutover(true); // evidence first (the sheet reads it)
+  const decided = await (await ops()).decide(sys as any, await operatorSheet(), "santi", { write: true });
+  await (await ops()).disposeRow(sys as any, { productsorderId: 51, disposition: "not-a-return", by: "santi", evidence: "2023 order, never shipped" }, { write: true });
+  await (await ops()).disposeRow(sys as any, { productsorderId: 71, disposition: "paid-outside", by: "santi", evidence: "refunded in admin 2025-03" }, { write: true });
+  await (await ops()).disposeSubject(sys as any, { orderId: "700", kind: "shopify_return", subjectId: gid("700"), disposition: "historical-settled", by: "santi", evidence: "closed by hand" }, { write: true });
+  return { decided, report: await cutover(true) };
+}
+
+beforeAll(async () => {
+  await env.ready;
+});
+beforeEach(async () => {
+  await env.reset();
+  world.returns = {};
+  world.amphora = [];
+  world.reads = 0;
+  await fixtures();
+});
+
+describe("cutover-registrations — dry run", () => {
+  it("reads every order, lists what blocks, and writes nothing", async () => {
+    const report = await cutover(false);
+    expect(report.orders).toBe(6);
+    expect(world.reads).toBe(6);
+    expect(report.ok).toBe(false);
+    expect(report.postconditions.a.map((r: any) => Number(r.id)).sort()).toEqual([21, 31, 41, 51, 61, 62, 71]);
+    expect(await q(`SELECT count(*)::int AS n FROM cutover_evidence`)).toEqual([{ n: 0 }]);
+    expect(await q(`SELECT count(*)::int AS n FROM parcel_registrations`)).toEqual([{ n: 0 }]);
+  });
+});
+
+describe("cutover-registrations — the decided cutover", () => {
+  it("every shape ends in a parcel or a disposition, and every postcondition holds", async () => {
+    const { decided, report } = await cutOver();
+    expect(decided.map((d) => [d.parcel, d.result.split(" ")[0]])).toEqual([
+      ["200-1", "recorded"],
+      ["300-1", "recorded"],
+      ["400-1", "recorded"],
+      ["600-1", "recorded"],
+      ["700-1", `held:manifest-mismatch:${gid("700")}:${rli(79)}:0-rows`],
+    ]);
+    expect(report.postconditions).toEqual({ a: [], b: [], c: [], d: [], e: [], f: [], g: [], h: [], i: [] });
+    expect(report.ok).toBe(true);
+
+    const s = await state();
+    // Two Shopify returns, ONE parcel (one Amphora record), two submissions.
+    expect(s.registrations.filter((r: any) => r.order_id === "600")).toEqual([
+      { order_id: "600", origin: "legacy", state: "live", amphora_return_id: "RET 600", locator: null, carrier: null },
+    ]);
+    expect(s.links.filter((l: any) => l.order_id === "600")).toHaveLength(2);
+    // CORREOS: the label is bound and the locator/carrier come from the label (R3-4).
+    expect(s.registrations.find((r: any) => r.order_id === "200")).toMatchObject({ locator: "PQ200", carrier: "CORREOS" });
+    expect(s.labels).toEqual([{ id: expect.any(Number), bound: true }]);
+    // SELF: the order's tracking became a legacy attempt on its SELF shipment.
+    expect(s.attempts).toEqual([{ locator: "TRK400", carrier: "NACEX", source: "legacy_order" }]);
+  });
+
+  it("--write twice is identical", async () => {
+    await cutOver();
+    const first = await state();
+    const again = await cutover(true);
+    expect(again.evidenceWritten).toBe(0);
+    // The one undecidable decision (manifest mismatch) is retried and held again; nothing new is written.
+    expect(again.decisions.map((d) => d.outcome)).toEqual([`held:manifest-mismatch:${gid("700")}:${rli(79)}:0-rows`]);
+    expect(await state()).toEqual(first);
+  });
+});
+
+describe("cutover-registrations — each postcondition fails on its seeded violation", () => {
+  const failsOn = async (letter: string, residual: number[] = []) => {
+    const report = await cutover(true, residual);
+    expect(report.ok).toBe(false);
+    expect(report.postconditions[letter].length).toBeGreaterThan(0);
+  };
+  beforeEach(async () => {
+    expect((await cutOver()).report.ok).toBe(true);
+  });
+
+  it("(a) a confirmed unrefunded row with no terminal state", async () => {
+    await row(22, "200", null);
+    await failsOn("a");
+  });
+
+  it("(b) a live submission with an unsettled line and no shipment", async () => {
+    await row(23, "200", null);
+    await q(`INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
+               charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
+               owed_cents, residual_cents, accepted_at)
+             VALUES ('44444444-4444-4444-8444-000000000001', '200', 'accepted', 'legacy', 'refund', 'LEGACY', 0, 0, 0, 5000, 0, 5000, 0, 0, 5000, 0, now())`);
+    await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action,
+               returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
+             VALUES ('44444444-4444-4444-8444-000000000001', 'accepted', 23, 'li-23', 1, 'DEVOLUCIÓN', 5000, 0, 5000, 0)`);
+    await failsOn("b");
+  });
+
+  it("(c) a manifest line missing from its parcel", async () => {
+    await q(`DELETE FROM parcel_lines WHERE productsorder_id = 31`);
+    await failsOn("c");
+  });
+
+  it("(c) a discovered Amphora record in no registration", async () => {
+    await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ('300', 'amphora_record', 'RET 999', '{}')`);
+    await failsOn("c");
+  });
+
+  it("(d) a parcel line whose owner is not the live submission holding the row", async () => {
+    await q(`UPDATE parcel_lines SET submission_id = NULL WHERE productsorder_id = 31`);
+    await failsOn("d");
+  });
+
+  it("(e) an AMPHORA parcel with no Amphora id and not awaiting registration", async () => {
+    await q(`UPDATE parcel_registrations SET amphora_return_id = NULL WHERE order_id = '300'`);
+    await failsOn("e");
+  });
+
+  it("(f) an open shortfall bound to no parcel", async () => {
+    // Only a case that predates 0018 can be unbound (the CHECK refuses new ones): seed one as it was.
+    await q(`ALTER TABLE receipt_shortfalls DROP CONSTRAINT receipt_shortfalls_open_bound`);
+    await q(`INSERT INTO receipt_shortfalls (amphora_return_id, order_id, sku, declared_qty, received_qty) VALUES ('RET 0', '300', 'S', 1, 0)`);
+    await q(`ALTER TABLE receipt_shortfalls ADD CONSTRAINT receipt_shortfalls_open_bound
+               CHECK (resolved_at IS NOT NULL OR registration_id IS NOT NULL) NOT VALID`);
+    await failsOn("f");
+  });
+
+  it("(g) an order with return state and no snapshot", async () => {
+    await order("800");
+    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64) VALUES ('800', 'PQ800', 'x')`);
+    // The census reads it but this run is a dry run of the snapshot: read-only check.
+    const report = await cutover(false);
+    expect(report.postconditions.g.length).toBeGreaterThan(0);
+  });
+
+  it("(h) an unresolved reconciliation op on a row with no other terminal state", async () => {
+    await row(24, "200", null);
+    await q(`INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
+               charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
+               owed_cents, residual_cents, accepted_at)
+             VALUES ('55555555-5555-4555-8555-000000000001', '200', 'reconciled', 'legacy', 'refund', 'LEGACY', 0, 0, 0, 5000, 0, 5000, 0, 0, 5000, 0, now())`);
+    await q(`INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request, state)
+             VALUES (gen_random_uuid(), '55555555-5555-4555-8555-000000000001', 'process_refund', 'money:h', '{24}', '{}', 'unresolved')`);
+    await failsOn("h");
+  });
+
+  it("(i) a listed residual with neither an approval nor a no-payment-decided disposition", async () => {
+    await failsOn("i", [21]);
+  });
+});

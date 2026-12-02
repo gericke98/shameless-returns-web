@@ -1,0 +1,131 @@
+/**
+ * F4-4a §6 table — the one audited command per cutover refusal class
+ * (lib/parcels/ops.ts). Dry run by default; --write to apply. Every command
+ * names who ran it (--by) and, where it decides something, its --evidence.
+ *
+ *   sheet                 --out <file.csv> [--order <id>]
+ *   decide                --file <edited sheet.csv> --by <name>
+ *   link                  --registration <id> --submission <id> --return <gid> --by --evidence
+ *   dispose (a row)       --row <productsorder id> --disposition not-a-return|paid-outside|no-payment-decided --by --evidence
+ *   dispose (a subject)   --order <id> --kind shopify_return|amphora_record|label --subject <id>
+ *                         --disposition never-shipped|historical-settled|duplicate-record --by --evidence
+ *   allocate              --registration <id> --sku <sku> --rows <po:units,po:units> --by --evidence
+ *   awaiting-registration --registration <id> --by
+ *   release-stale         --submission <id> --by
+ *   resolve-shortfall     --shortfall <id> --by --evidence
+ *   bind-shortfall        --shortfall <id> --registration <id> --by
+ *   reissue               --registration <id> [--label <id>] [--locator <x> --carrier <x>] --by --evidence
+ *   cancel                --registration <id> --by
+ *   resolve-investigation --investigation <id> --resolution settled|disposition:<id>|transferred:<id> --by --evidence
+ *
+ *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/registration-ops.ts <command> ... [--write]
+ */
+import "dotenv/config";
+import { readFileSync, writeFileSync } from "node:fs";
+import { parseArgs } from "node:util";
+import { describeErrorWithStack } from "@/lib/describeError";
+
+async function main() {
+  const [command, ...rest] = process.argv.slice(2);
+  const { values: v } = parseArgs({
+    args: rest,
+    options: {
+      write: { type: "boolean", default: false },
+      by: { type: "string" },
+      evidence: { type: "string" },
+      out: { type: "string" },
+      file: { type: "string" },
+      order: { type: "string" },
+      registration: { type: "string" },
+      submission: { type: "string" },
+      return: { type: "string" },
+      row: { type: "string" },
+      kind: { type: "string" },
+      subject: { type: "string" },
+      disposition: { type: "string" },
+      sku: { type: "string" },
+      rows: { type: "string" },
+      shortfall: { type: "string" },
+      label: { type: "string" },
+      locator: { type: "string" },
+      carrier: { type: "string" },
+      investigation: { type: "string" },
+      resolution: { type: "string" },
+    },
+  });
+  const ops = await import("@/lib/parcels/ops");
+  const { systemTarget } = await import("@/lib/server/identity");
+  const job = systemTarget("registration-ops");
+  const write = { write: v.write ?? false };
+  const by = v.by ?? "";
+  const evidence = v.evidence ?? "";
+  const need = (x: string | undefined, name: string) => {
+    if (!x) throw new Error(`${command}: --${name} is required`);
+    return x;
+  };
+  let result: unknown;
+  switch (command) {
+    case "sheet":
+      writeFileSync(need(v.out, "out"), await ops.sheet(v.order));
+      result = `sheet written to ${v.out}`;
+      break;
+    case "decide":
+      result = await ops.decide(job, readFileSync(need(v.file, "file"), "utf8"), by, write);
+      break;
+    case "link":
+      result = await ops.link(job, { registrationId: need(v.registration, "registration"), submissionId: need(v.submission, "submission"), shopifyReturnId: need(v.return, "return"), by, evidence }, write);
+      break;
+    case "dispose":
+      result = v.row
+        ? await ops.disposeRow(job, { productsorderId: Number(v.row), disposition: need(v.disposition, "disposition"), by, evidence }, write)
+        : await ops.disposeSubject(job, { orderId: need(v.order, "order"), kind: need(v.kind, "kind"), subjectId: need(v.subject, "subject"), disposition: need(v.disposition, "disposition"), by, evidence }, write);
+      break;
+    case "allocate":
+      result = await ops.allocate(job, {
+        registrationId: need(v.registration, "registration"),
+        sku: need(v.sku, "sku"),
+        rows: need(v.rows, "rows").split(",").map((pair) => {
+          const [po, units] = pair.split(":");
+          if (!/^[1-9]\d*$/.test(po ?? "") || !/^[1-9]\d*$/.test(units ?? "")) throw new Error(`--rows: "${pair}" is not <row>:<units>`);
+          return { productsorderId: Number(po), units: Number(units) };
+        }),
+        by,
+        evidence,
+      }, write);
+      break;
+    case "awaiting-registration":
+      result = await ops.awaitingRegistration(job, { registrationId: need(v.registration, "registration"), by }, write);
+      break;
+    case "release-stale": {
+      const { staleSettler } = await import("@/lib/parcels/providers");
+      result = await ops.releaseStale({ submissionId: need(v.submission, "submission"), by }, staleSettler((id) => systemTarget(id, "registration-ops")), write);
+      break;
+    }
+    case "resolve-shortfall":
+      result = await ops.resolveShortfall(job, { shortfallId: need(v.shortfall, "shortfall"), by, evidence }, write);
+      break;
+    case "bind-shortfall":
+      result = await ops.bindShortfall(job, { shortfallId: need(v.shortfall, "shortfall"), registrationId: need(v.registration, "registration"), by }, write);
+      break;
+    case "reissue":
+      result = await ops.reissue(job, { registrationId: need(v.registration, "registration"), labelId: v.label ? Number(v.label) : null, locator: v.locator ?? null, carrier: v.carrier ?? null, by, evidence }, write);
+      break;
+    case "cancel": {
+      const { cancelProviders } = await import("@/lib/parcels/providers");
+      result = await ops.cancelRegistration(job, { registrationId: need(v.registration, "registration"), by }, cancelProviders, write);
+      break;
+    }
+    case "resolve-investigation":
+      result = await ops.resolveInvestigation(job, { investigationId: need(v.investigation, "investigation"), resolution: need(v.resolution, "resolution"), by, evidence }, write);
+      break;
+    default:
+      throw new Error(`unknown command "${command ?? ""}" — see the header of scripts/registration-ops.ts`);
+  }
+  console.log(typeof result === "string" ? result : JSON.stringify(result, null, 2));
+  if (!write.write && command !== "sheet") console.log("(dry run — add --write to apply)");
+}
+
+main().catch((error) => {
+  console.error(describeErrorWithStack(error));
+  process.exit(1);
+});

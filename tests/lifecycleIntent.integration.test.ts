@@ -24,7 +24,11 @@ const world = vi.hoisted(() => ({ crashStarts: 0, starts: 0 }));
 const stripe = vi.hoisted(() => ({ event: null as any }));
 const checkout = vi.hoisted(() => ({ paid: false, sessionId: "cs_test_1" }));
 
-vi.mock("@neondatabase/serverless", async () => (await import("./support/neonOverPglite")).neonOver(() => db));
+vi.mock("@neondatabase/serverless", async (importOriginal) => ({
+  // Every real export (NeonDbError, which lib/describeError.ts matches on); only `neon` is replaced.
+  ...(await importOriginal<object>()),
+  ...(await import("./support/neonOverPglite")).neonOver(() => db),
+}));
 vi.mock("drizzle-orm/neon-http", async () => (await import("./support/neonOverPglite")).neonHttpOver(() => db));
 vi.mock("axios", async (importOriginal) => {
   const actual = (await importOriginal<any>()).default;

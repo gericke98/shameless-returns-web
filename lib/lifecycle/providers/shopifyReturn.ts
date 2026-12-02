@@ -25,6 +25,7 @@ import { recordConfirmationStatement } from "@/lib/server/submissionScope";
 import { isConfirmable, mayBeConfirmed } from "@/lib/submissionStates";
 import { providerConfig } from "./config";
 import { classifyTransportError, describeBody, PROVIDER_TIMEOUT_MS, rowsOf, type ProviderEffect } from "./common";
+import { describeErrorWithStack } from "@/lib/describeError";
 
 /** The frozen request: what is sent, and which row each fulfillment line is. */
 export type ShopifyReturnRequest = {
@@ -142,7 +143,7 @@ export function shopifyReturnEffect(scope: LifecycleScope): ProviderEffect<Shopi
     try {
       refundSource = await refundSourceFor(await getOrderByIdFresh(orderId), fromReturn);
     } catch (error) {
-      console.error(`Order ${orderId}: refundSourceFor failed after returnCreate — storing no refund transaction:`, error);
+      console.error(`Order ${orderId}: refundSourceFor failed after returnCreate — storing no refund transaction:`, describeErrorWithStack(error));
       refundSource = { transactionId: null, transactionAmount: null };
     }
     const asReturnable: ReturnableLine[] = lines.map((l) => ({ ...l, variant_id: "" }));

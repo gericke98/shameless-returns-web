@@ -30,7 +30,14 @@ export type StatementTap = { match: (text: string) => boolean; run: () => Promis
 
 export function neonOver(env: () => Env, taps: StatementTap[] = []) {
   const neon = () => {
-    const sql: any = (text: string, params: unknown[] = []): Query => ({ text, params });
+    // @neondatabase/serverless 1.x: `sql` is a tagged template only, and a
+    // parameterised statement is `sql.query(text, params)`. Calling `sql(text,
+    // params)` as a function throws in the real driver, so it throws here too —
+    // the shim must never accept a call form production can no longer make.
+    const sql: any = () => {
+      throw new Error("neon 1.x: call sql.query(text, params), not sql(text, params)");
+    };
+    sql.query = (text: string, params: unknown[] = []): Query => ({ text, params });
     sql.transaction = async (queries: Query[], opts: { isolationLevel?: string; readOnly?: boolean } = {}) => {
       if (opts.isolationLevel && opts.isolationLevel !== "ReadCommitted") {
         throw new Error(`unsupported isolation ${opts.isolationLevel}`);

@@ -19,7 +19,11 @@ const db = await vi.hoisted(async () => {
 const providers = await vi.hoisted(async () => (await import("./support/fakeProviders")).fakeProviders());
 const taps = vi.hoisted(() => [] as import("./support/neonOverPglite").StatementTap[]);
 
-vi.mock("@neondatabase/serverless", async () => (await import("./support/neonOverPglite")).neonOver(() => db, taps));
+vi.mock("@neondatabase/serverless", async (importOriginal) => ({
+  // Every real export (NeonDbError, which lib/describeError.ts matches on); only `neon` is replaced.
+  ...(await importOriginal<object>()),
+  ...(await import("./support/neonOverPglite")).neonOver(() => db, taps),
+}));
 vi.mock("drizzle-orm/neon-http", async () => (await import("./support/neonOverPglite")).neonHttpOver(() => db));
 vi.mock("axios", async (importOriginal) => {
   const actual = (await importOriginal<any>()).default;

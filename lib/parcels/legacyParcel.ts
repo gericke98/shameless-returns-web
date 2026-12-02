@@ -30,6 +30,7 @@ import { getFeeTable } from "@/db/fees";
 import { getProducts } from "@/db/queries";
 import { orders, productsOrder } from "@/db/schema";
 import type { WriteCapability } from "@/lib/server/identity";
+import { standingReconciliations, submissionOfRow } from "@/lib/settlement/ledger";
 import type { Product } from "@/types";
 import {
   idListOf,
@@ -145,21 +146,28 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
   // write in ONE transaction.
   const submissions: string[] = [];
   const writes: SQL[] = [];
+  // Admissible: unsettled, a confirmed return line with an action, no terminal
+  // disposition, no standing reconciliation, no submission yet. One basket
+  // per Shopify return × tender (legacyTerms prices one return, one tender).
+  const disposed = await disposedRows(ids);
+  const reconciled = await standingReconciliations(ids);
+  const ownerOf = new Map<number, string>();
+  for (const po of ids) {
+    const owner = await submissionOfRow(po);
+    if (owner) ownerOf.set(po, owner);
+  }
+  const priorOwner = new Set(ownerOf.keys());
+  const admissible = (r: (typeof all)[number]) =>
+    manifest.has(r.id) && !settled.has(r.id) && r.confirmed === true && !!r.action &&
+    !disposed.has(r.id) && !reconciled.has(r.id) && !priorOwner.has(r.id);
+  const baskets: Array<{ gid: string; rows: typeof all }> = [];
   for (const gid of payload.returns) {
-    const basket = all.filter(
-      (r) => manifest.get(r.id)?.returnId === gid && !settled.has(r.id) && r.confirmed === true && r.action
-    );
-    if (basket.length === 0) continue;
-    const owned = rowsOf(
-      await readQuery(sql`
-        SELECT DISTINCT sl.submission_id FROM submission_lines sl
-          JOIN registration_links k ON k.submission_id = sl.submission_id AND k.registration_id = ${registrationId}
-         WHERE sl.productsorder_id IN ${idListOf(basket.map((r) => r.id))}`)
-    );
-    if (owned.length > 0) {
-      submissions.push(...owned.map((o) => String(o.submission_id)));
-      continue; // recorded by an earlier call
+    for (const credit of [false, true]) {
+      const rows = all.filter((r) => admissible(r) && manifest.get(r.id)!.returnId === gid && (r.credit === true) === credit);
+      if (rows.length > 0) baskets.push({ gid, rows });
     }
+  }
+  for (const { gid, rows: basket } of baskets) {
     const built = await legacyTerms(order, basket, all, appDeps);
     if (!built.ok) return built;
     const submissionId = randomUUID();
@@ -200,11 +208,27 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
     SELECT assert_true((SELECT count(*) FROM ins) = 1, ${`legacy-not-recorded:${gid}`}) AS ok`);
   }
 
-  // Settled siblings travel in the parcel too (unowned), and their units are spent.
-  const unowned = ids
-    .filter((po) => settled.has(po))
-    .map((po) => ({ productsorder_id: po, return_line_item_id: manifest.get(po)!.line.returnLineItemId,
-                    sku: manifest.get(po)!.line.sku, quantity: manifest.get(po)!.line.quantity }));
+  // Every other manifest row travels in the parcel too (the WHOLE manifest):
+  // a row an earlier call recorded is already in, a settled sibling is in
+  // unowned and its units are spent (historical), and an inadmissible row
+  // (disposed, reconciled, no action) is in unowned with nothing reserved.
+  const inBaskets = new Set(baskets.flatMap((b) => b.rows.map((r) => r.id)));
+  const asLine = (po: number) => ({
+    productsorder_id: po,
+    return_line_item_id: manifest.get(po)!.line.returnLineItemId,
+    sku: manifest.get(po)!.line.sku,
+    quantity: manifest.get(po)!.line.quantity,
+  });
+  const unowned = ids.filter((po) => !inBaskets.has(po) && !priorOwner.has(po)).map(asLine);
+  // A row a submission already owns (an accepted legacy submission recorded
+  // before parcels existed, or by an earlier call): the decision links that
+  // submission to this parcel — its link, its shipment if it has none, and its
+  // rows' parcel lines, owned. Idempotent on a rerun; a row already in ANOTHER
+  // live parcel refuses the decision (parcel_lines_one_live_parcel).
+  const owned = ids
+    .filter((po) => priorOwner.has(po))
+    .map((po) => ({ ...asLine(po), submission_id: ownerOf.get(po)!, shopify_return_id: manifest.get(po)!.returnId }));
+  const spent = ids.filter((po) => settled.has(po)).map(asLine);
 
   try {
     const results = await writeDb(cap).transact([
@@ -225,9 +249,35 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
                AS v(productsorder_id integer, return_line_item_id text, sku text, quantity integer)
         ON CONFLICT (registration_id, productsorder_id) DO NOTHING`,
       sql`
+        WITH v AS (
+          SELECT * FROM jsonb_to_recordset(${JSON.stringify(owned)}::jsonb)
+                 AS v(productsorder_id integer, return_line_item_id text, sku text, quantity integer,
+                      submission_id uuid, shopify_return_id text)
+        ),
+        link AS (
+          INSERT INTO registration_links (registration_id, submission_id, order_id, shopify_return_id, decided_by, decision_id)
+          SELECT DISTINCT ON (v.submission_id) ${registrationId}::uuid, v.submission_id, ${orderId}, v.shopify_return_id,
+                 ${String(decision.decided_by)}, ${decisionId}::uuid
+            FROM v ORDER BY v.submission_id
+          ON CONFLICT (registration_id, submission_id) DO NOTHING
+          RETURNING 1
+        ),
+        sh AS (
+          INSERT INTO return_shipments (submission_id, order_id, method, registration_id)
+          SELECT DISTINCT v.submission_id, ${orderId}, ${payload.method}, ${registrationId}::uuid FROM v
+          ON CONFLICT (submission_id) DO NOTHING
+          RETURNING 1
+        )
+        INSERT INTO parcel_lines (registration_id, registration_state, order_id, productsorder_id, submission_id,
+                                  shopify_return_line_item_id, sku, quantity, source)
+        SELECT ${registrationId}::uuid, 'live', ${orderId}, v.productsorder_id, v.submission_id, v.return_line_item_id,
+               v.sku, v.quantity, 'shopify_return_manifest'
+          FROM v
+        ON CONFLICT (registration_id, productsorder_id) DO NOTHING`,
+      sql`
         INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source, decided_by)
         SELECT v.productsorder_id, ${registrationId}::uuid, ${orderId}, v.sku, v.quantity, 'historical', ${String(decision.decided_by)}
-          FROM jsonb_to_recordset(${JSON.stringify(unowned)}::jsonb)
+          FROM jsonb_to_recordset(${JSON.stringify(spent)}::jsonb)
                AS v(productsorder_id integer, sku text, quantity integer)
         ON CONFLICT (productsorder_id) DO NOTHING`,
       payload.labelId !== null
@@ -248,7 +298,15 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
     if (code === "23505" || code === "23503") return { ok: false, held: `registration-contended:${constraint ?? code}` };
     throw error;
   }
-  return { ok: true, registrationId, submissions };
+  const linked = rowsOf(
+    await readQuery(sql`SELECT submission_id FROM registration_links WHERE registration_id = ${registrationId} ORDER BY submission_id`)
+  ).map((r) => String(r.submission_id));
+  return { ok: true, registrationId, submissions: linked };
+}
+
+async function disposedRows(ids: number[]): Promise<Set<number>> {
+  const rows = rowsOf(await readQuery(sql`SELECT productsorder_id FROM line_dispositions WHERE productsorder_id IN ${idListOf(ids)}`));
+  return new Set(rows.map((r) => Number(r.productsorder_id)));
 }
 
 /** The live parcel a row travels in, and the decision behind it (null: none). */

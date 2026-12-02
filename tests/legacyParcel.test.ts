@@ -1,0 +1,224 @@
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { settlementDatabase } from "./support/settlementDb";
+import { sys, vid } from "./support/verified";
+
+// F4-4a §5 [F4] / S1: a legacy parcel is recorded ONLY from an operator's
+// decision, in one transaction, with membership checked against the Shopify
+// manifest both ways. Real SQL (every migration through 0018) on PGlite; the
+// legacy terms (fee table, catalogue, the Shopify return read) are tested on
+// their own, so here they are a fixed price per basket.
+
+vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
+const env = settlementDatabase();
+vi.mock("@/db/drizzle", async () =>
+  (await import("./support/drizzleMock")).drizzleModule({
+    get default() {
+      return env.db;
+    },
+    transact: (s: any[]) => env.transact(s),
+    readQuery: (s: any) => env.readQuery(s),
+  } as any)
+);
+const priced = vi.hoisted(() => ({ baskets: [] as number[][] }));
+vi.mock("@/lib/settlement/legacyTerms", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/settlement/legacyTerms")>();
+  return {
+    ...actual,
+    legacyTerms: async (_order: unknown, basket: any[]) => {
+      priced.baskets.push(basket.map((r) => r.id).sort());
+      const n = basket.length;
+      return {
+        ok: true,
+        terms: {
+          tender: basket[0].credit ? "credit" : "refund",
+          agreement: {
+            returnLegCents: 500, outboundLegCents: 0, chargedFeeCents: 500, returnedValueCents: 5000 * n,
+            replacementValueCents: 0, netCents: 5000 * n - 500, stripeChargeCents: 0, waivedCents: 0,
+            owedCents: 5000 * n - 500, residualCents: 0,
+          },
+          lines: basket.map((r) => ({
+            productsorder_id: r.id, shopify_line_item_id: `li-${r.id}`, fulfillment_line_item_id: `gid://shopify/FulfillmentLineItem/${r.id}`,
+            return_line_item_id: r.return_line_item_id, quantity: r.quantity, action: r.action, new_variant_id: null,
+            reason: null, notes: null, returned_cents: 5000, replacement_cents: 0, pay_cents: 4500, stripe_funded_cents: 0,
+          })),
+        },
+      };
+    },
+  };
+});
+
+const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
+const R1 = "gid://shopify/Return/1";
+const rli = (id: number) => `gid://shopify/ReturnLineItem/${id}`;
+
+async function row(id: number, over: { refunded?: boolean; credit?: boolean; returnId?: string; action?: string | null } = {}) {
+  await q(`INSERT INTO orders (id, order_number) VALUES ('100', '#100') ON CONFLICT DO NOTHING`);
+  await q(
+    `INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price, quantity, changed,
+       action, confirmed, return_id, return_line_item_id, refunded, credit)
+     VALUES ($1, '100', $2, 'p', 't', 'M', 'v', '50.00', 1, false, $3, true, $4, $5, $6, $7)`,
+    [id, `li-${id}`, over.action === undefined ? "DEVOLUCIÓN" : over.action, over.returnId ?? R1, rli(id), over.refunded ?? false, over.credit ?? false]
+  );
+}
+async function manifest(gid: string, ids: number[]) {
+  await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ('100', 'shopify_return', $1, $2::jsonb)`, [
+    gid,
+    JSON.stringify({ orderGid: "gid://shopify/Order/100", status: "OPEN", lines: ids.map((id) => ({ returnLineItemId: rli(id), quantity: 1, sku: `SKU-${id}` })) }),
+  ]);
+}
+async function decide(returns: string[]) {
+  const { recordParcelDecision } = await import("@/lib/parcels/legacyParcel");
+  return recordParcelDecision(sys as any, {
+    orderId: "100",
+    payload: { returns, method: "AMPHORA", amphoraReturnId: "RET 7", labelId: null, locator: null, carrier: null, carrierUrl: null, status: "FINISHED" },
+    decidedBy: "santi",
+    evidence: { sheetRow: 3 },
+  });
+}
+const record = async (decisionId: string) => (await import("@/lib/parcels/legacyParcel")).recordLegacyParcel(sys as any, decisionId);
+const snapshot = async () => ({
+  registrations: await q(`SELECT origin, decision_id IS NOT NULL AS decided, amphora_return_id FROM parcel_registrations`),
+  submissions: await q(`SELECT tender, provenance FROM return_submissions ORDER BY tender`),
+  links: await q(`SELECT decided_by, shopify_return_id FROM registration_links ORDER BY submission_id`),
+  shipments: await q(`SELECT method FROM return_shipments`),
+  lines: await q(`SELECT productsorder_id, submission_id IS NOT NULL AS owned, sku FROM parcel_lines ORDER BY productsorder_id`),
+  reservations: await q(`SELECT productsorder_id, source FROM receipt_reservations ORDER BY productsorder_id`),
+});
+
+beforeAll(async () => {
+  await env.ready;
+});
+beforeEach(async () => {
+  await env.reset();
+  priced.baskets.length = 0;
+});
+
+describe("recordLegacyParcel", () => {
+  it("records the whole manifest in one parcel: a submission per return × tender, settled siblings unowned and spent", async () => {
+    await row(1);
+    await row(2, { credit: true });
+    await row(3, { refunded: true });
+    await manifest(R1, [1, 2, 3]);
+    const decision = await decide([R1]);
+
+    const out = await record(decision);
+    expect(out).toMatchObject({ ok: true });
+    expect(priced.baskets).toEqual([[1], [2]]);
+    const snap = await snapshot();
+    expect(snap.registrations).toEqual([{ origin: "legacy", decided: true, amphora_return_id: "RET 7" }]);
+    expect(snap.submissions).toEqual([
+      { tender: "credit", provenance: "legacy" },
+      { tender: "refund", provenance: "legacy" },
+    ]);
+    expect(snap.links).toEqual([
+      { decided_by: "santi", shopify_return_id: R1 },
+      { decided_by: "santi", shopify_return_id: R1 },
+    ]);
+    expect(snap.shipments).toEqual([{ method: "AMPHORA" }, { method: "AMPHORA" }]);
+    expect(snap.lines).toEqual([
+      { productsorder_id: 1, owned: true, sku: "SKU-1" },
+      { productsorder_id: 2, owned: true, sku: "SKU-2" },
+      { productsorder_id: 3, owned: false, sku: "SKU-3" },
+    ]);
+    expect(snap.reservations).toEqual([{ productsorder_id: 3, source: "historical" }]);
+
+    // A second call writes nothing new.
+    const again = await record(decision);
+    expect(again).toMatchObject({ ok: true, registrationId: (out as any).registrationId });
+    expect(await snapshot()).toEqual(snap);
+  });
+
+  it("membership both ways: a row claiming the return but absent from the manifest refuses the decision, nothing written", async () => {
+    await row(1);
+    await row(2);
+    await manifest(R1, [1]);
+    expect(await record(await decide([R1]))).toEqual({ ok: false, held: `manifest-mismatch:${R1}:row-2-not-in-manifest` });
+    expect(await q(`SELECT * FROM parcel_registrations`)).toEqual([]);
+  });
+
+  it("a manifest line no row carries refuses the decision", async () => {
+    await row(1);
+    await manifest(R1, [1, 9]);
+    expect(await record(await decide([R1]))).toEqual({ ok: false, held: `manifest-mismatch:${R1}:${rli(9)}:0-rows` });
+  });
+
+  it("no manifest read at cutover: refused", async () => {
+    await row(1);
+    expect(await record(await decide([R1]))).toEqual({ ok: false, held: `no-manifest:${R1}` });
+  });
+
+  it("a disposed row travels unowned, gets no submission and nothing reserved", async () => {
+    await row(1);
+    await row(2);
+    await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by)
+             VALUES (2, '100', 'not-a-return', '{}'::jsonb, 'santi')`);
+    await manifest(R1, [1, 2]);
+    expect(await record(await decide([R1]))).toMatchObject({ ok: true });
+    expect(priced.baskets).toEqual([[1]]);
+    expect((await snapshot()).lines).toEqual([
+      { productsorder_id: 1, owned: true, sku: "SKU-1" },
+      { productsorder_id: 2, owned: false, sku: "SKU-2" },
+    ]);
+  });
+
+  it("a guard refusing inside the transaction rolls the WHOLE decision back", async () => {
+    await row(1);
+    await manifest(R1, [1]);
+    const decision = await decide([R1]);
+    // A disposition lands between the reads and the write: the basket's guard
+    // refuses in SQL, and nothing of the decision survives.
+    const { recordLegacyParcel } = await import("@/lib/parcels/legacyParcel");
+    const ledger = await import("@/lib/settlement/ledger");
+    const original = ledger.standingReconciliations;
+    const spy = vi.spyOn(ledger, "standingReconciliations").mockImplementation(async (ids: readonly number[]) => {
+      await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by)
+               VALUES (1, '100', 'paid-outside', '{}'::jsonb, 'santi') ON CONFLICT DO NOTHING`);
+      return original(ids);
+    });
+    try {
+      expect(await recordLegacyParcel(sys as any, decision)).toEqual({ ok: false, held: `legacy-not-recorded:${R1}` });
+    } finally {
+      spy.mockRestore();
+    }
+    const snap = await snapshot();
+    expect(snap.registrations).toEqual([]);
+    expect(snap.submissions).toEqual([]);
+    expect(snap.lines).toEqual([]);
+  });
+
+  it("an accepted submission recorded before parcels existed is LINKED by the decision, not duplicated", async () => {
+    await row(1);
+    await manifest(R1, [1]);
+    await q(`INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, return_leg_cents,
+               outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
+               stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at)
+             VALUES ('33333333-3333-4333-8333-000000000001', '100', 'accepted', 'legacy', 'refund', 'LEGACY', 500, 0, 500, 5000, 0, 4500, 0, 0, 4500, 0, now())`);
+    await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action,
+               returned_cents, replacement_cents, pay_cents, stripe_funded_cents, return_line_item_id)
+             VALUES ('33333333-3333-4333-8333-000000000001', 'accepted', 1, 'li-1', 1, 'DEVOLUCIÓN', 5000, 0, 4500, 0, $1)`, [rli(1)]);
+    expect(await record(await decide([R1]))).toMatchObject({ ok: true, submissions: ["33333333-3333-4333-8333-000000000001"] });
+    expect(priced.baskets).toEqual([]);
+    expect((await snapshot()).lines).toEqual([{ productsorder_id: 1, owned: true, sku: "SKU-1" }]);
+  });
+});
+
+describe("submissionForRow after cutover", () => {
+  it("a row in no decided parcel is refused — no legacy submission is inferred from the order", async () => {
+    await row(1);
+    const { submissionForRow } = await import("@/lib/settlement/legacy");
+    expect(await submissionForRow(vid("100"), 1)).toEqual({ ok: false, held: "no-parcel-decision" });
+    expect(await q(`SELECT * FROM return_submissions`)).toEqual([]);
+  });
+
+  it("a row in a decided parcel gets its submission from the decision (replayed, idempotent)", async () => {
+    await row(1);
+    await manifest(R1, [1]);
+    const decision = await decide([R1]);
+    // The parcel exists (recorded once, e.g. by registration-ops decide) but the row's submission is looked up later.
+    expect(await record(decision)).toMatchObject({ ok: true });
+    const { submissionForRow } = await import("@/lib/settlement/legacy");
+    const found = await submissionForRow(vid("100"), 1);
+    expect(found).toMatchObject({ ok: true });
+    expect(await q(`SELECT count(*)::int AS n FROM return_submissions`)).toEqual([{ n: 1 }]);
+  });
+});

@@ -117,8 +117,13 @@ async function main() {
       census: { type: "boolean", default: false },
       by: { type: "string" },
       order: { type: "string" },
+      // F4-4a §6.3: `settled` (R1, default) or `unrefunded-unowned`.
+      population: { type: "string", default: "settled" },
     },
   });
+  if (values.population !== "settled" && values.population !== "unrefunded-unowned") {
+    throw new Error(`--population must be settled or unrefunded-unowned (got ${values.population})`);
+  }
   if (!values.out) {
     throw new Error("usage: --out <file.csv> [--write] [--approve-file <csv>] [--by <name>] [--order <id>]");
   }
@@ -207,7 +212,10 @@ async function main() {
   const shared = rec.sharedIdentity(facts, { recordedEffects: await recordedEffects(), decisions });
   const coverage = await reconciliationCoverage();
   const { rejected, swapCandidates } = coverage;
-  const population = rec.reconcilePopulation(facts, coverage);
+  const unowned = values.population === "unrefunded-unowned";
+  const population = unowned
+    ? rec.unrefundedUnownedPopulation(facts, await terminalStates())
+    : rec.reconcilePopulation(facts, coverage);
   console.error(
     `${facts.length} confirmed lines; ${population.length} settled lines to reconcile ` +
       `(${swapCandidates.size} already-recorded exchanges among them, for R2).`
@@ -357,6 +365,15 @@ async function main() {
     );
   }
   writeFileSync(values.out, csv.join("\n") + "\n");
+  if (unowned) {
+    // The residual listing: what each unowned row still needs (postcondition a).
+    const residual = [["productsorder_id", "order_id", "order_number", "class", "needs"].join(",")];
+    for (const { line, c } of out) {
+      residual.push([line.productsorderId, line.orderId, line.orderNumber, c.cls, rec.residualNeed(line, c)].map(csvCell).join(","));
+    }
+    writeFileSync(`${values.out}.residual.csv`, residual.join("\n") + "\n");
+    console.error(`residual (unrefunded-unowned): ${values.out}.residual.csv — ${out.length}`);
+  }
   const counts = out.reduce<Record<string, number>>((m, o) => ((m[o.c.cls] = (m[o.c.cls] ?? 0) + 1), m), {});
   console.error(`CSV: ${values.out} — ${JSON.stringify(counts)}`);
 
@@ -499,3 +516,24 @@ main()
     console.error(describeErrorWithStack(e));
     process.exit(1);
   });
+
+/** F4-4a §6.3: the rows that already hold a terminal state (read-only). */
+async function terminalStates(): Promise<{ owned: Set<number>; done: Set<number>; disposed: Set<number> }> {
+  const { readQuery } = await import("@/db/drizzle");
+  const { sql } = await import("drizzle-orm");
+  const { settlementEligible } = await import("@/lib/submissionStates");
+  const ids = async (q: ReturnType<typeof sql>) => {
+    const r: any = await readQuery(q);
+    return new Set<number>((r?.rows ?? r ?? []).map((x: any) => Number(x.id)));
+  };
+  return {
+    // Owned the way settlement reads ownership (ledger.ts submissionOfRow).
+    owned: await ids(sql`
+      SELECT sl.productsorder_id AS id FROM submission_lines sl
+        JOIN return_submissions s ON s.id = sl.submission_id
+       WHERE ${settlementEligible(sql`s`)}`),
+    done: await ids(sql`
+      SELECT DISTINCT m AS id FROM settlement_operations o, unnest(o.members) AS m WHERE o.state = 'done'`),
+    disposed: await ids(sql`SELECT productsorder_id AS id FROM line_dispositions`),
+  };
+}

@@ -632,6 +632,52 @@ export function reconcilePopulation<T extends Pick<LineFacts, "productsorderId" 
   );
 }
 
+/**
+ * F4-4a §6.3 [F3]: the `unrefunded-unowned` population — confirmed rows NOT
+ * marked settled that hold no terminal state: no live submission owns them,
+ * no `done` operation covers them, no `line_dispositions` row disposes of
+ * them. Classified by the same explicit-identity rules as R1: `paid` → a
+ * reconciled `done` op (--write); `unpaid` → a parcel decision
+ * (registration-ops decide → recordLegacyParcel); `ambiguous` → unresolved op
+ * + alert (not terminal); no identity → `registration-ops dispose`. Age is
+ * never evidence.
+ */
+export function unrefundedUnownedPopulation<T extends Pick<LineFacts, "productsorderId" | "refunded">>(
+  facts: readonly T[],
+  terminal: { owned: ReadonlySet<number>; done: ReadonlySet<number>; disposed: ReadonlySet<number> }
+): T[] {
+  return facts.filter(
+    (l) =>
+      !l.refunded &&
+      !terminal.owned.has(l.productsorderId) &&
+      !terminal.done.has(l.productsorderId) &&
+      !terminal.disposed.has(l.productsorderId)
+  );
+}
+
+/**
+ * The residual of that population: what each row still needs before cutover
+ * postcondition (a) holds, by its classification. A row whose class has a
+ * writer here (`paid`) is not residual once written; everything else names
+ * the one audited command that ends it (spec §6 table).
+ */
+export function residualNeed(
+  line: Pick<LineFacts, "returnId" | "returnLineItemId">,
+  c: Pick<Classification, "cls">
+): string {
+  if (!line.returnId || !line.returnLineItemId) return "registration-ops dispose (missing identity)";
+  switch (c.cls) {
+    case "paid":
+      return "reconcile-legacy --population unrefunded-unowned --write (records it done)";
+    case "unpaid":
+      return "registration-ops decide → recordLegacyParcel";
+    case "ambiguous":
+      return "resolve-operation on its unresolved operation";
+    default:
+      return `registration-ops dispose (${c.cls})`;
+  }
+}
+
 /** What the reconciliation read for a line, in cents: never what is owed. */
 export function lineValues(line: Pick<LineFacts, "price" | "quantity">, c: Classification) {
   const returnedCents = lineTotalCents(line.price, line.quantity);

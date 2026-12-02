@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { HookNotFoundError } from "workflow/errors";
 import { configureShopify } from "./support/serviceEnv";
 import { settlementDatabase } from "./support/settlementDb";
@@ -45,7 +45,7 @@ import { systemTarget } from "@/lib/server/identity";
 import { plannedEffects, lifecycleToken, type LaneMethod } from "@/lib/lifecycle/lanes";
 import { lifecycleCandidates, recoverLifecycles } from "@/lib/lifecycle/recovery";
 import { wakeLifecycle } from "@/lib/lifecycle/run";
-import { runPlanned } from "@/lib/lifecycle/steps";
+import { applyResolutions, runPlanned } from "@/lib/lifecycle/steps";
 import { resolveEffect } from "@/lib/lifecycle/resolveEffect";
 
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
@@ -85,6 +85,9 @@ const sub = async (t: Seed) => (await q(`SELECT * FROM return_submissions WHERE 
 
 beforeAll(async () => {
   await env.ready;
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 beforeEach(async () => {
   await env.reset();
@@ -256,6 +259,55 @@ describe("lifecycle recovery: what it does per run state", () => {
     expect(wf.start).not.toHaveBeenCalled();
     expect(await sub(A)).toMatchObject({ lifecycle_generation: 1 });
     expect((await recover()).started).toEqual([{ submission: A.sub, generation: 2 }]);
+  });
+
+  it("Codex T9 #3: an unapplied Shopify confirmation is applied although Amphora (next) is not configured", async () => {
+    await seed(A, "AMPHORA", { runId: "r1" });
+    wf.status.set("r1", "failed");
+    await q(`INSERT INTO productsorder (id, line_item, order_id, product_id, title, variant_title, variant_id, price, quantity, changed)
+             VALUES (1, 'L1', $1, 'P', 'TEE', 'M', '111', '30', 1, false)`, [A.order]);
+    const FLI1 = "gid://shopify/FulfillmentLineItem/1";
+    await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
+               quantity, action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
+             VALUES ($1, 'processing', 1, 'L1', $2, 1, 'DEVOLUCIÓN', 0, 0, 0, 0)`, [A.sub, FLI1]);
+    await set(A, "shopify_return", "", "unknown");
+    await q(`UPDATE shipment_effects SET request = $2::jsonb WHERE shipment_id = $1 AND kind = 'shopify_return'`, [
+      A.ship,
+      JSON.stringify({ input: {}, lines: [{ productsorderId: 1, fulfillmentLineItemId: FLI1, quantity: 1, sku: "SKU-111" }], booking: null }),
+    ]);
+    const [{ id }] = await q(`SELECT id FROM shipment_effects WHERE kind = 'shopify_return'`);
+    await resolveEffect(systemTarget("resolve-effect"), id, { verb: "confirmed", externalId: "gid://shopify/Return/9", by: "santi", evidence: "in Shopify" }, { write: true });
+    // Shopify is readable: its return, with the agreed line. (The order read for the refund source fails; stored as nulls.)
+    vi.stubGlobal("fetch", async (url: string) =>
+      String(url).endsWith("/graphql.json")
+        ? new Response(JSON.stringify({ data: { node: {
+            id: "gid://shopify/Return/9",
+            order: { id: `gid://shopify/Order/${A.order}`, transactions: [] },
+            returnLineItems: { pageInfo: { hasNextPage: false }, nodes: [{ id: "gid://shopify/ReturnLineItem/1", quantity: 1, fulfillmentLineItem: { id: FLI1 } }] },
+          } } }), { status: 200 })
+        : new Response("", { status: 503 })
+    );
+    // The started run's first step, as workflows/returnLifecycle.ts runs it.
+    wf.start.mockImplementation(async (_fn: unknown, [input]: any[]) => {
+      await applyResolutions(systemTarget(input.orderId, "return-lifecycle"), input, A.ship);
+      return { runId: `run-${input.submissionId}-g${input.generation}` };
+    });
+    const saved = process.env.AMPHORA_API_KEY;
+    delete process.env.AMPHORA_API_KEY;
+    try {
+      expect(await recover()).toMatchObject({ started: [{ submission: A.sub, generation: 2 }], waitingForConfig: [] });
+    } finally {
+      process.env.AMPHORA_API_KEY = saved;
+    }
+    expect((await q(`SELECT applied_at FROM shipment_effects WHERE id = $1`, [id]))[0].applied_at).not.toBeNull();
+    expect(await sub(A)).toMatchObject({ state: "accepted", shopify_return_id: "gid://shopify/Return/9" });
+    // Applied: the next scan is about dispatching Amphora again, which waits for its key.
+    delete process.env.AMPHORA_API_KEY;
+    try {
+      expect(await recover()).toMatchObject({ started: [], waitingForConfig: [{ submission: A.sub, kind: "amphora_create" }] });
+    } finally {
+      process.env.AMPHORA_API_KEY = saved;
+    }
   });
 
   it("C4: fair rotation — skipped candidates move to the back; the scan reaches everyone", async () => {

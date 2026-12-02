@@ -26,8 +26,12 @@ import "server-only";
 // back and never monopolise the scan.
 //
 // Per candidate:
-//   - its next undispatched effect's provider is not configured here → skip
-//     (waitingForConfig) — no generation churn on a preview without Amphora;
+//   - its next undispatched effect's provider is not configured here, and it
+//     has no operator confirmation to apply → skip (waitingForConfig) — no
+//     generation churn on a preview without Amphora. The gate is about
+//     DISPATCHING new effects only: an unapplied confirmation is applied by the
+//     run first (workflows/returnLifecycle.ts `applyResolutions`), whatever the
+//     next effect needs (Codex T9 review #3);
 //   - its run is `running` → skip; a SELF run whose shipment has a `verified`
 //     attempt with no `amphora_approve` for it is re-woken from the data
 //     (round-2 C7: a producer that died between commit and resume);
@@ -67,6 +71,8 @@ type Candidate = {
   method: string;
   /** The effect the run would send next (its first undispatched one), if any. */
   next: { kind: EffectKind; commandKey: string } | null;
+  /** An operator's confirmation on this shipment is not applied yet (§1c, T9.3). */
+  unapplied: boolean;
 };
 
 /** The eligible submissions, oldest-checked first. */
@@ -74,7 +80,10 @@ export async function lifecycleCandidates(limit: number): Promise<Candidate[]> {
   return rowsOf(
     await readQuery(sql`
       SELECT s.id, s.order_id, sh.method,
-             next_effect.kind AS next_kind, next_effect.command_key AS next_command_key
+             next_effect.kind AS next_kind, next_effect.command_key AS next_command_key,
+             EXISTS (SELECT 1 FROM shipment_effects e
+                      WHERE e.shipment_id = sh.id AND e.state = 'resolved' AND e.resolution = 'confirmed'
+                        AND e.applied_at IS NULL) AS unapplied
         FROM return_submissions s
         JOIN return_shipments sh ON sh.submission_id = s.id AND sh.order_id = s.order_id
         LEFT JOIN LATERAL (SELECT e.kind, e.command_key FROM shipment_effects e
@@ -117,6 +126,7 @@ export async function lifecycleCandidates(limit: number): Promise<Candidate[]> {
     orderId: String(r.order_id),
     method: String(r.method),
     next: r.next_kind ? { kind: r.next_kind as EffectKind, commandKey: String(r.next_command_key) } : null,
+    unapplied: r.unapplied === true,
   }));
 }
 
@@ -167,7 +177,8 @@ export async function recoverLifecycles(
     const job = mint(orderId);
     try {
       await stampChecked(job, submissionId);
-      if (candidate.next && !effectConfigured(candidate.next)) {
+      // Dispatching waits for configuration; applying a confirmation does not.
+      if (candidate.next && !candidate.unapplied && !effectConfigured(candidate.next)) {
         report.waitingForConfig.push({ submission: submissionId, ...candidate.next });
         continue;
       }

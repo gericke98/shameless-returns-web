@@ -556,3 +556,12 @@ inside the pause after writer drain); T7 §1b (our refused shopify_return ⇒ su
 settles on Stripe's session status and shares the webhook's acceptance path; `resolve-effect` refuses any decision on a
 `failed` submission; F4-2 gains an audited `failed → cancelled` release; the ops outbox is at-least-once by contract
 (Postmark has no idempotency key) — a duplicate ops email is possible and accepted.
+
+### Prod finding 2026-12-02 (#313313): Amphora return ids are not derivable — open for Santi
+A customer cancelled a SELF return; `cancelReturn.ts` cancelled `SHP <order id>`, but Amphora had issued `RET 179614317731942304`
+for it. The 404 was tolerated (SELF), the RET stayed PENDING, and the customer's re-submit (CORREOS) was refused at
+pre-registration ("Already exists one return with this id"). Repaired by hand (RET approved with the Correos label).
+On `feat/f4-1-lifecycle`, create/approve already use `return_shipments.amphora_return_id`, but **cancellation
+(`lib/server/handlers/customer/cancelReturn.ts:99`) and the SELF tracking pin (`lib/pinSelfTracking.ts:28`) still derive
+`SHP <order id>`**. Proposed (FOUNDATION, rule 4): both read the stored id; a missing id is a fact to alert on, not a
+404 to tolerate. Not yet in T9 scope — decision pending.

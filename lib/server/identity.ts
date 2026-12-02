@@ -97,8 +97,9 @@ export function systemTarget(a: string, job?: string): VerifiedOrderId | SystemT
 /**
  * The order an Amphora webhook names, once its shared `X-Secret` matched.
  * Only app/api/webhooks/amphora/route.ts calls this, after that check (F1
- * spec §11, G1). Which order the payload names is still F4's to make an
- * explicit identity.
+ * spec §11, G1). The order is the one whose return shipment STORED the
+ * payload's return id (lib/server/amphoraReturnOf.ts shipmentOfAmphoraReturn,
+ * F4-1 gap b) — never parsed out of the id or matched by name.
  */
 export function verifiedByAmphoraSecret(order: { id: string | number }): VerifiedOrderId {
   return mint(String(order.id));

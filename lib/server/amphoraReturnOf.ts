@@ -79,3 +79,21 @@ export async function storedAmphoraReturns(
   }
   return out;
 }
+
+/**
+ * Gap b: the submission and order whose shipment STORED this Amphora return id
+ * (exact match on `return_shipments.amphora_return_id`, UNIQUE). Null when no
+ * shipment stores it — the caller treats that as an orphan, never as a reason
+ * to parse an order id out of the return id or match by order name.
+ */
+export async function shipmentOfAmphoraReturn(
+  returnId: string
+): Promise<{ submissionId: string; orderId: string } | null> {
+  if (returnId === "") return null;
+  const [row] = rowsOf(
+    await readQuery(sql`
+      SELECT sh.submission_id, sh.order_id FROM return_shipments sh
+       WHERE sh.amphora_return_id = ${returnId}`)
+  );
+  return row ? { submissionId: String(row.submission_id), orderId: String(row.order_id) } : null;
+}

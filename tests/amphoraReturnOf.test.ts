@@ -18,7 +18,7 @@ vi.mock("@/db/drizzle", async () =>
 );
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
 
-import { storedAmphoraReturns } from "@/lib/server/amphoraReturnOf";
+import { shipmentOfAmphoraReturn, storedAmphoraReturns } from "@/lib/server/amphoraReturnOf";
 
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
 const ORDER = "100";
@@ -102,5 +102,18 @@ describe("storedAmphoraReturns", () => {
     const found = await storedAmphoraReturns(vid(ORDER), [sub(1), sub(2)]);
     expect(found.get(sub(1))).toMatchObject({ kind: "none" });
     expect(found.get(sub(2))).toEqual({ kind: "stored", returnId: "RET 5" });
+  });
+});
+
+describe("shipmentOfAmphoraReturn (gap b: the webhook's only way in)", () => {
+  it("finds the shipment by the exact stored id — RET and SHP alike — and nothing else", async () => {
+    await submission(1);
+    await shipment(1, "AMPHORA", "confirmed", "RET 179614317731942304");
+    await submission(2);
+    await shipment(2, "AMPHORA", "confirmed", `SHP ${ORDER}`);
+    expect(await shipmentOfAmphoraReturn("RET 179614317731942304")).toEqual({ submissionId: sub(1), orderId: ORDER });
+    expect(await shipmentOfAmphoraReturn(`SHP ${ORDER}`)).toEqual({ submissionId: sub(2), orderId: ORDER });
+    expect(await shipmentOfAmphoraReturn("RET 1")).toBeNull();
+    expect(await shipmentOfAmphoraReturn("")).toBeNull();
   });
 });

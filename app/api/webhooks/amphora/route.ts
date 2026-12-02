@@ -1,13 +1,12 @@
 import { timingSafeEqual } from "crypto";
 import { NextResponse } from "next/server";
-import { getOrderByIdFresh, getOrderByNumberFresh } from "@/db/queries";
+import { getOrderByIdFresh } from "@/db/queries";
+import { shipmentOfAmphoraReturn } from "@/lib/server/amphoraReturnOf";
 import { applyReturnStatus } from "@/lib/server/amphoraStatusSync";
 import { verifiedByAmphoraSecret } from "@/lib/server/identity";
+import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import { amphoraWebhookEnv, ServiceNotConfigured } from "@/lib/server/serviceEnv";
-import {
-  orderIdFromWebhook,
-  type AmphoraWebhookReturn,
-} from "@/lib/amphoraWebhook";
+import type { AmphoraWebhookReturn } from "@/lib/amphoraWebhook";
 
 /**
  * Amphora return-status webhooks.
@@ -78,18 +77,36 @@ export async function POST(req: Request) {
     );
   }
 
-  // Returns created through Amphora's own Shopify channel fire these webhooks
-  // too. They are not ours — and a non-200 would have Amphora retry an
-  // unmatchable event forever, so an unknown order is a 200.
-  const id = orderIdFromWebhook(payload);
-  const order =
-    (id ? await getOrderByIdFresh(id) : null) ??
-    (payload.name ? await getOrderByNumberFresh(payload.name) : null);
+  // Gap b: the return is ours only if a shipment STORED its id (the id
+  // Amphora answered our create with — `RET …` or `SHP …`, never derived).
+  // No prefix parsing, no order-name fallback. Anything else is an orphan:
+  // logged and alerted (once per return id), and a 200 — a non-200 would
+  // have Amphora retry an unmatchable event forever.
+  const returnId = typeof payload.id === "string" ? payload.id.trim() : "";
+  const shipment = await shipmentOfAmphoraReturn(returnId);
+  const order = shipment ? await getOrderByIdFresh(shipment.orderId) : null;
 
-  if (!order) {
-    console.log(
-      `[amphora-webhook] no local order for ${payload.id ?? payload.name} — ignoring`
-    );
+  if (!shipment || !order) {
+    const why = shipment
+      ? `its shipment (submission ${shipment.submissionId}) names order ${shipment.orderId}, which is not in orders`
+      : `no return shipment stores this return id`;
+    console.warn(`[amphora-webhook] orphan return ${returnId || "(no id)"}: ${why}`);
+    await enqueueOpsAlert({
+      dedupeKey: `amphora-webhook-orphan:${returnId || "(no id)"}`,
+      subject: `[returns] AMPHORA WEBHOOK FOR AN UNKNOWN RETURN — ${returnId || "(no id)"}`,
+      body: [
+        `Amphora sent a status for a return we cannot place. Nothing was changed.`,
+        ``,
+        `Return id:  ${returnId || "(none in the payload)"}`,
+        `Name:       ${payload.name ?? "(none)"}`,
+        `Status:     ${payload.internal_status ?? "(none)"}`,
+        `Why:        ${why}`,
+        ``,
+        `If it is one of ours (a return created before the lifecycle, or by hand), record`,
+        `its id on the submission's shipment (scripts/backfill-amphora-return-ids.ts).`,
+        `A return from Amphora's own Shopify channel is not ours: nothing to do.`,
+      ].join("\n"),
+    });
     return NextResponse.json({ message: "ignored" });
   }
 

@@ -27,11 +27,23 @@ const found: { order: any } = { order: ORDER };
 const writes: any[] = [];
 const emails: any[] = [];
 
+const orderReads: string[] = [];
 vi.mock("@/db/queries", () => ({
   getOrderById: async () => found.order,
-  getOrderByIdFresh: async () => found.order,
+  getOrderByIdFresh: async (id: string) => (orderReads.push(id), found.order),
   getOrderByNumber: async () => found.order,
   getOrderByNumberFresh: async () => found.order,
+}));
+
+// Gap b: the route resolves the return ONLY through the id a shipment stored.
+// `stored` is return_shipments.amphora_return_id → (submission, order).
+const stored = new Map<string, { submissionId: string; orderId: string }>();
+vi.mock("@/lib/server/amphoraReturnOf", () => ({
+  shipmentOfAmphoraReturn: async (id: string) => stored.get(id) ?? null,
+}));
+const queued: Array<{ dedupeKey: string; subject: string; body: string }> = [];
+vi.mock("@/lib/server/opsAlertOutbox", () => ({
+  enqueueOpsAlert: async (a: any) => (queued.push(a), true),
 }));
 
 vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).drizzleModule(await (() => {
@@ -90,6 +102,10 @@ beforeEach(() => {
   writes.length = 0;
   emails.length = 0;
   alerts.length = 0;
+  queued.length = 0;
+  orderReads.length = 0;
+  stored.clear();
+  stored.set("SHP 13194624794950", { submissionId: "sub-shp", orderId: ORDER.id });
   found.order = { ...ORDER };
   process.env.AMPHORA_WEBHOOK_SECRET = "s3cret";
   process.env.POSTMARK_SERVER_TOKEN = "test-token";
@@ -162,12 +178,65 @@ describe("POST /api/webhooks/amphora", () => {
     expect(emails).toHaveLength(0);
   });
 
-  it("returns 200 for a return that is not ours", async () => {
-    found.order = null;
-    const res = await post(TRACKING, "s3cret");
-    // A non-200 would make Amphora retry an unmatchable event forever.
+  it("returns 200 for a return that is not ours — logged and alerted as an orphan", async () => {
+    stored.clear();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const res = await post(TRACKING, "s3cret");
+      // A non-200 would make Amphora retry an unmatchable event forever.
+      expect(res.status).toBe(200);
+      expect(writes).toHaveLength(0);
+      expect(emails).toHaveLength(0);
+      expect(warn.mock.calls.join(" ")).toContain("orphan return SHP 13194624794950");
+    } finally {
+      warn.mockRestore();
+    }
+    expect(queued).toEqual([expect.objectContaining({ dedupeKey: "amphora-webhook-orphan:SHP 13194624794950" })]);
+  });
+
+  it("gap b: a `RET …` payload resolves to the order through the stored id", async () => {
+    stored.clear();
+    stored.set("RET 179614317731942304", { submissionId: "sub-ret", orderId: ORDER.id });
+    const res = await post({ fulfillment_return: { ...TRACKING.fulfillment_return, id: "RET 179614317731942304", name: "#999999" } }, "s3cret");
     expect(res.status).toBe(200);
+    expect(orderReads).toEqual([ORDER.id]);
+    expect(writes[0]).toMatchObject({ returnStatus: "APROVED", locator: "1Z999" });
+    expect(queued).toEqual([]);
+  });
+
+  it("gap b: an `SHP …` payload resolves only when a shipment stored that id — never by parsing the order id out of it, never by name", async () => {
+    // Stored: resolved through the shipment.
+    let res = await post(TRACKING, "s3cret");
+    expect(res.status).toBe(200);
+    expect(orderReads).toEqual([ORDER.id]);
+    expect(writes).toHaveLength(1);
+
+    // Not stored — although `SHP <id>` names a real order and its name matches: an orphan.
+    writes.length = 0;
+    orderReads.length = 0;
+    stored.clear();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      res = await post(TRACKING, "s3cret");
+    } finally {
+      warn.mockRestore();
+    }
+    expect(res.status).toBe(200);
+    expect(orderReads).toEqual([]);
     expect(writes).toHaveLength(0);
+    expect(queued).toHaveLength(1);
+  });
+
+  it("a stored id whose order row is gone is an orphan too", async () => {
+    found.order = null;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect((await post(TRACKING, "s3cret")).status).toBe(200);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(writes).toHaveLength(0);
+    expect(queued[0].body).toContain("submission sub-shp");
   });
 
   it("returns 400 for an unparseable body", async () => {

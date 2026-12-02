@@ -54,6 +54,7 @@ async function admitted(seedOpts: Parameters<typeof seedSubmission>[1] = {}, pla
   const { insertAdmission } = await ledger();
   const result = await insertAdmission(sys, {
     submissionId: seeded.id,
+    rows: seeded.lines.map((l: any) => l.productsorderId),
     seenSeq: 0,
     ops: plan.ops,
     reverseFulfillment: plan.reverseFulfillment,

@@ -6,6 +6,10 @@
 // AUTO_APPROVE_ENABLED govern; running admitted operations (lib/settlement/
 // run.ts) is not gated.
 //
+// F4-4a: every admitted row's receipt is decided per parcel and SKU, in
+// aggregate (lib/parcels/receipt.ts); the reservations are written with the
+// operations, in insertAdmission's statement, under the parcel lock.
+//
 // FX: a blocking hold, or an operator holding the submission, stops it first.
 // When the exchange op will be NEWLY planned, Amphora must cover it (§#4 (d)):
 // short → a hold and its alert on the admission fence, no operation planned;
@@ -28,6 +32,7 @@ import {
   standingReconciliations,
 } from "./ledger";
 import { exchangeCoverage } from "./stockGate";
+import { receiptCoverage, receiptRefusal, reservationOf } from "@/lib/parcels/receipt";
 import { planAdmission, type PayingOrder, type ReturnFacts } from "./plan";
 import type { WriteCapability } from "@/lib/server/identity";
 import { isSettlementEligible } from "@/lib/submissionStates";
@@ -113,6 +118,28 @@ export async function admit(cap: WriteCapability, submissionId: string, requeste
       if (facts.value) returns.set(returnId, facts.value);
     }
 
+    // F4-4a §4 / R3-1: the goods. Every row of the expanded unit must be
+    // covered by its parcel's stored count, or already hold a reservation;
+    // the CAS in insertAdmission re-decides it under the parcel lock. A
+    // money-only approved payment (a closed or processed return, plan.ts) never
+    // reserves: it needs the reservation its goods already took, else it is
+    // `closed_in_shopify_with_payable_lines` (an investigation, never a guess).
+    const moneyOnly = admitIds.filter((po) => {
+      if (!approved.has(po)) return false;
+      const ret = returns.get(rows.get(po)?.returnId ?? "");
+      const rli = ret?.returnLines.get(String(lines.find((l) => l.productsorderId === po)?.returnLineItemId ?? ""));
+      return !ret || ret.status !== "OPEN" || (rli?.processedQuantity ?? 0) > 0;
+    });
+    const coverage = await receiptCoverage(admitIds);
+    for (const po of moneyOnly) {
+      const c = coverage.find((x) => x.productsorderId === po);
+      if (!(await reservationOf(po))) {
+        return { ok: false, held: `receipt:closed_in_shopify_with_payable_lines:${c?.registrationId ?? "-"}:${c?.sku ?? "-"}:${po}` };
+      }
+    }
+    const receipt = receiptRefusal(coverage.filter((c) => !moneyOnly.includes(c.productsorderId)));
+    if (receipt) return { ok: false, held: receipt };
+
     // The payment a refund outside a returnProcess goes against: the root's
     // largest settled payment for a replacement order (as refundSourceFor
     // resolves it), the rows' stored parent for an ordinary one. An approved
@@ -179,6 +206,8 @@ export async function admit(cap: WriteCapability, submissionId: string, requeste
     const written = await insertAdmission(cap, {
       submissionId,
       seenSeq: submission.admissionSeq,
+      rows: admitIds.filter((po) => !moneyOnly.includes(po)),
+      reservedOnly: moneyOnly,
       ops: plan.ops,
       reverseFulfillment: plan.reverseFulfillment,
     });

@@ -307,6 +307,8 @@ export const receiptShortfalls = pgTable(
     alertStage: smallint("alert_stage").notNull().default(0),
     firstAlertAcceptedAt: timestamp("first_alert_accepted_at", { withTimezone: true }),
     reopenCount: integer("reopen_count").notNull().default(0),
+    /** F4-4a [F8]: the parcel the case is about; every OPEN case has one (0018/0019). */
+    registrationId: uuid("registration_id"),
   },
   (table) => [
     unique("receipt_shortfalls_return_sku_key").on(table.amphoraReturnId, table.sku),

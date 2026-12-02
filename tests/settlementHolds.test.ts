@@ -120,7 +120,7 @@ async function admittedDirectly(s: Awaited<ReturnType<typeof seeded>>, mutate?: 
   const plan = planFor(s);
   mutate?.(plan.ops);
   const { insertAdmission } = await ledger();
-  await insertAdmission(sys, { submissionId: s.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
+  await insertAdmission(sys, { submissionId: s.id, rows: s.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
   return plan.ops as any[];
 }
 

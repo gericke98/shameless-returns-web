@@ -8,6 +8,8 @@
 // NOT "use server": nothing here may be callable from a browser.
 import { randomUUID } from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
+import { admissionLocks } from "@/lib/parcels/locks";
+import { coverageSql } from "@/lib/parcels/receipt";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
 import {
@@ -339,16 +341,32 @@ export type NewOperation = {
 /**
  * Take the submission for settlement and write every operation in ONE
  * statement. Zero rows from `s` means a concurrent admission (or hold) bumped
- * the sequence, a cancellation or an operator holds the submission, or a hold
- * blocks it (FX §#7): nothing is written.
+ * the sequence, a cancellation or an operator holds the submission, a hold
+ * blocks it (FX §#7), or — F4-4a R3-1 — the receipt does not cover every row
+ * of the expanded unit: nothing is written.
+ *
+ * F4-4a: the statement runs after the R3-5 locks (submission, its shipments,
+ * the live parcels of `rows` ORDER BY id — lib/parcels/locks.ts), so its
+ * coverage read (lib/parcels/receipt.ts `coverageSql`, a fresh READ COMMITTED
+ * snapshot taken after the locks) sees every reservation committed before it,
+ * and the reservations it inserts for `rows` (once per line, never released;
+ * a line already reserved reuses its reservation) are capacity-checked again
+ * by the table's trigger. Two admissions of one parcel cannot both spend a unit.
  */
 export async function insertAdmission(cap: WriteCapability, input: {
   submissionId: string;
   seenSeq: number;
+  /** The EXPANDED admission unit (admission.ts expandAdmission): every row whose goods it admits. */
+  rows: number[];
+  /** Money-only rows (an approved payment on a closed/processed return): never reserve; must already hold one. */
+  reservedOnly?: number[];
   ops: NewOperation[];
   reverseFulfillment: Array<{ productsorder_id: number; rfo: string }>;
 }): Promise<{ admitted: boolean; inserted: number }> {
-  const result = await writeDb(cap).execute(sql`
+  const ids = sql`${`{${input.rows.map((p) => Number(p)).join(",")}}`}::int[]`;
+  const results = await writeDb(cap).transact([
+    ...admissionLocks(input.submissionId, [...input.rows, ...(input.reservedOnly ?? [])]),
+    sql`
     WITH s AS (
       UPDATE return_submissions
          SET admission_seq = admission_seq + 1,
@@ -359,7 +377,18 @@ export async function insertAdmission(cap: WriteCapability, input: {
          AND ${settlementEligible(sql`return_submissions`)}
          AND (holder IS NULL OR holder = 'settlement')
          AND NOT ${blockingHold(sql`return_submissions.id`)}
+         AND NOT EXISTS (SELECT 1 FROM (${coverageSql(input.rows)}) c WHERE c.outcome <> 'covered')
+         AND NOT EXISTS (SELECT 1 FROM unnest(${sql`${`{${(input.reservedOnly ?? []).map(Number).join(",")}}`}::int[]`}) AS m(po)
+                          WHERE NOT EXISTS (SELECT 1 FROM receipt_reservations x WHERE x.productsorder_id = m.po))
       RETURNING id
+    ),
+    resv AS (
+      INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source)
+      SELECT l.productsorder_id, l.registration_id, l.order_id, l.sku, l.quantity, 'admission'
+        FROM s, parcel_lines l
+       WHERE l.productsorder_id = ANY (${ids}) AND l.registration_state = 'live'
+         AND NOT EXISTS (SELECT 1 FROM receipt_reservations x WHERE x.productsorder_id = l.productsorder_id)
+      RETURNING 1
     ),
     rfo AS (
       UPDATE submission_lines sl
@@ -383,9 +412,11 @@ export async function insertAdmission(cap: WriteCapability, input: {
     )
     SELECT (SELECT count(*) FROM s)::int AS admitted,
            (SELECT count(*) FROM ins)::int AS inserted,
-           (SELECT count(*) FROM rfo)::int AS frozen
-  `);
-  const row = rowsOf(result)[0] ?? {};
+           (SELECT count(*) FROM rfo)::int AS frozen,
+           (SELECT count(*) FROM resv)::int AS reserved
+  `,
+  ]);
+  const row = (results[results.length - 1] ?? [])[0] ?? {};
   return { admitted: Number(row.admitted) === 1, inserted: Number(row.inserted ?? 0) };
 }
 

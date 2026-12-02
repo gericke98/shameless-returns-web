@@ -60,6 +60,7 @@ async function admitted(seedOpts: Parameters<typeof seedSubmission>[1] = {}, pla
   const { insertAdmission } = await ledger();
   const result = await insertAdmission(sys, {
     submissionId: seeded.id,
+    rows: seeded.lines.map((l: any) => l.productsorderId),
     seenSeq: 0,
     ops: plan.ops,
     reverseFulfillment: plan.reverseFulfillment,
@@ -98,6 +99,7 @@ describe("admission — one statement", () => {
     const { insertAdmission } = await ledger();
     const again = await insertAdmission(sys, {
       submissionId: seeded.id,
+      rows: seeded.lines.map((l: any) => l.productsorderId),
       seenSeq: 0,
       ops: plan.ops.map((o) => ({ ...o, id: randomUUID(), scope_key: `${o.scope_key}:x` })),
       reverseFulfillment: [],
@@ -111,6 +113,7 @@ describe("admission — one statement", () => {
     const { insertAdmission } = await ledger();
     const again = await insertAdmission(sys, {
       submissionId: seeded.id,
+      rows: seeded.lines.map((l: any) => l.productsorderId),
       seenSeq: 1,
       ops: plan.ops.map((o) => ({ ...o, id: randomUUID() })),
       reverseFulfillment: [],
@@ -125,7 +128,7 @@ describe("admission — one statement", () => {
     const { insertAdmission } = await ledger();
     const plan = planFor(seeded);
     expect(
-      await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: [] })
+      await insertAdmission(sys, { submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] })
     ).toEqual({ admitted: false, inserted: 0 });
   });
 
@@ -193,7 +196,7 @@ describe("ownership changes never touch the financial attempt (finding 1)", () =
     const seeded = await seedSubmission(env.pg, { residualCents: 1 });
     const plan = planFor(seeded);
     const { insertAdmission, getOperation, takeOver } = await ledger();
-    await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
     const op = plan.ops.find((o) => o.scope_key.startsWith("residual:"))! as any;
     expect(op.kind).toBe("root_refund");
     expect(await (await runner()).run(sys, op.id)).toBe("in-flight");
@@ -238,7 +241,7 @@ describe("ownership changes never touch the financial attempt (finding 1)", () =
     const seeded = await seedSubmission(env.pg, { residualCents: 1 });
     const plan = planFor(seeded);
     const { insertAdmission, claim } = await ledger();
-    await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
     const op = plan.ops.find((o) => o.scope_key.startsWith("residual:"))! as any;
     answers.SettlementRefundCreate = () => ({ data: { refundCreate: { refund: null, userErrors: [{ message: "no" }] } } });
     expect(await (await runner()).run(sys, op.id)).toBe("rejected");
@@ -284,7 +287,7 @@ describe("finalization", () => {
     const seeded = await seedSubmission(env.pg, { lines: [line(1), line(2)], residualCents: 1 });
     const plan = planFor(seeded);
     const { insertAdmission } = await ledger();
-    await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
     const residual = plan.ops.find((o) => o.scope_key.startsWith("residual:"))! as any;
     expect(residual.members).toEqual([1, 2]);
     for (const op of plan.ops.filter((o) => o.kind === "process_refund") as any[]) {
@@ -311,15 +314,15 @@ describe("finalization", () => {
     const seeded = await seedSubmission(env.pg, { lines: [line(1), line(2)], residualCents: 1 });
     const { insertAdmission } = await ledger();
     const first = planFor(seeded, { admit: [1] });
-    await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: first.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: first.ops, reverseFulfillment: [] });
     const second = planFor(seeded, {
       existing: first.ops.map((o) => ({ id: o.id, kind: o.kind, scopeKey: o.scope_key, members: o.members })),
     });
-    await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 1, ops: second.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 1, ops: second.ops, reverseFulfillment: [] });
     const third = planFor(seeded, {
       existing: [...first.ops, ...second.ops].map((o) => ({ id: o.id, kind: o.kind, scopeKey: o.scope_key, members: o.members })),
     });
-    await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 2, ops: third.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 2, ops: third.ops, reverseFulfillment: [] });
     expect(await q("SELECT amount_cents FROM settlement_operations WHERE scope_key LIKE 'residual:%'")).toEqual([
       { amount_cents: 1 },
     ]);

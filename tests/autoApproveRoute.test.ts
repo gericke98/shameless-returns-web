@@ -31,6 +31,7 @@ const state = {
   /** Virtual milliseconds each settle call consumes, so the wall-clock budget
    *  can be driven without real waiting. */
   msPerSettle: 0,
+  lookupThrows: false,
 };
 const settled: string[] = [];
 const alerts: string[] = [];
@@ -38,12 +39,55 @@ const alertBodies: string[] = [];
 /** The clock the route reads. Advanced only by the settle mock below. */
 const clock = { t: 0 };
 
-vi.mock("@/lib/server/amphora", () => ({ getAmphoraReturns: async () => state.returns }));
 vi.mock("@/db/queries", () => ({
   getOrdersWithUnsettledReturns: async () => state.orders,
   getReturnStatusesByIds: async () => state.shopifyStatuses,
-  getVariantSkusByIds: async () => state.skus,
 }));
+// F4-4a: the goods are decided per parcel (lib/parcels/receipt.ts, tested on
+// real SQL in tests/receiptShortfallSweep.test.ts and the settlement DB
+// tests). Here each order travels in one parcel `reg-<order>` whose STORED
+// Amphora id is `stored[order]` (default `SHP <order>`); the parcel's aggregate
+// decision is modelled from that one record, read by id.
+const parcels = vi.hoisted(() => ({
+  stored: {} as Record<string, string>,
+  idReads: [] as string[][],
+  observed: [] as string[],
+  investigations: [] as Array<{ registrationId: string | null; cause: string; detail: string }>,
+}));
+vi.mock("@/lib/parcels/receipt", () => {
+  const WAREHOUSE = new Set(["RECEIVED", "PROCESSING_WAREHOUSE", "FINISHED"]);
+  const storedId = (orderId: string) => parcels.stored[orderId] ?? `SHP ${orderId}`;
+  return {
+    receiptCoverage: async (ids: number[]) =>
+      ids.map((id) => {
+        const orderId = rowOrder[id];
+        const record = state.returns.find((r) => r.id === storedId(orderId));
+        const sku = state.skus[rowVariant[id]];
+        const base = { productsorderId: id, registrationId: `reg-${orderId}`, sku };
+        if (!record) return { ...base, outcome: "no_registration_record" };
+        if (!WAREHOUSE.has(String(record.internal_status))) return { ...base, outcome: "not_in_warehouse" };
+        const item = (record.items ?? []).find((i: any) => i.sku === sku);
+        return { ...base, outcome: Number(item?.quantity_received ?? 0) >= 1 ? "covered" : "short" };
+      }),
+    registrationsByIds: async (ids: string[]) =>
+      ids.map((id) => {
+        const orderId = id.replace(/^reg-/, "");
+        return { id, orderId, amphoraReturnId: storedId(orderId), state: "live" };
+      }),
+    amphoraReturnsByIds: async (ids: string[]) => {
+      parcels.idReads.push([...ids]);
+      return new Map(state.returns.filter((r) => ids.includes(r.id)).map((r) => [r.id, r]));
+    },
+    recordReceivedCount: async (_cap: unknown, registrationId: string) => {
+      parcels.observed.push(registrationId);
+      return { kind: "counted", items: {}, recorded: true };
+    },
+    openInvestigation: async (_job: unknown, subject: any, cause: string, detail: string) => {
+      parcels.investigations.push({ registrationId: subject.registrationId, cause, detail });
+      return "inv-1";
+    },
+  };
+});
 // Settlement executes a SUBMISSION (S2). Each order here has one submission,
 // `sub-<order id>`; the route groups the gate's rows by it and calls
 // `settleSubmission` once per submission, which reports every admitted row.
@@ -55,6 +99,7 @@ const lookups: number[] = [];
 vi.mock("@/lib/settlement/legacy", () => ({
   submissionForRow: async (orderId: string, id: number) => {
     lookups.push(id);
+    if (state.lookupThrows) throw new Error("database unreachable");
     // The cron mints the order the row was selected under (F1 §10).
     if (String(orderId) !== String(rowOrder[id])) return { ok: false, held: "no-such-line" };
     return { ok: true, submissionId: `sub-${rowOrder[id]}` };
@@ -140,10 +185,15 @@ beforeEach(() => {
   alertBodies.length = 0;
   state.siblingsOf = {};
   state.statusOf = {};
+  parcels.stored = {};
+  parcels.idReads.length = 0;
+  parcels.observed.length = 0;
+  parcels.investigations.length = 0;
   settleCalls.length = 0;
   settleCaps.length = 0;
   lookups.length = 0;
   state.msPerSettle = 0;
+  state.lookupThrows = false;
   clock.t = 0;
   // The route measures its own wall clock with `Date.now()`. Driving that from
   // the settle mock is what lets a test prove the budget actually stops the
@@ -197,7 +247,16 @@ describe("auto-approve cron — settling", () => {
     state.shopifyStatuses = { "gid://shopify/Return/v1": "CLOSED" };
     const body = await (await call({ authorization: "Bearer s3cret" })).json();
     expect(settled).toHaveLength(0);
-    expect(body.held).toContainEqual({ order: "#1001", reason: "shopify-not-open:CLOSED" });
+    expect(body.held).toContainEqual({
+      order: "#1001",
+      reason: "closed_in_shopify_with_payable_lines:gid://shopify/Return/v1",
+    });
+    // Not a silent hold: an unreserved payable line on a CLOSED return is an
+    // investigation a person resolves (F4-4a R3-6).
+    expect(parcels.investigations).toEqual([
+      { registrationId: "reg-1001", cause: "closed_in_shopify_with_payable_lines",
+        detail: "closed_in_shopify_with_payable_lines:gid://shopify/Return/v1" },
+    ]);
   });
 
   it("does not settle when the warehouse is a garment short", async () => {
@@ -206,7 +265,9 @@ describe("auto-approve cron — settling", () => {
     })];
     const body = await (await call({ authorization: "Bearer s3cret" })).json();
     expect(settled).toHaveLength(0);
-    expect(body.held).toContainEqual({ order: "#1001", reason: "short-receipt:SKU1" });
+    expect(body.held).toContainEqual({ order: "#1001", reason: "receipt:short:10011" });
+    // A short SKU is the sweep's shortfall case, not an investigation.
+    expect(parcels.investigations).toEqual([]);
   });
 
   it("holds every line on an order when one sibling is short", async () => {
@@ -227,7 +288,8 @@ describe("auto-approve cron — settling", () => {
     state.returns = [];
     const body = await (await call({ authorization: "Bearer s3cret" })).json();
     expect(settled).toHaveLength(0);
-    expect(body.held).toContainEqual({ order: "#1001", reason: "no-amphora-record" });
+    expect(body.held).toContainEqual({ order: "#1001", reason: "receipt:no_registration_record:10011" });
+    expect(parcels.investigations.map((i) => i.cause)).toEqual(["no_registration_record"]);
   });
 });
 
@@ -363,7 +425,7 @@ describe("auto-approve cron — honest reporting", () => {
 
     expect(body.held).toContainEqual({
       order: "1001",
-      reason: "shopify-not-open:CLOSED",
+      reason: "closed_in_shopify_with_payable_lines:gid://shopify/Return/v1",
     });
   });
 });
@@ -395,11 +457,10 @@ describe("auto-approve cron — resilience", () => {
   });
 
   it("does not claim money moved when the throw came before any payout", async () => {
-    // A malformed Amphora payload makes the verdict itself throw — strictly
-    // before `settleReturnLine` is ever entered. Alerting "money may have
-    // moved" here sends whoever is on call chasing a refund that never
-    // happened; this repo has already done that once.
-    state.returns = [amphoraReturn("1001", [], { items: {} })];
+    // The submission lookup throws — strictly before settlement is ever
+    // entered. Alerting "money may have moved" here sends whoever is on call
+    // chasing a refund that never happened; this repo has already done that once.
+    state.lookupThrows = true;
 
     const body = await (await call({ authorization: "Bearer s3cret" })).json();
 
@@ -482,13 +543,26 @@ describe("auto-approve cron — a refused payout is not a quiet one", () => {
   });
 
   // Gate holds are the normal state of the sweep — 112 of them on 2026-09-14.
-  // Alerting on those would bury the one that means a customer is unpaid.
-  it("stays silent on an ordinary gate hold", async () => {
+  // An ops EMAIL per hold would bury the one that means a customer is unpaid;
+  // a hold a person must resolve is recorded as an investigation instead,
+  // and alerts through the sweep's staged outbox (F4-4a R3-6).
+  it("sends no ops email on a gate hold, and records the investigation it needs", async () => {
     state.shopifyStatuses = { "gid://shopify/Return/v1": "CLOSED" };
 
     await call({ authorization: "Bearer s3cret" });
 
     expect(alerts).toHaveLength(0);
+    expect(parcels.investigations.map((i) => i.cause)).toEqual(["closed_in_shopify_with_payable_lines"]);
+  });
+
+  it("records nothing for a hold in a dry run", async () => {
+    state.shopifyStatuses = { "gid://shopify/Return/v1": "CLOSED" };
+    process.env.AUTO_APPROVE_ENABLED = "false";
+
+    await call({ authorization: "Bearer s3cret" });
+
+    expect(parcels.investigations).toEqual([]);
+    expect(parcels.observed).toEqual([]);
   });
 
   it("does not alert, record or settle in a dry run — nothing was tried", async () => {
@@ -505,31 +579,33 @@ describe("auto-approve cron — a refused payout is not a quiet one", () => {
 });
 
 describe("auto-approve cron — which Amphora record the gate reads", () => {
-  it("holds an order with two records we created, and queues the conflict", async () => {
-    state.returns = [
-      amphoraReturn("1001", ["SKU1"]),
-      amphoraReturn("1001", ["SKU1"], { id: "RET 179000000000000001" }),
-    ];
-
-    const body = await (await call({ authorization: "Bearer s3cret" })).json();
-
-    expect(settled).toEqual([]);
-    expect(body.held).toContainEqual({ order: "#1001", reason: "no-amphora-record" });
-    expect(body.conflicts).toBe(1);
-    expect(queued[0].dedupeKey).toBe("match-conflict:SHP 1001");
-  });
-
-  it("reads OUR record, not the PENDING shadow beside it (#311886's shape)", async () => {
-    // With the shadow picked, the gate would hold on PENDING forever and never
-    // see the warehouse count at all.
+  it("reads only the record the parcel STORED, by its id — never one found by order", async () => {
+    // Our RET record and Amphora's PENDING SHP shadow both name the order; the
+    // parcel stored the RET id, so only that one is read (#311886's shape).
+    parcels.stored = { "1001": "RET 179000000000000001" };
     state.returns = [
       amphoraReturn("1001", ["SKU1"], { id: "SHP 1001", external_id: null, internal_status: "PENDING" }),
       amphoraReturn("1001", ["SKU1"], { id: "RET 179000000000000001" }),
     ];
 
+    await call({ authorization: "Bearer s3cret" });
+
+    expect(parcels.idReads).toEqual([["RET 179000000000000001"]]);
+    expect(settled).toEqual(["v1"]);
+  });
+
+  it("a record for the order that no parcel stored is no evidence: held, investigated", async () => {
+    parcels.stored = { "1001": "RET 2" };
+    state.returns = [amphoraReturn("1001", ["SKU1"], { id: "RET 179000000000000001" })];
+
     const body = await (await call({ authorization: "Bearer s3cret" })).json();
 
-    expect(settled).toEqual(["v1"]);
-    expect(body.conflicts).toBe(0);
+    expect(settled).toEqual([]);
+    expect(body.held).toContainEqual({ order: "#1001", reason: "receipt:no_registration_record:10011" });
+  });
+
+  it("an armed run records each parcel's count (the observer write) before deciding", async () => {
+    await call({ authorization: "Bearer s3cret" });
+    expect(parcels.observed).toEqual(["reg-1001"]);
   });
 });

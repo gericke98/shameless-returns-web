@@ -15,6 +15,14 @@ export async function seedSubmission(
     lines?: SubmissionLineRow[];
     tender?: "refund" | "credit";
     residualCents?: number;
+    /**
+     * F4-4a: the parcel the lines travel in (one lifecycle registration, its
+     * link and shipment, a parcel line per row with SKU `SKU-<row>`). By
+     * default the warehouse counted every unit (`received: "all"`), so the
+     * receipt covers admission; `"none"` = not counted yet; a map = the units
+     * counted per row's SKU; `parcel: false` = no parcel at all.
+     */
+    parcel?: false | { received?: "all" | "none" | Record<number, number>; method?: string };
   } = {}
 ) {
   const orderId = opts.orderId ?? "100";
@@ -53,7 +61,40 @@ export async function seedSubmission(
        l.stripeFundedCents, l.fulfillmentLineItemId, l.returnLineItemId, l.shopifyLineItemId]
     );
   }
-  return { id, orderId, lines, tender: opts.tender ?? "refund", residualCents: opts.residualCents ?? 0 };
+  let registrationId: string | null = null;
+  if (opts.parcel !== false) {
+    const received = opts.parcel?.received ?? "all";
+    const items =
+      received === "none"
+        ? null
+        : Object.fromEntries(
+            lines.map((l) => [`SKU-${l.productsorderId}`, received === "all" ? l.quantity : received[l.productsorderId] ?? 0])
+          );
+    registrationId = randomUUID();
+    await pg.query(
+      `INSERT INTO parcel_registrations (id, order_id, origin, amphora_return_id, status, received_items, received_observed_at)
+       VALUES ($1::uuid, $2::text, 'lifecycle', $3::text, $4::text, $5::jsonb, CASE WHEN $5::jsonb IS NULL THEN NULL ELSE now() END)`,
+      [registrationId, orderId, `RET ${registrationId}`, items ? "RECEIVED" : "PENDING", items ? JSON.stringify(items) : null]
+    );
+    await pg.query(
+      `INSERT INTO registration_links (registration_id, order_id, submission_id, shopify_return_id, decided_by)
+       VALUES ($1::uuid, $2::text, $3::uuid, 'gid://shopify/Return/1', 'lifecycle')`,
+      [registrationId, orderId, id]
+    );
+    await pg.query(
+      `INSERT INTO return_shipments (submission_id, order_id, method, registration_id) VALUES ($1::uuid, $2::text, $3::text, $4::uuid)`,
+      [id, orderId, opts.parcel?.method ?? "CORREOS", registrationId]
+    );
+    for (const l of lines) {
+      await pg.query(
+        `INSERT INTO parcel_lines (registration_id, registration_state, order_id, productsorder_id, submission_id,
+           shopify_return_line_item_id, sku, quantity, source)
+         VALUES ($1::uuid, 'live', $2::text, $3::int, $4::uuid, $5::text, $6::text, $7::int, 'checked_request')`,
+        [registrationId, orderId, l.productsorderId, id, l.returnLineItemId, `SKU-${l.productsorderId}`, l.quantity]
+      );
+    }
+  }
+  return { id, orderId, lines, registrationId, tender: opts.tender ?? "refund", residualCents: opts.residualCents ?? 0 };
 }
 
 /** The plan production would admit for a seeded submission, with uuid op ids. */

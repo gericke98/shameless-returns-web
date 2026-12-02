@@ -56,6 +56,30 @@ async function seedRow(id: number, over: { action?: string | null; refunded?: bo
       over.newVariant ?? null,
     ]
   );
+  await inParcel(id);
+}
+
+/**
+ * F4-4a: every row here travels in ONE decided legacy parcel of order 100 (the
+ * census decision), unowned, and its goods came back in the past — a
+ * `historical` reservation. Approvals are money on returns the warehouse
+ * already received; the receipt decision then covers them.
+ */
+const PARCEL = "22222222-2222-4222-8222-000000000100";
+async function inParcel(id: number, opts: { reserved?: boolean } = {}) {
+  await q(`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
+           VALUES ($1, '100', '{"returns": [], "method": "AMPHORA"}'::jsonb, 'santi', '{}'::jsonb) ON CONFLICT DO NOTHING`, [PARCEL]);
+  await q(`INSERT INTO parcel_registrations (id, order_id, origin, decision_id, amphora_return_id, status)
+           VALUES ($1, '100', 'legacy', $1, 'RET 100', 'FINISHED') ON CONFLICT DO NOTHING`, [PARCEL]);
+  await q(`INSERT INTO parcel_lines (registration_id, registration_state, order_id, productsorder_id, submission_id,
+             shopify_return_line_item_id, sku, quantity, source)
+           SELECT $1, 'live', '100', p.id, NULL, p.return_line_item_id, 'SKU-' || p.id, p.quantity, 'shopify_return_manifest'
+             FROM productsorder p WHERE p.id = $2 AND p.return_line_item_id IS NOT NULL`, [PARCEL, id]);
+  if (opts.reserved ?? true) {
+    await q(`INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source, decided_by)
+             SELECT l.productsorder_id, $1, '100', l.sku, l.quantity, 'historical', 'santi'
+               FROM parcel_lines l WHERE l.registration_id = $1 AND l.productsorder_id = $2`, [PARCEL, id]);
+  }
 }
 
 const lineFacts = (id: number, over: any = {}) => ({

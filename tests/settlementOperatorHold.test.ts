@@ -97,7 +97,7 @@ describe("resolve-hold --open", () => {
     const s = await seedSubmission(env.pg, { lines: [exchangeLine(1), line(2)] });
     const plan = planFor(s);
     const { insertAdmission } = await import("@/lib/settlement/ledger");
-    await insertAdmission(sys, { submissionId: s.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
+    await insertAdmission(sys, { submissionId: s.id, rows: s.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
     stock.available[V] = 45;
 
     expect(await open(s.id)).toMatchObject({ ok: true, written: true });

@@ -25,12 +25,15 @@ const STAGE_KEY_SQL = (stage: 1 | 2) =>
   );
 
 /**
- * Record a shortfall seen now. One statement, so concurrent runs cannot
- * double-open: a new (return, SKU) inserts; an open one bumps `last_seen_at`
- * and the counts; a RESOLVED one reopens — stage 0, anchor cleared,
- * `reopen_count` + 1 — so a fresh alert and a fresh 7-day clock start.
+ * Record a shortfall seen now, for ONE parcel (registration) and SKU — F4-4a
+ * [F8]: the case is the parcel's, never the order's. One statement, so
+ * concurrent runs cannot double-open: a new (registration, SKU) inserts; an
+ * open one bumps `last_seen_at` and the counts; a RESOLVED one reopens —
+ * stage 0, anchor cleared, `reopen_count` + 1 — so a fresh alert and a fresh
+ * 7-day clock start.
  */
 export async function recordShortfall(job: SystemTarget, shortfall: {
+  registrationId: string;
   amphoraReturnId: string;
   orderId: string;
   sku: string;
@@ -38,34 +41,32 @@ export async function recordShortfall(job: SystemTarget, shortfall: {
   declaredQty: number;
   receivedQty: number;
 }): Promise<void> {
-  const t = receiptShortfalls;
-  const wasResolved = sql`${t.resolvedAt} IS NOT NULL`;
-  await writeDb(job)
-    .insert(t)
-    .values(shortfall)
-    .onConflictDoUpdate({
-      target: [t.amphoraReturnId, t.sku],
-      set: {
-        orderId: sql`excluded.order_id`,
-        shopifyReturnIds: sql`excluded.shopify_return_ids`,
-        declaredQty: sql`excluded.declared_qty`,
-        receivedQty: sql`excluded.received_qty`,
-        lastSeenAt: sql`now()`,
-        reopenCount: sql`CASE WHEN ${wasResolved} THEN ${t.reopenCount} + 1 ELSE ${t.reopenCount} END`,
-        alertStage: sql`CASE WHEN ${wasResolved} THEN 0 ELSE ${t.alertStage} END`,
-        firstAlertAcceptedAt: sql`CASE WHEN ${wasResolved} THEN NULL ELSE ${t.firstAlertAcceptedAt} END`,
-        resolvedAt: sql`NULL`,
-      },
-    });
+  await writeDb(job).execute(sql`
+    INSERT INTO receipt_shortfalls (registration_id, amphora_return_id, order_id, sku, shopify_return_ids, declared_qty, received_qty)
+    VALUES (${shortfall.registrationId}, ${shortfall.amphoraReturnId}, ${shortfall.orderId}, ${shortfall.sku},
+            ${JSON.stringify(shortfall.shopifyReturnIds)}::jsonb, ${shortfall.declaredQty}, ${shortfall.receivedQty})
+    ON CONFLICT (registration_id, sku) WHERE registration_id IS NOT NULL DO UPDATE SET
+      shopify_return_ids = excluded.shopify_return_ids,
+      declared_qty = excluded.declared_qty,
+      received_qty = excluded.received_qty,
+      last_seen_at = now(),
+      reopen_count = CASE WHEN receipt_shortfalls.resolved_at IS NOT NULL THEN receipt_shortfalls.reopen_count + 1
+                          ELSE receipt_shortfalls.reopen_count END,
+      alert_stage = CASE WHEN receipt_shortfalls.resolved_at IS NOT NULL THEN 0 ELSE receipt_shortfalls.alert_stage END,
+      first_alert_accepted_at = CASE WHEN receipt_shortfalls.resolved_at IS NOT NULL THEN NULL
+                                     ELSE receipt_shortfalls.first_alert_accepted_at END,
+      resolved_at = NULL`);
 }
 
 /**
- * Resolve the open rows of one Amphora return, except the SKUs still short.
- * Called only after a positive observation of that return's count.
+ * Resolve a parcel's open cases on a POSITIVE observation: every SKU not in
+ * `stillShortSkus` is covered now (or has no unreserved demand left — all its
+ * lines settled). Scoped by registration; resolve-by-order no longer exists,
+ * and a CLOSED/CANCELED Shopify return alone never resolves a case.
  */
-export async function resolveShortfallsForReturn(
+export async function resolveShortfallsForRegistration(
   job: SystemTarget,
-  amphoraReturnId: string,
+  registrationId: string,
   stillShortSkus: string[]
 ): Promise<number> {
   const t = receiptShortfalls;
@@ -74,23 +75,11 @@ export async function resolveShortfallsForReturn(
     .set({ resolvedAt: sql`now()` })
     .where(
       and(
-        eq(t.amphoraReturnId, amphoraReturnId),
+        eq(t.registrationId, registrationId),
         isNull(t.resolvedAt),
         stillShortSkus.length ? notInArray(t.sku, stillShortSkus) : undefined
       )
     )
-    .returning({ id: t.id });
-  return rows.length;
-}
-
-/** Resolve every open row of an order: its lines are all settled, or every
- *  Shopify return involved is closed. */
-export async function resolveShortfallsForOrder(job: SystemTarget, orderId: string): Promise<number> {
-  const t = receiptShortfalls;
-  const rows = await writeDb(job)
-    .update(t)
-    .set({ resolvedAt: sql`now()` })
-    .where(and(eq(t.orderId, orderId), isNull(t.resolvedAt)))
     .returning({ id: t.id });
   return rows.length;
 }

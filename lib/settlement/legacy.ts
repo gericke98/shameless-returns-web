@@ -27,12 +27,14 @@ import { getProducts } from "@/db/queries";
 import { orders, productsOrder } from "@/db/schema";
 import type { Product } from "@/types";
 import { approvalsOf, standingReconciliations, submissionOfRow, type ApprovalBasis } from "./ledger";
+import { liveParcelOfRow, recordLegacyParcel } from "@/lib/parcels/legacyParcel";
 import { isReconciled } from "@/lib/submissionStates";
 import {
   approvedTerms,
   idListOf,
   legacySubmissionCtes,
   legacyTerms,
+  noLineDisposition,
   noOwningSubmission,
   noStandingReconciliation,
   type LegacyDeps,
@@ -58,36 +60,16 @@ const isOneHolderViolation = (error: any) =>
   (error?.constraint ?? error?.cause?.constraint) === "submission_lines_one_holder";
 
 /**
- * Two statements, one transaction: lock the rows, then insert only if no
- * accepted submission and no standing reconciliation record covers any of
- * them. The insert takes a fresh snapshot after the lock, so two concurrent
- * recorders cannot both insert. A line another submission holds is refused by
- * the database: `LINE_HELD`, nothing written.
- */
-async function insertAccepted(orderId: VerifiedOrderId, order: Order, terms: LegacyTerms): Promise<string | null> {
-  if (order.id !== orderId) throw new Error(`legacy submission for order ${order.id} recorded under ${orderId}`);
-  const ids = terms.lines.map((l) => l.productsorder_id);
-  try {
-    await writeDb(orderId).transact([
-      sql`SELECT id FROM productsorder WHERE id IN ${idListOf(ids)} FOR UPDATE`,
-      sql`WITH ${legacySubmissionCtes(
-        order,
-        terms,
-        "accepted",
-        sql`${noOwningSubmission(ids)} AND ${noStandingReconciliation(ids)}`
-      )} SELECT count(*)::int AS n FROM ins`,
-    ]);
-  } catch (error) {
-    if (isOneHolderViolation(error)) return LINE_HELD;
-    throw error;
-  }
-  return null;
-}
-
-/**
- * The accepted submission a row of `orderId` belongs to, recording a legacy
- * one if none does. A row of any other order is `no-such-line` (F1 §10): the
- * caller's credential is for the order, and the row id is only a filter.
+ * The accepted submission a row of `orderId` belongs to. A row of any other
+ * order is `no-such-line` (F1 §10): the caller's credential is for the order,
+ * and the row id is only a filter.
+ *
+ * F4-4a §5 [F4] / S1: a legacy submission is recorded ONLY with its parcel,
+ * by `recordLegacyParcel` from an operator's decision. A row with no
+ * submission is recorded here only when it travels in a decided legacy parcel
+ * (the decision is replayed, idempotently); otherwise it is refused
+ * `no-parcel-decision` — after cutover no legacy submission exists without its
+ * parcel, and none is ever inferred from the order.
  */
 export async function submissionForRow(orderId: VerifiedOrderId, productsorderId: number): Promise<SubmissionLookup> {
   const [owned] = await db
@@ -97,44 +79,25 @@ export async function submissionForRow(orderId: VerifiedOrderId, productsorderId
   if (!owned) return { ok: false, held: "no-such-line" };
   const existing = await submissionOfRow(productsorderId);
   if (existing) return { ok: true, submissionId: existing };
-  return recordLegacySubmissionFor(orderId, productsorderId);
-}
 
-async function recordLegacySubmissionFor(orderId: VerifiedOrderId, productsorderId: number): Promise<SubmissionLookup> {
+  // The row's own facts first: a row that is no return, or is settled, or
+  // that the reconciliation found paid / left for a human, is never put in a
+  // submission — whatever parcel it travels in.
   const [row] = await db
     .select()
     .from(productsOrder)
     .where(and(eq(productsOrder.id, productsorderId), eq(productsOrder.orderId, orderId)));
-  if (!row) return { ok: false, held: "no-such-line" };
-  if (row.confirmed !== true || !row.return_id || !row.return_line_item_id) {
-    return { ok: false, held: "not-confirmed" };
-  }
+  if (row.confirmed !== true || !row.return_id || !row.return_line_item_id) return { ok: false, held: "not-confirmed" };
   if (row.refunded) return { ok: false, held: "already-refunded" };
-  const [order] = await db.select().from(orders).where(eq(orders.id, orderId));
-  if (!order) return { ok: false, held: "no-order" };
-
-  const all = await db.select().from(productsOrder).where(eq(productsOrder.orderId, order.id));
-  // The parcel: this row's Shopify return, unsettled, not yet in a submission.
-  const candidates = all.filter(
-    (r) => r.confirmed === true && r.return_id === row.return_id && !r.refunded && r.action && r.return_line_item_id
-  );
-  // S3: a row the reconciliation found paid, or left for a human, is never
-  // put in a submission that would pay it.
-  const reconciled = await standingReconciliations(candidates.map((r) => r.id));
+  const reconciled = await standingReconciliations([row.id]);
   if (reconciled.has(row.id)) return { ok: false, held: `reconciliation-${reconciled.get(row.id)!.state}` };
-  const basket: typeof candidates = [];
-  for (const r of candidates) {
-    if (!reconciled.has(r.id) && !(await submissionOfRow(r.id))) basket.push(r);
-  }
-  if (!basket.some((r) => r.id === row.id)) return { ok: false, held: "not-in-basket" };
 
-  const built = await legacyTerms(order, basket, all, appDeps);
-  if (!built.ok) return built;
-  const refused = await insertAccepted(orderId, order, built.terms);
-  if (refused) return { ok: false, held: refused };
-
-  const recorded = await submissionOfRow(productsorderId);
-  return recorded ? { ok: true, submissionId: recorded } : { ok: false, held: "legacy-not-recorded" };
+  const parcel = await liveParcelOfRow(productsorderId);
+  if (!parcel?.decisionId) return { ok: false, held: "no-parcel-decision" };
+  const recorded = await recordLegacyParcel(orderId, parcel.decisionId);
+  if (!recorded.ok) return recorded;
+  const found = await submissionOfRow(productsorderId);
+  return found ? { ok: true, submissionId: found } : { ok: false, held: "legacy-not-recorded" };
 }
 
 /** One line Santi approved, with the amount HE stated (never computed). */
@@ -202,6 +165,20 @@ export async function recordApprovedLegacySubmission(cap: WriteCapability, appro
   const built = await approvedTerms(rows, approvals);
   if (!built.ok) return built;
 
+  // F4-4a [F4]: the approved lines travel in ONE decided parcel; the new
+  // submission is linked to it (and gets its shipment) in the same statement.
+  const parcels = new Set<string>();
+  for (const id of ids) {
+    const parcel = await liveParcelOfRow(id);
+    if (!parcel) return { ok: false, held: `no-parcel-decision:${id}` };
+    parcels.add(parcel.registrationId);
+  }
+  if (parcels.size !== 1) return { ok: false, held: "approved-lines-span-parcels" };
+  const registrationId = Array.from(parcels)[0];
+  const approvedBy = approvals[0].approvedBy;
+  const decisionId = randomUUID();
+  const returnId = String(rows[0].return_id);
+
   const submissionId = randomUUID();
   const records = approvals.map((a) => ({
     productsorder_id: a.productsorderId,
@@ -221,13 +198,49 @@ export async function recordApprovedLegacySubmission(cap: WriteCapability, appro
   try {
     await writeDb(cap).transact([
       sql`SELECT id FROM productsorder WHERE id IN ${idListOf(ids)} FOR UPDATE`,
+      sql`SELECT id FROM parcel_registrations WHERE id = ${registrationId} AND state = 'live' FOR UPDATE`,
+      // The approval IS the human decision that links this submission to the parcel.
+      sql`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
+          VALUES (${decisionId}, ${order.id},
+                  ${JSON.stringify({ kind: "approval", registrationId, rows: ids, returns: [returnId] })}::jsonb,
+                  ${approvedBy}, ${JSON.stringify({ approvals: records })}::jsonb)`,
       sql`WITH ${legacySubmissionCtes(
         order,
         built.terms,
         "accepted",
-        sql`${noOwningSubmission(ids)} AND ${stillHeld}`,
+        sql`${noOwningSubmission(ids)} AND ${stillHeld} AND ${noLineDisposition(ids)}`,
         submissionId
       )},
+        link AS (
+          INSERT INTO registration_links (registration_id, submission_id, order_id, shopify_return_id, decided_by, decision_id)
+          SELECT ${registrationId}::uuid, ins.id, ${order.id}, ${returnId}, ${approvedBy}, ${decisionId}::uuid FROM ins
+          RETURNING 1
+        ),
+        sh AS (
+          INSERT INTO return_shipments (submission_id, order_id, method, registration_id)
+          SELECT ins.id, ${order.id},
+                 -- How the parcel travels: the legacy decision's method; a
+                 -- lifecycle parcel's one lifecycle shipment's.
+                 (SELECT CASE WHEN r.origin = 'legacy' THEN d.payload ->> 'method'
+                              ELSE (SELECT o.method FROM return_shipments o
+                                     JOIN registration_links k ON k.registration_id = o.registration_id
+                                      AND k.submission_id = o.submission_id AND k.decided_by = 'lifecycle'
+                                    WHERE o.registration_id = r.id) END
+                    FROM parcel_registrations r LEFT JOIN parcel_decisions d ON d.id = r.decision_id
+                   WHERE r.id = ${registrationId}::uuid),
+                 ${registrationId}::uuid
+            FROM ins
+          RETURNING 1
+        ),
+        -- The approved submission becomes the rows' owner in the parcel (R3-7:
+        -- a row no submission owned until now; never re-owned).
+        own AS (
+          UPDATE parcel_lines pl SET submission_id = ins.id
+            FROM ins
+           WHERE pl.registration_id = ${registrationId}::uuid AND pl.registration_state = 'live'
+             AND pl.productsorder_id IN ${idListOf(ids)} AND pl.submission_id IS NULL
+          RETURNING 1
+        ),
         approvals AS (
           INSERT INTO settlement_approvals (productsorder_id, submission_id, basis, amount_cents, cap_cents, approved_by)
           SELECT a.productsorder_id, ins.id, a.basis, a.amount_cents, a.cap_cents, a.approved_by

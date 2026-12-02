@@ -31,7 +31,7 @@ async function edit(rowId: number): Promise<boolean> {
  * or free submit leaves before the lifecycle creates the Shopify return.
  */
 async function beforeShopify(state: "processing" | "failed" | "superseded" | "abandoned") {
-  const seeded = await seedSubmission(env.pg, { lines: [line(1, { returnLineItemId: null, fulfillmentLineItemId: null })] });
+  const seeded = await seedSubmission(env.pg, { lines: [line(1, { returnLineItemId: null, fulfillmentLineItemId: null })], parcel: false });
   await q(
     `UPDATE productsorder SET confirmed = false, return_id = NULL, return_line_item_id = NULL, reason = NULL WHERE id = 1`
   );

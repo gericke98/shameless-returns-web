@@ -1,18 +1,19 @@
 import { NextResponse } from "next/server";
-import { getAmphoraReturns } from "@/lib/server/amphora";
-import {
-  getOrdersWithUnsettledReturns,
-  getReturnStatusesByIds,
-  getVariantSkusByIds,
-} from "@/db/queries";
-import { matchConflictAlert, matchReturnsToOrderIds } from "@/lib/amphoraReturnMatch";
+import { type AmphoraReturn } from "@/lib/server/amphora";
+import { getOrdersWithUnsettledReturns, getReturnStatusesByIds } from "@/db/queries";
 import { decideAutoApprove, type GateLine } from "@/lib/autoApproveGate";
+import {
+  amphoraReturnsByIds,
+  openInvestigation,
+  receiptCoverage,
+  recordReceivedCount,
+  registrationsByIds,
+} from "@/lib/parcels/receipt";
 import { submissionForRow } from "@/lib/settlement/legacy";
 import { systemTarget } from "@/lib/server/identity";
 import { submissionOfRow } from "@/lib/settlement/ledger";
 import { settleSubmission } from "@/lib/settlement/settle";
 import { alertOps } from "@/lib/server/opsAlert";
-import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { describeError } from "@/lib/describeError";
 
@@ -70,27 +71,34 @@ export async function GET(req: Request) {
   const cap = intEnv("AUTO_APPROVE_MAX_PER_RUN", 25);
   const graceDays = intEnv("AUTO_APPROVE_GRACE_DAYS", 2);
 
-  let returns;
+  const orders = await getOrdersWithUnsettledReturns();
+  const pendingOf = (o: any) => o.products.filter((p: any) => p.confirmed === true && !p.refunded);
+  const pendingIds = orders.flatMap((o: any) => pendingOf(o).map((p: any) => Number(p.id)));
+
+  // F4-4a: the goods are decided per PARCEL. Each pending row's live parcel,
+  // and each parcel's OWN Amphora record read by its stored id — never a
+  // record found by order (a record no registration stores is no evidence).
+  const parcelOf = new Map((await receiptCoverage(pendingIds)).map((c) => [c.productsorderId, c.registrationId]));
+  const parcels = await registrationsByIds(
+    Array.from(new Set(Array.from(parcelOf.values()).filter((r): r is string => r !== null)))
+  );
+  let amphoraById: Map<string, AmphoraReturn>;
   try {
-    returns = await getAmphoraReturns();
+    amphoraById = await amphoraReturnsByIds(parcels.map((p) => p.amphoraReturnId).filter((id): id is string => !!id));
   } catch (error: any) {
-    console.error("[auto-approve] could not list returns:", describeError(error));
+    console.error("[auto-approve] could not read Amphora returns:", describeError(error));
     return NextResponse.json({ error: "Amphora unreachable" }, { status: 502 });
   }
-
-  // A conflicted Amphora record is refused by the matcher, so its order finds no
-  // record here and is held. The alert is queued; /api/cron/ops-alerts delivers it.
-  const { matches, conflicts } = matchReturnsToOrderIds(returns);
-  const amphoraByOrderId = new Map(matches.map((m) => [m.orderId, m.ret]));
-  const orders = await getOrdersWithUnsettledReturns();
-  // Report what is ours: any conflict involving a record we created, and one
-  // among Amphora's own records only when this run would otherwise settle it.
-  const owedIds = new Set(orders.map((o: any) => String(o.id)));
-  const { failed: alertsNotQueued } = await enqueueOpsAlerts(
-    conflicts
-      .filter((c) => c.createdByUs || (c.orderId !== null && owedIds.has(c.orderId)))
-      .map(matchConflictAlert)
-  );
+  // The observer write (armed runs only: a dry run writes nothing): each
+  // parcel's status, and its supply when the count is finished.
+  if (!dry) {
+    for (const parcel of parcels) {
+      const ret = parcel.amphoraReturnId ? amphoraById.get(parcel.amphoraReturnId) : undefined;
+      if (ret) await recordReceivedCount(systemTarget("auto-approve"), parcel.id, ret);
+    }
+  }
+  const coverage = new Map((await receiptCoverage(pendingIds)).map((c) => [c.productsorderId, c]));
+  const parcelById = new Map(parcels.map((p) => [p.id, p]));
 
   // One batched Shopify read for the whole run, not one per order.
   const allReturnIds = orders.flatMap((o: any) =>
@@ -103,24 +111,6 @@ export async function GET(req: Request) {
     // Without this we cannot tell paid from unpaid, and the whole point of the
     // job is not paying twice. Refuse the run.
     console.error("[auto-approve] could not read Shopify return statuses:", describeError(error));
-    return NextResponse.json({ error: "Shopify unreachable" }, { status: 502 });
-  }
-
-  // Likewise ONE read for every confirmed line in the sweep. This used to sit
-  // inside the loop — one Shopify round trip per scanned order, which on the
-  // current backlog is on its own most of a minute before a single euro moves.
-  // Settled lines too: the receipt pool nets out what they already used, so
-  // their SKU is needed as much as a pending line's.
-  const allVariantIds = orders.flatMap((o: any) =>
-    o.products.map((p: any) => String(p.variant_id))
-  );
-  let skusById: Record<string, string>;
-  try {
-    skusById = await getVariantSkusByIds(allVariantIds);
-  } catch (error: any) {
-    // An unresolved SKU is never eligible, so a failure here would hold every
-    // order for a reason that says nothing. Refuse the run instead.
-    console.error("[auto-approve] could not read variant SKUs:", describeError(error));
     return NextResponse.json({ error: "Shopify unreachable" }, { status: 502 });
   }
 
@@ -150,28 +140,48 @@ export async function GET(req: Request) {
     const label = order.orderNumber ?? String(order.id);
 
     try {
-      const lines: GateLine[] = order.products.map((p: any) => ({
-        id: String(p.id),
-        variant_id: String(p.variant_id),
-        quantity: Number(p.quantity),
-        return_id: p.return_id ?? null,
-        refunded: p.refunded ?? false,
-        confirmed: p.confirmed ?? false,
-        sku: skusById[String(p.variant_id)] ?? null,
-      }));
-
-      const verdict = decideAutoApprove({
-        lines,
-        amphora: (amphoraByOrderId.get(String(order.id)) as any) ?? null,
-        shopifyReturnStatus,
-        now: new Date(),
-        graceDays,
-      });
-
-      if (!verdict.settle) {
-        held.push({ order: label, reason: verdict.reason });
-        continue;
+      // One verdict per parcel: its pending rows, its own Amphora record.
+      const byParcel = new Map<string | null, GateLine[]>();
+      for (const p of pendingOf(order)) {
+        const c = coverage.get(Number(p.id));
+        const key = c?.registrationId ?? null;
+        byParcel.set(key, [
+          ...(byParcel.get(key) ?? []),
+          {
+            id: String(p.id),
+            return_id: p.return_id ?? null,
+            refunded: p.refunded ?? false,
+            confirmed: p.confirmed ?? false,
+            receipt: c && c.registrationId ? c.outcome : null,
+          },
+        ]);
       }
+      const eligible: GateLine[] = [];
+      for (const [registrationId, lines] of Array.from(byParcel)) {
+        const parcel = registrationId ? parcelById.get(registrationId) : undefined;
+        const verdict = decideAutoApprove({
+          lines,
+          amphora: (parcel?.amphoraReturnId ? (amphoraById.get(parcel.amphoraReturnId) as any) : null) ?? null,
+          shopifyReturnStatus,
+          now: new Date(),
+          graceDays,
+        });
+        if (!verdict.settle) {
+          held.push({ order: label, reason: verdict.reason });
+          // A hold a person must resolve is recorded, never silent (R3-6);
+          // armed runs only — a dry run writes nothing.
+          if (verdict.investigate && !dry) {
+            await openInvestigation(
+              systemTarget("auto-approve"),
+              { orderId: String(order.id), registrationId, submissionId: null },
+              verdict.investigate,
+              verdict.reason
+            );
+          }
+        } else eligible.push(...verdict.lines);
+      }
+      if (eligible.length === 0) continue;
+      const verdict = { lines: eligible };
 
       // Group the eligible lines by the agreement they belong to: settlement
       // executes a SUBMISSION, never a row. Rows confirmed before submissions
@@ -278,8 +288,6 @@ export async function GET(req: Request) {
     capped,
     budgetExhausted,
     dry,
-    conflicts: conflicts.length,
-    alertsNotQueued,
   });
 }
 

@@ -1,0 +1,433 @@
+import "server-only";
+// F4-4a §4 / R3-1 / R3-6: the receipt decision, per PARCEL (registration) and
+// SKU, in aggregate — never per order, never by line order.
+//
+//   supply   = the registration's stored `received_items[sku]` (written only by
+//              `recordReceivedCount`, from a by-id Amphora read whose count is
+//              finished) − Σ units already reserved on (registration, sku);
+//   demand   = Σ quantity of the registration's parcel lines of that SKU with
+//              no reservation yet;
+//   covered  ⇔ supply ≥ demand — then EVERY unreserved line of that SKU is
+//              covered; otherwise every one of them is short. No ordering
+//              decides who is paid: a short SKU is split only by a human
+//              (`registration-ops allocate`, an `allocation` reservation).
+//
+// A line that already holds a reservation is covered (a money-only obligation
+// reuses it, R3-1). The SQL below is the ONE definition: the admission CAS
+// (lib/settlement/ledger.ts insertAdmission) refuses on it under the
+// registration lock, and the gate/sweep read it for their typed outcomes.
+import { sql, type SQL } from "drizzle-orm";
+import { readQuery, writeDb } from "@/db/drizzle";
+import { getAmphoraReturnsByIds, type AmphoraReturn } from "@/lib/server/amphora";
+import type { SystemTarget, WriteCapability } from "@/lib/server/identity";
+import { WAREHOUSE_STATUSES, parseAmphoraStamp } from "@/lib/autoApproveGate";
+import { registrationLocks } from "./locks";
+
+const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
+
+/**
+ * Every outcome a line's receipt can have (§4, exhaustive). `covered` settles;
+ * `short` is a shortfall case; every other one is an investigation (R3-6).
+ */
+export type ReceiptOutcome =
+  | "covered"
+  | "short"
+  | "not_counted"
+  | "not_in_warehouse"
+  | "awaiting_registration"
+  | "no_registration_record";
+
+export const RECEIPT_OUTCOMES: readonly ReceiptOutcome[] = [
+  "covered",
+  "short",
+  "not_counted",
+  "not_in_warehouse",
+  "awaiting_registration",
+  "no_registration_record",
+];
+
+/**
+ * Per productsorder row in `pos`: its live parcel (if any), its SKU and its
+ * outcome. One row per requested id.
+ */
+export function coverageSql(pos: readonly number[]): SQL {
+  const ids = sql`${`{${pos.map((p) => Number(p)).join(",")}}`}::int[]`;
+  const warehouse = sql.raw(
+    `ARRAY[${Array.from(WAREHOUSE_STATUSES).map((s) => `'${s}'`).join(", ")}]::text[]`
+  );
+  return sql`
+    SELECT w.po AS productsorder_id, l.registration_id, l.sku, l.quantity,
+           COALESCE((r.received_items ->> l.sku)::int, 0) AS received,
+           CASE
+             WHEN rv.productsorder_id IS NOT NULL THEN 'covered'
+             WHEN l.registration_id IS NULL THEN 'no_registration_record'
+             WHEN r.received_items IS NULL AND r.amphora_return_id IS NULL
+                  AND r.awaiting_registration_since IS NOT NULL THEN 'awaiting_registration'
+             WHEN r.received_items IS NULL AND r.amphora_return_id IS NULL THEN 'no_registration_record'
+             WHEN r.received_items IS NULL AND r.status IS NOT NULL
+                  AND NOT (upper(r.status) = ANY (${warehouse})) THEN 'not_in_warehouse'
+             WHEN r.received_items IS NULL THEN 'not_counted'
+             WHEN COALESCE((r.received_items ->> l.sku)::int, 0)
+                  - (SELECT COALESCE(sum(x.units), 0) FROM receipt_reservations x
+                      WHERE x.registration_id = l.registration_id AND x.sku = l.sku)
+                  >= (SELECT COALESCE(sum(d.quantity), 0) FROM parcel_lines d
+                       WHERE d.registration_id = l.registration_id AND d.sku = l.sku
+                         AND d.registration_state = 'live'
+                         AND NOT EXISTS (SELECT 1 FROM receipt_reservations y
+                                          WHERE y.productsorder_id = d.productsorder_id))
+               THEN 'covered'
+             ELSE 'short'
+           END AS outcome
+      FROM unnest(${ids}) AS w(po)
+      LEFT JOIN receipt_reservations rv ON rv.productsorder_id = w.po
+      LEFT JOIN parcel_lines l ON l.productsorder_id = w.po AND l.registration_state = 'live'
+      LEFT JOIN parcel_registrations r ON r.id = l.registration_id AND r.order_id = l.order_id`;
+}
+
+export type LineCoverage = {
+  productsorderId: number;
+  registrationId: string | null;
+  sku: string | null;
+  quantity: number | null;
+  received: number;
+  outcome: ReceiptOutcome;
+};
+
+/** The coverage of `pos` as of now (a read: the admission CAS re-decides under the lock). */
+export async function receiptCoverage(pos: readonly number[]): Promise<LineCoverage[]> {
+  if (pos.length === 0) return [];
+  return rowsOf(await readQuery(coverageSql(pos))).map((r) => ({
+    productsorderId: Number(r.productsorder_id),
+    registrationId: r.registration_id ? String(r.registration_id) : null,
+    sku: r.sku ?? null,
+    quantity: r.quantity === null || r.quantity === undefined ? null : Number(r.quantity),
+    received: Number(r.received ?? 0),
+    outcome: r.outcome as ReceiptOutcome,
+  }));
+}
+
+/** The reservation a row holds (its received units, taken once), or null. */
+export async function reservationOf(productsorderId: number): Promise<{ registrationId: string; units: number; source: string } | null> {
+  const [row] = rowsOf(
+    await readQuery(sql`SELECT registration_id, units, source FROM receipt_reservations WHERE productsorder_id = ${productsorderId}`)
+  );
+  return row ? { registrationId: String(row.registration_id), units: Number(row.units), source: String(row.source) } : null;
+}
+
+/**
+ * The receipt-only admission refusal, named by its first uncovered line —
+ * `receipt:<outcome>:<registration>:<sku>:<row>`. Null when all are covered.
+ */
+export function receiptRefusal(coverage: readonly LineCoverage[]): string | null {
+  const blocked = coverage.find((c) => c.outcome !== "covered");
+  if (!blocked) return null;
+  return `receipt:${blocked.outcome}:${blocked.registrationId ?? "-"}:${blocked.sku ?? "-"}:${blocked.productsorderId}`;
+}
+
+/** What one by-id Amphora read says about a registration's count. */
+/** Amphora sends counts as strings — `"0"` is truthy, so never test one for
+ *  truthiness. NaN for anything unparseable, AND for a missing or blank value:
+ *  `Number("")` is 0, and an absent count is not evidence that nothing came. */
+export function amphoraCount(value: unknown): number {
+  const text = String(value ?? "").trim();
+  return text === "" ? NaN : Number(text);
+}
+
+export type CountObservation =
+  | { kind: "counted"; items: Record<string, number> }
+  | { kind: "not_in_warehouse"; status: string }
+  | { kind: "not_counted" }
+  | { kind: "unreadable_count"; reason: string };
+
+/**
+ * Pure: the count an Amphora record carries, or why it carries none. Only a
+ * record in a warehouse status whose count is FINISHED (`time_processed`) is a
+ * count; every SKU's received units must parse, or the whole count is
+ * unreadable (never a partial supply).
+ */
+export function observeCount(ret: Pick<AmphoraReturn, "internal_status" | "time_processed" | "items">): CountObservation {
+  const status = String(ret.internal_status ?? "").trim().toUpperCase();
+  if (!WAREHOUSE_STATUSES.has(status)) return { kind: "not_in_warehouse", status: status || "(empty)" };
+  if (parseAmphoraStamp(ret.time_processed) == null) return { kind: "not_counted" };
+  const items: Record<string, number> = {};
+  for (const item of ret.items ?? []) {
+    const sku = String(item.sku ?? "").trim();
+    if (!sku) return { kind: "unreadable_count", reason: "an item with no SKU" };
+    const units = amphoraCount(item.quantity_received);
+    if (!Number.isInteger(units) || units < 0) return { kind: "unreadable_count", reason: `unreadable count for ${sku}` };
+    items[sku] = (items[sku] ?? 0) + units;
+  }
+  return { kind: "counted", items };
+}
+
+/**
+ * The observer write (§4, R3-5): store a registration's Amphora status and,
+ * when the read is a finished count, its supply. Under the observer locks
+ * (member submissions, their shipments, the registration — lib/parcels/locks.ts),
+ * and only for the record the registration STORES (by id: never a record found
+ * by order). Returns what the read said.
+ */
+export async function recordReceivedCount(
+  cap: SystemTarget | WriteCapability,
+  registrationId: string,
+  ret: AmphoraReturn
+): Promise<CountObservation & { recorded: boolean }> {
+  const observation = observeCount(ret);
+  const items = observation.kind === "counted" ? JSON.stringify(observation.items) : null;
+  const status = String(ret.internal_status ?? "").trim().toUpperCase() || null;
+  const results = await writeDb(cap as any).transact([
+    ...registrationLocks(registrationId),
+    sql`
+      UPDATE parcel_registrations
+         SET status = ${status},
+             received_items = COALESCE(${items}::jsonb, received_items),
+             received_observed_at = CASE WHEN ${items}::jsonb IS NULL THEN received_observed_at ELSE now() END
+       WHERE id = ${registrationId} AND amphora_return_id = ${String(ret.id)}
+      RETURNING id`,
+  ]);
+  return { ...observation, recorded: (results[results.length - 1] ?? []).length === 1 };
+}
+
+// ── investigations (R3-6) ────────────────────────────────────────────────────
+
+export type InvestigationCause =
+  | "unreadable_count"
+  | "closed_in_shopify_with_payable_lines"
+  | "non_open_shopify_return"
+  | "no_registration_record"
+  | "not_counted"
+  | "not_in_warehouse"
+  | "awaiting_registration"
+  | "unreadable_shopify_read"
+  | "missing_return_identity"
+  | "admission_refused";
+
+/** Alerted at once; the rest (waiting on the warehouse) at 14 days, escalated at 21. */
+export const IMMEDIATE_CAUSES = new Set<InvestigationCause>([
+  "unreadable_count",
+  "closed_in_shopify_with_payable_lines",
+  "non_open_shopify_return",
+  "no_registration_record",
+  "unreadable_shopify_read",
+  "missing_return_identity",
+  "admission_refused",
+]);
+export const WAIT_ALERT_DAYS = 14;
+export const WAIT_ESCALATE_DAYS = 21;
+
+export type InvestigationSubject = { orderId: string; registrationId: string | null; submissionId: string | null };
+
+export const subjectKey = (s: InvestigationSubject): string =>
+  s.registrationId
+    ? s.submissionId
+      ? `reg:${s.registrationId}:sub:${s.submissionId}`
+      : `reg:${s.registrationId}`
+    : `sub:${s.submissionId}`;
+
+/**
+ * Open (or keep open) an investigation. `blocked_since` is set once, on the
+ * first observation of this cause for this subject, and never moved (the
+ * table's trigger refuses it): a re-observation only refreshes `detail`.
+ */
+export async function openInvestigation(
+  job: SystemTarget,
+  subject: InvestigationSubject,
+  cause: InvestigationCause,
+  detail: string,
+  blockedSince: Date | null = null
+): Promise<string> {
+  const rows = rowsOf(
+    await writeDb(job).execute(sql`
+      INSERT INTO parcel_investigations (subject_key, registration_id, submission_id, order_id, cause, detail, blocked_since)
+      VALUES (${subjectKey(subject)}, ${subject.registrationId}, ${subject.submissionId}, ${subject.orderId},
+              ${cause}, ${detail}, COALESCE(${blockedSince ? blockedSince.toISOString() : null}::timestamptz, now()))
+      ON CONFLICT (subject_key, cause) WHERE resolved_at IS NULL
+        DO UPDATE SET detail = excluded.detail
+      RETURNING id`)
+  );
+  return String(rows[0].id);
+}
+
+/**
+ * Close every open investigation of a subject whose lines are all reserved
+ * (settled or admitted): resolution `settled`. Nothing else closes one
+ * automatically — a timeout never substitutes for receipt evidence.
+ */
+export async function resolveSettledInvestigations(job: SystemTarget): Promise<number> {
+  const rows = rowsOf(
+    await writeDb(job).execute(sql`
+      UPDATE parcel_investigations i
+         SET resolved_at = now(), resolution = 'settled', resolved_by = 'receipt-sweep'
+       WHERE i.resolved_at IS NULL
+         AND i.registration_id IS NOT NULL
+         AND NOT EXISTS (
+               SELECT 1 FROM parcel_lines l
+                WHERE l.registration_id = i.registration_id
+                  AND l.registration_state = 'live'
+                  AND (i.submission_id IS NULL OR l.submission_id = i.submission_id)
+                  AND NOT EXISTS (SELECT 1 FROM receipt_reservations r WHERE r.productsorder_id = l.productsorder_id))
+      RETURNING i.id`)
+  );
+  return rows.length;
+}
+
+// ── reads the gate and the sweep share ───────────────────────────────────────
+
+export type ParcelRef = { id: string; orderId: string; amphoraReturnId: string | null; state: string };
+
+export async function registrationsByIds(ids: readonly string[]): Promise<ParcelRef[]> {
+  if (ids.length === 0) return [];
+  const list = sql`${`{${ids.join(",")}}`}::uuid[]`;
+  return rowsOf(
+    await readQuery(sql`SELECT id, order_id, amphora_return_id, state FROM parcel_registrations WHERE id = ANY (${list}) ORDER BY id`)
+  ).map((r) => ({
+    id: String(r.id),
+    orderId: String(r.order_id),
+    amphoraReturnId: r.amphora_return_id ? String(r.amphora_return_id) : null,
+    state: String(r.state),
+  }));
+}
+
+/** Amphora records by their ids, 50 per call (the API's limit). Absent = not returned (e.g. cancelled). */
+export async function amphoraReturnsByIds(ids: readonly string[]): Promise<Map<string, AmphoraReturn>> {
+  const unique = Array.from(new Set(ids));
+  const out = new Map<string, AmphoraReturn>();
+  for (let i = 0; i < unique.length; i += 50) {
+    for (const r of await getAmphoraReturnsByIds(unique.slice(i, i + 50))) out.set(String(r.id), r);
+  }
+  return out;
+}
+
+/** One SKU of one parcel: what was counted, reserved, still owed, and in total declared. */
+export type SkuBalance = { sku: string; received: number; reserved: number; unreserved: number; declared: number };
+
+/** Per SKU of a live registration's lines (the aggregate §4 decides on). */
+export async function skuBalances(registrationId: string): Promise<SkuBalance[]> {
+  return rowsOf(
+    await readQuery(sql`
+      SELECT l.sku,
+             COALESCE((r.received_items ->> l.sku)::int, 0) AS received,
+             (SELECT COALESCE(sum(x.units), 0) FROM receipt_reservations x
+               WHERE x.registration_id = r.id AND x.sku = l.sku)::int AS reserved,
+             COALESCE(sum(l.quantity) FILTER (WHERE NOT EXISTS (
+               SELECT 1 FROM receipt_reservations y WHERE y.productsorder_id = l.productsorder_id)), 0)::int AS unreserved,
+             sum(l.quantity)::int AS declared
+        FROM parcel_lines l JOIN parcel_registrations r ON r.id = l.registration_id
+       WHERE l.registration_id = ${registrationId} AND l.registration_state = 'live'
+       GROUP BY l.sku, r.id, r.received_items
+       ORDER BY l.sku`)
+  ).map((r) => ({
+    sku: String(r.sku),
+    received: Number(r.received),
+    reserved: Number(r.reserved),
+    unreserved: Number(r.unreserved),
+    declared: Number(r.declared),
+  }));
+}
+
+/** The live registrations the sweep looks at: any with an unreserved line, plus `extra`. */
+export async function registrationsToObserve(extra: readonly string[]): Promise<string[]> {
+  const list = sql`${`{${extra.join(",")}}`}::uuid[]`;
+  return rowsOf(
+    await readQuery(sql`
+      SELECT r.id FROM parcel_registrations r
+       WHERE r.state = 'live'
+         AND (r.id = ANY (${list})
+              OR EXISTS (SELECT 1 FROM parcel_lines l
+                          WHERE l.registration_id = r.id AND l.registration_state = 'live'
+                            AND NOT EXISTS (SELECT 1 FROM receipt_reservations x WHERE x.productsorder_id = l.productsorder_id)))
+       ORDER BY r.id`)
+  ).map((r) => String(r.id));
+}
+
+/** A parcel's unreserved lines with their owner and Shopify return (for the Shopify half of the sweep). */
+export async function unreservedLines(
+  registrationId: string
+): Promise<Array<{ productsorderId: number; submissionId: string | null; returnId: string | null; sku: string }>> {
+  return rowsOf(
+    await readQuery(sql`
+      SELECT l.productsorder_id, l.submission_id, p.return_id, l.sku
+        FROM parcel_lines l JOIN productsorder p ON p.id = l.productsorder_id AND p.order_id = l.order_id
+       WHERE l.registration_id = ${registrationId} AND l.registration_state = 'live'
+         AND NOT EXISTS (SELECT 1 FROM receipt_reservations x WHERE x.productsorder_id = l.productsorder_id)
+       ORDER BY l.productsorder_id`)
+  ).map((r) => ({
+    productsorderId: Number(r.productsorder_id),
+    submissionId: r.submission_id ? String(r.submission_id) : null,
+    returnId: r.return_id ? String(r.return_id) : null,
+    sku: String(r.sku),
+  }));
+}
+
+export type InvestigationRow = {
+  id: string;
+  subjectKey: string;
+  registrationId: string | null;
+  submissionId: string | null;
+  orderId: string;
+  cause: InvestigationCause;
+  detail: string | null;
+  blockedSince: Date;
+  alertStage: number;
+  firstAlertAcceptedAt: Date | null;
+};
+
+export async function listOpenInvestigations(): Promise<InvestigationRow[]> {
+  return rowsOf(
+    await readQuery(sql`
+      SELECT id, subject_key, registration_id, submission_id, order_id, cause, detail, blocked_since,
+             alert_stage, first_alert_accepted_at
+        FROM parcel_investigations WHERE resolved_at IS NULL ORDER BY blocked_since, id`)
+  ).map((r) => ({
+    id: String(r.id),
+    subjectKey: String(r.subject_key),
+    registrationId: r.registration_id ? String(r.registration_id) : null,
+    submissionId: r.submission_id ? String(r.submission_id) : null,
+    orderId: String(r.order_id),
+    cause: r.cause as InvestigationCause,
+    detail: r.detail ?? null,
+    blockedSince: new Date(r.blocked_since),
+    alertStage: Number(r.alert_stage),
+    firstAlertAcceptedAt: r.first_alert_accepted_at ? new Date(r.first_alert_accepted_at) : null,
+  }));
+}
+
+export const investigationAlertKey = (row: Pick<InvestigationRow, "id">, stage: 1 | 2) => `investigation:${row.id}:stage${stage}`;
+
+/** Advance open investigations whose current-stage alert Postmark ACCEPTED (the outbox's own accepted_at). */
+export async function advanceInvestigationStages(job: SystemTarget): Promise<void> {
+  await writeDb(job).execute(sql`
+    UPDATE parcel_investigations i
+       SET alert_stage = 1, first_alert_accepted_at = a.accepted_at
+      FROM ops_alerts a
+     WHERE a.dedupe_key = 'investigation:' || i.id || ':stage1' AND a.accepted_at IS NOT NULL
+       AND i.alert_stage = 0 AND i.resolved_at IS NULL`);
+  await writeDb(job).execute(sql`
+    UPDATE parcel_investigations i
+       SET alert_stage = 2
+      FROM ops_alerts a
+     WHERE a.dedupe_key = 'investigation:' || i.id || ':stage2' AND a.accepted_at IS NOT NULL
+       AND i.alert_stage = 1 AND i.resolved_at IS NULL`);
+}
+
+/**
+ * Which alert an open investigation is owed now. A cause a human must look at
+ * (IMMEDIATE_CAUSES) alerts at once and escalates 7 days after the first alert
+ * was accepted; a parcel waiting on the warehouse alerts 14 days after it was
+ * first blocked and escalates at 21 (R3-6: every clock runs from blocked_since).
+ */
+export function dueInvestigationStage(
+  row: Pick<InvestigationRow, "cause" | "alertStage" | "blockedSince" | "firstAlertAcceptedAt">,
+  now: Date
+): 1 | 2 | null {
+  const DAY = 86_400_000;
+  const age = now.getTime() - row.blockedSince.getTime();
+  if (IMMEDIATE_CAUSES.has(row.cause)) {
+    if (row.alertStage === 0) return 1;
+    if (row.alertStage === 1 && row.firstAlertAcceptedAt && now.getTime() - row.firstAlertAcceptedAt.getTime() >= 7 * DAY) return 2;
+    return null;
+  }
+  if (row.alertStage === 0 && age >= WAIT_ALERT_DAYS * DAY) return 1;
+  if (row.alertStage === 1 && age >= WAIT_ESCALATE_DAYS * DAY) return 2;
+  return null;
+}

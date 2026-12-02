@@ -134,6 +134,14 @@ export const noOwningSubmission = (ids: number[]) => sql`NOT EXISTS (
               AND ${ownsItsLines(sql`s`)}
               AND sl.return_line_item_id = p.return_line_item_id)`;
 
+/**
+ * F4-4a R3-3: no terminal human disposition (`line_dispositions`: not-a-return,
+ * paid-outside, no-payment-decided) covers any of these rows — such a row is
+ * inadmissible: no legacy submission is ever recorded for it.
+ */
+export const noLineDisposition = (ids: number[]) => sql`NOT EXISTS (
+           SELECT 1 FROM line_dispositions d WHERE d.productsorder_id IN ${idListOf(ids)})`;
+
 /** No standing reconciliation record (done or unresolved) covers any of these rows. */
 export const noStandingReconciliation = (ids: number[]) => sql`NOT EXISTS (
            SELECT 1 FROM settlement_operations o

@@ -48,6 +48,18 @@ BEGIN
   END IF;
 END $$;
 
+-- A guard inside a non-interactive transaction: raises (so the whole
+-- transaction rolls back) when a statement's own check fails. Its own SQLSTATE
+-- (RG001) and the caller's message, so the caller reads which guard refused
+-- from the code and the message it wrote itself — never by parsing text.
+CREATE OR REPLACE FUNCTION assert_true(ok boolean, message text) RETURNS boolean AS $$
+BEGIN
+  IF ok IS NOT TRUE THEN
+    RAISE EXCEPTION '%', message USING ERRCODE = 'RG001';
+  END IF;
+  RETURN true;
+END $$ LANGUAGE plpgsql;
+
 -- ── composite targets ─────────────────────────────────────────────────────
 CREATE UNIQUE INDEX IF NOT EXISTS "productsorder_id_order_uq" ON "productsorder" ("id", "order_id");
 
@@ -101,6 +113,9 @@ CREATE TABLE IF NOT EXISTS "parcel_registrations" (
     FOREIGN KEY ("superseded_by", "order_id") REFERENCES "parcel_registrations" ("id", "order_id")
 );
 CREATE INDEX IF NOT EXISTS "parcel_registrations_order_idx" ON "parcel_registrations" ("order_id");
+-- One decision records one parcel (recordLegacyParcel is idempotent on it).
+CREATE UNIQUE INDEX IF NOT EXISTS "parcel_registrations_decision_uq"
+  ON "parcel_registrations" ("decision_id") WHERE "decision_id" IS NOT NULL;
 
 -- ── which submissions travel in a parcel ──────────────────────────────────
 CREATE TABLE IF NOT EXISTS "registration_links" (

@@ -594,4 +594,3 @@ describe("(T9.7, F7) OUR refusal of a notify stops the run", () => {
     expect((await submission(sub.id)).state).toBe("accepted");
   });
 });
-

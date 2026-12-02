@@ -45,4 +45,3 @@ export type PaidOutcome =
   | { kind: "unknown-submission" };
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
-

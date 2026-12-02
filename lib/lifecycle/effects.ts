@@ -507,15 +507,27 @@ async function recordRefused(scope: LifecycleScope, row: EffectRow, reason: stri
 }
 
 /** dispatched → unknown, by whoever holds the row now (re-entry has no token of its own). */
-async function markUnknown(scope: LifecycleScope, row: Pick<EffectRow, "id" | "kind" | "command_key">, reason: string, evidence?: unknown) {
-  await changeWithAlert(
+/**
+ * This claimant's `dispatched → unknown`, with its alert. Fenced by the claim
+ * token: false when the claim no longer holds (an operator decided, or a later
+ * claim owns the row) — the caller then answers what is true now
+ * (`afterLostOutcome`), never a fabricated `unknown` (Codex T9 review #4).
+ */
+async function markUnknown(
+  scope: LifecycleScope,
+  row: Pick<EffectRow, "id" | "kind" | "command_key">,
+  token: string,
+  reason: string,
+  evidence?: unknown
+): Promise<boolean> {
+  return changeWithAlert(
     scope,
     sql`
       UPDATE shipment_effects
          SET state = 'unknown', last_error = ${reason},
              evidence = COALESCE(${evidence === undefined ? null : JSON.stringify(evidence)}::jsonb, evidence),
              outcome_at = now()
-       WHERE id = ${row.id} AND state = 'dispatched'
+       WHERE id = ${row.id} AND state = 'dispatched' AND claim_token = ${token}
       RETURNING id`,
     {
       dedupeKey: `effect-unknown:${row.id}`,
@@ -675,14 +687,22 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
       });
     case "ambiguous": {
       // A provider with a correlation key can tell us now (R3: Amphora).
+      // Every exit is this claim's own outcome write or, when that write
+      // loses (an operator acted meanwhile), `afterLostOutcome` — never an
+      // answer the database does not hold (T9.3 single exit; Codex T9 #4).
       if (spec.reconcile) {
         const found = await spec.reconcile({ ...row, state: "dispatched", claim_token: token, request });
-        if (found.kind === "confirmed" && (await recordConfirmed(spec, row.id, token, found, request))) {
-          return { status: "confirmed", externalId: found.externalId, evidence: found.evidence };
+        if (found.kind === "confirmed") {
+          if (await recordConfirmed(spec, row.id, token, found, request)) {
+            return { status: "confirmed", externalId: found.externalId, evidence: found.evidence };
+          }
+          return afterLostOutcome(spec, row.id);
         }
       }
-      await markUnknown(spec.scope, row, outcome.reason, outcome.evidence);
-      return { status: "unknown", effectId: row.id };
+      if (await markUnknown(spec.scope, row, token, outcome.reason, outcome.evidence)) {
+        return { status: "unknown", effectId: row.id };
+      }
+      return afterLostOutcome(spec, row.id);
     }
   }
 }
@@ -752,8 +772,11 @@ async function reenter<Req>(spec: EffectSpec<Req>, row: EffectRow): Promise<Effe
       return afterLostOutcome(spec, row.id);
     }
   }
-  await markUnknown(spec.scope, row, "dispatched by an earlier attempt with no recorded outcome; provider evidence does not show it");
-  return { status: "unknown", effectId: row.id };
+  const reason = "dispatched by an earlier attempt with no recorded outcome; provider evidence does not show it";
+  if (row.claim_token && (await markUnknown(spec.scope, row, row.claim_token, reason))) {
+    return { status: "unknown", effectId: row.id };
+  }
+  return afterLostOutcome(spec, row.id);
 }
 
 /**

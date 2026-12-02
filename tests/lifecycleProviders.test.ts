@@ -764,6 +764,47 @@ describe("amphora_create", () => {
     ]);
   });
 
+  it("Codex T9 #4: the reconcile confirmation loses to an operator's → reloaded and applied through finish, never a fabricated unknown", async () => {
+    await seed("AMPHORA");
+    await frozen();
+    const operator = systemTarget("resolve-effect");
+    const RET7 = { id: "RET 7", external_id: SUB, internal_status: "APROVED", carrier: "DHL", carrier_number: "JD1", carrier_url: "https://dhl/JD1" };
+    amphora.post.mockRejectedValueOnce(axiosError(504, {}));
+    // While this claimant reconciles, another invocation marks the effect
+    // unknown and an operator confirms it (Codex's scenario).
+    amphora.byName.mockImplementationOnce(async () => {
+      const [{ id }] = await q(`SELECT id FROM shipment_effects WHERE kind = 'amphora_create'`);
+      await q(`UPDATE shipment_effects SET state = 'unknown', last_error = 'other invocation', outcome_at = now() WHERE id = $1`, [id]);
+      expect(await resolveEffect(operator, id, { verb: "confirmed", externalId: "RET 7", by: "santi", evidence: "in Amphora" }, { write: true }))
+        .toMatchObject({ ok: true });
+      return [RET7];
+    });
+    amphora.byIds.mockResolvedValueOnce([RET7]);
+    expect(await run("amphora_create", "", amphoraCreateEffect(scope, SHIP))).toMatchObject({ status: "confirmed", externalId: "RET 7" });
+    expect(amphora.byIds).toHaveBeenCalledWith(["RET 7"]);
+    expect(await effect("amphora_create")).toMatchObject({ state: "resolved", resolution: "confirmed", external_id: "RET 7" });
+    expect((await effect("amphora_create")).applied_at).not.toBeNull();
+    expect((await q(`SELECT amphora_return_id FROM return_shipments WHERE id = $1`, [SHIP]))[0].amphora_return_id).toBe("RET 7");
+    expect((await q(`SELECT dedupe_key FROM ops_alerts`)).map((r: any) => r.dedupe_key)).not.toContainEqual(expect.stringMatching(/^effect-unknown:/));
+  });
+
+  it("the reconcile finds nothing and the unknown write loses to an operator's confirmation → applied, not unknown", async () => {
+    await seed("AMPHORA");
+    await frozen();
+    const operator = systemTarget("resolve-effect");
+    const RET8 = { id: "RET 8", external_id: SUB, internal_status: "APROVED" };
+    amphora.post.mockRejectedValueOnce(axiosError(504, {}));
+    amphora.byName.mockImplementationOnce(async () => {
+      const [{ id }] = await q(`SELECT id FROM shipment_effects WHERE kind = 'amphora_create'`);
+      await q(`UPDATE shipment_effects SET state = 'unknown', last_error = 'other invocation', outcome_at = now() WHERE id = $1`, [id]);
+      await resolveEffect(operator, id, { verb: "confirmed", externalId: "RET 8", by: "santi", evidence: "in Amphora" }, { write: true });
+      return [];
+    });
+    amphora.byIds.mockResolvedValueOnce([RET8]);
+    expect(await run("amphora_create", "", amphoraCreateEffect(scope, SHIP))).toMatchObject({ status: "confirmed", externalId: "RET 8" });
+    expect((await effect("amphora_create")).applied_at).not.toBeNull();
+  });
+
   it("no record with our external_id → unknown, never a second create", async () => {
     await seed("AMPHORA");
     await frozen();

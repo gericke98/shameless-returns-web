@@ -506,8 +506,30 @@ boundary scan via git), `8b14265`…`2e43c6d` (Codex code review, 4 findings, al
 not-configured commit with their alert in ONE statement; `applyResolutions` by effect identity before the plan walk;
 notify config declared once per template incl. app URL; Shopify reads: failed/incomplete → retryable, only an
 authoritative answer refuses). `getOrderTotal` now reads `orders/{id}.json` (404 → null) instead of
-`orders.json?query=id:` — **UNVERIFIED whether the old search ever returned the right order; it is live on main via
-submissionProposal/submissionConfirmation — read-only probe pending (needs prod Shopify creds; run by Santi).**
+`orders.json?query=id:` (an undocumented REST parameter). ~~UNVERIFIED~~ **Resolved 2026-12-01, no live bug:** main
+passes the fetched order's id to `returnCreate` and resolves fulfillment lines from it, so a wrong order would fail
+every return; returns succeed daily, so Shopify honours it. The by-id read removes the reliance at cutover.
 Suite 161 files / 1859 green, tsc 0, build "28 steps, 1 workflow". Open for Santi: `insertAlert` on the ops_alerts-only
 writer (takes an alert object, never SQL; type-tested) — revisit as a builder insert-select after P2 (drizzle 0.45).
-Next: T8 (@workflow/vitest body runs, pg16 claim-vs-tracking race, whole-branch Codex review).
+Next: T8 (@workflow/vitest body runs, pg16 claim-vs-tracking race, whole-branch Codex review). **Superseded: see T8 below.**
+
+### F4-1 T8 built + rebased onto P2 (2026-12-01, `feat/f4-1-lifecycle` @ `9bdfd5b`, local)
+T8 commits (pre-rebase `12c4b74`, `3d992f9`, `7f84edb`): 30 tests in three layers, each wiring test revert-proved
+(R1–R13): (1) the real `returnLifecycle` on `@workflow/vitest` 5.0.16 (devDependency) over PGlite: duplicate start,
+FatalError not retried, old generation cannot claim, SELF start-hook buffering + absolute deadlines incl. a restart past a
+deadline, every stop branch; (2) real PostgreSQL 16, two connections: reminder claim vs tracking writer in both lock
+orders, two generations, two same-generation senders → one dispatch; (3) T6 intent for CORREOS (pre-registration on/off),
+AMPHORA, SELF through the real submit handler and Stripe route, incl. redelivery and a crash between intent and start.
+No production defect found.
+**Rebased onto main @ `688bda8` (P2):** P2's PGlite 0.3.16 kept. Two files T6 deleted but P2 had edited were revived by
+the rebase and removed again (`0827b84`: lib/submissionConfirmation.ts, lib/server/amphoraReturn.ts; nothing imports
+them). The test driver now speaks neon 1.x (`sql.query`; a bare call throws) and F4's error logs go through
+describeError (`9bdfd5b`). Gates: tsc 0, eslint 0/0, single-fork 166 files / 1900 (one run had 2 transient
+`reconcileLedgerDb` failures that passed alone twice and in a full rerun), build "28 steps, 1 workflow".
+Whole-branch Codex review running on `9bdfd5b`.
+Open for Santi (from T8): our own refused `shopify_return` (agreed lines gone) stops the run with an alert but leaves the
+submission `processing`; only Shopify's rejection marks it `failed` (B11 vs T7 §1b; a test pins current behaviour).
+Left for the isolated-preview kill-and-resume E2E: the Vercel world (atomic start hook, queue delivery, token release),
+a real function kill + replay, multi-day sleep, Neon HTTP transactions under concurrency, real provider answers, the
+recovery cron (schedule, 80 s budget), real Stripe signatures. Untested: `WorkflowStartError` (unknown start outcome);
+the local world never produces it, and recovery's same-generation start would resolve it via HookConflictError.

@@ -122,3 +122,6 @@ the amphora-sync matcher (`lib/amphoraReturnMatch.ts:94`) flags external_id ≠ 
 refuses the order. After cutover every lifecycle Amphora return would get no status sync, be held by auto-approve and
 skipped by the shortfall sweep. Those callers (auto-approve, receiptShortfallSweep, watch-amphora-carriers) are
 per-ORDER and join by `SHP <id>`; moving them to stored ids is a per-submission rework. Decision pending (Santi).
+**Decided 2026-12-02 (Santi): H2 = readers go per submission.** amphora-sync, auto-approve and the shortfall sweep resolve
+each return by `return_shipments.amphora_return_id`, per submission; cutover gate = backfill ops list worked to empty.
+HEAVY tier: one plan (from a mechanical inventory at `0b7fa3c`) → Codex plan review (≤2 rounds) → build.

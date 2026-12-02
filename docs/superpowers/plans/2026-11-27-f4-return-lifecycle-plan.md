@@ -548,3 +548,11 @@ Shopify, or a SKU that does not resolve) is refused WHOLE with an ops alert nami
 booked; supersedes the "SKUs as today" carry-over and the open "dropped-SKU policy". (D-T9b) whenever the Shopify return
 cannot be created — Shopify's rejection OR our own refusal — the submission becomes `failed`, with its alert in the same
 statement; supersedes the T8 open point (own refusal left it `processing`).
+**T9 plan APPROVED 2026-12-01:** `2026-12-01-f4-1-t9-fix-plan.md` (rev 2 + round-2 closure; Codex r1 2 blockers/6 majors
+→ all CLOSED in r2). Santi confirmed (D-T9c): a customs return (Canarias/Ceuta/Melilla) with >5 lines is refused whole.
+Superseded by T9: B11 and the T8 open point (by D-T9b); "SKUs as today" and the dropped-SKU open item (by D-T9a);
+§E cutover sequence (replaced by the plan's 8-step sequence: 0017 is NOT old-code-safe — it runs single-transaction
+inside the pause after writer drain); T7 §1b (our refused shopify_return ⇒ submission `failed`). New: abandonment
+settles on Stripe's session status and shares the webhook's acceptance path; `resolve-effect` refuses any decision on a
+`failed` submission; F4-2 gains an audited `failed → cancelled` release; the ops outbox is at-least-once by contract
+(Postmark has no idempotency key) — a duplicate ops email is possible and accepted.

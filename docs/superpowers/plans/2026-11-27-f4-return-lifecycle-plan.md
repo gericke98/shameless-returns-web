@@ -565,3 +565,22 @@ On `feat/f4-1-lifecycle`, create/approve already use `return_shipments.amphora_r
 (`lib/server/handlers/customer/cancelReturn.ts:99`) and the SELF tracking pin (`lib/pinSelfTracking.ts:28`) still derive
 `SHP <order id>`**. Proposed (FOUNDATION, rule 4): both read the stored id; a missing id is a fact to alert on, not a
 404 to tolerate. **Decided 2026-12-02 (Santi): in F4-1**, built as T9 fix F7 (cancel + SELF pin read `return_shipments.amphora_return_id`; SELF-404 tolerance removed; missing id on a non-SELF submission refuses + alerts).
+
+### Cutover sequence — G1 step: backfill stored Amphora ids (2026-12-02, decided by Santi; built on `feat/f4-1-lifecycle` @ `682d761`)
+The cutover sequence is the 8-step one in `2026-12-01-f4-1-t9-fix-plan.md` § Cutover (§E, revised). It gains two
+lines for `scripts/backfill-amphora-return-ids.ts` (dry run by default; `--write` writes):
+- **Step 1 (dry run, outside the barrier):** run it without `--write` against the Neon branch of prod with 0017
+  applied. It only READS Amphora (`GET /returns` by order name, then by id). Take its "FOR OPS" list to Santi/ops
+  before the pause.
+- **Step 6a (inside the barrier, after 0017 is verified, before step 7's deploy):** run it with `--write` against
+  `ShamelessReturns`, then once more (it must report 0 in scope for every written submission: idempotent).
+What it does: for every `accepted` submission with no settlement operation and no `return_shipments` row (= accepted
+before the lifecycle), it reads Amphora by the order's name, keeps records with `external_id` = order id or `order_id`
+= `SHP <order id>` that are not FINISHED/FINISHED_REJECTED, confirms each by id (the name view lags; a cancelled
+return is absent), and on exactly ONE live record inserts the shipment row (submission id, order id,
+`return_method`, `amphora_return_id`) — from the submission's own data, never overwriting. Zero, several, a record
+two submissions would both claim, or a `return_method` outside CORREOS/AMPHORA/SELF: nothing written, listed for ops.
+`amphora_external_id` stays NULL. A backfilled row has no `processing_at` and no effects, so recovery never runs it.
+Expect for ops: orders with a `RET` API return AND Amphora's own `SHP` shadow (two live records); CORREOS returns
+booked without pre-registration and SELF returns with no ticket (zero records) — those have nothing at Amphora to
+cancel, but cancellation still refuses them ("no shipment recorded") until ops records them by hand.

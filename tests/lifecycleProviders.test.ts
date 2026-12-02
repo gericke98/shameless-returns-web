@@ -60,6 +60,7 @@ vi.mock("axios", async (importOriginal) => {
 });
 
 import { ensureEffect, runEffect } from "@/lib/lifecycle/effects";
+import { resolveEffect } from "@/lib/lifecycle/resolveEffect";
 import { systemTarget } from "@/lib/server/identity";
 import { RETURN_CREATE_MUTATION } from "@/db/queries";
 import { shopifyReturnEffect } from "@/lib/lifecycle/providers/shopifyReturn";
@@ -218,7 +219,15 @@ describe("shopify_return", () => {
     expect(shopify.graphql).toHaveBeenCalledTimes(1);
     expect(shopify.graphql.mock.calls.some((c) => c[0] === RETURN_CREATE_MUTATION)).toBe(false);
     expect((await effect("shopify_return")).evidence).toEqual({ returnIds: ["gid://shopify/Return/R1"] });
-    expect((await q(`SELECT state FROM return_submissions WHERE id = $1`, [SUB]))[0].state).toBe("processing");
+    // T9.4: the engine writes the consequence with the rejection — the submission is failed, alerted.
+    expect((await q(`SELECT state, failed_reason FROM return_submissions WHERE id = $1`, [SUB]))[0]).toEqual({
+      state: "failed",
+      failed_reason: "shopify-request-open",
+    });
+    expect((await q(`SELECT dedupe_key FROM ops_alerts ORDER BY dedupe_key`)).map((r: any) => r.dedupe_key)).toEqual([
+      `effect-rejected:${(await effect("shopify_return")).id}`,
+      `submission-failed:${SUB}`,
+    ]);
   });
 
   it("a REQUESTED return on other lines, or an OPEN one on ours, does not block", async () => {
@@ -307,6 +316,144 @@ describe("shopify_return", () => {
   });
 });
 
+// ── T9.4: a definitive outcome, its consequence and its alerts, one statement ──
+
+describe("T9.4 (F3, R1-2, R1-8): a refused Shopify return fails its submission in the same statement", () => {
+  const operator = systemTarget("resolve-effect");
+  const ok = (body: unknown) => ({ status: 200, body });
+  const noReturns = ok({ data: { order: { returns: { pageInfo: { hasNextPage: false }, nodes: [] } } } });
+  const created = ok({
+    data: {
+      returnCreate: {
+        userErrors: [],
+        return: {
+          id: "gid://shopify/Return/9",
+          returnLineItems: { nodes: [
+            { id: "gid://shopify/ReturnLineItem/A", fulfillmentLineItem: { id: FLI1 } },
+            { id: "gid://shopify/ReturnLineItem/B", fulfillmentLineItem: { id: FLI2 } },
+          ] },
+          order: { transactions: [{ id: "gid://shopify/OrderTransaction/7", kind: "SALE", status: "SUCCESS", amountSet: { shopMoney: { amount: "80.00" } } }] },
+        },
+      },
+    },
+  });
+  const rejectedAnswer = ok({ data: { returnCreate: { return: null, userErrors: [{ message: "Return line item has an invalid quantity." }] } } });
+  const timeout = Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+  const subState = async () => (await q(`SELECT state, failed_reason FROM return_submissions WHERE id = $1`, [SUB]))[0];
+  const keys = async () => (await q(`SELECT dedupe_key FROM ops_alerts ORDER BY dedupe_key`)).map((r: any) => String(r.dedupe_key));
+  const bodies = async () => (await q(`SELECT body FROM ops_alerts ORDER BY dedupe_key`)).map((r: any) => String(r.body));
+  const outboxDown = () =>
+    env.pg.exec(`CREATE OR REPLACE FUNCTION outbox_down() RETURNS trigger LANGUAGE plpgsql AS $$
+                   BEGIN RAISE EXCEPTION 'outbox down'; END $$;
+                 CREATE TRIGGER outbox_down BEFORE INSERT ON ops_alerts FOR EACH ROW EXECUTE FUNCTION outbox_down();`);
+
+  beforeEach(async () => {
+    await q(`DROP TRIGGER IF EXISTS outbox_down ON ops_alerts`);
+    shopify.total.mockResolvedValue({ id: 100, total_price_set: { shop_money: { amount: "80", currency_code: "EUR" }, presentment_money: { amount: "80", currency_code: "EUR" } } });
+    refundable.fn.mockResolvedValue(new Map([[FLI1, 2], [FLI2, 1]]));
+  });
+
+  /** A shopify_return left `unknown` by a timed-out returnCreate. */
+  async function unknownReturn() {
+    await seed();
+    shopify.graphql.mockResolvedValueOnce(noReturns).mockRejectedValueOnce(timeout);
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope))).toMatchObject({ status: "unknown" });
+    return String((await effect("shopify_return")).id);
+  }
+
+  it("(a) Shopify's no: effect rejected, submission failed, both alerts — and with the outbox down, nothing commits", async () => {
+    await seed();
+    await outboxDown();
+    shopify.graphql.mockResolvedValueOnce(noReturns).mockResolvedValueOnce(rejectedAnswer);
+    await expect(run("shopify_return", "", shopifyReturnEffect(scope))).rejects.toThrow(/outbox down/);
+    expect((await effect("shopify_return")).state).toBe("dispatched");
+    expect(await subState()).toEqual({ state: "processing", failed_reason: null });
+    expect(await keys()).toEqual([]);
+
+    await q(`DROP TRIGGER outbox_down ON ops_alerts`);
+    await env.reset();
+    await seed();
+    shopify.graphql.mockResolvedValueOnce(noReturns).mockResolvedValueOnce(rejectedAnswer);
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope))).toMatchObject({ status: "rejected", state: "rejected" });
+    const id = (await effect("shopify_return")).id;
+    expect(await subState()).toEqual({ state: "failed", failed_reason: "Return line item has an invalid quantity." });
+    expect(await keys()).toEqual([`effect-rejected:${id}`, `submission-failed:${SUB}`]);
+    // Another order's submission is untouched.
+    expect((await q(`SELECT state FROM return_submissions WHERE id = $1`, [OTHER_SUB]))[0].state).toBe("processing");
+  });
+
+  it("(b) OUR refusal (an agreed line is gone): the submission is failed and alerted; nothing tells a human to redispatch", async () => {
+    await seed();
+    refundable.fn.mockResolvedValue(new Map([[FLI1, 2]]));
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope))).toMatchObject({ status: "rejected", state: "refused" });
+    const id = (await effect("shopify_return")).id;
+    expect((await subState()).state).toBe("failed");
+    expect(await keys()).toEqual([`effect-refused:${id}`, `submission-failed:${SUB}`]);
+    for (const body of await bodies()) {
+      expect(body).not.toContain("--redispatch");
+      expect(body).toContain("audited release (F4-2)");
+    }
+    expect(shopify.graphql).not.toHaveBeenCalled();
+  });
+
+  it("(c) an operator's --rejected fails the submission and alerts it, in the decision's own statement", async () => {
+    const id = await unknownReturn();
+    expect(await resolveEffect(operator, id, { verb: "rejected", by: "santi", evidence: "no return in Shopify admin" }, { write: true }))
+      .toMatchObject({ ok: true, written: true });
+    expect(await effect("shopify_return")).toMatchObject({ state: "resolved", resolution: "rejected" });
+    expect(await subState()).toEqual({ state: "failed", failed_reason: "rejected by santi: no return in Shopify admin" });
+    expect(await keys()).toEqual([`effect-unknown:${id}`, `submission-failed:${SUB}`]);
+  });
+
+  it("(g) unknown, then the late claimant's confirmation: accepted, lines mapped, never failed", async () => {
+    await seed();
+    shopify.graphql.mockResolvedValueOnce(noReturns).mockImplementationOnce(async () => {
+      // The engine's own re-entry (a step retry) declares it unknown while this claimant is still out.
+      expect(await run("shopify_return", "", shopifyReturnEffect(scope))).toMatchObject({ status: "unknown" });
+      expect((await subState()).state).toBe("processing");
+      return created;
+    });
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope))).toMatchObject({ status: "confirmed" });
+    expect((await subState()).state).toBe("accepted");
+    expect(await q(`SELECT productsorder_id, return_line_item_id FROM submission_lines WHERE submission_id = $1 ORDER BY 1`, [SUB]))
+      .toEqual([{ productsorder_id: 1, return_line_item_id: "gid://shopify/ReturnLineItem/A" }, { productsorder_id: 2, return_line_item_id: "gid://shopify/ReturnLineItem/B" }]);
+    expect((await keys()).filter((k) => k.startsWith("submission-failed"))).toEqual([]);
+    expect((await q(`SELECT failed_at FROM return_submissions WHERE id = $1`, [SUB]))[0].failed_at).toBeNull();
+  });
+
+  it("(h) unknown, then an operator's --confirmed: adopted and accepted, never failed", async () => {
+    const id = await unknownReturn();
+    expect((await subState()).state).toBe("processing");
+    expect(await resolveEffect(operator, id, { verb: "confirmed", externalId: "gid://shopify/Return/9", by: "santi", evidence: "seen in admin" }, { write: true }))
+      .toMatchObject({ ok: true, written: true });
+    shopify.graphql.mockResolvedValueOnce(ok({ data: { node: {
+      id: "gid://shopify/Return/9",
+      order: { id: "gid://shopify/Order/100", transactions: [] },
+      returnLineItems: { nodes: [{ id: "A", fulfillmentLineItem: { id: FLI1 } }, { id: "B", fulfillmentLineItem: { id: FLI2 } }] },
+    } } }));
+    expect(await run("shopify_return", "", shopifyReturnEffect(scope))).toMatchObject({ status: "confirmed", externalId: "gid://shopify/Return/9" });
+    expect((await subState()).state).toBe("accepted");
+    expect((await keys()).filter((k) => k.startsWith("submission-failed"))).toEqual([]);
+  });
+
+  it("(i) a failed submission takes no decision: --redispatch, --confirmed and --rejected are refused and the row is unchanged", async () => {
+    await seed();
+    refundable.fn.mockResolvedValue(new Map([[FLI1, 2]]));
+    await run("shopify_return", "", shopifyReturnEffect(scope));
+    const before = await effect("shopify_return");
+    expect(before.state).toBe("refused");
+    const reason = `submission ${SUB} is failed — its money is decided by hand and its lines are released by the audited release (F4-2); the customer resubmits`;
+    for (const decision of [
+      { verb: "redispatch" as const, by: "santi", evidence: "fixed" },
+      { verb: "confirmed" as const, externalId: "gid://shopify/Return/9", by: "santi", evidence: "seen" },
+      { verb: "rejected" as const, by: "santi", evidence: "no" },
+    ]) {
+      expect(await resolveEffect(operator, before.id, decision, { write: true })).toEqual({ ok: false, reason });
+    }
+    expect(await effect("shopify_return")).toEqual(before);
+  });
+});
+
 // ── correos_label ──────────────────────────────────────────────────────────
 
 describe("correos_label", () => {
@@ -355,12 +502,29 @@ describe("correos_label", () => {
     expect((await effect("correos_label")).evidence).toEqual({ resultado: 0, codEnvio: "PQ123ES", fichero: true });
   });
 
+  it("(T9.4 d) registered with no PDF: the label-missing alert is queued with the confirmation itself; a PDF queues none", async () => {
+    await seed();
+    http.post.mockResolvedValueOnce({ status: 200, data: `<Resultado>0</Resultado><CodEnvio>PQ123ES</CodEnvio>` });
+    expect(await run("correos_label", "", correosLabelEffect(scope, SHIP))).toMatchObject({ status: "confirmed", externalId: "PQ123ES" });
+    expect(await q(`SELECT * FROM return_labels`)).toEqual([]);
+    const alerts = await q(`SELECT dedupe_key, body FROM ops_alerts`);
+    expect(alerts.map((a: any) => a.dedupe_key)).toEqual([`label-missing:${SHIP}`]);
+    expect(alerts[0].body).toContain("PQ123ES");
+
+    await env.reset();
+    await seed();
+    http.post.mockResolvedValueOnce({ status: 200, data: registered });
+    await run("correos_label", "", correosLabelEffect(scope, SHIP));
+    expect(await q(`SELECT dedupe_key FROM ops_alerts`)).toEqual([]);
+  });
+
   it("writes nothing when the guard does not hold, and nothing on another submission's shipment", async () => {
     await seed();
     await env.transact(correosLabelEffect(scope, SHIP).onConfirmed!({ externalId: "PQ1", evidence: null, payload: { pdfBase64: "X" } }, NEVER));
     await env.transact(correosLabelEffect(scope, OTHER_SHIP).onConfirmed!({ externalId: "PQ2", evidence: null, payload: { pdfBase64: "X" } }, sql`true`));
     expect(await q(`SELECT * FROM return_labels`)).toEqual([]);
     expect(await q(`SELECT locator FROM return_shipments WHERE locator IS NOT NULL`)).toEqual([]);
+    expect(await q(`SELECT dedupe_key FROM ops_alerts`)).toEqual([]);
   });
 });
 

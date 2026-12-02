@@ -26,7 +26,12 @@ import "server-only";
 import { sql } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { SystemTarget } from "@/lib/server/identity";
-import { SEND_FENCE_SECONDS } from "./effects";
+import { failedSubmission, isFailedSubmission } from "@/lib/submissionStates";
+import { refusalConsequence, SEND_FENCE_SECONDS, terminalWrite } from "./effects";
+
+/** R1-8: why no decision is taken on a failed submission's effects. */
+export const failedParent = (submissionId: string) =>
+  `submission ${submissionId} is failed — its money is decided by hand and its lines are released by the audited release (F4-2); the customer resubmits`;
 
 export type EffectDecision =
   | { verb: "confirmed"; externalId: string; by: string; evidence: string }
@@ -62,11 +67,19 @@ export async function resolveEffect(
   const [row] = rowsOf(
     await readQuery(sql`
       SELECT e.id, e.kind, e.command_key, e.state, e.request, e.last_error, sh.submission_id, sh.order_id,
+             s.state AS submission_state,
              e.dispatched_at + ${fence} AS fence_until, e.dispatched_at + ${fence} > now() AS inside_fence
-        FROM shipment_effects e JOIN return_shipments sh ON sh.id = e.shipment_id
+        FROM shipment_effects e
+        JOIN return_shipments sh ON sh.id = e.shipment_id
+        JOIN return_submissions s ON s.id = sh.submission_id AND s.order_id = sh.order_id
        WHERE e.id = ${effectId}`)
   );
   if (!row) return { ok: false, reason: `no effect ${effectId}` };
+  // R1-8: a failed submission takes no decision on its effects — not even a
+  // redispatch, which would book a return for a submission that is over.
+  if (isFailedSubmission(String(row.submission_state))) {
+    return { ok: false, reason: failedParent(String(row.submission_id)) };
+  }
   if (row.state === "refused") {
     if (decision.verb !== "redispatch") {
       return { ok: false, reason: `effect ${effectId} is refused (nothing was sent): only --redispatch, once the cause is fixed` };
@@ -93,6 +106,9 @@ export async function resolveEffect(
   ].join("\n");
   if (!opts.write) return { ok: true, written: false, summary };
 
+  const parentNotFailed = sql`NOT EXISTS (
+          SELECT 1 FROM return_shipments sh JOIN return_submissions s ON s.id = sh.submission_id AND s.order_id = sh.order_id
+           WHERE sh.id = shipment_effects.shipment_id AND ${failedSubmission(sql`s`)})`;
   const redispatchable = sql`(state = 'refused'
          OR (state = 'unknown' AND dispatched_at IS NOT NULL AND dispatched_at + ${fence} <= now()))`;
   const statement =
@@ -107,7 +123,7 @@ export async function resolveEffect(
                  evidence = jsonb_build_object('operator', ${record}::jsonb, 'redispatched_request', request,
                                                'before', evidence, 'previous_state', state,
                                                'previous_resolution_id', resolution_id)
-           WHERE id = ${effectId} AND ${redispatchable}
+           WHERE id = ${effectId} AND ${redispatchable} AND ${parentNotFailed}
           RETURNING id`
       : sql`
           UPDATE shipment_effects
@@ -116,9 +132,23 @@ export async function resolveEffect(
                  resolved_by = ${decision.by}, resolved_at = now(),
                  evidence = jsonb_build_object('operator', ${record}::jsonb, 'before', evidence,
                                                'previous_resolution_id', resolution_id)
-           WHERE id = ${effectId} AND state = 'unknown'
+           WHERE id = ${effectId} AND state = 'unknown' AND ${parentNotFailed}
           RETURNING id`;
-  const written = rowsOf(await writeDb(job).execute(statement)).length === 1;
+  const written =
+    decision.verb === "rejected"
+      ? (
+          await terminalWrite(
+            job,
+            statement,
+            null,
+            await refusalConsequence(row.kind, "operator-rejected", {
+              submissionId: String(row.submission_id),
+              orderId: String(row.order_id),
+              reason: `rejected by ${decision.by}: ${decision.evidence}`,
+            })
+          )
+        ).changed
+      : rowsOf(await writeDb(job).execute(statement)).length === 1;
   if (!written) return { ok: false, reason: `effect ${effectId} changed while deciding (or its send fence still holds); read it again` };
   return { ok: true, written: true, summary };
 }

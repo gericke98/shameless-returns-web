@@ -54,6 +54,8 @@ const OWN: States = ["processing", "accepted", "failed"];
 const CONF: States = ["processing"];
 const PAID_WITHOUT_INTENT: States = ["processing", "accepted", "failed"];
 const CANCELLED: States = ["cancelled"];
+/** F4-1 T9.4 (R1-8): its Shopify return was refused; money by hand, lines released only by the audited release (F4-2). */
+const FAILED: States = ["failed"];
 const SETTLE: States = ["accepted"];
 const DISCARDED: States = ["superseded", "abandoned"];
 const AWAITING: States = ["awaiting_payment"];
@@ -149,6 +151,8 @@ export const takesTracking = (s: SQL) => stateIn(s, TRACKING);
 
 /** F4 R1: an effect may be claimed for this submission (lib/lifecycle/effects.ts). */
 export const lifecycleMayDispatch = (s: SQL) => stateIn(s, LIFECYCLE_ACTIVE);
+/** R1-8: a failed submission (resolveEffect refuses decisions on its effects). */
+export const failedSubmission = (s: SQL) => stateIn(s, FAILED);
 
 /**
  * B3 (R2 OWN, applied to a productsorder row): submission `s`, through its
@@ -201,3 +205,5 @@ export const isPastPaymentFence = member(PAST_PAYMENT_FENCE);
 export const awaitsLifecycle = member(AWAITS_LIFECYCLE);
 /** A cancellation finished it. */
 export const isCancelled = member(CANCELLED);
+/** R1-8: failed — no operator decision on its effects is taken (resolveEffect.ts). */
+export const isFailedSubmission = member(FAILED);

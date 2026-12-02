@@ -11,7 +11,9 @@ import { FatalError } from "workflow";
 import { getOrderByIdFresh } from "@/db/queries";
 import { correosTrackingUrl, extractLabelPdf } from "@/lib/correosLabel";
 import type { DispatchOutcome, LifecycleScope } from "@/lib/lifecycle/effects";
+import { opsAlertStatement } from "@/lib/server/opsAlertOutbox";
 import { ServiceNotConfigured } from "@/lib/server/serviceEnv";
+import { labelOnFile } from "../preconditions";
 import { CORREOS_API_URL, generateSoapBody, parseShippingName } from "@/lib/server/shipping";
 import { providerConfig } from "./config";
 import { classifyTransportError, describeBody, PROVIDER_TIMEOUT_MS, type ProviderEffect } from "./common";
@@ -103,6 +105,29 @@ export function correosLabelEffect(scope: LifecycleScope, shipmentId: string): P
           UPDATE return_shipments sh
              SET locator = ${codEnvio}, carrier = 'CORREOS', carrier_url = ${correosTrackingUrl(codEnvio)}
            WHERE ${shipment} AND ${guard}`,
+        // B10, T9.4: a registered parcel with no label on file stops the run
+        // before the label email; ops hears it with the confirmation itself
+        // (dispatch or an operator's adoption), not from a later step.
+        opsAlertStatement(
+          {
+            dedupeKey: `label-missing:${shipmentId}`,
+            subject: `RETURN LABEL MISSING — order ${orderId}`,
+            body: [
+              `Correos registered the parcel (${codEnvio}) but returned no label PDF, so the customer`,
+              `has not been emailed a label and the return lifecycle has stopped before that email.`,
+              ``,
+              `Order:       ${orderId}`,
+              `Submission:  ${submissionId}`,
+              `Shipment:    ${shipmentId}`,
+              ``,
+              `Download the label for ${codEnvio} from Correos and store it (return_labels, this`,
+              `shipment): lifecycle recovery resumes the run. Do NOT register the parcel again.`,
+            ].join("\n"),
+          },
+          // THIS submission's shipment exists and has no label on file (never
+          // "no such labelled shipment", which another shipment would satisfy).
+          sql`${guard} AND EXISTS (SELECT 1 FROM return_shipments sh WHERE ${shipment} AND NOT ${labelOnFile(sql`sh`)})`
+        ),
       ];
     },
   };

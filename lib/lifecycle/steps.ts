@@ -4,10 +4,9 @@ import "server-only";
 // minted by the step wrapper — and the run's input; every statement is scoped
 // to that submission AND its order.
 import { sql } from "drizzle-orm";
-import { readQuery, writeDb } from "@/db/drizzle";
+import { readQuery } from "@/db/drizzle";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
-import { mayBeConfirmed } from "@/lib/submissionStates";
 import {
   applyResolution,
   ensureEffect,
@@ -114,67 +113,6 @@ export async function labelStored(job: VerifiedOrderId, input: LifecycleInput, s
   return rows.length > 0;
 }
 
-/**
- * Shopify refused the return (plan §A, §G calls 1–2): processing → failed, and
- * ops hears about it. A paid submission's money is decided by a human.
- */
-export async function failSubmission(job: VerifiedOrderId, input: LifecycleInput, reason: string): Promise<void> {
-  const rows = rowsOf(
-    await writeDb(job).execute(sql`
-      UPDATE return_submissions s
-         SET state = 'failed', failed_at = now(), failed_reason = ${reason}
-       WHERE s.id = ${input.submissionId} AND s.order_id = ${input.orderId}
-         AND s.lifecycle_generation = ${input.generation}
-         AND ${mayBeConfirmed(sql`s`)}
-      RETURNING s.stripe_charge_cents, s.stripe_payment_intent`)
-  );
-  if (rows.length === 0) return; // no longer this generation's to fail
-  const paidCents = Number(rows[0].stripe_charge_cents ?? 0);
-  await enqueueOpsAlert({
-    dedupeKey: `submission-failed:${input.submissionId}`,
-    subject: `RETURN REFUSED — order ${input.orderId}`,
-    body: [
-      `The customer's return could not be created in Shopify, so nothing was booked.`,
-      ``,
-      `Order:       ${input.orderId}`,
-      `Submission:  ${input.submissionId}`,
-      `Reason:      ${reason}`,
-      reason === "shopify-request-open"
-        ? `             The customer has a return REQUESTED in Shopify that holds these items. Decline or process it there first.`
-        : ``,
-      ``,
-      paidCents > 0
-        ? `They PAID ${(paidCents / 100).toFixed(2)} EUR (intent ${rows[0].stripe_payment_intent ?? "?"}). Refund or rebook by hand.`
-        : `Nothing was charged.`,
-    ]
-      .filter((line, i, all) => line !== `` || all[i - 1] !== ``)
-      .join("\n"),
-  });
-}
-
-/** An effect was refused: tell ops which, for whom, and why. */
-export async function alertStopped(
-  job: VerifiedOrderId,
-  input: LifecycleInput,
-  effect: PlannedEffect,
-  reason: string
-): Promise<void> {
-  void job;
-  await enqueueOpsAlert({
-    dedupeKey: `lifecycle-stopped:${input.submissionId}:${effect.kind}:${effect.commandKey}`,
-    subject: `RETURN STEP REFUSED — ${effect.kind} for order ${input.orderId}`,
-    body: [
-      `The return lifecycle could not complete ${effect.kind}${effect.commandKey ? ` (${effect.commandKey})` : ""}.`,
-      ``,
-      `Order:       ${input.orderId}`,
-      `Submission:  ${input.submissionId}`,
-      `Reason:      ${reason}`,
-      ``,
-      `The Shopify return exists. Decide by hand what the customer needs next.`,
-    ].join("\n"),
-  });
-}
-
 /** Whether the customer has given us a tracking number for this shipment. */
 async function hasTrackingAttempt(input: LifecycleInput, shipmentId: string): Promise<boolean> {
   const rows = rowsOf(
@@ -203,8 +141,8 @@ export const reminderClaimGuard = {
 /**
  * R4 nudges, decided when they fall due. The reminder is its own effect,
  * created now and claim-guarded (§1d): withheld when the customer already gave
- * a number. Never a stop: an unplanned reminder's unknown or refusal is alerted
- * by the engine, a provider's refusal here. The alert, a week later, is skipped
+ * a number. Never a stop: an unplanned reminder's unknown, refusal or
+ * rejection is alerted by the engine. The alert, a week later, is skipped
  * if a number is under review.
  */
 export async function selfNudge(
@@ -217,15 +155,13 @@ export async function selfNudge(
     const scope = scopeOf(job, input);
     const ref = { shipmentId, kind: "notify" as const, commandKey: "reminder" };
     await ensureEffect(scope, ref);
-    const result = await runEffect({
+    // Its outcome is alerted by the engine with the state change (T9.4).
+    await runEffect({
       ...(notifyEffect(scope, shipmentId, "reminder") as Omit<EffectSpec<unknown>, "ref" | "scope">),
       claimGuard: reminderClaimGuard,
       ref,
       scope,
     });
-    if (result.status === "rejected" && result.state !== "refused") {
-      await alertStopped(job, input, { kind: "notify", commandKey: "reminder" }, `${result.reason} (the run keeps waiting)`);
-    }
     return;
   }
   if (await hasTrackingAttempt(input, shipmentId)) return;

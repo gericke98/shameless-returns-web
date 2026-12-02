@@ -105,7 +105,7 @@ async function lifecycle(method: LaneMethod, opts: { preregister?: boolean } = {
 }
 const submission = async (id: string) => (await q(`SELECT * FROM return_submissions WHERE id = $1`, [id]))[0];
 const effects = async () =>
-  q(`SELECT kind, command_key, state, last_error, generation FROM shipment_effects ORDER BY seq NULLS LAST, created_at`);
+  q(`SELECT id, kind, command_key, state, last_error, generation FROM shipment_effects ORDER BY seq NULLS LAST, created_at`);
 const alerts = async () => (await q(`SELECT dedupe_key FROM ops_alerts ORDER BY dedupe_key`)).map((r) => String(r.dedupe_key));
 /** Move the submission's intent back in time (deadlines and recovery's grace count from it). */
 const processingAgo = (id: string, ms: number) =>
@@ -419,7 +419,12 @@ describe("(e) every way the body stops", () => {
 
     expect(providers.count("amphora", "create")).toBe(1);
     expect(providers.count("postmark")).toBe(0);
-    expect(await alerts()).toContain(`lifecycle-stopped:${sub.id}:amphora_create:`);
+    // T9.4: the engine queued it with the rejection.
+    const create = (await effects()).find((e) => e.kind === "amphora_create");
+    expect(await alerts()).toContain(`effect-rejected:${create.id}`);
+    // Not a shopify_return: no consequence — the Shopify return exists, the submission is not failed.
+    expect((await submission(sub.id)).state).toBe("accepted");
+    expect(await alerts()).not.toContain(`submission-failed:${sub.id}`);
   });
 
   it("rejected notify: the email is refused, ops hears, and the run carries on to the Amphora pre-registration", async () => {
@@ -436,7 +441,8 @@ describe("(e) every way the body stops", () => {
       ["amphora_create", "confirmed"],
       ["amphora_approve", "confirmed"],
     ]);
-    expect(await alerts()).toContain(`lifecycle-stopped:${sub.id}:notify:label`);
+    const label = (await effects()).find((e) => e.kind === "notify");
+    expect((await alerts()).filter((k) => k.startsWith("effect-rejected:"))).toEqual([`effect-rejected:${label.id}`]);
     expect(providers.sent.find((s) => s.op === "approve")?.body.carrier_data).toMatchObject({
       carrier: "CORREOS",
       carrier_number: "PQ7700001",
@@ -486,15 +492,19 @@ describe("(e) every way the body stops", () => {
     expect(await lifecycleCandidates(10)).toEqual([]);
   });
 
-  it("OUR refusal of the Shopify return (the agreed lines are gone): stopped, alerted, NOT failed — a human fixes and redispatches", async () => {
+  it("OUR refusal of the Shopify return (the agreed lines are gone): the submission fails, alerted — never a redispatch (T9.4, R1-2/R1-8)", async () => {
     const { sub, generation } = await lifecycle("AMPHORA");
     providers.behaviour.shopifyLinesGone = true;
 
     const run = await begin(sub.id, generation);
-    expect(await run.returnValue).toEqual({ stopped: "shopify_return refused" });
+    expect(await run.returnValue).toEqual({ stopped: expect.stringMatching(/^failed: /) });
 
-    expect((await submission(sub.id)).state).toBe("processing");
+    expect((await submission(sub.id)).state).toBe("failed");
+    expect(await alerts()).toContain(`submission-failed:${sub.id}`);
     expect((await alerts()).some((k) => k.startsWith("effect-refused:"))).toBe(true);
+    const bodies = (await q(`SELECT body FROM ops_alerts`)).map((r: any) => String(r.body));
+    expect(bodies.some((b) => b.includes("--redispatch"))).toBe(false);
+    expect(bodies.every((b) => b.includes("audited release (F4-2)"))).toBe(true);
     expect(providers.count("shopify", "CreateReturn")).toBe(0);
     await processingAgo(sub.id, 3 * 60_000);
     expect(await lifecycleCandidates(10)).toEqual([]);

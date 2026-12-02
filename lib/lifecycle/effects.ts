@@ -43,10 +43,11 @@ import "server-only";
 import { sql, type SQL } from "drizzle-orm";
 import { FatalError, RetryableError } from "workflow";
 import { readQuery, writeDb } from "@/db/drizzle";
-import { lifecycleMayDispatch } from "@/lib/submissionStates";
-import type { VerifiedOrderId } from "@/lib/server/identity";
+import { lifecycleMayDispatch, mayBeConfirmed } from "@/lib/submissionStates";
+import type { VerifiedOrderId, WriteCapability } from "@/lib/server/identity";
 import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
 import { ServiceNotConfigured } from "@/lib/server/serviceEnv";
+import { REFUSAL_CONTINUES } from "./lanes";
 
 export type EffectKind = "shopify_return" | "correos_label" | "amphora_create" | "amphora_approve" | "notify";
 
@@ -186,21 +187,113 @@ const writer = (scope: LifecycleScope) => writeDb(scope.job);
 type Alert = { dedupeKey: string; subject: string; body: string };
 
 /**
- * A state change and the alert that reports it, as ONE statement: `change`
- * (an UPDATE … RETURNING) is a data-modifying CTE, and the outbox insert runs
- * only if it changed a row. Both commit or neither does, so no crash or failed
- * insert can leave the state without its alert (Codex #1). True if the change
- * happened.
+ * The submission-level consequence of a definitive negative outcome (F4-1
+ * T9.4): a statement over the `changed` CTE (it must change nothing unless
+ * `changed` has a row) and the alert that reports it.
  */
-async function changeWithAlert(scope: LifecycleScope, change: SQL, alert: Alert): Promise<boolean> {
-  const [rows] = await writer(scope).transact([
+export type Consequence = { statement: SQL; alert: Alert };
+
+/**
+ * A definitive outcome, its consequence and their alerts, as ONE statement
+ * (F4-1 T9.4, generalising Codex #1's change-with-alert):
+ *
+ *   WITH changed AS (<the effect's state change … RETURNING>),
+ *        sub     AS (<the consequence, only if changed>),
+ *        q1      AS (<the effect's alert, only if changed>),
+ *        q2      AS (<the consequence's alert, only if sub changed>)
+ *
+ * All of it commits or none of it does, so no crash and no failed outbox
+ * insert can leave a state without its consequence or its alert. `cap` is the
+ * writer's credential: the run's, or an operator job's (resolveEffect.ts).
+ */
+export async function terminalWrite(
+  cap: WriteCapability,
+  change: SQL,
+  effectAlert: Alert | null,
+  consequence: Consequence | null = null
+): Promise<{ changed: boolean; consequence: boolean }> {
+  const changed = sql`EXISTS (SELECT 1 FROM changed)`;
+  const [rows] = await writeDb(cap).transact([
     sql`WITH changed AS (${change}),
-             queued AS (${opsAlertStatement(alert, sql`EXISTS (SELECT 1 FROM changed)`)})
-        SELECT (SELECT count(*) FROM changed)::int AS changed, (SELECT count(*) FROM queued)::int AS queued`,
+             sub AS (${consequence ? consequence.statement : sql`SELECT NULL::uuid AS id WHERE false`}),
+             q1 AS (${effectAlert ? opsAlertStatement(effectAlert, changed) : sql`SELECT NULL::uuid AS id WHERE false`}),
+             q2 AS (${consequence ? opsAlertStatement(consequence.alert, sql`EXISTS (SELECT 1 FROM sub)`) : sql`SELECT NULL::uuid AS id WHERE false`})
+        SELECT (SELECT count(*) FROM changed)::int AS changed, (SELECT count(*) FROM sub)::int AS sub,
+               (SELECT count(*) FROM q1)::int AS q1, (SELECT count(*) FROM q2)::int AS q2`,
   ]);
-  const result = rows?.[0] ?? { changed: 0, queued: 0 };
-  if (Number(result.queued) > 0) noteQueued(alert);
-  return Number(result.changed) > 0;
+  const result = rows?.[0] ?? { changed: 0, sub: 0, q1: 0, q2: 0 };
+  if (effectAlert && Number(result.q1) > 0) noteQueued(effectAlert);
+  if (consequence && Number(result.q2) > 0) noteQueued(consequence.alert);
+  return { changed: Number(result.changed) > 0, consequence: Number(result.sub) > 0 };
+}
+
+/** A state change and the alert that reports it, with no consequence (`terminalWrite`). True if it happened. */
+async function changeWithAlert(scope: LifecycleScope, change: SQL, alert: Alert): Promise<boolean> {
+  return (await terminalWrite(scope.job, change, alert)).changed;
+}
+
+/** Whose definitive "no" it was. `unknown` is never one: it fails nothing. */
+export type RefusalOutcome = "provider-rejected" | "our-refused" | "operator-rejected";
+
+/** R1-8: what a failed submission's alerts tell a human — never `--redispatch`. */
+export const FAILED_SUBMISSION_CONTRACT =
+  "Its money is decided by hand and its lines are released by the audited release (F4-2); the customer resubmits.";
+
+/**
+ * The consequence of a definitive negative outcome, by kind AND outcome
+ * (F4-1 T9.4, R1-2). For `shopify_return`, every such outcome fails the
+ * submission — `failed`, alerted `submission-failed:<id>` — while it may still
+ * be confirmed; there is no Shopify return, so nothing downstream can happen.
+ * Every other kind: none (the Shopify return exists; the submission is not
+ * failed). What was paid and the PaymentIntent are read first: both are
+ * immutable once a submission is processing.
+ */
+export async function refusalConsequence(
+  kind: EffectKind,
+  outcome: RefusalOutcome,
+  ctx: { submissionId: string; orderId: string; reason: string }
+): Promise<Consequence | null> {
+  if (kind !== "shopify_return") return null;
+  const [paid] = rowsOf(
+    await readQuery(sql`
+      SELECT stripe_charge_cents, stripe_payment_intent FROM return_submissions
+       WHERE id = ${ctx.submissionId} AND order_id = ${ctx.orderId}`)
+  );
+  const paidCents = Number(paid?.stripe_charge_cents ?? 0);
+  const who =
+    outcome === "provider-rejected"
+      ? "Shopify refused the return"
+      : outcome === "our-refused"
+        ? "the lifecycle refused to send the return (a prerequisite is not true)"
+        : "an operator rejected the return";
+  return {
+    statement: sql`
+      UPDATE return_submissions s
+         SET state = 'failed', failed_at = now(), failed_reason = ${ctx.reason}
+       WHERE s.id = ${ctx.submissionId} AND s.order_id = ${ctx.orderId}
+         AND ${mayBeConfirmed(sql`s`)}
+         AND EXISTS (SELECT 1 FROM changed)
+      RETURNING s.id`,
+    alert: {
+      dedupeKey: `submission-failed:${ctx.submissionId}`,
+      subject: `RETURN REFUSED — order ${ctx.orderId}`,
+      body: [
+        `The customer's return could not be created in Shopify: ${who}. Nothing was booked.`,
+        ``,
+        `Order:       ${ctx.orderId}`,
+        `Submission:  ${ctx.submissionId} (now failed)`,
+        `Reason:      ${ctx.reason}`,
+        ...(ctx.reason === "shopify-request-open"
+          ? [`             The customer has a return REQUESTED in Shopify that holds these items. Decline or process it there first.`]
+          : []),
+        ``,
+        paidCents > 0
+          ? `They PAID ${(paidCents / 100).toFixed(2)} EUR (intent ${paid?.stripe_payment_intent ?? "?"}).`
+          : `Nothing was charged.`,
+        FAILED_SUBMISSION_CONTRACT,
+      ].join("\n"),
+    },
+  };
 }
 
 /** Insert the effect if it does not exist (SELF approvals are per tracking attempt). */
@@ -316,16 +409,50 @@ async function recordConfirmed<Req>(
   return (results[results.length - 1] ?? []).length === 1;
 }
 
-async function recordRejected(scope: LifecycleScope, effectId: string, token: string, reason: string, evidence: unknown): Promise<boolean> {
-  const rows = rowsOf(
-    await writer(scope).execute(sql`
+/**
+ * The provider's definitive "no", by the claimant: the state, its alert and —
+ * for a `shopify_return` — the submission's failure, one statement (T9.4).
+ */
+async function recordRejected(
+  scope: LifecycleScope,
+  row: EffectRow,
+  token: string,
+  reason: string,
+  evidence: unknown
+): Promise<boolean> {
+  const consequence = await refusalConsequence(row.kind, "provider-rejected", { ...scope, reason });
+  const written = await terminalWrite(
+    scope.job,
+    sql`
       UPDATE shipment_effects
          SET state = 'rejected', last_error = ${reason},
              evidence = ${JSON.stringify(evidence ?? null)}::jsonb, outcome_at = now()
-       WHERE id = ${effectId} AND claim_token = ${token} AND state IN (${CLAIMANT_STATES})
-      RETURNING id`)
+       WHERE id = ${row.id} AND claim_token = ${token} AND state IN (${CLAIMANT_STATES})
+      RETURNING id`,
+    {
+      dedupeKey: `effect-rejected:${row.id}`,
+      subject: `RETURN STEP REFUSED — ${row.kind} for order ${scope.orderId}`,
+      body: [
+        `The provider refused ${row.kind}${row.command_key ? ` (${row.command_key})` : ""}. It will not be sent again.`,
+        ``,
+        `Order:       ${scope.orderId}`,
+        `Submission:  ${scope.submissionId}`,
+        `Effect:      ${row.id}`,
+        `Reason:      ${reason}`,
+        ``,
+        afterRefusal(row.kind, consequence),
+      ].join("\n"),
+    },
+    consequence
   );
-  return rows.length === 1;
+  return written.changed;
+}
+
+/** What an effect's refusal alert tells a human to do next (R1-8). */
+function afterRefusal(kind: EffectKind, consequence: Consequence | null): string {
+  if (consequence) return `The submission is failed. ${FAILED_SUBMISSION_CONTRACT}`;
+  if (REFUSAL_CONTINUES.includes(kind)) return `The rest of the return carries on. Tell the customer by hand if they need it.`;
+  return `The return lifecycle has stopped here. The Shopify return exists; decide by hand what the customer needs next.`;
 }
 
 /** Provably not sent: give the claim back so a retry can claim afresh. */
@@ -342,8 +469,9 @@ async function release(scope: LifecycleScope, effectId: string, token: string, r
  * like a claim (undispatched, this generation). Null when the guard lost.
  */
 async function recordRefused(scope: LifecycleScope, row: EffectRow, reason: string): Promise<boolean> {
-  return changeWithAlert(
-    scope,
+  const consequence = await refusalConsequence(row.kind, "our-refused", { ...scope, reason });
+  const written = await terminalWrite(
+    scope.job,
     sql`
       UPDATE shipment_effects e
          SET state = 'refused', last_error = ${reason}, outcome_at = now()
@@ -362,11 +490,17 @@ async function recordRefused(scope: LifecycleScope, row: EffectRow, reason: stri
         `Effect:      ${row.id}`,
         `Why:         ${reason}`,
         ``,
-        `Fix the cause, then let lifecycle recovery send it:`,
-        `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-effect.ts --effect ${row.id} --redispatch --by <you> --evidence "<what you fixed>" --write`,
+        ...(consequence
+          ? [`The submission is failed. ${FAILED_SUBMISSION_CONTRACT}`]
+          : [
+              `Fix the cause, then let lifecycle recovery send it:`,
+              `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-effect.ts --effect ${row.id} --redispatch --by <you> --evidence "<what you fixed>" --write`,
+            ]),
       ].join("\n"),
-    }
+    },
+    consequence
   );
+  return written.changed;
 }
 
 /** dispatched → unknown, by whoever holds the row now (re-entry has no token of its own). */
@@ -526,7 +660,7 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
       return afterLostOutcome(spec, row.id);
     }
     case "rejected": {
-      if (await recordRejected(spec.scope, row.id, token, outcome.reason, outcome.evidence)) {
+      if (await recordRejected(spec.scope, row, token, outcome.reason, outcome.evidence)) {
         return { status: "rejected", reason: outcome.reason, state: "rejected" };
       }
       return afterLostOutcome(spec, row.id);

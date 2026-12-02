@@ -8,8 +8,8 @@
 // How a run ends:
 //   - completed `{ done }`: every planned effect has an outcome;
 //   - completed `{ stopped }`: the lifecycle decided to stop (lanes.ts
-//     `stopsLifecycle`: an unknown or refused effect, a provider's refusal) — an
-//     alert is already queued; recovery does NOT restart it while the effect
+//     `stopsLifecycle`: an unknown or refused effect, a provider's refusal) — the
+//     engine queued its alert with the state change (T9.4); recovery does NOT restart it while the effect
 //     rows say it is stopped (the same rule, in SQL);
 //   - failed: a crash or a FatalError (stale generation, a service not
 //     configured) — recovery starts the next generation, which resumes from the
@@ -42,26 +42,23 @@ export async function returnLifecycle(input: LifecycleInput): Promise<LifecycleO
     // A CORREOS label email needs the label: Correos may register a parcel and
     // return no PDF. Stop and tell a human rather than email nothing; recovery
     // resumes the lifecycle once a label is on file (T7 §3, B10).
+    // (The label-missing alert was queued with the label's confirmation:
+    // correosLabel onConfirmed, T9.4.)
     if (effect.kind === "notify" && effect.commandKey === "label" && !(await labelStored(input, plan.shipmentId))) {
-      await alertStopped(input, effect, "Correos registered the parcel but returned no label PDF");
       return { stopped: "label-missing" };
     }
 
     const result = await runPlanned(input, plan.shipmentId, effect);
     if (result.status === "confirmed") continue;
 
+    // The body only decides to stop: every definitive outcome, its
+    // consequence (a refused Shopify return fails the submission) and its
+    // alert were written by the engine in one statement (T9.4).
+    if (effect.kind === "shopify_return" && result.status === "rejected") return { stopped: `failed: ${result.reason}` };
     // One rule, shared with lifecycle recovery (lanes.ts, T7 §2).
-    const stops = resultStops(effect.kind, true, result);
-    if (result.status === "rejected" && result.state === "rejected") {
-      // The provider said no. Shopify's no fails the submission (B11).
-      if (effect.kind === "shopify_return") {
-        await failSubmission(input, result.reason);
-        return { stopped: `failed: ${result.reason}` };
-      }
-      await alertStopped(input, effect, result.reason);
+    if (resultStops(effect.kind, true, result)) {
+      return { stopped: `${effect.kind} ${result.status === "rejected" ? result.state : result.status}` };
     }
-    // unknown and refused were alerted by the engine; an operator's rejection was the operator's.
-    if (stops) return { stopped: `${effect.kind} ${result.status === "rejected" ? result.state : result.status}` };
     // A refused email does not undo the parcel: carry on with what is left.
   }
 
@@ -103,10 +100,8 @@ async function awaitSelfTracking(
     attemptId = wait.verifiedAttemptId ?? (await verified);
   }
 
-  const effect: PlannedEffect = { kind: "amphora_approve", commandKey: attemptId };
   const approval = await approveAttempt(input, shipmentId, attemptId);
   if (approval.status === "confirmed") return { done: true };
-  if (approval.status === "rejected" && approval.state === "rejected") await alertStopped(input, effect, approval.reason);
   return { stopped: `amphora_approve ${approval.status === "rejected" ? approval.state : approval.status}` };
 }
 
@@ -146,18 +141,6 @@ async function labelStored(input: LifecycleInput, shipmentId: string): Promise<b
   "use step";
   const { steps, job } = await lifecycle(input);
   return steps.labelStored(job, input, shipmentId);
-}
-
-async function failSubmission(input: LifecycleInput, reason: string): Promise<void> {
-  "use step";
-  const { steps, job } = await lifecycle(input);
-  await steps.failSubmission(job, input, reason);
-}
-
-async function alertStopped(input: LifecycleInput, effect: PlannedEffect, reason: string): Promise<void> {
-  "use step";
-  const { steps, job } = await lifecycle(input);
-  await steps.alertStopped(job, input, effect, reason);
 }
 
 async function selfWaitState(input: LifecycleInput, shipmentId: string): Promise<SelfWaitState> {

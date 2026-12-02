@@ -463,6 +463,30 @@ describe("a state change and its ops alert are one commit (Codex #1)", () => {
     expect(s.dispatch).not.toHaveBeenCalled();
   });
 
+  it("(T9.4 e, f) a notify rejection alerts once, keeps the submission, and a step retry queues no second alert", async () => {
+    await seed();
+    const notify = { shipmentId: SHIP, kind: "notify" as const, commandKey: "label" };
+    await ensureEffect(scope, notify);
+    const s = spec(async () => ({ kind: "rejected", reason: "Postmark 406: inactive recipient", evidence: { code: 406 } }), { ref: notify });
+    expect(await runEffect(s)).toMatchObject({ status: "rejected", state: "rejected" });
+    expect(await runEffect(s)).toMatchObject({ status: "rejected", state: "rejected" });
+    expect(s.dispatch).toHaveBeenCalledTimes(1);
+    const id = (await q(`SELECT id FROM shipment_effects WHERE kind = 'notify'`))[0].id;
+    expect(await alerts()).toEqual([`effect-rejected:${id}`]);
+    expect((await q(`SELECT state FROM return_submissions`))[0].state).toBe("processing");
+    const [{ body }] = await q(`SELECT body FROM ops_alerts`);
+    expect(body).toContain("The rest of the return carries on");
+  });
+
+  it("(T9.4) a rejection whose alert cannot be queued commits nothing: the row stays dispatched", async () => {
+    await seed();
+    await outboxDown();
+    const s = spec(async () => ({ kind: "rejected", reason: "Bad CP", evidence: null }));
+    await expect(runEffect(s)).rejects.toThrow(/outbox down/);
+    expect((await effectRow()).state).toBe("dispatched");
+    expect(await alerts()).toEqual([]);
+  });
+
   it("unknown: a re-entry that cannot queue its alert leaves the row dispatched for the next attempt", async () => {
     await seed();
     await q(`UPDATE shipment_effects SET state = 'dispatched', claim_token = gen_random_uuid(), generation = 1,

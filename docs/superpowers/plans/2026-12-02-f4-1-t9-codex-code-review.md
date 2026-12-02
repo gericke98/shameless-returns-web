@@ -113,3 +113,4 @@ Open for Santi (from the fix round):
 single-fork 175/1995, build 26 steps): G4 `b22c357`, G2 `9fffb85` + `fab278c` (hold and claim serialise on the shipment
 row lock), G3 `f3e9048`, G1 `682d761` (cutover step 6a). Still open: amphora-sync matcher parses `SHP` (PATCH);
 backfill treats RET + Amphora's SHP shadow as ambiguous; SHP-shadow webhooks will each raise one orphan alert.
+**Decided 2026-12-02 (Santi):** backfill takes the record whose `external_id` = our order id (shadows with null are Amphora's channel records); amphora-sync matcher resolves by stored id; an unstored webhook id is read by id — null `external_id` logs, ours alerts, failed read alerts. Round H delegated.

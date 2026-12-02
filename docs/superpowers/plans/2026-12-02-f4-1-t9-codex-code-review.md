@@ -109,3 +109,7 @@ Open for Santi (from the fix round):
 3. `lib/amphoraWebhook.ts` derives our order from the `SHP ` prefix (name fallback for `RET`); should look up the stored id.
 4. F3: if the confirmation's own provider is unconfigured, recovery restarts the run every tick.
 **Decided 2026-12-02 (Santi):** (1) backfill stored Amphora ids at cutover (script after 0017, by-id confirmation, unresolved listed for ops); (2)–(4) all built in F4-1 (claim guard refuses under a cancellation hold; webhook resolves by stored id; recovery gates on the confirmation's own provider). Build round G1–G4 delegated.
+**Built 2026-12-02** (all FOUNDATION, revert-proved; my gates on `fab278c`: tsc 0, eslint 0, diff --check clean,
+single-fork 175/1995, build 26 steps): G4 `b22c357`, G2 `9fffb85` + `fab278c` (hold and claim serialise on the shipment
+row lock), G3 `f3e9048`, G1 `682d761` (cutover step 6a). Still open: amphora-sync matcher parses `SHP` (PATCH);
+backfill treats RET + Amphora's SHP shadow as ambiguous; SHP-shadow webhooks will each raise one orphan alert.

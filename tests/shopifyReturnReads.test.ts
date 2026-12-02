@@ -27,10 +27,11 @@ vi.mock("react", async (importOriginal) => ({
   cache: (fn: unknown) => fn,
 }));
 
-import { getOrderTotal } from "@/db/queries";
+import { getOrderTotal, SHOPIFY_LIFECYCLE_API_VERSION } from "@/db/queries";
 import { refundableQuantities } from "@/lib/fulfillmentLines";
 import { ensureEffect, runEffect } from "@/lib/lifecycle/effects";
 import { shopifyReturnEffect } from "@/lib/lifecycle/providers/shopifyReturn";
+import { variantSkus } from "@/lib/lifecycle/variantSkus";
 import { systemTarget } from "@/lib/server/identity";
 
 const SUB = "11111111-1111-4111-8111-111111111111";
@@ -48,12 +49,18 @@ const ORDER = {
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 const node = (id: string, refundableQuantity: number) => ({ id, lineItem: { id: `gid://shopify/LineItem/${id.slice(-1)}`, refundableQuantity } });
 
-/** Shopify's HTTP boundary: the order by id, and the refundable-quantity GraphQL read. */
+/** Shopify's HTTP boundary: the order by id, the refundable-quantity read and the SKU read (GraphQL). */
 let orderAnswer: () => Response;
 let nodesAnswer: () => Response;
-const fetchStub = vi.fn(async (url: string) => (String(url).includes("/orders/") ? orderAnswer() : nodesAnswer()));
+let skusAnswer: () => Response;
+const fetchStub = vi.fn(async (url: string, init?: { body?: string }) =>
+  String(url).includes("/orders/") ? orderAnswer() : String(init?.body ?? "").includes("getVariantSkus") ? skusAnswer() : nodesAnswer()
+);
+const V1 = "gid://shopify/ProductVariant/111";
+const V2 = "gid://shopify/ProductVariant/222";
+const variant = (id: string, sku: string | null) => ({ id, sku });
 
-async function seed() {
+async function seed(opts: { amphora?: boolean } = {}) {
   await q(`INSERT INTO orders (id, order_number, subtotal, email, shipping_name, shipping_address1, shipping_zip,
              shipping_city, shipping_province, shipping_country, shipping_phone, locale)
            VALUES ('100', '#100', 0, 'a@example.com', 'Ana Ruiz Garcia', 'Calle Mayor 12', '28001', 'Madrid', 'Madrid', 'Spain', '600000000', 'es')`);
@@ -71,6 +78,8 @@ async function seed() {
   await q(line, [SUB, 1, "L1", FLI1]);
   await q(line, [SUB, 2, "L2", FLI2]);
   await ensureEffect(scope, ref);
+  // An Amphora create planned on the shipment makes the agreement check read the SKUs.
+  if (opts.amphora) await ensureEffect(scope, { shipmentId: SHIP, kind: "amphora_create", commandKey: "" });
 }
 
 const ref = { shipmentId: SHIP, kind: "shopify_return" as const, commandKey: "" };
@@ -87,6 +96,7 @@ beforeEach(async () => {
   vi.stubGlobal("fetch", fetchStub);
   orderAnswer = () => json(200, { order: ORDER });
   nodesAnswer = () => json(200, { data: { nodes: [node(FLI1, 1), node(FLI2, 1)] } });
+  skusAnswer = () => json(200, { data: { nodes: [variant(V1, "SKU-1"), variant(V2, "SKU-2")] } });
 });
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -157,5 +167,68 @@ describe("the shopify_return effect", () => {
     orderAnswer = () => json(404, { errors: "Not Found" });
     expect(await run()).toMatchObject({ status: "rejected", state: "refused" });
     expect((await effect()).last_error).toMatch(/Shopify has no order 100/);
+  });
+});
+
+// T9 fix round (Codex #1 + #6): the lifecycle's SKU read. A missing SKU
+// refuses the whole agreement and fails the submission, so absence may only
+// come from a complete, authoritative answer on the pinned 2026-01 client.
+describe("variantSkus: absence only from a complete answer, on the pinned client", () => {
+  const notFatal = (e: unknown) => e instanceof Error && !FatalError.is(e);
+
+  it.each([
+    ["HTTP 503", () => new Response("upstream unavailable", { status: 503 })],
+    ["HTTP 500 with a well-formed body", () => json(500, { data: { nodes: [null, null] } })],
+    ["GraphQL errors (throttled)", () => json(200, { errors: [{ message: "Throttled", extensions: { code: "THROTTLED" } }] })],
+    ["no data.nodes", () => json(200, { data: {} })],
+    ["fewer nodes than ids", () => json(200, { data: { nodes: [variant(V1, "SKU-1")] } })],
+    ["more nodes than ids", () => json(200, { data: { nodes: [variant(V1, "SKU-1"), variant(V2, "SKU-2"), null] } })],
+    ["a node answering another id", () => json(200, { data: { nodes: [variant(V2, "SKU-2"), variant(V1, "SKU-1")] } })],
+    ["a variant node without its sku field", () => json(200, { data: { nodes: [{ id: V1 }, variant(V2, "SKU-2")] } })],
+  ])("%s → a plain (retryable) Error", async (_name, answer) => {
+    skusAnswer = answer;
+    await expect(variantSkus(["111", V2])).rejects.toSatisfy(notFatal);
+  });
+
+  it("a complete answer: a null node, a non-variant node and a variant with no SKU are absent; the rest are read", async () => {
+    const V3 = "gid://shopify/ProductVariant/333";
+    const V4 = "gid://shopify/ProductVariant/444";
+    skusAnswer = () => json(200, { data: { nodes: [variant(V1, "SKU-1"), null, {}, variant(V4, null)] } });
+    expect(await variantSkus(["111", V2, V3, "444"])).toEqual({ "111": "SKU-1" });
+  });
+
+  it("(F6) goes to the pinned 2026-01 endpoint", async () => {
+    await variantSkus(["111", "222"]);
+    expect(String(fetchStub.mock.calls.at(-1)![0])).toBe(`https://shop.invalid/admin/api/${SHOPIFY_LIFECYCLE_API_VERSION}/graphql.json`);
+    expect(SHOPIFY_LIFECYCLE_API_VERSION).toBe("2026-01");
+  });
+});
+
+describe("the shopify_return effect with an Amphora create planned (the SKU read)", () => {
+  const subState = async () => (await q(`SELECT state FROM return_submissions WHERE id = $1`, [SUB]))[0].state;
+
+  it.each([
+    ["HTTP 200 with {data:{}} (Codex #1)", () => json(200, { data: {} })],
+    ["SKU read 503", () => new Response("", { status: 503 })],
+    ["SKU read with GraphQL errors", () => json(200, { errors: [{ message: "Internal error" }] })],
+    ["SKU read with fewer nodes", () => json(200, { data: { nodes: [variant(V1, "SKU-1")] } })],
+  ])("%s → the step retries (plain Error); nothing refused, the submission still processing", async (_name, answer) => {
+    await seed({ amphora: true });
+    skusAnswer = answer;
+    await expect(run()).rejects.toSatisfy((e: unknown) => e instanceof Error && !FatalError.is(e));
+    expect(await effect()).toMatchObject({ state: "undispatched", last_error: null });
+    expect(await subState()).toBe("processing");
+    expect(await q(`SELECT dedupe_key FROM ops_alerts`)).toEqual([]);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("a complete answer: a null node or a variant without a SKU → refused, the submission failed", async () => {
+    await seed({ amphora: true });
+    skusAnswer = () => json(200, { data: { nodes: [null, variant(V2, null)] } });
+    expect(await run()).toMatchObject({ status: "rejected", state: "refused" });
+    expect((await effect()).last_error).toMatch(/row 1: variant 111 resolves to no SKU/);
+    expect((await effect()).last_error).toMatch(/row 2: variant 222 resolves to no SKU/);
+    expect(await subState()).toBe("failed");
+    expect(send).not.toHaveBeenCalled();
   });
 });

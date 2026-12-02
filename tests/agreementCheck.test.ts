@@ -22,10 +22,7 @@ vi.mock("react", async (importOriginal) => ({
 }));
 const shopify = vi.hoisted(() => ({ refundable: vi.fn(), skus: vi.fn() }));
 vi.mock("@/lib/fulfillmentLines", () => ({ refundableQuantities: shopify.refundable }));
-vi.mock("@/db/queries", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/db/queries")>()),
-  getVariantSkusByIds: shopify.skus,
-}));
+vi.mock("@/lib/lifecycle/variantSkus", () => ({ variantSkus: shopify.skus }));
 
 import { checkAgreement, MAX_CUSTOMS_LINES } from "@/lib/lifecycle/agreementCheck";
 import { systemTarget } from "@/lib/server/identity";

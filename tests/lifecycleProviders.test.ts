@@ -38,8 +38,8 @@ vi.mock("@/db/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/db/queries")>()),
   shopifyGraphQL: shopify.graphql,
   getOrderTotal: shopify.total,
-  getVariantSkusByIds: shopify.skus,
 }));
+vi.mock("@/lib/lifecycle/variantSkus", () => ({ variantSkus: shopify.skus }));
 const refundable = vi.hoisted(() => ({ fn: vi.fn() }));
 vi.mock("@/lib/fulfillmentLines", () => ({ refundableQuantities: refundable.fn }));
 vi.mock("@/lib/server/replacementOrder", () => ({

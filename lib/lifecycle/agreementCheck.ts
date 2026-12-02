@@ -12,7 +12,7 @@ import "server-only";
 import { sql } from "drizzle-orm";
 import { FatalError } from "workflow";
 import { readQuery } from "@/db/drizzle";
-import { getVariantSkusByIds } from "@/db/queries";
+import { variantSkus } from "@/lib/lifecycle/variantSkus";
 import { refundableQuantities } from "@/lib/fulfillmentLines";
 import type { EffectKind, LifecycleScope } from "@/lib/lifecycle/effects";
 import { parseShippingName, requiresCustomsData, type CorreosParcelLine, type CorreosSender } from "@/lib/server/shipping";
@@ -99,7 +99,7 @@ export async function checkAgreement(scope: LifecycleScope, shipmentId: string):
   let skus: Record<string, string> = {};
   if (planned.has("amphora_create")) {
     const variants = agreed.filter((l) => l.variant_id !== null && l.variant_id !== undefined).map((l) => String(l.variant_id));
-    skus = variants.length ? await getVariantSkusByIds(variants) : {};
+    skus = variants.length ? await variantSkus(variants) : {};
     for (const l of agreed) {
       if (l.variant_id === null || l.variant_id === undefined) continue;
       if (!skus[String(l.variant_id)]) problem(l.productsorder_id, `variant ${l.variant_id} resolves to no SKU`);

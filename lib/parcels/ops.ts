@@ -361,11 +361,11 @@ export async function resolveShortfall(
   if (!opts.write) return `would resolve shortfall ${input.shortfallId}`;
   const rows = rowsOf(
     await writeDb(job).execute(sql`
-      UPDATE receipt_shortfalls SET resolved_at = now()
+      UPDATE receipt_shortfalls
+         SET resolved_at = now(), resolved_by = ${input.by}, resolution_evidence = ${JSON.stringify({ note: input.evidence })}::jsonb
        WHERE id = ${input.shortfallId} AND resolved_at IS NULL
       RETURNING id`)
   );
-  console.log(`[registration-ops] shortfall ${input.shortfallId} resolved by ${input.by}: ${input.evidence}`);
   return rows.length ? `resolved ${input.shortfallId}` : `not open: ${input.shortfallId}`;
 }
 

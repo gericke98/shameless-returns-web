@@ -309,6 +309,9 @@ export const receiptShortfalls = pgTable(
     reopenCount: integer("reopen_count").notNull().default(0),
     /** F4-4a [F8]: the parcel the case is about; every OPEN case has one (0018/0019). */
     registrationId: uuid("registration_id"),
+    /** Set by an operator's resolution (registration-ops resolve-shortfall); NULL when an observation resolved it. */
+    resolvedBy: text("resolved_by"),
+    resolutionEvidence: jsonb("resolution_evidence"),
   },
   (table) => [
     unique("receipt_shortfalls_return_sku_key").on(table.amphoraReturnId, table.sku),

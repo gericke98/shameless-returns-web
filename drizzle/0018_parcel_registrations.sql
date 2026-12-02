@@ -277,6 +277,9 @@ ALTER TABLE "return_labels" ADD COLUMN IF NOT EXISTS "registration_id" uuid;
 
 -- ── shortfalls are a parcel's [F8] ────────────────────────────────────────
 ALTER TABLE "receipt_shortfalls" ADD COLUMN IF NOT EXISTS "registration_id" uuid;
+-- An operator's resolution (registration-ops resolve-shortfall) names who and why.
+ALTER TABLE "receipt_shortfalls" ADD COLUMN IF NOT EXISTS "resolved_by" text;
+ALTER TABLE "receipt_shortfalls" ADD COLUMN IF NOT EXISTS "resolution_evidence" jsonb;
 CREATE UNIQUE INDEX IF NOT EXISTS "receipt_shortfalls_registration_sku_uq"
   ON "receipt_shortfalls" ("registration_id", "sku") WHERE "registration_id" IS NOT NULL;
 

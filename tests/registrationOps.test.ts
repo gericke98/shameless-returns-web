@@ -145,4 +145,14 @@ describe("registration-ops allocate / reissue / link / investigations", () => {
     expect(await (await ops()).releaseStale({ submissionId: a.id, by: "santi" }, settle, W)).toMatch(/not awaiting payment/);
     expect(settle).not.toHaveBeenCalled();
   });
+
+  it("resolve-shortfall records who resolved it and why", async () => {
+    const { reg } = await sharedParcel();
+    const [{ id }] = await q(`INSERT INTO receipt_shortfalls (registration_id, amphora_return_id, order_id, sku, declared_qty, received_qty)
+                              VALUES ($1::uuid, 'RET x', '100', 'SKU-1', 2, 1) RETURNING id`, [reg]);
+    expect(await (await ops()).resolveShortfall(sys as any, { shortfallId: id, by: "santi", evidence: "customer kept one" }, W)).toMatch(/^resolved/);
+    expect(await q(`SELECT resolved_by, resolution_evidence FROM receipt_shortfalls WHERE id = $1`, [id])).toEqual([
+      { resolved_by: "santi", resolution_evidence: { note: "customer kept one" } },
+    ]);
+  });
 });

@@ -11,7 +11,7 @@ import { isInternationalOrder } from "@/lib/countries";
 import { sweepSelfReturns } from "@/lib/server/selfReturnSweep";
 import { alertOps } from "@/lib/server/opsAlert";
 import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
-import { abandonExpiredSubmissions } from "@/db/submissions";
+import { settleStaleProposals } from "@/lib/server/checkoutSettlement";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { systemTarget } from "@/lib/server/identity";
 import { describeError } from "@/lib/describeError";
@@ -31,6 +31,9 @@ import { describeError } from "@/lib/describeError";
  * webhook if Amphora ever enables it, and cannot double-email.
  */
 export const maxDuration = 60;
+
+/** The share of this run that settling stale proposals may take (Stripe reads); the rest is Amphora's. */
+const STALE_PROPOSAL_BUDGET_MS = 15_000;
 // Always hit Amphora; a cached response would defeat the point.
 export const dynamic = "force-dynamic";
 
@@ -88,14 +91,25 @@ export async function GET(req: Request) {
   const job = systemTarget("amphora-sync");
 
   // Bookkeeping, before the Amphora call so an Amphora outage does not skip
-  // it: a submission whose Stripe session has expired (24 h) can no longer be
-  // paid. Nothing depends on it for correctness — a newer checkout supersedes
-  // it either way — so a failure is logged, not alerted.
+  // it: proposals awaiting payment for longer than a Stripe session can stay
+  // open are SETTLED on Stripe's evidence (lib/server/checkoutSettlement.ts,
+  // F4-1 T9.2) — an expired session releases the proposal's lines, a complete
+  // one is accepted exactly as the webhook would. Age only selects them; it
+  // never proves nobody paid. Each order's credential is minted here (F1).
   let abandonedSubmissions = 0;
   try {
-    abandonedSubmissions = (await abandonExpiredSubmissions(job)).length;
+    const settled = await settleStaleProposals((orderId) => systemTarget(orderId, "amphora-sync"), {
+      deadline: Date.now() + STALE_PROPOSAL_BUDGET_MS,
+    });
+    abandonedSubmissions = settled.released.length;
+    for (const f of settled.failed) {
+      console.error(`[amphora-sync] proposal ${f.submission} not settled: ${f.error}`);
+    }
+    for (const u of settled.unsettled) {
+      console.error(`[amphora-sync] proposal ${u.submission} left awaiting payment: ${u.detail}`);
+    }
   } catch (error: any) {
-    console.error("[amphora-sync] could not expire submissions:", describeError(error));
+    console.error("[amphora-sync] could not settle stale proposals:", describeError(error));
   }
 
   let returns;

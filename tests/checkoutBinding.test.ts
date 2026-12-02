@@ -43,6 +43,7 @@ const basket = {
 };
 
 const sessions: any[] = [];
+const expired: string[] = [];
 const stripeHook: { duringCreate: () => Promise<void> } = { duringCreate: async () => {} };
 const shopify = { shipped: true };
 
@@ -65,9 +66,13 @@ vi.mock("@/lib/stripe", () => ({
     checkout: {
       sessions: {
         create: async (args: any) => {
-          sessions.push(args);
+          const n = sessions.push(args);
           await stripeHook.duringCreate();
-          return { id: `cs_${sessions.length}`, url: `https://stripe.test/${sessions.length}` };
+          return { id: `cs_${n}`, url: `https://stripe.test/${n}` };
+        },
+        expire: async (id: string) => {
+          expired.push(id);
+          return { id, status: "expired" };
         },
       },
     },
@@ -91,6 +96,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   await pg.exec("DELETE FROM submission_lines; DELETE FROM return_submissions");
   sessions.length = 0;
+  expired.length = 0;
   stripeHook.duringCreate = async () => {};
   shopify.shipped = true;
   process.env.NEXT_PUBLIC_APP_URL = "https://returns.test";
@@ -133,6 +139,9 @@ describe("createStripeUrl binds the session to the agreement it saved", () => {
     expect(rows.map((r: any) => r.state).sort()).toEqual(["awaiting_payment", "superseded"]);
     // Only the surviving submission carries a session.
     expect(rows.find((r: any) => r.state === "superseded").stripe_session_id).toBeNull();
+    // T9.2 (d): the session that failed to attach is expired, so it can never
+    // be paid — its URL was never handed out. The surviving one is untouched.
+    expect(expired).toEqual(["cs_1"]);
   });
 
   it("agrees nothing and charges nothing for a line Shopify never shipped", async () => {

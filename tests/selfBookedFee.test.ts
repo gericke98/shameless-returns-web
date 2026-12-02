@@ -63,8 +63,10 @@ vi.mock("@/lib/fulfillmentLines", () => ({
 vi.mock("@/db/queries", () => ({
   getOrderTotal: async () => ({ id: order.id, fulfillments: [] }),
 }));
+vi.mock("@/lib/server/checkoutSettlement", () => ({
+  proposeAgreement: async (orderId: string) => ({ ok: true, submission: { id: "sub-1", orderId } }),
+}));
 vi.mock("@/lib/server/submissionScope", () => ({
-  proposeSubmission: async (orderId: string) => ({ ok: true, submission: { id: "sub-1", orderId } }),
   attachStripeSession: async () => true,
 }));
 vi.mock("@/lib/orderAccess", () => ({ hasOrderAccess: async () => true }));

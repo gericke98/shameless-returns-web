@@ -457,6 +457,22 @@ describe("an approved payment is the amount Santi stated (D1/D2, 30 Oct)", () =>
     ]);
   });
 
+  it("T9.2 (e): a line a live submission holds is refused by the database — a held refusal, nothing recorded", async () => {
+    shopify("CLOSED", 1);
+    await seedRow(20);
+    // A portal submission in processing holds row 20 (drizzle/0017 one holder).
+    await q(`INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents,
+       outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
+       stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at)
+       VALUES ('44444444-4444-4444-8444-444444444444', '100', 'processing', 'refund', 'CORREOS', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, now())`);
+    await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action,
+       returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
+       VALUES ('44444444-4444-4444-8444-444444444444', 'processing', 20, '720', 1, 'DEVOLUCIÓN', 0, 0, 0, 0)`);
+    expect(await approve(20)).toEqual({ ok: false, held: "line-held-by-another-submission" });
+    expect(await q(`SELECT state FROM return_submissions`)).toEqual([{ state: "processing" }]);
+    expect(await q(`SELECT * FROM settlement_approvals`)).toEqual([]);
+  });
+
   it("refuses a line whose return Shopify says is another order's (stamped by variant): nothing recorded", async () => {
     shopify("CLOSED", 1);
     const own = answers.SettlementAdmissionReturn;

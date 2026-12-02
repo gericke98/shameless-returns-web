@@ -82,6 +82,7 @@ describe("db/drizzle on the real Neon driver (network stubbed)", () => {
       returnMethod: "CORREOS",
       agreement: buildAgreement({ lines, returnLegCents: 500, outboundLegCents: 0, feeCents: 500, selfBooked: false, tender: "refund" }),
       lines: [{ productsorderId: 1, shopifyLineItemId: "li-1", fulfillmentLineItemId: "fli-1", newVariantId: null, reason: "size", notes: null }],
+      supersede: null,
     };
 
     failNext.error = { message: "duplicate key value violates unique constraint", code: "23505" };

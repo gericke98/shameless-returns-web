@@ -7,6 +7,7 @@ import type { ReturnMethod } from "@/lib/returnMethods";
 import { proposeCurrentSelection, type ProposalRefusal } from "@/lib/submissionProposal";
 import type { VerifiedOrderId, VerifiedSubmission } from "./identity";
 import { attachStripeSession } from "./submissionScope";
+import { describeError } from "@/lib/describeError";
 import { appEnv } from "./serviceEnv";
 
 /** Read per checkout, never at import: without the app's URL, a checkout
@@ -144,6 +145,20 @@ export const createStripeUrl = async (
   });
   if (!(await attachStripeSession(submission, stripeSession.id))) {
     // Superseded between the insert and now: a newer checkout owns the order.
+    // This session's URL is never handed out, and it is expired so it can
+    // never be paid (F4-1 T9.2): a proposal without a session never had a
+    // payable checkout, which is what lets the abandonment job release one on
+    // "no session" (checkoutSettlement.ts settleStaleProposals). If the
+    // expiry fails the session still lapses at Stripe in 24 h unpaid — no URL
+    // reached the customer — and the failure is logged.
+    try {
+      await stripeClient().checkout.sessions.expire(stripeSession.id);
+    } catch (error) {
+      console.error(
+        `Checkout for order ${id}: session ${stripeSession.id} did not attach and could not be expired:`,
+        describeError(error)
+      );
+    }
     return { ok: false, reason: "submission-in-progress" };
   }
   return { ok: true, url: stripeSession.url, submission };

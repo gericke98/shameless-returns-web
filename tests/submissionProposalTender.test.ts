@@ -9,7 +9,8 @@ const proposeSubmission = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/settlement/stockGate", () => ({ acceptCoverage: async () => ({ kind: "covered" }) }));
 vi.mock("@/db/fees", () => ({ getFeeTable: vi.fn(async () => ({})) }));
 vi.mock("@/db/queries", () => ({ getOrderTotal: vi.fn(async () => ({})) }));
-vi.mock("@/lib/server/submissionScope", () => ({ proposeSubmission }));
+// proposeCurrentSelection saves through proposeAgreement (F4-1 T9.2).
+vi.mock("@/lib/server/checkoutSettlement", () => ({ proposeAgreement: proposeSubmission }));
 vi.mock("@/lib/feeLegs", () => ({ feeLegsForOrder: vi.fn(() => ({})) }));
 vi.mock("@/lib/fees", () => ({
   resolveFee: vi.fn(() => ({ feeCents: 500, returnLegCents: 500, outboundLegCents: 0 })),

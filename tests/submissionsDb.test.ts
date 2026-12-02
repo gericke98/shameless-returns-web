@@ -56,12 +56,19 @@ const agreementFor = (lines: ValuedLine[]) =>
  */
 const rowId = (orderId: string, n: number) => Number(orderId.replace(/\D/g, "")) * 1000 + n;
 
+/**
+ * The database half of a proposal: the earlier proposal (if any) is the one
+ * superseded, by its id and session. Stripe's half — settling a proposal that
+ * has a session before it is replaced — is tests/checkoutSettlement.test.ts.
+ */
 async function propose(orderId: string, lines = [line(rowId(orderId, 1), "DEVOLUCIÓN", 5000)]) {
-  const { proposeSubmission } = await repo();
+  const { proposeSubmission, awaitingProposalOf } = await repo();
+  const prior = await awaitingProposalOf(vid(orderId));
   const result = await proposeSubmission(vid(orderId), {
     returnMethod: "CORREOS",
     agreement: agreementFor(lines),
     lines: lines.map((l) => meta(l.id, l.action === "CAMBIO" ? "gid://shopify/ProductVariant/9" : null)),
+    supersede: prior ? { id: prior.submission.id, stripeSessionId: prior.stripeSessionId } : null,
   });
   if (!result.ok) throw new Error("conflict");
   return result.submission;
@@ -175,16 +182,6 @@ describe("db/submissions against Postgres", () => {
     expect(await acceptFreeSubmission(owing)).toBeNull();
   });
 
-  it("abandons only awaiting submissions older than 25 hours", async () => {
-    const { abandonExpiredSubmissions } = await repo();
-    const fresh = await propose("o1");
-    const stale = await propose("o2");
-    await pg.query("UPDATE return_submissions SET created_at = now() - interval '26 hours' WHERE id = $1", [stale.id]);
-
-    expect(await abandonExpiredSubmissions(sys)).toEqual([stale.id]);
-    expect(await stateOf(fresh)).toBe("awaiting_payment");
-  });
-
   it("confirms rows by id from the submission, even after they were edited", async () => {
     const { recordConfirmation } = await repo();
     await pg.exec(`INSERT INTO productsorder (id, order_id, variant_id, action, new_variant_id) VALUES
@@ -236,7 +233,7 @@ describe("db/submissions against Postgres", () => {
     // A double click: two requests, same order, same instant.
     const { proposeSubmission } = await repo();
     const lines = [line(1, "DEVOLUCIÓN", 5000)];
-    const input = { returnMethod: "CORREOS", agreement: agreementFor(lines), lines: [meta(1)] };
+    const input = { returnMethod: "CORREOS", agreement: agreementFor(lines), lines: [meta(1)], supersede: null };
 
     const results = await Promise.all([proposeSubmission(vid("o1"), input), proposeSubmission(vid("o1"), input)]);
 

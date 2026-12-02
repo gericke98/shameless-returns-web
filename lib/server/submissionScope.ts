@@ -52,34 +52,75 @@ export const rowNotHeldBySettlement = (rowAlias: SQL) => sql`NOT EXISTS (
 const isUniqueViolation = (error: any) => (error?.code ?? error?.cause?.code) === "23505";
 
 /**
- * Record a new agreement for the order and supersede any earlier one still
- * awaiting payment, in ONE transaction of TWO statements (F4-1 T9.1):
+ * The order's proposal still awaiting payment, if any, with the Stripe session
+ * its checkout attached (null while its checkout is still being created, or if
+ * it never needed one). Read so the earlier proposal can be settled on
+ * Stripe's evidence before a new one replaces it (lib/server/checkoutSettlement.ts).
+ */
+export async function awaitingProposalOf(
+  orderId: VerifiedOrderId
+): Promise<{ submission: VerifiedSubmission; stripeSessionId: string | null } | null> {
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT id, stripe_session_id FROM return_submissions
+       WHERE order_id = ${orderId} AND ${awaitingPayment(sql`return_submissions`)}`)
+  );
+  if (rows.length > 1) throw new Error(`order ${orderId} has ${rows.length} proposals awaiting payment`);
+  if (rows.length === 0) return null;
+  return {
+    submission: boundSubmission(orderId, String(rows[0].id)),
+    stripeSessionId: rows[0].stripe_session_id ? String(rows[0].stripe_session_id) : null,
+  };
+}
+
+/**
+ * Record a new agreement for the order, superseding the earlier proposal
+ * `supersede` names, in ONE transaction of TWO statements (F4-1 T9.1/T9.2):
  *
- *   1. supersede the earlier proposal;
+ *   1. supersede the earlier proposal — by compare-and-set on its id AND the
+ *      session it had when it was settled (`stripe_session_id IS NOT DISTINCT
+ *      FROM`): a session that attached since is never superseded unseen;
  *   2. insert the new one and its lines.
+ *
+ * `supersede` is required: the caller (checkoutSettlement.ts
+ * `proposeAgreement`) has settled the earlier proposal on Stripe's evidence,
+ * or read that there is none (`null`).
  *
  * Two statements, not one: a line's `submission_state` follows its
  * submission's state by a cascading foreign key, and a referential action runs
  * at the END of the statement that changed the parent — while the one-holder
  * index is checked as each line is inserted. In one statement the superseded
- * proposal would still hold its lines when the new ones arrive. Two proposals
- * racing for the same order cannot both pass the one-awaiting index, and no
- * proposal can take a line another submission holds (the one-holder index):
- * either is a unique violation, reported as `conflict`.
+ * proposal would still hold its lines when the new ones arrive. A proposal
+ * still awaiting payment that this call did not supersede (a different session,
+ * or one that appeared since) fails the one-awaiting index; a line another
+ * submission holds fails the one-holder index: either is a unique violation,
+ * reported as `conflict`.
  */
 export async function proposeSubmission(
   orderId: VerifiedOrderId,
-  input: { returnMethod: string; agreement: Agreement; lines: readonly SubmissionLineInput[] }
+  input: {
+    returnMethod: string;
+    agreement: Agreement;
+    lines: readonly SubmissionLineInput[];
+    supersede: { id: string; stripeSessionId: string | null } | null;
+  }
 ): Promise<{ ok: true; submission: VerifiedSubmission } | { ok: false; conflict: true }> {
   const a = input.agreement;
   const lines = lineRecords(input.agreement, input.lines);
+  const supersede = input.supersede
+    ? [
+        sql`
+        UPDATE return_submissions SET state = 'superseded'
+         WHERE id = ${input.supersede.id} AND order_id = ${orderId}
+           AND ${awaitingPayment(sql`return_submissions`)}
+           AND stripe_session_id IS NOT DISTINCT FROM ${input.supersede.stripeSessionId}
+        RETURNING id`,
+      ]
+    : [];
 
   try {
-    const [, inserted] = await writeDb(orderId).transact([
-      sql`
-        UPDATE return_submissions SET state = 'superseded'
-         WHERE order_id = ${orderId} AND ${awaitingPayment(sql`return_submissions`)}
-        RETURNING id`,
+    const results = await writeDb(orderId).transact([
+      ...supersede,
       sql`
         WITH ins AS (
           INSERT INTO return_submissions (
@@ -95,7 +136,7 @@ export async function proposeSubmission(
         ${insertLines(lines)}
         SELECT id, (SELECT count(*) FROM lines)::int AS line_count FROM ins`,
     ]);
-    return { ok: true, submission: boundSubmission(orderId, insertedId(inserted, lines.length)) };
+    return { ok: true, submission: boundSubmission(orderId, insertedId(results.at(-1), lines.length)) };
   } catch (error: any) {
     if (isUniqueViolation(error)) return { ok: false, conflict: true };
     throw error;

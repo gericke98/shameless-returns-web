@@ -105,8 +105,10 @@ vi.mock("@/lib/fulfillmentLines", () => ({
   resolveFulfillmentLineItems: async (lines: Array<{ productsorderId: number }>) =>
     new Map(lines.map((l) => [l.productsorderId, `gid://shopify/FulfillmentLineItem/${l.productsorderId}`])),
 }));
+vi.mock("@/lib/server/checkoutSettlement", () => ({
+  proposeAgreement: async (orderId: string) => ({ ok: true, submission: { id: "sub-1", orderId } }),
+}));
 vi.mock("@/lib/server/submissionScope", () => ({
-  proposeSubmission: async (orderId: string) => ({ ok: true, submission: { id: "sub-1", orderId } }),
   attachStripeSession: async () => true,
 }));
 vi.mock("@/lib/orderAccess", () => ({ hasOrderAccess: async () => true }));

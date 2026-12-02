@@ -250,10 +250,11 @@ vi.mock("@/lib/server/opsAlertOutbox", () => ({
   },
 }));
 
-// Submission expiry rides on this cron; its SQL is covered by
-// tests/submissionsDb.test.ts.
-const abandon = vi.fn(async (): Promise<string[]> => []);
-vi.mock("@/db/submissions", () => ({ abandonExpiredSubmissions: () => abandon() }));
+// Settling stale proposals rides on this cron; its SQL and Stripe evidence are
+// covered by tests/checkoutSettlement.test.ts.
+const emptyReport = () => ({ released: [] as string[], paid: [], unsettled: [], failed: [], budgetExhausted: false });
+const abandon = vi.fn(async (..._args: any[]): Promise<ReturnType<typeof emptyReport>> => emptyReport());
+vi.mock("@/lib/server/checkoutSettlement", () => ({ settleStaleProposals: (...args: any[]) => abandon(...args) }));
 
 const alerts: Array<{ subject: string; body: string }> = [];
 vi.mock("@/lib/server/opsAlert", () => ({
@@ -472,11 +473,15 @@ describe("amphora-sync cron — scope and resilience", () => {
 
   it("still expires stale submissions when Amphora is unreachable", async () => {
     state.listThrows = true;
-    abandon.mockResolvedValueOnce(["s1"]);
+    abandon.mockResolvedValueOnce({ ...emptyReport(), released: ["s1"] });
 
     await call({ authorization: "Bearer s3cret" });
 
     expect(abandon).toHaveBeenCalledTimes(1);
+    // Each order's credential is minted by the route (F1): the mint binds the job name.
+    const [mint, options] = abandon.mock.calls[0];
+    expect(mint("13100000000000")).toBe("13100000000000");
+    expect(options.deadline).toBeGreaterThan(Date.now());
   });
 
   it("does not let a failing submission expiry stop the sync", async () => {

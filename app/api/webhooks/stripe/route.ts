@@ -1,17 +1,12 @@
 import { alertOps } from "@/lib/server/opsAlert";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
-import type { PaidOutcome } from "@/db/submissions";
-import { verifiedByStripeSignature, type VerifiedOrderId } from "@/lib/server/identity";
-import { acceptPaidSubmission, submissionOf } from "@/lib/server/submissionScope";
-import { startLifecycle } from "@/lib/lifecycle/run";
-import { awaitsLifecycle } from "@/lib/submissionStates";
-import db, { writeDb } from "@/db/drizzle";
+import { verifiedByStripeSignature } from "@/lib/server/identity";
+import { submissionOf } from "@/lib/server/submissionScope";
+import { applyCheckoutPayment, paymentIntentOf } from "@/lib/server/checkoutSettlement";
 import { getOrderById, getOrderByIdFresh } from "@/db/queries";
-import { orders } from "@/db/schema";
 import { parseCheckoutMetadata } from "@/lib/checkoutMetadata";
 import { stripeClient } from "@/lib/stripe";
 import { stripeWebhookEnv } from "@/lib/server/serviceEnv";
-import { eq } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { headers } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
@@ -91,58 +86,6 @@ async function alertPaidButNoReturn(
 }
 
 /**
- * Start (or find) the submission's lifecycle run. A failure is logged only:
- * intent is recorded, so lifecycle recovery (B7) starts the run; Stripe still
- * gets its 200.
- */
-async function startRun(id: VerifiedOrderId, submissionId: string, generation: number) {
-  try {
-    await startLifecycle(id, submissionId, generation);
-  } catch (error) {
-    console.error(`Stripe webhook: lifecycle not started for submission ${submissionId} (recovery owns it):`, describeErrorWithStack(error));
-  }
-}
-
-/**
- * The customer paid, and we deliberately confirmed nothing: the payment is not
- * the one the submission asked for. Either it paid an OLD checkout the
- * customer had already replaced (another tab), or its amount, currency,
- * status or session do not match what was agreed. Confirming it would create
- * a return for terms nobody paid for, so a human decides: refund it in
- * Stripe, or honour it. Nothing here moves money.
- *
- * Through the outbox, keyed on the session: a redelivered webhook is one alert.
- */
-async function alertPaymentNotConfirmed(
-  orderId: string,
-  session: Stripe.Checkout.Session,
-  paymentIntentId: string | null,
-  outcome: Exclude<PaidOutcome, { kind: "accepted" } | { kind: "duplicate" }>
-) {
-  const why =
-    outcome.kind === "superseded"
-      ? `it pays a checkout the customer had already replaced (submission ${outcome.state})`
-      : outcome.kind === "mismatch"
-        ? `it does not match the agreed terms: ${outcome.detail}`
-        : `its submission does not exist`;
-  await enqueueOpsAlert({
-    dedupeKey: `paid-unconfirmed:${session.id}`,
-    subject: `[returns] PAID, NOT CONFIRMED — order ${orderId}`,
-    body: [
-      `Stripe took a payment for order ${orderId} and NO return was created, because ${why}.`,
-      ``,
-      `Session:        ${session.id}`,
-      `Payment intent: ${paymentIntentId ?? "(none)"}`,
-      `Amount:         ${((session.amount_total ?? 0) / 100).toFixed(2)} ${String(session.currency ?? "").toUpperCase()}`,
-      ``,
-      `Nothing was refunded automatically. Check the order's current submission`,
-      `(return_submissions), then either refund this payment in Stripe or`,
-      `honour it by hand — do not do both.`,
-    ].join("\n"),
-  });
-}
-
-/**
  * A paid session that names no submission (S3 R3): nothing is confirmed.
  * Through the outbox, keyed on the session: a redelivery is one alert.
  */
@@ -197,10 +140,7 @@ export async function POST(req: Request) {
       // so the order its metadata names is one Stripe vouches we created this
       // checkout for (F1 spec §1): the credential for every write below.
       const id = verifiedByStripeSignature(metadata);
-      const paymentIntentId =
-        typeof session.payment_intent === "string"
-          ? session.payment_intent
-          : session.payment_intent?.id ?? null;
+      const paymentIntentId = paymentIntentOf(session);
       // Una vez se ha procesado el pago vamos con los siguientes pasos
       try {
         const submissionId = metadata.submissionId;
@@ -217,59 +157,12 @@ export async function POST(req: Request) {
         }
         // The submission must be THIS order's: a submission id alone is not
         // a capability (F1 spec §1). One the order does not own is reported
-        // exactly like one that does not exist.
+        // exactly like one that does not exist. Acceptance is the one path
+        // every Stripe-evidence reader shares (lib/server/checkoutSettlement.ts):
+        // accept only the payment this submission asked for, store the
+        // PaymentIntent, start the run; a redelivery is a `duplicate`.
         const submission = await submissionOf(id, submissionId);
-        // Accept only the payment this submission asked for: this session,
-        // this amount, EUR, paid.
-        const outcome: PaidOutcome = submission
-          ? await acceptPaidSubmission(submission, {
-              sessionId: session.id,
-              amountTotal: session.amount_total ?? null,
-              currency: session.currency ?? null,
-              paymentStatus: session.payment_status ?? null,
-              paymentIntent: paymentIntentId,
-            })
-          : { kind: "unknown-submission" };
-
-        // A redelivery of a payment already taken: nothing is accepted twice.
-        // A submission still in `processing` may be one whose first delivery
-        // died between intent and starting its run, so the redelivery starts
-        // it — idempotent per generation (lib/lifecycle/run.ts): if the run
-        // exists, this finds it.
-        if (outcome.kind === "duplicate") {
-          if (submission && awaitsLifecycle(outcome.state)) {
-            await startRun(id, submission.id, outcome.generation);
-          }
-          return NextResponse.json({ received: true });
-        }
-        if (outcome.kind !== "accepted" || !submission) {
-          await alertPaymentNotConfirmed(
-            id,
-            session,
-            paymentIntentId,
-            outcome.kind === "accepted" ? { kind: "unknown-submission" } : outcome
-          );
-          return NextResponse.json({ received: true });
-        }
-
-        // The order's payment is the ACCEPTED one — stored only now, so paying
-        // an old checkout cannot overwrite it. A cancellation refunds this
-        // intent without a human searching Stripe by hand.
-        if (paymentIntentId) {
-          try {
-            await writeDb(id)
-              .update(orders)
-              .set({ stripePaymentIntent: paymentIntentId })
-              .where(eq(orders.id, id));
-          } catch (error) {
-            console.error(`Could not store payment intent for order ${id}:`, describeErrorWithStack(error));
-          }
-        }
-
-        // Intent is recorded (processing + shipment + the agreed lane's planned
-        // effects, one statement). The lifecycle run does the rest: the Shopify
-        // return, the booking, the email.
-        await startRun(id, submission.id, outcome.generation);
+        await applyCheckoutPayment(id, submission, session);
       } catch (error) {
         // Before intent was recorded (the submission lookup or the accept
         // itself failed), or while alerting: the payment is taken and this

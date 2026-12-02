@@ -8,7 +8,7 @@ import { getFeeTable } from "@/db/fees";
 import { getOrderTotal } from "@/db/queries";
 import type { SubmissionLineInput } from "@/db/submissions";
 import type { VerifiedOrderId, VerifiedSubmission } from "@/lib/server/identity";
-import { proposeSubmission } from "@/lib/server/submissionScope";
+import { proposeAgreement } from "@/lib/server/checkoutSettlement";
 import { acceptCoverage } from "@/lib/settlement/stockGate";
 import type { Agreement } from "@/lib/agreement";
 import { feeLegsForOrder } from "@/lib/feeLegs";
@@ -97,9 +97,12 @@ async function currentAgreement(orderId: VerifiedOrderId, isCredit: boolean | nu
 
 /**
  * Save the current selection as a submission awaiting payment, superseding
- * any earlier one. `submission-in-progress` when another submission for the
- * same order is being saved at the same instant (a double submit): that one
- * carries on, and this one must not open a second checkout for the same goods.
+ * any earlier one once Stripe's evidence says it can no longer be paid
+ * (lib/server/checkoutSettlement.ts `proposeAgreement`, F4-1 T9.2).
+ * `submission-in-progress` when the earlier one was paid or may still be, when
+ * another submission for the same order is being saved at the same instant (a
+ * double submit), or when another submission holds one of these lines: that
+ * one carries on, and this one must not open a second checkout for the same goods.
  */
 export async function proposeCurrentSelection(
   orderId: VerifiedOrderId,
@@ -122,7 +125,7 @@ export async function proposeCurrentSelection(
     if (coverage.kind === "short") return { ok: false, reason: "replacement-unavailable" };
   }
 
-  const proposed = await proposeSubmission(orderId, {
+  const proposed = await proposeAgreement(orderId, {
     returnMethod: method,
     agreement: current.agreement,
     lines: current.lines,

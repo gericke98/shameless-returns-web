@@ -96,22 +96,41 @@ describe("backfill-amphora-return-ids", () => {
     const out = await backfillAmphoraReturnIds(mint, { write: true });
     expect(out.outcomes.map((o) => o.kind)).toEqual(["ops", "ops"]);
     expect(out.outcomes.map((o) => (o as any).why)).toEqual([
-      "Amphora has no live return for this order",
-      "Amphora has no live return for this order",
+      "Amphora has no live return of ours for this order",
+      "Amphora has no live return of ours for this order",
     ]);
     expect(await shipments()).toEqual([]);
   });
 
-  it("two live records (an API return and the SHP shadow): writes nothing, lists both for ops", async () => {
+  it("H1 (i): our RET plus Amphora's SHP shadow (external_id null): the shadow is not ours — RET is written", async () => {
     await legacy(1, "100");
     amphora.byName = amphora.byId = [ret("RET 1", "100", "APROVED"), ret("SHP 100", "100", "PENDING", null)];
     const out = await backfillAmphoraReturnIds(mint, { write: true });
+    expect(out.outcomes).toEqual([expect.objectContaining({ kind: "written", returnId: "RET 1" })]);
+    expect(amphora.idCalls).toEqual([["RET 1"]]); // the shadow is not even confirmed
+    expect(await shipments()).toEqual([
+      { submission_id: sub(1), order_id: "100", method: "AMPHORA", amphora_return_id: "RET 1", amphora_external_id: null },
+    ]);
+  });
+
+  it("H1 (ii): two live records carrying our external_id: writes nothing, lists both for ops", async () => {
+    await legacy(1, "100");
+    amphora.byName = amphora.byId = [ret("RET 1", "100", "APROVED"), ret("RET 2", "100", "PENDING"), ret("SHP 100", "100", "PENDING", null)];
+    const out = await backfillAmphoraReturnIds(mint, { write: true });
     expect(out.outcomes).toEqual([
-      expect.objectContaining({ kind: "ops", why: "Amphora has 2 live returns for this order", returnIds: [
+      expect.objectContaining({ kind: "ops", why: "Amphora has 2 live returns of ours for this order", returnIds: [
         "RET 1 (APROVED, external_id 100)",
-        "SHP 100 (PENDING, external_id null)",
+        "RET 2 (PENDING, external_id 100)",
       ] }),
     ]);
+    expect(await shipments()).toEqual([]);
+  });
+
+  it("only a shadow (external_id null) for the order: not ours — zero, for ops", async () => {
+    await legacy(1, "100");
+    amphora.byName = amphora.byId = [ret("SHP 100", "100", "PENDING", null)];
+    const out = await backfillAmphoraReturnIds(mint, { write: true });
+    expect(out.outcomes).toEqual([expect.objectContaining({ kind: "ops", why: "Amphora has no live return of ours for this order" })]);
     expect(await shipments()).toEqual([]);
   });
 

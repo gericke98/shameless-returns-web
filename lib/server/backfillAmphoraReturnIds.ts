@@ -16,8 +16,10 @@ import "server-only";
 //
 // Per submission:
 //   1. read Amphora by the order's NAME (50 per call, every page) and keep the
-//      records that are this order's — `external_id` = our order id, or
-//      `order_id` = `SHP <order id>` — and not finished;
+//      records that are OURS — `external_id` = our order id (only our own POST
+//      ever sets it: explicit ownership, Santi 2026-12-02, H1) — and not
+//      finished. A record with a null `external_id` is Amphora's Shopify-channel
+//      shadow (`SHP <order id>`, PENDING forever): not ours, ignored;
 //   2. confirm each by ID. The name view lags (2026-12-02: it still showed
 //      PENDING after an approve), and a cancelled return vanishes from the
 //      API: only a record the by-id read returns, still this order's and
@@ -68,9 +70,9 @@ export async function backfillCandidates(): Promise<BackfillCandidate[]> {
   }));
 }
 
-/** This order's live record: the coordinator's rule, applied to both reads. */
+/** Our live record for this order (H1): ours by `external_id`, not finished. Applied to both reads. */
 const liveFor = (orderId: string) => (r: AmphoraReturn) =>
-  (r.external_id === orderId || r.order_id === `SHP ${orderId}`) && !FINISHED.has(String(r.internal_status));
+  r.external_id === orderId && !FINISHED.has(String(r.internal_status));
 
 function chunks<T>(items: readonly T[]): T[][] {
   const out: T[][] = [];
@@ -132,11 +134,11 @@ export async function backfillAmphoraReturnIds(
     const live = confirmed.get(c.submissionId)!;
     const seen = named.get(c.submissionId)!.map((r) => `${r.id} (${r.internal_status})`);
     if (live.length === 0) {
-      ops(c, seen.length === 0 ? "Amphora has no live return for this order" : `the order-name view showed ${seen.join(", ")}, the by-id read confirms none live`);
+      ops(c, seen.length === 0 ? "Amphora has no live return of ours for this order" : `the order-name view showed ${seen.join(", ")}, the by-id read confirms none live`);
       continue;
     }
     if (live.length > 1) {
-      ops(c, `Amphora has ${live.length} live returns for this order`, live.map((r) => `${r.id} (${r.internal_status}, external_id ${r.external_id ?? "null"})`));
+      ops(c, `Amphora has ${live.length} live returns of ours for this order`, live.map((r) => `${r.id} (${r.internal_status}, external_id ${r.external_id ?? "null"})`));
       continue;
     }
     const returnId = String(live[0].id);

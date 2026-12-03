@@ -25,7 +25,7 @@ import { readQuery, writeDb } from "@/db/drizzle";
 import type { SystemTarget } from "@/lib/server/identity";
 import { cancellableAccepted, isAwaitingPayment } from "@/lib/submissionStates";
 import { recordLegacyParcel, recordParcelDecision, type ParcelDecisionPayload } from "./legacyParcel";
-import { registrationLocks } from "./locks";
+import { registrationLocks, rowLocks } from "./locks";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 const need = (value: string | undefined | null, what: string): string => {
@@ -238,7 +238,18 @@ export async function link(
 export const LINE_DISPOSITIONS = ["not-a-return", "paid-outside", "no-payment-decided"] as const;
 export const PARCEL_DISPOSITIONS = ["never-shipped", "historical-settled", "duplicate-record"] as const;
 
-/** A row's terminal disposition: from now on no legacy submission is ever recorded for it. */
+/**
+ * A row's terminal disposition: from now on nothing pays for it (Codex F2).
+ *
+ * Disposition and admission exclude each other under the SAME locks (R3-5):
+ * the submissions that ever held the row ORDER BY id, their shipments, the
+ * row's live parcel, then the row itself (ops level). After them, in one
+ * transaction, the disposition is refused when a live submission still holds
+ * the row (that submission owns it: cancel it first) or when any non-
+ * reconciliation settlement operation already names the row (an admitted
+ * obligation — even a rejected one is resent by recovery). The admission CAS
+ * (ledger.ts insertAdmission) and the legacy writers refuse a disposed row.
+ */
 export async function disposeRow(
   job: SystemTarget,
   input: { productsorderId: number; disposition: string; by: string; evidence: string },
@@ -249,17 +260,34 @@ export async function disposeRow(
   if (!(LINE_DISPOSITIONS as readonly string[]).includes(input.disposition)) {
     return `refused: --disposition must be one of ${LINE_DISPOSITIONS.join(", ")}`;
   }
-  const [row] = rowsOf(await readQuery(sql`SELECT id, order_id FROM productsorder WHERE id = ${input.productsorderId}`));
-  if (!row) return `refused: no row ${input.productsorderId}`;
-  if (!opts.write) return `would dispose row ${input.productsorderId} as ${input.disposition}`;
-  const written = rowsOf(
-    await writeDb(job).execute(sql`
-      INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by)
-      VALUES (${input.productsorderId}, ${row.order_id}, ${input.disposition}, ${JSON.stringify({ note: input.evidence })}::jsonb, ${input.by})
-      ON CONFLICT (productsorder_id) DO NOTHING
-      RETURNING productsorder_id`)
-  );
-  return written.length ? `disposed row ${input.productsorderId} as ${input.disposition}` : `row ${input.productsorderId} was already disposed`;
+  const po = Number(input.productsorderId);
+  const [row] = rowsOf(await readQuery(sql`SELECT id, order_id FROM productsorder WHERE id = ${po}`));
+  if (!row) return `refused: no row ${po}`;
+  if (!opts.write) return `would dispose row ${po} as ${input.disposition}`;
+  let results: any[];
+  try {
+    results = await writeDb(job).transact([
+      ...rowLocks(po),
+      sql`SELECT assert_true(NOT EXISTS (
+            SELECT 1 FROM submission_lines sl
+             WHERE sl.productsorder_id = ${po}
+               AND sl.submission_state IN ('awaiting_payment', 'processing', 'accepted', 'failed')), 'row-held-by-live-submission')`,
+      sql`SELECT assert_true(NOT EXISTS (
+            SELECT 1 FROM settlement_operations o JOIN return_submissions s ON s.id = o.submission_id
+             WHERE ${po} = ANY (o.members) AND s.state <> 'reconciled'), 'row-has-admitted-obligation')`,
+      sql`
+        INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by)
+        VALUES (${po}, ${row.order_id}, ${input.disposition}, ${JSON.stringify({ note: input.evidence })}::jsonb, ${input.by})
+        ON CONFLICT (productsorder_id) DO NOTHING
+        RETURNING productsorder_id`,
+    ]);
+  } catch (error: any) {
+    const pg = error?.cause?.code ? error.cause : error;
+    if (pg?.code === "RG001") return `refused: ${pg.message}`;
+    throw error;
+  }
+  const written = rowsOf(results[results.length - 1]);
+  return written.length ? `disposed row ${po} as ${input.disposition}` : `row ${po} was already disposed`;
 }
 
 /** A discovered return / Amphora record / label that belongs to no parcel, disposed with evidence. */

@@ -24,6 +24,7 @@ import { rootOrderIdOf } from "@/lib/server/replacementOrder";
 import { readPayingOrder, readReturnFacts } from "./facts";
 import {
   approvalsOf,
+  firstDisposition,
   holdOf,
   insertAdmission,
   insertHold,
@@ -100,6 +101,10 @@ export async function admit(cap: WriteCapability, submissionId: string, requeste
       const [po, rec] = Array.from(reconciled)[0];
       return { ok: false, held: `reconciliation-${rec.state}:${po}` };
     }
+    // Codex F2: a row a human disposed (not-a-return, paid-outside,
+    // no-payment-decided) is terminal; the CAS re-checks it under the locks.
+    const disposed = await firstDisposition(admitIds);
+    if (disposed) return { ok: false, held: `disposed:${disposed.disposition}:${disposed.productsorderId}` };
     const existing = await operationsOf(submissionId);
 
     const [order] = await db.select().from(orders).where(eq(orders.id, submission.orderId));

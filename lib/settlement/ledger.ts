@@ -270,6 +270,17 @@ export async function submissionsOfRows(productsorderIds: readonly number[]): Pr
   return new Map(rows.map((r) => [Number(r.productsorder_id), String(r.submission_id)]));
 }
 
+/** The first of `ids` a human disposed (line_dispositions), or null. */
+export async function firstDisposition(ids: readonly number[]): Promise<{ productsorderId: number; disposition: string } | null> {
+  if (ids.length === 0) return null;
+  const [row] = rowsOf(
+    await readQuery(sql`SELECT productsorder_id, disposition FROM line_dispositions
+                         WHERE productsorder_id = ANY (${`{${ids.map(Number).join(",")}}`}::int[])
+                         ORDER BY productsorder_id LIMIT 1`)
+  );
+  return row ? { productsorderId: Number(row.productsorder_id), disposition: String(row.disposition) } : null;
+}
+
 /**
  * S3: the reconciliation records (drizzle/0009) that still stand on these
  * rows — an operation of a `reconciled` submission that is done (the line was
@@ -378,6 +389,9 @@ export async function insertAdmission(cap: WriteCapability, input: {
          AND (holder IS NULL OR holder = 'settlement')
          AND NOT ${blockingHold(sql`return_submissions.id`)}
          AND NOT EXISTS (SELECT 1 FROM (${coverageSql(input.rows)}) c WHERE c.outcome <> 'covered')
+         -- Codex F2: a disposed row is terminal — never admitted (disposeRow takes the same locks)
+         AND NOT EXISTS (SELECT 1 FROM line_dispositions d
+                          WHERE d.productsorder_id = ANY (${sql`${`{${[...input.rows, ...(input.reservedOnly ?? [])].map(Number).join(",")}}`}::int[]`}))
          AND NOT EXISTS (SELECT 1 FROM unnest(${sql`${`{${(input.reservedOnly ?? []).map(Number).join(",")}}`}::int[]`}) AS m(po)
                           WHERE NOT EXISTS (SELECT 1 FROM receipt_reservations x WHERE x.productsorder_id = m.po))
       RETURNING id

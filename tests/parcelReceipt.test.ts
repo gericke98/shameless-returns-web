@@ -149,6 +149,30 @@ describe("receipt per parcel (PGlite)", () => {
     expect(await rows(env.pg, "SELECT * FROM receipt_reservations")).toEqual([]);
   });
 
+  it("Codex F2: a disposed row is never admitted, and a held or admitted row is never disposed", async () => {
+    const ops = await import("@/lib/parcels/ops");
+    const W = { write: true };
+    const a = await seedSubmission(env.pg as any, { lines: [line(1)], parcel: { received: "all" } });
+    // A live submission holds the row: the disposition is refused (cancel it first).
+    expect(await ops.disposeRow(sys as any, { productsorderId: 1, disposition: "no-payment-decided", by: "santi", evidence: "x" }, W))
+      .toBe("refused: row-held-by-live-submission");
+    // A disposition that got in anyway (the pre-fix order) can never be paid.
+    await env.pg.query(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by)
+                        VALUES (1, '100', 'paid-outside', '{}', 'santi')`);
+    expect(await admit(a)).toMatchObject({ admitted: false });
+    expect(await rows(env.pg, "SELECT count(*)::int AS n FROM settlement_operations")).toEqual([{ n: 0 }]);
+  });
+
+  it("Codex F2: an admitted obligation blocks a disposition even once its submission is no longer live", async () => {
+    const ops = await import("@/lib/parcels/ops");
+    const a = await seedSubmission(env.pg as any, { lines: [line(1)], parcel: { received: "all" } });
+    expect(await admit(a)).toMatchObject({ admitted: true });
+    await env.pg.query(`UPDATE return_submissions SET state = 'cancelled' WHERE id = $1`, [a.id]);
+    expect(await ops.disposeRow(sys as any, { productsorderId: 1, disposition: "paid-outside", by: "santi", evidence: "x" }, { write: true }))
+      .toBe("refused: row-has-admitted-obligation");
+    expect(await rows(env.pg, "SELECT count(*)::int AS n FROM line_dispositions")).toEqual([{ n: 0 }]);
+  });
+
   it("a row in no live parcel has no registration record", async () => {
     await seedSubmission(env.pg, { lines: [line(5)], parcel: false });
     expect((await coverage([5]))[0]).toMatchObject({ outcome: "no_registration_record", registrationId: null });

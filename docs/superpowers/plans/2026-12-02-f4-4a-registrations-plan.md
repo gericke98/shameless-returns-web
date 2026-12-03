@@ -327,3 +327,11 @@ Codex verify 1: 13/16 closed; F4/F10/F12 open + 3 new. Fixed in 9331f23, bc76502
 - **R3-6 investigations (amended):** completion counts every live line of the subject; an unowned line is complete
   only when some submission settled its row or the customer never confirmed it.
 Gates (implementer): tsc 0, eslint clean, 182 files / 2092 passed, build OK. Codex verify 2 pending.
+
+## Fix round 3 decisions (2026-12-03, coordinator) — after Codex verify 2 (6/6 closed, 3 new)
+- **R3-6 (re-amended, supersedes round 2's rule):** a subject line is complete only on terminal evidence —
+  `settled_at` on an owning/settling row, a historical receipt reservation, or a `line_dispositions` row. Selection
+  state (`confirmed`) is never evidence.
+- **holder_command:** composite FK (holder_command, order) → registration_commands(id, order); NULL-safe CHECK.
+- **R3-5:** no automatic retry on `membership-changed` (rule 1); the refusal is returned/persisted and the next
+  invocation (command re-run, cron tick, webhook redelivery, operator) re-plans with the new set.

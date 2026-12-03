@@ -331,6 +331,60 @@ export async function cancelAmphoraReturn(returnId: string): Promise<AmphoraRetu
   return data.return_order;
 }
 
+// ── Tickets (company-api.yaml, tag "Tickets") ────────────────────────────────
+//
+// One open ticket per (type, order): `tickets/create` refuses a second with a
+// 422. A ticket is bound to an Amphora ORDER (`order_id` / `entity_id`), never
+// to a return id (#313313: a `RET <n>` return belongs to its `SHP <id>`
+// order). The id `add_message` takes is the row's `gap` as `tickets/get`
+// returns it ("{type} {order id} {source}"; shameless-agent amphora-api.md,
+// verified 2026-09-09). A message carries no id of its own: Amphora's stamp
+// `date` is the only identity it exposes (shameless-agent tools/tickets.py
+// `ack --through` matches on it).
+
+/** The registered company user Amphora accepts for us (a personal address 422s). */
+export const AMPHORA_COMPANY_USER = "hello@shamelesscollective.com";
+
+export type AmphoraTicketMessage = { date?: string; side?: string; user?: string; message?: string };
+export type AmphoraTicket = {
+  gap?: string | null;
+  legacy_gap?: string | null;
+  ticket_uid?: string | null;
+  entity_id?: string | null;
+  scope?: string | null;
+  subcategory?: string | null;
+  is_closed?: boolean;
+  messages?: AmphoraTicketMessage[];
+};
+
+/** Every ticket on one Amphora entity (an order id), open and closed. Read-only. */
+export async function getAmphoraTickets(entityId: string, opts: { timeout?: number } = {}): Promise<AmphoraTicket[]> {
+  const data = await amphoraRequest<{ tickets?: AmphoraTicket[] }>("POST", "/tickets/get", { body: { entity_id: entityId }, ...opts });
+  return data?.tickets ?? [];
+}
+
+/** `tickets/create` on an Amphora order, as our company user. One-way: a sent ticket cannot be unsent. */
+export async function createAmphoraTicket(
+  input: { orderId: string; subcategory: string; message: string },
+  opts: { timeout?: number } = {}
+): Promise<{ ticket_id?: string; order_id?: string }> {
+  return amphoraRequest("POST", "/tickets/create", {
+    body: {
+      ticket_type: "order",
+      subcategory: input.subcategory,
+      message: input.message,
+      order_id: input.orderId,
+      company_user: { email: AMPHORA_COMPANY_USER },
+    },
+    ...opts,
+  });
+}
+
+/** `tickets/add_message` on an OPEN ticket, by its id (`gap`). One-way. */
+export async function addAmphoraTicketMessage(ticketId: string, message: string, opts: { timeout?: number } = {}): Promise<void> {
+  await amphoraRequest("POST", "/tickets/add_message", { body: { id: ticketId, message, user: AMPHORA_COMPANY_USER }, ...opts });
+}
+
 /** Create an outbound order (the replacement leg of an exchange). */
 export async function createAmphoraOrder(input: CreateOrderInput): Promise<unknown> {
   const order = {

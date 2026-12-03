@@ -50,8 +50,15 @@ import { ServiceNotConfigured } from "@/lib/server/serviceEnv";
 import { neverSendsAgain } from "./effectStates";
 import { registrationLocks, registrationMembers, withFrozenMembers, MEMBERSHIP_CHANGED } from "@/lib/parcels/locks";
 import { REFUSAL_CONTINUES } from "./lanes";
+import { changeFailure } from "@/lib/methodChange/outcomes";
 
-export type EffectKind = "shopify_return" | "correos_label" | "amphora_create" | "amphora_approve" | "notify";
+/** The change an effect row belongs to, for its consequence (drizzle/0025 `method_change_id`). */
+const changeOf = (row: Pick<EffectRow, "method_change_id" | "command_key">) => ({
+  methodChangeId: row.method_change_id ?? null,
+  commandKey: row.command_key,
+});
+
+export type EffectKind = "shopify_return" | "correos_label" | "amphora_create" | "amphora_approve" | "amphora_pickup" | "notify";
 
 /** An effect is named by its owner, kind and command key — never by content. */
 export type ShipmentEffectRef = { shipmentId: string; kind: EffectKind; commandKey: string };
@@ -143,6 +150,8 @@ export type EffectRow = {
   seq: number | null;
   dispatched_at: Date | string | null;
   applied_at: Date | string | null;
+  /** Change-method (drizzle/0025): the method change that owns this effect, if one does. */
+  method_change_id?: string | null;
 };
 
 /**
@@ -252,7 +261,24 @@ type Alert = { dedupeKey: string; subject: string; body: string };
  * T9.4): a statement over the `changed` CTE (it must change nothing unless
  * `changed` has a row) and the alert that reports it.
  */
-export type Consequence = { statement: SQL; alert: Alert };
+export type Consequence = {
+  statement: SQL;
+  alert: Alert;
+  /**
+   * More of the same consequence, each a data-modifying CTE over `sub` (it
+   * must change nothing unless `sub` has a row) and never touching the row
+   * `changed` decided (one statement updates a row once).
+   */
+  follow?: SQL[];
+};
+
+/** The consequence's CTEs after `changed`: `sub`, its follow-ups, and the consequence's alert `q2`. */
+function consequenceCtes(consequence: Consequence | null): SQL {
+  const none = sql`SELECT NULL::uuid AS id WHERE false`;
+  const follow = (consequence?.follow ?? []).map((f, i) => sql`, ${sql.raw(`f${i}`)} AS (${f})`);
+  return sql`sub AS (${consequence ? consequence.statement : none})${sql.join(follow, sql``)},
+             q2 AS (${consequence ? opsAlertStatement(consequence.alert, sql`EXISTS (SELECT 1 FROM sub)`) : none})`;
+}
 
 /**
  * A definitive outcome, its consequence and their alerts, as ONE statement
@@ -280,9 +306,8 @@ export async function terminalWrite(
   const results = await writeDb(cap).transact([
     ...locks,
     sql`WITH changed AS (${change}),
-             sub AS (${consequence ? consequence.statement : sql`SELECT NULL::uuid AS id WHERE false`}),
-             q1 AS (${effectAlert ? opsAlertStatement(effectAlert, changed) : sql`SELECT NULL::uuid AS id WHERE false`}),
-             q2 AS (${consequence ? opsAlertStatement(consequence.alert, sql`EXISTS (SELECT 1 FROM sub)`) : sql`SELECT NULL::uuid AS id WHERE false`})
+             ${consequenceCtes(consequence)},
+             q1 AS (${effectAlert ? opsAlertStatement(effectAlert, changed) : sql`SELECT NULL::uuid AS id WHERE false`})
         SELECT (SELECT count(*) FROM changed)::int AS changed, (SELECT count(*) FROM sub)::int AS sub,
                (SELECT count(*) FROM q1)::int AS q1, (SELECT count(*) FROM q2)::int AS q2`,
   ]);
@@ -330,8 +355,13 @@ export const FAILED_SUBMISSION_CONTRACT =
 export async function refusalConsequence(
   kind: EffectKind,
   outcome: RefusalOutcome,
-  ctx: { submissionId: string; orderId: string; reason: string }
+  ctx: { submissionId: string; orderId: string; reason: string; methodChangeId?: string | null; commandKey?: string }
 ): Promise<Consequence | null> {
+  // Change-method C7: a change's approve or pickup that will never happen
+  // fails the change (its own row names it, rule 4) — lib/methodChange/outcomes.ts.
+  if (ctx.methodChangeId && (kind === "amphora_approve" || kind === "amphora_pickup")) {
+    return changeFailure(ctx.methodChangeId, { ...ctx, kind, commandKey: ctx.commandKey ?? "" });
+  }
   if (kind !== "shopify_return") return null;
   const [paid] = rowsOf(
     await readQuery(sql`
@@ -562,7 +592,8 @@ type ClaimResult =
  * prior read. A failed claim guard records `refused` ("withheld: …") in the
  * same transaction.
  */
-async function claim<Req>(spec: EffectSpec<Req>, effectId: string, request: unknown): Promise<ClaimResult> {
+async function claim<Req>(spec: EffectSpec<Req>, row: EffectRow, request: unknown): Promise<ClaimResult> {
+  const effectId = row.id;
   const { scope } = spec;
   const owner = ownerOf(spec);
   const token = crypto.randomUUID();
@@ -570,6 +601,13 @@ async function claim<Req>(spec: EffectSpec<Req>, effectId: string, request: unkn
   // parcel and attempt it was prepared for — never to whatever is current.
   const guard = spec.claimGuard?.(request as Req);
   const withheld = guard ? `withheld: ${guard.reason}` : null;
+  // A withheld effect is OUR definitive "no": its consequence (a method
+  // change's approve or pickup fails the change, C7) lands in the same
+  // statement as the refusal (T9.4).
+  const consequence =
+    guard && owner.kind === "shipment"
+      ? await refusalConsequence(row.kind, "our-refused", { ...owner.scope, reason: withheld!, ...changeOf(row) })
+      : null;
   // Q3: the prerequisite, re-checked under the same locks; a guard refusal is
   // written only when it holds (an effect that waits is not refused).
   const ready = spec.prerequisite ? sql`AND (${spec.prerequisite.holds})` : sql``;
@@ -595,13 +633,16 @@ async function claim<Req>(spec: EffectSpec<Req>, effectId: string, request: unkn
       ...(guard
         ? [
             sql`
-              UPDATE shipment_effects e
-                 SET state = 'refused', last_error = ${withheld}, outcome_at = now()
-                FROM ${from}
-               WHERE ${where}
-                 ${ready}
-                 AND NOT (${guard.holds})
-              RETURNING e.id`,
+              WITH changed AS (
+                UPDATE shipment_effects e
+                   SET state = 'refused', last_error = ${withheld}, outcome_at = now()
+                  FROM ${from}
+                 WHERE ${where}
+                   ${ready}
+                   AND NOT (${guard.holds})
+                RETURNING e.id),
+              ${consequenceCtes(consequence)}
+              SELECT changed.id, (SELECT count(*) FROM q2)::int AS alerted FROM changed`,
           ]
         : []),
       ...(spec.prerequisite
@@ -621,7 +662,10 @@ async function claim<Req>(spec: EffectSpec<Req>, effectId: string, request: unkn
   const { results, prefix } = locked.value;
   const claimed = results[prefix] ?? [];
   if (claimed.length === 1) return { kind: "claimed", token: String(claimed[0].claim_token) };
-  if (guard && (results[prefix + 1] ?? []).length === 1) return { kind: "withheld", reason: guard.reason };
+  if (guard && (results[prefix + 1] ?? []).length === 1) {
+    if (consequence && Number(results[prefix + 1][0].alerted) > 0) noteQueued(consequence.alert);
+    return { kind: "withheld", reason: guard.reason };
+  }
   if (spec.prerequisite && (results[results.length - 1] ?? []).length === 1) {
     return { kind: "waiting", reason: spec.prerequisite.reason };
   }
@@ -678,7 +722,9 @@ async function recordRejected(
 ): Promise<boolean> {
   const scope = owner.scope;
   const consequence =
-    owner.kind === "shipment" ? await refusalConsequence(row.kind, "provider-rejected", { ...owner.scope, reason }) : null;
+    owner.kind === "shipment"
+      ? await refusalConsequence(row.kind, "provider-rejected", { ...owner.scope, reason, ...changeOf(row) })
+      : null;
   const written = await terminalWrite(
     scope.job,
     outcomeLocks(owner, row.id),
@@ -732,7 +778,7 @@ async function release(scope: EffectScope, effectId: string, token: string, reas
 async function recordRefused(owner: Owner, row: EffectRow, reason: string): Promise<boolean | typeof MEMBERSHIP_CHANGED> {
   const scope = owner.scope;
   const consequence =
-    owner.kind === "shipment" ? await refusalConsequence(row.kind, "our-refused", { ...owner.scope, reason }) : null;
+    owner.kind === "shipment" ? await refusalConsequence(row.kind, "our-refused", { ...owner.scope, reason, ...changeOf(row) }) : null;
   const { from, where } = ownedBy(owner, row.id);
   const written = await withOwnerLocks(owner, row.id, (locks) => terminalWrite(
     scope.job,
@@ -933,7 +979,7 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
     throw error; // a read failed before anything was claimed: Workflow retries the step
   }
 
-  const claimed = await claim(spec, row.id, request);
+  const claimed = await claim(spec, row, request);
   if (claimed.kind === "withheld") return { status: "withheld", reason: claimed.reason };
   if (claimed.kind === "waiting") return { status: "waiting", reason: claimed.reason };
   if (claimed.kind === "lost") return afterLostClaim(spec, row);

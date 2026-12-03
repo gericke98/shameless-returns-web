@@ -61,6 +61,7 @@ import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import { cancellationNotice, lifecycleMayDispatch } from "@/lib/submissionStates";
 import { SEND_FENCE_SECONDS, type EffectKind } from "./effects";
 import { approvePrerequisite } from "./providers/amphoraApprove";
+import { changeEffectRunnable } from "@/lib/methodChange/outcomes";
 import { stopsLifecycleSql } from "./lanes";
 import { labelOnFile } from "./preconditions";
 import { everVerified } from "@/lib/trackingAttemptStates";
@@ -316,7 +317,8 @@ export async function unplannedEffectsToRecover(limit: number): Promise<Unplanne
            (e.state = 'undispatched' AND e.created_at < now() - ${GRACE}::interval
              AND (CASE WHEN e.registration_id IS NOT NULL THEN r.state = 'live'
                        ELSE (${lifecycleMayDispatch(sql`s`)} OR ${cancellationNotice(sql`e`, sql`s`)})
-                            AND (e.kind <> 'amphora_approve' OR ${approvePrerequisite(sql`sh`)}) END))
+                            AND (e.kind <> 'amphora_approve' OR ${approvePrerequisite(sql`sh`)})
+                            AND ${changeEffectRunnable(sql`e`)} END))
            OR (e.state = 'dispatched' AND e.dispatched_at < now() - make_interval(secs => ${SEND_FENCE_SECONDS}))
            OR (e.state = 'resolved' AND e.resolution = 'confirmed' AND e.applied_at IS NULL)
          )

@@ -23,6 +23,7 @@ import { SELF_ALERT_AFTER_DAYS, SELF_REMINDER_AFTER_DAYS, type LaneMethod, type 
 import { labelOnFile } from "./preconditions";
 import { amphoraApproveEffect } from "./providers/amphoraApprove";
 import { amphoraCreateEffect } from "./providers/amphoraCreate";
+import { amphoraPickupEffect } from "./providers/amphoraPickup";
 import { correosLabelEffect } from "./providers/correosLabel";
 import { notifyEffect, type NotifyTemplate } from "./providers/notify";
 import { parcelNotifyEffect } from "./providers/parcelNotify";
@@ -68,6 +69,8 @@ function providerFor(scope: LifecycleScope, shipmentId: string, effect: PlannedE
       return amphoraCreateEffect(scope, shipmentId);
     case "amphora_approve":
       return amphoraApproveEffect(scope, shipmentId, effect.commandKey);
+    case "amphora_pickup":
+      return amphoraPickupEffect(scope, shipmentId, effect.commandKey);
     case "notify":
       // The reminder is claim-guarded (§1d) wherever it runs: the SELF run or
       // the unplanned-effect executor (F4-2 §1).

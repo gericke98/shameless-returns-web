@@ -13,7 +13,10 @@ import { FatalError } from "workflow";
 import { readQuery } from "@/db/drizzle";
 import { correosTrackingUrl } from "@/lib/correosLabel";
 import type { DispatchOutcome, LifecycleScope, ReconcileOutcome } from "@/lib/lifecycle/effects";
-import { approveAmphoraReturn, getAmphoraReturnsByIds, type AmphoraCarrierData } from "@/lib/server/amphora";
+import { approveAmphoraReturn, getAmphoraReturnsByIds, type AmphoraCarrierData, type AmphoraReturn } from "@/lib/server/amphora";
+import { STATUS_RANK } from "@/lib/registrationFacts";
+import { changeKey, collectionApproveKey } from "@/lib/methodChange/keys";
+import { approveConfirmedStatement } from "@/lib/methodChange/outcomes";
 import { DOMESTIC_APPROVAL_KEY } from "@/lib/lifecycle/lanes";
 import { sameTrackingNumber } from "@/lib/trackingNumber";
 import { amphoraEvidence, classifyAmphoraError } from "./amphoraCreate";
@@ -28,20 +31,32 @@ import { describeBody, httpAnswerOf, PROVIDER_TIMEOUT_MS, rowsOf, type ProviderE
  */
 export type AmphoraApproveRequest = {
   returnId: string;
-  carrierData: AmphoraCarrierData;
+  /** Null only for a method change's collection (C4): Amphora assigns the carrier and collects. */
+  carrierData: AmphoraCarrierData | null;
   /** The parcel prepared for: the claim approves only while it is still this shipment's (Codex F9). */
   registrationId: string;
   /** SELF only: the verified tracking attempt the carrier data came from. */
   trackingAttemptId?: string;
+  /** Change-method C4: the change whose collection this approves (`collection:<id>`), frozen with its target. */
+  methodChangeId?: string;
 };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** Amphora holds this return approved, pinned to OUR carrier number. */
+/**
+ * Amphora holds this return approved: pinned to OUR carrier number, or — for a
+ * method change's collection, which sends none (R2-8) — approved at all
+ * (`internal_status` ranked APROVED or later on the frozen id).
+ */
 async function approvedWithOurs(request: AmphoraApproveRequest) {
   const ret = (await getAmphoraReturnsByIds([request.returnId])).find((r) => r.id === request.returnId);
-  const ours = !!ret && ret.internal_status !== "PENDING" && sameTrackingNumber(ret.carrier_number, request.carrierData.carrier_number);
-  return { ret, ours };
+  return { ret, ours: !!ret && approvedAsRequested(ret, request) };
+}
+
+function approvedAsRequested(ret: AmphoraReturn, request: AmphoraApproveRequest): boolean {
+  if (ret.id !== request.returnId) return false;
+  if (request.carrierData === null) return (STATUS_RANK[String(ret.internal_status).toUpperCase()] ?? 0) >= STATUS_RANK.APROVED;
+  return ret.internal_status !== "PENDING" && sameTrackingNumber(ret.carrier_number, request.carrierData.carrier_number);
 }
 
 /**
@@ -58,6 +73,7 @@ async function approvedWithOurs(request: AmphoraApproveRequest) {
  *     `verified`, and of a shipment of THAT parcel.
  */
 export function approveClaimGuard(commandKey: string, request: AmphoraApproveRequest): { holds: SQL; reason: string } {
+  if (request?.methodChangeId !== undefined) return collectionClaimGuard(commandKey, request);
   const reason = "the parcel is not the prepared one, is not live, is shared, or the tracking attempt is no longer the verified one";
   if (!request?.registrationId || !UUID.test(request.registrationId)) return { holds: sql`false`, reason };
   const reg = request.registrationId;
@@ -79,6 +95,35 @@ export function approveClaimGuard(commandKey: string, request: AmphoraApproveReq
                ${attempt}`,
     reason,
   };
+}
+
+/**
+ * Change-method C4 / R2-8: a change's physical send (its collection approve,
+ * its pickup ticket) goes only while the change that owns it (the effect's
+ * `method_change_id`) is in `state` and its frozen target still stands: this
+ * AMPHORA shipment is the sole live member of the frozen parcel, which is
+ * live and still holds the frozen Amphora return. Over the claim's `sh` and `e`.
+ */
+export function changeTargetHolds(request: { methodChangeId?: string; registrationId: string; returnId: string }, state: string): SQL {
+  const changeId = request.methodChangeId ?? "";
+  if (!UUID.test(changeId) || !UUID.test(request.registrationId ?? "")) return sql`false`;
+  const reg = request.registrationId;
+  return sql`e.method_change_id = ${changeId}::uuid
+             AND sh.method = 'AMPHORA' AND sh.cancelled_at IS NULL AND sh.registration_id = ${reg}::uuid
+             AND EXISTS (SELECT 1 FROM method_changes mc
+                          WHERE mc.id = ${changeId}::uuid AND mc.state = ${state} AND mc.shipment_id = sh.id
+                            AND mc.registration_id = ${reg}::uuid AND mc.amphora_return_id = ${request.returnId})
+             AND EXISTS (SELECT 1 FROM parcel_registrations r
+                          WHERE r.id = ${reg}::uuid AND r.order_id = sh.order_id AND r.state = 'live'
+                            AND r.amphora_return_id = ${request.returnId})
+             AND NOT EXISTS (SELECT 1 FROM return_shipments o
+                              WHERE o.registration_id = ${reg}::uuid AND o.id <> sh.id AND o.cancelled_at IS NULL)`;
+}
+
+function collectionClaimGuard(commandKey: string, request: AmphoraApproveRequest): { holds: SQL; reason: string } {
+  const reason = "the method change is no longer committed, or its frozen parcel or Amphora return changed";
+  if (request.carrierData !== null || commandKey !== collectionApproveKey(request.methodChangeId ?? "")) return { holds: sql`false`, reason };
+  return { holds: changeTargetHolds(request, "committed"), reason };
 }
 
 /**
@@ -112,6 +157,31 @@ export function amphoraApproveEffect(
   commandKey: string
 ): ProviderEffect<AmphoraApproveRequest> {
   const { submissionId, orderId } = scope;
+
+  /**
+   * C4 / R2-8: the frozen request of change `changeId`'s collection approve —
+   * its frozen parcel and Amphora return, no carrier data. Refused (never
+   * sent) unless the change is `committed` and Amphora's record of that id is
+   * still PENDING.
+   */
+  async function prepareCollection(changeId: string): Promise<AmphoraApproveRequest> {
+    if (commandKey !== collectionApproveKey(changeId)) throw new FatalError(`${commandKey} is not change ${changeId}'s approve`);
+    const [change] = rowsOf(
+      await readQuery(sql`
+        SELECT mc.state, mc.shipment_id, mc.registration_id, mc.amphora_return_id FROM method_changes mc
+         WHERE mc.id = ${changeId}::uuid AND mc.submission_id = ${submissionId} AND mc.order_id = ${orderId}`)
+    );
+    if (!change) throw new FatalError(`method change ${changeId} is not submission ${submissionId}'s`);
+    if (String(change.shipment_id) !== shipmentId) throw new FatalError(`method change ${changeId} froze another shipment`);
+    if (change.state !== "committed") throw new FatalError(`method change ${changeId} is ${change.state}, not committed`);
+    const returnId = String(change.amphora_return_id);
+    const held = (await getAmphoraReturnsByIds([returnId])).find((r) => r.id === returnId);
+    if (!held || String(held.internal_status).toUpperCase() !== "PENDING") {
+      throw new FatalError(`Amphora holds ${returnId} as ${held?.internal_status ?? "nothing"}, not PENDING: no collection approve`);
+    }
+    return { returnId, registrationId: String(change.registration_id), methodChangeId: changeId, carrierData: null };
+  }
+
   return {
     claimGuard: (request) => approveClaimGuard(commandKey, request),
     prerequisite: {
@@ -129,6 +199,16 @@ export function amphoraApproveEffect(
     },
     async prepare() {
       providerConfig("amphora_approve"); // D3: refuses before anything is claimed
+      // Change-method C4: the effect's OWN row says whether a change owns it.
+      const [owner] = rowsOf(
+        await readQuery(sql`
+          SELECT e.method_change_id FROM shipment_effects e
+            JOIN return_shipments sh ON sh.id = e.shipment_id
+           WHERE e.shipment_id = ${shipmentId} AND e.kind = 'amphora_approve' AND e.command_key = ${commandKey}
+             AND sh.submission_id = ${submissionId} AND sh.order_id = ${orderId}`)
+      );
+      if (owner?.method_change_id) return prepareCollection(String(owner.method_change_id));
+      if (changeKey(commandKey)) throw new FatalError(`${commandKey} is a method change's key on an effect no change owns`);
       // F4-4a: the Amphora record and the locator are the PARCEL's.
       const [shipment] = rowsOf(
         await readQuery(sql`
@@ -181,7 +261,9 @@ export function amphoraApproveEffect(
     // this approval starts it after the commit (lib/lifecycle/dispatch.ts);
     // recovery covers a crash in between.
     onConfirmed: (_outcome, guard, request) =>
-      request?.trackingAttemptId
+      request?.methodChangeId
+        ? [approveConfirmedStatement(request.methodChangeId, guard)]
+        : request?.trackingAttemptId
         ? [
             sql`INSERT INTO shipment_effects (shipment_id, kind, command_key)
                 SELECT ${shipmentId}, 'notify', ${attemptNotifyKey("tracking-confirmed", request.trackingAttemptId)}
@@ -192,7 +274,16 @@ export function amphoraApproveEffect(
 
     async dispatch(request): Promise<DispatchOutcome> {
       try {
-        const ret = await approveAmphoraReturn(request.returnId, request.carrierData, { timeout: PROVIDER_TIMEOUT_MS });
+        const ret = await approveAmphoraReturn(request.returnId, request.carrierData ?? undefined, { timeout: PROVIDER_TIMEOUT_MS });
+        if (request.carrierData === null) {
+          // R2-8: a collection is evidenced by Amphora's record of the frozen
+          // id, approved — the answer's own record; otherwise the engine's
+          // reconcile reads it back by id.
+          if (ret && approvedAsRequested(ret, request)) {
+            return { kind: "confirmed", externalId: request.returnId, evidence: amphoraEvidence(ret) };
+          }
+          return { kind: "ambiguous", reason: `Amphora answered the approve of ${request.returnId} without an approved record of it` };
+        }
         return { kind: "confirmed", externalId: request.returnId, evidence: ret ? amphoraEvidence(ret) : null };
       } catch (error) {
         const answer = httpAnswerOf(error);

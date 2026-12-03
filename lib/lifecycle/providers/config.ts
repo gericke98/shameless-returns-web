@@ -32,6 +32,7 @@ type ConfigOf = {
   correos_label: CorreosLabelEnv;
   amphora_create: AmphoraEnv;
   amphora_approve: AmphoraEnv;
+  amphora_pickup: AmphoraEnv;
 };
 
 const READERS: { [K in ProviderKind]: () => ConfigOf[K] } = {
@@ -39,6 +40,8 @@ const READERS: { [K in ProviderKind]: () => ConfigOf[K] } = {
   correos_label: correosLabelEnv,
   amphora_create: amphoraEnv,
   amphora_approve: amphoraEnv,
+  // Change-method C4: the pickup ticket goes through the same Company API key.
+  amphora_pickup: amphoraEnv,
 };
 
 /** What each notify template reads: Postmark always, the app's URL for a portal link. */

@@ -29,6 +29,7 @@ import {
 import { startEffectDispatch } from "./run";
 import { specOf } from "./steps";
 import { attemptNotifyKey } from "./providers/notify";
+import { changeApproveConfirmed } from "@/lib/methodChange/outcomes";
 
 /** What effectDispatch is started with. Serializable: Workflow stores it. */
 export type DispatchInput = { effectId: string; orderId: string };
@@ -121,6 +122,9 @@ export async function startParcelEffects(
  */
 async function startFollowUps(job: VerifiedOrderId, kind: EffectKind, shipmentId: string, commandKey: string) {
   if (kind === "amphora_create") await wakeWaitingApprovals(job, shipmentId);
+  // Change-method C4: a change's collection approve confirmed — its pickup
+  // ticket and its "arranging" email were waiting on it (their prerequisite).
+  if (kind === "amphora_approve") await wakeChangeFollowUps(job, shipmentId, commandKey);
   if (kind === "amphora_approve" && UUID.test(commandKey)) {
     const [email] = rowsOf(
       await readQuery(sql`
@@ -135,6 +139,28 @@ async function startFollowUps(job: VerifiedOrderId, kind: EffectKind, shipmentId
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Start the executor of every undispatched effect of the change that owns
+ * this approve (its `method_change_id`) whose prerequisite — the approve,
+ * confirmed — now holds: its pickup and its arranging email. Called AFTER
+ * the confirmation's commit; a crash before it is recovery's.
+ */
+export async function wakeChangeFollowUps(job: VerifiedOrderId, shipmentId: string, approveKey: string): Promise<string[]> {
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT e.id FROM shipment_effects a
+        JOIN return_shipments sh ON sh.id = a.shipment_id
+        JOIN shipment_effects e ON e.method_change_id = a.method_change_id AND e.shipment_id = a.shipment_id
+       WHERE a.shipment_id = ${shipmentId} AND sh.order_id = ${job} AND a.kind = 'amphora_approve'
+         AND a.command_key = ${approveKey} AND a.method_change_id IS NOT NULL
+         AND e.id <> a.id AND e.state = 'undispatched' AND e.seq IS NULL AND ${changeApproveConfirmed(sql`e`)}
+       ORDER BY e.created_at, e.id`)
+  );
+  const ids = rows.map((r) => String(r.id));
+  for (const id of ids) await startEffectDispatch(job, id);
+  return ids;
+}
 
 /**
  * Q3 / R2 wakers: the parcel of `shipmentId` now holds its Amphora record (a

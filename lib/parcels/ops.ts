@@ -413,40 +413,48 @@ export async function releaseFailed(
   if (!opts.write) return `would release failed submission ${id} (order ${sub.order_id}) as cancelled`;
 
   const sh = sql`(SELECT sh.id FROM return_shipments sh WHERE sh.submission_id = ${id})`;
-  const results = await writeDb(job).transact([
-    // R3-5: submission, its shipment, its parcel.
-    sql`SELECT id FROM return_submissions WHERE id = ${id} FOR UPDATE`,
-    sql`SELECT id FROM return_shipments WHERE submission_id = ${id} FOR UPDATE`,
-    sql`SELECT r.id FROM parcel_registrations r
-         WHERE r.id IN (SELECT sh.registration_id FROM return_shipments sh WHERE sh.submission_id = ${id}) FOR UPDATE`,
-    // The decision, re-checked under the locks.
-    sql`
-      UPDATE return_submissions
-         SET state = 'cancelled', cancelled_by = ${input.by}, cancel_evidence = ${input.evidence}
-       WHERE id = ${id} AND ${failedSubmission(sql`return_submissions`)} AND holder IS NULL
-         AND NOT EXISTS (SELECT 1 FROM shipment_effects e WHERE e.shipment_id IN ${sh} AND e.state IN ('dispatched', 'unknown'))
-         AND NOT EXISTS (SELECT 1 FROM settlement_operations o WHERE o.submission_id = ${id})
-      RETURNING id`,
-    sql`
-      UPDATE return_shipments sh SET cancelled_at = now()
-       WHERE sh.submission_id = ${id} AND sh.cancelled_at IS NULL
-         AND EXISTS (SELECT 1 FROM return_submissions s WHERE s.id = ${id} AND ${cancelledState(sql`s`)})`,
-    sql`
-      UPDATE parcel_registrations r SET state = 'cancelled', cancelled_at = now()
-       WHERE r.state = 'live'
-         AND r.id IN (SELECT sh.registration_id FROM return_shipments sh WHERE sh.submission_id = ${id})
-         AND NOT EXISTS (SELECT 1 FROM return_shipments other WHERE other.registration_id = r.id AND other.cancelled_at IS NULL)`,
-    sql`
-      UPDATE productsorder p
-         SET confirmed = false, return_id = NULL, return_line_item_id = NULL, action = NULL,
-             reason = NULL, notes = NULL, new_variant_id = NULL, new_variant_title = NULL, changed = false
-       WHERE p.id IN (SELECT sl.productsorder_id FROM submission_lines sl WHERE sl.submission_id = ${id})
-         AND EXISTS (SELECT 1 FROM return_submissions s WHERE s.id = ${id} AND ${cancelledState(sql`s`)})
-         AND ${rowNotHeldBySettlement(sql`p`)}`,
-  ]);
-  return (results[3] ?? []).length === 1
-    ? `released ${id}: cancelled by ${input.by}; its lines are free`
-    : `refused: ${id} changed while it was being released — read it again`;
+  try {
+    await writeDb(job).transact([
+      // R3-5: submission, its shipment, its parcel.
+      sql`SELECT id FROM return_submissions WHERE id = ${id} FOR UPDATE`,
+      sql`SELECT id FROM return_shipments WHERE submission_id = ${id} FOR UPDATE`,
+      sql`SELECT r.id FROM parcel_registrations r
+           WHERE r.id IN (SELECT sh.registration_id FROM return_shipments sh WHERE sh.submission_id = ${id}) FOR UPDATE`,
+      // The decision, re-checked under the locks — and THIS transaction's
+      // consequences are bound to it (D5): if the CAS changed no row (another
+      // release, or anything else, got there first), the assertion aborts the
+      // whole transaction, so nothing below runs on a submission someone
+      // else already released (and whose lines may since belong to a new one).
+      sql`
+        WITH released AS (
+          UPDATE return_submissions
+             SET state = 'cancelled', cancelled_by = ${input.by}, cancel_evidence = ${input.evidence}
+           WHERE id = ${id} AND ${failedSubmission(sql`return_submissions`)} AND holder IS NULL
+             AND NOT EXISTS (SELECT 1 FROM shipment_effects e WHERE e.shipment_id IN ${sh} AND e.state IN ('dispatched', 'unknown'))
+             AND NOT EXISTS (SELECT 1 FROM settlement_operations o WHERE o.submission_id = ${id})
+          RETURNING id)
+        SELECT assert_true(EXISTS (SELECT 1 FROM released), 'release-changed')`,
+      sql`
+        UPDATE return_shipments sh SET cancelled_at = now()
+         WHERE sh.submission_id = ${id} AND sh.cancelled_at IS NULL`,
+      sql`
+        UPDATE parcel_registrations r SET state = 'cancelled', cancelled_at = now()
+         WHERE r.state = 'live'
+           AND r.id IN (SELECT sh.registration_id FROM return_shipments sh WHERE sh.submission_id = ${id})
+           AND NOT EXISTS (SELECT 1 FROM return_shipments other WHERE other.registration_id = r.id AND other.cancelled_at IS NULL)`,
+      sql`
+        UPDATE productsorder p
+           SET confirmed = false, return_id = NULL, return_line_item_id = NULL, action = NULL,
+               reason = NULL, notes = NULL, new_variant_id = NULL, new_variant_title = NULL, changed = false
+         WHERE p.id IN (SELECT sl.productsorder_id FROM submission_lines sl WHERE sl.submission_id = ${id})
+           AND ${rowNotHeldBySettlement(sql`p`)}`,
+    ]);
+  } catch (error: any) {
+    const pg = error?.cause?.code ? error.cause : error;
+    if (pg?.code === "RG001") return `refused: ${id} changed while it was being released — read it again`;
+    throw error;
+  }
+  return `released ${id}: cancelled by ${input.by}; its lines are free`;
 }
 
 // ── release-stale (R3-3) ─────────────────────────────────────────────────────

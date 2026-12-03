@@ -12,7 +12,7 @@ import { pg16Available, startPg16 } from "./support/pg16";
 // check, immutable snapshots and investigation clocks, bound open shortfalls.
 
 const F44 = "drizzle/0018_parcel_registrations.sql";
-const PRE = MIGRATIONS.filter((m) => m !== F44);
+const PRE = MIGRATIONS.slice(0, MIGRATIONS.indexOf(F44));
 
 function createTableFromSchema(table: PgTable): string {
   const config = getTableConfig(table);

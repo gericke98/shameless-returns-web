@@ -36,6 +36,7 @@ export const MIGRATIONS = [
   "drizzle/0016_operator_hold.sql",
   "drizzle/0017_return_lifecycle.sql",
   "drizzle/0018_parcel_registrations.sql",
+  "drizzle/0020_customer_paths_and_observation.sql",
 ];
 
 /**
@@ -83,6 +84,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
   if (last < 0) throw new Error(`no migration ${opts.through}`);
   const migrations = MIGRATIONS.slice(0, last + 1);
   const withParcels = migrations.includes("drizzle/0018_parcel_registrations.sql");
+  const withPayments = migrations.includes("drizzle/0020_customer_paths_and_observation.sql");
   const pg = new PGlite();
   const ready = (async () => {
     await pg.exec(createTableFromSchema(schema.orders));
@@ -106,7 +108,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
       ${withParcels ? PARCEL_TABLES_RESET : ""}
       DELETE FROM tracking_attempts; DELETE FROM shipment_effects; DELETE FROM return_labels;
       DELETE FROM return_shipments; ${withParcels ? PARCEL_LINKS_RESET : ""} DELETE FROM submission_lines; DELETE FROM return_submissions;
-      DELETE FROM ops_alerts; DELETE FROM productsorder; DELETE FROM orders;`);
+      ${withPayments ? "DELETE FROM order_payments;" : ""} DELETE FROM ops_alerts; DELETE FROM productsorder; DELETE FROM orders;`);
   }
 
   return { pg, db, transact, readQuery, reset, ready };

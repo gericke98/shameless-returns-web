@@ -1,7 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { vid, vsub } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
-import { seedSubmission } from "./support/settlementSeed";
+import { bindPaidSubmission, seedSubmission } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import { configureShopify } from "./support/serviceEnv";
 
@@ -30,12 +30,7 @@ const rowsOfOrder = async () =>
   q("SELECT id, confirmed, refunded, return_line_item_id FROM productsorder WHERE order_id='100' ORDER BY id");
 const claim = async () => (await import("@/lib/submissionCancellation")).claimOrderForCancellation(vid("100"), await rowsOfOrder());
 /** A paid submission: the card covered `cents` the garments did not. */
-const paid = (id: string, cents: number, intent: string | null) =>
-  env.pg.query(
-    `UPDATE return_submissions SET replacement_value_cents = returned_value_cents + $2, net_cents = -$2,
-       stripe_charge_cents = $2, stripe_payment_intent = $3 WHERE id = $1`,
-    [id, cents, intent]
-  );
+const paid = (id: string, cents: number, intent: string) => bindPaidSubmission(env.pg, id, cents, intent);
 const holders = async () => (await q("SELECT holder FROM return_submissions ORDER BY id")).map((r) => r.holder);
 
 beforeAll(() => env.ready);
@@ -90,11 +85,15 @@ describe("claimOrderForCancellation", () => {
     expect(await holders()).toEqual([null]);
   });
 
-  it("refuses a paid submission that stores no PaymentIntent of its own", async () => {
+  it("a paid submission that stores no PaymentIntent of its own cannot exist (drizzle/0020)", async () => {
     const a = await seedSubmission(env.pg);
-    await paid(a.id, 500, null);
-    expect(await claim()).toMatchObject({ ok: false, reason: "needs-support" });
-    expect(await holders()).toEqual([null]);
+    await expect(
+      env.pg.query(
+        `UPDATE return_submissions SET replacement_value_cents = returned_value_cents + 500, net_cents = -500,
+           stripe_charge_cents = 500 WHERE id = $1`,
+        [a.id]
+      )
+    ).rejects.toThrow(/return_submissions_paid_has_payment_check/);
   });
 
   it("refuses a legacy submission cancelled together with another: its payment cannot be attributed", async () => {

@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
-import { planFor, seedSubmission } from "./support/settlementSeed";
+import { bindPaidSubmission, planFor, seedSubmission } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import { sys, vid } from "./support/verified";
 
@@ -119,7 +119,8 @@ describe("registration-ops cancel (R3-9)", () => {
 
   it("Codex F4: a failed Shopify cancel or refund never finalizes; a re-run retries ONLY what failed, then finishes", async () => {
     const { a, b, reg } = await sharedParcel();
-    await q(`UPDATE return_submissions SET returned_value_cents = 0, replacement_value_cents = 0, charged_fee_cents = 500, owed_cents = 0, residual_cents = 0, stripe_charge_cents = 500, waived_cents = 0, net_cents = -500, stripe_payment_intent = 'pi_' || left(id::text, 8) WHERE id = $1`, [a.id]);
+    await bindPaidSubmission(env.pg, a.id, 500, `pi_${a.id.slice(0, 8)}`,
+      "returned_value_cents = 0, replacement_value_cents = 0, charged_fee_cents = 500, owed_cents = 0, residual_cents = 0, waived_cents = 0, net_cents = -500");
     cancels.shopifyOk = false;
     const o = await ops();
     expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/NOT finished.*Shopify gid:\/\/shopify\/Return\/1/);

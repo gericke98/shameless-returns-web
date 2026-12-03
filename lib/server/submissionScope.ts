@@ -253,16 +253,58 @@ export async function attachStripeSession(sub: VerifiedSubmission, sessionId: st
 async function recordIntent(
   sub: VerifiedSubmission,
   set: SQL,
-  guard: SQL
+  guard: SQL,
+  /** F4-2 Q1: the PaymentIntent this acceptance took, or null for a free one. */
+  paymentIntent: string | null
 ): Promise<{ generation: number } | null> {
+  const awaiting = sql`EXISTS (SELECT 1 FROM return_submissions
+                                WHERE id = ${sub.id} AND order_id = ${sub.orderId}
+                                  AND ${awaitingPayment(sql`return_submissions`)} AND ${guard})`;
+  // Q1: the ONE paid-acceptance statement also owns the payment: it upserts
+  // `order_payments` by PaymentIntent (ON CONFLICT DO NOTHING, then the stored
+  // row) — only when the acceptance itself will happen (`awaiting`, the same
+  // snapshot `acc` decides on) — and binds the submission to it. A free
+  // acceptance records that nothing was paid. A redelivery never reaches here
+  // twice: `acc` refuses a submission past the pre-payment fence.
+  const payment = paymentIntent
+    ? sql`
+      pay_new AS (
+        INSERT INTO order_payments (order_id, stripe_payment_intent, provenance, evidence)
+        SELECT ${sub.orderId}, ${paymentIntent}, 'portal_checkout',
+               jsonb_build_object('submission', ${sub.id}::text, 'source', 'checkout-acceptance')
+         WHERE ${awaiting}
+        ON CONFLICT (stripe_payment_intent) DO NOTHING
+        RETURNING id
+      ),
+      pay AS (
+        SELECT id FROM pay_new
+        UNION ALL
+        SELECT p.id FROM order_payments p
+         WHERE p.stripe_payment_intent = ${paymentIntent} AND p.order_id = ${sub.orderId}
+           AND NOT EXISTS (SELECT 1 FROM pay_new)
+      ),`
+    : sql``;
+  const bind = paymentIntent
+    ? sql`, payment_id = (SELECT id FROM pay), payment_provenance = 'paid'`
+    : sql`, payment_provenance = 'free'`;
+  // The payment is part of the acceptance's own predicate, not only its SET:
+  // PostgreSQL checks constraints on the tuple projected from the statement's
+  // snapshot BEFORE it waits on a concurrent writer's row lock and rechecks.
+  // A concurrent acceptance of the same submission commits the payment row
+  // this snapshot cannot see, so `pay` is empty here; without this predicate
+  // the losing statement would project `payment_id = NULL` and fail the CHECK
+  // instead of matching nothing (tests/checkoutSettlementRaces.test.ts).
+  const owned = paymentIntent ? sql`AND EXISTS (SELECT 1 FROM pay)` : sql``;
   const result = await writeDb(sub).execute(sql`
     WITH ${lanePlanCte({ domesticPreregister: domesticPreregisterFromEnv() })},
+      ${payment}
       acc AS (
         UPDATE return_submissions
-           SET state = 'processing', processing_at = now()${set}
+           SET state = 'processing', processing_at = now()${set}${bind}
          WHERE id = ${sub.id} AND order_id = ${sub.orderId}
            AND ${awaitingPayment(sql`return_submissions`)}
            AND ${guard}
+           ${owned}
         RETURNING id, order_id, return_method, lifecycle_generation
       ),
       ${shipmentAndEffects}
@@ -274,7 +316,7 @@ async function recordIntent(
 
 /** Accept a submission that owes Stripe nothing. Null if it was not awaiting. */
 export async function acceptFreeSubmission(sub: VerifiedSubmission): Promise<{ generation: number } | null> {
-  return recordIntent(sub, sql``, sql`stripe_charge_cents = 0`);
+  return recordIntent(sub, sql``, sql`stripe_charge_cents = 0`, null);
 }
 
 /**
@@ -294,7 +336,9 @@ export async function acceptPaidSubmission(
     sql`stripe_session_id = ${evidence.sessionId}
            AND stripe_charge_cents = ${evidence.amountTotal ?? -1}
            AND ${String(evidence.currency ?? "").toLowerCase()} = 'eur'
-           AND ${evidence.paymentStatus ?? ""} = 'paid'`
+           AND ${evidence.paymentStatus ?? ""} = 'paid'
+           AND ${evidence.paymentIntent ?? null}::text IS NOT NULL`,
+    evidence.paymentIntent
   );
   if (accepted) return { kind: "accepted", generation: accepted.generation };
 

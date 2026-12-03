@@ -152,3 +152,29 @@ export async function insertFrozenReleaseHold(
   );
   return { id, request };
 }
+
+/**
+ * F4-2 Q1 (drizzle/0020): a charged agreed submission owns its payment. Makes
+ * `submissionId` a paid one — the card covered `cents` the garments did not —
+ * by inserting the `order_payments` row for `intent` and binding it, as the
+ * paid acceptance does in one statement (lib/server/submissionScope.ts).
+ */
+export async function bindPaidSubmission(
+  pg: Exec,
+  submissionId: string,
+  cents: number,
+  intent: string,
+  /** How the shortfall arose: by default the replacement outweighs the garments by `cents`. */
+  shortfall: string = "replacement_value_cents = returned_value_cents + $2, net_cents = -$2"
+) {
+  await pg.query(
+    `WITH s AS (SELECT order_id FROM return_submissions WHERE id = $1),
+          pay AS (INSERT INTO order_payments (order_id, stripe_payment_intent, provenance, evidence)
+                  SELECT order_id, $3, 'portal_checkout', '{"source":"test"}'::jsonb FROM s RETURNING id)
+     UPDATE return_submissions
+        SET ${shortfall}, stripe_charge_cents = $2,
+            stripe_payment_intent = $3, payment_id = (SELECT id FROM pay), payment_provenance = 'paid'
+      WHERE id = $1`,
+    [submissionId, cents, intent]
+  );
+}

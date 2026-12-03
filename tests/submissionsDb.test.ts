@@ -101,6 +101,7 @@ beforeAll(async () => {
   await pg.exec(`CREATE TABLE IF NOT EXISTS orders (id text PRIMARY KEY)`);
   await pg.exec(readFileSync("drizzle/0005_receipt_shortfalls.sql", "utf8"));
   await pg.exec(readFileSync("drizzle/0018_parcel_registrations.sql", "utf8"));
+  await pg.exec(readFileSync("drizzle/0020_customer_paths_and_observation.sql", "utf8"));
 });
 
 beforeEach(async () => {

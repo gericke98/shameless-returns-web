@@ -369,6 +369,28 @@ export const returnSubmissions = pgTable("return_submissions", {
   workflowRunId: text("workflow_run_id"),
   // T7 §5: when lifecycle recovery last checked it (fair rotation).
   lifecycleCheckedAt: timestamp("lifecycle_checked_at", { withTimezone: true }),
+  // F4-2 (drizzle/0020). R6/Q1: the payment this submission was paid with
+  // (many submissions may share one); 'paid' | 'free' once accepted.
+  paymentId: uuid("payment_id"),
+  paymentProvenance: text("payment_provenance"),
+  // R5/Q2: the Checkout session's URL (command replay) and its stored expiry.
+  stripeSessionUrl: text("stripe_session_url"),
+  stripeSessionExpiresAt: timestamp("stripe_session_expires_at", { withTimezone: true }),
+  // §6: the audited failed → cancelled release.
+  cancelledBy: text("cancelled_by"),
+  cancelEvidence: text("cancel_evidence"),
+  // F4-3 R2-9: auto-approve's rotation over submissions.
+  lastSettleCheckAt: timestamp("last_settle_check_at", { withTimezone: true }),
+});
+
+/** F4-2 R6 (drizzle/0020): one row per Stripe PaymentIntent an order paid us with. */
+export const orderPayments = pgTable("order_payments", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  orderId: text("order_id").notNull(),
+  stripePaymentIntent: text("stripe_payment_intent").notNull().unique(),
+  provenance: text("provenance").notNull(),
+  evidence: jsonb("evidence"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
 // F4 (drizzle/0017): the physical return of ONE submission.
@@ -393,7 +415,11 @@ export const shipmentEffects = pgTable(
   "shipment_effects",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    shipmentId: uuid("shipment_id").notNull(),
+    // Exactly one owner (drizzle/0020): a shipment, or — for a milestone
+    // email (F4-3 R8) — a registration with its order.
+    shipmentId: uuid("shipment_id"),
+    registrationId: uuid("registration_id"),
+    orderId: text("order_id"),
     kind: text("kind").notNull(),
     commandKey: text("command_key").notNull().default(""),
     // The lane's plan order (NULL: created by the run when it decided to).
@@ -432,6 +458,14 @@ export const trackingAttempts = pgTable("tracking_attempts", {
   decidedBy: text("decided_by"),
   submittedAt: timestamp("submitted_at", { withTimezone: true }).notNull().defaultNow(),
   decidedAt: timestamp("decided_at", { withTimezone: true }),
+  // F4-2 (drizzle/0020): the normalised number (whitespace removed, upper-case)
+  // whose claim outlives the attempt until an operator releases it (Q6).
+  numberKey: text("number_key").generatedAlwaysAs(sql`upper(regexp_replace(locator, '\\s', '', 'g'))`),
+  supersededBy: uuid("superseded_by"),
+  supersededAt: timestamp("superseded_at", { withTimezone: true }),
+  numberReleasedAt: timestamp("number_released_at", { withTimezone: true }),
+  numberReleasedBy: text("number_released_by"),
+  numberReleaseEvidence: text("number_release_evidence"),
 });
 
 export const submissionLines = pgTable(
@@ -626,6 +660,10 @@ export const parcelRegistrations = pgTable("parcel_registrations", {
   supersededBy: uuid("superseded_by"),
   supersededAt: timestamp("superseded_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  // F4-3 R1 (drizzle/0020): the version every Amphora-fact write CASes on.
+  factVersion: integer("fact_version").notNull().default(0),
+  refreshedAt: timestamp("refreshed_at", { withTimezone: true }),
+  statusException: text("status_exception"),
 });
 
 export const registrationLinks = pgTable(
@@ -687,6 +725,9 @@ export const notificationHistory = pgTable("notification_history", {
   nudgeStage: smallint("nudge_stage").notNull(),
   source: text("source").notNull(),
   copiedAt: timestamp("copied_at", { withTimezone: true }).notNull().defaultNow(),
+  // F4-3 R8 (drizzle/0020): who bound this row to its registration.
+  boundBy: text("bound_by"),
+  boundAt: timestamp("bound_at", { withTimezone: true }),
 });
 
 export const parcelInvestigations = pgTable("parcel_investigations", {

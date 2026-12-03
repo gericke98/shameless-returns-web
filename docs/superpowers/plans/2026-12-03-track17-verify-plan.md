@@ -358,3 +358,25 @@ values:
   rewritten to say so; no behaviour change.
 - The intermittent `lifecycleRuntime` (d) SELF wake failure (pre-existing at 879a40d, ~2 in 5) is being diagnosed;
   its root fix lands before either branch is called done.
+
+## SELF wake diagnosis (scratchpad probe, 22 runs) — decisions (coordinator, binding)
+Root cause of the flake: the test used `waitForHook(token)` as "the body is parked on the hook", but a start Hook
+exists from admission (`workflow/docs/.../start.mdx:118`), so a verified commit racing the run's last
+`selfWaitState` read ends the run via the read (correct) and `resumeHook` gets HookNotFound (documented success).
+Two real recovery holes found behind it (narrow; worst case a SELF run waiting forever after day 10, no money or
+customer effect): (a) `stampChecked` writes `lifecycle_checked_at` BEFORE the wake, so a failed wake is never
+retried; (b) `selfWake` compares `decided_at` to `lifecycle_checked_at` (a clock watermark, rule 4) and can miss an
+attempt committed during a scan; (c) a run started but never recorded, then verified, is never repaired.
+- **W1 (test):** both (d) tests wait on the run's own event log, not on `waitForHook`: the third completed
+  `selfWaitState` step with a null `verifiedAttemptId`, then commit the verified attempt; `woken:true` is then a fact.
+  `beforeEach` cancels every leftover run in the test world (not only lifecycle runs), which removes the stray
+  `effectDispatch` FatalErrors.
+- **W2 (code):** explicit progress replaces the watermark. Additive migration (0022): `return_submissions.
+  self_woken_attempt_id uuid REFERENCES tracking_attempts(id)`. Recovery and the producers set it only AFTER
+  `wakeLifecycle` returns (woken or HookNotFound), by CAS `IS DISTINCT FROM`. `selfWake` = a verified attempt of a
+  live SELF shipment whose id IS DISTINCT FROM `self_woken_attempt_id`; with `workflow_run_id IS NULL` it routes to the
+  existing "none" start path (same generation, HookConflict records it). `lifecycle_checked_at` stays for scan
+  rotation only and is no longer read by `selfWake`. A failed wake leaves the column unchanged → retried next scan.
+  Tests: wake throws transiently → retried and recorded; verified commit during a recovery scan → woken next scan;
+  run started but unrecorded then verified → repaired; duplicate wake harmless.
+These land on `feat/f4-track17` (the stack ships as one cutover); `feat/f4-2-3` alone is NOT shippable without W2.

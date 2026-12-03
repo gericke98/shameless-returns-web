@@ -17,6 +17,12 @@ export async function successInputOf(sessionOrderId: string, submissionId: strin
     await readQuery(sql`
       SELECT s.state, s.return_method, r.locator, r.carrier, r.carrier_url,
              EXISTS (SELECT 1 FROM return_labels l WHERE l.registration_id = r.id) AS label_stored,
+             (SELECT json_build_object('state', mc.state,
+                                       'requestedDate', to_char(mc.requested_date, 'YYYY-MM-DD'),
+                                       'confirmedDate', to_char(mc.confirmed_date, 'YYYY-MM-DD'))
+                FROM method_changes mc
+               WHERE mc.submission_id = s.id AND mc.order_id = s.order_id AND mc.committed_at IS NOT NULL
+               ORDER BY mc.committed_at DESC, mc.id LIMIT 1) AS change,
              COALESCE((SELECT json_agg(json_build_object('kind', e.kind, 'seq', e.seq, 'state', e.state,
                                                          'resolution', e.resolution))
                          FROM shipment_effects e WHERE e.shipment_id = sh.id), '[]'::json) AS effects
@@ -28,6 +34,7 @@ export async function successInputOf(sessionOrderId: string, submissionId: strin
   if (!row) return null;
   const effects = typeof row.effects === "string" ? JSON.parse(row.effects) : row.effects ?? [];
   const locator = row.locator ? String(row.locator).trim() : "";
+  const change = typeof row.change === "string" ? JSON.parse(row.change) : row.change ?? null;
   return {
     state: String(row.state),
     method: String(row.return_method),
@@ -40,6 +47,9 @@ export async function successInputOf(sessionOrderId: string, submissionId: strin
     labelStored: row.label_stored === true || row.label_stored === "t",
     tracking: locator
       ? { locator, carrier: row.carrier ? String(row.carrier) : null, carrierUrl: row.carrier_url ? String(row.carrier_url) : null }
+      : null,
+    change: change
+      ? { state: String(change.state), requestedDate: String(change.requestedDate), confirmedDate: change.confirmedDate ?? null }
       : null,
   };
 }

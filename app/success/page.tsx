@@ -7,7 +7,7 @@ import { LOCALE_COOKIE, dictionaries, readLocale } from "@/lib/i18n";
 import { currentOrderId } from "@/lib/orderAccess";
 import { successInputOf } from "@/lib/server/successRead";
 import { successView, type SuccessView } from "@/lib/successPresentation";
-import { selfInstructions } from "@/lib/emails";
+import { longDate, selfInstructions } from "@/lib/emails";
 import { SuccessRefresh } from "./successRefresh";
 
 // F4-2 §4 / R9 / Q5: `/success?submission=<id>` shows THAT submission, read
@@ -40,7 +40,7 @@ export default async function SuccessPage({
         </Link>
         <span className="border w-full border-slate-100 mt-5" />
         <div className="flex flex-col items-center px-2">
-          {view.kind === "booked" && (
+          {(view.kind === "booked" || view.kind === "collection-booked") && (
             <Image src={SuccessIcon} alt="Icon 1" width={100} height={100} className="mt-5" />
           )}
           <h1 className="text-base sm:text-lg font-semibold mt-5 mb-2 text-center px-5">
@@ -78,6 +78,10 @@ function SuccessBody({ view, t, locale }: { view: SuccessView; t: Dict; locale: 
       return line(t.success.labelPending);
     case "needs-attention":
       return line(t.success.needsAttention);
+    case "collection-arranging":
+      return line(t.success.collectionArranging.replace("{date}", longDate(locale, view.requestedDate)));
+    case "collection-booked":
+      return line(t.success.collectionBookedFor.replace("{date}", longDate(locale, view.date)));
     case "booked":
       return (
         <>

@@ -5,6 +5,7 @@
 // outcomes of its lane's planned effects up to and including the one that
 // books the parcel. Notify outcomes never change the page (Q5).
 import { isAwaitingPayment, isFailedSubmission, isSubmittedCommand } from "@/lib/submissionStates";
+import { isChangeArranging, isChangeBooked, isChangeCommitted } from "@/lib/methodChange/states";
 
 export type SuccessEffect = {
   kind: string;
@@ -23,6 +24,11 @@ export type SuccessInput = {
   labelStored: boolean;
   /** The submission's registration, as observed. */
   tracking: SuccessTracking | null;
+  /**
+   * Change-method B2 §9: the submission's COMMITTED method change, if any (at
+   * most one: a commit leaves the SELF lane). Dates are Madrid calendar dates.
+   */
+  change?: { state: string; requestedDate: string; confirmedDate: string | null } | null;
 };
 
 export type SuccessView =
@@ -37,7 +43,11 @@ export type SuccessView =
   | { kind: "label-pending" }
   /** Q5: refused/rejected, or the submission failed — "we will email you". */
   | { kind: "needs-attention" }
-  | { kind: "booked"; lane: "CORREOS" | "AMPHORA" | "SELF"; tracking: SuccessTracking | null };
+  | { kind: "booked"; lane: "CORREOS" | "AMPHORA" | "SELF"; tracking: SuccessTracking | null }
+  /** B2 §9: a committed change to a collection, its date not confirmed yet — "we're arranging it for <requested date>". */
+  | { kind: "collection-arranging"; requestedDate: string }
+  /** B2 §9: Amphora confirmed the date (R3-3) — "booked for <date>". Never from the requested date. */
+  | { kind: "collection-booked"; date: string };
 
 /** Q5: the effect that books the parcel, per lane. */
 const BOOKING: Record<string, string> = {
@@ -70,6 +80,15 @@ export function successView(input: SuccessInput | null): SuccessView {
   if (isAwaitingPayment(input.state)) return { kind: "payment-pending" };
   if (isFailedSubmission(input.state)) return { kind: "needs-attention" };
   if (!isSubmittedCommand(input.state)) return { kind: "generic" };
+
+  // B2 §9: once a change committed, the page is the change's — the SELF
+  // lane's effects no longer describe this return.
+  const change = input.change ?? null;
+  if (change && isChangeCommitted(change.state)) {
+    if (isChangeBooked(change.state) && change.confirmedDate) return { kind: "collection-booked", date: change.confirmedDate };
+    if (isChangeArranging(change.state)) return { kind: "collection-arranging", requestedDate: change.requestedDate };
+    return { kind: "needs-attention" }; // failed: ops arranges it by hand and writes to the customer
+  }
 
   const booking = BOOKING[input.method];
   // Planned effects only (seq set); every lane plans its notify AFTER the

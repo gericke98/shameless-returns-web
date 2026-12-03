@@ -198,6 +198,10 @@ export const es = {
     needsAttention: "Necesitamos revisar tu devolución. Te escribiremos por email con los próximos pasos.",
     labelByEmail: "Te hemos enviado la etiqueta por email.",
     collectionBooked: "Hemos programado la recogida de tu paquete.",
+    // Change-method B2 §9 — PENDING SANTI: copy not approved. {date} is written out.
+    collectionArranging:
+      "Hemos cambiado tu devolución a recogida a domicilio y estamos organizándola para el {date}. Te escribiremos en cuanto el almacén confirme el día. No envíes el paquete por tu cuenta.",
+    collectionBookedFor: "Tu recogida está confirmada para el {date}. El mensajero pasará por tu dirección; no necesitas imprimir nada.",
   },
   error: {
     title: "Algo ha salido mal",

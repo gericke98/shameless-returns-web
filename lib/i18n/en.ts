@@ -191,6 +191,10 @@ export const en: Dictionary = {
     needsAttention: "We need to look at your return. We'll email you with the next steps.",
     labelByEmail: "We've emailed you your label.",
     collectionBooked: "We've booked the collection of your parcel.",
+    // Change-method B2 §9 — PENDING SANTI: copy not approved. {date} is written out.
+    collectionArranging:
+      "We've changed your return to a collection from your address and are arranging it for {date}. We'll email you as soon as the warehouse confirms the day. Please don't send the parcel yourself.",
+    collectionBookedFor: "Your collection is confirmed for {date}. The courier will come to your address; you don't need to print anything.",
   },
   error: {
     title: "Something went wrong",

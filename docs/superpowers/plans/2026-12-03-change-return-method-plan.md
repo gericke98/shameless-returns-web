@@ -264,3 +264,18 @@ reconcile reads Stripe only.
 **Divergence 10 decided:** a top-up below `STRIPE_MINIMUM_CENTS` follows `buildAgreement`'s existing waiver
 (`waived_cents`), recorded on the change; it never makes a pay link. Same rule the agreement already applies.
 Remaining B2: sections 4–11 + final gates.
+
+## B2 record, part 2 (10eb25d §4, 8384f00 §5, cf02771 §6, 03eeca9 §7, 927154b §8, fac7f5b §9, c3ce388 §10, 8ae289e §11)
+Accepted divergences 1–11: ticket message identity = Amphora's message `date` + `side:'amphora'` (Amphora messages
+carry no id; same as the agent's tickets.py) → Codex to judge; ticket id = listing `gap` read back after create;
+approve confirmed from the PATCH answer when already APROVED, else engine read-back; >1 open order ticket → change
+fails + alert (never picks one); claim-guard refusal fails the change; booked email refused → change stays
+`confirmed` + effect alert; refresh never confirms (R3-3); holder on the submission (R3-7 revised); unconfirmed clock
+= pickup outcome time, in lifecycle-recovery; reminder wording; paid change supersedes its unsent pay-link email.
+**Divergence 12 decided (root, ordering):** F4-2/3 + 17track + change-method deploy in ONE cutover. No SELF run will
+ever exist on code that lacks the method-change wake, so no compatibility path is built. Migrations in order:
+0020 → 0021 → 0022 → 0023 → 0024 → 0025, all before the code serves.
+Pre-existing, not a gate: `tsconfig.scripts.json` cannot resolve `workflow` (59 errors, unchanged since base).
+Customer copy PENDING SANTI: lib/emails.ts buildMethodChangePayLinkEmail / buildCollectionArrangingEmail /
+buildCollectionBookedEmail; i18n success.collectionArranging / success.collectionBookedFor.
+Next: B3 (C6 + R3-8 API) → coordinator gates → ONE Codex code review of ba0a053..HEAD.

@@ -26,11 +26,29 @@ import { isChangeFailed } from "./states";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
-export const CHANGE_EFFECTS = ["approve", "ticket", "payLinkNotify", "arrangingNotify", "bookedNotify"] as const;
+export const CHANGE_EFFECTS = [
+  /** amphora_approve `collection:<id>`: approve the PENDING Amphora return without carrier data, so Amphora arranges the collection. */
+  "approve",
+  /** amphora_pickup `pickup:<id>`: ask the pickup date on the Amphora order's ticket (after the approve). */
+  "ticket",
+  /** notify `pay-link:<id>`: email the customer the pay link. */
+  "payLinkNotify",
+  /** notify `collection-arranging:<id>`: email the customer "we're arranging your collection" (after the approve). */
+  "arrangingNotify",
+  /** notify `collection-booked:<id>`: email the customer "your collection is booked for <date>" (only after `confirm`). */
+  "bookedNotify",
+] as const;
 export type ChangeEffect = (typeof CHANGE_EFFECTS)[number];
 
 /** drizzle/0017 `shipment_effects.resolution`: an operator's resolve-effect verdict. */
-export const EFFECT_RESOLUTIONS = ["confirmed", "rejected", "redispatch"] as const;
+export const EFFECT_RESOLUTIONS = [
+  /** An operator recorded that it happened. */
+  "confirmed",
+  /** An operator recorded that it did not and will not happen. */
+  "rejected",
+  /** An operator sent it to be tried again. */
+  "redispatch",
+] as const;
 export type EffectResolution = (typeof EFFECT_RESOLUTIONS)[number];
 
 export type ChangeEffectView = { state: EffectState; resolution: EffectResolution | null } | null;

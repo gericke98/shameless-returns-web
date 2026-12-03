@@ -111,14 +111,23 @@ export type EffectState =
   | "historical"
   | "superseded";
 export const EFFECT_STATES: readonly EffectState[] = [
+  /** Not sent yet (it may be waiting for another effect). */
   "undispatched",
+  /** Being sent now. */
   "dispatched",
+  /** Done: the provider confirmed it. */
   "confirmed",
+  /** The provider said a definitive "no". */
   "rejected",
+  /** Sent, but whether it took is not known: an operator decides (resolve-effect). */
   "unknown",
+  /** An operator decided its outcome (see `resolution`). */
   "resolved",
+  /** We refused to send it (a guard said it must not be sent). */
   "refused",
+  /** Sent before the lifecycle existed; never sent again. */
   "historical",
+  /** Never to be sent: what it was for no longer applies. */
   "superseded",
 ];
 

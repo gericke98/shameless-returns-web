@@ -35,14 +35,23 @@ import { sql, type SQL } from "drizzle-orm";
 
 /** Every state, exactly as drizzle/0017's `return_submissions_state_check` lists them. */
 export const SUBMISSION_STATES = [
+  /** Proposed; waiting for the customer's payment. */
   "awaiting_payment",
+  /** Agreed; its Shopify return is being created. */
   "processing",
+  /** Its Shopify return exists. */
   "accepted",
+  /** Its Shopify return was refused; a human decides. */
   "failed",
+  /** A proposal replaced by a newer one. */
   "superseded",
+  /** A proposal never paid. */
   "abandoned",
+  /** Cancelled. */
   "cancelled",
+  /** A reconciliation record of a return settled outside the portal. */
   "reconciled",
+  /** A reconciliation record that was voided. */
   "voided",
 ] as const;
 

@@ -1,0 +1,329 @@
+# Returns gateway API
+
+The HTTP API that `shameless-gateway` calls to change a self-shipped return
+(`SELF`) to an Amphora collection, and to record the collection date Amphora
+confirms. Plan: change-method C6 as amended by R3-8. Code: `app/api/returns/**`,
+`lib/server/gateway.ts`, `lib/server/gatewayAnswers.ts`, `lib/methodChange/*`.
+
+The gateway will not call `POST …/change-method` until the live
+approve-without-carrier check has passed and is recorded (plan R3-8).
+
+## Conventions
+
+- **Auth.** Every request sends `Authorization: Bearer <GATEWAY_SECRET>` (the
+  gateway stores the value as `RETURNS_WEB_SECRET`). Compared in constant time.
+  - `GATEWAY_SECRET` unset or blank in this environment: **503**
+    `{"error":"gateway-disabled"}` for every request — the API is switched off.
+  - Any other header: **401** `{"error":"unauthorized"}`.
+  - Nothing is read, decided or written before this check passes.
+- **JSON** in and out. Every answer carries `Cache-Control: no-store`. Every
+  route is `force-dynamic`.
+- **ids and money only.** No answer carries the customer's email, name, address
+  or phone, nor any provider's error text (tests/gatewayPrivacy.test.ts).
+- **Money** is integer cents, **EUR**.
+- **Dates** (`pickupDate`, `date`, `confirmedDate`) are Europe/Madrid calendar
+  dates, `YYYY-MM-DD`. Timestamps (`payExpiresAt`) are ISO 8601 UTC.
+- **Errors** are `{"error": <code>, …}` with a closed code (enum below). A `400
+  invalid` also carries `detail`, naming the fields that are wrong (never their
+  values).
+- **Commands are idempotent by the caller's key.** `idempotencyKey` (a UUID) is
+  the command's id. The same key with the same body answers the stored command
+  (the same decision; nothing is decided, charged or sent twice). The same key
+  with a different body is **422** `idempotency-conflict`. A refusal is stored
+  too: to try again after a refusal, use a new key.
+- **503 `unavailable`**: Amphora could not be read; nothing was decided or
+  written. Ask again with the same key.
+
+<!-- enum:error -->
+Generated from `GatewayError` (`lib/server/gateway.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
+
+| value | meaning |
+| --- | --- |
+| `gateway-disabled` | GATEWAY_SECRET is not set in this environment: the API is switched off. |
+| `unauthorized` | The Authorization header is not `Bearer $GATEWAY_SECRET`. |
+| `invalid` | The query or body does not have the documented shape. |
+| `submission-not-found` | No submission has that id. |
+| `command-not-found` | No method-change command has that id. |
+| `refused` | The command was decided and refused; `refusal` says why (closed enum). |
+| `idempotency-conflict` | The idempotency key was already used with a different request. |
+| `unavailable` | Amphora could not be read: nothing was decided or written; ask again with the same key. |
+<!-- /enum:error -->
+
+## GET /api/returns?shopifyOrderId={gid}
+
+An order's returns. Read-only. By the order's Shopify id only — there is no
+lookup by order name.
+
+Query: `shopifyOrderId` = `gid://shopify/Order/<numeric id>`, and nothing else.
+
+| status | body |
+| --- | --- |
+| 200 | `[{submissionId, method, state, amphoraReturnId, amphoraOrderId}]` — `[]` for an order with none |
+| 400 | `{"error":"invalid","detail"}` — missing, not an Order gid, repeated, or another parameter |
+
+| field | type | meaning |
+| --- | --- | --- |
+| `submissionId` | uuid | The return (submission). Proposals that were replaced or expired unpaid are not listed. |
+| `method` | `method` enum | Its lane. |
+| `state` | `submission-state` enum | Its state. A method change is possible only from `accepted`. |
+| `amphoraReturnId` | string \| null | The Amphora return its parcel holds (`RET <n>` or `SHP <id>`); null before Amphora registered it. |
+| `amphoraOrderId` | string \| null | The Amphora ORDER that return belongs to (its tickets live there), as a method change froze it from Amphora's own record of that return id; null when no change has read it yet. |
+
+<!-- enum:method -->
+Generated from `LaneMethod` (`lib/lifecycle/lanes.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
+
+| value | meaning |
+| --- | --- |
+| `CORREOS` | A Correos label we issue (Spain). |
+| `AMPHORA` | An Amphora collection. |
+| `SELF` | The customer ships it themselves and gives us the tracking. |
+<!-- /enum:method -->
+
+<!-- enum:submission-state -->
+Generated from `SubmissionState` (`lib/submissionStates.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
+
+| value | meaning |
+| --- | --- |
+| `awaiting_payment` | Proposed; waiting for the customer's payment. |
+| `processing` | Agreed; its Shopify return is being created. |
+| `accepted` | Its Shopify return exists. |
+| `failed` | Its Shopify return was refused; a human decides. |
+| `superseded` | A proposal replaced by a newer one. |
+| `abandoned` | A proposal never paid. |
+| `cancelled` | Cancelled. |
+| `reconciled` | A reconciliation record of a return settled outside the portal. |
+| `voided` | A reconciliation record that was voided. |
+<!-- /enum:submission-state -->
+
+## GET /api/returns/{submissionId}/change-method/preview?method=AMPHORA&pickupDate={date}
+
+What the change would cost, and whether it may happen now. Read-only: the same
+snapshot and eligibility rules the POST decides with (it reads Amphora's record
+of the return by its id), outside the POST's locks; it writes nothing.
+
+Query: `method` = `AMPHORA`; `pickupDate` = `YYYY-MM-DD`. Nothing else, nothing repeated.
+
+| status | body |
+| --- | --- |
+| 200 | `{eligible, refusal?, oldChargedFeeCents, newChargedFeeCents, settlement, amountCents, agreementVersion, currency}` |
+| 400 | `invalid` |
+| 404 | `submission-not-found` |
+| 503 | `unavailable` |
+
+| field | type | meaning |
+| --- | --- | --- |
+| `eligible` | boolean | True when a POST with these numbers would be accepted now. |
+| `refusal` | `refusal` enum | Present only when `eligible` is false: the first rule that refuses it. |
+| `oldChargedFeeCents` | int | The fee the customer's agreement charges today (self-shipped: the outbound leg only). |
+| `newChargedFeeCents` | int | The fee with a collection (both legs), from the SAME frozen agreement inputs — never re-priced. |
+| `settlement` | `settlement` enum | How the difference is settled. |
+| `amountCents` | int | What the pay link charges; `0` for `deduct`. |
+| `agreementVersion` | int | The agreement's version (`admission_seq`). The POST must send it back. |
+| `currency` | `"EUR"` | Always EUR. |
+
+<!-- enum:settlement -->
+Generated from `ChangeSettlement` (`lib/methodChange/terms.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
+
+| value | meaning |
+| --- | --- |
+| `deduct` | The Stripe charge is unchanged: what we owe the customer shrinks by the new fee, in its own tender units. |
+| `pay-link` | The Stripe charge rises: the customer pays the difference by a Stripe Checkout link before anything changes. |
+<!-- /enum:settlement -->
+
+## POST /api/returns/{submissionId}/change-method
+
+Change the return to an Amphora collection. The decision is made under the
+return's locks and stored — accepted or refused — with the immutable request in
+the same transaction as the answer, so a lost response is always findable at
+`GET /api/returns/commands/{idempotencyKey}`.
+
+Body (every field required, no other field):
+
+```json
+{
+  "method": "AMPHORA",
+  "pickupDate": "YYYY-MM-DD",
+  "reason": "non-blank text",
+  "idempotencyKey": "<uuid>",
+  "expectedState": { "method": "SELF", "state": "accepted" },
+  "expected": {
+    "agreementVersion": 0,
+    "oldChargedFeeCents": 0,
+    "newChargedFeeCents": 500,
+    "settlement": "deduct",
+    "amountCents": 0
+  }
+}
+```
+
+`expected` is what the preview showed; any difference from the money now (or a
+newer agreement version) is refused `price-changed`. `expectedState` must be
+`{"method":"SELF","state":"accepted"}`, else `state-changed`.
+
+| status | body |
+| --- | --- |
+| 202 | `{commandId, state, payUrl?, payExpiresAt?}` — accepted. `state` is `committed` for a deduction, `awaiting_payment` for a pay link. `payUrl` / `payExpiresAt` are present once the Stripe link is attached (the customer is also emailed it); poll the command if absent. A replay answers the command's current `state`. |
+| 409 | `{"error":"refused","refusal","commandId"}` — refused at request (stored; a replay answers the same) |
+| 422 | `{"error":"idempotency-conflict","commandId"}` — the key was used with another body or another return |
+| 400 | `invalid` (malformed JSON, a missing / extra / ill-typed field, a key that is not a UUID) |
+| 404 | `submission-not-found` |
+| 503 | `unavailable` (nothing stored) |
+
+After a 202 the collection is arranged by the command's effects (approve the
+Amphora return without carrier data, then ask the date on the order's Amphora
+ticket, then email the customer "we're arranging your collection"). A pay link
+waits for the payment first: paid → `committed`; paid but no longer eligible →
+`refused_after_payment` (refunded); unpaid after 24 h → `expired` (nothing
+changed).
+
+<!-- enum:refusal -->
+Generated from `MethodChangeRefusal` (`lib/methodChange/refusals.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
+
+| value | meaning |
+| --- | --- |
+| `not-accepted` | The submission is not accepted (Shopify has not confirmed it, or it ended). |
+| `not-self` | It is not a self-booked return (already a collection, or a Correos label). |
+| `held` | Settlement, a cancellation, an operator or another change holds it. |
+| `settlement-started` | Settlement already admitted money for it: an agreed payout is never re-priced. |
+| `change-in-progress` | Another change of this return is live (one at a time, C1). |
+| `parcel-not-live` | Its parcel is cancelled, superseded or otherwise not live. |
+| `not-registered` | Amphora does not hold a registered return for it yet (create not confirmed). |
+| `shared-parcel` | Its parcel carries another return too: changing one would move both. |
+| `membership-changed` | The parcel, or the Amphora return it holds, changed since the request was read. |
+| `parcel-moving` | The customer already gave a tracking number: the parcel may be moving. |
+| `self-notice-in-flight` | R2-9: a self-ship instructions or reminder email is being sent right now. |
+| `amphora-not-pending` | Amphora's return is not PENDING (approved, cancelled or unknown to Amphora). |
+| `state-changed` | The caller's `expectedState` is not the return's state. |
+| `price-changed` | The agreement version or the money the caller was shown is not what it is now. |
+| `pickup-too-soon` | Fewer than 3 days ahead. |
+| `pickup-weekend` | A Saturday or Sunday. |
+| `pickup-too-soon-for-pay-link` | A pay link needs 4 days: the link lives 24 h and the date must still be 3 days out at commit. |
+<!-- /enum:refusal -->
+
+## GET /api/returns/commands/{commandId}
+
+The command as stored. Read-only.
+
+| status | body |
+| --- | --- |
+| 200 | see fields |
+| 404 | `{"error":"command-not-found"}` — no command has that id (including an id that is not a UUID) |
+
+| field | type | meaning |
+| --- | --- | --- |
+| `commandId` | uuid | The `idempotencyKey` it was created with. |
+| `submissionId` | uuid | The return. |
+| `request` | object | The immutable request it was decided on: `method`, `pickupDate`, `reason`, `expectedState`, `expected`, and `requestedBy` (`gateway:<commandId>`). |
+| `state` | `command-state` enum | Where it is. |
+| `terminal` | boolean | True when nothing will change it any more (`done`, `refused`, `refused_after_payment`, `expired`, `failed`). |
+| `refusal` | `refusal` enum \| null | Set for `refused` and `refused_after_payment`. |
+| `error` | `{failedEffects: effect[]}` \| null | Set for `failed`: which of `approve` / `ticket` got a definitive "no" (the provider refused, our guard withheld it, or an operator rejected it). Ops are alerted; the collection is arranged by hand. |
+| `settlement` | `settlement` enum \| null | Null only for a refusal decided before the money was frozen. |
+| `amountCents` | int \| null | What the pay link charges; `0` for `deduct`. |
+| `payUrl` | string \| null | The Stripe Checkout link, once attached. |
+| `payExpiresAt` | string \| null | When it expires. |
+| `confirmedDate` | date \| null | The collection date Amphora confirmed (set only by `confirm`). |
+| `effects` | object | For each `effect` name, `{state, resolution}` or null when the command has no such effect (yet). |
+| `effectUnknown` | boolean | An effect's outcome is `unknown`: an operator decides it (`resolve-effect`). |
+
+<!-- enum:command-state -->
+Generated from `MethodChangeState` (`lib/methodChange/states.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
+
+| value | meaning |
+| --- | --- |
+| `awaiting_payment` | Accepted; waiting for the customer to pay the pay link (24 h). Nothing has changed yet. |
+| `committed` | The return is now an Amphora collection, with its new money; the approve is under way. |
+| `approved` | Amphora approved the return for collection; the pickup date is being asked on its ticket. |
+| `ticket_sent` | The date was asked on the Amphora ticket; waiting for Amphora to confirm one (`confirm`). |
+| `confirmed` | A collection date is confirmed; the customer's "booked" email is being sent. |
+| `done` | Confirmed, and the customer told the date. |
+| `refused` | Refused at request (`refusal` says why). Nothing changed. |
+| `refused_after_payment` | Paid, but no longer eligible when the payment arrived (`refusal`): the payment is refunded. Nothing changed. |
+| `expired` | The pay link expired unpaid. Nothing changed. |
+| `failed` | The approve or the ticket got a definitive "no" after the commit; ops are alerted and arrange it by hand. |
+<!-- /enum:command-state -->
+
+<!-- enum:effect -->
+Generated from `ChangeEffect` (`lib/methodChange/command.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
+
+| value | meaning |
+| --- | --- |
+| `approve` | amphora_approve `collection:<id>`: approve the PENDING Amphora return without carrier data, so Amphora arranges the collection. |
+| `ticket` | amphora_pickup `pickup:<id>`: ask the pickup date on the Amphora order's ticket (after the approve). |
+| `payLinkNotify` | notify `pay-link:<id>`: email the customer the pay link. |
+| `arrangingNotify` | notify `collection-arranging:<id>`: email the customer "we're arranging your collection" (after the approve). |
+| `bookedNotify` | notify `collection-booked:<id>`: email the customer "your collection is booked for <date>" (only after `confirm`). |
+<!-- /enum:effect -->
+
+<!-- enum:effect-state -->
+Generated from `EffectState` (`lib/lifecycle/effects.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
+
+| value | meaning |
+| --- | --- |
+| `undispatched` | Not sent yet (it may be waiting for another effect). |
+| `dispatched` | Being sent now. |
+| `confirmed` | Done: the provider confirmed it. |
+| `rejected` | The provider said a definitive "no". |
+| `unknown` | Sent, but whether it took is not known: an operator decides (resolve-effect). |
+| `resolved` | An operator decided its outcome (see `resolution`). |
+| `refused` | We refused to send it (a guard said it must not be sent). |
+| `historical` | Sent before the lifecycle existed; never sent again. |
+| `superseded` | Never to be sent: what it was for no longer applies. |
+<!-- /enum:effect-state -->
+
+`resolution` is null unless `state` is `resolved`:
+
+<!-- enum:effect-resolution -->
+Generated from `EffectResolution` (`lib/methodChange/command.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
+
+| value | meaning |
+| --- | --- |
+| `confirmed` | An operator recorded that it happened. |
+| `rejected` | An operator recorded that it did not and will not happen. |
+| `redispatch` | An operator sent it to be tried again. |
+<!-- /enum:effect-resolution -->
+
+## POST /api/returns/commands/{commandId}/confirm
+
+Record the collection date Amphora confirmed on the command's ticket — the same
+function the operator CLI runs (`scripts/method-change.ts confirm`). It reads
+Amphora first: the ticket must be listed on the command's frozen Amphora order
+and the message must be Amphora's own, on that ticket. Then it writes the date
+and emails the customer "your collection is booked for <date>". The command must
+be `ticket_sent`.
+
+Body (every field required, no other field):
+
+```json
+{
+  "date": "YYYY-MM-DD",
+  "amphoraTicketId": "<the ticket id the command kept>",
+  "ticketMessageId": "<Amphora's message `date` stamp, exactly as tickets/get returns it>",
+  "by": "<who read the reply>",
+  "idempotencyKey": "<uuid>"
+}
+```
+
+Each attempt is its own stored row keyed by `idempotencyKey` (same replay and
+conflict rules as the command).
+
+| status | body |
+| --- | --- |
+| 200 | `{confirmationId, commandId, state: "confirmed"}` |
+| 409 | `{"error":"refused","refusal","confirmationId","commandId"}` — `refusal` from `confirm-refusal` (stored) |
+| 422 | `{"error":"idempotency-conflict","confirmationId"}` |
+| 400 | `invalid` (including a `commandId` that is not a UUID) |
+| 404 | `command-not-found` |
+| 503 | `unavailable` (Amphora's tickets could not be read; nothing stored) |
+
+<!-- enum:confirm-refusal -->
+Generated from `MethodChangeConfirmRefusal` (`lib/methodChange/refusals.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
+
+| value | meaning |
+| --- | --- |
+| `not-awaiting-confirmation` | The change is not waiting for a date (its ticket was not sent, or it is already confirmed, done or failed). |
+| `ticket-mismatch` | The ticket named is not the one the change's pickup wrote on. |
+| `ticket-not-on-order` | Amphora does not list that ticket on the change's frozen Amphora order. |
+| `message-not-found` | Amphora lists no message of its own with that stamp on that ticket. |
+| `date-past` | The date is before today (Europe/Madrid). |
+<!-- /enum:confirm-refusal -->

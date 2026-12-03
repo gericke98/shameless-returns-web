@@ -14,15 +14,25 @@
 import { sql, type SQL } from "drizzle-orm";
 
 export const METHOD_CHANGE_STATES = [
+  /** Accepted; waiting for the customer to pay the pay link (24 h). Nothing has changed yet. */
   "awaiting_payment",
+  /** The return is now an Amphora collection, with its new money; the approve is under way. */
   "committed",
+  /** Amphora approved the return for collection; the pickup date is being asked on its ticket. */
   "approved",
+  /** The date was asked on the Amphora ticket; waiting for Amphora to confirm one (`confirm`). */
   "ticket_sent",
+  /** A collection date is confirmed; the customer's "booked" email is being sent. */
   "confirmed",
+  /** Confirmed, and the customer told the date. */
   "done",
+  /** Refused at request (`refusal` says why). Nothing changed. */
   "refused",
+  /** Paid, but no longer eligible when the payment arrived (`refusal`): the payment is refunded. Nothing changed. */
   "refused_after_payment",
+  /** The pay link expired unpaid. Nothing changed. */
   "expired",
+  /** The approve or the ticket got a definitive "no" after the commit; ops are alerted and arrange it by hand. */
   "failed",
 ] as const;
 export type MethodChangeState = (typeof METHOD_CHANGE_STATES)[number];

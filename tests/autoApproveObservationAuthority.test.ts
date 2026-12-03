@@ -175,6 +175,29 @@ describe("F1 — automatic admission is bound to the facts its gate approved", (
     expect(await count("settlement_operations")).toBeGreaterThan(0);
   });
 
+  it("F1b (Codex verify of 1651cc3): a line that ALREADY holds a reservation — gate approves RECEIVED; a refresh to FINISHED_REJECTED (a valid transition, no dispute) lands mid-admission → observation-changed, zero operations", async () => {
+    const s = await seedSubmission(env.pg, { lines: [line(1)], parcel: { received: "all" } });
+    lines.current = s.lines;
+    const reg = s.registrationId!;
+    await q(`UPDATE parcel_registrations SET status = 'RECEIVED', received_at = '2026-08-17T12:56:05Z' WHERE id = $1`, [reg]);
+    await q(`INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source, decided_by)
+             VALUES (1, $1, $2, 'SKU-1', 1, 'allocation', 'santi')`, [reg, s.orderId]);
+    world.amphora = [amphoraRecord(reg, "RECEIVED")];
+    world.duringAdmission = async () => {
+      world.amphora = [amphoraRecord(reg, "FINISHED_REJECTED")];
+      const { refreshRegistration } = await import("@/lib/parcels/refresh");
+      expect((await refreshRegistration(sys, reg, Budget.of(10_000))).kind).toBe("refreshed");
+    };
+
+    const run = await call();
+    expect(world.duringAdmission).toBeNull();
+    expect((await q(`SELECT status FROM parcel_registrations WHERE id = $1`, [reg]))[0].status).toBe("FINISHED_REJECTED");
+    expect(await openCauses(reg)).toEqual([]); // no dispute: only the version says the facts moved
+    expect(run.body.admitted).toBe(0);
+    expect(heldOf(run.body, s.id)).toEqual(["held:observation-changed"]);
+    expect(await count("settlement_operations")).toBe(0);
+  });
+
   it("an unchanged observation admits through the real settlement path", async () => {
     const s = await finished();
     world.amphora = [amphoraRecord(s.registrationId!, "FINISHED")];

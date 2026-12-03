@@ -343,11 +343,11 @@ export const OBSERVATION_CHANGED = "observation-changed";
  * F1: under the registration lock, may this automatic admission still decide
  * from the facts its gate read? For every live parcel of the expanded unit:
  * no exception or out-of-rank status stored, no open dispute investigation
- * (terminal_conflict, provider_status, status_exception), and — for every
- * parcel whose goods this admission newly reserves — the authority names it
- * at its current `fact_version`. A row that already holds a reservation was
- * authorized by the admission that took it; its parcel's version is not
- * this run's to vouch for, but a dispute on it still refuses.
+ * (terminal_conflict, provider_status, status_exception), and the authority
+ * names it at its current `fact_version`. F1b (Codex verify of 1651cc3):
+ * EVERY parcel of the unit, reserved or not — an earlier reservation does
+ * not vouch for facts that moved since (an ordinary transition to
+ * FINISHED_REJECTED opens no dispute; only the version shows it).
  */
 function observationStillHolds(rows: readonly number[], authority: ObservationAuthority | undefined): SQL {
   if (!authority) return sql`true`;
@@ -364,8 +364,7 @@ function observationStillHolds(rows: readonly number[], authority: ObservationAu
               OR EXISTS (SELECT 1 FROM parcel_investigations i
                           WHERE i.registration_id = r.id AND i.resolved_at IS NULL
                             AND i.cause IN ('terminal_conflict', 'provider_status', 'status_exception'))
-              OR (NOT EXISTS (SELECT 1 FROM receipt_reservations x WHERE x.productsorder_id = l.productsorder_id)
-                  AND a."factVersion" IS DISTINCT FROM r.fact_version)))`;
+              OR a."factVersion" IS DISTINCT FROM r.fact_version))`;
 }
 
 /**

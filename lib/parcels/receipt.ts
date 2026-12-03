@@ -271,28 +271,36 @@ export async function resolveSettledInvestigations(job: SystemTarget): Promise<n
   const rows = rowsOf(
     await writeDb(job).execute(sql`
       WITH subject_lines AS (
-        SELECT i.id, l.productsorder_id AS po, l.submission_id
+        -- A parcel subject is EVERY live line of the parcel (Codex verify
+        -- F12): owned or not. A parcel-and-submission subject is that
+        -- submission's lines in it.
+        SELECT i.id, l.productsorder_id AS po, l.submission_id, (l.submission_id IS NULL) AS unowned
           FROM parcel_investigations i
           JOIN parcel_lines l ON l.registration_id = i.registration_id AND l.registration_state = 'live'
-                             AND l.submission_id IS NOT NULL
                              AND (i.submission_id IS NULL OR l.submission_id = i.submission_id)
          WHERE i.resolved_at IS NULL AND i.registration_id IS NOT NULL
         UNION ALL
-        SELECT i.id, sl.productsorder_id, sl.submission_id
+        SELECT i.id, sl.productsorder_id, sl.submission_id, false
           FROM parcel_investigations i JOIN submission_lines sl ON sl.submission_id = i.submission_id
          WHERE i.resolved_at IS NULL AND i.registration_id IS NULL AND i.submission_id IS NOT NULL
         UNION ALL
-        SELECT i.id, i.productsorder_id, sl.submission_id
+        SELECT i.id, i.productsorder_id, sl.submission_id, false
           FROM parcel_investigations i
           LEFT JOIN submission_lines sl ON sl.productsorder_id = i.productsorder_id AND sl.settled_at IS NOT NULL
          WHERE i.resolved_at IS NULL AND i.productsorder_id IS NOT NULL
       ),
       done AS (
+        -- Complete: an owned line settled by its owner. An UNOWNED manifest
+        -- line settled by some submission, or one the customer never
+        -- confirmed (nothing is owed for it). A confirmed, unpaid, unowned
+        -- line keeps the investigation open.
         SELECT sj.id FROM subject_lines sj
          GROUP BY sj.id
-        HAVING bool_and(EXISTS (SELECT 1 FROM submission_lines sl
-                                 WHERE sl.submission_id = sj.submission_id AND sl.productsorder_id = sj.po
-                                   AND sl.settled_at IS NOT NULL))
+        HAVING bool_and(
+                 EXISTS (SELECT 1 FROM submission_lines sl
+                          WHERE sl.productsorder_id = sj.po AND sl.settled_at IS NOT NULL
+                            AND (sj.unowned OR sl.submission_id = sj.submission_id))
+                 OR (sj.unowned AND NOT EXISTS (SELECT 1 FROM productsorder p WHERE p.id = sj.po AND p.confirmed IS TRUE)))
       )
       UPDATE parcel_investigations i
          SET resolved_at = now(), resolution = 'settled', resolved_by = 'receipt-sweep'

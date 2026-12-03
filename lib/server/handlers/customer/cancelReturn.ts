@@ -11,7 +11,7 @@ import type { CustomerContext } from "@/lib/server/actions";
 import { readCarrierMovement } from "@/lib/server/shipping";
 import { cancelAmphoraReturn } from "@/lib/server/amphora";
 import { storedAmphoraReturns } from "@/lib/server/amphoraReturnOf";
-import { refundPayment } from "@/lib/server/refundPayment";
+import { dispatchPaymentRefunds, requestRefunds, type RefundReport } from "@/lib/payments/refundLedger";
 import { alertOps } from "@/lib/server/opsAlert";
 import { finishCancellation, releaseCancellation, submissionOf } from "@/lib/server/submissionScope";
 import { startEffectDispatch } from "@/lib/lifecycle/run";
@@ -22,6 +22,14 @@ import { describeError } from "@/lib/describeError";
 export const cancelReturnInput = z.strictObject({ expectedOrderId: z.string(), submissionId: z.string().uuid() });
 
 export type CancelRefusal = CancelBlockedReason | "carrier-cancel-failed" | "needs-support";
+
+/**
+ * Where each refund the cancellation owes stands (cm R3-2): the ledger's
+ * state after this request's dispatch, or `not-recorded` when the obligation
+ * itself could not be written (a human was alerted with the payment).
+ */
+export type CancelRefund = Omit<RefundReport, "state"> & { state: RefundReport["state"] | "not-recorded" };
+export type CancelResult = { refunds: CancelRefund[] };
 
 
 /**
@@ -38,12 +46,17 @@ export type CancelRefusal = CancelBlockedReason | "carrier-cancel-failed" | "nee
  *   1. Amphora cancel  — FATAL. The submission's STORED Amphora return id; a
  *                        missing one (other than a SELF create that never
  *                        happened) refuses and alerts.
- *   2. Shopify cancel  — its OWN return; continue on failure, alert a human.
- *   3. Stripe refund   — the payment it owns, key `payment-refund:<payment id>`
- *                        (R6); continue on failure, alert.
+ *   2. Refund obligations — one per payment it owns (R3-1's set), recorded in
+ *                        the refund ledger (cm R3-2) the moment the customer is
+ *                        owed them; a failure to record alerts a human.
+ *   3. Shopify cancel  — its OWN return; continue on failure, alert a human.
  *   4. One transaction: the submission `cancelled`, its shipment and parcel,
  *      its lines freed.
- *   5. Email the customer.
+ *   5. After that commit, the LEDGER sends each refund once (key
+ *      `payment-refund:<payment id>`); whatever it cannot finish it keeps,
+ *      alerts on, and `settlement-recovery` runs. This handler never calls
+ *      Stripe.
+ *   6. Email the customer.
  *
  * Past step 1 the customer's return no longer exists and, for Spain, their
  * Correos label cannot be voided (probed 2026-08-12). So they are owed their
@@ -53,7 +66,7 @@ export type CancelRefusal = CancelBlockedReason | "carrier-cancel-failed" | "nee
 export async function cancelReturnHandler(
   ctx: CustomerContext,
   input: { submissionId: string }
-): Promise<HandlerResult<{}, CancelRefusal>> {
+): Promise<HandlerResult<CancelResult, CancelRefusal>> {
   const orderId = ctx.orderId;
   // Bound to the session's order: another order's id reads as no return.
   const sub = await submissionOf(orderId, input.submissionId);
@@ -109,43 +122,47 @@ export async function cancelReturnHandler(
     }
   }
 
-  // 2. Its OWN Shopify return. Continue on failure — an open Shopify return
+  // 2. The customer is owed every payment it owns from here on, whatever
+  //    else breaks (R2-2/R3-1: the set its claim froze). The obligations, one
+  //    per payment, recorded before anything else can fail (cm R3-2). A free
+  //    return owes nothing.
+  const paymentIds = member.payments.map((p) => p.id);
+  let notRecorded: string | null = null;
+  try {
+    await requestRefunds(orderId, { orderId, paymentIds, reason: `cancellation:${sub.id}`, requestedBy: "customer" });
+  } catch (error) {
+    notRecorded = describeError(error);
+    await alertOps(
+      `Refund NOT recorded after cancelling ${(order as any)?.orderNumber}`,
+      `Order ${orderId} (submission ${sub.id}) was cancelled at the customer's request and their return is gone, ` +
+        `but the refund obligation could not be written:\n${notRecorded}\n\nNothing was refunded. Refund them by hand in Stripe:\n` +
+        member.payments.map((p) => `  payment ${p.id}, intent ${p.paymentIntent}`).join("\n")
+    );
+  }
+
+  // 3. Its OWN Shopify return. Continue on failure — an open Shopify return
   //    is an ops problem; stopping here would leave no return and no money.
   const shopify = await cancelShopifyReturn(member.returnId);
   if (!shopify.success) {
     await alertOps(
       `Shopify return ${member.returnId} still open after cancellation (${(order as any)?.orderNumber})`,
-      `Order ${orderId} (submission ${sub.id}) was cancelled by the customer and refunded, ` +
+      `Order ${orderId} (submission ${sub.id}) was cancelled by the customer (its refund is owed and recorded), ` +
         `but returnCancel failed:\n${JSON.stringify(shopify.errors)}\n\n` +
         `Close it by hand, or an admin validating it later will refund the garment too.`
     );
   }
 
-  // 3. Every payment it owns (R2-2/R3-1: the set its claim froze), once per
-  //    payment (R6). A free return had nothing to refund.
-  for (const paid of member.payments) {
-    const refund = await refundPayment(paid);
-    if (!refund.refunded) {
-      await alertOps(
-        `Refund FAILED after cancelling ${(order as any)?.orderNumber}`,
-        `Order ${orderId} (submission ${sub.id}) was cancelled at the customer's request and their return is ` +
-          `gone, but the refund did not go through. Refund them by hand in Stripe.\n\n` +
-          `Payment ${paid.id}, intent ${paid.paymentIntent}.`
-      );
-    }
-  }
-
   // 4. One transaction: the submission, its shipment and parcel, its lines,
   //    and (F7) the customer's cancellation notice as a durable effect.
-  //    Guarded: the customer's money has already moved, and a throw escaping
-  //    here would skip the alert.
+  //    Guarded: the customer is already owed their money (step 2), and a
+  //    throw escaping here would skip the alert and the refund dispatch.
   let notices: string[] = [];
   try {
     notices = await finishCancellation(orderId, [sub]);
   } catch (error: any) {
     await alertOps(
       `Submission NOT finished after cancelling ${(order as any)?.orderNumber}`,
-      `Submission ${sub.id} of order ${orderId} was cancelled at the customer's request and refunded, but ` +
+      `Submission ${sub.id} of order ${orderId} was cancelled at the customer's request (its refund is owed and recorded), but ` +
         `finishCancellation threw:\n${describeError(error)}\n\n` +
         `Its lines may still carry confirmed = true and a return_id for a Shopify return that is already ` +
         `cancelled. The submission stays held by cancellation, so settlement will not pay it; the recovery ` +
@@ -154,7 +171,14 @@ export async function cancelReturnHandler(
     );
   }
 
-  // 5. Tell them — through the effect engine, after the commit (F7). A start
+  // 5. The refunds, after the commit: the ledger sends each once and keeps
+  //    whatever it cannot finish (settlement-recovery runs it).
+  const refunds: CancelRefund[] =
+    notRecorded === null
+      ? await dispatchPaymentRefunds(orderId, paymentIds)
+      : paymentIds.map((paymentId) => ({ paymentId, state: "not-recorded", refunded: false, detail: notRecorded }));
+
+  // 6. Tell them — through the effect engine, after the commit (F7). A start
   //    that fails, or a crash before it, is recovery's unplanned phase.
   for (const effectId of notices) {
     try {
@@ -164,5 +188,5 @@ export async function cancelReturnHandler(
     }
   }
 
-  return ok({});
+  return ok({ refunds });
 }

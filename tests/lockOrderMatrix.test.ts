@@ -197,7 +197,7 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
     const providers = {
       amphoraCancel: async () => ({ kind: "confirmed" as const }),
       shopifyCancel: async () => ({ ok: true }),
-      refundFee: async () => ({ ok: true }),
+      refundSender: async () => ({ kind: "confirmed", externalId: "re_1", evidence: {} }) as const,
       finish: async (orderId: string, ids: string[], commandId: string) =>
         (await import("@/lib/parcels/providers")).registrationCancelFinisher((id) => vid(id))(orderId, ids, commandId),
     };
@@ -234,7 +234,7 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
     const providers = {
       amphoraCancel: async () => ({ kind: "confirmed" as const }),
       shopifyCancel: async () => ({ ok: true }),
-      refundFee: async () => ({ ok: true }),
+      refundSender: async () => ({ kind: "confirmed", externalId: "re_1", evidence: {} }) as const,
       finish: async (orderId: string, ids: string[], commandId: string) =>
         (await import("@/lib/parcels/providers")).registrationCancelFinisher((id) => vid(id))(orderId, ids, commandId),
     };

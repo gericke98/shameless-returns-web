@@ -272,18 +272,42 @@ export async function runPaymentRefund(
 }
 
 /**
- * The planner's whole refund step after its commit point: record the
- * obligations of `payments`, then run each. Returns where each stands.
+ * Where an obligation stands as a planner reports it: a run's answer, or
+ * `not-run` when this dispatch could not run it (a read or write failed) —
+ * it stays in the ledger and `settlement-recovery` runs it.
  */
-export async function refundPayments(
+export type RefundReport = Omit<RefundRun, "state"> & { state: RefundState | "not-run" };
+
+/** The obligations of `paymentIds` as they stand now, read without acting. */
+export async function refundReports(paymentIds: readonly string[]): Promise<RefundReport[]> {
+  const out: RefundReport[] = [];
+  for (const id of paymentIds) {
+    const row = await load(id);
+    out.push(row ? answer(row) : { paymentId: id, state: "not-run", refunded: false, detail: "no refund obligation recorded" });
+  }
+  return out;
+}
+
+/**
+ * A planner's dispatch, AFTER the commit that recorded its obligations: run
+ * each once. Never throws — a failure leaves the obligation to
+ * `settlement-recovery`, and says so.
+ */
+export async function dispatchPaymentRefunds(
   cap: WriteCapability,
-  input: { orderId: string; payments: readonly OwnedPayment[]; reason: string; requestedBy: string },
+  paymentIds: readonly string[],
   send: RefundSender = stripeRefundSender
-): Promise<RefundRun[]> {
-  const ids = Array.from(new Set(input.payments.map((p) => p.id)));
-  await requestRefunds(cap, { orderId: input.orderId, paymentIds: ids, reason: input.reason, requestedBy: input.requestedBy });
-  const out: RefundRun[] = [];
-  for (const id of ids) out.push(await runPaymentRefund(cap, id, send));
+): Promise<RefundReport[]> {
+  const out: RefundReport[] = [];
+  for (const id of Array.from(new Set(paymentIds))) {
+    try {
+      out.push(await runPaymentRefund(cap, id, send));
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error);
+      console.error(`Refund of payment ${id} not dispatched (settlement-recovery owns it): ${why}`);
+      out.push({ paymentId: id, state: "not-run", refunded: false, detail: `not dispatched: ${why}` });
+    }
+  }
   return out;
 }
 

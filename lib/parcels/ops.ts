@@ -25,6 +25,7 @@ import { readQuery, writeDb } from "@/db/drizzle";
 import type { SystemTarget } from "@/lib/server/identity";
 import type { RefundTarget } from "@/lib/submissionCancellation";
 import { paymentRefundKey } from "@/lib/server/refundPayment";
+import { dispatchPaymentRefunds, refundReports, requestRefunds, type RefundReport, type RefundSender } from "@/lib/payments/refundLedger";
 import { SEND_FENCE_SECONDS } from "@/lib/lifecycle/effects";
 import {
   cancellableAccepted,
@@ -684,11 +685,12 @@ export type CancelProviders = {
   /** Cancel one Shopify return (each distinct return once). */
   shopifyCancel(returnGid: string): Promise<{ ok: boolean; detail?: string }>;
   /**
-   * Refund one fee obligation of the cancel, keyed by `key` (Stripe
-   * idempotency `cancel:<key>`: a resumed command repeats the same key, never
-   * a second refund). `ok` also when there was nothing to refund.
+   * cm R3-2: the refund ledger's sender (production: Stripe, keyed
+   * `payment-refund:<payment id>`). The cancel never refunds by itself: it
+   * records one obligation per payment (payment_refunds) and the LEDGER
+   * sends each, after the commit that recorded it.
    */
-  refundFee(orderId: string, key: string, payment: RefundTarget): Promise<{ ok: boolean; detail?: string }>;
+  refundSender: RefundSender;
   /**
    * The final write: `finishCancellation` for the frozen members, fenced by
    * the command (its `confirmed → finished` in the same transaction) — its
@@ -705,11 +707,18 @@ type CancelPlan = {
   returns: string[];
 };
 type Outcome = { ok: boolean; detail?: string };
+/**
+ * A planned refund's record on the command, by its key: the ledger's state
+ * (cm R3-2) — or, for a command a pre-ledger follow-up already ran, its
+ * `{ ok }` (`ok: true` = Stripe refunded it then; no obligation is recorded
+ * for it again).
+ */
+type RefundRecord = RefundReport | Outcome;
 type CommandOutcome = {
   plan?: CancelPlan;
   amphora?: unknown;
   shopify?: Record<string, Outcome>;
-  refunds?: Record<string, Outcome>;
+  refunds?: Record<string, RefundRecord>;
   operator?: unknown;
 };
 
@@ -966,12 +975,38 @@ async function dispatchRegistrationCancel(job: SystemTarget, reg: any, command: 
 async function followUpRegistrationCancel(job: SystemTarget, reg: any, command: any, providers: CancelProviders): Promise<string> {
   const outcome = (command.outcome ?? {}) as CommandOutcome;
   if (!outcome.plan) return `refused: cancel command ${command.id} has no plan`;
-  const persist = (path: "shopify" | "refunds", key: string, value: Outcome) =>
+  // The command's follow-up record: written while it is confirmed, and its
+  // refunds also after it finished (their dispatch follows that commit).
+  const persist = (path: "shopify" | "refunds", key: string, value: Outcome | RefundRecord) =>
     writeDb(job).execute(sql`
       UPDATE registration_commands
          SET outcome = jsonb_set(jsonb_set(outcome, ${`{${path}}`}::text[], COALESCE(outcome -> ${path}, '{}'::jsonb)),
                                  ${`{${path},${key}}`}::text[], ${JSON.stringify(value)}::jsonb)
-       WHERE id = ${command.id} AND state = 'confirmed'`);
+       WHERE id = ${command.id} AND state IN ('confirmed', ${path === "refunds" ? "finished" : "confirmed"})`);
+
+  // 1. cm R3-2: Amphora has cancelled, so every planned payment is owed back
+  //    whatever else happens. Recorded FIRST, as ledger obligations (one per
+  //    payment, ON CONFLICT DO NOTHING: a re-run or another planner adds
+  //    nothing), and dispatched after the finishing commit below.
+  const owed = outcome.plan.refunds.flatMap((f) => {
+    if (f.payment.kind !== "payment") return [];
+    const before = outcome.refunds?.[f.key];
+    if (before && !("state" in before) && before.ok) return []; // refunded by the pre-ledger follow-up
+    return [{ key: f.key, paymentId: f.payment.payment.id }];
+  });
+  const ids = owed.map((o) => o.paymentId);
+  await requestRefunds(job, {
+    orderId: String(reg.order_id),
+    paymentIds: ids,
+    reason: `registration-cancel:${command.id}`,
+    requestedBy: String(command.decided_by),
+  });
+  const record = async (reports: RefundReport[]) => {
+    for (const r of reports) await persist("refunds", paymentRefundKey(r.paymentId), r);
+  };
+  await record(await refundReports(ids));
+
+  // 2. Every distinct Shopify return, each persisted as it lands.
   const failures: string[] = [];
   for (const gid of outcome.plan.returns) {
     if (outcome.shopify?.[gid]?.ok) continue;
@@ -979,24 +1014,34 @@ async function followUpRegistrationCancel(job: SystemTarget, reg: any, command: 
     await persist("shopify", gid, { ok: r.ok, detail: r.detail });
     if (!r.ok) failures.push(`Shopify ${gid}: ${r.detail ?? "refused"}`);
   }
-  for (const f of outcome.plan.refunds) {
-    if (outcome.refunds?.[f.key]?.ok) continue;
-    const r = await providers.refundFee(String(reg.order_id), f.key, f.payment);
-    await persist("refunds", f.key, { ok: r.ok, detail: r.detail });
-    if (!r.ok) failures.push(`refund ${f.key}: ${r.detail ?? "failed"}`);
+
+  // 3. Finish only when every Shopify cancel landed.
+  let finished = false;
+  if (failures.length === 0) {
+    try {
+      await providers.finish(String(reg.order_id), command.members as string[], String(command.id));
+      finished = true;
+    } catch (error: any) {
+      const refused = refusalOf(error);
+      if (!refused) throw error; // the obligations stay; settlement-recovery sends them
+      failures.push(refused);
+    }
   }
-  if (failures.length > 0) {
+
+  // 4. After the commit: the ledger sends each obligation once (a resumed
+  //    command reads the outcome it already has). Not finished is not a
+  //    reason to hold the customer's money.
+  const refunds = await dispatchPaymentRefunds(job, ids, providers.refundSender);
+  await record(refunds);
+  const refundLine = refunds.length
+    ? `; refunds: ${refunds.map((r) => `${r.paymentId} ${r.state}${r.detail ? ` (${r.detail})` : ""}`).join(", ")}`
+    : "";
+
+  if (!finished) {
     return `cancel command ${command.id}: Amphora cancelled, NOT finished — ${failures.join("; ")}. ` +
-      `Holds kept; re-run cancel to retry only these.`;
+      `Holds kept; re-run cancel to retry only these${refundLine}`;
   }
-  try {
-    await providers.finish(String(reg.order_id), command.members as string[], String(command.id));
-  } catch (error: any) {
-    const refused = refusalOf(error);
-    if (refused) return refused;
-    throw error;
-  }
-  return `cancelled parcel ${reg.id} (${(command.members as string[]).length} member(s))`;
+  return `cancelled parcel ${reg.id} (${(command.members as string[]).length} member(s))${refundLine}`;
 }
 
 /**

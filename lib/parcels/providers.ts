@@ -11,7 +11,7 @@ import { finishCancellation, submissionOf } from "@/lib/server/submissionScope";
 import { startEffectDispatch } from "@/lib/lifecycle/run";
 import { shopifyGraphQL } from "@/lib/settlement/shopify";
 import { cancelShopifyReturn } from "@/lib/submissionCancellation";
-import { refundPayment } from "@/lib/server/refundPayment";
+import { stripeRefundSender } from "@/lib/payments/refundLedger";
 import { describeError } from "@/lib/describeError";
 import { stripeClient } from "@/lib/stripe";
 import type { CutoverProviders, ShopifyReturnRead } from "./cutover";
@@ -118,13 +118,9 @@ export const cancelProviders: Omit<CancelProviders, "finish"> = {
     const r = await cancelShopifyReturn(gid);
     return { ok: r.success, detail: r.success ? undefined : JSON.stringify(r.errors ?? null) };
   },
-  // The customer cancel's refund (handlers/customer/cancelReturn.ts step 3):
-  // the payment the members own (R6), keyed payment-refund:<payment id>.
-  refundFee: async (_orderId, _key, payment) => {
-    if (payment.kind === "none") return { ok: true, detail: "free: nothing to refund" };
-    const out = await refundPayment(payment.payment);
-    return out.refunded ? { ok: true, detail: "refunded" } : { ok: false, detail: "Stripe refund failed" };
-  },
+  // cm R3-2: the refund ledger's sender — the cancel records obligations, the
+  // ledger sends them (payment-refund:<payment id>), as the customer's cancel.
+  refundSender: stripeRefundSender,
 };
 
 /** The registration cancel's final write, its capability minted by the caller (rule 4). */

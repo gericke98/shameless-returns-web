@@ -24,7 +24,9 @@ const calls = {
   carrierRead: [] as string[],
   amphoraCancel: [] as string[],
   shopifyCancel: [] as string[],
-  refund: [] as Array<{ id: string; paymentIntent: string }>,
+  /** cm R3-2: the refund obligations recorded, and the payment ids dispatched after the commit. */
+  obligations: [] as Array<{ orderId: string; paymentIds: readonly string[]; reason: string; requestedBy: string }>,
+  refund: [] as string[],
   finish: [] as string[][],
   claim: [] as string[],
   release: [] as string[],
@@ -70,7 +72,9 @@ const behaviour = {
   amphoraFails: false,
   amphoraFailureStatus: undefined as number | undefined,
   shopifyFails: false,
-  refundOutcome: { refunded: true } as any,
+  /** What the ledger's dispatch answers for each payment. */
+  refundRun: { state: "confirmed", refunded: true, detail: null } as any,
+  recordFails: false,
   finishFails: false,
   emailFails: false,
   claim: paidMember() as any,
@@ -140,11 +144,27 @@ vi.mock("@/lib/server/amphora", () => ({
     return { id };
   },
 }));
+// cm R3-2: the handler never calls Stripe. It records obligations in the
+// refund ledger and dispatches them after its commit; the ledger sends them
+// (tests/refundLedger.test.ts) and raises its own alerts.
 vi.mock("@/lib/server/refundPayment", () => ({
-  refundPayment: async (payment: { id: string; paymentIntent: string }) => {
-    calls.refund.push(payment);
+  refundPayment: async () => {
+    throw new Error("the customer's cancel must not call Stripe itself");
+  },
+  sendPaymentRefund: async () => {
+    throw new Error("the customer's cancel must not call Stripe itself");
+  },
+}));
+vi.mock("@/lib/payments/refundLedger", () => ({
+  requestRefunds: async (_cap: unknown, input: any) => {
+    calls.sequence.push("obligations");
+    if (behaviour.recordFails) throw new Error("neon: connection terminated");
+    calls.obligations.push(input);
+  },
+  dispatchPaymentRefunds: async (_cap: unknown, ids: readonly string[]) => {
+    calls.refund.push(...ids);
     calls.sequence.push("refund");
-    return behaviour.refundOutcome;
+    return ids.map((paymentId) => ({ paymentId, ...behaviour.refundRun }));
   },
 }));
 vi.mock("@/lib/server/opsAlert", () => ({
@@ -178,10 +198,14 @@ async function cancel(submissionId = SUB) {
 const nothingExternal = () => {
   expect(calls.amphoraCancel).toHaveLength(0);
   expect(calls.shopifyCancel).toHaveLength(0);
+  expect(calls.obligations).toHaveLength(0);
   expect(calls.refund).toHaveLength(0);
   expect(calls.finish).toHaveLength(0);
   expect(calls.customerEmail).toHaveLength(0);
 };
+const confirmed = (paymentId = PAYMENT.id) => ({ paymentId, state: "confirmed", refunded: true, detail: null });
+/** The handler's answer: success, with where each refund stands (cm R3-2). */
+const paidOk = () => ({ ok: true, value: { refunds: [confirmed()] } });
 
 beforeEach(() => {
   for (const key of Object.keys(calls)) (calls as any)[key].length = 0;
@@ -191,7 +215,8 @@ beforeEach(() => {
   behaviour.amphoraFails = false;
   behaviour.amphoraFailureStatus = undefined;
   behaviour.shopifyFails = false;
-  behaviour.refundOutcome = { refunded: true };
+  behaviour.refundRun = { state: "confirmed", refunded: true, detail: null };
+  behaviour.recordFails = false;
   behaviour.finishFails = false;
   behaviour.emailFails = false;
   behaviour.claim = paidMember();
@@ -200,8 +225,8 @@ beforeEach(() => {
 });
 
 describe("cancelling an eligible return", () => {
-  it("reports success", async () => {
-    expect(await cancel()).toEqual({ ok: true, value: {} });
+  it("reports success, with the state of every refund", async () => {
+    expect(await cancel()).toEqual(paidOk());
   });
 
   it("reads the named submission's return, and asks the carrier with ITS registration's locator and carrier", async () => {
@@ -215,10 +240,11 @@ describe("cancelling an eligible return", () => {
     expect(calls.amphoraCancel).toEqual([RET]);
   });
 
-  it("cancels its own Shopify return, refunds the payment it owns, finishes only it, and emails", async () => {
+  it("cancels its own Shopify return, refunds the payment it owns through the ledger, finishes only it, and emails", async () => {
     await cancel();
     expect(calls.shopifyCancel).toEqual(["gid://shopify/Return/1"]);
-    expect(calls.refund).toEqual([PAYMENT]);
+    expect(calls.obligations).toEqual([{ orderId: ORDER_ID, paymentIds: [PAYMENT.id], reason: `cancellation:${SUB}`, requestedBy: "customer" }]);
+    expect(calls.refund).toEqual([PAYMENT.id]);
     expect(calls.finish).toEqual([[SUB]]);
     expect(calls.customerEmail).toEqual([NOTICE]);
     expect(calls.directPostmark).toEqual([]);
@@ -226,12 +252,22 @@ describe("cancelling an eligible return", () => {
 
   it("runs the reversal chain in the exact documented order", async () => {
     await cancel();
-    expect(calls.sequence).toEqual(["claim", "amphora", "shopify", "refund", "finish", "email"]);
+    // R3-2: the obligation is recorded as soon as Amphora has cancelled (the
+    // customer is owed it from there), dispatched after the finishing commit.
+    expect(calls.sequence).toEqual(["claim", "amphora", "obligations", "shopify", "finish", "refund", "email"]);
+  });
+
+  it("R3-1/R3-2: a topped-up submission records ONE obligation per payment it owns, and dispatches each", async () => {
+    const TOP_UP = { id: "33333333-3333-4333-8333-333333333333", paymentIntent: "pi_topup" };
+    behaviour.claim = { ...paidMember(), member: { ...paidMember().member, payments: [PAYMENT, TOP_UP] } };
+    expect(await cancel()).toEqual({ ok: true, value: { refunds: [confirmed(), confirmed(TOP_UP.id)] } });
+    expect(calls.obligations.map((o) => o.paymentIds)).toEqual([[PAYMENT.id, TOP_UP.id]]);
+    expect(calls.refund).toEqual([PAYMENT.id, TOP_UP.id]);
   });
 
   it("a free return refunds nothing and alerts nothing", async () => {
     behaviour.claim = { ...paidMember(), member: { ...paidMember().member, payments: [] } };
-    expect(await cancel()).toEqual({ ok: true, value: {} });
+    expect(await cancel()).toEqual({ ok: true, value: { refunds: [] } });
     expect(calls.refund).toHaveLength(0);
     expect(calls.opsAlert).toHaveLength(0);
   });
@@ -304,7 +340,7 @@ describe("ownership of the submission (S2 plan L2)", () => {
 
   it("keeps the submission once Amphora has cancelled, whatever fails after", async () => {
     behaviour.shopifyFails = true;
-    behaviour.refundOutcome = { refunded: false, reason: "error" };
+    behaviour.refundRun = { state: "unknown", refunded: false, detail: "socket hang up" };
     await cancel();
     expect(calls.release).toHaveLength(0);
   });
@@ -318,6 +354,7 @@ describe("when a step fails", () => {
       behaviour.amphoraFailureStatus = status;
       expect(await cancel()).toEqual({ ok: false, reason: "carrier-cancel-failed" });
       expect(calls.shopifyCancel).toHaveLength(0);
+      expect(calls.obligations).toHaveLength(0);
       expect(calls.refund).toHaveLength(0);
       expect(calls.finish).toHaveLength(0);
     }
@@ -326,9 +363,9 @@ describe("when a step fails", () => {
   it("(F7 c) a SELF submission whose Amphora create never happened: continues WITHOUT calling Amphora", async () => {
     behaviour.live = { ...freshLive(), method: "SELF" };
     behaviour.stored = { [SUB]: { kind: "none" } };
-    expect(await cancel()).toEqual({ ok: true, value: {} });
+    expect(await cancel()).toEqual(paidOk());
     expect(calls.amphoraCancel).toHaveLength(0);
-    expect(calls.sequence).toEqual(["claim", "shopify", "refund", "finish", "email"]);
+    expect(calls.sequence).toEqual(["claim", "obligations", "shopify", "finish", "refund", "email"]);
   });
 
   it("(F7 d) no stored Amphora return: refused and alerted, before anything external", async () => {
@@ -341,22 +378,36 @@ describe("when a step fails", () => {
 
   it("still refunds when Shopify will not cancel, and alerts a human", async () => {
     behaviour.shopifyFails = true;
-    expect(await cancel()).toEqual({ ok: true, value: {} });
-    expect(calls.refund).toEqual([PAYMENT]);
+    expect(await cancel()).toEqual(paidOk());
+    expect(calls.refund).toEqual([PAYMENT.id]);
     expect(calls.opsAlert.join("\n")).toContain("still open after cancellation");
   });
 
-  it("alerts a human, naming the payment and its intent, when the refund cannot be issued", async () => {
-    behaviour.refundOutcome = { refunded: false, reason: "error" };
-    expect(await cancel()).toEqual({ ok: true, value: {} });
-    const alert = calls.opsAlert.find((a) => a.startsWith("Refund FAILED"))!;
+  it("a refund the ledger could not finish is reported in the answer; the LEDGER owns it and alerts (not the handler)", async () => {
+    behaviour.refundRun = { state: "unknown", refunded: false, detail: "socket hang up" };
+    expect(await cancel()).toEqual({ ok: true, value: { refunds: [{ paymentId: PAYMENT.id, state: "unknown", refunded: false, detail: "socket hang up" }] } });
+    expect(calls.opsAlert).toEqual([]);
+  });
+
+  it("an obligation that could not be recorded: alerts a human naming the payment and its intent, dispatches nothing, and says so", async () => {
+    behaviour.recordFails = true;
+    expect(await cancel()).toEqual({
+      ok: true,
+      value: { refunds: [{ paymentId: PAYMENT.id, state: "not-recorded", refunded: false, detail: expect.stringMatching(/connection terminated/) }] },
+    });
+    expect(calls.refund).toEqual([]);
+    const alert = calls.opsAlert.find((a) => a.startsWith("Refund NOT recorded"))!;
     expect(alert).toContain(PAYMENT.id);
     expect(alert).toContain(PAYMENT.paymentIntent);
+    // The rest of the cancellation still runs: the return is gone.
+    expect(calls.finish).toEqual([[SUB]]);
   });
 
   it("F7: when the final write throws, nothing is queued or sent, and the alert says the customer was not emailed", async () => {
     behaviour.finishFails = true;
-    expect(await cancel()).toEqual({ ok: true, value: {} });
+    expect(await cancel()).toEqual(paidOk());
+    // The obligation was recorded before the failed write: it is still dispatched.
+    expect(calls.refund).toEqual([PAYMENT.id]);
     expect(calls.customerEmail).toHaveLength(0);
     expect(calls.opsAlert.join("\n")).toContain("NOT finished");
     expect(calls.opsAlert.join("\n")).toContain("has NOT been emailed");
@@ -364,14 +415,14 @@ describe("when a step fails", () => {
 
   it("still reports success when the confirmation email fails", async () => {
     behaviour.emailFails = true;
-    expect(await cancel()).toEqual({ ok: true, value: {} });
+    expect(await cancel()).toEqual(paidOk());
     expect(calls.finish).toEqual([[SUB]]);
   });
 });
 
 describe("cancelling the same return twice", () => {
   it("the second call finds no live return: no-return, and nothing runs again", async () => {
-    expect(await cancel()).toEqual({ ok: true, value: {} });
+    expect(await cancel()).toEqual(paidOk());
     const sequence = [...calls.sequence];
     expect(await cancel()).toEqual({ ok: false, reason: "no-return" });
     expect(calls.sequence).toEqual(sequence);

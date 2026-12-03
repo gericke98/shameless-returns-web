@@ -39,7 +39,9 @@ async function sharedParcel() {
 
 const cancels = {
   amphora: [] as string[], shopify: [] as string[], refunds: [] as string[],
-  answer: { kind: "confirmed" } as any, shopifyOk: true, refundOk: true,
+  answer: { kind: "confirmed" } as any, shopifyOk: true,
+  /** What Stripe answers each refund (cm R3-2: the ledger's sender). */
+  refundAnswer: { kind: "confirmed", externalId: "re_1", evidence: {} } as any,
 };
 const providers = {
   amphoraCancel: async (id: string) => {
@@ -50,9 +52,10 @@ const providers = {
     cancels.shopify.push(gid);
     return cancels.shopifyOk ? { ok: true } : { ok: false, detail: "userErrors" };
   },
-  refundFee: async (_order: string, sub: string, payment: any) => {
-    cancels.refunds.push(`${sub}:${payment.kind}`);
-    return { ok: cancels.refundOk };
+  // cm R3-2: the cancel only records obligations; the LEDGER sends, through this.
+  refundSender: async (_payment: { id: string; paymentIntent: string }, key: string) => {
+    cancels.refunds.push(key);
+    return cancels.refundAnswer;
   },
   // The production finisher, its capability minted as the script mints it.
   finish: async (orderId: string, ids: string[], commandId: string) =>
@@ -64,7 +67,8 @@ beforeAll(async () => {
 });
 beforeEach(async () => {
   await env.reset();
-  Object.assign(cancels, { amphora: [], shopify: [], refunds: [], answer: { kind: "confirmed" }, shopifyOk: true, refundOk: true });
+  Object.assign(cancels, { amphora: [], shopify: [], refunds: [], answer: { kind: "confirmed" }, shopifyOk: true,
+    refundAnswer: { kind: "confirmed", externalId: "re_1", evidence: {} } });
 });
 
 describe("registration-ops cancel (R3-9)", () => {
@@ -117,7 +121,7 @@ describe("registration-ops cancel (R3-9)", () => {
     expect(await q(`SELECT state FROM return_submissions WHERE id IN ($1, $2)`, [a.id, b.id])).toEqual([{ state: "cancelled" }, { state: "cancelled" }]);
   });
 
-  it("Codex F4: a failed Shopify cancel or refund never finalizes; a re-run retries ONLY what failed, then finishes", async () => {
+  it("Codex F4: a failed Shopify cancel never finalizes; the refund is owed anyway and sent once; a re-run retries ONLY Shopify", async () => {
     const { a, b, reg } = await sharedParcel();
     await bindPaidSubmission(env.pg, a.id, 500, `pi_${a.id.slice(0, 8)}`,
       "returned_value_cents = 0, replacement_value_cents = 0, charged_fee_cents = 500, owed_cents = 0, residual_cents = 0, waived_cents = 0, net_cents = -500");
@@ -131,13 +135,56 @@ describe("registration-ops cancel (R3-9)", () => {
     ]);
     // The fee is refunded like the customer's cancel: A paid, B was free.
     const [{ payment_id }] = await q(`SELECT payment_id FROM return_submissions WHERE id = $1`, [a.id]);
-    expect(cancels.refunds).toEqual([`payment-refund:${payment_id}:payment`]); // A's payment; B was free
+    expect(cancels.refunds).toEqual([`payment-refund:${payment_id}`]); // A's payment; B was free
+    // R3-2: recorded in the ledger and visible on the command.
+    expect(await q(`SELECT state, reason FROM payment_refunds`)).toEqual([{ state: "confirmed", reason: expect.stringMatching(/^registration-cancel:/) }]);
+    const [{ outcome }] = await q(`SELECT outcome FROM registration_commands`);
+    expect(outcome.refunds).toEqual({ [`payment-refund:${payment_id}`]: { paymentId: payment_id, state: "confirmed", refunded: true, detail: null } });
     cancels.shopifyOk = true;
     expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/^cancelled parcel/);
     expect(cancels.amphora).toHaveLength(1);
     expect(cancels.shopify).toEqual(["gid://shopify/Return/1", "gid://shopify/Return/1"]);
     expect(cancels.refunds).toHaveLength(1); // the refund that landed is not repeated
     expect(await q(`SELECT state FROM parcel_registrations WHERE id = $1`, [reg])).toEqual([{ state: "cancelled" }]);
+  });
+
+  it("R3-2: a refund Stripe refuses does not hold the cancellation — it finishes; the refund's state is on the command and the ledger alerts", async () => {
+    const { a, reg } = await sharedParcel();
+    await bindPaidSubmission(env.pg, a.id, 500, "pi_a");
+    const [{ payment_id }] = await q(`SELECT payment_id FROM return_submissions WHERE id = $1`, [a.id]);
+    cancels.refundAnswer = { kind: "rejected", reason: "charge_disputed" };
+    const out = await (await ops()).cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W);
+    expect(out).toMatch(/^cancelled parcel .*refunds: .* rejected/);
+    expect(await q(`SELECT state FROM registration_commands`)).toEqual([{ state: "finished" }]);
+    const [{ outcome }] = await q(`SELECT outcome FROM registration_commands`);
+    expect(outcome.refunds[`payment-refund:${payment_id}`]).toMatchObject({ state: "rejected", refunded: false });
+    expect(await q(`SELECT dedupe_key FROM ops_alerts WHERE dedupe_key LIKE 'payment-refund-%'`)).toEqual([{ dedupe_key: `payment-refund-rejected:${payment_id}` }]);
+  });
+
+  it("R3-2: the cancellation finished, then the process died before the refund was dispatched — recovery refunds once", async () => {
+    const { a, reg } = await sharedParcel();
+    await bindPaidSubmission(env.pg, a.id, 500, "pi_a");
+    const [{ payment_id }] = await q(`SELECT payment_id FROM return_submissions WHERE id = $1`, [a.id]);
+    const dies = {
+      ...providers,
+      finish: async (orderId: string, ids: string[], commandId: string) => {
+        await providers.finish(orderId, ids, commandId);
+        throw new Error("process killed after the finishing commit");
+      },
+    };
+    const o = await ops();
+    await expect(o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, dies, W)).rejects.toThrow(/process killed/);
+    expect(await q(`SELECT state FROM registration_commands`)).toEqual([{ state: "finished" }]);
+    expect(await q(`SELECT state FROM payment_refunds`)).toEqual([{ state: "undispatched" }]);
+    expect(cancels.refunds).toEqual([]);
+    const { recoverPaymentRefunds } = await import("@/lib/payments/refundLedger");
+    const send = providers.refundSender;
+    expect((await recoverPaymentRefunds(sys, { deadline: Date.now() + 60_000 }, send)).runs).toEqual([
+      { paymentId: payment_id, state: "confirmed", refunded: true, detail: null },
+    ]);
+    await recoverPaymentRefunds(sys, { deadline: Date.now() + 60_000 }, send);
+    expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/^refused/);
+    expect(cancels.refunds).toEqual([`payment-refund:${payment_id}`]);
   });
 
   it("Codex F4: a crash after the claim resumes from the persisted command; dispatched past its fence becomes unknown, never re-sent", async () => {
@@ -167,7 +214,7 @@ describe("registration-ops cancel — Codex verification round", () => {
     const pid = await sharePayment([a.id, b.id]);
     const o = await ops();
     expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/^cancelled parcel/);
-    expect(cancels.refunds).toEqual([`payment-refund:${pid}:payment`]);
+    expect(cancels.refunds).toEqual([`payment-refund:${pid}`]);
     expect(await q(`SELECT state FROM return_submissions WHERE id IN ($1, $2)`, [a.id, b.id])).toEqual([{ state: "cancelled" }, { state: "cancelled" }]);
   });
 

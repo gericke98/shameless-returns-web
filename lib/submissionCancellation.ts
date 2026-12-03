@@ -35,7 +35,7 @@ export type CancellationMember = {
   payments: OwnedPayment[];
 };
 
-/** What one refund obligation of a cancellation names (the registration command's `refundFee`). */
+/** What one planned refund of a registration cancel names (its plan; cm R3-2: recorded as a payment_refunds obligation). */
 export type RefundTarget = { kind: "none" } | { kind: "payment"; payment: OwnedPayment };
 
 export type CancellationClaim =

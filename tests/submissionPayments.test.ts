@@ -163,7 +163,7 @@ describe("accepted after the migration, topped up, then cancelled: both payments
     expect(payments).toEqual([[await original(sub.id), "pi_original"], [extra, "pi_topup"]].sort());
   });
 
-  it("the registration cancel refunds each payment once, keyed by payment id", async () => {
+  it("the registration cancel refunds each payment once, keyed by payment id, through the ledger (R3-2)", async () => {
     const sub = await acceptedPaid();
     const extra = await topUp(sub.id);
     const [{ registration_id }] = await q(`SELECT registration_id FROM return_shipments WHERE submission_id = $1`, [sub.id]);
@@ -171,16 +171,25 @@ describe("accepted after the migration, topped up, then cancelled: both payments
     const providers = {
       amphoraCancel: async () => ({ kind: "confirmed" }) as const,
       shopifyCancel: async () => ({ ok: true }),
-      refundFee: async (_o: string, key: string) => {
-        refunds.push(key);
-        return { ok: true };
+      refundSender: async (payment: { id: string; paymentIntent: string }, key: string) => {
+        refunds.push(`${key}|${payment.paymentIntent}`);
+        return { kind: "confirmed", externalId: `re_${refunds.length}`, evidence: {} } as const;
       },
       finish: async (orderId: string, ids: string[], commandId: string) =>
         (await import("@/lib/parcels/providers")).registrationCancelFinisher((id) => vid(id))(orderId, ids, commandId),
     };
     const { cancelRegistration } = await import("@/lib/parcels/ops");
     expect(await cancelRegistration(sys as any, { registrationId: registration_id, by: "santi" }, providers, { write: true })).toMatch(/^cancelled parcel/);
-    expect(refunds.sort()).toEqual([`payment-refund:${await original(sub.id)}`, `payment-refund:${extra}`].sort());
+    const first = await original(sub.id);
+    expect(refunds.sort()).toEqual([`payment-refund:${first}|pi_original`, `payment-refund:${extra}|pi_topup`].sort());
+    expect(await q(`SELECT payment_id, state FROM payment_refunds ORDER BY payment_id`)).toEqual(
+      [{ payment_id: first, state: "confirmed" }, { payment_id: extra, state: "confirmed" }].sort((x, y) => (x.payment_id < y.payment_id ? -1 : 1))
+    );
+    // A second planner reaching the same payments (the customer's cancel, a re-run): no second Stripe call.
+    const { requestRefunds, dispatchPaymentRefunds } = await import("@/lib/payments/refundLedger");
+    await requestRefunds(sys, { orderId: ORDER, paymentIds: [first, extra], reason: `cancellation:${sub.id}`, requestedBy: "customer" });
+    await dispatchPaymentRefunds(sys, [first, extra], providers.refundSender);
+    expect(refunds).toHaveLength(2);
   });
 
   it("a payment another LIVE submission holds only through the relation is shared: needs-support, nothing taken", async () => {

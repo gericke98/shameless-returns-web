@@ -39,10 +39,32 @@ const world = vi.hoisted(() => ({
   settleCalls: [] as Array<{ submissionId: string; ids: number[] }>,
   alerts: [] as string[],
 }));
+// F2 (Codex review 35f2719): only a refreshed observation authorizes, so a
+// parcel Amphora has no record of is an investigation. Unless a test sets
+// `world.amphora`, Amphora's by-id read AGREES with what is stored (the
+// record the stored facts were written from): status, receipt time, carrier
+// number and, once counted, the per-SKU count.
 vi.mock("@/lib/server/amphora", () => ({
   getAmphoraReturnsByIds: async (ids: string[]) => {
     if (world.amphoraThrows) throw new Error("Amphora 503");
-    return world.amphora.filter((r) => ids.includes(r.id));
+    const explicit = world.amphora.filter((r) => ids.includes(r.id));
+    if (world.amphora.length > 0) return explicit;
+    const rows = (
+      await env.pg.query<any>(
+        `SELECT amphora_return_id, status, received_items, received_at, carrier, locator FROM parcel_registrations WHERE amphora_return_id = ANY ($1::text[])`,
+        [ids]
+      )
+    ).rows;
+    return rows.map((r) => ({
+      id: r.amphora_return_id,
+      external_id: "100",
+      internal_status: r.status,
+      carrier: r.carrier,
+      carrier_number: r.locator,
+      time_received: r.received_at ? new Date(r.received_at).toISOString() : null,
+      time_processed: r.received_items ? "2026-08-17T13:00:00Z" : null,
+      items: Object.entries(r.received_items ?? {}).map(([sku, n]) => ({ sku, quantity: String(n), quantity_received: String(n) })),
+    }));
   },
 }));
 vi.mock("@/db/queries", async () => ({

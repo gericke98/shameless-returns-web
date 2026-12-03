@@ -240,6 +240,10 @@ function beforeReceipt(input: GateInput, reason: string): GateVerdict {
  */
 export function admissionHold(held: string): Hold | { kind: "settlement-hold"; reason: string } {
   const reason = `held:${held}`;
+  // F1: a newer observation landed between the gate and the locked admission
+  // (the refresh that moved it opened any investigation it owes) — observed
+  // and decided again next run.
+  if (held === "observation-changed") return { kind: "wait", wait: "observation-refused", reason };
   if (held === "budget-exhausted" || held === "cancelling" || held === "admission-contended" || held.startsWith("not-accepted:") || held.startsWith("stock-unreadable:")) {
     return { kind: "wait", wait: "admission-retry", reason };
   }

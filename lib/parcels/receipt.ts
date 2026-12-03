@@ -189,7 +189,9 @@ export type InvestigationCause =
   /** T9: the warehouse rejected the return (stored FINISHED_REJECTED). */
   | "rejected_by_warehouse"
   /** T9: the warehouse has the goods and counted them, and no receipt time is stored to measure grace from. */
-  | "no_receipt_time";
+  | "no_receipt_time"
+  /** F2 (Codex F4-2/3 review): a live parcel with no Amphora return stored — nothing to observe, so nothing authorizes paying. */
+  | "no_amphora_link";
 
 /** Alerted at once; the rest (waiting on the warehouse) at 14 days, escalated at 21. */
 export const IMMEDIATE_CAUSES = new Set<InvestigationCause>([
@@ -205,6 +207,7 @@ export const IMMEDIATE_CAUSES = new Set<InvestigationCause>([
   "status_exception",
   "rejected_by_warehouse",
   "no_receipt_time",
+  "no_amphora_link",
   // Opened only once their bound has passed (RECEIPT_BOUND_DAYS from the
   // dispatch evidence; 48 h from the confirmed create): the wait is over, so
   // the alert is owed at once.
@@ -352,6 +355,12 @@ export async function registrationsByIds(ids: readonly string[]): Promise<Parcel
  */
 export type StoredParcelFacts = {
   id: string;
+  /**
+   * F1: the version of these facts (refresh.ts's CAS counter). An automatic
+   * admission carries it as its observation authority; the locked admission
+   * refuses when it moved (lib/settlement/ledger.ts insertAdmission).
+   */
+  factVersion: number;
   status: string | null;
   statusException: string | null;
   receivedAt: Date | null;
@@ -386,7 +395,7 @@ export async function storedFactsByIds(ids: readonly string[]): Promise<Map<stri
            AND (e.state = 'confirmed' OR (e.state = 'resolved' AND e.resolution = 'confirmed' AND e.applied_at IS NOT NULL))
          GROUP BY sh.registration_id, e.kind
       )
-      SELECT r.id, r.status, r.status_exception, r.received_at, r.locator,
+      SELECT r.id, r.fact_version, r.status, r.status_exception, r.received_at, r.locator,
              (SELECT i.cause FROM parcel_investigations i
                WHERE i.registration_id = r.id AND i.resolved_at IS NULL AND i.cause = ANY (${causes})
                ORDER BY i.cause LIMIT 1) AS disputed,
@@ -404,6 +413,7 @@ export async function storedFactsByIds(ids: readonly string[]): Promise<Map<stri
       String(r.id),
       {
         id: String(r.id),
+        factVersion: Number(r.fact_version),
         status: r.status ?? null,
         statusException: r.status_exception ?? null,
         receivedAt: r.received_at ? new Date(r.received_at) : null,

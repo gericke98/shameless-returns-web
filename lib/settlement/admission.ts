@@ -29,6 +29,8 @@ import {
   insertAdmission,
   insertHold,
   loadSubmission,
+  OBSERVATION_CHANGED,
+  type ObservationAuthority,
   operationsOf,
   standingReconciliations,
 } from "./ledger";
@@ -83,10 +85,12 @@ export async function admit(
   cap: WriteCapability,
   submissionId: string,
   requested: readonly number[],
-  budget?: Budget
+  budget?: Budget,
+  /** F1: an automatic admission's observation authority (none for manual paths). */
+  authority?: ObservationAuthority
 ): Promise<AdmitOutcome> {
   try {
-    return await admitWithin(cap, submissionId, requested, budget);
+    return await admitWithin(cap, submissionId, requested, budget, authority);
   } catch (error) {
     if (error instanceof BudgetExhausted) return { ok: false, held: BUDGET_EXHAUSTED };
     throw error;
@@ -100,7 +104,8 @@ async function admitWithin(
   cap: WriteCapability,
   submissionId: string,
   requested: readonly number[],
-  budget: Budget | undefined
+  budget: Budget | undefined,
+  authority: ObservationAuthority | undefined
 ): Promise<AdmitOutcome> {
   // One retry on a lost admission_seq race; a cancellation is final.
   for (let round = 0; round < 2; round += 1) {
@@ -245,8 +250,11 @@ async function admitWithin(
       reservedOnly: moneyOnly,
       ops: plan.ops,
       reverseFulfillment: plan.reverseFulfillment,
+      authority,
     });
     if (written.admitted) return { ok: true, admitted: admitIds };
+    // F1: the facts the gate approved are not the facts under the lock — no retry.
+    if (written.observationChanged) return { ok: false, held: OBSERVATION_CHANGED };
   }
   const after = await loadSubmission(submissionId);
   if (after?.submission.holder === "cancellation") return { ok: false, held: "cancelling" };

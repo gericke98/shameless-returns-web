@@ -5,11 +5,12 @@ import { BudgetExhausted, type Budget } from "@/lib/budget";
 import { admissionHold, decideAutoApprove, type GateLine, type Hold } from "@/lib/autoApproveGate";
 import { startParcelEffects } from "@/lib/lifecycle/dispatch";
 import { investigationStatement, receiptCoverage, storedFactsByIds, type InvestigationSubject } from "@/lib/parcels/receipt";
-import { refreshRegistrations } from "@/lib/parcels/refresh";
+import { MEMBERSHIP_CHANGED } from "@/lib/parcels/locks";
+import { refreshRegistrations, type RefreshOutcome } from "@/lib/parcels/refresh";
 import type { SystemTarget, VerifiedOrderId } from "@/lib/server/identity";
 import { describeError } from "@/lib/describeError";
 import { alertOps } from "@/lib/server/opsAlert";
-import { settlementCandidates, type SettlementCandidate } from "./ledger";
+import { settlementCandidates, type ObservationAuthority, type SettlementCandidate } from "./ledger";
 import { settleSubmission } from "./settle";
 
 /**
@@ -71,25 +72,20 @@ export async function runAutoApprove(budget: Budget, options: AutoApproveOptions
 
   // The observer write (armed runs only), through the one writer of a
   // parcel's facts (lib/parcels/refresh.ts). D6: the gate then decides from
-  // the STORED facts read back, never this run's raw record. A refresh this
-  // run could not land (a newer one, a member joined, unreadable, the budget)
-  // is a wait: the parcel is observed again next run.
-  const observationRefused = new Set<string>();
+  // the STORED facts read back, never this run's raw record. F2: only a
+  // `refreshed` outcome authorizes deciding from them — every other outcome
+  // is a hold (observationHold, exhaustive).
+  const observed = new Map<string, RefreshOutcome>();
   if (!options.dry && registrations.length > 0) {
-    const observed = await refreshRegistrations(options.job, registrations, budget);
-    if (observed.length > 0 && observed.every((o) => o.kind === "unreadable")) {
-      throw new AmphoraUnreachable((observed[0] as { error?: string }).error ?? "unreadable");
+    const outcomes = await refreshRegistrations(options.job, registrations, budget);
+    if (outcomes.length > 0 && outcomes.every((o) => o.kind === "unreadable")) {
+      throw new AmphoraUnreachable((outcomes[0] as { error?: string }).error ?? "unreadable");
     }
     await startParcelEffects(
       options.mintOrder,
-      observed.flatMap((o) => (o.kind === "refreshed" ? [o] : []))
+      outcomes.flatMap((o) => (o.kind === "refreshed" ? [o] : []))
     );
-    for (const o of observed) {
-      if (o.kind !== "refreshed" && o.kind !== "absent" && o.kind !== "not-refreshable") {
-        observationRefused.add(o.registrationId);
-        console.warn(`[auto-approve] parcel ${o.registrationId}: observation refused (${o.kind}) — a wait, observed again next run`);
-      }
-    }
+    for (const o of outcomes) observed.set(o.registrationId, o);
   }
 
   const allLines = candidates.flatMap((c) => c.lines.map((l) => l.productsorderId));
@@ -124,7 +120,7 @@ export async function runAutoApprove(budget: Budget, options: AutoApproveOptions
       break;
     }
     report.scanned += 1;
-    const ctx = { budget, options, now: now(), coverage, facts, statuses, observationRefused, report, enteredSettle: false };
+    const ctx = { budget, options, now: now(), coverage, facts, statuses, observed, report, enteredSettle: false };
     try {
       await decideCandidate(candidate, ctx);
     } catch (error) {
@@ -160,7 +156,8 @@ type Context = {
   coverage: Map<number, { registrationId: string | null; outcome: import("@/lib/parcels/receipt").ReceiptOutcome }>;
   facts: Awaited<ReturnType<typeof storedFactsByIds>>;
   statuses: Record<string, string | undefined>;
-  observationRefused: Set<string>;
+  /** This run's refresh outcome per parcel (armed runs; empty when dry). */
+  observed: Map<string, RefreshOutcome>;
   report: AutoApproveReport;
   /** Only a throw after this flips may claim money might have moved. */
   enteredSettle: boolean;
@@ -186,20 +183,31 @@ async function decideCandidate(candidate: SettlementCandidate, ctx: Context): Pr
       },
     ]);
   }
+  // F1: the facts each approved parcel was decided from — admission
+  // re-checks them under the registration lock.
+  const authority: Array<{ registrationId: string; factVersion: number }> = [];
   for (const [registrationId, lines] of Array.from(byParcel)) {
-    if (registrationId && ctx.observationRefused.has(registrationId)) {
-      holds.push({ registrationId, hold: { kind: "wait", wait: "observation-refused", reason: "receipt:observation-refused" } });
-      continue;
+    if (registrationId && !ctx.options.dry) {
+      const outcome = ctx.observed.get(registrationId);
+      if (!outcome) throw new Error(`auto-approve: parcel ${registrationId} has no observation outcome this run`);
+      const blocked = observationHold(outcome);
+      if (blocked) {
+        holds.push({ registrationId, hold: blocked });
+        continue;
+      }
     }
+    const facts = registrationId ? ctx.facts.get(registrationId) ?? null : null;
     const verdict = decideAutoApprove({
       lines,
-      facts: registrationId ? ctx.facts.get(registrationId) ?? null : null,
+      facts,
       shopifyReturnStatus: ctx.statuses,
       now: ctx.now,
       graceDays: ctx.options.graceDays,
     });
-    if (verdict.settle) eligible.push(...verdict.lines.map((l) => Number(l.id)));
-    else holds.push({ registrationId, hold: verdict.hold });
+    if (verdict.settle) {
+      eligible.push(...verdict.lines.map((l) => Number(l.id)));
+      if (registrationId && facts) authority.push({ registrationId, factVersion: facts.factVersion });
+    } else holds.push({ registrationId, hold: verdict.hold });
   }
 
   if (eligible.length > 0) {
@@ -208,7 +216,8 @@ async function decideCandidate(candidate: SettlementCandidate, ctx: Context): Pr
       console.log(`[auto-approve] WOULD admit ${label} / submission ${candidate.submissionId}: rows ${eligible.join(", ")}`);
     } else {
       ctx.enteredSettle = true;
-      const settled = await settleSubmission(ctx.options.job, candidate.submissionId, eligible, { budget: ctx.budget });
+      const observation: ObservationAuthority = authority;
+      const settled = await settleSubmission(ctx.options.job, candidate.submissionId, eligible, { budget: ctx.budget, authority: observation });
       let admittedAny = false;
       for (const line of settled.lines) {
         if (line.status.startsWith("held:")) {
@@ -230,6 +239,54 @@ async function decideCandidate(candidate: SettlementCandidate, ctx: Context): Pr
   }
   if (ctx.options.dry) return;
   await recordCheck(ctx.options.job, candidate, holds);
+}
+
+/**
+ * F2: what this run's refresh of a parcel means for paying from its stored
+ * facts — exhaustive over RefreshOutcome. Only `refreshed` authorizes:
+ *   - absent: Amphora has no record under the stored id → investigation
+ *     `no_registration_record` (immediate);
+ *   - not-refreshable, no Amphora id stored → investigation `no_amphora_link`;
+ *   - not-refreshable because the parcel left `live` or vanished since the
+ *     candidates were read, and every refused write (a newer read, a member
+ *     joined, the number claim lost, unreadable, the budget) → a wait: the
+ *     parcel is observed again next run.
+ */
+export function observationHold(o: RefreshOutcome): Hold | null {
+  switch (o.kind) {
+    case "refreshed":
+      return null;
+    case "absent":
+      return {
+        kind: "investigate",
+        cause: "no_registration_record",
+        reason: `observation:absent:${o.amphoraReturnId}`,
+        blockedSince: null,
+        about: "parcel",
+      };
+    case "not-refreshable":
+      switch (o.reason) {
+        case "no-amphora-id":
+          return { kind: "investigate", cause: "no_amphora_link", reason: "observation:no-amphora-link", blockedSince: null, about: "parcel" };
+        case "missing":
+        case "not-live":
+          return { kind: "wait", wait: "observation-refused", reason: `receipt:observation-refused:${o.reason}` };
+        default:
+          return unreachable(o.reason);
+      }
+    case "stale-observation":
+    case "number-claim-lost":
+    case MEMBERSHIP_CHANGED:
+    case "unreadable":
+      console.warn(`[auto-approve] parcel ${o.registrationId}: observation refused (${o.kind}) — a wait, observed again next run`);
+      return { kind: "wait", wait: "observation-refused", reason: "receipt:observation-refused" };
+    default:
+      return unreachable(o);
+  }
+}
+
+function unreachable(x: never): never {
+  throw new Error(`auto-approve: unhandled refresh outcome ${JSON.stringify(x)}`);
 }
 
 /**

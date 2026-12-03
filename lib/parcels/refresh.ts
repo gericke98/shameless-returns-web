@@ -59,7 +59,12 @@ export type RefreshOutcome =
   | { kind: typeof MEMBERSHIP_CHANGED; registrationId: string; orderId: string }
   | { kind: "absent"; registrationId: string; orderId: string; amphoraReturnId: string }
   | { kind: "unreadable"; registrationId: string; orderId: string; error: string }
-  | { kind: "not-refreshable"; registrationId: string; why: string };
+  /**
+   * Nothing to read: `missing` (no such registration), `not-live` (cancelled
+   * or superseded since the caller chose it), `no-amphora-id` (live, but no
+   * Amphora return stored — F2: an investigation for a payer, never a basis).
+   */
+  | { kind: "not-refreshable"; registrationId: string; reason: "missing" | "not-live" | "no-amphora-id"; why: string };
 
 type Stored = {
   id: string;
@@ -140,9 +145,9 @@ export async function refreshRegistrations(
   const readable: Stored[] = [];
   for (const id of ids) {
     const s = stored.get(id);
-    if (!s) out.set(id, { kind: "not-refreshable", registrationId: id, why: "no such registration" });
-    else if (s.state !== "live") out.set(id, { kind: "not-refreshable", registrationId: id, why: `registration is ${s.state}` });
-    else if (!s.amphoraReturnId) out.set(id, { kind: "not-refreshable", registrationId: id, why: "no Amphora return stored" });
+    if (!s) out.set(id, { kind: "not-refreshable", registrationId: id, reason: "missing", why: "no such registration" });
+    else if (s.state !== "live") out.set(id, { kind: "not-refreshable", registrationId: id, reason: "not-live", why: `registration is ${s.state}` });
+    else if (!s.amphoraReturnId) out.set(id, { kind: "not-refreshable", registrationId: id, reason: "no-amphora-id", why: "no Amphora return stored" });
     else readable.push(s);
   }
 

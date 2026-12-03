@@ -80,7 +80,7 @@ beforeEach(async () => {
 describe("admission — one statement", () => {
   it("takes the submission for settlement and writes every operation", async () => {
     const { seeded, plan, result } = await admitted();
-    expect(result).toEqual({ admitted: true, inserted: plan.ops.length });
+    expect(result).toEqual({ admitted: true, inserted: plan.ops.length, observationChanged: false });
     const s = (await q("SELECT * FROM return_submissions WHERE id=$1", [seeded.id]))[0];
     expect(s.holder).toBe("settlement");
     expect(s.admission_seq).toBe(1);
@@ -104,7 +104,7 @@ describe("admission — one statement", () => {
       ops: plan.ops.map((o) => ({ ...o, id: randomUUID(), scope_key: `${o.scope_key}:x` })),
       reverseFulfillment: [],
     });
-    expect(again).toEqual({ admitted: false, inserted: 0 });
+    expect(again).toEqual({ admitted: false, inserted: 0, observationChanged: false });
     expect(await q("SELECT id FROM settlement_operations")).toHaveLength(1);
   });
 
@@ -118,7 +118,7 @@ describe("admission — one statement", () => {
       ops: plan.ops.map((o) => ({ ...o, id: randomUUID() })),
       reverseFulfillment: [],
     });
-    expect(again).toEqual({ admitted: true, inserted: 0 });
+    expect(again).toEqual({ admitted: true, inserted: 0, observationChanged: false });
   });
 
   it("is refused while cancellation holds the submission", async () => {
@@ -129,7 +129,7 @@ describe("admission — one statement", () => {
     const plan = planFor(seeded);
     expect(
       await insertAdmission(sys, { submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] })
-    ).toEqual({ admitted: false, inserted: 0 });
+    ).toEqual({ admitted: false, inserted: 0, observationChanged: false });
   });
 
   it("cancellation never claims a submission that has operations, whatever its holder says", async () => {

@@ -11,7 +11,7 @@
 // NOT "use server".
 import { randomUUID } from "node:crypto";
 import { admit } from "./admission";
-import { loadSubmission, operationsOf } from "./ledger";
+import { loadSubmission, operationsOf, type ObservationAuthority } from "./ledger";
 import { run } from "./run";
 import type { LineStatus, Operation } from "./types";
 import type { WriteCapability } from "@/lib/server/identity";
@@ -64,11 +64,17 @@ export async function settleSubmission(
    * and stock reads) and every operation dispatch; once spent nothing new
    * starts — what was admitted and not run is recovery's.
    */
-  options: { deadline?: number; me?: string; budget?: Budget } = {}
+  /**
+   * `authority` (F1): the automatic gate's observation — the fact_version of
+   * every parcel it approved. Admission refuses `observation-changed` when the
+   * locked registration no longer matches it. Manual paths pass none and keep
+   * the stored-count rule.
+   */
+  options: { deadline?: number; me?: string; budget?: Budget; authority?: ObservationAuthority } = {}
 ): Promise<SettleReport> {
   const me = options.me ?? randomUUID();
   const budget = options.budget;
-  const admitted = await admit(cap, submissionId, productsorderIds, budget);
+  const admitted = await admit(cap, submissionId, productsorderIds, budget, options.authority);
   if (!admitted.ok) {
     return {
       submissionId,

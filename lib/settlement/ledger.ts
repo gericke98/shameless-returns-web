@@ -332,6 +332,43 @@ export type NewOperation = {
 };
 
 /**
+ * F1 (Codex F4-2/3 review): the observation an AUTOMATIC admission decided
+ * from — per parcel its gate approved, the `fact_version` it read. Manual
+ * paths (admin settle, recovery, reconcile-legacy) carry none.
+ */
+export type ObservationAuthority = ReadonlyArray<{ registrationId: string; factVersion: number }>;
+export const OBSERVATION_CHANGED = "observation-changed";
+
+/**
+ * F1: under the registration lock, may this automatic admission still decide
+ * from the facts its gate read? For every live parcel of the expanded unit:
+ * no exception or out-of-rank status stored, no open dispute investigation
+ * (terminal_conflict, provider_status, status_exception), and — for every
+ * parcel whose goods this admission newly reserves — the authority names it
+ * at its current `fact_version`. A row that already holds a reservation was
+ * authorized by the admission that took it; its parcel's version is not
+ * this run's to vouch for, but a dispute on it still refuses.
+ */
+function observationStillHolds(rows: readonly number[], authority: ObservationAuthority | undefined): SQL {
+  if (!authority) return sql`true`;
+  const ids = sql`${`{${rows.map(Number).join(",")}}`}::int[]`;
+  return sql`NOT EXISTS (
+      SELECT 1
+        FROM parcel_lines l
+        JOIN parcel_registrations r ON r.id = l.registration_id
+        LEFT JOIN jsonb_to_recordset(${JSON.stringify(authority)}::jsonb) AS a("registrationId" uuid, "factVersion" integer)
+               ON a."registrationId" = r.id
+       WHERE l.productsorder_id = ANY (${ids}) AND l.registration_state = 'live'
+         AND (r.status_exception IS NOT NULL
+              OR r.provider_status IS NOT NULL
+              OR EXISTS (SELECT 1 FROM parcel_investigations i
+                          WHERE i.registration_id = r.id AND i.resolved_at IS NULL
+                            AND i.cause IN ('terminal_conflict', 'provider_status', 'status_exception'))
+              OR (NOT EXISTS (SELECT 1 FROM receipt_reservations x WHERE x.productsorder_id = l.productsorder_id)
+                  AND a."factVersion" IS DISTINCT FROM r.fact_version)))`;
+}
+
+/**
  * Take the submission for settlement and write every operation in ONE
  * statement. Zero rows from `s` means a concurrent admission (or hold) bumped
  * the sequence, a cancellation or an operator holds the submission, a hold
@@ -355,12 +392,17 @@ export async function insertAdmission(cap: WriteCapability, input: {
   reservedOnly?: number[];
   ops: NewOperation[];
   reverseFulfillment: Array<{ productsorder_id: number; rfo: string }>;
-}): Promise<{ admitted: boolean; inserted: number }> {
+  /** F1: an automatic admission's observation authority; absent for manual paths. */
+  authority?: ObservationAuthority;
+}): Promise<{ admitted: boolean; inserted: number; observationChanged: boolean }> {
   const ids = sql`${`{${input.rows.map((p) => Number(p)).join(",")}}`}::int[]`;
   const results = await writeDb(cap).transact([
     ...admissionLocks(input.submissionId, [...input.rows, ...(input.reservedOnly ?? [])]),
     sql`
-    WITH s AS (
+    WITH observed AS (
+      SELECT ${observationStillHolds([...input.rows, ...(input.reservedOnly ?? [])], input.authority)} AS ok
+    ),
+    s AS (
       UPDATE return_submissions
          SET admission_seq = admission_seq + 1,
              holder_since = CASE WHEN holder = 'settlement' THEN holder_since ELSE now() END,
@@ -369,6 +411,7 @@ export async function insertAdmission(cap: WriteCapability, input: {
          AND admission_seq = ${input.seenSeq}
          AND ${settlementEligible(sql`return_submissions`)}
          AND (holder IS NULL OR holder = 'settlement')
+         AND (SELECT ok FROM observed)
          AND NOT ${blockingHold(sql`return_submissions.id`)}
          AND NOT EXISTS (SELECT 1 FROM (${coverageSql(input.rows)}) c WHERE c.outcome <> 'covered')
          -- Codex F2: a disposed row is terminal — never admitted (disposeRow takes the same locks)
@@ -409,11 +452,16 @@ export async function insertAdmission(cap: WriteCapability, input: {
     SELECT (SELECT count(*) FROM s)::int AS admitted,
            (SELECT count(*) FROM ins)::int AS inserted,
            (SELECT count(*) FROM rfo)::int AS frozen,
-           (SELECT count(*) FROM resv)::int AS reserved
+           (SELECT count(*) FROM resv)::int AS reserved,
+           (SELECT ok FROM observed) AS observed
   `,
   ]);
   const row = (results[results.length - 1] ?? [])[0] ?? {};
-  return { admitted: Number(row.admitted) === 1, inserted: Number(row.inserted ?? 0) };
+  return {
+    admitted: Number(row.admitted) === 1,
+    inserted: Number(row.inserted ?? 0),
+    observationChanged: row.observed === false,
+  };
 }
 
 // ── FX §#7: holds, on the admission fence ─────────────────────────────────

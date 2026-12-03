@@ -2,11 +2,17 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
 import { seedSubmission } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
-import { vsub } from "./support/verified";
+import { sys, vsub } from "./support/verified";
+import { Budget } from "@/lib/budget";
 
 // F4-2 §4 / R3 / R4: what the order page and the customer's cancel read — one
 // entry per live submission, from its registration and attempts. Real SQL.
 
+vi.mock("server-only", () => ({}));
+const world = vi.hoisted(() => ({ amphora: [] as any[] }));
+vi.mock("@/lib/server/amphora", () => ({
+  getAmphoraReturnsByIds: async (ids: string[]) => world.amphora.filter((r) => ids.includes(r.id)),
+}));
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
 const env = settlementDatabase();
 vi.mock("@/db/drizzle", async () =>
@@ -51,5 +57,41 @@ describe("liveReturnsOf / liveReturnOf", () => {
   it("liveReturnOf is bound to the order: another order's id reads nothing", async () => {
     const a = await seedSubmission(env.pg, { lines: [line(1)], parcel: { received: "none" } });
     expect(await (await lib()).liveReturnOf(vsub("999", a.id))).toBeNull();
+  });
+});
+
+// Codex whole-branch review (35f2719) finding 3 / fix F3: the refresh stores
+// EXCEPTION* apart from the ranked status (F4-3 §7); cancellation's "moved"
+// predicate must read it — in the read model, the pure eligibility, and the
+// locked claim.
+describe("F3 — an incident stored apart from the status blocks cancel", () => {
+  it("Codex repro: an accepted SELF return, no attempt, refreshed with Amphora EXCEPTION → not cancellable, claim refuses in-transit", async () => {
+    const a = await seedSubmission(env.pg, { lines: [line(1)], parcel: { received: "none", method: "SELF" } });
+    const reg = a.registrationId!;
+    world.amphora = [{ id: `RET ${reg}`, order_id: "SHP 100", external_id: "100", internal_status: "EXCEPTION", items: [] }];
+    const { refreshRegistration } = await import("@/lib/parcels/refresh");
+    expect((await refreshRegistration(sys, reg, Budget.of(10_000))).kind).toBe("refreshed");
+    expect((await q(`SELECT status, status_exception FROM parcel_registrations WHERE id = $1`, [reg]))[0]).toEqual({
+      status: "PENDING",
+      status_exception: "EXCEPTION",
+    });
+
+    const live = await (await lib()).liveReturnOf(vsub("100", a.id));
+    expect(live).toMatchObject({ registrationStatus: "PENDING", registrationException: "EXCEPTION", attemptDispatched: false });
+    const { cancelEligibility } = await import("@/lib/cancelEligibility");
+    expect(cancelEligibility(live, "not-moved")).toEqual({ cancellable: false, reason: "in-transit" });
+
+    const { claimForCancellation } = await import("@/lib/server/submissionScope");
+    expect(await claimForCancellation(vsub("100", a.id))).toBe("in-transit");
+    expect((await q(`SELECT holder FROM return_submissions WHERE id = $1`, [a.id]))[0].holder).toBeNull();
+  });
+
+  it("the same parcel with no incident is cancellable and the claim takes it (control)", async () => {
+    const a = await seedSubmission(env.pg, { lines: [line(1)], parcel: { received: "none", method: "SELF" } });
+    const live = await (await lib()).liveReturnOf(vsub("100", a.id));
+    const { cancelEligibility } = await import("@/lib/cancelEligibility");
+    expect(cancelEligibility(live, "not-moved")).toEqual({ cancellable: true });
+    const { claimForCancellation } = await import("@/lib/server/submissionScope");
+    expect(await claimForCancellation(vsub("100", a.id))).toBe("claimed");
   });
 });

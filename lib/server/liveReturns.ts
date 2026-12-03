@@ -22,7 +22,7 @@ const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
 function select(where: SQL) {
   return sql`
-    SELECT s.id, s.state, s.return_method, r.status, r.locator, r.carrier, r.carrier_url,
+    SELECT s.id, s.state, s.return_method, r.status, r.status_exception, r.locator, r.carrier, r.carrier_url,
            (EXISTS (SELECT 1 FROM settlement_operations o WHERE o.submission_id = s.id)
             OR EXISTS (SELECT 1 FROM settlement_holds h
                         WHERE h.submission_id = s.id AND (h.resolved_at IS NULL OR h.resolution = 'manual'))) AS settling,
@@ -40,6 +40,7 @@ const toLive = (r: any): LiveReturn => ({
   method: String(r.return_method),
   settling: r.settling === true,
   registrationStatus: r.status ? String(r.status) : null,
+  registrationException: r.status_exception ? String(r.status_exception) : null,
   attemptDispatched: r.posted === true,
   locator: r.locator ? String(r.locator) : null,
   carrier: r.carrier ? String(r.carrier) : null,

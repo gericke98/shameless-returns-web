@@ -10,11 +10,23 @@ const ret = (over: Partial<CancellableReturn> = {}): CancellableReturn => ({
   method: "CORREOS",
   settling: false,
   registrationStatus: null,
+  registrationException: null,
   attemptDispatched: false,
   ...over,
 });
 
 describe("cancelEligibility", () => {
+  it("F3: an incident stored apart from the ranked status (any lane) blocks cancel", () => {
+    for (const method of ["SELF", "CORREOS", "AMPHORA"]) {
+      for (const registrationException of ["EXCEPTION", "EXCEPTION_WAREHOUSE"]) {
+        expect(cancelEligibility(ret({ method, registrationStatus: "PENDING", registrationException }), "not-moved")).toEqual({
+          cancellable: false,
+          reason: "in-transit",
+        });
+      }
+    }
+  });
+
   it("an accepted, unsettled, unmoved return is cancellable", () => {
     expect(cancelEligibility(ret(), "not-moved")).toEqual({ cancellable: true });
   });

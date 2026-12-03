@@ -254,3 +254,13 @@ immutable request + terminal, pay-link email effect, confirm function used by CL
 payments write `submission_payments role method_change` and refunds go through `payment_refunds`.
 Customer copy (pay-link email, "arranging your collection", "collection booked for <date>") is built as templates
 marked PENDING SANTI and shown to him with the D4 batch before arming.
+
+## B2 record, part 1 (432c7fe schema, c8633f5 request + pay link) — coordinator decisions
+Accepted divergences 1–9, 11: cancellation holder without command (customer cancel sets it), effects carry
+`method_change_id`, `onlyIf` params, eligibility codes + `state-changed` in the closed union, too-soon before weekend,
+payment application does not re-read Amphora (approve read-back does), Amphora read failure → `unavailable`, order
+credential minted at entry points (credential factory), post-commit follow-up failures retried by replay/reconcile,
+reconcile reads Stripe only.
+**Divergence 10 decided:** a top-up below `STRIPE_MINIMUM_CENTS` follows `buildAgreement`'s existing waiver
+(`waived_cents`), recorded on the change; it never makes a pay link. Same rule the agreement already applies.
+Remaining B2: sections 4–11 + final gates.

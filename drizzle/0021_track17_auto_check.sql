@@ -32,3 +32,28 @@ ALTER TABLE "tracking_attempts" ADD CONSTRAINT "tracking_attempts_number_key_che
 CREATE UNIQUE INDEX IF NOT EXISTS "tracking_attempts_number_claim_uq"
   ON "tracking_attempts" ("carrier", "number_key")
   WHERE "state" IN ('verified', 'superseded') AND "number_released_at" IS NULL;
+
+-- ── R4-2: the automatic re-check's columns, on the attempt ────────────────
+-- F4's four states stay the only decision; these say who is checking a
+-- `submitted` attempt and what was seen. A 17track verification is
+-- `decided_by = 'carrier:track17'` (the existing convention).
+-- The portal option the customer picked (lib/carriers `id`), explicit — never
+-- re-derived from `carrier` (the Amphora code, unchanged).
+ALTER TABLE "tracking_attempts" ADD COLUMN IF NOT EXISTS "carrier_option" text;
+-- TRUE while the 17track cron owns the attempt (set at submit only when the
+-- option has a proven key AND the token was configured); every decision and
+-- every handoff to ops sets it FALSE in the same statement as its alert.
+ALTER TABLE "tracking_attempts" ADD COLUMN IF NOT EXISTS "auto_check" boolean NOT NULL DEFAULT false;
+ALTER TABLE "tracking_attempts" ADD COLUMN IF NOT EXISTS "auto_until" timestamp with time zone;
+ALTER TABLE "tracking_attempts" ADD COLUMN IF NOT EXISTS "registered_at" timestamp with time zone;
+ALTER TABLE "tracking_attempts" ADD COLUMN IF NOT EXISTS "last_check_at" timestamp with time zone;
+ALTER TABLE "tracking_attempts" ADD COLUMN IF NOT EXISTS "last_verdict" text;
+-- The correlated 17track item the verification was decided on, frozen.
+ALTER TABLE "tracking_attempts" ADD COLUMN IF NOT EXISTS "evidence" jsonb;
+ALTER TABLE "tracking_attempts" DROP CONSTRAINT IF EXISTS "tracking_attempts_auto_check_check";
+ALTER TABLE "tracking_attempts" ADD CONSTRAINT "tracking_attempts_auto_check_check"
+  CHECK (NOT "auto_check" OR "auto_until" IS NOT NULL);
+-- The cron's due set: oldest-checked first, never-checked before any.
+CREATE INDEX IF NOT EXISTS "tracking_attempts_auto_check_idx"
+  ON "tracking_attempts" ("last_check_at" NULLS FIRST)
+  WHERE "auto_check" AND "state" = 'submitted';

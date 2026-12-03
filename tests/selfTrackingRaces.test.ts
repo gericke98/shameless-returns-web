@@ -81,6 +81,8 @@ describe.skipIf(!pg16Available)("SELF tracking under two connections (PostgreSQL
     carrier: "NACEX",
     number: "728013972666", // canonical (17track R4-7)
     carrierUrl: "https://nacex/7280",
+    carrierOption: "NACEX",
+    autoCheck: false,
     verifiedBy,
     why: verifiedBy ? null : "NACEX did not answer our check",
     orderNumber: "#900",

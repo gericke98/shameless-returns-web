@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // The customer's tracking submit (F4-2 §3, R3), at the handler: every check
 // that must refuse BEFORE anything is written (the number is pinned write-once
@@ -174,6 +174,37 @@ describe("the attempt", () => {
     await submit("DHL", "JD0123456789", "https://evil.example.com/x");
     expect(attempts[0].carrierUrl).toBe(LINK);
     expect(attempts[1].carrierUrl).toContain("dhl.com");
+  });
+
+  describe("17track (R4-1, R4-2)", () => {
+    afterEach(() => {
+      delete process.env.TRACK17_TOKEN;
+    });
+
+    it("DHL Parcel (Spain): the option id is stored, the Amphora code is DHL; unreadable with the token → the cron's", async () => {
+      process.env.TRACK17_TOKEN = "t";
+      verdict = "unreadable";
+      expect(await submit("DHL_PARCEL_ES", "JJD00026866038333887001")).toEqual({ ok: true, value: { pending: true } });
+      expect(lookedUp).toEqual([{ verifier: "track17", number: "JJD00026866038333887001" }]);
+      expect(attempts[0]).toMatchObject({ carrier: "DHL", carrierOption: "DHL_PARCEL_ES", autoCheck: true, verifiedBy: null });
+    });
+
+    it("no token: today's path exactly — not the cron's", async () => {
+      verdict = "unreadable";
+      await submit("UPS", "1Z3EF3226828092006");
+      expect(attempts[0]).toMatchObject({ carrier: "UPS", carrierOption: "UPS", autoCheck: false, verifiedBy: null });
+    });
+
+    it("verified at submit pins at once (carrier:track17); unknown is refused; a carrier without a key is never the cron's", async () => {
+      process.env.TRACK17_TOKEN = "t";
+      await submit("UPS", "1Z3EF3226828092006");
+      expect(attempts[0]).toMatchObject({ verifiedBy: "carrier:track17", autoCheck: false });
+      verdict = "unknown";
+      expect(await submit("UPS", "1Z3EF3226828092006")).toEqual({ ok: false, reason: "not-at-carrier" });
+      verdict = "unreadable";
+      await submit("CORREOS", "PQ0B7K0000043680128110B");
+      expect(attempts[attempts.length - 1]).toMatchObject({ autoCheck: false });
+    });
   });
 
   it("the writer's refusal is the customer's answer", async () => {

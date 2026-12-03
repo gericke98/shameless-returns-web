@@ -205,7 +205,8 @@ export async function snapshotOrders(job: SystemTarget, orderIds: readonly strin
  * R4-7: the locator is input like a customer's: stored in its CANONICAL form
  * (lib/trackingNumber), and an order whose locator holds a character a
  * tracking number cannot is NOT recorded — postcondition (g) lists it and the
- * census decides it by hand.
+ * census decides it by hand. Every attempt is `auto_check = false` (the
+ * column's default, 17track R4-2): the cron re-checks only portal submits.
  */
 export async function recordSelfAttempts(job: SystemTarget, orderIds: readonly string[]): Promise<void> {
   for (const orderId of orderIds) {

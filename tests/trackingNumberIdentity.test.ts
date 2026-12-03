@@ -85,6 +85,8 @@ describe.skipIf(!pg16Available)("one carrier-number identity (PostgreSQL 16)", (
     carrier: "NACEX",
     number,
     carrierUrl: `https://nacex/${number}`,
+    carrierOption: "NACEX",
+    autoCheck: false,
     verifiedBy,
     why: verifiedBy ? null : "NACEX did not answer our check",
     orderNumber,

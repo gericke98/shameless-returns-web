@@ -394,11 +394,13 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
               }
             ),
             ov AS (
-              INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, source, state, decided_by, decided_at)
+              -- 17track R4-2: Amphora decided this number; the cron never checks it.
+              INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, source, state, decided_by, decided_at, auto_check)
               SELECT ${overrideId}::uuid, sup.shipment_id, ${amphoraNumber}, ${overrideCarrier}, ${overrideUrl}, 'amphora_override',
                      CASE WHEN (SELECT yes FROM held_b) THEN 'submitted' ELSE 'verified' END,
                      CASE WHEN (SELECT yes FROM held_b) THEN NULL ELSE 'amphora' END,
-                     CASE WHEN (SELECT yes FROM held_b) THEN NULL ELSE now() END
+                     CASE WHEN (SELECT yes FROM held_b) THEN NULL ELSE now() END,
+                     false
                 FROM sup
               RETURNING id, state
             ),

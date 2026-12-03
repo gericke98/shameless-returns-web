@@ -56,6 +56,8 @@ const attempt = (over: Partial<SubmitAttempt> = {}): SubmitAttempt => ({
   carrier: "NACEX",
   number: "728013972666", // canonical (17track R4-7): what the handler hands the writer
   carrierUrl: "https://nacex/7280",
+  carrierOption: "NACEX",
+  autoCheck: false,
   verifiedBy: "carrier:nacex",
   why: null,
   orderNumber: "#1",

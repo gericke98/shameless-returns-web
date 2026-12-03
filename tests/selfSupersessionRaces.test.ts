@@ -83,6 +83,8 @@ describe.skipIf(!pg16Available)("SELF supersession under two connections (Postgr
     carrier: "NACEX",
     number,
     carrierUrl: `https://nacex/${number}`,
+    carrierOption: "NACEX",
+    autoCheck: false,
     verifiedBy: "carrier:nacex",
     why: null,
     orderNumber,

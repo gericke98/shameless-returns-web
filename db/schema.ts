@@ -453,6 +453,15 @@ export const trackingAttempts = pgTable("tracking_attempts", {
   numberReleasedAt: timestamp("number_released_at", { withTimezone: true }),
   numberReleasedBy: text("number_released_by"),
   numberReleaseEvidence: text("number_release_evidence"),
+  // drizzle/0021 (17track R4-2): the portal option picked, and the automatic
+  // re-check's ownership and what it saw.
+  carrierOption: text("carrier_option"),
+  autoCheck: boolean("auto_check").notNull().default(false),
+  autoUntil: timestamp("auto_until", { withTimezone: true }),
+  registeredAt: timestamp("registered_at", { withTimezone: true }),
+  lastCheckAt: timestamp("last_check_at", { withTimezone: true }),
+  lastVerdict: text("last_verdict"),
+  evidence: jsonb("evidence"),
 });
 
 export const submissionLines = pgTable(

@@ -79,6 +79,38 @@ describe("drizzle/0021 — R4-7: one number identity", () => {
   });
 });
 
+describe("drizzle/0021 — R4-2: the automatic re-check's columns", () => {
+  const env = settlementDatabase();
+  const q = async (s: string, p: any[] = []) => (await env.pg.query<any>(s, p)).rows;
+  const seed = seeder(q);
+  beforeAll(() => env.ready);
+  beforeEach(() => env.reset());
+
+  it("additive: every new column is nullable or defaulted; an existing writer's insert gets auto_check = false", async () => {
+    await seed.twoShipments();
+    const [row] = await q(
+      `INSERT INTO tracking_attempts (shipment_id, locator, carrier, carrier_url) VALUES ($1, '1ZABC', 'UPS', 'u')
+       RETURNING carrier_option, auto_check, auto_until, registered_at, last_check_at, last_verdict, evidence`,
+      [SHIP]
+    );
+    expect(row).toEqual({ carrier_option: null, auto_check: false, auto_until: null, registered_at: null, last_check_at: null, last_verdict: null, evidence: null });
+  });
+
+  it("an attempt the cron owns has a deadline", async () => {
+    await seed.twoShipments();
+    expect(await violated(q(`INSERT INTO tracking_attempts (shipment_id, locator, carrier, carrier_url, auto_check) VALUES ($1, '1ZABC', 'UPS', 'u', true)`, [SHIP]))).toBe(
+      "tracking_attempts_auto_check_check"
+    );
+    await q(`INSERT INTO tracking_attempts (shipment_id, locator, carrier, carrier_url, auto_check, auto_until) VALUES ($1, '1ZABC', 'UPS', 'u', true, now() + interval '72 hours')`, [SHIP]);
+  });
+
+  it("the due-set index is over the cron's attempts, oldest-checked first", async () => {
+    const [index] = await q(`SELECT indexdef FROM pg_indexes WHERE indexname = 'tracking_attempts_auto_check_idx'`);
+    expect(index.indexdef).toContain("(last_check_at NULLS FIRST)");
+    expect(index.indexdef).toMatch(/WHERE \(auto_check AND \(state = 'submitted'::text\)\)/);
+  });
+});
+
 describe("drizzle/0021 — refuses to run over a collision 0020 allowed", () => {
   const env = settlementDatabase({ through: "0020" });
   const q = async (s: string, p: any[] = []) => (await env.pg.query<any>(s, p)).rows;

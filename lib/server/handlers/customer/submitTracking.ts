@@ -14,7 +14,7 @@ import { checkTrackingUrl } from "@/lib/trackingUrl";
 import { verifyWithCarrier } from "@/lib/carrierLookup";
 import { ok, refuse, type HandlerResult } from "@/lib/actionResult";
 import type { CustomerContext } from "@/lib/server/actions";
-import { dashboardLinkForAlert } from "@/lib/server/serviceEnv";
+import { dashboardLinkForAlert, track17Configured } from "@/lib/server/serviceEnv";
 import { submissionOf } from "@/lib/server/submissionScope";
 import { submitTrackingAttempt } from "@/lib/selfTracking";
 import { startEffectDispatch, wakeLifecycle } from "@/lib/lifecycle/run";
@@ -83,9 +83,16 @@ export async function submitTrackingHandler(
   const verdict = carrier.verify ? await verifyWithCarrier(carrier, number) : null;
   if (verdict === "unknown") return refuse("not-at-carrier");
 
+  // 17track R4-2: an unreadable number of a carrier with a proven 17track key,
+  // with the token configured, is the cron's for 72 h (no ops alert now);
+  // anything else is today's path exactly.
+  const autoCheck = carrier.verify === "track17" && verdict === "unreadable" && track17Configured();
+
   const outcome = await submitTrackingAttempt(submission, {
     carrier: carrier.code,
+    carrierOption: carrier.id,
     number,
+    autoCheck,
     carrierUrl,
     verifiedBy: verdict === "verified" ? `carrier:${carrier.verify}` : null,
     why:

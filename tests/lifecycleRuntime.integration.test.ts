@@ -126,6 +126,8 @@ async function verifiedAttempt(sub: VerifiedSubmission, state: "submitted" | "ve
     carrier: "NACEX",
     number: "NX9",
     carrierUrl: "https://nacex.example/NX9",
+    carrierOption: "NACEX",
+    autoCheck: false,
     verifiedBy: state === "verified" ? "carrier:nacex" : null,
     why: state === "verified" ? null : "NACEX did not answer our check",
     orderNumber: "#1",

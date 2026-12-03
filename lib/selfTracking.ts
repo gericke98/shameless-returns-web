@@ -25,6 +25,7 @@ import "server-only";
 import { sql, type SQL } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { VerifiedOrderId, VerifiedSubmission } from "@/lib/server/identity";
+import type { OpsAlert } from "@/db/opsAlertInsert";
 import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
 import { lifecycleMayDispatch } from "@/lib/submissionStates";
 import { claimsNumber, everVerified } from "@/lib/trackingAttemptStates";
@@ -65,13 +66,82 @@ function lostRace(error: any): "one-open" | "number-claim" | null {
   return null;
 }
 
-export type SubmitAttempt = {
+/** What an ops alert about one attempt names (17track R4-2: the submit, the cron and the handoffs share the texts). */
+export type AttemptFacts = {
+  orderId: string;
+  submissionId: string;
+  attemptId: string;
+  orderNumber: string;
+  email: string | null;
   carrier: string;
+  number: string;
+  carrierUrl: string;
+  dashboardLink: string;
+};
+
+/** Ops must confirm or reject the attempt: the human queue (`self-tracking-to-confirm:<attempt>`). */
+export function toConfirmAlert(f: AttemptFacts, why: string): OpsAlert {
+  return {
+    dedupeKey: `self-tracking-to-confirm:${f.attemptId}`,
+    subject: `[returns] SELF TRACKING TO CONFIRM — ${f.orderNumber}`,
+    body: [
+      `A customer submitted tracking we have not verified with the carrier.`,
+      `It is saved but NOT sent to the warehouse until someone confirms it.`,
+      ``,
+      `Order:      ${f.orderNumber} (id ${f.orderId})`,
+      `Submission: ${f.submissionId}`,
+      `Attempt:    ${f.attemptId}`,
+      `Customer:   ${f.email ?? "(no email)"}`,
+      `Carrier:    ${f.carrier}`,
+      `Tracking:   ${f.number}`,
+      `Link:       ${f.carrierUrl}`,
+      `Why:        ${why}`,
+      ``,
+      `Open the link. If the parcel is real, Confirm it in the dashboard;`,
+      `otherwise Reject it and the customer is asked for the right number:`,
+      f.dashboardLink,
+    ].join("\n"),
+  };
+}
+
+/** Another attempt holds the number (Q6): `tracking-in-use:<attempt>`. */
+export function inUseAlert(f: AttemptFacts): OpsAlert {
+  return {
+    dedupeKey: `tracking-in-use:${f.attemptId}`,
+    subject: `[returns] TRACKING NUMBER ALREADY CLAIMED — ${f.orderNumber}`,
+    body: [
+      `A customer gave a carrier number another return already holds. It was`,
+      `NOT verified; the attempt waits for a human in "Tracking to confirm".`,
+      ``,
+      `Order:      ${f.orderNumber} (id ${f.orderId})`,
+      `Attempt:    ${f.attemptId}`,
+      `Carrier:    ${f.carrier}`,
+      `Tracking:   ${f.number}`,
+    ].join("\n"),
+  };
+}
+
+/** How long the 17track cron owns an attempt before ops is asked (R2/T2: 72 h, checked every 2 h). */
+export const AUTO_CHECK_WINDOW = "72 hours";
+
+export type SubmitAttempt = {
+  /** The Amphora carrier code (lib/carriers `code`). */
+  carrier: string;
+  /** The portal option the customer picked (lib/carriers `id`, 17track R4-1), stored as `carrier_option`. */
+  carrierOption: string;
   /** CANONICAL (lib/trackingNumber `acceptTrackingNumber`, R4-7): stored as the locator. */
   number: string;
   carrierUrl: string;
-  /** `carrier:<code>` when the carrier itself confirmed the number; null when ops must. */
+  /** `carrier:<verifier>` when the carrier itself confirmed the number; null when it did not. */
   verifiedBy: string | null;
+  /**
+   * 17track R4-2: the option has a proven 17track key, the token is
+   * configured, and the submit-time verdict was neither verified nor unknown.
+   * Then the attempt is the cron's (`auto_check`, for AUTO_CHECK_WINDOW) and
+   * ops is NOT alerted now — the cron's expiry alert replaces it. Ignored when
+   * the number is held by another attempt (ops is told that at once).
+   */
+  autoCheck: boolean;
   /** For ops' alert: why the carrier could not verify it (null when it did). */
   why: string | null;
   orderNumber: string;
@@ -81,7 +151,7 @@ export type SubmitAttempt = {
 
 export type SubmitOutcome =
   | { kind: "verified"; attemptId: string; approveEffectId: string }
-  | { kind: "submitted"; attemptId: string }
+  | { kind: "submitted"; attemptId: string; autoCheck: boolean }
   | { kind: "refused"; reason: "no-active-self-return" | "already-submitted" | "tracking-in-use" | "invalid-tracking" };
 
 /**
@@ -95,41 +165,22 @@ export async function submitTrackingAttempt(sub: VerifiedSubmission, a: SubmitAt
   // caller's bug, refused before a row exists.
   if (acceptTrackingNumber(a.number) !== a.number) return { kind: "refused", reason: "invalid-tracking" };
   const attemptId = crypto.randomUUID();
-  const toConfirm = {
-    dedupeKey: `self-tracking-to-confirm:${attemptId}`,
-    subject: `[returns] SELF TRACKING TO CONFIRM — ${a.orderNumber}`,
-    body: [
-      `A customer submitted tracking we have not verified with the carrier.`,
-      `It is saved but NOT sent to the warehouse until someone confirms it.`,
-      ``,
-      `Order:      ${a.orderNumber} (id ${sub.orderId})`,
-      `Submission: ${sub.id}`,
-      `Attempt:    ${attemptId}`,
-      `Customer:   ${a.email ?? "(no email)"}`,
-      `Carrier:    ${a.carrier}`,
-      `Tracking:   ${a.number}`,
-      `Link:       ${a.carrierUrl}`,
-      `Why:        ${a.why ?? "the number is held by another return"}`,
-      ``,
-      `Open the link. If the parcel is real, Confirm it in the dashboard;`,
-      `otherwise Reject it and the customer is asked for the right number:`,
-      a.dashboardLink,
-    ].join("\n"),
+  const facts: AttemptFacts = {
+    orderId: sub.orderId,
+    submissionId: sub.id,
+    attemptId,
+    orderNumber: a.orderNumber,
+    email: a.email,
+    carrier: a.carrier,
+    number: a.number,
+    carrierUrl: a.carrierUrl,
+    dashboardLink: a.dashboardLink,
   };
-  const inUse = {
-    dedupeKey: `tracking-in-use:${attemptId}`,
-    subject: `[returns] TRACKING NUMBER ALREADY CLAIMED — ${a.orderNumber}`,
-    body: [
-      `A customer gave a carrier number another return already holds. It was`,
-      `NOT verified; the attempt waits for a human in "Tracking to confirm".`,
-      ``,
-      `Order:      ${a.orderNumber} (id ${sub.orderId})`,
-      `Attempt:    ${attemptId}`,
-      `Carrier:    ${a.carrier}`,
-      `Tracking:   ${a.number}`,
-    ].join("\n"),
-  };
+  const toConfirm = toConfirmAlert(facts, a.why ?? "the number is held by another return");
+  const inUse = inUseAlert(facts);
   const verified = a.verifiedBy !== null;
+  // R4-2: the cron's only when it may verify the number at all (not held).
+  const auto = sql`(${a.autoCheck && !verified}::boolean AND NOT (SELECT yes FROM held))`;
   const statement = sql`
     WITH target AS (
       SELECT sh.id AS shipment_id
@@ -145,23 +196,26 @@ export async function submitTrackingAttempt(sub: VerifiedSubmission, a: SubmitAt
     ),
     held AS (SELECT ${numberHeld(a.carrier, a.number)} AS yes),
     ins AS (
-      INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, source, state, decided_by, decided_at)
-      SELECT ${attemptId}::uuid, target.shipment_id, ${a.number}, ${a.carrier}, ${a.carrierUrl}, 'portal',
+      INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_option, carrier_url, source, state, decided_by, decided_at,
+                                     auto_check, auto_until)
+      SELECT ${attemptId}::uuid, target.shipment_id, ${a.number}, ${a.carrier}, ${a.carrierOption}, ${a.carrierUrl}, 'portal',
              CASE WHEN ${verified} AND NOT (SELECT yes FROM held) THEN 'verified' ELSE 'submitted' END,
              CASE WHEN ${verified} AND NOT (SELECT yes FROM held) THEN ${a.verifiedBy}::text END,
-             CASE WHEN ${verified} AND NOT (SELECT yes FROM held) THEN now() END
+             CASE WHEN ${verified} AND NOT (SELECT yes FROM held) THEN now() END,
+             ${auto},
+             CASE WHEN ${auto} THEN now() + ${AUTO_CHECK_WINDOW}::interval END
         FROM target
        WHERE NOT EXISTS (SELECT 1 FROM busy)
-      RETURNING id, state, shipment_id
+      RETURNING id, state, shipment_id, auto_check
     ),
     eff AS (
       INSERT INTO shipment_effects (shipment_id, kind, command_key)
       SELECT ins.shipment_id, 'amphora_approve', ins.id::text FROM ins WHERE ins.state = 'verified'
       RETURNING id
     ),
-    q1 AS (${opsAlertStatement(toConfirm, sql`EXISTS (SELECT 1 FROM ins WHERE ins.state = 'submitted')`)}),
+    q1 AS (${opsAlertStatement(toConfirm, sql`EXISTS (SELECT 1 FROM ins WHERE ins.state = 'submitted' AND NOT ins.auto_check)`)}),
     q2 AS (${opsAlertStatement(inUse, sql`EXISTS (SELECT 1 FROM ins WHERE ins.state = 'submitted') AND (SELECT yes FROM held)`)})
-    SELECT (SELECT state FROM ins) AS state, (SELECT id FROM eff) AS effect_id,
+    SELECT (SELECT state FROM ins) AS state, (SELECT auto_check FROM ins) AS auto_check, (SELECT id FROM eff) AS effect_id,
            EXISTS (SELECT 1 FROM target) AS active, (SELECT yes FROM held) AS held,
            (SELECT count(*) FROM q1)::int AS q1, (SELECT count(*) FROM q2)::int AS q2`;
   let row: any;
@@ -181,7 +235,7 @@ export async function submitTrackingAttempt(sub: VerifiedSubmission, a: SubmitAt
   // Q6: another attempt holds this number — the verification is refused; the
   // attempt stays `submitted` for ops (alerted), never verified twice.
   if (row.held) return { kind: "refused", reason: "tracking-in-use" };
-  return { kind: "submitted", attemptId };
+  return { kind: "submitted", attemptId, autoCheck: row.auto_check === true };
 }
 
 /** The attempt's submission and shipment, by its id, within the order the caller holds. */
@@ -201,13 +255,31 @@ export type ConfirmOutcome =
   | { kind: "refused"; reason: "not-pending" | "tracking-in-use" };
 
 /**
- * Ops opened the link and the parcel is real: `submitted → verified` by
- * attempt id, with its approve effect — only while it is still `submitted`, its
- * submission may still dispatch, and no other attempt holds the number.
+ * 17track R4-2: the cron's confirmation. The CAS also requires `auto_check`
+ * (an operator who already decided, or took it over, wins: the cron never
+ * re-decides); the correlated 17track item is frozen as `evidence` in the same
+ * statement. A held number (R4-3) is handed to ops in the SAME statement:
+ * `auto_check = false`, `last_verdict = 'in-use'`, alert `tracking-in-use:<attempt>`.
  */
-export async function confirmTrackingAttempt(orderId: VerifiedOrderId, attemptId: string, admin: string): Promise<ConfirmOutcome> {
+export type AutomaticConfirm = { evidence: unknown; inUse: OpsAlert };
+
+/**
+ * Ops opened the link and the parcel is real — or the 17track cron saw it at
+ * the carrier (`automatic`, decided_by `carrier:track17`): `submitted →
+ * verified` by attempt id, with its approve effect — only while it is still
+ * `submitted`, its submission may still dispatch, and no other attempt holds
+ * the number. Every confirmation ends the cron's ownership (`auto_check = false`).
+ */
+export async function confirmTrackingAttempt(
+  orderId: VerifiedOrderId,
+  attemptId: string,
+  by: string,
+  automatic?: AutomaticConfirm
+): Promise<ConfirmOutcome> {
   const found = await attemptOf(orderId, attemptId);
   if (!found) return { kind: "refused", reason: "not-pending" };
+  const isAuto = automatic !== undefined;
+  const evidence = isAuto ? JSON.stringify(automatic.evidence ?? null) : null;
   const statement = sql`
     WITH me AS (SELECT carrier, number_key FROM tracking_attempts WHERE id = ${attemptId}),
     held AS (
@@ -218,9 +290,12 @@ export async function confirmTrackingAttempt(orderId: VerifiedOrderId, attemptId
     ),
     upd AS (
       UPDATE tracking_attempts t
-         SET state = 'verified', decided_by = ${admin}, decided_at = now()
+         SET state = 'verified', decided_by = ${by}, decided_at = now(), auto_check = false,
+             evidence = CASE WHEN ${isAuto} THEN ${evidence}::jsonb ELSE t.evidence END,
+             last_check_at = CASE WHEN ${isAuto} THEN now() ELSE t.last_check_at END,
+             last_verdict = CASE WHEN ${isAuto} THEN 'verified' ELSE t.last_verdict END
         FROM return_shipments sh, return_submissions s
-       WHERE t.id = ${attemptId} AND t.state = 'submitted'
+       WHERE t.id = ${attemptId} AND t.state = 'submitted' AND (NOT ${isAuto} OR t.auto_check)
          AND sh.id = t.shipment_id AND sh.order_id = ${orderId} AND sh.cancelled_at IS NULL
          AND s.id = sh.submission_id AND s.order_id = sh.order_id AND ${lifecycleMayDispatch(sql`s`)}
          AND NOT (SELECT yes FROM held)
@@ -230,18 +305,86 @@ export async function confirmTrackingAttempt(orderId: VerifiedOrderId, attemptId
       INSERT INTO shipment_effects (shipment_id, kind, command_key)
       SELECT upd.shipment_id, 'amphora_approve', upd.id::text FROM upd
       RETURNING id
-    )
-    SELECT (SELECT id FROM eff) AS effect_id, (SELECT yes FROM held) AS held`;
+    ),
+    inuse AS (
+      UPDATE tracking_attempts t
+         SET auto_check = false, last_check_at = now(), last_verdict = 'in-use'
+       WHERE t.id = ${attemptId} AND ${isAuto} AND t.state = 'submitted' AND t.auto_check
+         AND (SELECT yes FROM held)
+      RETURNING t.id
+    ),
+    al AS (${isAuto ? opsAlertStatement(automatic.inUse, sql`EXISTS (SELECT 1 FROM inuse)`) : sql`SELECT NULL::uuid AS id WHERE false`})
+    SELECT (SELECT id FROM eff) AS effect_id, (SELECT yes FROM held) AS held, (SELECT count(*) FROM al)::int AS alerted`;
   let row: any;
   try {
     const results = await writeDb(orderId).transact([...selfLocks(orderId, found.submissionId), statement]);
     row = (results[results.length - 1] ?? [])[0];
   } catch (error) {
-    if (lostRace(error) === "number-claim") return { kind: "refused", reason: "tracking-in-use" };
-    throw error;
+    if (lostRace(error) !== "number-claim") throw error;
+    // The claim index decided a race this confirmation lost (another attempt
+    // verified the number first): nothing was written. The cron's attempt is
+    // ops' now — one statement, with its alert (R4-3).
+    if (isAuto) await handOffAttempt(orderId, attemptId, "in-use", automatic.inUse);
+    return { kind: "refused", reason: "tracking-in-use" };
   }
+  if (isAuto && Number(row?.alerted) > 0) noteQueued(automatic.inUse);
   if (row?.effect_id) return { kind: "confirmed", submissionId: found.submissionId, approveEffectId: String(row.effect_id) };
   return { kind: "refused", reason: row?.held ? "tracking-in-use" : "not-pending" };
+}
+
+/**
+ * 17track R4-4/R4-5/R4-8: the cron gives an attempt it owns to ops — one
+ * statement under the R3-5 locks: `auto_check = false`, `last_verdict`, and
+ * the alert that puts it in ops' queue, only if the cron still owned it
+ * (`auto_check AND state = 'submitted'`). True when this call handed it off.
+ */
+export async function handOffAttempt(
+  orderId: VerifiedOrderId,
+  attemptId: string,
+  verdict: string,
+  alert: OpsAlert,
+  checked = true
+): Promise<boolean> {
+  const found = await attemptOf(orderId, attemptId);
+  if (!found) return false;
+  const results = await writeDb(orderId).transact([
+    ...selfLocks(orderId, found.submissionId),
+    sql`
+      WITH upd AS (
+        UPDATE tracking_attempts t
+           SET auto_check = false, last_verdict = ${verdict},
+               last_check_at = CASE WHEN ${checked} THEN now() ELSE t.last_check_at END
+         WHERE t.id = ${attemptId} AND t.state = 'submitted' AND t.auto_check
+        RETURNING t.id
+      ),
+      al AS (${opsAlertStatement(alert, sql`EXISTS (SELECT 1 FROM upd)`)})
+      SELECT (SELECT count(*) FROM upd)::int AS handed, (SELECT count(*) FROM al)::int AS alerted`,
+  ]);
+  const row = (results[results.length - 1] ?? [])[0];
+  if (Number(row?.alerted) > 0) noteQueued(alert);
+  return Number(row?.handed) === 1;
+}
+
+/** 17track R4-5: an unreadable check — stamped, nothing else (the cron keeps it). */
+export async function stampAttemptCheck(orderId: VerifiedOrderId, attemptId: string, verdict: string): Promise<boolean> {
+  const rows = rowsOf(
+    await writeDb(orderId).execute(sql`
+      UPDATE tracking_attempts SET last_check_at = now(), last_verdict = ${verdict}
+       WHERE id = ${attemptId} AND state = 'submitted' AND auto_check
+      RETURNING id`)
+  );
+  return rows.length === 1;
+}
+
+/** 17track R4-4: 17track holds the number (accepted, or already registered). */
+export async function markAttemptRegistered(orderId: VerifiedOrderId, attemptId: string): Promise<boolean> {
+  const rows = rowsOf(
+    await writeDb(orderId).execute(sql`
+      UPDATE tracking_attempts SET registered_at = now()
+       WHERE id = ${attemptId} AND state = 'submitted' AND auto_check AND registered_at IS NULL
+      RETURNING id`)
+  );
+  return rows.length === 1;
 }
 
 export type RejectOutcome = { kind: "rejected"; notifyEffectId: string } | { kind: "refused"; reason: "not-pending" };
@@ -257,7 +400,7 @@ export async function rejectTrackingAttempt(orderId: VerifiedOrderId, attemptId:
   const statement = sql`
     WITH upd AS (
       UPDATE tracking_attempts t
-         SET state = 'rejected', decided_by = ${admin}, decided_at = now()
+         SET state = 'rejected', decided_by = ${admin}, decided_at = now(), auto_check = false
         FROM return_shipments sh
        WHERE t.id = ${attemptId} AND t.state = 'submitted'
          AND sh.id = t.shipment_id AND sh.order_id = ${orderId}
@@ -323,7 +466,7 @@ export async function selfTrackingStates(orderId: string): Promise<SelfTrackingS
 export async function selfTrackingToConfirm() {
   return rowsOf(
     await readQuery(sql`
-      SELECT t.id AS attempt_id, t.locator, t.carrier, t.carrier_url, t.submitted_at,
+      SELECT t.id AS attempt_id, t.locator, t.carrier, t.carrier_url, t.submitted_at, t.auto_check, t.auto_until,
              sh.submission_id, sh.registration_id, o.id AS order_id, o.order_number, o.email
         FROM tracking_attempts t
         JOIN return_shipments sh ON sh.id = t.shipment_id
@@ -339,5 +482,7 @@ export async function selfTrackingToConfirm() {
     locator: String(r.locator),
     carrierUrl: String(r.carrier_url),
     submissionId: String(r.submission_id),
+    /** 17track R4-5: the cron still owns it — checking automatically until then (ops may still decide early). */
+    autoUntil: r.auto_check === true && r.auto_until ? new Date(r.auto_until).toISOString() : null,
   }));
 }

@@ -13,7 +13,25 @@ export type TrackingToConfirm = {
   carrier: string;
   locator: string;
   carrierUrl: string;
+  /**
+   * 17track plan R4-5: set while the automatic check still owns the attempt
+   * (ISO time it hands over). Confirm/Reject stay available: an operator may
+   * decide early, and the cron's write is a CAS on ownership.
+   */
+  autoUntil: string | null;
 };
+
+/** "checking automatically until 5 Dec, 14:00" — Madrid time, the warehouse's. */
+export function checkingUntil(autoUntil: string): string {
+  const when = new Intl.DateTimeFormat("en-GB", {
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: "Europe/Madrid",
+  }).format(new Date(autoUntil));
+  return `Checking automatically until ${when}`;
+}
 
 /**
  * Self-booked tracking we could not check with the carrier. Saved, but not
@@ -88,6 +106,7 @@ function ReviewRow({ row }: { row: TrackingToConfirm }) {
           </a>
         ) : null}
         <p className="text-gray-600">{row.email}</p>
+        {row.autoUntil ? <p className="text-amber-800">{checkingUntil(row.autoUntil)}</p> : null}
       </div>
       {message ? (
         <p role="status" className="text-sm font-medium text-gray-900">

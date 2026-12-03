@@ -146,6 +146,13 @@ describe.skipIf(!pg16Available)("17track: attempt writers (PostgreSQL 16)", () =
       expect(out).toEqual({ kind: "submitted", attemptId: out.attemptId, autoCheck: true });
       expect(await row(out.attemptId)).toMatchObject({ state: "submitted", auto_check: true, until_72h: true, carrier: "DHL", carrier_option: "DHL_PARCEL_ES" });
       expect(await alerts()).toEqual([]);
+      // The dashboard row says the cron still has it, until its deadline; once handed to ops, it does not.
+      const [listed] = await st.selfTrackingToConfirm();
+      const [{ auto_until }] = await q(`SELECT auto_until FROM tracking_attempts WHERE id = $1`, [out.attemptId]);
+      expect(listed).toMatchObject({ attemptId: out.attemptId, autoUntil: new Date(auto_until).toISOString() });
+      const { systemTarget } = await import("@/lib/server/identity");
+      await st.handOffAttempt(systemTarget("900", "t"), out.attemptId, "expired", st.toConfirmAlert({ ...attempt(), orderId: "900", submissionId: sub.id, attemptId: out.attemptId } as any, "x"), false);
+      expect((await st.selfTrackingToConfirm())[0]).toMatchObject({ attemptId: out.attemptId, autoUntil: null });
     });
 
     it("not auto-checked: today's path — ops' to-confirm alert at once", async () => {

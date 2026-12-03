@@ -16,7 +16,7 @@
  *   Postcondition (i) reads the residual census the database holds
  *   (`reconcile-legacy --population residual-census --write`), never a file.
  *
- * Exit 1 when any postcondition (a–j) returns a row; each is printed. The ops
+ * Exit 1 when any postcondition (a–k) returns a row; each is printed. The ops
  * items (unbound Stripe payments, unmapped / unbound notification history,
  * legacy SELF returns awaiting tracking — A3) are printed for a person and
  * never block; nothing is sent to a customer.

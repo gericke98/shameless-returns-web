@@ -16,7 +16,7 @@ import type { OwnedPayment } from "@/lib/server/refundPayment";
 import { SHOPIFY_API_VERSION } from "@/lib/settlement/shopify";
 import { shopifyEnv } from "@/lib/server/serviceEnv";
 import type { VerifiedSubmission } from "@/lib/server/identity";
-import { claimForCancellation, type CancellationClaimOutcome } from "@/lib/server/submissionScope";
+import { claimForCancellationWithPayments, type CancellationClaimOutcome } from "@/lib/server/submissionScope";
 import { describeErrorWithStack } from "@/lib/describeError";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -27,9 +27,16 @@ export type CancellationMember = {
   submission: VerifiedSubmission;
   /** The Shopify return this submission's lines are on — exactly one. */
   returnId: string;
-  /** R6/Q1: what to refund — the payment the submission owns, or nothing when it was free. */
-  payment: { kind: "none" } | { kind: "payment"; payment: OwnedPayment };
+  /**
+   * R2-2/R3-1: EVERY payment that funds the submission (`submission_payments`:
+   * its original and any method change's), frozen by the claim under its
+   * lock. Empty when it was free. Each is refunded once, by its own id.
+   */
+  payments: OwnedPayment[];
 };
+
+/** What one refund obligation of a cancellation names (the registration command's `refundFee`). */
+export type RefundTarget = { kind: "none" } | { kind: "payment"; payment: OwnedPayment };
 
 export type CancellationClaim =
   | { ok: true; member: CancellationMember }
@@ -53,6 +60,8 @@ const CLAIM_REFUSAL: Record<
   "shared-parcel": "needs-support",
   // Q1: one payment, several live submissions — refunding it is a human's call.
   "shared-payment": "needs-support",
+  // R3-1: paid or free is not on record — a human binds it first.
+  "unbound-payment": "needs-support",
   settled: "already-settled",
   // An operator is deciding it (a settlement hold): to the customer, it is
   // already being processed.
@@ -60,63 +69,38 @@ const CLAIM_REFUSAL: Record<
   cancelled: "no-return",
 };
 
-type PaymentFacts = { id: string; paymentProvenance: string | null; paymentId: string | null; paymentIntent: string | null };
-
-/** The submission's own return(s) and payment, from the database. */
-async function memberOf(sub: VerifiedSubmission): Promise<(PaymentFacts & { returnIds: string[] }) | null> {
+/** The submission's own Shopify return(s), from the database. */
+async function memberOf(sub: VerifiedSubmission): Promise<{ id: string; returnIds: string[] } | null> {
   const [r] = rowsOf(
     await readQuery(sql`
-      SELECT s.id, s.payment_provenance, s.payment_id, pay.stripe_payment_intent,
+      SELECT s.id,
              COALESCE(array_agg(DISTINCT p.return_id) FILTER (WHERE p.return_id IS NOT NULL), '{}') AS return_ids
         FROM return_submissions s
-        LEFT JOIN order_payments pay ON pay.id = s.payment_id AND pay.order_id = s.order_id
         LEFT JOIN submission_lines sl ON sl.submission_id = s.id
         LEFT JOIN productsorder p
           ON p.id = sl.productsorder_id AND p.return_line_item_id = sl.return_line_item_id
        WHERE s.id = ${sub.id} AND s.order_id = ${sub.orderId}
-       GROUP BY s.id, pay.stripe_payment_intent
+       GROUP BY s.id
     `)
   );
   if (!r) return null;
-  return {
-    ...paymentFactsOf(r),
-    returnIds: (Array.isArray(r.return_ids) ? r.return_ids : []).map(String),
-  };
+  return { id: String(r.id), returnIds: (Array.isArray(r.return_ids) ? r.return_ids : []).map(String) };
 }
 
-/** The payment columns as `cancellationPayment` reads them (both planners select the same three). */
-export const paymentFactsOf = (r: any): PaymentFacts => ({
-  id: String(r.id),
-  paymentProvenance: r.payment_provenance ? String(r.payment_provenance) : null,
-  paymentId: r.payment_id ? String(r.payment_id) : null,
-  paymentIntent: r.stripe_payment_intent ? String(r.stripe_payment_intent) : null,
-});
-
-/**
- * What a cancelled submission's refund is — ONE rule for the customer's
- * cancel and the registration command (R6): the `order_payments` row it owns
- * (`payment_id`, written by the paid acceptance or bound at cutover from
- * evidence), or nothing when its provenance says it was free. Anything else —
- * a legacy submission nobody has bound yet — is a human's, never resolved
- * from the order.
- */
-export function cancellationPayment(
-  m: PaymentFacts
-): { ok: true; payment: CancellationMember["payment"] } | { ok: false; detail: string } {
-  if (m.paymentId) {
-    if (!m.paymentIntent) return { ok: false, detail: `submission ${m.id}: payment ${m.paymentId} is not this order's` };
-    return { ok: true, payment: { kind: "payment", payment: { id: m.paymentId, paymentIntent: m.paymentIntent } } };
-  }
-  if (m.paymentProvenance === "free") return { ok: true, payment: { kind: "none" } };
-  return { ok: false, detail: `submission ${m.id} has no payment binding (paid or free is not on record)` };
-}
+const NEEDS_SUPPORT_DETAIL: Partial<Record<CancellationClaimOutcome, (id: string) => string>> = {
+  "shared-parcel": (id) =>
+    `submission ${id} travels in a parcel with other live submissions: only the whole parcel is cancelled, by registration-ops cancel`,
+  "shared-payment": (id) => `submission ${id} shares its payment with another live submission: refund it by hand`,
+  "unbound-payment": (id) => `submission ${id} has no payment binding (paid or free is not on record)`,
+};
 
 /**
  * Take the ONE submission the customer named (R3) for cancellation, with its
- * own Shopify return and payment. A submission whose parcel or payment is
- * shared with another live submission is refused for a human (the claim
- * decides both under its lock). Nothing external has happened when this
- * refuses.
+ * own Shopify return and — read under the claim's lock — every payment that
+ * funds it. A submission whose parcel or payment is shared with another live
+ * submission, or whose payment is not on record, is refused for a human (the
+ * claim decides all three under its lock). Nothing external has happened
+ * when this refuses.
  */
 export async function claimSubmissionForCancellation(sub: VerifiedSubmission): Promise<CancellationClaim> {
   const m = await memberOf(sub);
@@ -124,25 +108,10 @@ export async function claimSubmissionForCancellation(sub: VerifiedSubmission): P
   if (m.returnIds.length !== 1) {
     return { ok: false, reason: "needs-support", detail: `submission ${m.id} is on ${m.returnIds.length} Shopify returns` };
   }
-  const payment = cancellationPayment(m);
-  if (!payment.ok) return { ok: false, reason: "needs-support", detail: payment.detail };
-
-  const outcome = await claimForCancellation(sub);
-  if (outcome === "claimed") return { ok: true, member: { submission: sub, returnId: m.returnIds[0], payment: payment.payment } };
-  if (outcome === "shared-parcel") {
-    return {
-      ok: false,
-      reason: "needs-support",
-      detail: `submission ${sub.id} travels in a parcel with other live submissions: only the whole parcel is cancelled, by registration-ops cancel`,
-    };
-  }
-  if (outcome === "shared-payment") {
-    return {
-      ok: false,
-      reason: "needs-support",
-      detail: `submission ${sub.id} shares its payment with another live submission: refund it by hand`,
-    };
-  }
+  const { outcome, payments } = await claimForCancellationWithPayments(sub);
+  if (outcome === "claimed") return { ok: true, member: { submission: sub, returnId: m.returnIds[0], payments } };
+  const detail = NEEDS_SUPPORT_DETAIL[outcome];
+  if (detail) return { ok: false, reason: "needs-support", detail: detail(sub.id) };
   return { ok: false, reason: CLAIM_REFUSAL[outcome] as "already-settled" | "no-return" | "in-transit" };
 }
 

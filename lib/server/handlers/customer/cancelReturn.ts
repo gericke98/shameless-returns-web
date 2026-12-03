@@ -121,9 +121,9 @@ export async function cancelReturnHandler(
     );
   }
 
-  // 3. The payment it owns, once per payment (R6). A free return had nothing to refund.
-  if (member.payment.kind === "payment") {
-    const paid = member.payment.payment;
+  // 3. Every payment it owns (R2-2/R3-1: the set its claim froze), once per
+  //    payment (R6). A free return had nothing to refund.
+  for (const paid of member.payments) {
     const refund = await refundPayment(paid);
     if (!refund.refunded) {
       await alertOps(

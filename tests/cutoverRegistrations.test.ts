@@ -234,7 +234,7 @@ describe("cutover-registrations — the decided cutover", () => {
       ["600-1", "recorded"],
       ["700-1", `held:manifest-mismatch:${gid("700")}:${rli(79)}:0-rows`],
     ]);
-    expect(report.postconditions).toEqual({ a: [], b: [], c: [], d: [], e: [], f: [], g: [], h: [], i: [], j: [] });
+    expect(report.postconditions).toEqual({ a: [], b: [], c: [], d: [], e: [], f: [], g: [], h: [], i: [], j: [], k: [] });
     expect(report.ok).toBe(true);
 
     const s = await state();

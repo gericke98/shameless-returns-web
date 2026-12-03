@@ -23,7 +23,7 @@ import "server-only";
 //   history      (Q4) the census sheet's `notification` column binds an
 //                order's notification history to a registration; a mapped
 //                key becomes ONE `historical` effect (LEGACY_TRACKING_KEYS).
-//   postconditions a–j: SQL, every one must return zero rows; (i) reads the
+//   postconditions a–k: SQL, every one must return zero rows; (i) reads the
 //                persisted residual census (residual_census), never a file.
 //   ops items    unbound Stripe payments, unmapped / unbound notification
 //                history, legacy SELF returns awaiting tracking (A3): listed
@@ -375,7 +375,13 @@ export async function bindLegacyPayment(
                    payment_evidence = ${JSON.stringify({ ...input.evidence, decision: "paid", stripePaymentIntent: input.payment })}::jsonb
               FROM sub WHERE s.id = sub.id AND sub.payment_provenance IS NULL AND EXISTS (SELECT 1 FROM ev)
                          AND EXISTS (SELECT 1 FROM pay)
-            RETURNING s.id)
+            RETURNING s.id, s.payment_id),
+          -- R3-1 (change-method B1): the bound payment is the submission's
+          -- original row of the authoritative relation, in this statement.
+          sp AS (
+            INSERT INTO submission_payments (submission_id, payment_id, order_id, role)
+            SELECT upd.id, upd.payment_id, ${input.orderId}, 'original' FROM upd
+            RETURNING 1)
           SELECT ${one},
                  assert_true(EXISTS (SELECT 1 FROM ev), ${`payment-no-succeeded-stripe-evidence:${input.payment}`}),
                  assert_true(EXISTS (SELECT 1 FROM upd) OR EXISTS (SELECT 1 FROM sub JOIN pay ON pay.id = sub.payment_id),
@@ -663,6 +669,18 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
          AND NOT EXISTS (SELECT 1 FROM cutover_evidence e
                           WHERE e.subject_kind = 'stripe_payment' AND e.subject_id = o.order_columns ->> 'stripe_payment_intent')`,
   },
+  k: {
+    what: "payment relation (change-method R3-1): a submission's payment_id without its original submission_payments row, or an original row that is not its payment_id",
+    query: () => sql`
+      SELECT 'payment_id without its original row' AS problem, s.id::text AS id FROM return_submissions s
+       WHERE s.payment_id IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM submission_payments sp
+                          WHERE sp.submission_id = s.id AND sp.payment_id = s.payment_id AND sp.role = 'original')
+      UNION ALL
+      SELECT 'original row that is not the payment_id', sp.submission_id::text FROM submission_payments sp
+        JOIN return_submissions s ON s.id = sp.submission_id
+       WHERE sp.role = 'original' AND s.payment_id IS DISTINCT FROM sp.payment_id`,
+  },
 };
 
 /**
@@ -685,7 +703,7 @@ export async function cutoverOpsItems(): Promise<Record<string, any[]>> {
           FROM cutover_evidence e
          WHERE e.subject_kind = 'stripe_payment' AND e.payload ->> 'status' = 'succeeded'
            AND NOT EXISTS (SELECT 1 FROM order_payments p
-                            JOIN return_submissions s ON s.payment_id = p.id
+                            JOIN submission_payments sp ON sp.payment_id = p.id
                            WHERE p.stripe_payment_intent = e.subject_id)
          ORDER BY e.order_id`)
     ),

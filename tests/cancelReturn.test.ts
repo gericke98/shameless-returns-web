@@ -60,7 +60,7 @@ const freshLive = (): Live => ({
 });
 const paidMember = () => ({
   ok: true,
-  member: { submission: { id: SUB, orderId: ORDER_ID }, returnId: "gid://shopify/Return/1", payment: { kind: "payment", payment: PAYMENT } },
+  member: { submission: { id: SUB, orderId: ORDER_ID }, returnId: "gid://shopify/Return/1", payments: [PAYMENT] },
 });
 
 const behaviour = {
@@ -230,7 +230,7 @@ describe("cancelling an eligible return", () => {
   });
 
   it("a free return refunds nothing and alerts nothing", async () => {
-    behaviour.claim = { ...paidMember(), member: { ...paidMember().member, payment: { kind: "none" } } };
+    behaviour.claim = { ...paidMember(), member: { ...paidMember().member, payments: [] } };
     expect(await cancel()).toEqual({ ok: true, value: {} });
     expect(calls.refund).toHaveLength(0);
     expect(calls.opsAlert).toHaveLength(0);

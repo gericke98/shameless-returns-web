@@ -375,6 +375,17 @@ async function recordIntent(
   // the losing statement would project `payment_id = NULL` and fail the CHECK
   // instead of matching nothing (tests/checkoutSettlementRaces.test.ts).
   const owned = paymentIntent ? sql`AND EXISTS (SELECT 1 FROM pay)` : sql``;
+  // R3-1 (change-method B1): the payment is also the submission's `original`
+  // row of `submission_payments` — the authoritative set both cancellation
+  // planners read — written by THIS statement, only if `acc` accepted.
+  const relation = paymentIntent
+    ? sql`
+      sp AS (
+        INSERT INTO submission_payments (submission_id, payment_id, order_id, role)
+        SELECT acc.id, (SELECT id FROM pay), acc.order_id, 'original' FROM acc
+        RETURNING 1
+      ),`
+    : sql``;
   const result = await writeDb(sub).execute(sql`
     WITH ${lanePlanCte({ domesticPreregister: domesticPreregisterFromEnv() })},
       ${payment}
@@ -387,6 +398,7 @@ async function recordIntent(
            ${owned}
         RETURNING id, order_id, return_method, lifecycle_generation
       ),
+      ${relation}
       ${shipmentAndEffects}
     SELECT acc.lifecycle_generation, (SELECT count(*) FROM eff)::int AS effects FROM acc
   `);
@@ -544,10 +556,27 @@ export type CancellationClaimOutcome =
   | "settled"
   | "shared-parcel"
   /** R6/Q1: its payment also paid for another live submission — refunding it is a human's decision. */
-  | "shared-payment";
+  | "shared-payment"
+  /** R3-1: neither a payment nor an evidenced no-payment is on record (a legacy submission nobody bound). */
+  | "unbound-payment";
+
+/** A payment the submission owns, as `order_payments` stores it (lib/server/refundPayment.ts OwnedPayment). */
+export type ClaimedPayment = { id: string; paymentIntent: string };
 
 /** Take the submission for cancellation, or say exactly why not. */
 export async function claimForCancellation(sub: VerifiedSubmission): Promise<CancellationClaimOutcome> {
+  return (await claimForCancellationWithPayments(sub)).outcome;
+}
+
+/**
+ * `claimForCancellation`, and — R2-2/R3-1 — the COMPLETE set of payments that
+ * fund the submission (`submission_payments`), read in the claim's own
+ * transaction after its locks: the set the cancellation refunds, each once.
+ * Empty when the claim did not take it, or when it was free.
+ */
+export async function claimForCancellationWithPayments(
+  sub: VerifiedSubmission
+): Promise<{ outcome: CancellationClaimOutcome; payments: ClaimedPayment[] }> {
   // ONE transaction (F1 spec §10). (1) takes the submission's row lock, the
   // same lock `claimTracking` takes. (2) runs on a fresh READ COMMITTED
   // snapshot taken after that lock, so it sees a tracking claim that committed
@@ -564,7 +593,7 @@ export async function claimForCancellation(sub: VerifiedSubmission): Promise<Can
   // A submission whose parcel has another live shipment is a SHARED legacy
   // parcel: the customer cannot cancel part of it (S3, R3-9) — refused as
   // `shared-parcel` (needs support; an operator runs `registration-ops cancel`).
-  const [, , , claimed, why] = await writeDb(sub).transact([
+  const [, , , claimed, why, paid] = await writeDb(sub).transact([
     sql`
       SELECT id FROM return_submissions
        WHERE id = ${sub.id} AND order_id = ${sub.orderId}
@@ -592,6 +621,7 @@ export async function claimForCancellation(sub: VerifiedSubmission): Promise<Can
          AND NOT ${dispatched(sql`return_submissions.id`)}
          AND NOT ${sharedParcel(sql`return_submissions.id`)}
          AND NOT ${sharedPayment(sql`return_submissions`)}
+         AND ${paymentBound(sql`return_submissions`)}
       RETURNING id`,
     sql`
       SELECT s.state, s.holder,
@@ -599,25 +629,35 @@ export async function claimForCancellation(sub: VerifiedSubmission): Promise<Can
              EXISTS (SELECT 1 FROM settlement_operations o WHERE o.submission_id = s.id) AS operations,
              ${dispatched(sql`s.id`)} AS in_transit,
              ${sharedPayment(sql`s`)} AS shared_payment,
+             ${paymentBound(sql`s`)} AS payment_bound,
              EXISTS (SELECT 1 FROM settlement_holds h
                       WHERE h.submission_id = s.id
                         AND (h.resolved_at IS NULL OR h.resolution = 'manual')) AS held,
              ${sharedParcel(sql`s.id`)} AS shared
         FROM return_submissions s
        WHERE s.id = ${sub.id} AND s.order_id = ${sub.orderId}`,
+    sql`
+      SELECT p.id, p.stripe_payment_intent
+        FROM submission_payments sp
+        JOIN order_payments p ON p.id = sp.payment_id AND p.order_id = sp.order_id
+       WHERE sp.submission_id = ${sub.id} AND sp.order_id = ${sub.orderId}
+       ORDER BY sp.created_at, p.id`,
   ]);
-  if ((claimed ?? []).length === 1) return "claimed";
+  const payments = (paid ?? []).map((p: any) => ({ id: String(p.id), paymentIntent: String(p.stripe_payment_intent) }));
+  if ((claimed ?? []).length === 1) return { outcome: "claimed", payments };
   const row = (why ?? [])[0];
   if (!row) throw new Error(`submission ${sub.id} of order ${sub.orderId} vanished under its own lock`);
+  const refused = (outcome: CancellationClaimOutcome) => ({ outcome, payments: [] });
   // The most final reason first, as lib/cancelEligibility.ts orders them:
   // gone, then an operator's or settlement's, then movement.
-  if (isCancelled(row.state) || row.holder === "cancellation") return "cancelled";
-  if (row.held === true) return "held";
-  if (row.operations === true || row.cancellable !== true || row.holder !== null) return "settled";
-  if (row.in_transit === true) return "in-transit";
-  if (row.shared === true) return "shared-parcel";
-  if (row.shared_payment === true) return "shared-payment";
-  return "settled";
+  if (isCancelled(row.state) || row.holder === "cancellation") return refused("cancelled");
+  if (row.held === true) return refused("held");
+  if (row.operations === true || row.cancellable !== true || row.holder !== null) return refused("settled");
+  if (row.in_transit === true) return refused("in-transit");
+  if (row.shared === true) return refused("shared-parcel");
+  if (row.shared_payment === true) return refused("shared-payment");
+  if (row.payment_bound !== true) return refused("unbound-payment");
+  return refused("settled");
 }
 
 /**
@@ -635,12 +675,29 @@ function dispatched(submissionId: SQL): SQL {
                        WHERE sh.submission_id = ${submissionId} AND ${registrationMoved(sql`r`)}))`;
 }
 
-/** Q1: another submission that still owns its lines was paid by the same payment. */
+/**
+ * Q1 / R3-1: a payment that funds this submission (`submission_payments`, its
+ * original or a method change's) also funds another submission that still
+ * owns its lines.
+ */
 function sharedPayment(s: SQL): SQL {
-  return sql`(${s}.payment_id IS NOT NULL AND EXISTS (
-                SELECT 1 FROM return_submissions other
-                 WHERE other.payment_id = ${s}.payment_id AND other.id <> ${s}.id
-                   AND ${ownsItsLines(sql`other`)}))`;
+  return sql`EXISTS (
+                SELECT 1 FROM submission_payments mine
+                  JOIN submission_payments theirs
+                    ON theirs.payment_id = mine.payment_id AND theirs.submission_id <> mine.submission_id
+                  JOIN return_submissions other ON other.id = theirs.submission_id
+                 WHERE mine.submission_id = ${s}.id AND ${ownsItsLines(sql`other`)})`;
+}
+
+/**
+ * R3-1: what a cancellation refunds is on record — a payment in
+ * `submission_payments`, or an evidenced no-payment (`payment_provenance =
+ * 'free'`). A legacy submission nobody bound is a human's, never resolved
+ * from the order.
+ */
+function paymentBound(s: SQL): SQL {
+  return sql`(${s}.payment_provenance = 'free'
+              OR EXISTS (SELECT 1 FROM submission_payments sp WHERE sp.submission_id = ${s}.id))`;
 }
 
 /** The submission's parcel has another LIVE shipment (a shared legacy parcel, F4-4a K6/S3). */

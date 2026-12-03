@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
-import { bindPaidSubmission, planFor, seedSubmission } from "./support/settlementSeed";
+import { bindPaidSubmission, bindSharedPayment, planFor, seedSubmission } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import { sys, vid } from "./support/verified";
 
@@ -158,10 +158,7 @@ describe("registration-ops cancel — Codex verification round", () => {
   async function sharePayment(ids: string[], intent = "pi_shared") {
     await bindPaidSubmission(env.pg, ids[0], 500, intent);
     const [{ payment_id }] = await q(`SELECT payment_id FROM return_submissions WHERE id = $1`, [ids[0]]);
-    for (const id of ids.slice(1)) {
-      await q(`UPDATE return_submissions SET replacement_value_cents = returned_value_cents + 500, net_cents = -500,
-                 stripe_charge_cents = 500, payment_id = $2, payment_provenance = 'paid' WHERE id = $1`, [id, payment_id]);
-    }
+    for (const id of ids.slice(1)) await bindSharedPayment(env.pg, id, payment_id);
     return String(payment_id);
   }
 

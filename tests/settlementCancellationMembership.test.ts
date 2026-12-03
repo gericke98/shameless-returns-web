@@ -1,7 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { vsub } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
-import { bindPaidSubmission, seedSubmission } from "./support/settlementSeed";
+import { bindPaidSubmission, bindSharedPayment, seedSubmission } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 
 // F4-2 R3/R4/R6: the customer cancels ONE submission. The claim names its own
@@ -37,7 +37,7 @@ describe("claimSubmissionForCancellation", () => {
       member: {
         submission: vsub("100", a.id),
         returnId: "gid://shopify/Return/1",
-        payment: { kind: "payment", payment: { id: await paymentOf(a.id), paymentIntent: "pi_a" } },
+        payments: [{ id: await paymentOf(a.id), paymentIntent: "pi_a" }],
       },
     });
     expect(await holders()).toEqual(["cancellation"]);
@@ -45,7 +45,7 @@ describe("claimSubmissionForCancellation", () => {
 
   it("a free submission has no payment to reverse", async () => {
     const a = await seed();
-    expect(await claim(a.id)).toMatchObject({ ok: true, member: { payment: { kind: "none" } } });
+    expect(await claim(a.id)).toMatchObject({ ok: true, member: { payments: [] } });
   });
 
   it("only the named submission is taken; another live submission of the order is untouched", async () => {
@@ -60,11 +60,7 @@ describe("claimSubmissionForCancellation", () => {
     const a = await seed([line(1)]);
     const b = await seed([line(2)]);
     await bindPaidSubmission(env.pg, a.id, 500, "pi_shared");
-    await q(
-      `UPDATE return_submissions SET replacement_value_cents = returned_value_cents + 500, net_cents = -500,
-         stripe_charge_cents = 500, payment_id = $2, payment_provenance = 'paid' WHERE id = $1`,
-      [b.id, await paymentOf(a.id)]
-    );
+    await bindSharedPayment(env.pg, b.id, await paymentOf(a.id));
     expect(await claim(a.id)).toMatchObject({ ok: false, reason: "needs-support", detail: expect.stringMatching(/shares its payment/) });
     expect(await holders()).toEqual([null, null]);
   });
@@ -73,12 +69,8 @@ describe("claimSubmissionForCancellation", () => {
     const a = await seed([line(1)]);
     const b = await seed([line(2)]);
     await bindPaidSubmission(env.pg, a.id, 500, "pi_shared");
-    await q(
-      `UPDATE return_submissions SET replacement_value_cents = returned_value_cents + 500, net_cents = -500,
-         stripe_charge_cents = 500, payment_id = $2, payment_provenance = 'paid', state = 'cancelled' WHERE id = $1`,
-      [b.id, await paymentOf(a.id)]
-    );
-    expect(await claim(a.id)).toMatchObject({ ok: true, member: { payment: { kind: "payment" } } });
+    await bindSharedPayment(env.pg, b.id, await paymentOf(a.id), ", state = 'cancelled'");
+    expect(await claim(a.id)).toMatchObject({ ok: true, member: { payments: [expect.objectContaining({ paymentIntent: "pi_shared" })] } });
   });
 
   it("a legacy submission nobody bound to a payment (paid or free not on record) → needs-support, never the order's payment", async () => {

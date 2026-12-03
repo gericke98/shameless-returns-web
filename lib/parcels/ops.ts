@@ -23,7 +23,7 @@ import { randomUUID } from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { SystemTarget } from "@/lib/server/identity";
-import { cancellationPayment, paymentFactsOf, type CancellationMember } from "@/lib/submissionCancellation";
+import type { RefundTarget } from "@/lib/submissionCancellation";
 import { paymentRefundKey } from "@/lib/server/refundPayment";
 import { SEND_FENCE_SECONDS } from "@/lib/lifecycle/effects";
 import {
@@ -688,7 +688,7 @@ export type CancelProviders = {
    * idempotency `cancel:<key>`: a resumed command repeats the same key, never
    * a second refund). `ok` also when there was nothing to refund.
    */
-  refundFee(orderId: string, key: string, payment: CancellationMember["payment"]): Promise<{ ok: boolean; detail?: string }>;
+  refundFee(orderId: string, key: string, payment: RefundTarget): Promise<{ ok: boolean; detail?: string }>;
   /**
    * The final write: `finishCancellation` for the frozen members, fenced by
    * the command (its `confirmed → finished` in the same transaction) — its
@@ -700,7 +700,7 @@ export type CancelProviders = {
 type CancelPlan = {
   members: string[];
   /** Every fee refund the cancel owes, each with its own stable key. */
-  refunds: Array<{ key: string; payment: CancellationMember["payment"] }>;
+  refunds: Array<{ key: string; payment: RefundTarget }>;
   /** Every DISTINCT Shopify return the members are on: each cancelled once. */
   returns: string[];
 };
@@ -868,12 +868,18 @@ async function releaseWithTransition(
 async function planOf(reg: any, command: any): Promise<{ ok: true; plan: CancelPlan } | { ok: false; detail: string }> {
   const members = command.members as string[];
   const ids = sql`${`{${members.join(",")}}`}::uuid[]`;
+  // R2-2/R3-1: each member's COMPLETE payment set (`submission_payments`: its
+  // original and any method change's). The members are held by THIS command
+  // (holder_command), so no binder can change their sets while it runs.
   const rows = rowsOf(
     await readQuery(sql`
-      SELECT s.id, s.payment_provenance, s.payment_id, pay.stripe_payment_intent,
-             COALESCE(k.shopify_return_id, s.shopify_return_id) AS return_gid
+      SELECT s.id, s.payment_provenance,
+             COALESCE(k.shopify_return_id, s.shopify_return_id) AS return_gid,
+             COALESCE((SELECT jsonb_agg(jsonb_build_object('id', p.id, 'paymentIntent', p.stripe_payment_intent) ORDER BY p.id)
+                         FROM submission_payments sp
+                         JOIN order_payments p ON p.id = sp.payment_id AND p.order_id = sp.order_id
+                        WHERE sp.submission_id = s.id), '[]'::jsonb) AS payments
         FROM return_submissions s
-        LEFT JOIN order_payments pay ON pay.id = s.payment_id AND pay.order_id = s.order_id
         LEFT JOIN registration_links k ON k.registration_id = ${reg.id} AND k.submission_id = s.id
        WHERE s.id = ANY (${ids}) AND s.order_id = ${reg.order_id}
        ORDER BY s.id`)
@@ -883,24 +889,31 @@ async function planOf(reg: any, command: any): Promise<{ ok: true; plan: CancelP
   for (const r of rows) {
     if (!r.return_gid) return { ok: false, detail: `submission ${r.id} is on no Shopify return` };
     if (!plan.returns.includes(String(r.return_gid))) plan.returns.push(String(r.return_gid));
-    // R6: the one rule the customer's cancel uses — the payment the member
+    // R6: the one rule the customer's cancel uses — every payment the member
     // owns, or nothing when it was free; an unbound one is a human's.
-    const paid = cancellationPayment(paymentFactsOf(r));
-    if (!paid.ok) return { ok: false, detail: paid.detail };
-    if (paid.payment.kind === "none") continue;
-    // One refund per PAYMENT, keyed payment-refund:<payment id>: members that
-    // paid together are refunded once.
-    const key = paymentRefundKey(paid.payment.payment.id);
-    if (!plan.refunds.some((f) => f.key === key)) plan.refunds.push({ key, payment: paid.payment });
+    const payments = (typeof r.payments === "string" ? JSON.parse(r.payments) : r.payments) as Array<{ id: string; paymentIntent: string }>;
+    if (payments.length === 0 && r.payment_provenance !== "free") {
+      return { ok: false, detail: `submission ${r.id} has no payment binding (paid or free is not on record)` };
+    }
+    for (const payment of payments) {
+      // One refund per PAYMENT, keyed payment-refund:<payment id>: members that
+      // paid together are refunded once.
+      const key = paymentRefundKey(String(payment.id));
+      if (!plan.refunds.some((f) => f.key === key)) {
+        plan.refunds.push({ key, payment: { kind: "payment", payment: { id: String(payment.id), paymentIntent: String(payment.paymentIntent) } } });
+      }
+    }
   }
-  // A payment that also paid for a live submission outside this parcel is not
+  // A payment that also funds a live submission outside this parcel is not
   // ours to refund whole: part of it pays for a return that stays.
   const [other] = rowsOf(
     await readQuery(sql`
-      SELECT o.id, o.payment_id FROM return_submissions o
-       WHERE o.order_id = ${reg.order_id}
-         AND o.payment_id IN (SELECT s.payment_id FROM return_submissions s WHERE s.id = ANY (${ids}) AND s.payment_id IS NOT NULL)
-         AND NOT (o.id = ANY (${ids}))
+      SELECT theirs.submission_id AS id, theirs.payment_id
+        FROM submission_payments mine
+        JOIN submission_payments theirs ON theirs.payment_id = mine.payment_id
+        JOIN return_submissions o ON o.id = theirs.submission_id
+       WHERE mine.submission_id = ANY (${ids})
+         AND NOT (theirs.submission_id = ANY (${ids}))
          AND ${ownsItsLines(sql`o`)}
        LIMIT 1`)
   );

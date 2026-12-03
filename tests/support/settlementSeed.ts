@@ -153,6 +153,17 @@ export async function insertFrozenReleaseHold(
   return { id, request };
 }
 
+/** R3-1: bind `paymentId` to `submissionId` as its original payment, pointer and relation row (a test's shared payment). */
+export async function bindSharedPayment(pg: Exec, submissionId: string, paymentId: string, extra = "") {
+  await pg.query(
+    `WITH sp AS (INSERT INTO submission_payments (submission_id, payment_id, order_id, role)
+                 SELECT id, $2, order_id, 'original' FROM return_submissions WHERE id = $1 RETURNING 1)
+     UPDATE return_submissions SET replacement_value_cents = returned_value_cents + 500, net_cents = -500,
+       stripe_charge_cents = 500, payment_id = $2, payment_provenance = 'paid'${extra} WHERE id = $1`,
+    [submissionId, paymentId]
+  );
+}
+
 /**
  * F4-2 Q1 (drizzle/0020): a charged agreed submission owns its payment. Makes
  * `submissionId` a paid one — the card covered `cents` the garments did not —
@@ -167,10 +178,13 @@ export async function bindPaidSubmission(
   /** How the shortfall arose: by default the replacement outweighs the garments by `cents`. */
   shortfall: string = "replacement_value_cents = returned_value_cents + $2, net_cents = -$2"
 ) {
+  // R3-1: and its `original` row of submission_payments, in the same statement.
   await pg.query(
     `WITH s AS (SELECT order_id FROM return_submissions WHERE id = $1),
           pay AS (INSERT INTO order_payments (order_id, stripe_payment_intent, provenance, evidence)
-                  SELECT order_id, $3, 'portal_checkout', '{"source":"test"}'::jsonb FROM s RETURNING id)
+                  SELECT order_id, $3, 'portal_checkout', '{"source":"test"}'::jsonb FROM s RETURNING id, order_id),
+          sp AS (INSERT INTO submission_payments (submission_id, payment_id, order_id, role)
+                 SELECT $1, id, order_id, 'original' FROM pay RETURNING 1)
      UPDATE return_submissions
         SET ${shortfall}, stripe_charge_cents = $2,
             stripe_payment_intent = $3, payment_id = (SELECT id FROM pay), payment_provenance = 'paid'

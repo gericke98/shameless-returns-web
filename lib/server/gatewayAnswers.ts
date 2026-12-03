@@ -11,6 +11,7 @@ import "server-only";
 //
 // NOT "use server".
 import { z } from "zod";
+import { CHANGE_SETTLEMENTS } from "@/lib/methodChange/terms";
 import { gatewayError } from "./gateway";
 
 /** GET …/change-method/preview */
@@ -18,6 +19,27 @@ export const PreviewQuery = z.strictObject({
   method: z.literal("AMPHORA"),
   /** Europe/Madrid calendar date. */
   pickupDate: z.iso.date(),
+});
+
+const cents = z.int().nonnegative();
+const text = z.string().refine((s) => s.trim() !== "", "must not be blank");
+
+/** POST …/change-method */
+export const ChangeMethodBody = z.strictObject({
+  method: z.literal("AMPHORA"),
+  pickupDate: z.iso.date(),
+  reason: text,
+  /** The command's id: a replay with it answers the stored command. */
+  idempotencyKey: z.uuid(),
+  expectedState: z.strictObject({ method: z.string(), state: z.string() }),
+  /** What the preview showed (R3-8 item 2); any difference is refused `price-changed`. */
+  expected: z.strictObject({
+    agreementVersion: cents,
+    oldChargedFeeCents: cents,
+    newChargedFeeCents: cents,
+    settlement: z.enum(CHANGE_SETTLEMENTS),
+    amountCents: cents,
+  }),
 });
 
 /** 400 `invalid`, naming the fields (never echoing their values). */

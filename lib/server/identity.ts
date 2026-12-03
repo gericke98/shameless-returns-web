@@ -82,7 +82,9 @@ export function adminTarget(a: string | { admin: string }, admin?: AdminTarget):
 
 /**
  * A scheduled job, or an operator's tool. Only cron routes (after
- * `verifyCronRequest`) and scripts/ call this. With an id: an order the job selected from
+ * `verifyCronRequest`), the returns gateway's routes (app/api/returns/, after
+ * its Bearer GATEWAY_SECRET check, as `gateway:<action id>`) and scripts/
+ * call this. With an id: an order the job selected from
  * our own database (a `VerifiedOrderId`). Without one: the job itself
  * (`SystemTarget`), minted at its entry and passed down to what it writes
  * (F1 spec §11, G2/G3).

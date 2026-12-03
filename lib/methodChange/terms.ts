@@ -23,10 +23,19 @@ export type FrozenInputs = {
   lines: ReadonlyArray<{ id: number; action: string; quantity: number; returnedCents: number; replacementCents: number }>;
 };
 
+/** How the collection's difference is settled (R2-4), decided from the two agreements' Stripe charges. */
+export const CHANGE_SETTLEMENTS = [
+  /** The Stripe charge is unchanged: what we owe the customer shrinks by the new fee, in its own tender units. */
+  "deduct",
+  /** The Stripe charge rises: the customer pays the difference by a Stripe Checkout link before anything changes. */
+  "pay-link",
+] as const;
+export type ChangeSettlement = (typeof CHANGE_SETTLEMENTS)[number];
+
 export type ChangeTerms = {
   oldChargedFeeCents: number;
   newChargedFeeCents: number;
-  settlement: "deduct" | "pay-link";
+  settlement: ChangeSettlement;
   /** What the pay link charges; 0 for a deduction. */
   amountCents: number;
   agreement: Agreement;

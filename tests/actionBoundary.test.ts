@@ -168,7 +168,9 @@ const MINT_CALLERS: Record<string, string[]> = {
   // Handlers never mint (spec §11 threat model): the admin factory mints from the session.
   adminTarget: ["lib/server/actions.ts"],
   // workflows/: a step is invoked only by Workflow's own signed queue (F4).
-  systemTarget: ["app/api/cron/", "scripts/", "workflows/"],
+  // app/api/returns/: the returns gateway's writing routes, after its Bearer
+  // GATEWAY_SECRET check, as `gateway:<action id>` (change-method C6).
+  systemTarget: ["app/api/cron/", "app/api/returns/", "scripts/", "workflows/"],
   verifiedByAmphoraSecret: ["app/api/webhooks/amphora/route.ts"],
   // The submission capability: minted only for a row the scope just read or inserted.
   boundSubmission: ["lib/server/submissionScope.ts"],

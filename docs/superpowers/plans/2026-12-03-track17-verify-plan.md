@@ -343,3 +343,18 @@ values:
 - `amphoraApprove` read-back compares canonical forms, which is correct; the value sent is `locator`.
 - Tests: NACEX "7280/13972666" is stored and pinned with its slash and claims as "728013972666"; NBSP, U+FEFF and
   U+200B variants give the same `locator` and the same claim.
+
+## Codex code review (9840589): NOT SHIP, 1 P2 — fix decisions (coordinator, binding)
+- **R4-10 Deadline enforced in the decision.** The cron's confirm statement adds `t.auto_until > now()`; an attempt
+  whose deadline has passed is, in the SAME statement, handed off (`auto_check=false, last_verdict='expired'` +
+  `self-tracking-unverified:<attempt>` alert) and never verified, never given an approve effect. Registration and
+  lookup selections exclude `auto_until <= now()`. Expiry drains pages of 200 while the Budget allows and the route
+  reports the remaining backlog (`expiry_backlog`); a non-zero backlog raises one alert per hour
+  (`tracking-verify-backlog:<hour>`). Tests: Codex's 201-overdue reproduction (0 verifications, 201 handoffs across
+  runs) and the deadline-passes-during-lookup reproduction (no dispatch, one handoff).
+- **R4-11 `isOrderReference` re-framed.** The stopgap's root fix (verify before pin) now exists: every pin is
+  carrier-verified or operator-confirmed. The check stays as input validation against the order's own stored
+  references (explicit data) giving the customer an immediate message; it no longer guards the pin. Its comment is
+  rewritten to say so; no behaviour change.
+- The intermittent `lifecycleRuntime` (d) SELF wake failure (pre-existing at 879a40d, ~2 in 5) is being diagnosed;
+  its root fix lands before either branch is called done.

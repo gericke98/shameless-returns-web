@@ -20,14 +20,14 @@ import "server-only";
 //   cancel                 the registration command (R3-9): the whole parcel, once
 //   resolve-investigation  settled | disposition:<id> | transferred:<id>, with evidence
 import { randomUUID } from "node:crypto";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { SystemTarget } from "@/lib/server/identity";
 import { cancellationPayment, type CancellationMember } from "@/lib/submissionCancellation";
 import { SEND_FENCE_SECONDS } from "@/lib/lifecycle/effects";
-import { cancellableAccepted, isAwaitingPayment, isReconciled } from "@/lib/submissionStates";
+import { cancellableAccepted, cancelledState, isAwaitingPayment, isReconciled } from "@/lib/submissionStates";
 import { recordLegacyParcel, recordParcelDecision, type ParcelDecisionPayload } from "./legacyParcel";
-import { registrationLocks, rowLocks } from "./locks";
+import { registrationLocks, registrationMembers, rowHolders, rowLocks, withFrozenMembers } from "./locks";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 const need = (value: string | undefined | null, what: string): string => {
@@ -222,8 +222,8 @@ export async function link(
   if (!reg || reg.state !== "live") return `refused: registration ${input.registrationId} is not live`;
   if (!opts.write) return `would link submission ${input.submissionId} to ${input.registrationId}`;
   const decisionId = randomUUID();
-  await writeDb(job).transact([
-    ...registrationLocks(input.registrationId),
+  await withFrozenMembers(() => registrationMembers(input.registrationId), (members) => writeDb(job).transact([
+    ...registrationLocks(input.registrationId, members),
     sql`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
         VALUES (${decisionId}, ${reg.order_id},
                 ${JSON.stringify({ kind: "link", registrationId: input.registrationId, submissionId: input.submissionId, returns: [input.shopifyReturnId] })}::jsonb,
@@ -231,7 +231,7 @@ export async function link(
     sql`INSERT INTO registration_links (registration_id, submission_id, order_id, shopify_return_id, decided_by, decision_id)
         VALUES (${input.registrationId}, ${input.submissionId}, ${reg.order_id}, ${input.shopifyReturnId}, ${input.by}, ${decisionId})
         ON CONFLICT (registration_id, submission_id) DO NOTHING`,
-  ]);
+  ]));
   return `linked submission ${input.submissionId} to ${input.registrationId} (decision ${decisionId})`;
 }
 
@@ -266,8 +266,8 @@ export async function disposeRow(
   if (!opts.write) return `would dispose row ${po} as ${input.disposition}`;
   let results: any[];
   try {
-    results = await writeDb(job).transact([
-      ...rowLocks(po),
+    results = await withFrozenMembers(() => rowHolders(po), (members) => writeDb(job).transact([
+      ...rowLocks(po, members),
       sql`SELECT assert_true(NOT EXISTS (
             SELECT 1 FROM submission_lines sl
              WHERE sl.productsorder_id = ${po}
@@ -280,7 +280,7 @@ export async function disposeRow(
         VALUES (${po}, ${row.order_id}, ${input.disposition}, ${JSON.stringify({ note: input.evidence })}::jsonb, ${input.by})
         ON CONFLICT (productsorder_id) DO NOTHING
         RETURNING productsorder_id`,
-    ]);
+    ]));
   } catch (error: any) {
     const pg = error?.cause?.code ? error.cause : error;
     if (pg?.code === "RG001") return `refused: ${pg.message}`;
@@ -327,8 +327,8 @@ export async function allocate(
   if (!reg) return `refused: no registration ${input.registrationId}`;
   if (!opts.write) return `would allocate ${JSON.stringify(input.rows)} of ${input.sku}`;
   try {
-    await writeDb(job).transact([
-      ...registrationLocks(input.registrationId),
+    await withFrozenMembers(() => registrationMembers(input.registrationId), (members) => writeDb(job).transact([
+      ...registrationLocks(input.registrationId, members),
       sql`
         INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source, decided_by, evidence)
         SELECT v.po, ${input.registrationId}::uuid, ${reg.order_id}, ${input.sku},
@@ -336,7 +336,7 @@ export async function allocate(
                  WHERE l.registration_id = ${input.registrationId}::uuid AND l.productsorder_id = v.po AND l.sku = ${input.sku}),
                'allocation', ${input.by}, ${JSON.stringify({ note: input.evidence })}::jsonb
           FROM unnest(${`{${input.rows.map(Number).join(",")}}`}::int[]) AS v(po)`,
-    ]);
+    ]));
   } catch (error: any) {
     const pg = error?.cause?.code ? error.cause : error;
     if (["23514", "23503", "23505", "23502"].includes(pg?.code)) return `refused: ${pg.message}`;
@@ -442,8 +442,8 @@ export async function reissue(
   if (!opts.write) return `would supersede ${input.registrationId} with a new parcel`;
   const next = randomUUID();
   const decisionId = randomUUID();
-  await writeDb(job).transact([
-    ...registrationLocks(input.registrationId),
+  await withFrozenMembers(() => registrationMembers(input.registrationId), (members) => writeDb(job).transact([
+    ...registrationLocks(input.registrationId, members),
     sql`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
         VALUES (${decisionId}, ${reg.order_id},
                 ${JSON.stringify({ kind: "reissue", from: input.registrationId, to: next, labelId: input.labelId })}::jsonb,
@@ -468,7 +468,7 @@ export async function reissue(
     input.labelId !== null
       ? sql`UPDATE return_labels SET registration_id = ${next} WHERE id = ${input.labelId} AND order_id = ${reg.order_id}`
       : sql`SELECT 1`,
-  ]);
+  ]));
   return `superseded ${input.registrationId} by ${next}`;
 }
 
@@ -480,25 +480,23 @@ export type CancelProviders = {
   /** Cancel one Shopify return (each distinct return once). */
   shopifyCancel(returnGid: string): Promise<{ ok: boolean; detail?: string }>;
   /**
-   * Refund one cancelled member's fee, keyed `cancel:<submissionId>` (Stripe
-   * idempotency: a resumed command repeats the same key, never a second
-   * refund). `ok` also when there was nothing to refund.
+   * Refund one fee obligation of the cancel, keyed by `key` (Stripe
+   * idempotency `cancel:<key>`: a resumed command repeats the same key, never
+   * a second refund). `ok` also when there was nothing to refund.
    */
-  refundFee(
-    orderId: string,
-    submissionId: string,
-    payment: CancellationMember["payment"]
-  ): Promise<{ ok: boolean; detail?: string }>;
+  refundFee(orderId: string, key: string, payment: CancellationMember["payment"]): Promise<{ ok: boolean; detail?: string }>;
   /**
-   * The final write: `finishCancellation` (members cancelled, their shipments
-   * and the parcel, the order's rows reset) for the frozen members — its
+   * The final write: `finishCancellation` for the frozen members, fenced by
+   * the command (its `confirmed → finished` in the same transaction) — its
    * capability minted by the caller (rule 4: scripts mint, lib does not).
    */
-  finish(orderId: string, submissionIds: string[]): Promise<void>;
+  finish(orderId: string, submissionIds: string[], commandId: string): Promise<void>;
 };
 
 type CancelPlan = {
-  members: Array<{ submissionId: string; payment: CancellationMember["payment"] }>;
+  members: string[];
+  /** Every fee refund the cancel owes, each with its own stable key. */
+  refunds: Array<{ key: string; payment: CancellationMember["payment"] }>;
   /** Every DISTINCT Shopify return the members are on: each cancelled once. */
   returns: string[];
 };
@@ -512,24 +510,23 @@ type CommandOutcome = {
 };
 
 /**
- * The whole parcel, once (R3-9; Codex F4), as a resumable command:
- *  1. CLAIM — one transaction, R3-5 order (`registrationLocks`): the member
- *     set is read AFTER the locks, every live member is held for cancellation,
- *     and the command row freezes exactly that set (`members`). Any member
- *     settled, held or already cancelled refuses the whole parcel.
- *  2. PLAN — from the frozen members: each one's fee refund (the customer
- *     cancel's rule, `cancellationPayment`) and the DISTINCT Shopify returns.
- *     A member that cannot be planned refuses the command and gives every
- *     hold back — nothing has been sent.
- *  3. DISPATCH the Amphora cancel ONCE under the claim token. Rejected → every
- *     hold back. Unknown (or a crash past the send fence) → `unknown`, holds
- *     kept, never sent again: `resolve-cancel` records what a human saw.
- *  4. FOLLOW-UPS, each persisted as it lands: each distinct Shopify return
- *     cancelled once, each member's fee refunded once.
- *  5. FINALIZE only when every follow-up succeeded: `finishCancellation`
- *     (members cancelled, their shipments and the parcel, the order's rows
- *     reset). Otherwise the holds stay and a re-run retries only what failed.
- * Re-running the command resumes it from its persisted state.
+ * The whole parcel, once (R3-9; Codex F4 and its verification), as a
+ * resumable command whose holds it OWNS (`return_submissions.holder_command`):
+ *  1. CLAIM — the parcel's members frozen once (`withFrozenMembers`), locked in
+ *     R3-5 order; the command row, then every live member held BY THIS
+ *     command. A member settled, held by anyone (the customer's own cancel
+ *     included) or already cancelled refuses the whole parcel.
+ *  2. PLAN — each lifecycle member's own fee; the legacy members' ONE portal
+ *     payment, refunded once for the parcel; the DISTINCT Shopify returns. An
+ *     unplannable member refuses the command and gives its holds back.
+ *  3. DISPATCH the Amphora cancel ONCE under the claim token. Rejected → holds
+ *     back. Unknown (or a crash past the send fence) → `unknown`, never sent
+ *     again: `resolve-cancel` records what a human saw.
+ *  4. FOLLOW-UPS, each persisted as it lands.
+ *  5. FINISH only when every follow-up succeeded: `confirmed → finished` and
+ *     `finishCancellation`, in ONE transaction. A finished command is never
+ *     resumed. Every hold release is the same statement as the command's own
+ *     fenced transition, and touches only this command's holds.
  */
 export async function cancelRegistration(
   job: SystemTarget,
@@ -545,7 +542,7 @@ export async function cancelRegistration(
       SELECT c.*, c.dispatched_at + make_interval(secs => ${SEND_FENCE_SECONDS}) <= now() AS past_fence
         FROM registration_commands c
        WHERE c.registration_id = ${input.registrationId} AND c.kind = 'amphora_cancel'
-         AND c.state NOT IN ('rejected', 'refused', 'resolved')`)
+         AND c.state NOT IN ('rejected', 'refused', 'resolved', 'finished')`)
   );
   if (!open && reg.state !== "live") return `refused: ${input.registrationId} is not live`;
   if (!opts.write) {
@@ -569,7 +566,7 @@ export async function cancelRegistration(
         UPDATE registration_commands
            SET state = 'unknown', outcome = COALESCE(outcome, '{}'::jsonb) || ${JSON.stringify({ amphora: { kind: "unknown", detail: "no outcome recorded before the send fence" } })}::jsonb,
                outcome_at = now()
-         WHERE id = ${command.id} AND state = 'dispatched'`);
+         WHERE id = ${command.id} AND state = 'dispatched' AND claim_token = ${command.claim_token}`);
       return `Amphora outcome unknown: command ${command.id} is unknown, holds kept — resolve-cancel records what was seen`;
     case "unknown":
       return `refused: cancel command ${command.id} is unknown — resolve-cancel --command ${command.id} --confirmed|--rejected first`;
@@ -580,58 +577,89 @@ export async function cancelRegistration(
   }
 }
 
+const refusalOf = (error: any): string | null => {
+  const pg = error?.cause?.code ? error.cause : error;
+  if (pg?.code === "RG001") return `refused: ${pg.message}`;
+  if (pg?.code === "23505") return "refused: a cancel command for this parcel is already open";
+  return null;
+};
+
 async function claimRegistrationCancel(job: SystemTarget, reg: any, by: string): Promise<any | string> {
   const commandId = randomUUID();
   const live = sql`(SELECT sh.submission_id FROM return_shipments sh
                      WHERE sh.registration_id = ${reg.id} AND sh.cancelled_at IS NULL)`;
   try {
-    await writeDb(job).transact([
-      ...registrationLocks(reg.id),
-      sql`
-        UPDATE return_submissions SET holder = 'cancellation', holder_since = now()
-         WHERE id IN ${live} AND ${cancellableAccepted(sql`return_submissions`)} AND holder IS NULL
-           AND NOT EXISTS (SELECT 1 FROM settlement_operations o WHERE o.submission_id = return_submissions.id)
-           AND NOT EXISTS (SELECT 1 FROM settlement_holds h
-                            WHERE h.submission_id = return_submissions.id
-                              AND (h.resolved_at IS NULL OR h.resolution = 'manual'))`,
-      // The frozen membership: every live member, read under the locks, and
-      // every one of them held by THIS claim.
-      sql`
-        INSERT INTO registration_commands (id, registration_id, order_id, kind, members, state, decided_by)
-        SELECT ${commandId}, r.id, r.order_id, 'amphora_cancel',
-               (SELECT array_agg(m.submission_id ORDER BY m.submission_id) FROM ${live} m), 'undispatched', ${by}
-          FROM parcel_registrations r
-         WHERE r.id = ${reg.id}
-           AND assert_true(r.state = 'live', ${`cancel-refused:the parcel is not live`})
-           AND assert_true(EXISTS ${live}, ${`cancel-refused:the parcel has no live member`})
-           AND assert_true(
-                 NOT EXISTS (SELECT 1 FROM return_submissions s WHERE s.id IN ${live} AND s.holder IS DISTINCT FROM 'cancellation'),
-                 ${`cancel-refused:a member is settled, held or already cancelled`})`,
-    ]);
+    await withFrozenMembers(
+      () => registrationMembers(reg.id),
+      (members) =>
+        writeDb(job).transact([
+          ...registrationLocks(reg.id, members),
+          // The command first (registration → command, R3-5): the holds name it.
+          sql`
+            INSERT INTO registration_commands (id, registration_id, order_id, kind, members, state, decided_by)
+            SELECT ${commandId}, r.id, r.order_id, 'amphora_cancel',
+                   (SELECT array_agg(m.submission_id ORDER BY m.submission_id) FROM ${live} m), 'undispatched', ${by}
+              FROM parcel_registrations r
+             WHERE r.id = ${reg.id}
+               AND assert_true(r.state = 'live', ${`cancel-refused:the parcel is not live`})
+               AND assert_true(EXISTS ${live}, ${`cancel-refused:the parcel has no live member`})`,
+          sql`
+            UPDATE return_submissions
+               SET holder = 'cancellation', holder_since = now(), holder_command = ${commandId}
+             WHERE id IN ${live} AND ${cancellableAccepted(sql`return_submissions`)} AND holder IS NULL
+               AND NOT EXISTS (SELECT 1 FROM settlement_operations o WHERE o.submission_id = return_submissions.id)
+               AND NOT EXISTS (SELECT 1 FROM settlement_holds h
+                                WHERE h.submission_id = return_submissions.id
+                                  AND (h.resolved_at IS NULL OR h.resolution = 'manual'))`,
+          // Every live member is held by THIS command — a hold another
+          // cancellation took is not this command's, and refuses it.
+          sql`SELECT assert_true(
+                NOT EXISTS (SELECT 1 FROM return_submissions s
+                             WHERE s.id IN ${live} AND s.holder_command IS DISTINCT FROM ${commandId}::uuid),
+                ${`cancel-refused:a member is settled, held or already cancelled`})`,
+        ])
+    );
   } catch (error: any) {
-    const pg = error?.cause?.code ? error.cause : error;
-    if (pg?.code === "RG001") return `refused: ${pg.message}`;
-    if (pg?.code === "23505") return "refused: a cancel command for this parcel is already open";
+    const refused = refusalOf(error);
+    if (refused) return refused;
     throw error;
   }
   const [row] = rowsOf(await readQuery(sql`SELECT * FROM registration_commands WHERE id = ${commandId}`));
   return row;
 }
 
-/** Give every frozen member's hold back and close the command (nothing was cancelled). */
-function releaseStatements(reg: any, command: any, state: "rejected" | "refused", outcome: CommandOutcome) {
-  const members = sql`${`{${(command.members as string[]).join(",")}}`}::uuid[]`;
-  return [
-    ...registrationLocks(reg.id),
-    sql`UPDATE registration_commands
-           SET state = ${state}, outcome = COALESCE(outcome, '{}'::jsonb) || ${JSON.stringify(outcome)}::jsonb, outcome_at = now()
-         WHERE id = ${command.id} AND state IN ('undispatched', 'dispatched', 'unknown')`,
-    sql`UPDATE return_submissions SET holder = NULL, holder_since = NULL
-         WHERE id = ANY (${members}) AND holder = 'cancellation' AND ${cancellableAccepted(sql`return_submissions`)}`,
-  ];
+/**
+ * The command's own transition to `rejected` / `refused` and the release of
+ * the holds IT owns, as ONE statement: the release happens only if the
+ * transition matched (`fence` names the state, and the token where there is
+ * one). A late writer whose transition lost changes nothing.
+ */
+async function releaseWithTransition(
+  job: SystemTarget,
+  command: any,
+  to: "rejected" | "refused",
+  fence: SQL,
+  outcome: CommandOutcome
+): Promise<boolean> {
+  const rows = rowsOf(
+    await writeDb(job).execute(sql`
+      WITH t AS (
+        UPDATE registration_commands
+           SET state = ${to}, outcome = COALESCE(outcome, '{}'::jsonb) || ${JSON.stringify(outcome)}::jsonb, outcome_at = now()
+         WHERE id = ${command.id} AND ${fence}
+        RETURNING id),
+      released AS (
+        UPDATE return_submissions
+           SET holder = NULL, holder_since = NULL, holder_command = NULL
+         WHERE holder_command = ${command.id}::uuid AND EXISTS (SELECT 1 FROM t)
+        RETURNING id)
+      SELECT (SELECT count(*) FROM t)::int AS transitioned`)
+  );
+  return Number(rows[0]?.transitioned ?? 0) === 1;
 }
 
-async function planOf(reg: any, members: string[]): Promise<{ ok: true; plan: CancelPlan } | { ok: false; detail: string }> {
+async function planOf(reg: any, command: any): Promise<{ ok: true; plan: CancelPlan } | { ok: false; detail: string }> {
+  const members = command.members as string[];
   const rows = rowsOf(
     await readQuery(sql`
       SELECT s.id, s.provenance, s.stripe_charge_cents, s.stripe_payment_intent,
@@ -642,29 +670,47 @@ async function planOf(reg: any, members: string[]): Promise<{ ok: true; plan: Ca
        ORDER BY s.id`)
   );
   if (rows.length !== members.length) return { ok: false, detail: "a frozen member is not of the parcel's order" };
-  const plan: CancelPlan = { members: [], returns: [] };
+  const plan: CancelPlan = { members, refunds: [], returns: [] };
+  const legacy = rows.filter((r) => String(r.provenance) === "legacy").map((r) => String(r.id));
   for (const r of rows) {
+    if (!r.return_gid) return { ok: false, detail: `submission ${r.id} is on no Shopify return` };
+    if (!plan.returns.includes(String(r.return_gid))) plan.returns.push(String(r.return_gid));
+    if (String(r.provenance) === "legacy") continue;
     const paid = cancellationPayment(
-      {
-        id: String(r.id),
-        provenance: String(r.provenance),
-        chargeCents: Number(r.stripe_charge_cents ?? 0),
-        paymentIntent: r.stripe_payment_intent ? String(r.stripe_payment_intent) : null,
-      },
-      members.length
+      { id: String(r.id), provenance: String(r.provenance), chargeCents: Number(r.stripe_charge_cents ?? 0),
+        paymentIntent: r.stripe_payment_intent ? String(r.stripe_payment_intent) : null },
+      1
     );
     if (!paid.ok) return { ok: false, detail: paid.detail };
-    if (!r.return_gid) return { ok: false, detail: `submission ${r.id} is on no Shopify return` };
-    plan.members.push({ submissionId: String(r.id), payment: paid.payment });
-    if (!plan.returns.includes(String(r.return_gid))) plan.returns.push(String(r.return_gid));
+    if (paid.payment.kind !== "none") plan.refunds.push({ key: String(r.id), payment: paid.payment });
+  }
+  if (legacy.length > 0) {
+    // Legacy submissions have no payment of their own: the order's ONE portal
+    // payment is theirs together (the customer rule's "the one submission
+    // cancelled", at parcel level). It is refunded once, for the parcel —
+    // only when every legacy submission of the order that is not already
+    // cancelled is in this cancel; otherwise part of it pays for a return
+    // that stays, and a human decides.
+    const [other] = rowsOf(
+      await readQuery(sql`
+        SELECT s.id FROM return_submissions s
+         WHERE s.order_id = ${reg.order_id} AND s.provenance = 'legacy'
+           AND NOT ${cancelledState(sql`s`)}
+           AND NOT (s.id = ANY (${`{${legacy.join(",")}}`}::uuid[]))
+         LIMIT 1`)
+    );
+    if (other) {
+      return { ok: false, detail: `legacy submission ${other.id} of order ${reg.order_id} shares the portal payment and is not in this parcel` };
+    }
+    plan.refunds.push({ key: `parcel-${command.id}`, payment: { kind: "order-payment" } });
   }
   return { ok: true, plan };
 }
 
 async function dispatchRegistrationCancel(job: SystemTarget, reg: any, command: any, providers: CancelProviders): Promise<string> {
-  const planned = await planOf(reg, command.members as string[]);
+  const planned = await planOf(reg, command);
   if (!planned.ok) {
-    await writeDb(job).transact(releaseStatements(reg, command, "refused", { plan: undefined, operator: { refused: planned.detail } }));
+    await releaseWithTransition(job, command, "refused", sql`state = 'undispatched'`, { operator: { refused: planned.detail } });
     return `refused: ${planned.detail} — nothing sent, holds given back`;
   }
   const token = randomUUID();
@@ -680,15 +726,18 @@ async function dispatchRegistrationCancel(job: SystemTarget, reg: any, command: 
   const amphora = reg.amphora_return_id
     ? await providers.amphoraCancel(String(reg.amphora_return_id))
     : ({ kind: "confirmed", detail: "no Amphora record" } as const);
-  const record = sql`COALESCE(outcome, '{}'::jsonb) || ${JSON.stringify({ amphora })}::jsonb`;
+  const sent = sql`state = 'dispatched' AND claim_token = ${token}::uuid`;
   if (amphora.kind === "rejected") {
-    await writeDb(job).transact(releaseStatements(reg, command, "rejected", { amphora }));
-    return `Amphora refused (${amphora.detail}): nothing cancelled, holds released`;
+    const mine = await releaseWithTransition(job, command, "rejected", sent, { amphora });
+    return mine
+      ? `Amphora refused (${amphora.detail}): nothing cancelled, holds released`
+      : `cancel command ${command.id} changed while its outcome was written (an operator decided it); nothing released`;
   }
   const [written] = rowsOf(
     await writeDb(job).execute(sql`
-      UPDATE registration_commands SET state = ${amphora.kind}, outcome = ${record}, outcome_at = now()
-       WHERE id = ${command.id} AND claim_token = ${token} AND state = 'dispatched'
+      UPDATE registration_commands
+         SET state = ${amphora.kind}, outcome = COALESCE(outcome, '{}'::jsonb) || ${JSON.stringify({ amphora })}::jsonb, outcome_at = now()
+       WHERE id = ${command.id} AND ${sent}
       RETURNING *`)
   );
   if (!written) return `cancel command ${command.id} changed while its outcome was written; read it again`;
@@ -714,24 +763,31 @@ async function followUpRegistrationCancel(job: SystemTarget, reg: any, command: 
     await persist("shopify", gid, { ok: r.ok, detail: r.detail });
     if (!r.ok) failures.push(`Shopify ${gid}: ${r.detail ?? "refused"}`);
   }
-  for (const m of outcome.plan.members) {
-    if (outcome.refunds?.[m.submissionId]?.ok) continue;
-    const r = await providers.refundFee(String(reg.order_id), m.submissionId, m.payment);
-    await persist("refunds", m.submissionId, { ok: r.ok, detail: r.detail });
-    if (!r.ok) failures.push(`refund ${m.submissionId}: ${r.detail ?? "failed"}`);
+  for (const f of outcome.plan.refunds) {
+    if (outcome.refunds?.[f.key]?.ok) continue;
+    const r = await providers.refundFee(String(reg.order_id), f.key, f.payment);
+    await persist("refunds", f.key, { ok: r.ok, detail: r.detail });
+    if (!r.ok) failures.push(`refund ${f.key}: ${r.detail ?? "failed"}`);
   }
   if (failures.length > 0) {
     return `cancel command ${command.id}: Amphora cancelled, NOT finished — ${failures.join("; ")}. ` +
       `Holds kept; re-run cancel to retry only these.`;
   }
-  await providers.finish(String(reg.order_id), command.members as string[]);
+  try {
+    await providers.finish(String(reg.order_id), command.members as string[], String(command.id));
+  } catch (error: any) {
+    const refused = refusalOf(error);
+    if (refused) return refused;
+    throw error;
+  }
   return `cancelled parcel ${reg.id} (${(command.members as string[]).length} member(s))`;
 }
 
 /**
  * A human's decision on an `unknown` cancel command (they looked at
  * Amphora): `confirmed` → the follow-ups run on the next `cancel`;
- * `rejected` → nothing was cancelled, every hold is given back.
+ * `rejected` → nothing was cancelled, every hold of the command is given back.
+ * Both are fenced on `unknown`: a late sender's outcome cannot undo them.
  */
 export async function resolveCancel(
   job: SystemTarget,
@@ -745,10 +801,9 @@ export async function resolveCancel(
   if (command.state !== "unknown") return `refused: command ${input.commandId} is ${command.state}, not unknown`;
   if (!opts.write) return `would record ${input.verdict} on command ${input.commandId}`;
   const operator = { verdict: input.verdict, by: input.by, evidence: input.evidence, at: new Date().toISOString() };
-  const [reg] = rowsOf(await readQuery(sql`SELECT * FROM parcel_registrations WHERE id = ${command.registration_id}`));
   if (input.verdict === "rejected") {
-    await writeDb(job).transact(releaseStatements(reg, command, "rejected", { operator }));
-    return `command ${input.commandId} rejected: holds given back`;
+    const mine = await releaseWithTransition(job, command, "rejected", sql`state = 'unknown'`, { operator });
+    return mine ? `command ${input.commandId} rejected: holds given back` : `refused: command ${input.commandId} changed; read it again`;
   }
   const [done] = rowsOf(
     await writeDb(job).execute(sql`

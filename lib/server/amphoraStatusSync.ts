@@ -13,7 +13,7 @@ import "server-only";
 // yet, so whichever path arrives second does nothing.
 import axios from "axios";
 import { eq, sql } from "drizzle-orm";
-import { registrationLocks } from "@/lib/parcels/locks";
+import { registrationLocks, registrationMembers, withFrozenMembers } from "@/lib/parcels/locks";
 import { registrationOfAmphoraReturn } from "@/lib/server/amphoraReturnOf";
 import { writeDb } from "@/db/drizzle";
 import type { VerifiedOrderId } from "@/lib/server/identity";
@@ -111,13 +111,15 @@ export async function applyReturnStatus(
   // carrier). A return no parcel stores (pre-lifecycle) writes the order only.
   const parcel = payload.id ? await registrationOfAmphoraReturn(String(payload.id)) : null;
   const orderWrite = writeDb(id).update(orders).set(actions.persist).where(eq(orders.id, id)).getSQL();
+  const persist = actions.persist;
   if (parcel && parcel.orderId === String(id)) {
     const number = payload.carrier_number || null;
-    await writeDb(id).transact([
-      ...registrationLocks(parcel.registrationId),
+    const registrationId = parcel.registrationId;
+    await withFrozenMembers(() => registrationMembers(registrationId), (members) => writeDb(id).transact([
+      ...registrationLocks(registrationId, members),
       sql`
         UPDATE parcel_registrations r
-           SET status = ${actions.persist.returnStatus},
+           SET status = ${persist.returnStatus},
                locator = CASE WHEN r.locator IS NULL THEN ${number}::text ELSE r.locator END,
                carrier = CASE WHEN r.locator IS NULL AND ${number}::text IS NOT NULL
                               THEN ${payload.carrier || UNKNOWN_CARRIER}::text ELSE r.carrier END,
@@ -125,7 +127,7 @@ export async function applyReturnStatus(
                                   THEN ${payload.carrier_url || null}::text ELSE r.carrier_url END
          WHERE r.id = ${parcel.registrationId} AND r.order_id = ${id} AND r.amphora_return_id = ${String(payload.id)}`,
       orderWrite,
-    ]);
+    ]));
   } else {
     await writeDb(id).transact([orderWrite]);
   }

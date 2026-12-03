@@ -30,7 +30,7 @@ import { getFeeTable } from "@/db/fees";
 import { getProducts } from "@/db/queries";
 import { orders, productsOrder } from "@/db/schema";
 import type { WriteCapability } from "@/lib/server/identity";
-import { rowLocks } from "./locks";
+import { rowHolders, rowLocks, withFrozenMembers } from "./locks";
 import { standingReconciliations, submissionOfRow } from "@/lib/settlement/ledger";
 import type { Product } from "@/types";
 import {
@@ -293,11 +293,11 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
   const spent = ids.filter((po) => settled.has(po)).map(asLine);
 
   try {
-    const results = await writeDb(cap).transact([
+    const results = await withFrozenMembers(() => rowHolders(ids), (holders) => writeDb(cap).transact([
       // R3-5 (Codex F6): every submission that already holds one of the rows
       // (an existing owner this decision links), their shipments, the parcels
       // (the rows' live ones and this decision's), then the rows themselves.
-      ...rowLocks(ids, [registrationId]),
+      ...rowLocks(ids, holders, [registrationId]),
       sql`
         INSERT INTO parcel_registrations (id, order_id, origin, decision_id, amphora_return_id, locator, carrier, carrier_url, status)
         VALUES (${registrationId}, ${orderId}, 'legacy', ${decisionId}, ${payload.amphoraReturnId}, ${facts.locator},
@@ -349,7 +349,7 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
         ? sql`UPDATE return_labels SET registration_id = ${registrationId}
                WHERE id = ${payload.labelId} AND order_id = ${orderId} AND registration_id IS NULL`
         : sql`SELECT 1`,
-    ]);
+    ]));
     void results;
   } catch (error: any) {
     // A basket's guard refused (owned, reconciled or disposed meanwhile): the

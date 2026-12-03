@@ -98,19 +98,19 @@ export const cancelProviders: Omit<CancelProviders, "finish"> = {
   // The customer cancel's refund (handlers/customer/cancelReturn.ts step 3):
   // the member's own PaymentIntent, or — a lone legacy member — the order's
   // portal payment; keyed `cancel:<submission>`. `not-found` is nothing to refund.
-  refundFee: async (orderId, submissionId, payment) => {
+  refundFee: async (orderId, key, payment) => {
     if (payment.kind === "none") return { ok: true, detail: "free: nothing to refund" };
     const [order] = ((await readQuery(sql`SELECT id, email, stripe_payment_intent FROM orders WHERE id = ${orderId}`)) as any)?.rows ?? [];
     if (!order) return { ok: false, detail: `no order ${orderId}` };
     const intent = payment.kind === "intent" ? payment.paymentIntent : (order.stripe_payment_intent ?? null);
-    const out = await refundOrderPayment({ id: String(order.id), email: String(order.email ?? ""), stripePaymentIntent: intent }, submissionId);
+    const out = await refundOrderPayment({ id: String(order.id), email: String(order.email ?? ""), stripePaymentIntent: intent }, key);
     return out.refunded || out.reason === "not-found" ? { ok: true, detail: out.refunded ? "refunded" : "no payment found" } : { ok: false, detail: "Stripe refund failed" };
   },
 };
 
 /** The registration cancel's final write, its capability minted by the caller (rule 4). */
 export function registrationCancelFinisher(mint: (orderId: string) => VerifiedOrderId): CancelProviders["finish"] {
-  return async (orderId, submissionIds) => {
+  return async (orderId, submissionIds, commandId) => {
     const order = mint(orderId);
     const subs = [];
     for (const id of submissionIds) {
@@ -118,7 +118,7 @@ export function registrationCancelFinisher(mint: (orderId: string) => VerifiedOr
       if (!sub) throw new Error(`submission ${id} is not order ${orderId}'s`);
       subs.push(sub);
     }
-    await finishCancellation(order, subs);
+    await finishCancellation(order, subs, { id: commandId });
   };
 }
 

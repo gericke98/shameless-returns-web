@@ -502,7 +502,8 @@ export async function releaseCancellation(sub: VerifiedSubmission): Promise<void
   await writeDb(sub).execute(sql`
     UPDATE return_submissions SET holder = NULL, holder_since = NULL
      WHERE id = ${sub.id} AND order_id = ${sub.orderId}
-       AND holder = 'cancellation' AND ${cancellableAccepted(sql`return_submissions`)}
+       AND holder = 'cancellation' AND holder_command IS NULL
+       AND ${cancellableAccepted(sql`return_submissions`)}
   `);
 }
 
@@ -553,7 +554,15 @@ function resetOrderReturnStatements(orderId: VerifiedOrderId) {
  */
 export async function finishCancellation(
   orderId: VerifiedOrderId,
-  subs: readonly VerifiedSubmission[]
+  subs: readonly VerifiedSubmission[],
+  /**
+   * F4-4a (Codex verify New 1+2): the registration command whose holds these
+   * are. Its `confirmed → finished` transition is written FIRST in this same
+   * transaction and must match (else nothing is written: a finished command
+   * never finishes twice), and only holds that command owns are finished.
+   * Absent: the customer's own cancel, which finishes only its own holds.
+   */
+  command: { id: string } | null = null
 ): Promise<void> {
   const foreign = subs.find((s) => s.orderId !== orderId);
   if (foreign) throw new Error(`finishCancellation: submission ${foreign.id} is not order ${orderId}'s`);
@@ -566,11 +575,22 @@ export async function finishCancellation(
          WHERE r.id IN (SELECT sh.registration_id FROM return_shipments sh WHERE sh.submission_id IN ${ids})
            AND r.order_id = ${orderId}
          ORDER BY r.id FOR UPDATE`,
+    ...(command
+      ? [
+          sql`
+            WITH f AS (
+              UPDATE registration_commands SET state = 'finished', outcome_at = now()
+               WHERE id = ${command.id} AND state = 'confirmed'
+              RETURNING id)
+            SELECT assert_true(EXISTS (SELECT 1 FROM f), ${`cancel-command-not-confirmed:${command.id}`})`,
+        ]
+      : []),
     sql`
       UPDATE return_submissions SET state = 'cancelled'
        WHERE id IN ${ids}
          AND order_id = ${orderId}
-         AND holder = 'cancellation' AND ${cancellableAccepted(sql`return_submissions`)}`,
+         AND holder = 'cancellation' AND holder_command IS NOT DISTINCT FROM ${command?.id ?? null}::uuid
+         AND ${cancellableAccepted(sql`return_submissions`)}`,
     // Codex F5: the physical parcel goes with them — each cancelled
     // submission's shipment, and every parcel left with no live shipment
     // (a shared parcel never gets here: claimForCancellation refuses it). The

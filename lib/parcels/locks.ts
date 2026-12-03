@@ -7,20 +7,70 @@ import "server-only";
 // its parcel) is lib/lifecycle/effects.ts `lifecycleLockPrefix`; a
 // cancellation's is lib/server/submissionScope.ts `claimForCancellation`.
 import { sql, type SQL } from "drizzle-orm";
+import { readQuery } from "@/db/drizzle";
+
+/** The message of the assertion a lock set raises when its frozen membership grew. */
+export const MEMBERSHIP_CHANGED = "membership-changed";
+
+/** Was this a lock set refusing because a member joined after the set was frozen? */
+export function isMembershipChanged(error: any): boolean {
+  const pg = error?.cause?.code ? error.cause : error;
+  return pg?.code === "RG001" && String(pg?.message ?? "").includes(MEMBERSHIP_CHANGED);
+}
 
 /**
- * An observer or operator acting on one registration: its live member
- * submissions ORDER BY id, their shipments ORDER BY id, then the registration.
+ * Codex verify New 3: a lock set names its members ONCE. Re-reading them in
+ * each lock statement let a member that joined in between be locked at the
+ * shipment step before its submission (an R3-5 inversion). So the members are
+ * read first (`read`), every lock statement takes exactly that list, and the
+ * set ends with an assertion — under the registration lock, which a joining
+ * member's shipment needs (its FK takes KEY SHARE on the parcel) — that no
+ * member outside the list exists. A member that joined meanwhile refuses the
+ * transaction with MEMBERSHIP_CHANGED, and `run` is tried again with the
+ * new set (at most `attempts` times; then the refusal stands).
  */
-export function registrationLocks(registrationId: string): SQL[] {
+export async function withFrozenMembers<T>(
+  read: () => Promise<string[]>,
+  run: (members: string[]) => Promise<T>,
+  attempts = 3
+): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    const members = await read();
+    try {
+      return await run(members);
+    } catch (error) {
+      if (!isMembershipChanged(error) || attempt >= attempts) throw error;
+    }
+  }
+}
+
+const uuidList = (ids: readonly string[]) => sql`${`{${ids.join(",")}}`}::uuid[]`;
+
+/** Every submission with a shipment in this registration, ORDER BY id. */
+export async function registrationMembers(registrationId: string): Promise<string[]> {
+  const result: any = await readQuery(sql`
+    SELECT DISTINCT sh.submission_id FROM return_shipments sh
+     WHERE sh.registration_id = ${registrationId} ORDER BY sh.submission_id`);
+  return (result?.rows ?? result ?? []).map((r: any) => String(r.submission_id));
+}
+
+/**
+ * An observer or operator acting on one registration: its FROZEN member
+ * submissions ORDER BY id, their shipments in it ORDER BY id, the
+ * registration, then the membership assertion (`withFrozenMembers`).
+ */
+export function registrationLocks(registrationId: string, members: readonly string[]): SQL[] {
+  const list = uuidList(members);
   return [
-    sql`SELECT s.id FROM return_submissions s
-         WHERE s.id IN (SELECT sh.submission_id FROM return_shipments sh WHERE sh.registration_id = ${registrationId})
-         ORDER BY s.id FOR UPDATE`,
+    sql`SELECT s.id FROM return_submissions s WHERE s.id = ANY (${list}) ORDER BY s.id FOR UPDATE`,
     sql`SELECT sh.id FROM return_shipments sh
-         WHERE sh.registration_id = ${registrationId}
+         WHERE sh.registration_id = ${registrationId} AND sh.submission_id = ANY (${list})
          ORDER BY sh.id FOR UPDATE`,
     sql`SELECT r.id FROM parcel_registrations r WHERE r.id = ${registrationId} FOR UPDATE`,
+    sql`SELECT assert_true(NOT EXISTS (SELECT 1 FROM return_shipments sh
+                                        WHERE sh.registration_id = ${registrationId}
+                                          AND NOT (sh.submission_id = ANY (${list}))),
+                           ${MEMBERSHIP_CHANGED})`,
   ];
 }
 
@@ -42,27 +92,45 @@ export function admissionLocks(submissionId: string, pos: readonly number[]): SQ
   ];
 }
 
+/** Every submission that ever held one of these rows, ORDER BY id. */
+export async function rowHolders(pos: number | readonly number[]): Promise<string[]> {
+  const list = (Array.isArray(pos) ? pos : [pos]) as number[];
+  const result: any = await readQuery(sql`
+    SELECT DISTINCT sl.submission_id FROM submission_lines sl
+     WHERE sl.productsorder_id = ANY (${`{${list.map((p) => Number(p)).join(",")}}`}::int[])
+     ORDER BY sl.submission_id`);
+  return (result?.rows ?? result ?? []).map((r: any) => String(r.submission_id));
+}
+
 /**
  * A writer that starts from productsorder ROWS (a disposition, the legacy
- * writer): every submission that ever held one of them ORDER BY id, their
- * shipments ORDER BY id, the rows' live parcels (and `extraRegistrations`,
- * e.g. the one a decision creates) ORDER BY id, then the rows themselves —
- * the ops level, last.
+ * writer): the FROZEN holders (`rowHolders`) ORDER BY id, their shipments
+ * ORDER BY id, the rows' live parcels (and `extraRegistrations`, e.g. the one
+ * a decision creates) ORDER BY id, then the rows themselves — the ops level,
+ * last — and the assertion that no holder joined outside the frozen list.
  */
-export function rowLocks(pos: number | readonly number[], extraRegistrations: readonly string[] = []): SQL[] {
+export function rowLocks(
+  pos: number | readonly number[],
+  holders: readonly string[],
+  extraRegistrations: readonly string[] = []
+): SQL[] {
   const list = (Array.isArray(pos) ? pos : [pos]) as number[];
   const ids = sql`${`{${list.map((p) => Number(p)).join(",")}}`}::int[]`;
-  const extra = sql`${`{${extraRegistrations.join(",")}}`}::uuid[]`;
-  const holders = sql`(SELECT sl.submission_id FROM submission_lines sl WHERE sl.productsorder_id = ANY (${ids}))`;
+  const extra = uuidList(extraRegistrations);
+  const held = uuidList(holders);
   return [
-    sql`SELECT s.id FROM return_submissions s WHERE s.id IN ${holders} ORDER BY s.id FOR UPDATE`,
-    sql`SELECT sh.id FROM return_shipments sh WHERE sh.submission_id IN ${holders} ORDER BY sh.id FOR UPDATE`,
+    sql`SELECT s.id FROM return_submissions s WHERE s.id = ANY (${held}) ORDER BY s.id FOR UPDATE`,
+    sql`SELECT sh.id FROM return_shipments sh WHERE sh.submission_id = ANY (${held}) ORDER BY sh.id FOR UPDATE`,
     sql`SELECT r.id FROM parcel_registrations r
          WHERE r.id IN (SELECT l.registration_id FROM parcel_lines l
                          WHERE l.productsorder_id = ANY (${ids}) AND l.registration_state = 'live')
-            OR r.id IN (SELECT sh.registration_id FROM return_shipments sh WHERE sh.submission_id IN ${holders})
+            OR r.id IN (SELECT sh.registration_id FROM return_shipments sh WHERE sh.submission_id = ANY (${held}))
             OR r.id = ANY (${extra})
          ORDER BY r.id FOR UPDATE`,
     sql`SELECT p.id FROM productsorder p WHERE p.id = ANY (${ids}) ORDER BY p.id FOR UPDATE`,
+    sql`SELECT assert_true(NOT EXISTS (SELECT 1 FROM submission_lines sl
+                                        WHERE sl.productsorder_id = ANY (${ids})
+                                          AND NOT (sl.submission_id = ANY (${held}))),
+                           ${MEMBERSHIP_CHANGED})`,
   ];
 }

@@ -187,8 +187,8 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
       amphoraCancel: async () => ({ kind: "confirmed" as const }),
       shopifyCancel: async () => ({ ok: true }),
       refundFee: async () => ({ ok: true }),
-      finish: async (orderId: string, ids: string[]) =>
-        (await import("@/lib/parcels/providers")).registrationCancelFinisher((id) => vid(id))(orderId, ids),
+      finish: async (orderId: string, ids: string[], commandId: string) =>
+        (await import("@/lib/parcels/providers")).registrationCancelFinisher((id) => vid(id))(orderId, ids, commandId),
     };
     const p = ops.cancelRegistration(sys, { registrationId: reg, by: "santi" }, providers, { write: true });
     await wait(300);
@@ -203,6 +203,57 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
     expect([...members].sort()).toEqual([a.id, c.id].sort());
     // No member left accepted on a cancelled shipment.
     expect((await pg16.pool.query(`SELECT state FROM return_submissions WHERE id = $1`, [c.id])).rows).toEqual([{ state: "cancelled" }]);
+  });
+
+  it("verify New 3: a member that joins mid-way is locked in R3-5 order — its submission before its shipment and the parcel, never after", async () => {
+    const ops = await import("@/lib/parcels/ops");
+    await pg16.reset();
+    const a = await seedSubmission(pg16.pool as any, { lines: [line(1)] });
+    const c = await seedSubmission(pg16.pool as any, { lines: [line(2)], parcel: false });
+    const reg = a.registrationId!;
+    // Connection 1 holds A: the cancel freezes {A} and waits on it.
+    const one = await pg16.pool.connect();
+    await one.query("BEGIN");
+    await one.query(`SELECT 1 FROM return_submissions WHERE id = $1 FOR UPDATE`, [a.id]);
+    const providers = {
+      amphoraCancel: async () => ({ kind: "confirmed" as const }),
+      shopifyCancel: async () => ({ ok: true }),
+      refundFee: async () => ({ ok: true }),
+      finish: async (orderId: string, ids: string[], commandId: string) =>
+        (await import("@/lib/parcels/providers")).registrationCancelFinisher((id) => vid(id))(orderId, ids, commandId),
+    };
+    let settled = false;
+    const p = ops.cancelRegistration(sys, { registrationId: reg, by: "santi" }, providers, { write: true }).finally(() => (settled = true));
+    await wait(300);
+    // C joins the parcel, and connection 2 holds C's submission before connection 1 lets go.
+    await one.query(`INSERT INTO registration_links (registration_id, order_id, submission_id, shopify_return_id, decided_by)
+                     VALUES ($1, '100', $2, 'gid://shopify/Return/1', 'lifecycle')`, [reg, c.id]);
+    const [{ id: cShipment }] = (
+      await one.query(`INSERT INTO return_shipments (submission_id, order_id, method, registration_id) VALUES ($1, '100', 'AMPHORA', $2) RETURNING id`, [c.id, reg])
+    ).rows;
+    // Connection 2 queues on C (behind connection 1's key-share from the
+    // insert) BEFORE connection 1 commits, so it is granted C ahead of the
+    // cancel's retry.
+    const two = await pg16.pool.connect();
+    await two.query("BEGIN");
+    const twoHolds = two.query(`SELECT 1 FROM return_submissions WHERE id = $1 FOR UPDATE`, [c.id]);
+    await wait(100);
+    await one.query("COMMIT");
+    one.release();
+    await twoHolds;
+    await wait(400);
+    // The cancel now waits on C's SUBMISSION, holding neither C's shipment nor the parcel.
+    expect(settled).toBe(false);
+    const taken: string[] = [];
+    for (const [t, i] of [["return_shipments", cShipment], ["parcel_registrations", reg]] as Array<[string, string]>) {
+      if (!(await free(t, i))) taken.push(t);
+    }
+    await two.query("COMMIT");
+    two.release();
+    expect(await p).toMatch(/^cancelled parcel/);
+    expect(taken).toEqual([]);
+    const [{ members }] = (await pg16.pool.query(`SELECT members FROM registration_commands`)).rows;
+    expect([...members].sort()).toEqual([a.id, c.id].sort());
   });
 
   it("observer vs admission vs a terminal effect write, concurrently, both orders: all finish, no deadlock", async () => {

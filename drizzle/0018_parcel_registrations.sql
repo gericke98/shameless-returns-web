@@ -431,7 +431,7 @@ CREATE TABLE IF NOT EXISTS "registration_commands" (
   "kind" text NOT NULL CHECK ("kind" IN ('amphora_cancel')),
   "members" uuid[] NOT NULL,
   "state" text NOT NULL DEFAULT 'undispatched'
-    CHECK ("state" IN ('undispatched', 'dispatched', 'confirmed', 'rejected', 'unknown', 'resolved', 'refused')),
+    CHECK ("state" IN ('undispatched', 'dispatched', 'confirmed', 'rejected', 'unknown', 'resolved', 'refused', 'finished')),
   "claim_token" uuid,
   "dispatched_at" timestamp with time zone,
   "outcome" jsonb,
@@ -446,7 +446,18 @@ CREATE TABLE IF NOT EXISTS "registration_commands" (
     CHECK ("state" IN ('undispatched', 'dispatched') OR "outcome_at" IS NOT NULL)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS "registration_commands_one_open"
-  ON "registration_commands" ("registration_id", "kind") WHERE "state" NOT IN ('rejected', 'refused', 'resolved');
+  ON "registration_commands" ("registration_id", "kind") WHERE "state" NOT IN ('rejected', 'refused', 'resolved', 'finished');
+
+-- Codex verify New 1: a cancellation hold taken by a registration command is
+-- OWNED by that command — released or finished only by its own fenced
+-- transition, never by another cancellation sharing the word 'cancellation'.
+ALTER TABLE "return_submissions" ADD COLUMN IF NOT EXISTS "holder_command" uuid;
+ALTER TABLE "return_submissions" DROP CONSTRAINT IF EXISTS "return_submissions_holder_command_fk";
+ALTER TABLE "return_submissions" ADD CONSTRAINT "return_submissions_holder_command_fk"
+  FOREIGN KEY ("holder_command") REFERENCES "registration_commands" ("id");
+ALTER TABLE "return_submissions" DROP CONSTRAINT IF EXISTS "return_submissions_holder_command_check";
+ALTER TABLE "return_submissions" ADD CONSTRAINT "return_submissions_holder_command_check"
+  CHECK ("holder_command" IS NULL OR "holder" = 'cancellation');
 
 -- ── backfill: one registration per existing (lifecycle) shipment ──────────
 DO $$

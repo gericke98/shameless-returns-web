@@ -351,6 +351,8 @@ export const returnSubmissions = pgTable("return_submissions", {
   // S2 (drizzle/0007): who owns the submission's external effects — the
   // settlement ledger or a customer cancellation. Taken by conditional UPDATE.
   holder: text("holder"),
+  /** F4-4a: the registration command that owns a 'cancellation' hold (null: the customer's own cancel). */
+  holderCommand: uuid("holder_command"),
   holderSince: timestamp("holder_since", { withTimezone: true }),
   // 'legacy': recorded at admission from rows confirmed before S1 (D1).
   provenance: text("provenance").notNull().default("agreed"),

@@ -21,7 +21,7 @@ import { readQuery, writeDb } from "@/db/drizzle";
 import { getAmphoraReturnsByIds, type AmphoraReturn } from "@/lib/server/amphora";
 import type { SystemTarget, WriteCapability } from "@/lib/server/identity";
 import { WAREHOUSE_STATUSES, parseAmphoraStamp } from "@/lib/autoApproveGate";
-import { registrationLocks } from "./locks";
+import { registrationLocks, registrationMembers, withFrozenMembers } from "./locks";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -175,8 +175,8 @@ export async function recordReceivedCount(
   const observation = observeCount(ret);
   const items = observation.kind === "counted" ? JSON.stringify(observation.items) : null;
   const status = String(ret.internal_status ?? "").trim().toUpperCase() || null;
-  const results = await writeDb(cap as any).transact([
-    ...registrationLocks(registrationId),
+  const results = await withFrozenMembers(() => registrationMembers(registrationId), (members) => writeDb(cap as any).transact([
+    ...registrationLocks(registrationId, members),
     sql`
       UPDATE parcel_registrations
          SET status = ${status},
@@ -184,7 +184,7 @@ export async function recordReceivedCount(
              received_observed_at = CASE WHEN ${items}::jsonb IS NULL THEN received_observed_at ELSE now() END
        WHERE id = ${registrationId} AND amphora_return_id = ${String(ret.id)}
       RETURNING id`,
-  ]);
+  ]));
   return { ...observation, recorded: (results[results.length - 1] ?? []).length === 1 };
 }
 

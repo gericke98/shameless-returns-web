@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
-import { seedSubmission } from "./support/settlementSeed";
+import { planFor, seedSubmission } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import { sys, vid } from "./support/verified";
 
@@ -55,8 +55,8 @@ const providers = {
     return { ok: cancels.refundOk };
   },
   // The production finisher, its capability minted as the script mints it.
-  finish: async (orderId: string, ids: string[]) =>
-    (await import("@/lib/parcels/providers")).registrationCancelFinisher((id) => vid(id))(orderId, ids),
+  finish: async (orderId: string, ids: string[], commandId: string) =>
+    (await import("@/lib/parcels/providers")).registrationCancelFinisher((id) => vid(id))(orderId, ids, commandId),
 };
 
 beforeAll(async () => {
@@ -75,12 +75,12 @@ describe("registration-ops cancel (R3-9)", () => {
     expect(cancels.amphora).toEqual([`RET ${reg}`]);
     // Codex F4: both members are on ONE Shopify return — it is cancelled once.
     expect(cancels.shopify).toEqual(["gid://shopify/Return/1"]);
-    expect(cancels.refunds.sort()).toEqual([`${a.id}:none`, `${b.id}:none`].sort());
+    expect(cancels.refunds).toEqual([]); // both members were free: nothing to refund
     expect(await q(`SELECT state FROM return_submissions WHERE id IN ($1, $2)`, [a.id, b.id])).toEqual([{ state: "cancelled" }, { state: "cancelled" }]);
     expect(await q(`SELECT state FROM parcel_registrations WHERE id = $1`, [reg])).toEqual([{ state: "cancelled" }]);
     // The cascade frees the rows: no live parcel line remains.
     expect(await q(`SELECT count(*)::int AS n FROM parcel_lines WHERE registration_state = 'live'`)).toEqual([{ n: 0 }]);
-    expect(await q(`SELECT state FROM registration_commands`)).toEqual([{ state: "confirmed" }]);
+    expect(await q(`SELECT state FROM registration_commands`)).toEqual([{ state: "finished" }]);
   });
 
   it("Amphora refuses: nothing cancelled, every hold given back", async () => {
@@ -129,12 +129,12 @@ describe("registration-ops cancel (R3-9)", () => {
       { state: "accepted", holder: "cancellation" },
     ]);
     // The fee is refunded like the customer's cancel: A paid, B was free.
-    expect(cancels.refunds.sort()).toEqual([`${a.id}:intent`, `${b.id}:none`].sort());
+    expect(cancels.refunds).toEqual([`${a.id}:intent`]); // A paid; B was free
     cancels.shopifyOk = true;
     expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/^cancelled parcel/);
     expect(cancels.amphora).toHaveLength(1);
     expect(cancels.shopify).toEqual(["gid://shopify/Return/1", "gid://shopify/Return/1"]);
-    expect(cancels.refunds).toHaveLength(2); // the refunds that landed are not repeated
+    expect(cancels.refunds).toHaveLength(1); // the refund that landed is not repeated
     expect(await q(`SELECT state FROM parcel_registrations WHERE id = $1`, [reg])).toEqual([{ state: "cancelled" }]);
   });
 
@@ -148,6 +148,83 @@ describe("registration-ops cancel (R3-9)", () => {
     expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/unknown/);
     expect(await q(`SELECT state FROM registration_commands`)).toEqual([{ state: "unknown" }]);
     expect(cancels.amphora).toHaveLength(1);
+  });
+});
+
+describe("registration-ops cancel — Codex verification round", () => {
+  it("F4: a parcel of TWO legacy submissions is cancelled whole; the order's one portal payment is refunded once, for the parcel", async () => {
+    const { a, b, reg } = await sharedParcel();
+    await q(`UPDATE return_submissions SET provenance = 'legacy' WHERE id IN ($1, $2)`, [a.id, b.id]);
+    const o = await ops();
+    expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/^cancelled parcel/);
+    const [{ id }] = await q(`SELECT id FROM registration_commands`);
+    expect(cancels.refunds).toEqual([`parcel-${id}:order-payment`]);
+    expect(await q(`SELECT state FROM return_submissions WHERE id IN ($1, $2)`, [a.id, b.id])).toEqual([{ state: "cancelled" }, { state: "cancelled" }]);
+  });
+
+  it("F4: a legacy submission of the order OUTSIDE the parcel shares its payment — refused before anything is sent, holds back", async () => {
+    const { a, b, reg } = await sharedParcel();
+    const other = await seedSubmission(env.pg, { lines: [line(3)], parcel: false });
+    await q(`UPDATE return_submissions SET provenance = 'legacy' WHERE id IN ($1, $2, $3)`, [a.id, b.id, other.id]);
+    const o = await ops();
+    expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/shares the portal payment/);
+    expect(cancels.amphora).toEqual([]);
+    expect(await q(`SELECT count(*)::int AS n FROM return_submissions WHERE holder IS NOT NULL`)).toEqual([{ n: 0 }]);
+  });
+
+  it("New 1: a late rejection after an operator confirmed the unknown releases NOTHING — the holds stay, admission stays refused", async () => {
+    const { a, b, reg } = await sharedParcel();
+    const o = await ops();
+    let answer!: (v: any) => void;
+    const late = { ...providers, amphoraCancel: () => new Promise<any>((r) => (answer = r)) };
+    const first = o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, late, W);
+    await new Promise((r) => setTimeout(r, 50));
+    // The fence passes; a re-run marks it unknown; an operator confirms.
+    await q(`UPDATE registration_commands SET dispatched_at = now() - interval '2 hours'`);
+    expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/unknown/);
+    const [{ id }] = await q(`SELECT id FROM registration_commands`);
+    await o.resolveCancel(sys as any, { commandId: id, verdict: "confirmed", by: "santi", evidence: "Amphora shows CANCELLED" }, W);
+    // The original sender's answer arrives at last: rejected.
+    answer({ kind: "rejected", detail: "HTTP 422" });
+    expect(await first).toMatch(/changed while its outcome was written/);
+    expect(await q(`SELECT state FROM registration_commands`)).toEqual([{ state: "confirmed" }]);
+    expect(await q(`SELECT holder, holder_command FROM return_submissions WHERE id IN ($1, $2)`, [a.id, b.id])).toEqual([
+      { holder: "cancellation", holder_command: id },
+      { holder: "cancellation", holder_command: id },
+    ]);
+    // Settlement cannot take a submission the command still holds (the
+    // goods are counted, so only the hold stands in the way).
+    await q(`UPDATE parcel_registrations SET status = 'RECEIVED', received_items = '{"SKU-1":2}', received_observed_at = now() WHERE id = $1`, [reg]);
+    const { insertAdmission } = await import("@/lib/settlement/ledger");
+    const plan = planFor(a);
+    expect(await insertAdmission(sys as any, { submissionId: a.id, rows: [1], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment }))
+      .toMatchObject({ admitted: false });
+  });
+
+  it("New 1: a member the customer's own cancel already holds refuses the parcel command — Amphora is never called", async () => {
+    const { a, reg } = await sharedParcel();
+    await q(`UPDATE return_submissions SET holder = 'cancellation', holder_since = now() WHERE id = $1`, [a.id]);
+    const o = await ops();
+    expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/^refused: cancel-refused/);
+    expect(cancels.amphora).toEqual([]);
+    // The customer's hold is untouched.
+    expect(await q(`SELECT holder, holder_command FROM return_submissions WHERE id = $1`, [a.id])).toEqual([{ holder: "cancellation", holder_command: null }]);
+  });
+
+  it("New 2: a finished command is never finished again — a later return on the order keeps its state", async () => {
+    const { reg } = await sharedParcel();
+    const o = await ops();
+    expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/^cancelled parcel/);
+    const [cmd] = await q(`SELECT id, members FROM registration_commands`);
+    expect(cmd).toBeTruthy();
+    // The customer starts a new return on the order.
+    await q(`UPDATE productsorder SET confirmed = true, action = 'DEVOLUCIÓN' WHERE id = 1`);
+    await q(`UPDATE orders SET return_method = 'AMPHORA', locator = 'NEW1' WHERE id = '100'`);
+    // A re-run of the old command, and a direct second finish, change nothing.
+    expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/^refused/);
+    await expect(providers.finish("100", [...cmd.members], cmd.id)).rejects.toThrow(/cancel-command-not-confirmed/);
+    expect(await q(`SELECT confirmed, action FROM productsorder WHERE id = 1`)).toEqual([{ confirmed: true, action: "DEVOLUCIÓN" }]);
+    expect(await q(`SELECT return_method, locator FROM orders WHERE id = '100'`)).toEqual([{ return_method: "AMPHORA", locator: "NEW1" }]);
   });
 });
 

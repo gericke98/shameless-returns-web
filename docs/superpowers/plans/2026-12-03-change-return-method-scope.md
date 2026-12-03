@@ -12,3 +12,10 @@ Case map:
   effect keys); collecting the difference (no second-payment path; refundPayment is full-only); pickup date (3 days'
   notice, human, ticket only).
 Open for Santi: scope, fee-difference collection, pickup date.
+
+## Santi's decisions (2026-12-03, AskUserQuestion)
+- S1 Scope: SELF → AMPHORA collection only. Collection ↔ drop-off stays an Amphora ticket handled by the agent.
+- S2 Fee rise: deduct from what we owe (refund / store credit); if that does not cover it (e.g. exchanges), a payment
+  link, and the collection is booked only after payment.
+- S3 Pickup date: the caller (gateway) passes a date ≥ 3 days out agreed with the customer; our operation books the
+  collection and sends the date to Amphora on the ticket, and reports when Amphora confirms.

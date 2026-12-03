@@ -60,8 +60,23 @@ async function acceptedPaid() {
   return sub;
 }
 
+/**
+ * drizzle/0025: `method_change_id` is an FK. The relation tests below need a
+ * change row to name, not the change machinery (tests/methodChange*.test.ts
+ * cover that), so a minimal valid row: refused, no target.
+ */
+async function changeRow(submissionId: string) {
+  await q(
+    `INSERT INTO method_changes (id, submission_id, order_id, from_method, to_method, request, requested_by, requested_date, state, refusal)
+     VALUES ($1, $2, $3, 'SELF', 'AMPHORA', '{}'::jsonb, 'test', current_date + 7, 'refused', 'not-self')
+     ON CONFLICT (id) DO NOTHING`,
+    [CHANGE, submissionId, ORDER]
+  );
+}
+
 /** TEST-ONLY top-up: B2's payment application writes exactly this (order_payments + the method_change row). */
 async function topUp(submissionId: string, intent = "pi_topup") {
+  await changeRow(submissionId);
   const [{ id }] = await q(
     `INSERT INTO order_payments (order_id, stripe_payment_intent, provenance, evidence)
      VALUES ($1, $2, 'portal_checkout', '{"source":"test top-up"}'::jsonb) RETURNING id`,
@@ -106,6 +121,7 @@ describe("drizzle/0023: the backfill", () => {
     const [{ id: other }] = await q(`INSERT INTO order_payments (order_id, stripe_payment_intent, provenance) VALUES ($1, 'pi_x', 'portal_checkout') RETURNING id`, [ORDER]);
     await expect(q(`INSERT INTO submission_payments (submission_id, payment_id, order_id, role) VALUES ($1, $2, $3, 'original')`, [sub.id, other, ORDER])).rejects.toThrow(/submission_payments_one_original/);
     await expect(q(`INSERT INTO submission_payments (submission_id, payment_id, order_id, role) VALUES ($1, $2, $3, 'method_change')`, [sub.id, other, ORDER])).rejects.toThrow(/submission_payments_change_check/);
+    await changeRow(sub.id);
     await q(`INSERT INTO orders (id, order_number) VALUES ('999', '#999')`);
     const [{ id: foreign }] = await q(`INSERT INTO order_payments (order_id, stripe_payment_intent, provenance) VALUES ('999', 'pi_f', 'portal_checkout') RETURNING id`);
     await expect(q(`INSERT INTO submission_payments (submission_id, payment_id, order_id, role, method_change_id) VALUES ($1, $2, $3, 'method_change', $4)`, [sub.id, foreign, ORDER, CHANGE])).rejects.toThrow(/submission_payments_payment_fk/);

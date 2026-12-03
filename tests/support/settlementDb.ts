@@ -49,7 +49,16 @@ export const MIGRATIONS = [
   "drizzle/0022_self_woken_attempt.sql",
   "drizzle/0023_submission_payments.sql",
   "drizzle/0024_payment_refunds.sql",
+  "drizzle/0025_method_changes.sql",
 ];
+
+/** drizzle/0025's rows, emptied before the shipments, payments and submissions they reference. */
+export const METHOD_CHANGES_RESET_HEAD = `
+  UPDATE return_submissions SET holder = NULL, holder_since = NULL, holder_method_change = NULL
+   WHERE holder_method_change IS NOT NULL;
+  DELETE FROM lifecycle_wakes; DELETE FROM method_change_confirmations;`;
+export const METHOD_CHANGES_RESET_TAIL = `
+  DELETE FROM submission_payments WHERE method_change_id IS NOT NULL; DELETE FROM method_changes;`;
 
 /**
  * F4-4a's tables, emptied before the F4-1 ones they reference. TRUNCATE, not
@@ -100,6 +109,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
   const withSelfWoken = migrations.includes("drizzle/0022_self_woken_attempt.sql");
   const withSubmissionPayments = migrations.includes("drizzle/0023_submission_payments.sql");
   const withPaymentRefunds = migrations.includes("drizzle/0024_payment_refunds.sql");
+  const withMethodChanges = migrations.includes("drizzle/0025_method_changes.sql");
   const pg = new PGlite();
   const ready = (async () => {
     await pg.exec(createTableFromSchema(schema.orders));
@@ -121,9 +131,11 @@ export function settlementDatabase(opts: { through?: string } = {}) {
       DELETE FROM reconciliation_effect_decisions; DELETE FROM legacy_replacement_orders;
       DELETE FROM legacy_replacement_census; DELETE FROM replacement_funding_decisions; DELETE FROM reconciliation_voids;
       DELETE FROM hold_draft_releases; DELETE FROM settlement_holds; DELETE FROM replacement_lines; DELETE FROM settlement_operations;
+      ${withMethodChanges ? METHOD_CHANGES_RESET_HEAD : ""}
       ${withParcels ? PARCEL_TABLES_RESET : ""}
       ${withSelfWoken ? "UPDATE return_submissions SET self_woken_attempt_id = NULL WHERE self_woken_attempt_id IS NOT NULL;" : ""}
       DELETE FROM tracking_attempts; DELETE FROM shipment_effects; DELETE FROM return_labels;
+      ${withMethodChanges ? METHOD_CHANGES_RESET_TAIL : ""}
       DELETE FROM return_shipments; ${withParcels ? PARCEL_LINKS_RESET : ""} DELETE FROM submission_lines;
       ${withSubmissionPayments ? "DELETE FROM submission_payments;" : ""} DELETE FROM return_submissions;
       ${withPaymentRefunds ? "DELETE FROM payment_refunds;" : ""} ${withPayments ? "DELETE FROM order_payments;" : ""} DELETE FROM ops_alerts; DELETE FROM productsorder; DELETE FROM orders;`);

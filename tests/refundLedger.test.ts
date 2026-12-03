@@ -78,7 +78,8 @@ describe("drizzle/0024: the ledger's own invariants", () => {
 
 describe("drizzle/0024: applied by hand, after 0023", () => {
   it("is in the chain right after 0023, and applying it again is harmless", async () => {
-    expect(MIGRATIONS.slice(-2)).toEqual(["drizzle/0023_submission_payments.sql", "drizzle/0024_payment_refunds.sql"]);
+    const at = MIGRATIONS.indexOf("drizzle/0024_payment_refunds.sql");
+    expect(MIGRATIONS.slice(at - 1, at + 1)).toEqual(["drizzle/0023_submission_payments.sql", "drizzle/0024_payment_refunds.sql"]);
     const { paymentId } = await paid();
     await request(paymentId);
     await env.pg.exec(readFileSync("drizzle/0024_payment_refunds.sql", "utf8"));

@@ -274,6 +274,30 @@ describe("drizzle/0018 backfill from existing lifecycle shipments", () => {
     expect(cols.map((c) => c.column_name)).not.toContain("locator");
   });
 
+  it("Codex F15: a migrated line whose units were already spent (admitted or settled) gets its historical reservation", async () => {
+    const pg = await database(false);
+    const q = async (s: string, p: any[] = []) => (await pg.query<any>(s, p)).rows;
+    const s = seed(q);
+    await s.submission(SUB_A, "100");
+    await q(`UPDATE return_submissions SET shopify_return_id = 'gid://shopify/Return/9' WHERE id = $1`, [SUB_A]);
+    for (const po of [1, 2, 3]) {
+      await s.row(po, "100");
+      await s.line(SUB_A, po);
+    }
+    // Row 1 settled, row 2 admitted (operation in flight), row 3 never admitted.
+    await q(`UPDATE submission_lines SET settled_at = now() WHERE productsorder_id = 1`);
+    await q(`INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request)
+             VALUES (gen_random_uuid(), $1, 'process_refund', 'money:a:2', '{2}', '{}')`, [SUB_A]);
+    await q(`INSERT INTO return_shipments (id, submission_id, order_id, method, amphora_return_id, amphora_external_id, status)
+             VALUES ('44444444-4444-4444-8444-444444444444', $1::uuid, '100', 'AMPHORA', 'RET 7', $1::text, 'RECEIVED')`, [SUB_A]);
+    await q(`INSERT INTO shipment_effects (shipment_id, kind, seq) VALUES ('44444444-4444-4444-8444-444444444444', 'shopify_return', 1)`);
+    await pg.exec(readFileSync(F44, "utf8"));
+    expect(await q(`SELECT productsorder_id, units, source FROM receipt_reservations ORDER BY productsorder_id`)).toEqual([
+      { productsorder_id: 1, units: 1, source: "historical" },
+      { productsorder_id: 2, units: 1, source: "historical" },
+    ]);
+  });
+
   it("refuses a database holding pre-lifecycle shipments (G1 runs after 0018)", async () => {
     const pg = await database(false);
     const q = async (s: string, p: any[] = []) => (await pg.query<any>(s, p)).rows;

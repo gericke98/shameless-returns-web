@@ -181,6 +181,19 @@ describe("receipt sweep — one parcel, read by its own id", () => {
   });
 });
 
+describe("receipt sweep — history before parcels (Codex F14)", () => {
+  it("an unbound RESOLVED case for the same record and SKU does not block the parcel's new case", async () => {
+    // A pre-parcel case, resolved, kept unbound with its Amphora record id.
+    await q(`INSERT INTO receipt_shortfalls (amphora_return_id, order_id, sku, declared_qty, received_qty, resolved_at, resolved_by)
+             VALUES ($1, '100', 'SKU-1', 1, 0, now() - interval '30 days', 'history')`, [`RET ${reg}`]);
+    await sweep();
+    const rows = await cases();
+    expect(rows).toHaveLength(2);
+    expect(rows.filter((r: any) => r.registration_id === reg && r.resolved_at === null)).toHaveLength(1);
+    expect(rows.filter((r: any) => r.registration_id === null)[0].resolved_at).not.toBeNull();
+  });
+});
+
 describe("receipt sweep — what is not a count is an investigation, never a case", () => {
   it("an unfinished count: not_counted, clocked from blocked_since, alerted at 14 days and escalated at 21", async () => {
     world.byId = [record({ "SKU-1": "0", "SKU-2": "0" }, { time_processed: null })];

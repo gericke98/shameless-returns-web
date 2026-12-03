@@ -1,4 +1,4 @@
-import { relations } from "drizzle-orm";
+import { relations, sql } from "drizzle-orm";
 import {
   integer,
   text,
@@ -12,6 +12,7 @@ import {
   uuid,
   jsonb,
   unique,
+  uniqueIndex,
 } from "drizzle-orm/pg-core";
 
 // Creo una tabla que contenga las orders que han sido editadas
@@ -313,8 +314,11 @@ export const receiptShortfalls = pgTable(
     resolvedBy: text("resolved_by"),
     resolutionEvidence: jsonb("resolution_evidence"),
   },
+  // F4-4a (Codex F14): a case is keyed by its PARCEL and SKU; the pre-parcel
+  // (Amphora record, SKU) key now holds only for unbound, resolved history.
   (table) => [
-    unique("receipt_shortfalls_return_sku_key").on(table.amphoraReturnId, table.sku),
+    uniqueIndex("receipt_shortfalls_registration_sku_uq").on(table.registrationId, table.sku).where(sql`registration_id IS NOT NULL`),
+    uniqueIndex("receipt_shortfalls_history_return_sku_uq").on(table.amphoraReturnId, table.sku).where(sql`registration_id IS NULL`),
   ]
 );
 

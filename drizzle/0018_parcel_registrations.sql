@@ -285,6 +285,13 @@ ALTER TABLE "receipt_shortfalls" ADD COLUMN IF NOT EXISTS "resolved_by" text;
 ALTER TABLE "receipt_shortfalls" ADD COLUMN IF NOT EXISTS "resolution_evidence" jsonb;
 CREATE UNIQUE INDEX IF NOT EXISTS "receipt_shortfalls_registration_sku_uq"
   ON "receipt_shortfalls" ("registration_id", "sku") WHERE "registration_id" IS NOT NULL;
+-- Codex F14: a case's identity is now (registration, SKU). The 0005 key
+-- (amphora_return_id, sku) stays only for UNBOUND history (resolved cases that
+-- keep their record id and are never re-bound); a bound case for the same
+-- record and SKU — the parcel's new case — must not collide with it.
+ALTER TABLE "receipt_shortfalls" DROP CONSTRAINT IF EXISTS "receipt_shortfalls_return_sku_key";
+CREATE UNIQUE INDEX IF NOT EXISTS "receipt_shortfalls_history_return_sku_uq"
+  ON "receipt_shortfalls" ("amphora_return_id", "sku") WHERE "registration_id" IS NULL;
 
 -- ── investigations (R3-6) ─────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS "parcel_investigations" (
@@ -456,6 +463,19 @@ BEGIN
       JOIN return_submissions s ON s.id = sh.submission_id AND s.shopify_return_id IS NOT NULL
       JOIN submission_lines sl ON sl.submission_id = s.id
     ON CONFLICT DO NOTHING;
+    -- Codex F15: units the lifecycle already spent before reservations existed
+    -- — a line that settled, or that any settlement operation names (admitted:
+    -- a rejected one is resent by recovery) — are the past: historical
+    -- reservations of the whole line, so no later admission spends them again.
+    INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source, decided_by)
+    SELECT l.productsorder_id, l.registration_id, l.order_id, l.sku, l.quantity, 'historical', '0018-backfill'
+      FROM parcel_lines l
+      JOIN submission_lines sl ON sl.submission_id = l.submission_id AND sl.productsorder_id = l.productsorder_id
+     WHERE l.registration_state = 'live'
+       AND (sl.settled_at IS NOT NULL
+            OR EXISTS (SELECT 1 FROM settlement_operations o
+                        WHERE o.submission_id = l.submission_id AND l.productsorder_id = ANY (o.members)))
+    ON CONFLICT (productsorder_id) DO NOTHING;
   END IF;
 END $$;
 

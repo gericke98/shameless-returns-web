@@ -237,3 +237,10 @@ needs `method_changes`).
 R3-2 sender: `lib/server/refundPayment.ts` gains a classified sender `sendPaymentRefund → confirmed | rejected |
 not-sent | ambiguous` (Stripe error type + status; a refund already existing under our idempotency key = confirmed);
 `refundPayment` keeps its signature by delegating, so existing callers stay green.
+
+## R3-2 record (61f7d05 sender, 6663a9d ledger, 5904a63 recovery, a878e93 both cancel paths) + follow-ups
+Accepted divergences 1–4, 6–8, 11 (see commit bodies). Divergence 5 (obligations recorded after the Amphora cancel in
+their own transaction; crash window covered by the 1 h stuck-cancellation alert / command re-run) → judged in the
+Codex code review. Follow-ups decided (coordinator): `blocked` class (401/403/no client) alerts once per payment
+(`payment-refund-blocked:<payment id>`) and stays undispatched; the customer cancel answer carries refund states only
+(no payment ids); a pg16 race test for the ledger claim.

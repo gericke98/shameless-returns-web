@@ -280,14 +280,16 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
       WITH regs AS (
         -- the registration a return travels in: its links, and the decision
         -- that recorded a legacy parcel (a return whose rows were all settled
-        -- has no submission, so no link — the decision still names it)
+        -- has no submission, so no link — the decision still names it).
+        -- Every registration but a superseded one (superseded_at IS NULL is
+        -- state <> 'superseded', by parcel_registrations_superseded_check).
         SELECT k.shopify_return_id AS return_id, k.registration_id
           FROM registration_links k JOIN parcel_registrations r ON r.id = k.registration_id
-         WHERE r.state IN ('live', 'cancelled') AND k.shopify_return_id IS NOT NULL
+         WHERE r.superseded_at IS NULL AND k.shopify_return_id IS NOT NULL
         UNION
         SELECT jsonb_array_elements_text(d.payload -> 'returns'), r.id
           FROM parcel_registrations r JOIN parcel_decisions d ON d.id = r.decision_id
-         WHERE r.state IN ('live', 'cancelled') AND jsonb_typeof(d.payload -> 'returns') = 'array'
+         WHERE r.superseded_at IS NULL AND jsonb_typeof(d.payload -> 'returns') = 'array'
       ),
       counted AS (
         SELECT 'shopify return' AS kind, e.subject_id, e.order_id,
@@ -296,12 +298,12 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
           FROM cutover_evidence e WHERE e.subject_kind = 'shopify_return'
         UNION ALL
         SELECT 'amphora record', e.subject_id, e.order_id,
-               (SELECT count(*) FROM parcel_registrations r WHERE r.amphora_return_id = e.subject_id AND r.state IN ('live', 'cancelled')),
+               (SELECT count(*) FROM parcel_registrations r WHERE r.amphora_return_id = e.subject_id AND r.superseded_at IS NULL),
                (SELECT count(*) FROM parcel_dispositions d WHERE d.subject_kind = 'amphora_record' AND d.subject_id = e.subject_id)
           FROM cutover_evidence e WHERE e.subject_kind = 'amphora_record'
         UNION ALL
         SELECT 'label', l.id::text, l.order_id,
-               (SELECT count(*) FROM parcel_registrations r WHERE r.id = l.registration_id AND r.state IN ('live', 'cancelled')),
+               (SELECT count(*) FROM parcel_registrations r WHERE r.id = l.registration_id AND r.superseded_at IS NULL),
                (SELECT count(*) FROM parcel_dispositions d WHERE d.subject_kind = 'label' AND d.subject_id = l.id::text)
           FROM return_labels l
       )

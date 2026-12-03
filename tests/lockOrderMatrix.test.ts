@@ -187,6 +187,8 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
       amphoraCancel: async () => ({ kind: "confirmed" as const }),
       shopifyCancel: async () => ({ ok: true }),
       refundFee: async () => ({ ok: true }),
+      finish: async (orderId: string, ids: string[]) =>
+        (await import("@/lib/parcels/providers")).registrationCancelFinisher((id) => vid(id))(orderId, ids),
     };
     const p = ops.cancelRegistration(sys, { registrationId: reg, by: "santi" }, providers, { write: true });
     await wait(300);

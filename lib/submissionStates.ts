@@ -135,6 +135,8 @@ export const notVoided = (s: SQL) => stateNotIn(s, VOIDED);
 /** CANCEL as built today: only an accepted submission is taken, released or
  *  finished by a cancellation. (F4-2 widens it to processing — not here.) */
 export const cancellableAccepted = (s: SQL) => stateIn(s, CANCELLABLE);
+/** The submission was cancelled (its shipment and parcel go with it, F4-4a Codex F5). */
+export const cancelledState = (s: SQL) => stateIn(s, CANCELLED);
 
 /** A cancellation holds it and has not finished it (stuck-cancellation
  *  recovery). Positive on purpose: a new state must never match by omission. */

@@ -24,6 +24,7 @@ import { domesticPreregisterFromEnv, lanePlanCte, shipmentAndEffects } from "@/l
 import {
   awaitingPayment,
   cancellableAccepted,
+  cancelledState,
   holdsRow,
   isCancelled,
   isDiscardedProposal,
@@ -578,7 +579,7 @@ export async function finishCancellation(
     sql`
       UPDATE return_shipments sh SET cancelled_at = now()
        WHERE sh.submission_id IN ${ids} AND sh.order_id = ${orderId} AND sh.cancelled_at IS NULL
-         AND EXISTS (SELECT 1 FROM return_submissions s WHERE s.id = sh.submission_id AND s.state = 'cancelled')`,
+         AND EXISTS (SELECT 1 FROM return_submissions s WHERE s.id = sh.submission_id AND ${cancelledState(sql`s`)})`,
     sql`
       UPDATE parcel_registrations r SET state = 'cancelled', cancelled_at = now()
        WHERE r.order_id = ${orderId} AND r.state = 'live'

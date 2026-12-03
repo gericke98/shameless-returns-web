@@ -7,7 +7,7 @@ import { readQuery } from "@/db/drizzle";
 import { cancelAmphoraReturn, getAmphoraReturnsByIds, getAmphoraReturnsByOrderNames } from "@/lib/server/amphora";
 import { settleCheckoutSession } from "@/lib/server/checkoutSettlement";
 import type { VerifiedOrderId } from "@/lib/server/identity";
-import { submissionOf } from "@/lib/server/submissionScope";
+import { finishCancellation, submissionOf } from "@/lib/server/submissionScope";
 import { shopifyGraphQL } from "@/lib/settlement/shopify";
 import { cancelShopifyReturn } from "@/lib/submissionCancellation";
 import { refundOrderPayment } from "@/lib/server/refundPayment";
@@ -75,7 +75,7 @@ export const cutoverProviders: CutoverProviders = {
   },
 };
 
-export const cancelProviders: CancelProviders = {
+export const cancelProviders: Omit<CancelProviders, "finish"> = {
   amphoraCancel: async (returnId) => {
     // The customer cancel's semantics (handlers/customer/cancelReturn.ts): a
     // 2xx IS the cancellation. An HTTP answer that refuses (axios sets
@@ -107,6 +107,20 @@ export const cancelProviders: CancelProviders = {
     return out.refunded || out.reason === "not-found" ? { ok: true, detail: out.refunded ? "refunded" : "no payment found" } : { ok: false, detail: "Stripe refund failed" };
   },
 };
+
+/** The registration cancel's final write, its capability minted by the caller (rule 4). */
+export function registrationCancelFinisher(mint: (orderId: string) => VerifiedOrderId): CancelProviders["finish"] {
+  return async (orderId, submissionIds) => {
+    const order = mint(orderId);
+    const subs = [];
+    for (const id of submissionIds) {
+      const sub = await submissionOf(order, id);
+      if (!sub) throw new Error(`submission ${id} is not order ${orderId}'s`);
+      subs.push(sub);
+    }
+    await finishCancellation(order, subs);
+  };
+}
 
 /** Settle a stale proposal on Stripe's word (the existing abandonment path). */
 export function staleSettler(mint: (orderId: string) => VerifiedOrderId): StaleSettler {

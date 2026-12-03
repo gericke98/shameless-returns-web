@@ -2,7 +2,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
 import { seedSubmission } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
-import { sys } from "./support/verified";
+import { sys, vid } from "./support/verified";
 
 // F4-4a §6 table / R3-8 / R3-9: registration-ops commands on the real SQL.
 // Amphora and Shopify are injected fakes.
@@ -54,6 +54,9 @@ const providers = {
     cancels.refunds.push(`${sub}:${payment.kind}`);
     return { ok: cancels.refundOk };
   },
+  // The production finisher, its capability minted as the script mints it.
+  finish: async (orderId: string, ids: string[]) =>
+    (await import("@/lib/parcels/providers")).registrationCancelFinisher((id) => vid(id))(orderId, ids),
 };
 
 beforeAll(async () => {

@@ -114,8 +114,9 @@ async function main() {
       result = await ops.reissue(job, { registrationId: need(v.registration, "registration"), labelId: v.label ? Number(v.label) : null, locator: v.locator ?? null, carrier: v.carrier ?? null, by, evidence }, write);
       break;
     case "cancel": {
-      const { cancelProviders } = await import("@/lib/parcels/providers");
-      result = await ops.cancelRegistration(job, { registrationId: need(v.registration, "registration"), by }, cancelProviders, write);
+      const { cancelProviders, registrationCancelFinisher } = await import("@/lib/parcels/providers");
+      const finish = registrationCancelFinisher((id) => systemTarget(id, "registration-ops"));
+      result = await ops.cancelRegistration(job, { registrationId: need(v.registration, "registration"), by }, { ...cancelProviders, finish }, write);
       break;
     }
     case "resolve-cancel": {

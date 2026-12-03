@@ -22,11 +22,10 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
-import { boundSubmission, systemTarget, type SystemTarget } from "@/lib/server/identity";
-import { finishCancellation } from "@/lib/server/submissionScope";
+import type { SystemTarget } from "@/lib/server/identity";
 import { cancellationPayment, type CancellationMember } from "@/lib/submissionCancellation";
 import { SEND_FENCE_SECONDS } from "@/lib/lifecycle/effects";
-import { cancellableAccepted, isAwaitingPayment } from "@/lib/submissionStates";
+import { cancellableAccepted, isAwaitingPayment, isReconciled } from "@/lib/submissionStates";
 import { recordLegacyParcel, recordParcelDecision, type ParcelDecisionPayload } from "./legacyParcel";
 import { registrationLocks, rowLocks } from "./locks";
 
@@ -275,7 +274,7 @@ export async function disposeRow(
                AND sl.submission_state IN ('awaiting_payment', 'processing', 'accepted', 'failed')), 'row-held-by-live-submission')`,
       sql`SELECT assert_true(NOT EXISTS (
             SELECT 1 FROM settlement_operations o JOIN return_submissions s ON s.id = o.submission_id
-             WHERE ${po} = ANY (o.members) AND s.state <> 'reconciled'), 'row-has-admitted-obligation')`,
+             WHERE ${po} = ANY (o.members) AND NOT ${isReconciled(sql`s`)}), 'row-has-admitted-obligation')`,
       sql`
         INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by)
         VALUES (${po}, ${row.order_id}, ${input.disposition}, ${JSON.stringify({ note: input.evidence })}::jsonb, ${input.by})
@@ -490,6 +489,12 @@ export type CancelProviders = {
     submissionId: string,
     payment: CancellationMember["payment"]
   ): Promise<{ ok: boolean; detail?: string }>;
+  /**
+   * The final write: `finishCancellation` (members cancelled, their shipments
+   * and the parcel, the order's rows reset) for the frozen members — its
+   * capability minted by the caller (rule 4: scripts mint, lib does not).
+   */
+  finish(orderId: string, submissionIds: string[]): Promise<void>;
 };
 
 type CancelPlan = {
@@ -719,8 +724,7 @@ async function followUpRegistrationCancel(job: SystemTarget, reg: any, command: 
     return `cancel command ${command.id}: Amphora cancelled, NOT finished — ${failures.join("; ")}. ` +
       `Holds kept; re-run cancel to retry only these.`;
   }
-  const orderId = systemTarget(String(reg.order_id), job.job);
-  await finishCancellation(orderId, (command.members as string[]).map((id) => boundSubmission(orderId, id)));
+  await providers.finish(String(reg.order_id), command.members as string[]);
   return `cancelled parcel ${reg.id} (${(command.members as string[]).length} member(s))`;
 }
 

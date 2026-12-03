@@ -300,3 +300,14 @@ Check application state by `information_schema` for every 0017 object on prod an
 (recorded). In one transaction: create tables/columns nullable → backfill registrations from existing shipments (if
 any) → bind the 5 open shortfalls (cutover step) → add CHECK / NOT NULL / FKs → drop moved columns. The DDL part that
 needs census decisions runs after the cutover script; the gate is the postconditions.
+
+## Fix round record (2026-12-03, coordinator)
+Codex code review NOT SHIP (16) → fix round 5ab7d3a..5dcdb4c: F1–F8, F10–F16 fixed, F9 guard half fixed
+(`claimGuard` bound to the frozen request). Additions beyond the spec text, accepted: `residual_census` table;
+investigation subject `row:<po>` + `productsorder_id`; R3-9 cancel is a resumable command with per-step outcomes
+and `registration-ops resolve-cancel`; shared `cancellationPayment`.
+**F9 / pinSelfTracking — decided (coordinator, option A, consistent with main F4 R4 and the 17track plan rev 3):**
+customer submit, admin confirm and reject write `tracking_attempts` under R3-5; the pin is the lifecycle's durable
+`amphora_approve` keyed by the attempt; legacy SELF shipments (no run) need an effect scope — designed in the F4-2
+plan. Option B (a second approve command beside the lifecycle) rejected. Until F4-2, pinSelfTracking keeps today's
+commit-then-dispatch check (PATCH, tracked; F4 does not deploy before F4-2).

@@ -217,20 +217,23 @@ export type ProductDialogProps = ProductLineProps & {
 // Dashboard Types
 // ==========================================
 
+/** One return on the dashboard (F4-2 §4): a submission, with its order's
+ *  display fields and its parcel registration's tracking. */
 export type DashboardOrder = {
+  /** The order the submission belongs to (display, search). */
   id: string;
   orderNumber: string;
   email: string;
   shippingName: string;
+  /** The submission this group is — the group's identity. */
+  submissionId: string;
+  /** Its parcel registration, when it has one: the Status column reads it. */
+  registrationId: string | null;
   locator: string | null;
-  /** Null for domestic Correos returns; set by Amphora for international ones
-   *  (sometimes to "correos", which Amphora subcontracts). Decides whether the
-   *  locator can be looked up in the Correos localizador at all. */
+  /** Decides whether the parcel can be looked up in the Correos localizador. */
   carrier: string | null;
-  /** Latest Amphora lifecycle status from the status webhook, or null when no
-   *  webhook has arrived for this order yet. */
-  returnStatus: string | null;
-  products: DashboardProduct[];
+  /** The registration's Amphora status, as observed. */
+  registrationStatus: string | null;
 };
 
 export type DashboardProduct = {

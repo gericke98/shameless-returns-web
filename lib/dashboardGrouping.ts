@@ -16,6 +16,8 @@
  *  Drizzle schema and, through it, half the app. */
 export type GroupableOrder = {
   id: string;
+  /** The group's identity (F4-2 §4: one group per submission). */
+  submissionId: string;
   orderNumber: string;
   email: string;
   shippingName: string;
@@ -34,11 +36,12 @@ export type ReturnGroup<O extends GroupableOrder, P, S> = {
 };
 
 /**
- * One group per order, preserving the order the rows arrived in.
+ * One group per SUBMISSION (F4-2 §4), preserving the order the rows arrived
+ * in (the server orders an order's submissions together).
  *
- * Grouped by `order.id`, not by order NUMBER: the number is display data and
- * two orders sharing one would silently merge two customers' returns into a
- * single group.
+ * Keyed by the submission id — explicit identity — never by order number
+ * (display data: two orders sharing one would merge two customers' returns),
+ * nor by order id (two returns of one order are two parcels, two statuses).
  */
 export function groupReturns<O extends GroupableOrder, P, S>(
   returns: GroupableReturn<O, P, S>[]
@@ -46,7 +49,7 @@ export function groupReturns<O extends GroupableOrder, P, S>(
   const groups = new Map<string, ReturnGroup<O, P, S>>();
 
   for (const row of returns ?? []) {
-    const key = row.order?.id;
+    const key = row.order?.submissionId;
     if (key == null) continue;
 
     const existing = groups.get(key);

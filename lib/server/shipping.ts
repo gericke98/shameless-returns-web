@@ -1,6 +1,6 @@
 import "server-only";
 import type { VerifiedOrderId } from "./identity";
-import { getLatestReturnLabel, getOrderByIdFresh } from "@/db/queries";
+import { getOrderByIdFresh, latestRegistrationLabel } from "@/db/queries";
 import { base64img } from "@/placeholder";
 import { buildCorreosEmail, type ExchangeInfo } from "@/lib/emails";
 import { exchangeFromProducts } from "@/lib/exchange";
@@ -273,7 +273,8 @@ async function sendEmail(
 }
 
 /**
- * Send a customer their existing return label again — no new parcel.
+ * Send a customer the stored label of one parcel REGISTRATION again — no new
+ * parcel (F4-2 §4: `--registration <id>`).
  *
  * The point of storing the PDF. Before this, "re-send the label" meant
  * registering a SECOND Correos parcel: a real shipment that can never be
@@ -281,23 +282,20 @@ async function sendEmail(
  * `carrier_number` at approval and refuses a new one — a warehouse permanently
  * expecting a tracking number the customer no longer holds.
  *
- * Deliberately NOT gated on `orders.locator`: the whole point is to reach
- * someone who already has a registered parcel. It is safe to run twice — the
- * worst case is a duplicate email about a parcel that does exist, which is the
- * cheap direction.
- *
- * Returns 409 when we hold no PDF (anything registered before 2026-08-17, or a
- * response that carried no `<Fichero>`). That is the case where a new
- * registration really is the only option, and it should be a deliberate choice.
+ * Safe to run twice — the worst case is a duplicate email about a parcel that
+ * does exist. 409 when we hold no PDF for that registration (anything
+ * registered before 2026-08-17, or a response that carried no `<Fichero>`):
+ * then a new registration really is the only option, a deliberate choice.
  */
-export async function resendReturnLabel(id: VerifiedOrderId): Promise<number> {
+export async function resendReturnLabel(id: VerifiedOrderId, registrationId: string): Promise<number> {
   const order = await getOrderByIdFresh(id);
   if (!order) return 404;
 
-  const label = await getLatestReturnLabel(id);
+  // Bound to the order: another order's registration has no label here.
+  const label = await latestRegistrationLabel(id, registrationId);
   if (!label) {
     console.error(
-      `No stored label PDF for order ${id} — it predates label storage, or Correos sent no <Fichero>. Re-sending requires registering a new parcel.`
+      `No stored label PDF for registration ${registrationId} of order ${id} — it predates label storage, or Correos sent no <Fichero>. Re-sending requires registering a new parcel.`
     );
     return 409;
   }
@@ -313,13 +311,13 @@ export async function resendReturnLabel(id: VerifiedOrderId): Promise<number> {
 
   if (response.status !== 200) {
     console.error(
-      `Re-send failed for order ${id} (label ${label.trackingNumber}): ${response.error ?? response.status}`
+      `Re-send failed for order ${id}, registration ${registrationId} (label ${label.trackingNumber}): ${response.error ?? response.status}`
     );
     return response.status;
   }
 
   console.log(
-    `[labels] re-sent stored label ${label.trackingNumber} for order ${id} to ${order.email}`
+    `[labels] re-sent stored label ${label.trackingNumber} (registration ${registrationId}) for order ${id} to ${order.email}`
   );
   return 200;
 }

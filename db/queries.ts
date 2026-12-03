@@ -176,17 +176,6 @@ export async function getParcelsAwaitingTracking() {
   );
 }
 
-export const getReturns = cache(async () => {
-  const returns = await db.query.orders.findMany({
-    with: {
-      products: {
-        where: eq(productsOrder.confirmed, true),
-      },
-    },
-  });
-  return returns;
-});
-
 export const getOrderProductsById = cache(async (id: string) => {
   const data = await db.query.productsOrder.findMany({
     where: eq(productsOrder.orderId, id),
@@ -811,43 +800,19 @@ export async function getProducts() {
 }
 
 /**
- * Keep the Correos label PDF so it can be sent again.
- *
- * Best-effort by construction: the parcel is already registered by the time
- * this runs, so failing to file the PDF must never fail the return. The cost
- * of losing it is only that a re-send needs a fresh registration — which is
- * exactly the situation this exists to end, but it is not worth a customer's
- * return.
- */
-export async function saveReturnLabel(
-  orderId: VerifiedOrderId,
-  trackingNumber: string,
-  pdfBase64: string
-): Promise<void> {
-  try {
-    await writeDb(orderId).insert(returnLabels).values({ orderId, trackingNumber, pdfBase64 });
-  } catch (error: any) {
-    console.error(
-      `Could not store the label PDF for order ${orderId} (${trackingNumber}) — a re-send will need a new registration:`,
-      describeError(error)
-    );
-  }
-}
-
-/**
- * The most recently registered label for an order, or null if we hold none.
- *
- * Newest wins: a re-registration supersedes the older parcel, and that is the
- * one whose tracking is on `orders.locator` and in the customer's hands.
+ * The newest label PDF stored for one parcel REGISTRATION of the order (F4-2
+ * §4), or null if we hold none. Written by the lifecycle's `correos_label`
+ * effect with its registration; a re-registration is a new registration with
+ * its own labels.
  *
  * Null for anything registered before 2026-08-17 — those PDFs were never kept
  * and cannot be recovered from Correos.
  */
-export async function getLatestReturnLabel(orderId: string) {
+export async function latestRegistrationLabel(orderId: string, registrationId: string) {
   const [label] = await db
     .select()
     .from(returnLabels)
-    .where(eq(returnLabels.orderId, orderId))
+    .where(and(eq(returnLabels.orderId, orderId), eq(returnLabels.registrationId, registrationId)))
     .orderBy(desc(returnLabels.createdAt), desc(returnLabels.id))
     .limit(1);
   return label ?? null;

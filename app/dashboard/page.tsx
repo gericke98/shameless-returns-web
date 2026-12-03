@@ -2,7 +2,9 @@ import { getServerSession } from "next-auth/next";
 import { redirect } from "next/navigation";
 import { authOptions } from "@/lib/auth";
 import { LogoutButton } from "./LogoutButton";
-import { getReturns, getVariantsByIds } from "@/db/queries";
+import { getVariantsByIds } from "@/db/queries";
+import { dashboardReturns } from "@/lib/server/dashboardReturns";
+import type { DashboardOrder, DashboardReturn } from "@/types";
 import { selfTrackingToConfirm } from "@/lib/selfTracking";
 import SelfTrackingReview from "./components/SelfTrackingReview";
 import DashboardHeader from "./components/DashboardHeader";
@@ -34,19 +36,31 @@ function LoadingSpinner() {
   );
 }
 
-/** The rows the returns table shows. Throws what its reads throw. */
-async function loadReturnRows() {
-  const returns = await getReturns();
+/** What a CAMBIO line is exchanged for, for display. */
+function newProductInfo(
+  line: { action: string | null; new_variant_id: string | null; new_variant_title: string | null },
+  variantInfoById: Record<string, { productTitle: string; variantTitle: string }>
+) {
+  if (line.action !== "CAMBIO" || !line.new_variant_id) return null;
+  const known = variantInfoById[line.new_variant_id];
+  if (known) return { title: known.productTitle, variant_title: known.variantTitle };
+  if (line.new_variant_title) {
+    // Usually "Product Name - Variant Name".
+    const parts = line.new_variant_title.split(" - ");
+    return parts.length >= 2
+      ? { title: parts[0].trim(), variant_title: parts.slice(1).join(" - ").trim() }
+      : { title: line.new_variant_title, variant_title: "Unknown variant" };
+  }
+  return { title: "Unknown Product", variant_title: "Unknown variant" };
+}
+
+/** The rows the returns table shows (F4-2 §4: per submission, from its registration). Throws what its reads throw. */
+async function loadReturnRows(): Promise<DashboardReturn[]> {
+  const submissions = await dashboardReturns();
 
   const variantIds = Array.from(
-    new Set(
-      returns
-        .flatMap((order) => order.products)
-        .map((product) => product.new_variant_id)
-        .filter(Boolean)
-    )
+    new Set(submissions.flatMap((s) => s.lines).map((l) => l.new_variant_id).filter(Boolean))
   ) as string[];
-
   let variantInfoById: Record<string, { productTitle: string; variantTitle: string }> = {};
   try {
     variantInfoById = await getVariantsByIds(variantIds);
@@ -55,93 +69,43 @@ async function loadReturnRows() {
   }
 
   // Which submission each row's settle button executes (finding 10).
-  const submissionByRow = await submissionsOfRows(
-    returns.flatMap((order) => order.products.map((product) => product.id))
-  );
+  const submissionByRow = await submissionsOfRows(submissions.flatMap((s) => s.lines.map((l) => l.id)));
 
-  const keyed = returns.map((order) => ({
-    ...order,
-    products: order.products.map((product) => ({
-      ...product,
-      settlementKey: settlementKeyOf(product, submissionByRow),
-    })),
-  }));
-
-  const flattenedReturns = keyed.flatMap((order) => {
-    // The initial status, before the client asks the carrier.
-    //
-    // For an Amphora collection that IS the final answer — its status comes
-    // from the return-status webhook, not from a lookup, and asking Correos
-    // about a DHL/UPS consignment number would return "no traceability",
-    // which is precisely the response the old code rendered as
-    // "Prerregistrado". Only Correos parcels get looked up client-side.
-    const status = tracksWithCorreos(order.carrier)
-      ? order.locator
+  return submissions.flatMap((sub) => {
+    const reg = sub.registration;
+    // The initial status, before the client asks the carrier. An Amphora
+    // collection's status IS its registration's (observed from Amphora);
+    // only a Correos parcel is looked up client-side, by registration id.
+    const status = tracksWithCorreos(reg?.carrier ?? null)
+      ? reg?.locator
         ? { label: "Consultando…", phase: "sin_informacion" as const }
         : { label: "Sin número de seguimiento", phase: "sin_informacion" as const }
-      : amphoraTrackingStatus(order.returnStatus);
-
-    return order.products.map((product) => {
-      let newProductInfo = null;
-
-      // If this is a change action and we have a new variant ID, fetch the product info
-      if (product.action === "CAMBIO" && product.new_variant_id) {
-        try {
-          const variantInfo = variantInfoById[product.new_variant_id];
-
-          if (variantInfo) {
-            newProductInfo = {
-              title: variantInfo.productTitle,
-              variant_title: variantInfo.variantTitle,
-            };
-          } else if (product.new_variant_title) {
-            // Try to parse the new_variant_title to separate product and variant
-            // Format is usually "Product Name - Variant Name"
-            const parts = product.new_variant_title.split(" - ");
-            if (parts.length >= 2) {
-              newProductInfo = {
-                title: parts[0].trim(),
-                variant_title: parts.slice(1).join(" - ").trim(),
-              };
-            } else {
-              // If we can't parse it, use the full title as product name
-              newProductInfo = {
-                title: product.new_variant_title,
-                variant_title: "Unknown variant",
-              };
-            }
-          } else {
-            newProductInfo = {
-              title: "Unknown Product",
-              variant_title: "Unknown variant",
-            };
-          }
-        } catch (error) {
-          console.error(
-            `Error processing new product info for variant ${product.new_variant_id}:`,
-            describeErrorWithStack(error)
-          );
-          // Fallback to just the variant title if we can't process it
-          newProductInfo = {
-            title: "Unknown Product",
-            variant_title: product.new_variant_title || "Unknown variant",
-          };
-        }
-      }
-
-      return {
-        order,
-        product: {
-          ...product,
-          new_variant_title: product.new_variant_title || null,
-          new_product_info: newProductInfo,
-        },
-        status,
-      };
-    });
+      : amphoraTrackingStatus(reg?.status ?? null);
+    const order: DashboardOrder = {
+      ...sub.order,
+      submissionId: sub.submissionId,
+      registrationId: reg?.id ?? null,
+      locator: reg?.locator ?? null,
+      carrier: reg?.carrier ?? null,
+      registrationStatus: reg?.status ?? null,
+    };
+    return sub.lines.map((line) => ({
+      order,
+      product: {
+        id: line.id,
+        settlementKey: settlementKeyOf(line, submissionByRow),
+        title: line.title,
+        variant_title: line.variant_title,
+        quantity: line.quantity,
+        price: line.price,
+        action: line.action,
+        refunded: line.refunded,
+        new_variant_title: line.new_variant_title || null,
+        new_product_info: newProductInfo(line, variantInfoById),
+      },
+      status,
+    }));
   });
-
-  return flattenedReturns;
 }
 
 async function ReturnsList() {

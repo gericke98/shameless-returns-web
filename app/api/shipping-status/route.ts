@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { obtainLastStatus } from "@/lib/server/shipping";
-import { UNKNOWN_TRACKING } from "@/lib/trackingStatus";
+import { UNKNOWN_TRACKING, tracksWithCorreos } from "@/lib/trackingStatus";
+import { registrationTracking } from "@/lib/server/dashboardReturns";
 import { isAdmin } from "@/lib/requireAdmin";
 
 // Admin-only (the dashboard's Status column), so never a shared-cache entry
@@ -17,17 +18,22 @@ export async function GET(request: Request) {
   }
 
   const { searchParams } = new URL(request.url);
-  const locator = searchParams.get("locator");
+  const registration = searchParams.get("registration");
 
-  if (!locator) {
-    return NextResponse.json({ error: "Missing locator" }, { status: 400, headers: NO_STORE });
+  if (!registration) {
+    return NextResponse.json({ error: "Missing registration" }, { status: 400, headers: NO_STORE });
+  }
+  // F4-2 §4: the client names the parcel registration; the server reads its
+  // locator. Only a Correos parcel is looked up here (Amphora's status comes
+  // from the registration itself).
+  const tracking = await registrationTracking(registration);
+  if (!tracking || !tracksWithCorreos(tracking.carrier)) {
+    return NextResponse.json({ error: "No Correos tracking for that registration" }, { status: 404, headers: NO_STORE });
   }
 
-  // No `?? locator` fallback here any more. When the lookup told us nothing,
-  // the response used to be the tracking NUMBER itself, which the dashboard
-  // then rendered in the Status column — so an unanswerable question looked
-  // like an answer. `obtainLastStatus` already reports "unknown" as a state.
-  const status = (await obtainLastStatus(locator)) ?? UNKNOWN_TRACKING;
+  // When the lookup told us nothing, the answer is "unknown" — never the
+  // tracking number itself rendered in the Status column.
+  const status = (await obtainLastStatus(tracking.locator)) ?? UNKNOWN_TRACKING;
 
-  return NextResponse.json({ locator, label: status.label, phase: status.phase }, { headers: NO_STORE });
+  return NextResponse.json({ registration, label: status.label, phase: status.phase }, { headers: NO_STORE });
 }

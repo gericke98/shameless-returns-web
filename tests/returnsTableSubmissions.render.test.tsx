@@ -22,10 +22,11 @@ const ORDER = {
   orderNumber: "#311000",
   email: "c@example.com",
   shippingName: "Ana",
+  submissionId: "sub-1",
+  registrationId: null,
   locator: null,
   carrier: "dhl",
-  returnStatus: null,
-  products: [],
+  registrationStatus: null,
 };
 const STATUS = { label: "En tránsito", phase: "en_transito" } as any;
 

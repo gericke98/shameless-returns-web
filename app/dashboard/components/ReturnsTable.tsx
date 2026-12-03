@@ -37,19 +37,18 @@ export default function ReturnsTable({ returns }: ReturnTableProps) {
   >({});
 
   /** Only Correos parcels can be looked up in the Correos localizador. An
-   *  Amphora collection already carries its status from the webhook. */
+   *  Amphora collection already carries its status on its registration. The
+   *  lookup names the REGISTRATION; the server reads its locator. */
   const isLookupable = (order: DashboardOrder) =>
-    tracksWithCorreos(order.carrier) && !!order.locator;
+    tracksWithCorreos(order.carrier) && !!order.locator && !!order.registrationId;
 
   const resolveStatus = (group: Group): TrackingStatus => {
     if (!isLookupable(group.order)) return group.status;
-    return statusOverrides[group.order.locator!] ?? group.status;
+    return statusOverrides[group.order.registrationId!] ?? group.status;
   };
 
-  // One group per ORDER. The table used to render a row per garment, repeating
-  // the order number, customer and status once each, so a two-garment return
-  // read as two unrelated returns. Rows stay per-garment inside the group —
-  // refunding is a per-garment action and must remain one.
+  // One group per SUBMISSION (F4-2 §4): its own parcel and status. Rows stay
+  // per-garment inside the group — refunding is a per-garment action.
   const groups = useMemo(() => groupReturns(returns), [returns]);
 
   const filteredGroups = useMemo(
@@ -81,13 +80,13 @@ export default function ReturnsTable({ returns }: ReturnTableProps) {
   );
 
   const locatorsToFetch = useMemo(() => {
-    const locators = new Set<string>();
+    const registrations = new Set<string>();
     paginatedGroups.forEach((group) => {
-      if (isLookupable(group.order) && !statusOverrides[group.order.locator!]) {
-        locators.add(group.order.locator!);
+      if (isLookupable(group.order) && !statusOverrides[group.order.registrationId!]) {
+        registrations.add(group.order.registrationId!);
       }
     });
-    return Array.from(locators);
+    return Array.from(registrations);
   }, [paginatedGroups, statusOverrides]);
 
   useEffect(() => {
@@ -100,7 +99,7 @@ export default function ReturnsTable({ returns }: ReturnTableProps) {
         locatorsToFetch.map(async (locator) => {
           try {
             const response = await fetch(
-              `/api/shipping-status?locator=${encodeURIComponent(locator)}`
+              `/api/shipping-status?registration=${encodeURIComponent(locator)}`
             );
             if (!response.ok) throw new Error("Failed to fetch shipping status");
             const data = await response.json();
@@ -200,7 +199,7 @@ export default function ReturnsTable({ returns }: ReturnTableProps) {
           <tbody className="divide-y divide-gray-200">
             {paginatedGroups.map((group) => (
               <OrderGroup
-                key={group.order.id}
+                key={group.order.submissionId}
                 group={group}
                 status={resolveStatus(group)}
               />

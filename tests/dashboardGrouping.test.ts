@@ -17,8 +17,10 @@ import { ACTIONS } from "@/placeholder";
 //
 // Two different garments, one parcel, one customer.
 
+/** By default one submission per order: `sub-<order id>`. */
 const order = (id: string, number: string, over: Record<string, string> = {}) => ({
   id,
+  submissionId: `sub-${id}`,
   orderNumber: number,
   email: "ana@example.com",
   shippingName: "Ana Ruiz",
@@ -58,7 +60,18 @@ describe("groupReturns", () => {
     ]);
   });
 
-  it("groups by order id, not by the displayed order number", () => {
+  it("F4-2 §4: two submissions of ONE order are two groups (two parcels, two statuses)", () => {
+    const rows = [
+      { order: order("1", "#310927", { submissionId: "sub-a" }), product: product(1, "A"), status: DELIVERED },
+      { order: order("1", "#310927", { submissionId: "sub-b" }), product: product(2, "B"), status: UNKNOWN },
+      { order: order("1", "#310927", { submissionId: "sub-a" }), product: product(3, "C"), status: DELIVERED },
+    ];
+    const groups = groupReturns(rows);
+    expect(groups.map((g) => g.order.submissionId)).toEqual(["sub-a", "sub-b"]);
+    expect(groups.map((g) => g.products.map((p) => p.title))).toEqual([["A", "C"], ["B"]]);
+  });
+
+  it("groups by its explicit id, not by the displayed order number", () => {
     // The number is display data. Grouping on it would merge two customers'
     // returns into one card if it were ever duplicated.
     const rows = [

@@ -38,17 +38,19 @@ const PDF = "JVBERi0xLjQK";
 const CORREOS_OK = `<Resultado>0</Resultado><CodEnvio>${TRACKING}</CodEnvio><Fichero>${PDF}</Fichero>`;
 
 const behaviour = { correos: CORREOS_OK, emailFails: false };
-const saved: { orderId: string; trackingNumber: string; pdfBase64: string }[] = [];
 const posted: any[] = [];
 let storedLabel: any = null;
+const REG = "7a7a7a7a-7a7a-47a7-87a7-7a7a7a7a7a7a";
+const labelReads: string[][] = [];
 
 vi.mock("@/db/queries", () => ({
   getOrderById: async () => ORDER,
   getOrderByIdFresh: async () => ORDER,
-  saveReturnLabel: async (orderId: string, trackingNumber: string, pdfBase64: string) => {
-    saved.push({ orderId, trackingNumber, pdfBase64 });
+  // F4-2 §4: the label is the newest one stored for that registration of the order.
+  latestRegistrationLabel: async (orderId: string, registrationId: string) => {
+    labelReads.push([orderId, registrationId]);
+    return storedLabel;
   },
-  getLatestReturnLabel: async () => storedLabel,
 }));
 
 vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).drizzleModule(await (() => {
@@ -76,7 +78,7 @@ const load = () => import("@/lib/server/shipping");
 beforeEach(() => {
   behaviour.correos = CORREOS_OK;
   behaviour.emailFails = false;
-  saved.length = 0;
+  labelReads.length = 0;
   posted.length = 0;
   storedLabel = null;
   process.env.POSTMARK_SERVER_TOKEN = "test-token";
@@ -93,15 +95,14 @@ describe("re-sending a stored label", () => {
     storedLabel = { trackingNumber: TRACKING, pdfBase64: PDF };
     const { resendReturnLabel } = await load();
 
-    await expect(resendReturnLabel(vid(ORDER.id))).resolves.toBe(200);
+    await expect(resendReturnLabel(vid(ORDER.id), REG)).resolves.toBe(200);
 
+    expect(labelReads).toEqual([[ORDER.id, REG]]);
     expect(posted).toHaveLength(1);
     const attachment = posted[0].Attachments.find(
       (a: any) => a.Name === "Return_label.pdf"
     );
     expect(attachment.Content).toBe(PDF);
-    // No second parcel: nothing was registered.
-    expect(saved).toHaveLength(0);
   });
 
   it("refuses rather than silently registering a new parcel when we hold no PDF", async () => {
@@ -110,7 +111,7 @@ describe("re-sending a stored label", () => {
 
     // 409, not 200 and not a fresh registration — re-registering costs a real
     // uncancellable shipment and must be a deliberate choice.
-    await expect(resendReturnLabel(vid(ORDER.id))).resolves.toBe(409);
+    await expect(resendReturnLabel(vid(ORDER.id), REG)).resolves.toBe(409);
     expect(posted).toHaveLength(0);
   });
 
@@ -119,7 +120,7 @@ describe("re-sending a stored label", () => {
     behaviour.emailFails = true;
     const { resendReturnLabel } = await load();
 
-    await expect(resendReturnLabel(vid(ORDER.id))).resolves.not.toBe(200);
+    await expect(resendReturnLabel(vid(ORDER.id), REG)).resolves.not.toBe(200);
   });
 });
 

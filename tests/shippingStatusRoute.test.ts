@@ -14,6 +14,12 @@ vi.mock("react", async (importOriginal) => {
 });
 vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).drizzleModule(await (() => ({ default: {} }))()));
 vi.mock("@/db/queries", () => ({ getOrderById: async () => null }));
+// F4-2 §4: the route is given a registration id and reads its locator itself.
+const REG = "7a7a7a7a-7a7a-47a7-87a7-7a7a7a7a7a7a";
+const registrations: Record<string, { locator: string; carrier: string | null }> = {};
+vi.mock("@/lib/server/dashboardReturns", () => ({
+  registrationTracking: async (id: string) => registrations[id] ?? null,
+}));
 const admin = { value: true };
 vi.mock("@/lib/requireAdmin", () => ({ isAdmin: async () => admin.value }));
 
@@ -121,13 +127,15 @@ describe("GET /api/shipping-status", () => {
   };
   beforeEach(() => {
     admin.value = true;
+    for (const k of Object.keys(registrations)) delete registrations[k];
+    registrations[REG] = { locator: "PQ1", carrier: "CORREOS" };
   });
 
   it("refuses a caller without an admin session, and never lets the answer be cached (F1 §6)", async () => {
     admin.value = false;
     axiosGet.mockResolvedValue({ data: DELIVERED });
 
-    const { status, cache } = await call("https://x.test/api/shipping-status?locator=PQ1");
+    const { status, cache } = await call(`https://x.test/api/shipping-status?registration=${REG}`);
 
     expect(status).toBe(401);
     expect(cache).toBe("private, no-store");
@@ -136,7 +144,7 @@ describe("GET /api/shipping-status", () => {
 
   it("marks every admin answer private, so no shared cache serves it to anyone else", async () => {
     axiosGet.mockResolvedValue({ data: DELIVERED });
-    expect((await call("https://x.test/api/shipping-status?locator=PQ1")).cache).toBe("private, no-store");
+    expect((await call(`https://x.test/api/shipping-status?registration=${REG}`)).cache).toBe("private, no-store");
     expect((await call("https://x.test/api/shipping-status")).cache).toBe("private, no-store");
   });
 
@@ -146,7 +154,14 @@ describe("GET /api/shipping-status", () => {
     expect((route as any).revalidate).toBeUndefined();
   });
 
-  it("rejects a request with no locator", async () => {
+  it("an unknown registration, or one not tracked by Correos, is a 404 — and Correos is never asked", async () => {
+    registrations[REG] = { locator: "1Z999", carrier: "UPS" };
+    expect((await call(`https://x.test/api/shipping-status?registration=${REG}`)).status).toBe(404);
+    expect((await call("https://x.test/api/shipping-status?registration=nope")).status).toBe(404);
+    expect(axiosGet).not.toHaveBeenCalled();
+  });
+
+  it("rejects a request with no registration", async () => {
     const { status } = await call("https://x.test/api/shipping-status");
     expect(status).toBe(400);
   });
@@ -154,16 +169,18 @@ describe("GET /api/shipping-status", () => {
   it("returns the label and the canonical phase", async () => {
     axiosGet.mockResolvedValue({ data: DELIVERED });
 
-    const { body } = await call("https://x.test/api/shipping-status?locator=PQ1");
+    const { body } = await call(`https://x.test/api/shipping-status?registration=${REG}`);
 
-    expect(body).toEqual({ locator: "PQ1", label: "Entregado", phase: "entregado" });
+    expect(body).toEqual({ registration: REG, label: "Entregado", phase: "entregado" });
+    // The locator is the registration's, read on the server.
+    expect(axiosGet.mock.calls[0][0]).toContain("PQ1");
   });
 
   it("never answers with the tracking number as the status", async () => {
     // The old `?? locator` fallback put "PQ1" in the Status column.
     axiosGet.mockRejectedValue(new Error("down"));
 
-    const { body } = await call("https://x.test/api/shipping-status?locator=PQ1");
+    const { body } = await call(`https://x.test/api/shipping-status?registration=${REG}`);
 
     expect(body.label).not.toBe("PQ1");
     expect(body.phase).toBe("sin_informacion");

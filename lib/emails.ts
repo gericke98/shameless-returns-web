@@ -446,6 +446,9 @@ const SELF_COPY = {
     reminderIntro:
       "Hace unos días creaste una devolución para enviarla por tu cuenta y todavía no nos has dicho el número de seguimiento.",
     rejectedSubject: "Necesitamos el número de seguimiento correcto de tu devolución",
+    confirmedSubject: "Hemos confirmado el seguimiento de tu devolución",
+    confirmedBody: (number: string, carrier: string) =>
+      `Hemos confirmado tu número de seguimiento ${number} (${carrier}). Ya no tienes que hacer nada más: te avisaremos por email cuando tu paquete llegue a nuestro almacén y procesemos tu devolución.`,
     rejectedIntro: (number: string) =>
       `Hemos comprobado el número de seguimiento que nos diste (<strong>${number}</strong>) y el transportista no lo reconoce, así que todavía no hemos podido avisar al almacén. Por favor, revisa el recibo o el email del transportista y vuelve a indicarnos el número desde el enlace de abajo.`,
     contact: "Si tienes alguna pregunta, no dudes en contactarnos en",
@@ -478,6 +481,9 @@ const SELF_COPY = {
     reminderIntro:
       "A few days ago you created a return to ship yourself, and we still do not have a tracking number for it.",
     rejectedSubject: "We need the correct tracking number for your return",
+    confirmedSubject: "We've confirmed your return tracking",
+    confirmedBody: (number: string, carrier: string) =>
+      `We've confirmed your tracking number ${number} (${carrier}). There's nothing else you need to do: we'll email you when your parcel reaches our warehouse and your return is processed.`,
     rejectedIntro: (number: string) =>
       `We checked the tracking number you gave us (<strong>${number}</strong>) and the carrier does not recognise it, so we have not been able to tell the warehouse yet. Please check the carrier's receipt or email and enter the number again using the link below.`,
     contact: "If you have any questions, contact us at",
@@ -578,5 +584,43 @@ export function buildSelfTrackingRejectedEmail(
     Subject: c.rejectedSubject,
     TextBody: intro.replace(/<[^>]+>/g, ""),
     HtmlBody: selfReturnShell(c, name, orderId, portalUrl, intro),
+  };
+}
+
+/**
+ * F4-2 A2: the warehouse now holds the customer's tracking number (Amphora's
+ * approve confirmed it). Copy approved verbatim 2026-12-03; greeting, contact
+ * line and signoff as the other SELF emails. The number and carrier are
+ * HTML-escaped (the customer typed the number).
+ */
+export function buildSelfTrackingConfirmedEmail(
+  name: string,
+  locale: Locale,
+  number: string,
+  carrier: string
+): EmailPayload {
+  const c = SELF_COPY[locale];
+  const p = 'style="font-size: 16px; color: #555;"';
+  const html = `
+    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; background-color: #f9f9f9; padding: 20px; border: 1px solid #ddd; border-radius: 8px; max-width: 600px; margin: 20px auto;">
+      <div style="text-align: center; margin-bottom: 20px;">
+        <img src="cid:embedded-image" alt="Shameless Collective Logo" style="max-width: 400px; height: auto;"/>
+      </div>
+      <div>
+        <p ${p}>${c.greeting(name)}</p>
+        <p ${p}>${c.confirmedBody(escapeHtml(number), escapeHtml(carrier))}</p>
+        <p ${p}>${c.contact}
+          <a href="mailto:${FROM}" style="color: #0073e6; text-decoration: none;">${FROM}</a>.
+        </p>
+        <p ${p}>${c.signoff}</p>
+      </div>
+    </div>
+  `;
+  return {
+    From: FROM,
+    To: "",
+    Subject: c.confirmedSubject,
+    TextBody: c.confirmedBody(number, carrier),
+    HtmlBody: html,
   };
 }

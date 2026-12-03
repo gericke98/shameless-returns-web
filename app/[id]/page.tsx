@@ -11,6 +11,7 @@ import { hasOrderAccess } from "@/lib/orderAccess";
 import { readCarrierMovement } from "@/lib/server/shipping";
 import { cancelEligibility } from "@/lib/cancelEligibility";
 import { ReturnStatusPanel } from "./components/returnStatusPanel";
+import { selfTrackingStates } from "@/lib/selfTracking";
 
 /**
  * The return submission runs as a server action on THIS segment, and it is a
@@ -75,6 +76,9 @@ export default async function OrderPage(props: OrderPageProps) {
   }
 
   const feeTable = await getFeeTable();
+  // F4-2 §3: where each live SELF submission's tracking stands, from its
+  // attempts. Display only — the action binds the submission again.
+  const selfTracking = await selfTrackingStates(params.id);
 
   const locale = readLocale((await cookies()).get(LOCALE_COOKIE)?.value);
 
@@ -112,6 +116,7 @@ export default async function OrderPage(props: OrderPageProps) {
           id={orderData.id}
           allProducts={allProducts}
           statusPanel={statusPanel}
+          selfTracking={selfTracking}
         />
       </FeesProvider>
     </LocaleProvider>

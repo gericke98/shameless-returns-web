@@ -96,11 +96,11 @@ describe("Codex #2: an operator's confirmation is applied by effect identity, no
                      'pm-msg-1', 'confirmed', gen_random_uuid(), 'santi', now())`, [SHIP]);
     await q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state, decided_by, decided_at)
              VALUES ($1, $2, 'NX9', 'NACEX', 'https://nacex/NX9', 'verified', 'ops', now())`, [ATTEMPT, SHIP]);
-    amphora.approve.mockResolvedValueOnce({ id: "RET 9", internal_status: "APROVED", carrier: "NACEX", carrier_number: "NX9" });
-
     expect(await returnLifecycle(input)).toEqual({ done: true });
 
-    expect(amphora.approve).toHaveBeenCalledTimes(1);
+    // F4-2 §1: the run never approves — the verified attempt's writer created
+    // the approval effect, and the unplanned-effect executor dispatches it.
+    expect(amphora.approve).not.toHaveBeenCalled();
     expect(http.post).not.toHaveBeenCalled(); // the reminder was never sent again
     const reminder = (await q(`SELECT * FROM shipment_effects WHERE kind = 'notify' AND command_key = 'reminder'`))[0];
     expect(reminder).toMatchObject({ state: "resolved", resolution: "confirmed" });

@@ -71,7 +71,7 @@ function providerFor(scope: LifecycleScope, shipmentId: string, effect: PlannedE
       if (effect.commandKey === "reminder") {
         return { ...notifyEffect(scope, shipmentId, "reminder"), claimGuard: () => reminderClaimGuard };
       }
-      return notifyEffect(scope, shipmentId, effect.commandKey as NotifyTemplate);
+      return notifyEffect(scope, shipmentId, effect.commandKey);
   }
 }
 
@@ -226,17 +226,4 @@ export async function selfWaitState(job: VerifiedOrderId, input: LifecycleInput,
     alertAt: ms(row.alert_at),
     now: ms(row.now),
   };
-}
-
-/** R4: approve the Amphora ticket with a VERIFIED attempt's carrier data. */
-export async function approveAttempt(
-  job: VerifiedOrderId,
-  input: LifecycleInput,
-  shipmentId: string,
-  attemptId: string
-): Promise<EffectResult> {
-  const scope = scopeOf(job, input);
-  const ref = { shipmentId, kind: "amphora_approve" as const, commandKey: attemptId };
-  await ensureEffect(scope, ref);
-  return runEffect({ ...(amphoraApproveEffect(scope, shipmentId, attemptId) as any), ref, scope });
 }

@@ -3,15 +3,9 @@
 // WHEN the tracking-capture panel is offered, which is a different question
 // from "is this a self-booked order".
 //
-// `returnMethod` is written BEFORE the Stripe redirect and — until the reset
-// was fixed — was never cleared, so gating on it alone showed the panel forever
-// to a customer who abandoned checkout or cancelled. That is not merely
-// cosmetic: `submitReturnTracking` only checks `returnMethod === "SELF"`, so it
-// would accept the submission, write tracking onto an order with no return, and
-// fire an `approveAmphoraReturn` 404 into a false ops alert.
-//
-// The honest gate is the pair of facts that describe the state: a self-booked
-// return HAS been submitted, and its tracking has NOT.
+// Before F4-2 the gate was order columns (`returnMethod`, `returnSubmittedAt`,
+// `locator`), which named no submission. It is now one state per live
+// self-booked submission, from its tracking attempts.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
@@ -22,8 +16,8 @@ afterEach(cleanup);
 // Here it only has to be identifiable, and its real module imports a server
 // action that pulls in the database.
 vi.mock("@/app/[id]/components/trackingCapture", () => ({
-  TrackingCapture: ({ id }: { id: string }) => (
-    <div data-testid="tracking-capture">{id}</div>
+  TrackingCapture: ({ id, submissionId }: { id: string; submissionId: string }) => (
+    <div data-testid="tracking-capture" data-submission={submissionId}>{id}</div>
   ),
 }));
 
@@ -45,17 +39,9 @@ vi.mock("@/lib/i18n/context", () => ({
 
 import { ClientOrder } from "@/app/[id]/clientOrder";
 
-/** The order row, in whatever state the case under test needs. */
-function renderOrder(over: Record<string, any>) {
-  const order = {
-    id: "13221047697734",
-    email: "customer@example.com",
-    returnMethod: null,
-    locator: null,
-    returnSubmittedAt: null,
-    trackingSubmittedAt: null,
-    ...over,
-  };
+/** The order, with the server-read SELF tracking states (F4-2 §3). */
+function renderOrder(selfTracking: Array<{ submissionId: string; state: "awaiting" | "pending" | "verified" }>) {
+  const order = { id: "13221047697734", orderNumber: "#1", email: "customer@example.com" };
   render(
     <ClientOrder
       name="Ferran"
@@ -63,45 +49,43 @@ function renderOrder(over: Record<string, any>) {
       order={order as any}
       id={order.id}
       allProducts={[]}
+      selfTracking={selfTracking}
     />
   );
 }
 
-const panel = () => screen.queryByTestId("tracking-capture");
+const panel = () => screen.queryAllByTestId("tracking-capture");
 
+// F4-2 §3: the gate is the submission's attempts, read on the server
+// (lib/selfTracking.ts selfTrackingStates), never order columns.
 describe("the tracking-capture panel", () => {
-  it("is offered once a self-booked return has been submitted", () => {
-    renderOrder({
-      returnMethod: "SELF",
-      returnSubmittedAt: new Date("2026-08-20T10:00:00Z"),
-    });
-
-    expect(panel()).toBeTruthy();
+  it("is offered for a live self-booked submission with no open attempt, bound to that submission", () => {
+    renderOrder([{ submissionId: "sub-1", state: "awaiting" }]);
+    expect(panel().map((p) => p.dataset.submission)).toEqual(["sub-1"]);
   });
 
-  it("is not offered to a customer who chose SELF and never submitted", () => {
-    // `returnMethod` is written before the Stripe redirect, so this is exactly
-    // what an abandoned checkout looks like. There is no return, and
-    // submitReturnTracking would nonetheless accept a tracking number for it.
-    renderOrder({ returnMethod: "SELF", returnSubmittedAt: null });
-
-    expect(panel()).toBeNull();
+  it("is not offered when the server lists no self-booked submission (none, abandoned checkout, another method)", () => {
+    renderOrder([]);
+    expect(panel()).toEqual([]);
   });
 
-  it("is withdrawn once the customer has given us their tracking number", () => {
-    renderOrder({
-      returnMethod: "SELF",
-      returnSubmittedAt: new Date("2026-08-20T10:00:00Z"),
-      trackingSubmittedAt: new Date("2026-08-21T09:00:00Z"),
-      locator: "JD0123456789",
-    });
-
-    expect(panel()).toBeNull();
+  it("is replaced by the waiting note while ops reviews the number", () => {
+    renderOrder([{ submissionId: "sub-1", state: "pending" }]);
+    expect(panel()).toEqual([]);
+    expect(screen.getByText(en.tracking.pending)).toBeTruthy();
   });
 
-  it("is never offered on a return we booked ourselves", () => {
-    renderOrder({ returnMethod: "CORREOS", locator: "PQ1ES" });
+  it("is withdrawn once the number is verified", () => {
+    renderOrder([{ submissionId: "sub-1", state: "verified" }]);
+    expect(panel()).toEqual([]);
+  });
 
-    expect(panel()).toBeNull();
+  it("one panel per awaiting submission", () => {
+    renderOrder([
+      { submissionId: "sub-1", state: "awaiting" },
+      { submissionId: "sub-2", state: "verified" },
+      { submissionId: "sub-3", state: "awaiting" },
+    ]);
+    expect(panel().map((p) => p.dataset.submission)).toEqual(["sub-1", "sub-3"]);
   });
 });

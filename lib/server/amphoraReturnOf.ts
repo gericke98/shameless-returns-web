@@ -107,26 +107,4 @@ export async function registrationOfAmphoraReturn(
   };
 }
 
-/**
- * F4-4a R3-5 / K6, for a pin made OUTSIDE the lifecycle's effect engine
- * (lib/pinSelfTracking.ts): read under the submission → shipment →
- * registration locks, true only while the submission's parcel is live and its
- * shipment is the parcel's only live member — the same condition the
- * lifecycle's amphora_approve claim guard holds (providers/amphoraApprove.ts).
- */
-export async function soleLiveMemberOfLiveParcel(orderId: VerifiedOrderId, submissionId: string): Promise<boolean> {
-  const results = await writeDb(orderId).transact([
-    sql`SELECT id FROM return_submissions WHERE id = ${submissionId} AND order_id = ${orderId} FOR UPDATE`,
-    sql`SELECT id FROM return_shipments WHERE submission_id = ${submissionId} AND order_id = ${orderId} FOR UPDATE`,
-    sql`SELECT r.id FROM parcel_registrations r
-         WHERE r.id = (SELECT registration_id FROM return_shipments WHERE submission_id = ${submissionId})
-         FOR UPDATE`,
-    sql`SELECT 1 FROM return_shipments sh
-          JOIN parcel_registrations r ON r.id = sh.registration_id AND r.order_id = sh.order_id
-         WHERE sh.submission_id = ${submissionId} AND sh.order_id = ${orderId}
-           AND r.state = 'live' AND sh.cancelled_at IS NULL
-           AND NOT EXISTS (SELECT 1 FROM return_shipments o
-                            WHERE o.registration_id = sh.registration_id AND o.id <> sh.id AND o.cancelled_at IS NULL)`,
-  ]);
-  return (results[3] ?? []).length === 1;
-}
+

@@ -341,6 +341,8 @@ export type ClientOrderProps = {
    * decide where it sits.
    */
   statusPanel?: ReactNode;
+  /** F4-2 §3: each live self-booked submission and where its tracking stands (lib/selfTracking.ts). */
+  selfTracking?: Array<{ submissionId: string; state: "awaiting" | "pending" | "verified" }>;
 };
 
 export type ClientOrderWindowContentProps = {

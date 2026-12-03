@@ -24,6 +24,7 @@ const ClientOrderShell = ({
   id,
   allProducts,
   statusPanel,
+  selfTracking = [],
 }: ClientOrderProps) => {
   const wizard = usePortalWizard();
   const [isPending, startTransition] = useTransition();
@@ -41,24 +42,22 @@ const ClientOrderShell = ({
               strip above the logo. Server-rendered in page.tsx and passed
               down, so eligibility is never decided on the client. */}
           {statusPanel}
-          {/* Gated on the two facts that actually describe "a self-booked
-              return is waiting for its tracking number", not on the lane alone.
-              `returnMethod` is written BEFORE the Stripe redirect and is not
-              evidence a return exists: a customer who abandoned checkout would
-              otherwise be shown this panel forever, and `submitReturnTracking`
-              would accept the submission (it only checks the lane), writing
-              tracking onto an order with no return and firing an
-              `approveAmphoraReturn` 404 into a false ops alert. */}
-          {order.returnSubmittedAt != null && order.trackingSubmittedAt == null && (
-            <TrackingCapture id={order.id} orderNumber={order.orderNumber} />
+          {/* F4-2 §3: one capture per live self-booked submission still
+              waiting for its tracking, and the "waiting for ops" note for one
+              whose number is under review — from its attempts (server-read in
+              page.tsx), never from order columns. */}
+          {selfTracking.map((self) =>
+            self.state === "awaiting" ? (
+              <TrackingCapture
+                key={self.submissionId}
+                id={order.id}
+                submissionId={self.submissionId}
+                orderNumber={order.orderNumber}
+              />
+            ) : self.state === "pending" ? (
+              <p key={self.submissionId} className="text-sm font-bold">{t.tracking.pending}</p>
+            ) : null
           )}
-          {/* Saved but waiting for ops to confirm it with the carrier: from
-              the stored state, so it survives a reload (Codex review). */}
-          {order.returnSubmittedAt != null &&
-            order.trackingSubmittedAt != null &&
-            order.trackingVerifiedAt == null && (
-              <p className="text-sm font-bold">{t.tracking.pending}</p>
-            )}
           <OrderWindow
             name={name}
             items={items}

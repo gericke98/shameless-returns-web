@@ -19,6 +19,8 @@ import {
   buildCorreosEmail,
   buildSelfReturnInstructionsEmail,
   buildSelfReturnReminderEmail,
+  buildSelfTrackingConfirmedEmail,
+  buildSelfTrackingRejectedEmail,
   type EmailPayload,
   type ExchangeInfo,
 } from "@/lib/emails";
@@ -32,16 +34,36 @@ import { rowsOf, type ProviderEffect } from "./common";
 import { notifyConfig } from "./config";
 
 /**
- * The customer emails the lifecycle sends. `tracking-confirmed` (R4) is NOT
- * here: no template for it exists in the codebase, and customer copy is not
- * written by this task.
+ * The customer emails the lifecycle sends. A lane template's command key IS
+ * its name; a SELF tracking email is about ONE attempt, so its command key is
+ * `<template>:<attempt id>` (F4-2 §3, A2) — the attempt id is explicit data in
+ * the key, the effect's identity, never matched from content.
  */
-export type NotifyTemplate = "label" | "collection" | "instructions" | "reminder";
+export type NotifyTemplate = "label" | "collection" | "instructions" | "reminder" | "tracking-rejected" | "tracking-confirmed";
+type AttemptTemplate = "tracking-rejected" | "tracking-confirmed";
+const ATTEMPT_TEMPLATES: readonly AttemptTemplate[] = ["tracking-rejected", "tracking-confirmed"];
+const LANE_TEMPLATES: readonly NotifyTemplate[] = ["label", "collection", "instructions", "reminder"];
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A notify command key, read as the effect's identity: its template and, for an attempt email, the attempt. */
+export function notifyKey(commandKey: string): { template: NotifyTemplate; attemptId: string | null } {
+  if ((LANE_TEMPLATES as readonly string[]).includes(commandKey)) return { template: commandKey as NotifyTemplate, attemptId: null };
+  const sep = commandKey.indexOf(":");
+  const template = commandKey.slice(0, sep) as AttemptTemplate;
+  const attemptId = commandKey.slice(sep + 1);
+  if (sep > 0 && ATTEMPT_TEMPLATES.includes(template) && UUID.test(attemptId)) return { template, attemptId };
+  throw new Error(`no notify template for command key "${commandKey}"`);
+}
+
+/** The command key of an attempt's email. */
+export const attemptNotifyKey = (template: AttemptTemplate, attemptId: string) => `${template}:${attemptId}`;
 
 type Vars =
   | { template: "label"; name: string; exchange: ExchangeInfo | null }
   | { template: "collection"; name: string; exchange: ExchangeInfo | null; tracking: { number: string | null; url: string | null } }
-  | { template: "instructions" | "reminder"; name: string; orderId: string; portalUrl: string };
+  | { template: "instructions" | "reminder"; name: string; orderId: string; portalUrl: string }
+  | { template: "tracking-rejected"; name: string; orderId: string; portalUrl: string; number: string }
+  | { template: "tracking-confirmed"; name: string; number: string; carrier: string };
 
 export type NotifyRequest = {
   template: NotifyTemplate;
@@ -67,11 +89,16 @@ export function render(request: Pick<NotifyRequest, "locale" | "vars">): EmailPa
       return buildSelfReturnInstructionsEmail(v.name, request.locale, v.orderId, v.portalUrl);
     case "reminder":
       return buildSelfReturnReminderEmail(v.name, request.locale, v.orderId, v.portalUrl);
+    case "tracking-rejected":
+      return buildSelfTrackingRejectedEmail(v.name, request.locale, v.orderId, v.portalUrl, v.number);
+    case "tracking-confirmed":
+      return buildSelfTrackingConfirmedEmail(v.name, request.locale, v.number, v.carrier);
   }
 }
 
-export function notifyEffect(scope: LifecycleScope, shipmentId: string, template: NotifyTemplate): ProviderEffect<NotifyRequest> {
+export function notifyEffect(scope: LifecycleScope, shipmentId: string, commandKey: string): ProviderEffect<NotifyRequest> {
   const { submissionId, orderId } = scope;
+  const { template, attemptId } = notifyKey(commandKey);
   const shipmentScope = sql`sh.id = ${shipmentId} AND sh.submission_id = ${submissionId} AND sh.order_id = ${orderId}`;
 
   return {
@@ -129,6 +156,23 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, template
           exchange,
           tracking: { number: shipment.locator ?? null, url: shipment.carrier_url ?? null },
         };
+      } else if (template === "tracking-rejected" || template === "tracking-confirmed") {
+        // The attempt this email is about: of THIS shipment, in the state the email states.
+        const [attempt] = rowsOf(
+          await readQuery(sql`
+            SELECT t.state, t.locator, t.carrier FROM tracking_attempts t
+              JOIN return_shipments sh ON sh.id = t.shipment_id
+             WHERE t.id = ${attemptId} AND ${shipmentScope}`)
+        );
+        if (!attempt) throw new FatalError(`tracking attempt ${attemptId} is not shipment ${shipmentId}'s`);
+        const expected = template === "tracking-rejected" ? ["rejected"] : ["verified", "superseded"];
+        if (!expected.includes(attempt.state)) {
+          throw new FatalError(`tracking attempt ${attemptId} is ${attempt.state}: no ${template} email`);
+        }
+        vars =
+          template === "tracking-rejected"
+            ? { template, name: order.shippingName, orderId: order.id, portalUrl: notifyConfig(template).app.publicUrl, number: String(attempt.locator) }
+            : { template, name: order.shippingName, number: String(attempt.locator), carrier: String(attempt.carrier) };
       } else {
         vars = { template, name: order.shippingName, orderId: order.id, portalUrl: notifyConfig(template).app.publicUrl };
       }

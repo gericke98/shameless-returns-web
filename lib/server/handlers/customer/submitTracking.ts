@@ -1,28 +1,31 @@
 import "server-only";
-// The capture half of a self-booked return (F1 spec §4 `submitTracking`): the
-// customer tells us who they shipped with and the tracking number, and we
-// tell the warehouse. Wrapped by `customerAction` in actions/tracking.ts.
+// The capture half of a self-booked return (F1 spec §4 `submitTracking`; F4-2
+// §3, R3): the customer tells us who they shipped with and the tracking
+// number, for the submission the portal NAMES (bound to the session's order by
+// `submissionOf`). Wrapped by `customerAction` in actions/tracking.ts.
 //
-// The claim is made for an IDENTIFIED self-booked submission
-// (`activeSelfSubmission`), never inferred from `orders.return_method`, which
-// is written before checkout; and it is one transaction that serializes with
-// a cancellation (`claimTracking`).
+// The number becomes a `tracking_attempts` row (lib/selfTracking.ts), never an
+// `orders.*` write: verified by the carrier → the attempt is `verified` with
+// its Amphora approval effect, dispatched after the commit by the
+// unplanned-effect executor; otherwise `submitted` for ops to confirm.
 import { z } from "zod";
 import { carrierByCode, checkTrackingNumber, type TrackingNumberProblem } from "@/lib/carriers";
 import { checkTrackingUrl } from "@/lib/trackingUrl";
 import { verifyWithCarrier } from "@/lib/carrierLookup";
-import { pinSelfTracking } from "@/lib/pinSelfTracking";
 import { ok, refuse, type HandlerResult } from "@/lib/actionResult";
 import type { CustomerContext } from "@/lib/server/actions";
-import { alertOps } from "@/lib/server/opsAlert";
 import { dashboardLinkForAlert } from "@/lib/server/serviceEnv";
-import { activeSelfSubmission, claimTracking } from "@/lib/server/submissionScope";
+import { submissionOf } from "@/lib/server/submissionScope";
+import { submitTrackingAttempt } from "@/lib/selfTracking";
+import { startEffectDispatch, wakeLifecycle } from "@/lib/lifecycle/run";
 
 // Transport bounds only, deliberately above the domain limits
 // (MAX_TRACKING_NUMBER_LENGTH 64, MAX_TRACKING_URL_LENGTH 512): an over-long
 // value is the domain's `too-long` / `invalid-url`, which the portal words.
 export const submitTrackingInput = z.strictObject({
   expectedOrderId: z.string(),
+  /** R3: the submission this tracking is for, as the order page rendered it. */
+  submissionId: z.string().max(64),
   carrierCode: z.string().max(64),
   trackingNumber: z.string().max(1000),
   trackingUrl: z.string().max(4000).optional(),
@@ -35,7 +38,8 @@ export type TrackingRefusal =
   | "missing-url"
   | "invalid-url"
   | "not-at-carrier"
-  | "already-submitted";
+  | "already-submitted"
+  | "tracking-in-use";
 
 export async function submitTrackingHandler(
   ctx: CustomerContext,
@@ -47,17 +51,14 @@ export async function submitTrackingHandler(
   const carrier = carrierByCode(carrierCode);
   if (!carrier) return refuse("unknown-carrier");
 
-  // Read fresh (never React's request `cache()`), so a second submit in the
-  // same request sees the first one's locator.
   const order = await ctx.order.read();
-  const submission = order ? await activeSelfSubmission(id) : null;
+  const submission = order ? await submissionOf(id, input.submissionId) : null;
   if (!order || !submission) return refuse("no-active-self-return");
 
   // The same check the portal runs as the customer types (lib/carriers):
   // never a coerced non-string, bounded, not the customer's own order number
   // (#311595, #313127 sent theirs and Amphora pinned it), and one this
-  // carrier's link can be built from. Before the write-once claim below, so a
-  // refusal writes nothing anywhere and the customer can correct it.
+  // carrier's link can be built from. Before anything is written.
   const checkedNumber = checkTrackingNumber(carrier, trackingNumber, order);
   if (!checkedNumber.ok) return refuse(checkedNumber.reason);
   const number = checkedNumber.number;
@@ -74,103 +75,39 @@ export async function submitTrackingHandler(
     carrierUrl = checked.url;
   }
 
-  // Idempotency, and the reason it matters more here than anywhere else:
-  // Amphora pins `carrier_number` at approve. Re-approving 422s, and
-  // cancel-and-recreate hands back the OLD number — so a second submit would
-  // desync the warehouse permanently. Stop before Amphora, not after.
-  if (order.locator) {
-    console.warn(
-      `Order ${id}: tracking ${order.locator} already submitted — refusing to replace it.`
-    );
-    return refuse("already-submitted");
-  }
-
-  // A number reaches Amphora (write-once) only once it is verified
-  // (docs/superpowers/plans/2026-11-24-verify-tracking-before-pin.md).
-  // Asked BEFORE the claim, so a number the carrier says it does not know
-  // writes nothing and the customer can correct it (#311595 and #313127 sent
-  // their order number; Correos even returns a parcel for "313127" by
-  // reference, which the verdict refuses). "unreadable" (timeout, a page we do
-  // not recognise) proves nothing either way: it neither refuses the customer
-  // nor approves, it goes to ops like a carrier we cannot ask.
+  // A number reaches Amphora (write-once) only once it is verified. Asked
+  // BEFORE the write, so a number the carrier says it does not know writes
+  // nothing and the customer can correct it. "unreadable" proves nothing
+  // either way: it goes to ops like a carrier we cannot ask.
   const verdict = carrier.verify ? await verifyWithCarrier(carrier.verify, number) : null;
   if (verdict === "unknown") return refuse("not-at-carrier");
-  const verified = verdict === "verified";
 
-  // Written together, and BEFORE Amphora: `carrier` must never be null on a row
-  // that has a locator, or `tracksWithCorreos` reads the null as "our own
-  // Correos label" and sends a foreign tracking number to localizador.correos.es.
-  // The check constraint enforces the same thing at the database.
-  //
-  // The `if (order.locator)` check above is only a fast-path rejection — it is
-  // check-then-act, and two near-simultaneous submits (a double-click that
-  // beats the disabled state, a retried POST, two open tabs) can both read
-  // `locator` as null before either write lands. If both then reached
-  // Amphora, the second call's carrier_number would be rejected as write-once
-  // — but if both reached this UPDATE unconditionally, the second write would
-  // still overwrite the row, leaving our DB and the dashboard pointing at a
-  // carrier Amphora never pinned. That is the exact desync this task exists
-  // to prevent, so the database, not this function, must decide who wins:
-  // `isNull(orders.locator)` in the WHERE clause means only a row that STILL
-  // has no locator gets written, and `.returning()` tells us whether ours was
-  // the write that landed. Only the winner may go on to call Amphora, because
-  // Amphora's pin cannot be undone.
-  //
-  // F1: the write is `claimTracking`, one transaction that first locks the
-  // identified submission (`FOR UPDATE`) and re-checks it is still accepted
-  // and unheld, so a concurrent cancellation either wins first (this is then
-  // `no-active-self-return`) or waits for this claim to commit.
-  const claimed = await claimTracking(submission, {
-    locator: number,
-    carrier: carrier.code,
-    carrierUrl,
-    verifiedBy: verified ? carrier.verify! : null,
-  });
-
-  if (!claimed) {
-    // Either the slot is taken (a racing submit) or a cancellation took the
-    // submission in between. Re-read which, so the customer sees the truth.
-    if (!(await activeSelfSubmission(id))) return refuse("no-active-self-return");
-    console.warn(
-      `Order ${id}: lost the write-once race — another submit already claimed the tracking slot.`
-    );
-    return refuse("already-submitted");
-  }
-
-  if (!verified) {
-    // Saved, NOT sent to Amphora: ops opens the link and confirms or rejects
-    // it in the dashboard (actions/selfTrackingReview.ts). Pinning an
-    // unchecked number is what this whole path exists to stop.
-    await alertOps(
-      `[returns] SELF TRACKING TO CONFIRM — ${order.orderNumber}`,
-      [
-        `A customer submitted tracking we could not check with the carrier.`,
-        `It is saved but NOT sent to the warehouse until someone confirms it.`,
-        ``,
-        `Order:     ${order.orderNumber} (id ${id})`,
-        `Customer:  ${order.email}`,
-        `Carrier:   ${carrier.code}`,
-        `Tracking:  ${number}`,
-        `Link:      ${carrierUrl}`,
-        `Why:       ${verdict === "unreadable" ? `${carrier.code} did not answer our check` : `${carrier.code} cannot be checked automatically`}`,
-        ``,
-        `Open the link. If the parcel is real, Confirm it in the dashboard;`,
-        `otherwise Reject it and the customer is asked for the right number:`,
-        dashboardLinkForAlert(),
-      ].join("\n")
-    );
-    return ok({ pending: true });
-  }
-
-  await pinSelfTracking({
-    id,
-    submissionId: submission.id,
-    orderNumber: order.orderNumber,
-    email: order.email,
+  const outcome = await submitTrackingAttempt(submission, {
     carrier: carrier.code,
     number,
     carrierUrl,
+    verifiedBy: verdict === "verified" ? `carrier:${carrier.verify}` : null,
+    why:
+      verdict === "verified"
+        ? null
+        : verdict === "unreadable"
+          ? `${carrier.code} did not answer our check`
+          : `${carrier.code} cannot be checked automatically`,
+    orderNumber: order.orderNumber,
+    email: order.email,
+    dashboardLink: dashboardLinkForAlert(),
   });
+  if (outcome.kind === "refused") return refuse(outcome.reason);
+  if (outcome.kind === "submitted") return ok({ pending: true });
 
+  // Committed: the approval is dispatched by its executor, and the SELF run
+  // (waiting for deadlines) is woken to end. Either may fail here; lifecycle
+  // recovery starts both from the rows (R7).
+  try {
+    await startEffectDispatch(id, outcome.approveEffectId);
+    await wakeLifecycle(id, submission.id, outcome.attemptId);
+  } catch (error) {
+    console.error(`[self-tracking] ${submission.id}: dispatch after commit failed; recovery owns it`, error);
+  }
   return ok({ pending: false });
 }

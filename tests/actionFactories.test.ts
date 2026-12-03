@@ -57,15 +57,15 @@ const customer = async (id: string) => [
   ["setLineSelection", (await import("@/actions/lines")).setLineSelection, { expectedOrderId: id, rowId: 1, action: "DEVOLUCIÓN", reason: "TOO_BIG", notes: "" }],
   ["clearLineSelection", (await import("@/actions/lines")).clearLineSelection, { expectedOrderId: id, rowId: 1 }],
   ["saveAddress", (await import("@/actions/address")).saveAddress, { expectedOrderId: id, name: "a", address1: "b", zip: "c", city: "d", delivery: null, deliveryBlockOffered: false }],
-  ["submitTracking", (await import("@/actions/tracking")).submitTracking, { expectedOrderId: id, carrierCode: "DHL", trackingNumber: "JD1" }],
+  ["submitTracking", (await import("@/actions/tracking")).submitTracking, { expectedOrderId: id, submissionId: "s", carrierCode: "DHL", trackingNumber: "JD1" }],
   ["cancelReturn", (await import("@/actions/cancelReturn")).cancelReturn, { expectedOrderId: id }],
 ] as Array<[string, (input: any) => Promise<any>, any]>;
 
 const admin = async () => [
   ["settleRow", (await import("@/actions/refund")).settleRow, { rowId: 1 }],
   ["saveShippingFee", (await import("@/actions/shippingFees")).saveShippingFee, { country: "ES", band: 1000, returnFee: "5.00", exchangeFee: "5.00" }],
-  ["confirmSelfTracking", (await import("@/actions/selfTrackingReview")).confirmSelfTracking, { orderId: A, submissionId: "s" }],
-  ["rejectSelfTracking", (await import("@/actions/selfTrackingReview")).rejectSelfTracking, { orderId: A, submissionId: "s" }],
+  ["confirmSelfTracking", (await import("@/actions/selfTrackingReview")).confirmSelfTracking, { orderId: A, attemptId: "s" }],
+  ["rejectSelfTracking", (await import("@/actions/selfTrackingReview")).rejectSelfTracking, { orderId: A, attemptId: "s" }],
 ] as Array<[string, (input: any) => Promise<any>, any]>;
 
 beforeEach(() => {

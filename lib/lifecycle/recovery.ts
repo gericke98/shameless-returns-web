@@ -51,6 +51,7 @@ import { SEND_FENCE_SECONDS, type EffectKind } from "./effects";
 import { approvePrerequisite } from "./providers/amphoraApprove";
 import { stopsLifecycleSql } from "./lanes";
 import { labelOnFile } from "./preconditions";
+import { everVerified } from "@/lib/trackingAttemptStates";
 import { effectConfigured } from "./providers/config";
 import { advanceGeneration, lifecycleRunState, startEffectDispatch, startLifecycle, wakeLifecycle } from "./run";
 
@@ -78,36 +79,30 @@ type Candidate = {
   next: { kind: EffectKind; commandKey: string } | null;
   /** The operator confirmations on this shipment not applied yet (§1c, T9.3), in apply order. */
   unapplied: Array<{ kind: EffectKind; commandKey: string }>;
+  /**
+   * F4-2 R7: a SELF shipment's verified attempt that recovery has not looked at
+   * since it was decided: its run, if still waiting, is woken to end.
+   */
+  verifiedAttempt: string | null;
+  /** Unfinished and not stopped, or an operator confirmation to apply: the run has work. */
+  needsRun: boolean;
 };
 
 /** The eligible submissions, oldest-checked first. */
 export async function lifecycleCandidates(limit: number): Promise<Candidate[]> {
-  return rowsOf(
-    await readQuery(sql`
-      SELECT s.id, s.order_id, sh.method,
-             next_effect.kind AS next_kind, next_effect.command_key AS next_command_key,
-             COALESCE((SELECT json_agg(json_build_object('kind', e.kind, 'commandKey', e.command_key)
-                                       ORDER BY e.seq NULLS LAST, e.created_at, e.id)
-                         FROM shipment_effects e
-                        WHERE e.shipment_id = sh.id AND e.state = 'resolved' AND e.resolution = 'confirmed'
-                          AND e.applied_at IS NULL), '[]'::json) AS unapplied
-        FROM return_submissions s
-        JOIN return_shipments sh ON sh.submission_id = s.id AND sh.order_id = s.order_id
-        LEFT JOIN LATERAL (SELECT e.kind, e.command_key FROM shipment_effects e
-                            WHERE e.shipment_id = sh.id AND e.state = 'undispatched'
-                            ORDER BY e.seq NULLS LAST, e.created_at, e.id LIMIT 1) next_effect ON true
-       WHERE ${lifecycleMayDispatch(sql`s`)}
-         AND s.processing_at < now() - ${GRACE}::interval
-         AND (
+  // The run has work: unfinished and not stopped, or an operator's
+  // confirmation to apply.
+  const needsRun = sql`(
            (
              (
                EXISTS (SELECT 1 FROM shipment_effects e
                         WHERE e.shipment_id = sh.id AND e.seq IS NOT NULL
                           AND e.state IN ('undispatched', 'dispatched'))
+               -- F4-2 §1: a SELF run waits for a verified attempt (its deadlines);
+               -- the approval is the unplanned executor's, not the run's.
                OR (sh.method = 'SELF' AND NOT EXISTS (
-                     SELECT 1 FROM shipment_effects e
-                      WHERE e.shipment_id = sh.id AND e.kind = 'amphora_approve'
-                        AND (e.state = 'confirmed' OR (e.state = 'resolved' AND e.resolution = 'confirmed'))))
+                     SELECT 1 FROM tracking_attempts t
+                      WHERE t.shipment_id = sh.id AND ${everVerified(sql`t`)}))
              )
              AND NOT EXISTS (SELECT 1 FROM shipment_effects e WHERE e.shipment_id = sh.id AND ${stopsLifecycleSql(sql`e`)})
              AND NOT (
@@ -125,7 +120,37 @@ export async function lifecycleCandidates(limit: number): Promise<Candidate[]> {
            OR EXISTS (SELECT 1 FROM shipment_effects e
                        WHERE e.shipment_id = sh.id AND e.state = 'resolved' AND e.resolution = 'confirmed'
                          AND e.applied_at IS NULL)
-         )
+  )`;
+  const selfWake = sql`(
+           -- R7 SELF wake: a verified attempt not looked at since it was decided,
+           -- while a run is recorded (a producer may have died before resuming it).
+           (sh.method = 'SELF' AND s.workflow_run_id IS NOT NULL AND EXISTS (
+                 SELECT 1 FROM tracking_attempts t
+                  WHERE t.shipment_id = sh.id AND t.state = 'verified'
+                    AND (s.lifecycle_checked_at IS NULL OR s.lifecycle_checked_at < t.decided_at)))
+  )`;
+  return rowsOf(
+    await readQuery(sql`
+      SELECT s.id, s.order_id, sh.method,
+             (SELECT t.id FROM tracking_attempts t
+               WHERE t.shipment_id = sh.id AND t.state = 'verified'
+                 AND (s.lifecycle_checked_at IS NULL OR s.lifecycle_checked_at < t.decided_at)
+               ORDER BY t.decided_at, t.id LIMIT 1) AS verified_attempt,
+             ${needsRun} AS needs_run,
+             next_effect.kind AS next_kind, next_effect.command_key AS next_command_key,
+             COALESCE((SELECT json_agg(json_build_object('kind', e.kind, 'commandKey', e.command_key)
+                                       ORDER BY e.seq NULLS LAST, e.created_at, e.id)
+                         FROM shipment_effects e
+                        WHERE e.shipment_id = sh.id AND e.state = 'resolved' AND e.resolution = 'confirmed'
+                          AND e.applied_at IS NULL), '[]'::json) AS unapplied
+        FROM return_submissions s
+        JOIN return_shipments sh ON sh.submission_id = s.id AND sh.order_id = s.order_id
+        LEFT JOIN LATERAL (SELECT e.kind, e.command_key FROM shipment_effects e
+                            WHERE e.shipment_id = sh.id AND e.state = 'undispatched'
+                            ORDER BY e.seq NULLS LAST, e.created_at, e.id LIMIT 1) next_effect ON true
+       WHERE ${lifecycleMayDispatch(sql`s`)}
+         AND s.processing_at < now() - ${GRACE}::interval
+         AND (${needsRun} OR ${selfWake})
        ORDER BY s.lifecycle_checked_at NULLS FIRST, s.id
        LIMIT ${limit}`)
   ).map((r) => ({
@@ -137,22 +162,9 @@ export async function lifecycleCandidates(limit: number): Promise<Candidate[]> {
       kind: u.kind as EffectKind,
       commandKey: String(u.commandKey),
     })),
+    verifiedAttempt: r.verified_attempt ? String(r.verified_attempt) : null,
+    needsRun: r.needs_run === true || r.needs_run === "t",
   }));
-}
-
-/** A verified SELF attempt that no approval effect exists for yet (C7 residue). */
-async function unwokenVerifiedAttempt(submissionId: string, orderId: string): Promise<string | null> {
-  const [row] = rowsOf(
-    await readQuery(sql`
-      SELECT t.id FROM tracking_attempts t
-        JOIN return_shipments sh ON sh.id = t.shipment_id
-       WHERE sh.submission_id = ${submissionId} AND sh.order_id = ${orderId} AND sh.method = 'SELF'
-         AND t.state = 'verified'
-         AND NOT EXISTS (SELECT 1 FROM shipment_effects e
-                          WHERE e.shipment_id = sh.id AND e.kind = 'amphora_approve' AND e.command_key = t.id::text)
-       ORDER BY t.decided_at, t.id LIMIT 1`)
-  );
-  return row ? String(row.id) : null;
 }
 
 /** Stamp the candidate as checked: it moves to the back of the next scan. */
@@ -188,6 +200,19 @@ export async function recoverLifecycles(
     const job = mint(orderId);
     try {
       await stampChecked(job, submissionId);
+      // R7 SELF wake: its tracking is verified; a run still waiting is woken
+      // to end. Nothing is (re)started for it: the approval is not the run's.
+      if (candidate.method === "SELF" && candidate.verifiedAttempt) {
+        const { state } = await lifecycleRunState(submissionId, orderId);
+        if (state === "running" || state === "pending") {
+          report.running++;
+          if ((await wakeLifecycle(job, submissionId, candidate.verifiedAttempt)).woken) {
+            report.woken.push({ submission: submissionId, attempt: candidate.verifiedAttempt });
+          }
+          continue;
+        }
+        if (!candidate.needsRun) continue;
+      }
       // What the run does first needs its configuration here (see the header).
       const first = candidate.unapplied.length > 0 ? candidate.unapplied : candidate.next ? [candidate.next] : [];
       const unconfigured = first.find((effect) => !effectConfigured(effect));
@@ -198,12 +223,6 @@ export async function recoverLifecycles(
       const { generation, state } = await lifecycleRunState(submissionId, orderId);
       if (state === "running") {
         report.running++;
-        if (candidate.method === "SELF") {
-          const attempt = await unwokenVerifiedAttempt(submissionId, orderId);
-          if (attempt && (await wakeLifecycle(job, submissionId, attempt)).woken) {
-            report.woken.push({ submission: submissionId, attempt });
-          }
-        }
         continue;
       }
       // none: the start never happened or was never recorded; pending: its

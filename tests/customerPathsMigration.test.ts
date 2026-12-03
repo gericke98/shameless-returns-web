@@ -107,6 +107,14 @@ describe("drizzle/0020 — the database's own invariants", () => {
     await q(`UPDATE tracking_attempts SET state = 'verified', decided_by = 'ops', decided_at = now() WHERE shipment_id = $1`, [SHIP3]);
   });
 
+  it("the number-claim index has exactly lib/trackingAttemptStates.ts's predicate", async () => {
+    const { NUMBER_CLAIMING_STATES } = await import("@/lib/trackingAttemptStates");
+    const [{ indexdef }] = await q(`SELECT indexdef FROM pg_indexes WHERE indexname = 'tracking_attempts_number_claim_uq'`);
+    const listed = Array.from(String(indexdef).matchAll(/'([a-z_]+)'::text/g)).map((m) => m[1]).sort();
+    expect(listed).toEqual([...NUMBER_CLAIMING_STATES].sort());
+    expect(indexdef).toMatch(/number_released_at IS NULL/);
+  });
+
   it("an effect has exactly one owner; a registration effect is a notify, unplanned, unique per command", async () => {
     await seed.submission(SUB);
     await seed.registration();

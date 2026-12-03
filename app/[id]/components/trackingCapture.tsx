@@ -28,7 +28,7 @@ import { useT } from "@/lib/i18n/context";
  * the customer's order number (#311595 and #313127 sent theirs, and Amphora
  * pinned it), and it must be one this carrier can link (NACEX needs agency/note).
  */
-export function TrackingCapture({ id, orderNumber }: { id: string; orderNumber: string }) {
+export function TrackingCapture({ id, submissionId, orderNumber }: { id: string; submissionId: string; orderNumber: string }) {
   const t = useT();
   const [carrier, setCarrier] = useState(CARRIERS[0].code);
   const [number, setNumber] = useState("");
@@ -180,6 +180,7 @@ export function TrackingCapture({ id, orderNumber }: { id: string; orderNumber: 
           startTransition(async () => {
             const outcome = await callAction(submitTracking, {
               expectedOrderId: id,
+              submissionId,
               carrierCode: carrier,
               trackingNumber: trimmed,
               ...(needsLink ? { trackingUrl: link.trim() } : {}),

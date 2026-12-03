@@ -1,0 +1,337 @@
+import "server-only";
+// SELF tracking on attempts (F4-2 §3, rev 2 R3, rev 3 Q6). NOT "use server".
+//
+// The customer's tracking number, and ops' decision on it, are rows of
+// `tracking_attempts` — never `orders.*`. Every writer here is ONE transaction
+// under the R3-5 lock order (submission → its shipment → its registration),
+// then ONE statement that decides from the rows it locked:
+//
+//   customer submit  → an attempt `verified` (the carrier said so) with its
+//                      `amphora_approve` effect keyed by the attempt id, or
+//                      `submitted` with an outbox alert for ops to confirm;
+//   ops confirm      → `submitted → verified` (CAS) with the approve effect;
+//   ops reject       → `submitted → rejected` (CAS) with the durable
+//                      `notify:tracking-rejected:<attempt id>` email effect.
+//
+// After the commit the caller starts the unplanned-effect executor
+// (lib/lifecycle/run.ts startEffectDispatch) and wakes the SELF run; a crash in
+// between is lifecycle recovery's (R7). The approve effect's claim guard is the
+// ONLY path to Amphora's approve (lib/lifecycle/providers/amphoraApprove.ts).
+//
+// Q6: a carrier number is claimed by the attempt that verified it — partial
+// UNIQUE (carrier, number_key) over `verified|superseded` not released
+// (drizzle/0020). A number another attempt holds is never verified again: the
+// new attempt stays `submitted` and ops is told (`tracking-in-use`).
+import { sql, type SQL } from "drizzle-orm";
+import { readQuery, writeDb } from "@/db/drizzle";
+import type { VerifiedOrderId, VerifiedSubmission } from "@/lib/server/identity";
+import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
+import { lifecycleMayDispatch } from "@/lib/submissionStates";
+import { claimsNumber, everVerified } from "@/lib/trackingAttemptStates";
+
+const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
+
+/** The number as the claim compares it: what drizzle/0020's generated `number_key` stores. */
+const numberKey = (number: string) => sql`upper(regexp_replace(${number}::text, '\\s', '', 'g'))`;
+
+/** Another attempt holds this carrier number (Q6). */
+const numberHeld = (carrier: string, number: string, except: SQL = sql`true`) => sql`EXISTS (
+  SELECT 1 FROM tracking_attempts held
+   WHERE held.carrier = ${carrier} AND held.number_key = ${numberKey(number)}
+     AND ${claimsNumber(sql`held`)}
+     AND ${except})`;
+
+/** The R3-5 prefix for one submission's SELF shipment and its parcel. */
+function selfLocks(orderId: string, submissionId: string): SQL[] {
+  return [
+    sql`SELECT id FROM return_submissions WHERE id = ${submissionId} AND order_id = ${orderId} FOR UPDATE`,
+    sql`SELECT id FROM return_shipments WHERE submission_id = ${submissionId} AND order_id = ${orderId} ORDER BY id FOR UPDATE`,
+    sql`SELECT r.id FROM parcel_registrations r
+         WHERE r.order_id = ${orderId}
+           AND r.id IN (SELECT registration_id FROM return_shipments WHERE submission_id = ${submissionId} AND order_id = ${orderId})
+         ORDER BY r.id FOR UPDATE`,
+  ];
+}
+
+/** A unique index decided a race this transaction lost; nothing was written. */
+function lostRace(error: any): "one-open" | "number-claim" | null {
+  const code = error?.code ?? error?.cause?.code;
+  const constraint = error?.constraint ?? error?.cause?.constraint;
+  if (code !== "23505") return null;
+  if (constraint === "tracking_attempts_one_open") return "one-open";
+  if (constraint === "tracking_attempts_number_claim_uq") return "number-claim";
+  return null;
+}
+
+export type SubmitAttempt = {
+  carrier: string;
+  number: string;
+  carrierUrl: string;
+  /** `carrier:<code>` when the carrier itself confirmed the number; null when ops must. */
+  verifiedBy: string | null;
+  /** For ops' alert: why the carrier could not verify it (null when it did). */
+  why: string | null;
+  orderNumber: string;
+  email: string | null;
+  dashboardLink: string;
+};
+
+export type SubmitOutcome =
+  | { kind: "verified"; attemptId: string; approveEffectId: string }
+  | { kind: "submitted"; attemptId: string }
+  | { kind: "refused"; reason: "no-active-self-return" | "already-submitted" | "tracking-in-use" };
+
+/**
+ * The customer's tracking for THIS submission (R3: the portal names it, bound
+ * by `submissionOf`). Refused, writing nothing, when the submission has no live
+ * SELF shipment it may still dispatch for, or that shipment already has an
+ * attempt `submitted|verified`.
+ */
+export async function submitTrackingAttempt(sub: VerifiedSubmission, a: SubmitAttempt): Promise<SubmitOutcome> {
+  const attemptId = crypto.randomUUID();
+  const toConfirm = {
+    dedupeKey: `self-tracking-to-confirm:${attemptId}`,
+    subject: `[returns] SELF TRACKING TO CONFIRM — ${a.orderNumber}`,
+    body: [
+      `A customer submitted tracking we have not verified with the carrier.`,
+      `It is saved but NOT sent to the warehouse until someone confirms it.`,
+      ``,
+      `Order:      ${a.orderNumber} (id ${sub.orderId})`,
+      `Submission: ${sub.id}`,
+      `Attempt:    ${attemptId}`,
+      `Customer:   ${a.email ?? "(no email)"}`,
+      `Carrier:    ${a.carrier}`,
+      `Tracking:   ${a.number}`,
+      `Link:       ${a.carrierUrl}`,
+      `Why:        ${a.why ?? "the number is held by another return"}`,
+      ``,
+      `Open the link. If the parcel is real, Confirm it in the dashboard;`,
+      `otherwise Reject it and the customer is asked for the right number:`,
+      a.dashboardLink,
+    ].join("\n"),
+  };
+  const inUse = {
+    dedupeKey: `tracking-in-use:${attemptId}`,
+    subject: `[returns] TRACKING NUMBER ALREADY CLAIMED — ${a.orderNumber}`,
+    body: [
+      `A customer gave a carrier number another return already holds. It was`,
+      `NOT verified; the attempt waits for a human in "Tracking to confirm".`,
+      ``,
+      `Order:      ${a.orderNumber} (id ${sub.orderId})`,
+      `Attempt:    ${attemptId}`,
+      `Carrier:    ${a.carrier}`,
+      `Tracking:   ${a.number}`,
+    ].join("\n"),
+  };
+  const verified = a.verifiedBy !== null;
+  const statement = sql`
+    WITH target AS (
+      SELECT sh.id AS shipment_id
+        FROM return_shipments sh
+        JOIN return_submissions s ON s.id = sh.submission_id AND s.order_id = sh.order_id
+       WHERE sh.submission_id = ${sub.id} AND sh.order_id = ${sub.orderId}
+         AND sh.method = 'SELF' AND sh.cancelled_at IS NULL
+         AND ${lifecycleMayDispatch(sql`s`)}
+    ),
+    busy AS (
+      SELECT 1 FROM tracking_attempts t JOIN target ON t.shipment_id = target.shipment_id
+       WHERE t.state IN ('submitted', 'verified')
+    ),
+    held AS (SELECT ${numberHeld(a.carrier, a.number)} AS yes),
+    ins AS (
+      INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, source, state, decided_by, decided_at)
+      SELECT ${attemptId}::uuid, target.shipment_id, ${a.number}, ${a.carrier}, ${a.carrierUrl}, 'portal',
+             CASE WHEN ${verified} AND NOT (SELECT yes FROM held) THEN 'verified' ELSE 'submitted' END,
+             CASE WHEN ${verified} AND NOT (SELECT yes FROM held) THEN ${a.verifiedBy}::text END,
+             CASE WHEN ${verified} AND NOT (SELECT yes FROM held) THEN now() END
+        FROM target
+       WHERE NOT EXISTS (SELECT 1 FROM busy)
+      RETURNING id, state, shipment_id
+    ),
+    eff AS (
+      INSERT INTO shipment_effects (shipment_id, kind, command_key)
+      SELECT ins.shipment_id, 'amphora_approve', ins.id::text FROM ins WHERE ins.state = 'verified'
+      RETURNING id
+    ),
+    q1 AS (${opsAlertStatement(toConfirm, sql`EXISTS (SELECT 1 FROM ins WHERE ins.state = 'submitted')`)}),
+    q2 AS (${opsAlertStatement(inUse, sql`EXISTS (SELECT 1 FROM ins WHERE ins.state = 'submitted') AND (SELECT yes FROM held)`)})
+    SELECT (SELECT state FROM ins) AS state, (SELECT id FROM eff) AS effect_id,
+           EXISTS (SELECT 1 FROM target) AS active, (SELECT yes FROM held) AS held,
+           (SELECT count(*) FROM q1)::int AS q1, (SELECT count(*) FROM q2)::int AS q2`;
+  let row: any;
+  try {
+    const results = await writeDb(sub).transact([...selfLocks(sub.orderId, sub.id), statement]);
+    row = (results[results.length - 1] ?? [])[0];
+  } catch (error) {
+    const lost = lostRace(error);
+    if (lost === "one-open") return { kind: "refused", reason: "already-submitted" };
+    if (lost === "number-claim") return { kind: "refused", reason: "tracking-in-use" };
+    throw error;
+  }
+  if (Number(row?.q1) > 0) noteQueued(toConfirm);
+  if (Number(row?.q2) > 0) noteQueued(inUse);
+  if (!row?.state) return { kind: "refused", reason: row?.active ? "already-submitted" : "no-active-self-return" };
+  if (row.state === "verified") return { kind: "verified", attemptId, approveEffectId: String(row.effect_id) };
+  // Q6: another attempt holds this number — the verification is refused; the
+  // attempt stays `submitted` for ops (alerted), never verified twice.
+  if (row.held) return { kind: "refused", reason: "tracking-in-use" };
+  return { kind: "submitted", attemptId };
+}
+
+/** The attempt's submission and shipment, by its id, within the order the caller holds. */
+async function attemptOf(orderId: VerifiedOrderId, attemptId: string) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(attemptId)) return null;
+  const [row] = rowsOf(
+    await readQuery(sql`
+      SELECT t.id, sh.submission_id, sh.id AS shipment_id FROM tracking_attempts t
+        JOIN return_shipments sh ON sh.id = t.shipment_id
+       WHERE t.id = ${attemptId} AND sh.order_id = ${orderId}`)
+  );
+  return row ? { submissionId: String(row.submission_id), shipmentId: String(row.shipment_id) } : null;
+}
+
+export type ConfirmOutcome =
+  | { kind: "confirmed"; submissionId: string; approveEffectId: string }
+  | { kind: "refused"; reason: "not-pending" | "tracking-in-use" };
+
+/**
+ * Ops opened the link and the parcel is real: `submitted → verified` by
+ * attempt id, with its approve effect — only while it is still `submitted`, its
+ * submission may still dispatch, and no other attempt holds the number.
+ */
+export async function confirmTrackingAttempt(orderId: VerifiedOrderId, attemptId: string, admin: string): Promise<ConfirmOutcome> {
+  const found = await attemptOf(orderId, attemptId);
+  if (!found) return { kind: "refused", reason: "not-pending" };
+  const statement = sql`
+    WITH me AS (SELECT carrier, locator FROM tracking_attempts WHERE id = ${attemptId}),
+    held AS (
+      SELECT EXISTS (SELECT 1 FROM tracking_attempts h, me
+                      WHERE h.carrier = me.carrier AND h.number_key = upper(regexp_replace(me.locator, '\\s', '', 'g'))
+                        AND ${claimsNumber(sql`h`)}
+                        AND h.id <> ${attemptId}) AS yes
+    ),
+    upd AS (
+      UPDATE tracking_attempts t
+         SET state = 'verified', decided_by = ${admin}, decided_at = now()
+        FROM return_shipments sh, return_submissions s
+       WHERE t.id = ${attemptId} AND t.state = 'submitted'
+         AND sh.id = t.shipment_id AND sh.order_id = ${orderId} AND sh.cancelled_at IS NULL
+         AND s.id = sh.submission_id AND s.order_id = sh.order_id AND ${lifecycleMayDispatch(sql`s`)}
+         AND NOT (SELECT yes FROM held)
+      RETURNING t.id, t.shipment_id
+    ),
+    eff AS (
+      INSERT INTO shipment_effects (shipment_id, kind, command_key)
+      SELECT upd.shipment_id, 'amphora_approve', upd.id::text FROM upd
+      RETURNING id
+    )
+    SELECT (SELECT id FROM eff) AS effect_id, (SELECT yes FROM held) AS held`;
+  let row: any;
+  try {
+    const results = await writeDb(orderId).transact([...selfLocks(orderId, found.submissionId), statement]);
+    row = (results[results.length - 1] ?? [])[0];
+  } catch (error) {
+    if (lostRace(error) === "number-claim") return { kind: "refused", reason: "tracking-in-use" };
+    throw error;
+  }
+  if (row?.effect_id) return { kind: "confirmed", submissionId: found.submissionId, approveEffectId: String(row.effect_id) };
+  return { kind: "refused", reason: row?.held ? "tracking-in-use" : "not-pending" };
+}
+
+export type RejectOutcome = { kind: "rejected"; notifyEffectId: string } | { kind: "refused"; reason: "not-pending" };
+
+/**
+ * Ops says the number is not a real parcel: `submitted → rejected` by attempt
+ * id, with the customer's email as a durable effect (`tracking-rejected:<id>`).
+ * The customer may then submit a new attempt. Amphora was never told.
+ */
+export async function rejectTrackingAttempt(orderId: VerifiedOrderId, attemptId: string, admin: string): Promise<RejectOutcome> {
+  const found = await attemptOf(orderId, attemptId);
+  if (!found) return { kind: "refused", reason: "not-pending" };
+  const statement = sql`
+    WITH upd AS (
+      UPDATE tracking_attempts t
+         SET state = 'rejected', decided_by = ${admin}, decided_at = now()
+        FROM return_shipments sh
+       WHERE t.id = ${attemptId} AND t.state = 'submitted'
+         AND sh.id = t.shipment_id AND sh.order_id = ${orderId}
+      RETURNING t.id, t.shipment_id
+    ),
+    eff AS (
+      INSERT INTO shipment_effects (shipment_id, kind, command_key)
+      SELECT upd.shipment_id, 'notify', 'tracking-rejected:' || upd.id::text FROM upd
+      RETURNING id
+    )
+    SELECT (SELECT id FROM eff) AS effect_id`;
+  const results = await writeDb(orderId).transact([...selfLocks(orderId, found.submissionId), statement]);
+  const row = (results[results.length - 1] ?? [])[0];
+  return row?.effect_id ? { kind: "rejected", notifyEffectId: String(row.effect_id) } : { kind: "refused", reason: "not-pending" };
+}
+
+/**
+ * Release a carrier number's claim (Q6), audited: only by
+ * `registration-ops release-number`. The attempt's state is unchanged.
+ */
+export async function releaseTrackingNumber(
+  orderId: VerifiedOrderId,
+  attemptId: string,
+  by: string,
+  evidence: string
+): Promise<boolean> {
+  const found = await attemptOf(orderId, attemptId);
+  if (!found) return false;
+  const results = await writeDb(orderId).transact([
+    ...selfLocks(orderId, found.submissionId),
+    sql`
+      UPDATE tracking_attempts SET number_released_at = now(), number_released_by = ${by}, number_release_evidence = ${evidence}
+       WHERE id = ${attemptId} AND number_released_at IS NULL AND ${everVerified(sql`tracking_attempts`)}
+      RETURNING id`,
+  ]);
+  return (results[results.length - 1] ?? []).length === 1;
+}
+
+/** What the order page shows for a SELF submission's tracking (§3, R3). */
+export type SelfTrackingState = { submissionId: string; state: "awaiting" | "pending" | "verified" };
+
+/**
+ * The order's live SELF submissions and where their tracking stands, from the
+ * attempts — never `orders.*`: `awaiting` (no attempt `submitted|verified`),
+ * `pending` (one `submitted`, ops to confirm), `verified`.
+ */
+export async function selfTrackingStates(orderId: string): Promise<SelfTrackingState[]> {
+  return rowsOf(
+    await readQuery(sql`
+      SELECT s.id,
+             CASE WHEN EXISTS (SELECT 1 FROM tracking_attempts t WHERE t.shipment_id = sh.id AND t.state = 'verified') THEN 'verified'
+                  WHEN EXISTS (SELECT 1 FROM tracking_attempts t WHERE t.shipment_id = sh.id AND t.state = 'submitted') THEN 'pending'
+                  ELSE 'awaiting' END AS state
+        FROM return_submissions s
+        JOIN return_shipments sh ON sh.submission_id = s.id AND sh.order_id = s.order_id
+       WHERE s.order_id = ${orderId} AND sh.method = 'SELF' AND sh.cancelled_at IS NULL
+         AND ${lifecycleMayDispatch(sql`s`)}
+       ORDER BY s.created_at, s.id`)
+  ).map((r) => ({ submissionId: String(r.id), state: r.state as SelfTrackingState["state"] }));
+}
+
+/** Ops' panel: attempts `submitted`, with their shipment, parcel and order for display. */
+export async function selfTrackingToConfirm() {
+  return rowsOf(
+    await readQuery(sql`
+      SELECT t.id AS attempt_id, t.locator, t.carrier, t.carrier_url, t.submitted_at,
+             sh.submission_id, sh.registration_id, o.id AS order_id, o.order_number, o.email
+        FROM tracking_attempts t
+        JOIN return_shipments sh ON sh.id = t.shipment_id
+        JOIN orders o ON o.id = sh.order_id
+       WHERE t.state = 'submitted'
+       ORDER BY t.submitted_at, t.id`)
+  ).map((r) => ({
+    attemptId: String(r.attempt_id),
+    orderId: String(r.order_id),
+    orderNumber: String(r.order_number),
+    email: r.email ?? null,
+    carrier: String(r.carrier),
+    locator: String(r.locator),
+    carrierUrl: String(r.carrier_url),
+    submissionId: String(r.submission_id),
+  }));
+}

@@ -12,7 +12,7 @@ import "server-only";
 // Postmark (Codex #3), so readiness is asked of the effect — kind and command
 // key — that will run next.
 import type { EffectKind } from "@/lib/lifecycle/effects";
-import type { NotifyTemplate } from "./notify";
+import { notifyKey, type NotifyTemplate } from "./notify";
 import {
   amphoraEnv,
   appEnv,
@@ -47,6 +47,8 @@ const NOTIFY_READERS = {
   collection: () => ({ postmark: postmarkEnv() }),
   instructions: () => ({ postmark: postmarkEnv(), app: appEnv() }),
   reminder: () => ({ postmark: postmarkEnv(), app: appEnv() }),
+  "tracking-rejected": () => ({ postmark: postmarkEnv(), app: appEnv() }),
+  "tracking-confirmed": () => ({ postmark: postmarkEnv() }),
 } satisfies { [T in NotifyTemplate]: () => { postmark: unknown } };
 
 /** The kind's configuration, or `ServiceNotConfigured` (nothing is sent). */
@@ -64,7 +66,7 @@ export function notifyConfig<T extends NotifyTemplate>(template: T): ReturnType<
 /** Whether the effect's own configuration reader would answer here. */
 export function effectConfigured(effect: { kind: EffectKind; commandKey: string }): boolean {
   try {
-    if (effect.kind === "notify") notifyConfig(effect.commandKey as NotifyTemplate);
+    if (effect.kind === "notify") notifyConfig(notifyKey(effect.commandKey).template);
     else providerConfig(effect.kind);
     return true;
   } catch (error) {

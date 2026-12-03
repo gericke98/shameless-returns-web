@@ -21,6 +21,7 @@ import type { VerifiedOrderId } from "@/lib/server/identity";
 import { applyResolution, runEffect, type EffectKind, type EffectResult, type LifecycleScope } from "./effects";
 import { startEffectDispatch } from "./run";
 import { specOf } from "./steps";
+import { attemptNotifyKey } from "./providers/notify";
 
 /** What effectDispatch is started with. Serializable: Workflow stores it. */
 export type DispatchInput = { effectId: string; orderId: string };
@@ -59,11 +60,37 @@ export async function dispatchEffect(job: VerifiedOrderId, input: DispatchInput)
     commandKey: String(row.command_key),
   });
   if (await applyResolution(spec)) {
-    if (row.kind === "amphora_create") await wakeWaitingApprovals(job, String(row.shipment_id));
+    await startFollowUps(job, row.kind as EffectKind, String(row.shipment_id), String(row.command_key));
     return { status: "applied" };
   }
-  return runEffect(spec);
+  const result = await runEffect(spec);
+  if (result.status === "confirmed") {
+    await startFollowUps(job, row.kind as EffectKind, String(row.shipment_id), String(row.command_key));
+  }
+  return result;
 }
+
+/**
+ * What a confirmation made runnable, started after its commit: a create's
+ * waiting approvals (Q3), an attempt approval's "tracking confirmed" email
+ * (A2, inserted by the approval's `onConfirmed`).
+ */
+async function startFollowUps(job: VerifiedOrderId, kind: EffectKind, shipmentId: string, commandKey: string) {
+  if (kind === "amphora_create") await wakeWaitingApprovals(job, shipmentId);
+  if (kind === "amphora_approve" && UUID.test(commandKey)) {
+    const [email] = rowsOf(
+      await readQuery(sql`
+        SELECT e.id FROM shipment_effects e
+          JOIN return_shipments sh ON sh.id = e.shipment_id
+         WHERE e.shipment_id = ${shipmentId} AND sh.order_id = ${job}
+           AND e.kind = 'notify' AND e.command_key = ${attemptNotifyKey("tracking-confirmed", commandKey)}
+           AND e.state = 'undispatched'`)
+    );
+    if (email) await startEffectDispatch(job, String(email.id));
+  }
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * Q3 / R2 wakers: the parcel of `shipmentId` now holds its Amphora record (a

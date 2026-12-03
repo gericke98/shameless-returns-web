@@ -18,6 +18,10 @@ import { SUBMISSION_STATES } from "@/lib/submissionStates";
 const ROOTS = ["lib", "app", "db", "scripts", "actions"];
 const SOURCE = /\.(ts|tsx)$/;
 const MODULE = join("lib", "submissionStates.ts");
+// F4-2: tracking attempts gained `superseded` (drizzle/0020), a name a
+// submission state also has; attempt-state comparisons live in their own one
+// place, which this guard cannot tell apart by text.
+const ATTEMPT_MODULE = join("lib", "trackingAttemptStates.ts");
 
 function walk(dir: string): string[] {
   let entries: string[] = [];
@@ -77,7 +81,7 @@ export function rawStateComparisons(text: string): string[] {
 
 describe("submission states guard", () => {
   it("no raw submission-state comparison outside lib/submissionStates.ts", () => {
-    const files = ROOTS.flatMap(walk).filter((path) => path !== MODULE);
+    const files = ROOTS.flatMap(walk).filter((path) => path !== MODULE && path !== ATTEMPT_MODULE);
     expect(files.length).toBeGreaterThan(100);
     const offenders = files.flatMap((path) =>
       rawStateComparisons(readFileSync(path, "utf8")).map((hit) => `${path}:${hit}`)

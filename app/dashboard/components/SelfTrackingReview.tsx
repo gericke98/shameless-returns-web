@@ -5,14 +5,14 @@ import { confirmSelfTracking, rejectSelfTracking } from "@/actions/selfTrackingR
 import { useCallAction } from "@/lib/callAction";
 
 export type TrackingToConfirm = {
-  id: string;
+  /** The tracking attempt this row shows; review acts on it and nothing else (F4-2 §3). */
+  attemptId: string;
+  orderId: string;
   orderNumber: string;
   email: string | null;
-  carrier: string | null;
-  locator: string | null;
-  carrierUrl: string | null;
-  /** The submission this row shows; review acts on it and nothing else. */
-  trackingSubmissionId: string | null;
+  carrier: string;
+  locator: string;
+  carrierUrl: string;
 };
 
 /**
@@ -36,9 +36,9 @@ export default function SelfTrackingReview({ rows }: { rows: TrackingToConfirm[]
       </p>
       <ul className="mt-3 divide-y divide-amber-200">
         {rows.map((row) => (
-          // Keyed by the SUBMISSION, not the order: a new number on the same
+          // Keyed by the ATTEMPT, not the order: a new number on the same
           // order is a new review, and must not inherit the last one's state.
-          <ReviewRow key={row.trackingSubmissionId ?? row.id} row={row} />
+          <ReviewRow key={row.attemptId} row={row} />
         ))}
       </ul>
     </section>
@@ -54,19 +54,16 @@ function ReviewRow({ row }: { row: TrackingToConfirm }) {
 
   const act = (action: typeof confirmSelfTracking | typeof rejectSelfTracking, done: string) =>
     startTransition(async () => {
-      const outcome = await callAction(action, {
-        orderId: row.id,
-        submissionId: row.trackingSubmissionId ?? "",
-      });
+      const outcome = await callAction(action, { orderId: row.orderId, attemptId: row.attemptId });
       if (outcome.kind === "unknown") return setMessage("No answer from the server. Refresh before trying again.");
       const { result } = outcome;
       setMessage(
         result.ok
-          ? "pinned" in result.value && result.value.pinned === false
-            ? "Confirmed, but the warehouse refused it. Ops has been alerted."
-            : done
+          ? done
           : result.reason === "not-pending"
             ? "Already handled. Refresh the page."
+            : result.reason === "tracking-in-use"
+              ? "Another return already holds this number. Not confirmed."
             : result.reason === "not-admin"
               ? "Not allowed: sign in again."
               : "Failed. Ops has been alerted."
@@ -110,7 +107,7 @@ function ReviewRow({ row }: { row: TrackingToConfirm }) {
             type="button"
             disabled={isPending}
             onClick={() => {
-              // Two steps: a reject clears the number and emails the customer.
+              // Two steps: a reject emails the customer for a new number.
               if (!confirmingReject) return setConfirmingReject(true);
               act(rejectSelfTracking, "Rejected. The customer has been asked for the right number.");
             }}

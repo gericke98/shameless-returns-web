@@ -186,14 +186,17 @@ describe("lifecycle recovery: which submissions are unfinished", () => {
     expect(await ids()).toEqual([A.sub]);
   });
 
-  it("SELF: unfinished until an approval is confirmed", async () => {
+  it("SELF: unfinished until an attempt is verified — the approval is the executor's, not the run's (F4-2 §1)", async () => {
     await seed(A, "SELF");
     for (const [k, c] of [["shopify_return", ""], ["amphora_create", ""], ["notify", "instructions"]]) await confirm(A, k, c);
     expect(await ids()).toEqual([A.sub]);
-    await q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state, decided_by, decided_at)
-             VALUES ($1, $2, 'NX9', 'NACEX', 'u', 'verified', 'ops', now())`, [ATTEMPT, A.ship]);
+    // A submitted (unverified) attempt does not finish it.
+    await q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state)
+             VALUES ($1, $2, 'NX9', 'NACEX', 'u', 'submitted')`, [ATTEMPT, A.ship]);
+    expect(await ids()).toEqual([A.sub]);
+    // Verified, with its approval still undispatched: the run has nothing left.
+    await q(`UPDATE tracking_attempts SET state = 'verified', decided_by = 'ops', decided_at = now() WHERE id = $1`, [ATTEMPT]);
     await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key) VALUES ($1, 'amphora_approve', $2)`, [A.ship, ATTEMPT]);
-    await confirm(A, "amphora_approve", ATTEMPT);
     expect(await ids()).toEqual([]);
   });
 });
@@ -354,19 +357,34 @@ describe("lifecycle recovery: what it does per run state", () => {
     expect(await checked()).toEqual([A.sub, B.sub, C.sub]);
   });
 
-  it("C7: a running SELF run with a verified attempt and no approval for it is re-woken from the data", async () => {
+  it("R7: a running SELF run is woken for an attempt verified since recovery last looked — once, approval or not", async () => {
     await seed(A, "SELF", { runId: "r1" });
+    // Its planned work is done: only the verified attempt makes it a candidate.
+    for (const [k, c] of [["shopify_return", ""], ["amphora_create", ""], ["notify", "instructions"]]) await confirm(A, k, c);
     wf.status.set("r1", "running");
     await q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state, decided_by, decided_at)
              VALUES ($1, $2, 'NX9', 'NACEX', 'u', 'verified', 'ops', now())`, [ATTEMPT, A.ship]);
+    await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key) VALUES ($1, 'amphora_approve', $2)`, [A.ship, ATTEMPT]);
     wf.resumeHook.mockResolvedValue({});
     expect((await recover()).woken).toEqual([{ submission: A.sub, attempt: ATTEMPT }]);
     expect(wf.resumeHook).toHaveBeenCalledWith(lifecycleToken(A.sub, 1), { attemptId: ATTEMPT });
-    // Once the run has created the approval effect, nothing more to wake.
+    // Looked at since the decision: not woken again.
     wf.resumeHook.mockClear();
-    await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key) VALUES ($1, 'amphora_approve', $2)`, [A.ship, ATTEMPT]);
     expect((await recover()).woken).toEqual([]);
     expect(wf.resumeHook).not.toHaveBeenCalled();
+  });
+
+  it("R7: an ENDED SELF run with a verified attempt and nothing else to do is never restarted", async () => {
+    await seed(A, "SELF", { runId: "r1" });
+    for (const [k, c] of [["shopify_return", ""], ["amphora_create", ""], ["notify", "instructions"]]) await confirm(A, k, c);
+    wf.status.set("r1", "completed");
+    await q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state, decided_by, decided_at)
+             VALUES ($1, $2, 'NX9', 'NACEX', 'u', 'verified', 'ops', now())`, [ATTEMPT, A.ship]);
+    const report = await recover();
+    expect(report.started).toEqual([]);
+    expect(report.woken).toEqual([]);
+    expect(wf.start).not.toHaveBeenCalled();
+    expect(await sub(A)).toMatchObject({ lifecycle_generation: 1 });
   });
 
   it("a start that fails is reported and alerted (hourly dedupe)", async () => {

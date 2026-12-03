@@ -2,7 +2,8 @@ import { getServerSession } from "next-auth/next";
 import { redirect } from "next/navigation";
 import { authOptions } from "@/lib/auth";
 import { LogoutButton } from "./LogoutButton";
-import { getReturns, getSelfTrackingToConfirm, getVariantsByIds } from "@/db/queries";
+import { getReturns, getVariantsByIds } from "@/db/queries";
+import { selfTrackingToConfirm } from "@/lib/selfTracking";
 import SelfTrackingReview from "./components/SelfTrackingReview";
 import DashboardHeader from "./components/DashboardHeader";
 import ReturnsTable from "./components/ReturnsTable";
@@ -158,7 +159,7 @@ async function ReturnsList() {
 
 /** Self-booked tracking waiting for ops (actions/selfTrackingReview). */
 async function TrackingToConfirm() {
-  const rows = await getSelfTrackingToConfirm();
+  const rows = await selfTrackingToConfirm();
   return rows.length === 0 ? null : <SelfTrackingReview rows={rows} />;
 }
 

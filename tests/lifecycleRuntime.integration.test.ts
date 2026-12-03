@@ -47,7 +47,9 @@ import { getWorld } from "workflow/runtime";
 import { waitForHook, waitForSleep } from "@workflow/vitest";
 import { returnLifecycle } from "@/workflows/returnLifecycle";
 import { DOMESTIC_APPROVAL_KEY, lifecycleToken, type LaneMethod } from "@/lib/lifecycle/lanes";
-import { advanceGeneration, startLifecycle, wakeLifecycle } from "@/lib/lifecycle/run";
+import { advanceGeneration, startEffectDispatch, startLifecycle, wakeLifecycle } from "@/lib/lifecycle/run";
+import { confirmTrackingAttempt, submitTrackingAttempt } from "@/lib/selfTracking";
+import type { VerifiedSubmission } from "@/lib/server/identity";
 import { lifecycleCandidates, recoverLifecycles } from "@/lib/lifecycle/recovery";
 import { resolveEffect } from "@/lib/lifecycle/resolveEffect";
 import { systemTarget } from "@/lib/server/identity";
@@ -114,17 +116,38 @@ const processingAgo = (id: string, ms: number) =>
   q(`UPDATE return_submissions SET processing_at = now() - make_interval(secs => $2) WHERE id = $1`, [id, ms / 1000]);
 const processingAt = async (id: string) => new Date((await submission(id)).processing_at).getTime();
 
-async function verifiedAttempt(shipmentId: string, state: "submitted" | "verified" = "verified") {
-  const [row] = await q(
-    `INSERT INTO tracking_attempts (shipment_id, locator, carrier, carrier_url, state, decided_by, decided_at)
-     VALUES ($1, 'NX9', 'NACEX', 'https://nacex.example/NX9', $2, $3, $4) RETURNING id`,
-    [shipmentId, state, state === "verified" ? "ops" : null, state === "verified" ? new Date() : null]
-  );
-  return String(row.id);
+/**
+ * The customer's submit through the real writer (lib/selfTracking.ts). A
+ * verified attempt follows the producer contract: commit (attempt + its
+ * approval effect), then start the unplanned-effect executor.
+ */
+async function verifiedAttempt(sub: VerifiedSubmission, state: "submitted" | "verified" = "verified") {
+  const out = await submitTrackingAttempt(sub, {
+    carrier: "NACEX",
+    number: "NX9",
+    carrierUrl: "https://nacex.example/NX9",
+    verifiedBy: state === "verified" ? "carrier:nacex" : null,
+    why: state === "verified" ? null : "NACEX did not answer our check",
+    orderNumber: "#1",
+    email: "c@example.com",
+    dashboardLink: "https://dash",
+  });
+  if (out.kind === "refused") throw new Error(out.reason);
+  if (out.kind === "verified") await startEffectDispatch(job, out.approveEffectId);
+  return out.attemptId;
 }
-/** The F4-2 producer's first half: the attempt becomes verified (committed). */
-const verify = (attemptId: string) =>
-  q(`UPDATE tracking_attempts SET state = 'verified', decided_by = 'ops', decided_at = now() WHERE id = $1`, [attemptId]);
+/** Ops confirms the attempt (committed), then the executor is started. */
+async function verify(attemptId: string) {
+  const out = await confirmTrackingAttempt(job, attemptId, "ops");
+  if (out.kind !== "confirmed") throw new Error(out.reason);
+  await startEffectDispatch(job, out.approveEffectId);
+}
+/** The approval, sent by the executor (not the lifecycle run), reaches `confirmed`. */
+const approvalConfirmed = (attemptId: string) =>
+  vi.waitFor(
+    async () => expect((await effects()).find((e) => e.kind === "amphora_approve")).toMatchObject({ command_key: attemptId, state: "confirmed" }),
+    { timeout: 15_000 }
+  );
 
 const live: string[] = [];
 async function begin(submissionId: string, generation: number) {
@@ -254,9 +277,15 @@ describe("(b, c) an ended run, the next generation, and a FatalError", () => {
 });
 
 describe("(d) SELF: the tracking wait", () => {
-  it("a verified attempt already in Postgres is approved without waiting: no sleep, no hook payload", async () => {
-    const { sub, generation, shipmentId } = await lifecycle("SELF");
-    const attempt = await verifiedAttempt(shipmentId);
+  it("a verified attempt already in Postgres ends the wait at once (no sleep, no hook payload); the executor approves once Amphora's ticket exists", async () => {
+    const { sub, generation } = await lifecycle("SELF");
+    // Verified before the run created the Amphora ticket: the executor's
+    // approval waits on its prerequisite (F4-2 T2) instead of failing.
+    const attempt = await verifiedAttempt(sub);
+    await vi.waitFor(async () =>
+      expect((await effects()).find((e) => e.kind === "amphora_approve")).toMatchObject({ state: "undispatched" })
+    );
+    expect(providers.count("amphora", "approve")).toBe(0);
 
     const run = await begin(sub.id, generation);
     expect(await run.returnValue).toEqual({ done: true });
@@ -264,16 +293,17 @@ describe("(d) SELF: the tracking wait", () => {
     const all = await events(run.runId);
     expect(ofType(all, "wait_created")).toEqual([]);
     expect(ofType(all, "hook_received")).toEqual([]);
+    // The run confirmed amphora_create and woke the waiting approval.
+    await approvalConfirmed(attempt);
     expect(providers.sent.filter((s) => s.op === "approve").map((s) => s.body.carrier_data)).toEqual([
       { carrier: "NACEX", carrier_number: "NX9", carrier_url: "https://nacex.example/NX9" },
     ]);
-    expect((await effects()).find((e) => e.kind === "amphora_approve")).toMatchObject({ command_key: attempt, state: "confirmed" });
     expect(providers.count("postmark", "reminder")).toBe(0);
   });
 
   it("a wake resumed BEFORE the run opened its start Hook is kept and delivered to the wait (start-hook buffering)", async () => {
-    const { sub, generation, shipmentId } = await lifecycle("SELF");
-    const attempt = await verifiedAttempt(shipmentId, "submitted");
+    const { sub, generation } = await lifecycle("SELF");
+    const attempt = await verifiedAttempt(sub, "submitted");
     // The run's last Postgres read of the wait (selfWaitState) finds nothing
     // verified; the decision commits right after it — so only the hook's
     // payload can tell this run.
@@ -293,12 +323,12 @@ describe("(d) SELF: the tracking wait", () => {
     const firstWaitRead = all.findIndex((e) => e.eventType === "step_started" && String(e.eventData?.stepName).endsWith("//selfWaitState"));
     expect(firstWaitRead).toBeGreaterThan(-1);
     expect(all.indexOf(received[0])).toBeLessThan(firstWaitRead);
+    await approvalConfirmed(attempt);
     expect(providers.count("amphora", "approve")).toBe(1);
-    expect((await effects()).find((e) => e.kind === "amphora_approve")).toMatchObject({ command_key: attempt, state: "confirmed" });
   });
 
-  it("reminder at processing_at + 3 d and alert at + 10 d, as absolute deadlines; then the wake approves once", async () => {
-    const { sub, generation, shipmentId } = await lifecycle("SELF");
+  it("reminder at processing_at + 3 d and alert at + 10 d, as absolute deadlines; then the wake ends the run and the executor approves once", async () => {
+    const { sub, generation } = await lifecycle("SELF");
     await processingAgo(sub.id, 3600_000);
     const at = await processingAt(sub.id);
 
@@ -319,10 +349,11 @@ describe("(d) SELF: the tracking wait", () => {
     await waitForHook(run, { token: lifecycleToken(sub.id, generation) });
     await vi.waitFor(async () => expect(await alerts()).toContain(`self-no-tracking:${sub.id}`));
 
-    // The producer contract: commit verified, then wake (lib/lifecycle/run.ts).
-    const attempt = await verifiedAttempt(shipmentId);
+    // The producer contract: commit verified, start the executor, then wake (lib/lifecycle/run.ts).
+    const attempt = await verifiedAttempt(sub);
     expect(await wakeLifecycle(job, sub.id, attempt)).toEqual({ woken: true, generation });
     expect(await run.returnValue).toEqual({ done: true });
+    await approvalConfirmed(attempt);
     expect(providers.count("amphora", "approve")).toBe(1);
     expect(providers.count("postmark", "reminder")).toBe(1);
   });
@@ -353,7 +384,7 @@ describe("(d) SELF: the tracking wait", () => {
   });
 
   it("past both deadlines: reminder and alert with no sleep at all, then the run waits on its hook; a duplicate wake is harmless", async () => {
-    const { sub, generation, shipmentId } = await lifecycle("SELF");
+    const { sub, generation } = await lifecycle("SELF");
     await processingAgo(sub.id, 12 * DAY);
 
     const run = await begin(sub.id, generation);
@@ -362,11 +393,12 @@ describe("(d) SELF: the tracking wait", () => {
     expect(ofType(await events(run.runId), "wait_created")).toEqual([]);
     expect(providers.count("postmark", "reminder")).toBe(1);
 
-    const attempt = await verifiedAttempt(shipmentId);
+    const attempt = await verifiedAttempt(sub);
     expect((await wakeLifecycle(job, sub.id, attempt)).woken).toBe(true);
     // A second producer (or recovery's re-wake) sends the same wake again.
     await wakeLifecycle(job, sub.id, attempt).catch(() => undefined);
     expect(await run.returnValue).toEqual({ done: true });
+    await approvalConfirmed(attempt);
 
     expect(providers.count("amphora", "approve")).toBe(1);
     expect((await effects()).filter((e) => e.kind === "amphora_approve")).toHaveLength(1);

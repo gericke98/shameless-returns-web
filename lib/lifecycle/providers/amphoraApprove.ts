@@ -16,6 +16,7 @@ import type { DispatchOutcome, LifecycleScope, ReconcileOutcome } from "@/lib/li
 import { approveAmphoraReturn, getAmphoraReturnsByIds, type AmphoraCarrierData } from "@/lib/server/amphora";
 import { DOMESTIC_APPROVAL_KEY } from "@/lib/lifecycle/lanes";
 import { amphoraEvidence, classifyAmphoraError } from "./amphoraCreate";
+import { attemptNotifyKey } from "./notify";
 import { providerConfig } from "./config";
 import { describeBody, httpAnswerOf, PROVIDER_TIMEOUT_MS, rowsOf, type ProviderEffect } from "./common";
 
@@ -172,6 +173,21 @@ export function amphoraApproveEffect(
       }
       throw new FatalError(`a ${shipment.method} shipment is not approved separately (auto_approve at create)`);
     },
+
+    // F4-2 A2: the number is pinned at Amphora — the customer's
+    // "tracking confirmed" email, once per attempt, in the SAME transaction as
+    // the confirmation (or an operator's adoption of it). The executor that ran
+    // this approval starts it after the commit (lib/lifecycle/dispatch.ts);
+    // recovery covers a crash in between.
+    onConfirmed: (_outcome, guard, request) =>
+      request?.trackingAttemptId
+        ? [
+            sql`INSERT INTO shipment_effects (shipment_id, kind, command_key)
+                SELECT ${shipmentId}, 'notify', ${attemptNotifyKey("tracking-confirmed", request.trackingAttemptId)}
+                 WHERE ${guard}
+                ON CONFLICT (shipment_id, kind, command_key) DO NOTHING`,
+          ]
+        : [],
 
     async dispatch(request): Promise<DispatchOutcome> {
       try {

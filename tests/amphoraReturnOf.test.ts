@@ -20,7 +20,6 @@ vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof im
 
 import {
   registrationOfAmphoraReturn,
-  soleLiveMemberOfLiveParcel,
   storedAmphoraReturns,
 } from "@/lib/server/amphoraReturnOf";
 import { claimForCancellation } from "@/lib/server/submissionScope";
@@ -143,17 +142,6 @@ describe("a shared parcel (F4-4a K6/S3)", () => {
   it("the webhook's lookup names the parcel and both members (Codex F10: ours, never an orphan)", async () => {
     const reg = await shared();
     expect(await registrationOfAmphoraReturn("RET 77")).toEqual({ registrationId: reg, orderId: ORDER, submissionIds: [sub(1), sub(2)] });
-  });
-
-  it("soleLiveMemberOfLiveParcel: true for a parcel of one, false when shared or cancelled", async () => {
-    await submission(3);
-    await shipment(3, "SELF", null, "RET 3");
-    expect(await soleLiveMemberOfLiveParcel(vid(ORDER), sub(3))).toBe(true);
-    await q(`UPDATE parcel_registrations SET state = 'cancelled', cancelled_at = now()
-              WHERE id = (SELECT registration_id FROM return_shipments WHERE id = $1)`, [ship(3)]);
-    expect(await soleLiveMemberOfLiveParcel(vid(ORDER), sub(3))).toBe(false);
-    await shared();
-    expect(await soleLiveMemberOfLiveParcel(vid(ORDER), sub(1))).toBe(false);
   });
 
   it("a customer cannot cancel part of a shared parcel: shared-parcel, nothing held", async () => {

@@ -16,9 +16,10 @@ const submitReturnTracking = vi.fn();
 // The test keeps the old positional shape for its assertions; the mock maps
 // the action's object input onto it.
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: () => {}, refresh: () => {} }) }));
+const sentSubmissions: string[] = [];
 vi.mock("@/actions/tracking", () => ({
   submitTracking: (input: any) =>
-    input.trackingUrl === undefined
+    sentSubmissions.push(input.submissionId) && input.trackingUrl === undefined
       ? submitReturnTracking(input.expectedOrderId, input.carrierCode, input.trackingNumber)
       : submitReturnTracking(input.expectedOrderId, input.carrierCode, input.trackingNumber, input.trackingUrl),
 }));
@@ -55,7 +56,7 @@ beforeEach(() => {
 
 describe("TrackingCapture", () => {
   it("lists the carriers the customer can pick", () => {
-    render(<TrackingCapture id="132210" orderNumber="#313127" />);
+    render(<TrackingCapture id="132210" submissionId="sub-1" orderNumber="#313127" />);
 
     expect(screen.getByText("DHL")).toBeTruthy();
     expect(screen.getByText("Correos")).toBeTruthy();
@@ -64,7 +65,7 @@ describe("TrackingCapture", () => {
   it("warns that the tracking number cannot be changed", () => {
     // Amphora pins carrier_number write-once. A typo is permanent, so the
     // customer has to be told before they commit, not after.
-    render(<TrackingCapture id="132210" orderNumber="#313127" />);
+    render(<TrackingCapture id="132210" submissionId="sub-1" orderNumber="#313127" />);
 
     expect(
       screen.getByText(/cannot change this later/i)
@@ -80,7 +81,7 @@ describe("TrackingCapture", () => {
 describe("the confirm step", () => {
   it("does not submit on a single click", async () => {
     const user = userEvent.setup();
-    render(<TrackingCapture id="132210" orderNumber="#313127" />);
+    render(<TrackingCapture id="132210" submissionId="sub-1" orderNumber="#313127" />);
 
     await user.type(screen.getByLabelText("Tracking number"), "ABC123");
     await user.click(screen.getByRole("button"));
@@ -90,7 +91,7 @@ describe("the confirm step", () => {
 
   it("submits the carrier CODE (not the label) and the trimmed number on the second click", async () => {
     const user = userEvent.setup();
-    render(<TrackingCapture id="132210" orderNumber="#313127" />);
+    render(<TrackingCapture id="132210" submissionId="sub-1" orderNumber="#313127" />);
 
     await user.selectOptions(screen.getByLabelText("Carrier"), "DHL");
     await user.type(screen.getByLabelText("Tracking number"), "  ABC123  ");
@@ -99,11 +100,12 @@ describe("the confirm step", () => {
 
     expect(submitReturnTracking).toHaveBeenCalledTimes(1);
     expect(submitReturnTracking).toHaveBeenCalledWith("132210", "DHL", "ABC123");
+    expect(sentSubmissions.at(-1)).toBe("sub-1"); // F4-2 R3: the submission this panel is for
   });
 
   it("disarms when the number is edited after the first click, so it takes another click to go through", async () => {
     const user = userEvent.setup();
-    render(<TrackingCapture id="132210" orderNumber="#313127" />);
+    render(<TrackingCapture id="132210" submissionId="sub-1" orderNumber="#313127" />);
 
     const numberInput = screen.getByLabelText("Tracking number");
     await user.type(numberInput, "ABC123");
@@ -120,7 +122,7 @@ describe("the confirm step", () => {
 
   it("disarms when the carrier is changed after the first click", async () => {
     const user = userEvent.setup();
-    render(<TrackingCapture id="132210" orderNumber="#313127" />);
+    render(<TrackingCapture id="132210" submissionId="sub-1" orderNumber="#313127" />);
 
     await user.type(screen.getByLabelText("Tracking number"), "ABC123");
     await user.click(screen.getByRole("button")); // arms with CORREOS
@@ -142,7 +144,7 @@ describe("a carrier whose tracking link the customer gives", () => {
 
   it("asks for a link only for 'Other'", async () => {
     const user = userEvent.setup();
-    render(<TrackingCapture id="132210" orderNumber="#313127" />);
+    render(<TrackingCapture id="132210" submissionId="sub-1" orderNumber="#313127" />);
     expect(screen.queryByLabelText("Tracking link")).toBeNull();
 
     await user.selectOptions(screen.getByLabelText("Carrier"), "OTHER");
@@ -152,7 +154,7 @@ describe("a carrier whose tracking link the customer gives", () => {
 
   it("cannot be sent without a link, or with something that is not one", async () => {
     const user = userEvent.setup();
-    render(<TrackingCapture id="132210" orderNumber="#313127" />);
+    render(<TrackingCapture id="132210" submissionId="sub-1" orderNumber="#313127" />);
     await user.selectOptions(screen.getByLabelText("Carrier"), "OTHER");
     await user.type(screen.getByLabelText("Tracking number"), "7280/13972666");
 
@@ -166,7 +168,7 @@ describe("a carrier whose tracking link the customer gives", () => {
 
   it("shows the link back on the confirm step, then sends it with the number", async () => {
     const user = userEvent.setup();
-    render(<TrackingCapture id="132210" orderNumber="#313127" />);
+    render(<TrackingCapture id="132210" submissionId="sub-1" orderNumber="#313127" />);
     await user.selectOptions(screen.getByLabelText("Carrier"), "OTHER");
     await user.type(screen.getByLabelText("Tracking number"), "7280/13972666");
     await user.type(screen.getByLabelText("Tracking link"), LINK);
@@ -181,7 +183,7 @@ describe("a carrier whose tracking link the customer gives", () => {
   it("says the link was refused when the server refuses it", async () => {
     submitReturnTracking.mockResolvedValue({ ok: false, reason: "invalid-url" });
     const user = userEvent.setup();
-    render(<TrackingCapture id="132210" orderNumber="#313127" />);
+    render(<TrackingCapture id="132210" submissionId="sub-1" orderNumber="#313127" />);
     await user.selectOptions(screen.getByLabelText("Carrier"), "OTHER");
     await user.type(screen.getByLabelText("Tracking number"), "7280/13972666");
     await user.type(screen.getByLabelText("Tracking link"), LINK);
@@ -197,7 +199,7 @@ describe("a carrier whose tracking link the customer gives", () => {
 describe("a number that cannot be the tracking number", () => {
   it.each(["313127", "#313127", " 313 127 "])("refuses the order number (%s) before sending", async (typed) => {
     const user = userEvent.setup();
-    render(<TrackingCapture id="132210" orderNumber="#313127" />);
+    render(<TrackingCapture id="132210" submissionId="sub-1" orderNumber="#313127" />);
     await user.type(screen.getByLabelText("Tracking number"), typed);
 
     expect(screen.getByRole("alert").textContent).toBe("That is your order number.");
@@ -206,7 +208,7 @@ describe("a number that cannot be the tracking number", () => {
 
   it("refuses a NACEX number without its agency, and shows the format", async () => {
     const user = userEvent.setup();
-    render(<TrackingCapture id="132210" orderNumber="#313127" />);
+    render(<TrackingCapture id="132210" submissionId="sub-1" orderNumber="#313127" />);
     await user.selectOptions(screen.getByLabelText("Carrier"), "NACEX");
     const input = screen.getByLabelText("Tracking number");
     expect(input.getAttribute("placeholder")).toBe("7280/13972666");
@@ -224,7 +226,7 @@ describe("a number that cannot be the tracking number", () => {
   it("shows the server's order-number refusal", async () => {
     submitReturnTracking.mockResolvedValue({ ok: false, reason: "order-number" });
     const user = userEvent.setup();
-    render(<TrackingCapture id="132210" orderNumber="#999999" />);
+    render(<TrackingCapture id="132210" submissionId="sub-1" orderNumber="#999999" />);
     await user.type(screen.getByLabelText("Tracking number"), "ABC123");
     await user.click(screen.getByRole("button"));
     await user.click(screen.getByRole("button"));
@@ -237,7 +239,7 @@ describe("a number that cannot be the tracking number", () => {
   // empty example. One shared check now gives each problem its own message.
   it("says a too-long number is too long, before sending", async () => {
     const user = userEvent.setup();
-    render(<TrackingCapture id="132210" orderNumber="#313127" />);
+    render(<TrackingCapture id="132210" submissionId="sub-1" orderNumber="#313127" />);
     await user.selectOptions(screen.getByLabelText("Carrier"), "DHL");
     await user.type(screen.getByLabelText("Tracking number"), "1".repeat(65));
 
@@ -248,7 +250,7 @@ describe("a number that cannot be the tracking number", () => {
   it("says the number is saved and being checked when the server holds it for ops", async () => {
     submitReturnTracking.mockResolvedValue({ ok: true, value: { pending: true } });
     const user = userEvent.setup();
-    render(<TrackingCapture id="132210" orderNumber="#313127" />);
+    render(<TrackingCapture id="132210" submissionId="sub-1" orderNumber="#313127" />);
     await user.selectOptions(screen.getByLabelText("Carrier"), "DHL");
     await user.type(screen.getByLabelText("Tracking number"), "JD0123456789");
     await user.click(screen.getByRole("button"));
@@ -261,7 +263,7 @@ describe("a number that cannot be the tracking number", () => {
   it("shows the carrier's refusal, and lets the customer correct the number", async () => {
     submitReturnTracking.mockResolvedValue({ ok: false, reason: "not-at-carrier" });
     const user = userEvent.setup();
-    render(<TrackingCapture id="132210" orderNumber="#313127" />);
+    render(<TrackingCapture id="132210" submissionId="sub-1" orderNumber="#313127" />);
     const input = screen.getByLabelText("Tracking number");
     await user.type(input, "PQ0000000000000000000XX");
     await user.click(screen.getByRole("button"));

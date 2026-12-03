@@ -67,12 +67,16 @@ export async function returnLifecycle(input: LifecycleInput): Promise<LifecycleO
 }
 
 /**
- * R4 + T7 §4: wait for a VERIFIED tracking attempt. The producer commits the
- * attempt and then resumes the start Hook with its id; every wait starts from
- * `selfWaitState` (Postgres), so a verification committed before this run read
- * it is never lost. Deadlines are absolute (processing_at + 3 d / + 10 d) and
- * compared with a clock recorded by a step at each decision; a past deadline
- * never reaches `sleep`. The hook's promise is created once and raced each time.
+ * R4 + T7 §4, F4-2 §1: wait for a VERIFIED tracking attempt, sending the
+ * day-3 reminder and the day-10 ops alert while none exists. The run does NOT
+ * approve: the writer of the verified attempt created its `amphora_approve`
+ * effect and the unplanned-effect executor dispatches it
+ * (workflows/effectDispatch.ts). The producer commits the attempt and then
+ * resumes the start Hook; every wait starts from `selfWaitState` (Postgres),
+ * so a verification committed before this run read it is never lost.
+ * Deadlines are absolute (processing_at + 3 d / + 10 d) and compared with a
+ * clock recorded by a step at each decision; a past deadline never reaches
+ * `sleep`. The hook's promise is created once and raced each time.
  */
 async function awaitSelfTracking(
   input: LifecycleInput,
@@ -99,10 +103,7 @@ async function awaitSelfTracking(
     wait = await selfWaitState(input, shipmentId);
     attemptId = wait.verifiedAttemptId ?? (await verified);
   }
-
-  const approval = await approveAttempt(input, shipmentId, attemptId);
-  if (approval.status === "confirmed") return { done: true };
-  return { stopped: `amphora_approve ${approval.status === "rejected" ? approval.state : approval.status}` };
+  return { done: true };
 }
 
 // ── steps ────────────────────────────────────────────────────────────────
@@ -153,10 +154,4 @@ async function selfNudge(input: LifecycleInput, shipmentId: string, stage: "remi
   "use step";
   const { steps, job } = await lifecycle(input);
   await steps.selfNudge(job, input, shipmentId, stage);
-}
-
-async function approveAttempt(input: LifecycleInput, shipmentId: string, attemptId: string): Promise<EffectResult> {
-  "use step";
-  const { steps, job } = await lifecycle(input);
-  return steps.approveAttempt(job, input, shipmentId, attemptId);
 }

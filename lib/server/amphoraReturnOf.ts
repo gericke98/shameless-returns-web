@@ -82,22 +82,6 @@ export async function storedAmphoraReturns(
 }
 
 /**
- * Gap b: the submission and order whose shipment STORED this Amphora return id
- * (its registration's `amphora_return_id`, UNIQUE), when that parcel has ONE
- * member submission. Null when no parcel stores it — the caller treats that as an orphan, never as a reason
- * to parse an order id out of the return id or match by order name.
- */
-export async function shipmentOfAmphoraReturn(
-  returnId: string
-): Promise<{ submissionId: string; orderId: string } | null> {
-  const parcel = await registrationOfAmphoraReturn(returnId);
-  // A parcel with several member submissions names no single one: the caller
-  // acts on the registration (registrationOfAmphoraReturn) or not at all.
-  if (!parcel || parcel.submissionIds.length !== 1) return null;
-  return { submissionId: parcel.submissionIds[0], orderId: parcel.orderId };
-}
-
-/**
  * F4-4a: the PARCEL that stores this Amphora return id (exact match on
  * `parcel_registrations.amphora_return_id`, UNIQUE), with its live member
  * submissions in id order. Null when no registration stores it — an orphan,

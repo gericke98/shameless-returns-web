@@ -12,7 +12,9 @@ import "server-only";
 // is unchanged, and only emits `collectionScheduled` when we hold no locator
 // yet, so whichever path arrives second does nothing.
 import axios from "axios";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import { registrationLocks } from "@/lib/parcels/locks";
+import { registrationOfAmphoraReturn } from "@/lib/server/amphoraReturnOf";
 import { writeDb } from "@/db/drizzle";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { orders } from "@/db/schema";
@@ -24,6 +26,7 @@ import { exchangeFromProducts } from "@/lib/exchange";
 import { readLocale } from "@/lib/i18n";
 import {
   decideWebhookActions,
+  UNKNOWN_CARRIER,
   type AmphoraWebhookReturn,
 } from "@/lib/amphoraWebhook";
 import { alertOps } from "@/lib/server/opsAlert";
@@ -100,7 +103,32 @@ export async function applyReturnStatus(
     return { changed: false, emailsSent: [], emailsFailed: [] };
   }
 
-  await writeDb(id).update(orders).set(actions.persist).where(eq(orders.id, id));
+  // F4-4a (Codex F10): the PARCEL that stores this Amphora id is written in
+  // the same transaction as the order, under R3-5 — its member submissions,
+  // its shipments, the registration, then the order row. Its status always;
+  // its physical tracking only where the parcel holds none yet (R3-4: our own
+  // Correos label, written at booking, is never replaced by Amphora's
+  // carrier). A return no parcel stores (pre-lifecycle) writes the order only.
+  const parcel = payload.id ? await registrationOfAmphoraReturn(String(payload.id)) : null;
+  const orderWrite = writeDb(id).update(orders).set(actions.persist).where(eq(orders.id, id)).getSQL();
+  if (parcel && parcel.orderId === String(id)) {
+    const number = payload.carrier_number || null;
+    await writeDb(id).transact([
+      ...registrationLocks(parcel.registrationId),
+      sql`
+        UPDATE parcel_registrations r
+           SET status = ${actions.persist.returnStatus},
+               locator = CASE WHEN r.locator IS NULL THEN ${number}::text ELSE r.locator END,
+               carrier = CASE WHEN r.locator IS NULL AND ${number}::text IS NOT NULL
+                              THEN ${payload.carrier || UNKNOWN_CARRIER}::text ELSE r.carrier END,
+               carrier_url = CASE WHEN r.locator IS NULL AND ${number}::text IS NOT NULL
+                                  THEN ${payload.carrier_url || null}::text ELSE r.carrier_url END
+         WHERE r.id = ${parcel.registrationId} AND r.order_id = ${id} AND r.amphora_return_id = ${String(payload.id)}`,
+      orderWrite,
+    ]);
+  } else {
+    await writeDb(id).transact([orderWrite]);
+  }
 
   const locale = readLocale(order.locale);
   const exchange = exchangeFromProducts((order as any).products);

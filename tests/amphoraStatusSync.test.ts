@@ -48,13 +48,16 @@ vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).driz
       pending = values;
       return chain;
     },
-    where: () => {
-      Object.assign(order, pending);
-      pending = {};
-      return Promise.resolve();
-    },
+    // The order write is one statement of applyReturnStatus's transaction.
+    where: () => ({
+      getSQL: () => {
+        const values = pending;
+        pending = {};
+        return { run: () => Object.assign(order, values) };
+      },
+    }),
   };
-  return { default: chain };
+  return { default: chain, transact: async (statements: any[]) => statements.map((st) => (st?.run?.(), [])) };
 })()));
 
 vi.mock("axios", () => ({

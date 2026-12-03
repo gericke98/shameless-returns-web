@@ -35,11 +35,20 @@ vi.mock("@/db/queries", () => ({
   getOrderByNumberFresh: async () => found.order,
 }));
 
-// Gap b: the route resolves the return ONLY through the id a shipment stored.
-// `stored` is return_shipments.amphora_return_id → (submission, order).
-const stored = new Map<string, { submissionId: string; orderId: string }>();
+// Gap b: the route resolves the return ONLY through the id a PARCEL stored
+// (F4-4a: parcel_registrations.amphora_return_id → its order and members).
+const stored = new Map<string, { submissionId: string; orderId: string; members?: string[] }>();
 vi.mock("@/lib/server/amphoraReturnOf", () => ({
-  shipmentOfAmphoraReturn: async (id: string) => stored.get(id) ?? null,
+  registrationOfAmphoraReturn: async (id: string) => {
+    const s = stored.get(id);
+    return s ? { registrationId: `reg-${id}`, orderId: s.orderId, submissionIds: s.members ?? [s.submissionId] } : null;
+  },
+  // The pre-F10 lookup's semantics (a parcel of several members names no
+  // single submission → null), kept only so a revert of the route is caught.
+  shipmentOfAmphoraReturn: async (id: string) => {
+    const s = stored.get(id);
+    return s && (s.members ?? [s.submissionId]).length === 1 ? { submissionId: s.submissionId, orderId: s.orderId } : null;
+  },
 }));
 // H3: Amphora's by-id read of an unstored return (the webhook body has no external_id).
 const amphoraById: { records: Array<{ id: string; external_id: string | null }>; fail: Error | null; calls: string[][] } = {
@@ -66,9 +75,9 @@ vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).driz
       writes.push(v);
       return chain;
     },
-    where: () => Promise.resolve(),
+    where: () => ({ getSQL: () => ({}) }),
   };
-  return { default: chain };
+  return { default: chain, transact: async (statements: any[]) => statements.map(() => []) };
 })()));
 
 // Mocked so an ops alert is not counted as a customer email: `alertOps` posts
@@ -284,6 +293,16 @@ describe("POST /api/webhooks/amphora", () => {
     expect(queued[0].body).toContain("reading it from Amphora failed: Amphora 503");
   });
 
+  // Codex F10: a parcel shared by two submissions (a legacy decision) is
+  // ours. The old lookup named no single submission and called it an orphan.
+  it("a SHARED parcel's status is applied to its order — never an orphan", async () => {
+    stored.set("SHP 13194624794950", { submissionId: "sub-a", orderId: ORDER.id, members: ["sub-a", "sub-b"] });
+    expect((await post(TRACKING, "s3cret")).status).toBe(200);
+    expect(queued).toHaveLength(0);
+    expect(writes).toHaveLength(1);
+    expect(orderReads).toEqual([ORDER.id]);
+  });
+
   it("a stored id whose order row is gone is an orphan too", async () => {
     found.order = null;
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -293,7 +312,7 @@ describe("POST /api/webhooks/amphora", () => {
       warn.mockRestore();
     }
     expect(writes).toHaveLength(0);
-    expect(queued[0].body).toContain("submission sub-shp");
+    expect(queued[0].body).toContain("parcel reg-SHP 13194624794950");
   });
 
   it("returns 400 for an unparseable body", async () => {

@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { getOrderByIdFresh } from "@/db/queries";
 import { describeError } from "@/lib/describeError";
 import { getAmphoraReturnsByIds } from "@/lib/server/amphora";
-import { shipmentOfAmphoraReturn } from "@/lib/server/amphoraReturnOf";
+import { registrationOfAmphoraReturn } from "@/lib/server/amphoraReturnOf";
 import { applyReturnStatus } from "@/lib/server/amphoraStatusSync";
 import { verifiedByAmphoraSecret } from "@/lib/server/identity";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
@@ -107,12 +107,14 @@ export async function POST(req: Request) {
   // No prefix parsing, no order-name fallback. Anything else is an orphan,
   // and always a 200 — a non-200 would have Amphora retry it forever.
   const returnId = typeof payload.id === "string" ? payload.id.trim() : "";
-  const shipment = await shipmentOfAmphoraReturn(returnId);
-  const order = shipment ? await getOrderByIdFresh(shipment.orderId) : null;
+  // F4-4a (Codex F10): the PARCEL that stores the id, whatever its number of
+  // member submissions — a shared legacy parcel is ours, never an orphan.
+  const parcel = await registrationOfAmphoraReturn(returnId);
+  const order = parcel ? await getOrderByIdFresh(parcel.orderId) : null;
 
-  if (!shipment || !order) {
-    const why = shipment
-      ? `its shipment (submission ${shipment.submissionId}) names order ${shipment.orderId}, which is not in orders`
+  if (!parcel || !order) {
+    const why = parcel
+      ? `its parcel ${parcel.registrationId} names order ${parcel.orderId}, which is not in orders`
       : await unstoredReturn(returnId);
     if (why === null) return NextResponse.json({ message: "ignored" });
     console.warn(`[amphora-webhook] orphan return ${returnId || "(no id)"}: ${why}`);

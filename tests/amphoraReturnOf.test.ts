@@ -20,7 +20,6 @@ vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof im
 
 import {
   registrationOfAmphoraReturn,
-  shipmentOfAmphoraReturn,
   soleLiveMemberOfLiveParcel,
   storedAmphoraReturns,
 } from "@/lib/server/amphoraReturnOf";
@@ -112,16 +111,16 @@ describe("storedAmphoraReturns", () => {
   });
 });
 
-describe("shipmentOfAmphoraReturn (gap b: the webhook's only way in)", () => {
-  it("finds the shipment by the exact stored id — RET and SHP alike — and nothing else", async () => {
+describe("registrationOfAmphoraReturn (gap b: the webhook's only way in)", () => {
+  it("finds the parcel by the exact stored id — RET and SHP alike — and nothing else", async () => {
     await submission(1);
     await shipment(1, "AMPHORA", "confirmed", "RET 179614317731942304");
     await submission(2);
     await shipment(2, "AMPHORA", "confirmed", `SHP ${ORDER}`);
-    expect(await shipmentOfAmphoraReturn("RET 179614317731942304")).toEqual({ submissionId: sub(1), orderId: ORDER });
-    expect(await shipmentOfAmphoraReturn(`SHP ${ORDER}`)).toEqual({ submissionId: sub(2), orderId: ORDER });
-    expect(await shipmentOfAmphoraReturn("RET 1")).toBeNull();
-    expect(await shipmentOfAmphoraReturn("")).toBeNull();
+    expect(await registrationOfAmphoraReturn("RET 179614317731942304")).toMatchObject({ orderId: ORDER, submissionIds: [sub(1)] });
+    expect(await registrationOfAmphoraReturn(`SHP ${ORDER}`)).toMatchObject({ orderId: ORDER, submissionIds: [sub(2)] });
+    expect(await registrationOfAmphoraReturn("RET 1")).toBeNull();
+    expect(await registrationOfAmphoraReturn("")).toBeNull();
   });
 });
 
@@ -141,10 +140,9 @@ describe("a shared parcel (F4-4a K6/S3)", () => {
     return String(registration_id);
   }
 
-  it("the webhook's lookup names the parcel and both members, and no single submission", async () => {
+  it("the webhook's lookup names the parcel and both members (Codex F10: ours, never an orphan)", async () => {
     const reg = await shared();
     expect(await registrationOfAmphoraReturn("RET 77")).toEqual({ registrationId: reg, orderId: ORDER, submissionIds: [sub(1), sub(2)] });
-    expect(await shipmentOfAmphoraReturn("RET 77")).toBeNull();
   });
 
   it("soleLiveMemberOfLiveParcel: true for a parcel of one, false when shared or cancelled", async () => {

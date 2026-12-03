@@ -15,6 +15,8 @@ import { sys, vid, vsub } from "./support/verified";
 // no deadlock (40P01), whatever commits first.
 
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
+vi.mock("axios", () => ({ default: { post: async () => ({ status: 200 }) } }));
+vi.mock("@/lib/server/opsAlert", () => ({ alertOps: async () => {} }));
 let active: any;
 vi.mock("@/db/drizzle", async () =>
   (await import("./support/drizzleMock")).drizzleModule({
@@ -248,5 +250,24 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
       const results = await Promise.allSettled(order.map((w) => w()));
       expect(results.filter((r) => r.status === "rejected")).toEqual([]);
     }
+  });
+
+  it("Codex F10: the webhook/sync writer takes the parcel's submissions before the parcel and the order row", async () => {
+    const { applyReturnStatus } = await import("@/lib/server/amphoraStatusSync");
+    process.env.POSTMARK_SERVER_TOKEN = "pm";
+    await pg16.reset();
+    await pg16.pool.query(`DELETE FROM orders`);
+    await pg16.pool.query(`INSERT INTO orders (id, order_number, email, shipping_name, return_method) VALUES ('100', '#100', 'c@x.es', 'C', 'AMPHORA')`);
+    const s = await seedSubmission(pg16.pool as any, { lines: [line(1)], parcel: { received: "none", method: "AMPHORA" } });
+    const order = { id: "100", orderNumber: "#100", email: "c@x.es", shippingName: "C", returnMethod: "AMPHORA", returnStatus: null, locator: null } as any;
+    const out = await whileHeld(
+      "return_submissions",
+      s.id,
+      () => applyReturnStatus(vid("100"), order, { id: `RET ${s.registrationId}`, internal_status: "APROVED", carrier: "UPS", carrier_number: "1Z9" } as any),
+      [["parcel_registrations", s.registrationId!], ["orders", "100"]]
+    );
+    expect(out.waiting).toBe(true);
+    expect(out.taken).toEqual([]);
+    expect((await pg16.pool.query(`SELECT status FROM parcel_registrations WHERE id = $1`, [s.registrationId])).rows).toEqual([{ status: "APROVED" }]);
   });
 });

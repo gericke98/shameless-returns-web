@@ -1,6 +1,7 @@
 import { alertOps } from "@/lib/server/opsAlert";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
-import { verifiedByStripeSignature } from "@/lib/server/identity";
+import { verifiedByStripeSignature, type VerifiedOrderId } from "@/lib/server/identity";
+import { applyMethodChangePayment } from "@/lib/methodChange/payment";
 import { submissionOf } from "@/lib/server/submissionScope";
 import { applyCheckoutPayment, paymentIntentOf } from "@/lib/server/checkoutSettlement";
 import { getOrderById, getOrderByIdFresh } from "@/db/queries";
@@ -112,6 +113,45 @@ async function alertPaymentUnbound(
   });
 }
 
+/**
+ * A method change's paid session. Anything but an application or a duplicate
+ * is put in front of a human, keyed on the session (a redelivery is one
+ * alert): the money is taken and the change did not record it.
+ */
+async function applyChangePayment(
+  id: VerifiedOrderId,
+  changeId: string,
+  session: Stripe.Checkout.Session,
+  paymentIntentId: string | null
+): Promise<void> {
+  let detail: string;
+  try {
+    const out = await applyMethodChangePayment(id, changeId, session);
+    if (out.kind !== "not-applicable") return;
+    detail = out.detail;
+  } catch (error) {
+    console.error("Error applying a method-change payment:", describeErrorWithStack(error));
+    detail = describeError(error);
+  }
+  await enqueueOpsAlert({
+    dedupeKey: `method-change-payment-not-applied:${session.id}`,
+    subject: `[returns] METHOD CHANGE PAID, NOT APPLIED — order ${id}`,
+    body: [
+      `Stripe took the pay link of a method change and this delivery did not apply it.`,
+      ``,
+      `Order:          ${id}`,
+      `Change:         ${changeId}`,
+      `Session:        ${session.id}`,
+      `Payment intent: ${paymentIntentId ?? "(none)"}`,
+      `Amount:         ${((session.amount_total ?? 0) / 100).toFixed(2)} ${String(session.currency ?? "").toUpperCase()}`,
+      `Why:            ${detail}`,
+      ``,
+      `The amphora-sync reconcile reads the session again on its next run and applies it`,
+      `if it can. If this repeats, read method_changes for the change before refunding.`,
+    ].join("\n"),
+  });
+}
+
 export async function POST(req: Request) {
   const body = await req.text();
   const signature = (await headers()).get("stripe-signature");
@@ -142,6 +182,12 @@ export async function POST(req: Request) {
       const id = verifiedByStripeSignature(metadata);
       const paymentIntentId = paymentIntentOf(session);
       // Una vez se ha procesado el pago vamos con los siguientes pasos
+      // Change-method R2-3 / R3-6: a method change's pay link. It names no
+      // submission; the one payment application decides (first wins).
+      if (metadata.methodChangeId) {
+        await applyChangePayment(id, metadata.methodChangeId, session, paymentIntentId);
+        return NextResponse.json({ received: true });
+      }
       try {
         const submissionId = metadata.submissionId;
         if (!submissionId) {

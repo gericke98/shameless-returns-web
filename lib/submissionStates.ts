@@ -66,6 +66,8 @@ const CANCELLABLE: States = ["accepted"];
 const CANCELLATION_UNFINISHED: States = ["processing", "accepted"];
 const ACCEPTED_OR_RECONCILED: States = ["accepted", "reconciled"];
 const TRACKING: States = ["accepted"];
+/** Change-method C2 / R2-6: Shopify confirmed it (the lifecycle's `processing` is past). */
+const METHOD_CHANGEABLE: States = ["accepted"];
 /** F4 R1: the lifecycle may still send effects for it (confirm while processing, the rest once accepted). */
 const LIFECYCLE_ACTIVE: States = ["processing", "accepted"];
 /** B3: owns its lines by productsorder_id — no Shopify return line item exists yet. */
@@ -168,6 +170,9 @@ export const acceptedOrReconciled = (s: SQL) => stateIn(s, ACCEPTED_OR_RECONCILE
 /** F1 §4: the self-booked submission that may take tracking — its Shopify
  *  return exists (accepted). */
 export const takesTracking = (s: SQL) => stateIn(s, TRACKING);
+
+/** Change-method C2 / R2-6: a self-booked return whose method may change — its Shopify return exists (accepted). */
+export const methodChangeable = (s: SQL) => stateIn(s, METHOD_CHANGEABLE);
 
 /**
  * F4 R1: an effect may be claimed for this submission (lib/lifecycle/effects.ts),

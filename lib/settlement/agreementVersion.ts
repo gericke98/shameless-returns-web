@@ -18,6 +18,9 @@
 //   - the agreement's lines are not exactly the submission's lines with their
 //     frozen quantity and values (a different basket is a different return).
 // The caller runs it inside its own transaction, after its locks (R3-5).
+// `onlyIf` (change-method C4): a condition the caller's earlier statement in
+// the same transaction decided — the rewrite and its assertions apply only
+// when it holds, so a refusal that statement persisted is not rolled back.
 //
 // NOT "use server".
 import { sql, type SQL } from "drizzle-orm";
@@ -26,7 +29,7 @@ import type { Agreement } from "@/lib/agreement";
 /** The RG001 message prefix the rewrite raises with (the caller reads which guard refused). */
 export const AGREEMENT_REWRITE_REFUSED = "agreement-rewrite-refused";
 
-export function rewriteAgreementStatement(sub: { id: string; orderId: string }, a: Agreement): SQL {
+export function rewriteAgreementStatement(sub: { id: string; orderId: string }, a: Agreement, onlyIf: SQL = sql`true`): SQL {
   const lines = a.lines.map((l) => ({
     productsorder_id: l.id,
     quantity: l.quantity,
@@ -52,6 +55,7 @@ export function rewriteAgreementStatement(sub: { id: string; orderId: string }, 
        WHERE id = ${sub.id} AND order_id = ${sub.orderId}
          AND tender = ${a.tender}
          AND NOT EXISTS (SELECT 1 FROM settlement_operations o WHERE o.submission_id = return_submissions.id)
+         AND (${onlyIf})
       RETURNING id
     ),
     l AS (
@@ -63,9 +67,10 @@ export function rewriteAgreementStatement(sub: { id: string; orderId: string }, 
          AND sl.replacement_cents = v.replacement_cents
       RETURNING sl.productsorder_id
     )
-    SELECT assert_true((SELECT count(*) FROM s) = 1,
+    SELECT assert_true(NOT (${onlyIf}) OR (SELECT count(*) FROM s) = 1,
                        ${`${AGREEMENT_REWRITE_REFUSED}:submission:${sub.id}`}),
-           assert_true((SELECT count(*) FROM l) = ${lines.length}
-                         AND (SELECT count(*) FROM submission_lines x WHERE x.submission_id = ${sub.id}) = ${lines.length},
+           assert_true(NOT (${onlyIf})
+                         OR ((SELECT count(*) FROM l) = ${lines.length}
+                             AND (SELECT count(*) FROM submission_lines x WHERE x.submission_id = ${sub.id}) = ${lines.length}),
                        ${`${AGREEMENT_REWRITE_REFUSED}:lines:${sub.id}`})`;
 }

@@ -27,6 +27,9 @@ export type CheckoutMetadata = {
   /** The `return_submissions.id` this session pays for. Null on sessions
    *  created before submissions existed (deploy of 2026-10-30). */
   submissionId: string | null;
+  /** Change-method R2-3: the method change a pay link was created for
+   *  (lib/methodChange/payment.ts). Such a session pays for no submission. */
+  methodChangeId: string | null;
 };
 
 /**
@@ -50,6 +53,7 @@ export function parseCheckoutMetadata(
     id,
     isCredit: metadata?.isCredit === "true",
     submissionId: metadata?.submission_id?.trim() || null,
+    methodChangeId: metadata?.method_change_id?.trim() || null,
   };
 }
 

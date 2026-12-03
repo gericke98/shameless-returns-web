@@ -4,6 +4,7 @@ import { refreshRegistrations, registrationsToRefresh, type RefreshOutcome } fro
 import { alertOps } from "@/lib/server/opsAlert";
 import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
 import { settleStaleProposals } from "@/lib/server/checkoutSettlement";
+import { reconcilePayLinks } from "@/lib/methodChange/payment";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { systemTarget } from "@/lib/server/identity";
 import { startParcelEffects } from "@/lib/lifecycle/dispatch";
@@ -21,8 +22,10 @@ export const maxDuration = 60;
 
 /** The share of this run that settling stale proposals may take (Stripe reads); the rest is Amphora's. */
 const STALE_PROPOSAL_BUDGET_MS = 15_000;
-/** The refresh's budget: what is left of maxDuration after the proposals, with room to report. */
-const REFRESH_BUDGET_MS = 35_000;
+/** Change-method R2-3: the share the pay-link reconcile may take (Stripe reads). */
+const PAY_LINK_BUDGET_MS = 5_000;
+/** The refresh's budget: what is left of maxDuration after the proposals and pay links, with room to report. */
+const REFRESH_BUDGET_MS = 30_000;
 const PAGE = 50;
 // Always hit Amphora; a cached response would defeat the point.
 export const dynamic = "force-dynamic";
@@ -54,6 +57,19 @@ export async function GET(req: Request) {
     }
   } catch (error: any) {
     console.error("[amphora-sync] could not settle stale proposals:", describeError(error));
+  }
+
+  // Change-method R2-3: every method change awaiting its pay link is READ at
+  // Stripe (lib/methodChange/payment.ts) — a payment whose webhook never came
+  // is applied through the one application, an expired link expires the
+  // change, a link never attached is attached. Its own budget.
+  try {
+    const links = await reconcilePayLinks((orderId) => systemTarget(orderId, "amphora-sync"), {
+      deadline: Date.now() + PAY_LINK_BUDGET_MS,
+    });
+    for (const f of links.failed) console.error(`[amphora-sync] method change ${f.change} not reconciled: ${f.error}`);
+  } catch (error: any) {
+    console.error("[amphora-sync] could not reconcile method-change pay links:", describeError(error));
   }
 
   const budget = Budget.of(REFRESH_BUDGET_MS);

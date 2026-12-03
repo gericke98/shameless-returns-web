@@ -175,7 +175,7 @@ export class StripeBudgetExhausted extends Error {
  * timeout and run past the deadline. A call that cannot be given at least
  * 1 ms is not made. Without a deadline the client's defaults apply.
  */
-function withinBudget(deadline: number | undefined): Stripe.RequestOptions | undefined {
+export function withinBudget(deadline: number | undefined): Stripe.RequestOptions | undefined {
   if (deadline === undefined) return undefined;
   const remaining = Math.floor(deadline - Date.now());
   // stripe-node ignores a timeout of 0 (it falls back to the default), so the floor is 1 ms.

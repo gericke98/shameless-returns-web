@@ -1,0 +1,106 @@
+import "server-only";
+// Change-method C4: the commit, as statements the caller appends to its OWN
+// transaction after the R3-5 lifecycle locks (submission → shipment →
+// registration) and after the statement that decided the change is
+// `committed` (the request's deduct, or the first payment application).
+//
+// `onlyIf` is that decision, re-read by every statement: the change row is
+// `committed` and owes no wake yet (the last statement inserts it). So a
+// refusal the deciding statement persisted is never rolled back by a commit
+// that does not apply, and a commit that applies is all or nothing (each
+// statement asserts its row counts, RG001 `method-change-commit-refused`).
+//
+// What it writes, in the R3-5 order:
+//   1. the agreement (R2-1, lib/settlement/agreementVersion.ts): new totals and
+//      line shares, `admission_seq + 1` — a settlement worker that loaded the
+//      old money loses its CAS;
+//   2. the submission: lane AMPHORA, held by this change (R3-7 revised);
+//   3. the shipment: lane AMPHORA;
+//   4. the shipment's unclaimed SELF notices (instructions, reminder) →
+//      superseded (R2-9; a dispatched one made the decision refuse);
+//   5. the change's effects (method_change_id): approve `collection:<id>`,
+//      pickup `pickup:<id>` and the arranging email — the latter two wait on
+//      the approve (their prerequisites, lib/lifecycle/providers);
+//   6. the wake it owes the SELF lifecycle (R3-4, lifecycle_wakes).
+//
+// NOT "use server".
+import { sql, type SQL } from "drizzle-orm";
+import type { Agreement } from "@/lib/agreement";
+import { rewriteAgreementStatement } from "@/lib/settlement/agreementVersion";
+import { arrangingKey, collectionApproveKey, pickupKey } from "./keys";
+import { changeJustCommitted } from "./states";
+
+export const METHOD_CHANGE_COMMIT_REFUSED = "method-change-commit-refused";
+
+export type CommitTarget = {
+  changeId: string;
+  submissionId: string;
+  orderId: string;
+  shipmentId: string;
+  agreement: Agreement;
+};
+
+/** C4's guard: this change is `committed` and its commit has not been written (no wake owed yet). */
+export function commitPending(changeId: string): SQL {
+  return sql`(EXISTS (SELECT 1 FROM method_changes mc WHERE mc.id = ${changeId}::uuid AND ${changeJustCommitted(sql`mc`)})
+              AND NOT EXISTS (SELECT 1 FROM lifecycle_wakes w WHERE w.method_change_id = ${changeId}::uuid))`;
+}
+
+/** The SELF lane's own notices a collection makes wrong (R2-9). */
+export const SELF_NOTICE_KEYS = ["instructions", "reminder"] as const;
+const selfNoticeKeys = sql.raw(SELF_NOTICE_KEYS.map((k) => `'${k}'`).join(", "));
+/** A SELF notice of this shipment being sent right now: C4 refuses `self-notice-in-flight`. */
+export const selfNoticeInFlight = (sh: SQL) =>
+  sql`EXISTS (SELECT 1 FROM shipment_effects e WHERE e.shipment_id = ${sh}.id AND e.kind = 'notify'
+                AND e.command_key IN (${selfNoticeKeys}) AND e.state = 'dispatched')`;
+
+export function commitStatements(t: CommitTarget): SQL[] {
+  const onlyIf = commitPending(t.changeId);
+  const refused = `${METHOD_CHANGE_COMMIT_REFUSED}:${t.changeId}`;
+  return [
+    rewriteAgreementStatement({ id: t.submissionId, orderId: t.orderId }, t.agreement, onlyIf),
+    sql`
+      WITH go AS (SELECT ${onlyIf} AS yes),
+      s AS (
+        UPDATE return_submissions
+           SET return_method = 'AMPHORA', holder = 'method_change', holder_method_change = ${t.changeId}::uuid, holder_since = now()
+         WHERE id = ${t.submissionId} AND order_id = ${t.orderId} AND return_method = 'SELF' AND holder IS NULL
+           AND (SELECT yes FROM go)
+        RETURNING id
+      ),
+      sh AS (
+        UPDATE return_shipments
+           SET method = 'AMPHORA'
+         WHERE id = ${t.shipmentId} AND submission_id = ${t.submissionId} AND order_id = ${t.orderId} AND method = 'SELF'
+           AND (SELECT yes FROM go)
+        RETURNING id
+      ),
+      sup AS (
+        UPDATE shipment_effects e
+           SET state = 'superseded', outcome_at = now(), last_error = ${`method change ${t.changeId}`}
+          FROM sh
+         WHERE e.shipment_id = sh.id AND e.kind = 'notify' AND e.command_key IN (${selfNoticeKeys})
+           AND e.state = 'undispatched'
+        RETURNING e.id
+      ),
+      eff AS (
+        INSERT INTO shipment_effects (shipment_id, kind, command_key, method_change_id)
+        SELECT sh.id, k.kind, k.command_key, ${t.changeId}::uuid
+          FROM sh, (VALUES ('amphora_approve', ${collectionApproveKey(t.changeId)}),
+                           ('amphora_pickup', ${pickupKey(t.changeId)}),
+                           ('notify', ${arrangingKey(t.changeId)})) AS k(kind, command_key)
+        RETURNING id, kind
+      ),
+      wake AS (
+        INSERT INTO lifecycle_wakes (submission_id, method_change_id)
+        SELECT s.id, ${t.changeId}::uuid FROM s
+        RETURNING id
+      )
+      SELECT assert_true(NOT (SELECT yes FROM go)
+                         OR ((SELECT count(*) FROM s) = 1 AND (SELECT count(*) FROM sh) = 1
+                             AND (SELECT count(*) FROM eff) = 3 AND (SELECT count(*) FROM wake) = 1),
+                         ${refused}) AS ok,
+             (SELECT coalesce(json_agg(json_build_object('id', eff.id, 'kind', eff.kind)), '[]'::json) FROM eff) AS effects,
+             (SELECT count(*) FROM sup)::int AS superseded`,
+  ];
+}

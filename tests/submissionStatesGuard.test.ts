@@ -24,6 +24,9 @@ const MODULE = join("lib", "submissionStates.ts");
 const ATTEMPT_MODULE = join("lib", "trackingAttemptStates.ts");
 // F4-3 R8: effects gained `superseded` too (drizzle/0020); same reason.
 const EFFECT_MODULE = join("lib", "lifecycle", "effectStates.ts");
+// Change-method B2: method changes have `awaiting_payment` and `failed` too
+// (drizzle/0025); their comparisons live in their own one place.
+const METHOD_CHANGE_MODULE = join("lib", "methodChange", "states.ts");
 
 function walk(dir: string): string[] {
   let entries: string[] = [];
@@ -83,7 +86,7 @@ export function rawStateComparisons(text: string): string[] {
 
 describe("submission states guard", () => {
   it("no raw submission-state comparison outside lib/submissionStates.ts", () => {
-    const files = ROOTS.flatMap(walk).filter((path) => path !== MODULE && path !== ATTEMPT_MODULE && path !== EFFECT_MODULE);
+    const files = ROOTS.flatMap(walk).filter((path) => path !== MODULE && path !== ATTEMPT_MODULE && path !== EFFECT_MODULE && path !== METHOD_CHANGE_MODULE);
     expect(files.length).toBeGreaterThan(100);
     const offenders = files.flatMap((path) =>
       rawStateComparisons(readFileSync(path, "utf8")).map((hit) => `${path}:${hit}`)

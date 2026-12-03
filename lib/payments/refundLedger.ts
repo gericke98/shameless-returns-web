@@ -66,11 +66,18 @@ export function refundObligationsStatement(input: {
   paymentIds: readonly string[];
   reason: string;
   requestedBy: string;
+  /**
+   * Change-method R2-3: a condition an earlier statement of the caller's
+   * transaction decided (a paid change refused) — the obligations and their
+   * assertion apply only when it holds.
+   */
+  onlyIf?: SQL;
 }): SQL {
   const ids = uuidList(input.paymentIds);
+  const onlyIf = input.onlyIf ?? sql`true`;
   return sql`
     WITH p AS (
-      SELECT id, order_id FROM order_payments WHERE id = ANY (${ids}) AND order_id = ${input.orderId}
+      SELECT id, order_id FROM order_payments WHERE id = ANY (${ids}) AND order_id = ${input.orderId} AND (${onlyIf})
     ),
     ins AS (
       INSERT INTO payment_refunds (payment_id, order_id, reason, requested_by)
@@ -78,7 +85,7 @@ export function refundObligationsStatement(input: {
       ON CONFLICT (payment_id) DO NOTHING
       RETURNING payment_id
     )
-    SELECT assert_true((SELECT count(*) FROM p) = cardinality(${ids}),
+    SELECT assert_true(NOT (${onlyIf}) OR (SELECT count(*) FROM p) = cardinality(${ids}),
                        ${`${REFUND_OBLIGATION_REFUSED}:a payment is not order ${input.orderId}'s`}) AS ok,
            (SELECT count(*) FROM ins)::int AS inserted`;
 }

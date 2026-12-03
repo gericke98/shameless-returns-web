@@ -17,6 +17,9 @@ import { getOrderByIdFresh } from "@/db/queries";
 import {
   buildAmphoraEmail,
   buildCancellationEmail,
+  buildCollectionArrangingEmail,
+  buildCollectionBookedEmail,
+  buildMethodChangePayLinkEmail,
   buildCorreosEmail,
   buildSelfReturnInstructionsEmail,
   buildSelfReturnReminderEmail,
@@ -33,6 +36,9 @@ import { sendPostmark, type PostmarkAttachment } from "@/lib/server/postmark";
 import { parseShippingName } from "@/lib/server/shipping";
 import { ACTIONS, base64img } from "@/placeholder";
 import { rowsOf, type ProviderEffect } from "./common";
+import { CHANGE_NOTIFY_TEMPLATES, changeKey, type ChangeNotifyTemplate } from "@/lib/methodChange/keys";
+import { bookedSentStatement, changeEffectRunnable } from "@/lib/methodChange/outcomes";
+import { isChangeArranging, isChangeAwaitingPayment, isChangeBooked } from "@/lib/methodChange/states";
 import { notifyConfig } from "./config";
 
 /**
@@ -50,6 +56,8 @@ export type NotifyTemplate =
   | "tracking-confirmed"
   /** F7: the customer's cancellation notice — key `cancelled:<submission id>` (lib/submissionStates.ts). */
   | "cancelled"
+  /** Change-method B2 §5: a method change's emails — key `<template>:<change id>` (lib/methodChange/keys.ts). */
+  | ChangeNotifyTemplate
   | ParcelTemplate;
 /**
  * A PARCEL's emails (F4-3 R8 / Q4), owned by its registration: one template
@@ -78,6 +86,10 @@ export function notifyKey(commandKey: string): { template: NotifyTemplate; attem
   }
   if (INCIDENT_KEY.test(commandKey)) return { template: "incident", attemptId: null };
   if (CANCELLED_KEY.test(commandKey)) return { template: "cancelled", attemptId: null };
+  const change = changeKey(commandKey);
+  if (change && (CHANGE_NOTIFY_TEMPLATES as readonly string[]).includes(change.what)) {
+    return { template: change.what as ChangeNotifyTemplate, attemptId: null };
+  }
   const sep = commandKey.indexOf(":");
   const template = commandKey.slice(0, sep) as AttemptTemplate;
   const attemptId = commandKey.slice(sep + 1);
@@ -94,7 +106,10 @@ type Vars =
   | { template: "instructions" | "reminder"; name: string; orderId: string; portalUrl: string }
   | { template: "tracking-rejected"; name: string; orderId: string; portalUrl: string; number: string }
   | { template: "tracking-confirmed"; name: string; number: string; carrier: string }
-  | { template: "cancelled"; orderNumber: string };
+  | { template: "cancelled"; orderNumber: string }
+  | { template: "pay-link"; name: string; amountCents: number; payUrl: string; pickupDate: string }
+  | { template: "collection-arranging"; name: string; requestedDate: string }
+  | { template: "collection-booked"; name: string; confirmedDate: string };
 
 export type NotifyRequest = {
   template: NotifyTemplate;
@@ -103,6 +118,8 @@ export type NotifyRequest = {
   subject: string;
   labelId?: number;
   vars: Vars;
+  /** Change-method: the change a change email is about (the effect's `method_change_id`). */
+  methodChangeId?: string;
 };
 
 /** The inline logo every template but the Amphora one embeds (as today). */
@@ -126,8 +143,16 @@ export function render(request: Pick<NotifyRequest, "locale" | "vars">): EmailPa
       return buildSelfTrackingConfirmedEmail(v.name, request.locale, v.number, v.carrier);
     case "cancelled":
       return buildCancellationEmail(request.locale, v.orderNumber);
+    case "pay-link":
+      return buildMethodChangePayLinkEmail(v.name, request.locale, v.amountCents, v.payUrl, v.pickupDate);
+    case "collection-arranging":
+      return buildCollectionArrangingEmail(v.name, request.locale, v.requestedDate);
+    case "collection-booked":
+      return buildCollectionBookedEmail(v.name, request.locale, v.confirmedDate);
   }
 }
+
+const isChangeTemplate = (t: NotifyTemplate): t is ChangeNotifyTemplate => (CHANGE_NOTIFY_TEMPLATES as readonly string[]).includes(t);
 
 export function notifyEffect(scope: LifecycleScope, shipmentId: string, commandKey: string): ProviderEffect<NotifyRequest> {
   const { submissionId, orderId } = scope;
@@ -135,6 +160,29 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, commandK
   const shipmentScope = sql`sh.id = ${shipmentId} AND sh.submission_id = ${submissionId} AND sh.order_id = ${orderId}`;
 
   return {
+    // B2 §5: a change's email waits for what it states (its pay link attached,
+    // its approve confirmed) — the same rule recovery reads.
+    ...(isChangeTemplate(template)
+      ? {
+          prerequisite: {
+            async ready() {
+              const rows = rowsOf(
+                await readQuery(sql`
+                  SELECT 1 FROM shipment_effects e JOIN return_shipments sh ON sh.id = e.shipment_id
+                   WHERE e.shipment_id = ${shipmentId} AND e.kind = 'notify' AND e.command_key = ${commandKey}
+                     AND ${shipmentScope} AND ${changeEffectRunnable(sql`e`)}`)
+              );
+              return rows.length === 1;
+            },
+            holds: changeEffectRunnable(sql`e`),
+            reason: "what the method change's email states is not true yet",
+          },
+        }
+      : {}),
+    // "Booked for <date>" sent: the change is done (lib/methodChange/outcomes.ts).
+    onConfirmed: (_outcome, guard, request) =>
+      request?.template === "collection-booked" && request.methodChangeId ? [bookedSentStatement(request.methodChangeId, guard)] : [],
+
     async prepare() {
       notifyConfig(template); // D3: refuses before anything is claimed — what THIS template needs
       const order = await getOrderByIdFresh(orderId);
@@ -159,6 +207,7 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, commandK
 
       let vars: Vars;
       let labelId: number | undefined;
+      let methodChangeId: string | undefined;
       if (template === "label") {
         // A shipment has ONE Correos label (correos_label never re-books).
         const labels = rowsOf(
@@ -220,6 +269,32 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, commandK
         if (!owner) throw new FatalError(`shipment ${shipmentId} is not submission ${submissionId}'s`);
         if (!isCancelled(String(owner.state))) throw new FatalError(`submission ${submissionId} is ${owner.state}: no cancellation notice`);
         vars = { template, orderNumber: String(order.orderNumber ?? order.id) };
+      } else if (isChangeTemplate(template)) {
+        // B2 §5: the change is the effect's own `method_change_id` (rule 4),
+        // and the key must be that change's key for this template.
+        const [change] = rowsOf(
+          await readQuery(sql`
+            SELECT mc.id, mc.state, mc.amount_cents, mc.pay_url, to_char(mc.requested_date, 'YYYY-MM-DD') AS requested_date,
+                   to_char(mc.confirmed_date, 'YYYY-MM-DD') AS confirmed_date
+              FROM shipment_effects e
+              JOIN return_shipments sh ON sh.id = e.shipment_id
+              JOIN method_changes mc ON mc.id = e.method_change_id AND mc.submission_id = sh.submission_id
+             WHERE e.shipment_id = ${shipmentId} AND e.kind = 'notify' AND e.command_key = ${commandKey} AND ${shipmentScope}`)
+        );
+        if (!change || commandKey !== `${template}:${change.id}`) throw new FatalError(`${commandKey} is no method change's ${template} email`);
+        methodChangeId = String(change.id);
+        const state = String(change.state);
+        const name = order.shippingName;
+        if (template === "pay-link") {
+          if (!isChangeAwaitingPayment(state) || !change.pay_url) throw new FatalError(`method change ${change.id} is ${state}: no pay link to send`);
+          vars = { template, name, amountCents: Number(change.amount_cents), payUrl: String(change.pay_url), pickupDate: String(change.requested_date) };
+        } else if (template === "collection-arranging") {
+          if (!isChangeArranging(state)) throw new FatalError(`method change ${change.id} is ${state}: not arranging a collection`);
+          vars = { template, name, requestedDate: String(change.requested_date) };
+        } else {
+          if (!isChangeBooked(state) || !change.confirmed_date) throw new FatalError(`method change ${change.id} is ${state}: no confirmed date`);
+          vars = { template, name, confirmedDate: String(change.confirmed_date) };
+        }
       } else if (template === "instructions" || template === "reminder") {
         vars = { template, name: order.shippingName, orderId: order.id, portalUrl: notifyConfig(template).app.publicUrl };
       } else {
@@ -228,7 +303,15 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, commandK
       }
 
       const subject = render({ locale, vars }).Subject;
-      return { template, to: order.email, locale, subject, ...(labelId !== undefined ? { labelId } : {}), vars };
+      return {
+        template,
+        to: order.email,
+        locale,
+        subject,
+        ...(labelId !== undefined ? { labelId } : {}),
+        ...(methodChangeId !== undefined ? { methodChangeId } : {}),
+        vars,
+      };
     },
 
     async dispatch(request, effectId): Promise<DispatchOutcome> {

@@ -140,6 +140,8 @@ describe("applyMethodChangePayment — the first application decides (R3-6)", ()
     ]);
     expect(await q(`SELECT method FROM return_shipments WHERE id = $1`, [shipmentId])).toEqual([{ method: "AMPHORA" }]);
     expect(await q(`SELECT count(*)::int AS n FROM lifecycle_wakes WHERE method_change_id = $1`, [CHANGE])).toEqual([{ n: 1 }]);
+    // B2 §5: a paid link's unsent email is moot — superseded by the commit.
+    expect(await q(`SELECT state FROM shipment_effects WHERE command_key = $1`, [`pay-link:${CHANGE}`])).toEqual([{ state: "superseded" }]);
     const [approve] = await q(`SELECT id FROM shipment_effects WHERE method_change_id = $1 AND kind = 'amphora_approve'`, [CHANGE]);
     expect(started).toContain(approve.id);
   });

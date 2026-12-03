@@ -656,3 +656,132 @@ export function buildCancellationEmail(locale: Locale, orderNumber: string): Ema
   };
 }
 
+/* -------------------------------------------------------------------------- */
+/* Change of method: self-ship → Amphora collection (change-method B2 §5)      */
+/*                                                                            */
+/* Three emails a method change sends (lib/methodChange): the pay link when    */
+/* the collection costs more than what we owe, "we're arranging your          */
+/* collection" once Amphora has approved it, and "your collection is booked    */
+/* for <date>" — only once someone confirmed that date from Amphora's ticket   */
+/* reply (R3-3). Same shell as the other logo emails; dates are the Madrid     */
+/* calendar dates the change stores (YYYY-MM-DD), written out in the locale.   */
+/* -------------------------------------------------------------------------- */
+
+const LONG_DATE = {
+  es: new Intl.DateTimeFormat("es-ES", { timeZone: "UTC", weekday: "long", day: "numeric", month: "long" }),
+  en: new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", weekday: "long", day: "numeric", month: "long" }),
+} as const;
+
+/** A stored calendar date (YYYY-MM-DD), written out: "jueves, 10 de diciembre" / "Thursday 10 December". */
+export function longDate(locale: Locale, date: string): string {
+  return LONG_DATE[locale].format(new Date(`${date.slice(0, 10)}T00:00:00Z`));
+}
+
+const euros = (cents: number, locale: Locale) =>
+  new Intl.NumberFormat(locale === "es" ? "es-ES" : "en-GB", { style: "currency", currency: "EUR" }).format(cents / 100);
+
+// PENDING SANTI: copy not approved
+const METHOD_CHANGE_COPY = {
+  es: {
+    greeting: (name: string) => `Hola <strong>${name}</strong>,`,
+    payLinkSubject: "Completa el pago para que recojamos tu devolución",
+    payLinkIntro: (amount: string, date: string) =>
+      `Como nos pediste, vamos a cambiar tu devolución para que un mensajero la recoja en tu dirección el <strong>${date}</strong> en lugar de enviarla tú. La recogida tiene un coste adicional de <strong>${amount}</strong>.`,
+    payLinkCta: "Pagar y confirmar la recogida",
+    payLinkNote:
+      "El enlace caduca en 24 horas. Hasta que no completes el pago no cambiamos nada: si no lo haces, tu devolución sigue igual y puedes enviarla tú como hasta ahora.",
+    arrangingSubject: "Estamos organizando la recogida de tu devolución",
+    arrangingIntro: (date: string) =>
+      `Hemos cambiado tu devolución a <strong>recogida a domicilio</strong>: ya no tienes que enviarla tú. Hemos pedido al almacén que la recojan el <strong>${date}</strong>.`,
+    arrangingNext:
+      "Te escribiremos de nuevo en cuanto el almacén nos confirme el día. Mientras tanto, no envíes el paquete por tu cuenta.",
+    bookedSubject: "Tu recogida está confirmada",
+    bookedIntro: (date: string) =>
+      `El almacén nos ha confirmado la recogida de tu devolución para el <strong>${date}</strong>. El mensajero pasará por tu dirección — no necesitas imprimir nada.`,
+    ready: "Ten el/los artículo(s) empaquetado(s) y listo(s) para la recogida.",
+    contact: "Si tienes alguna pregunta, no dudes en contactarnos en",
+    signoff: "Saludos cordiales,<br/><strong>El equipo de Shameless Collective</strong>",
+  },
+  en: {
+    greeting: (name: string) => `Hello <strong>${name}</strong>,`,
+    payLinkSubject: "Complete the payment so we can collect your return",
+    payLinkIntro: (amount: string, date: string) =>
+      `As you asked, we're changing your return so that a courier collects it from your address on <strong>${date}</strong> instead of you sending it. The collection costs an extra <strong>${amount}</strong>.`,
+    payLinkCta: "Pay and confirm the collection",
+    payLinkNote:
+      "The link expires in 24 hours. Nothing changes until you pay: if you don't, your return stays as it is and you can still send it yourself.",
+    arrangingSubject: "We're arranging the collection of your return",
+    arrangingIntro: (date: string) =>
+      `We've changed your return to a <strong>collection from your address</strong>: you no longer need to send it yourself. We've asked the warehouse to collect it on <strong>${date}</strong>.`,
+    arrangingNext:
+      "We'll email you again as soon as the warehouse confirms the day. In the meantime, please don't send the parcel yourself.",
+    bookedSubject: "Your collection is confirmed",
+    bookedIntro: (date: string) =>
+      `The warehouse has confirmed the collection of your return on <strong>${date}</strong>. The courier will come to your address — you don't need to print anything.`,
+    ready: "Please have the item(s) packaged and ready for collection.",
+    contact: "If you have any questions, contact us at",
+    signoff: "Best regards,<br/><strong>The Shameless Collective team</strong>",
+  },
+} as const;
+
+function methodChangeShell(locale: Locale, name: string, paragraphs: string[]): string {
+  const c = METHOD_CHANGE_COPY[locale];
+  const p = 'style="font-size: 16px; color: #555;"';
+  return `
+    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; background-color: #f9f9f9; padding: 20px; border: 1px solid #ddd; border-radius: 8px; max-width: 600px; margin: 20px auto;">
+      <div style="text-align: center; margin-bottom: 20px;">
+        <img src="cid:embedded-image" alt="Shameless Collective Logo" style="max-width: 400px; height: auto;"/>
+      </div>
+      <div>
+        <p ${p}>${c.greeting(escapeHtml(name))}</p>
+        ${paragraphs.map((para) => `<p ${p}>${para}</p>`).join("\n        ")}
+        <p ${p}>${c.contact}
+          <a href="mailto:${FROM}" style="color: #0073e6; text-decoration: none;">${FROM}</a>.
+        </p>
+        <p ${p}>${c.signoff}</p>
+      </div>
+    </div>
+  `;
+}
+
+const plain = (html: string) => html.replace(/<[^>]+>/g, "");
+
+/** The pay link of a method change whose collection costs more than we owe (R3-8 item 5). PENDING SANTI: copy not approved. */
+export function buildMethodChangePayLinkEmail(name: string, locale: Locale, amountCents: number, payUrl: string, pickupDate: string): EmailPayload {
+  const c = METHOD_CHANGE_COPY[locale];
+  const intro = c.payLinkIntro(euros(amountCents, locale), longDate(locale, pickupDate));
+  const cta = `<a href="${escapeHtml(payUrl)}" style="color: #0073e6;">${c.payLinkCta}</a>`;
+  return {
+    From: FROM,
+    To: "",
+    Subject: c.payLinkSubject,
+    TextBody: `${plain(intro)}\n\n${c.payLinkCta}: ${payUrl}\n\n${c.payLinkNote}`,
+    HtmlBody: methodChangeShell(locale, name, [intro, cta, c.payLinkNote]),
+  };
+}
+
+/** "We're arranging your collection": Amphora approved it, no date confirmed yet (R2-5). PENDING SANTI: copy not approved. */
+export function buildCollectionArrangingEmail(name: string, locale: Locale, requestedDate: string): EmailPayload {
+  const c = METHOD_CHANGE_COPY[locale];
+  const intro = c.arrangingIntro(longDate(locale, requestedDate));
+  return {
+    From: FROM,
+    To: "",
+    Subject: c.arrangingSubject,
+    TextBody: `${plain(intro)}\n\n${c.arrangingNext}`,
+    HtmlBody: methodChangeShell(locale, name, [intro, c.arrangingNext]),
+  };
+}
+
+/** "Your collection is booked for <date>": only from a confirmed date (R3-3). PENDING SANTI: copy not approved. */
+export function buildCollectionBookedEmail(name: string, locale: Locale, confirmedDate: string): EmailPayload {
+  const c = METHOD_CHANGE_COPY[locale];
+  const intro = c.bookedIntro(longDate(locale, confirmedDate));
+  return {
+    From: FROM,
+    To: "",
+    Subject: c.bookedSubject,
+    TextBody: `${plain(intro)}\n\n${c.ready}`,
+    HtmlBody: methodChangeShell(locale, name, [intro, c.ready]),
+  };
+}

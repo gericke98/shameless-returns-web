@@ -27,7 +27,7 @@ import "server-only";
 import { sql, type SQL } from "drizzle-orm";
 import type { Agreement } from "@/lib/agreement";
 import { rewriteAgreementStatement } from "@/lib/settlement/agreementVersion";
-import { arrangingKey, collectionApproveKey, pickupKey } from "./keys";
+import { arrangingKey, collectionApproveKey, payLinkKey, pickupKey } from "./keys";
 import { changeJustCommitted } from "./states";
 
 export const METHOD_CHANGE_COMMIT_REFUSED = "method-change-commit-refused";
@@ -81,6 +81,15 @@ export function commitStatements(t: CommitTarget): SQL[] {
           FROM sh
          WHERE e.shipment_id = sh.id AND e.kind = 'notify' AND e.command_key IN (${selfNoticeKeys})
            AND e.state = 'undispatched'
+        RETURNING e.id
+      ),
+      -- A paid pay link's email is moot: never sent after the commit.
+      paid AS (
+        UPDATE shipment_effects e
+           SET state = 'superseded', outcome_at = now(), last_error = ${`method change ${t.changeId} committed`}
+          FROM sh
+         WHERE e.shipment_id = sh.id AND e.method_change_id = ${t.changeId}::uuid AND e.kind = 'notify'
+           AND e.command_key = ${payLinkKey(t.changeId)} AND e.state = 'undispatched'
         RETURNING e.id
       ),
       eff AS (

@@ -59,6 +59,10 @@ const NOTIFY_READERS = {
   "milestone:in_transit": () => ({ postmark: postmarkEnv() }),
   "milestone:received": () => ({ postmark: postmarkEnv() }),
   incident: () => ({ postmark: postmarkEnv() }),
+  // Change-method B2 §5: the pay link is Stripe's URL; none links to the portal.
+  "pay-link": () => ({ postmark: postmarkEnv() }),
+  "collection-arranging": () => ({ postmark: postmarkEnv() }),
+  "collection-booked": () => ({ postmark: postmarkEnv() }),
 } satisfies { [T in NotifyTemplate]: () => { postmark: unknown } };
 
 /** The kind's configuration, or `ServiceNotConfigured` (nothing is sent). */

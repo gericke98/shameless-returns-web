@@ -348,3 +348,9 @@ Implementer gates: tsc 0, eslint clean, 182 files / 2097 passed, build OK.
 ## Fix round 4 decision (Codex verify 3: 3/3 closed, 1 new P1)
 Settlement eligibility requires a receipt observation that SUCCEEDED in the same invocation; a refused observation
 (`membership-changed`) defers that registration with hold `receipt:observation-refused`; next tick re-observes.
+
+## F4-4a status (2026-12-03): Codex verify 4 = SHIP at 9fcc07a (pinSelfTracking excluded → F4-2)
+Round 4 fix 9fcc07a: auto-approve holds a refused-observation parcel (`receipt:observation-refused`). Other
+settlement paths (recovery, admin settleRow, reconcile-legacy) admit on committed stored coverage under the
+registration lock — stored count is the authority there (Codex upheld). Local only; F4 deploys at the single cutover.
+Next: F4-2 (attempt-scoped SELF writers + pin as amphora_approve, readers), then F4-3 rev 3, then 17track rev 3.

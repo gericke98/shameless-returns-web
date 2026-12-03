@@ -18,15 +18,15 @@ import {
   shortfallAlertKey,
   type ShortfallRow,
 } from "@/db/receiptShortfalls";
+import { Budget } from "@/lib/budget";
+import { refreshRegistrations } from "@/lib/parcels/refresh";
 import {
   advanceInvestigationStages,
-  amphoraReturnsByIds,
   dueInvestigationStage,
   investigationAlertKey,
   listOpenInvestigations,
   openInvestigation,
   receiptCoverage,
-  recordReceivedCount,
   registrationsByIds,
   registrationsToObserve,
   resolveSettledInvestigations,
@@ -73,6 +73,9 @@ async function awaitingSince(registrationId: string): Promise<Date | null> {
   return row?.awaiting_registration_since ? new Date(row.awaiting_registration_since) : null;
 }
 
+/** The refresh share of the sweep (its cron has the default 300 s; this leaves the rest to Shopify and alerts). */
+const SWEEP_REFRESH_BUDGET_MS = 120_000;
+
 /**
  * One sweep, per PARCEL (F4-4a §4): every live registration with an
  * unreserved line, plus every registration with an open shortfall. Each is
@@ -86,7 +89,8 @@ async function awaitingSince(registrationId: string): Promise<Date | null> {
  */
 export async function sweepReceiptShortfalls(
   job: SystemTarget,
-  now: Date = new Date()
+  now: Date = new Date(),
+  budget: Budget = Budget.of(SWEEP_REFRESH_BUDGET_MS)
 ): Promise<ShortfallSweepReport> {
   const report: ShortfallSweepReport = {
     scanned: 0, short: 0, resolved: 0, investigations: 0, failed: 0, alertsQueued: 0, alertsNotQueued: 0,
@@ -97,8 +101,9 @@ export async function sweepReceiptShortfalls(
     Array.from(new Set(openBefore.map((r) => r.registrationId).filter((r): r is string => !!r)))
   );
   const parcels = await registrationsByIds(ids);
-  const amphora = await amphoraReturnsByIds(
-    parcels.map((p) => p.amphoraReturnId).filter((id): id is string => !!id)
+  // Each parcel's facts, refreshed by the one writer (F4-3 §7, R1), from its own record read by its stored id.
+  const refreshed = new Map(
+    (await refreshRegistrations(job, parcels.filter((p) => p.amphoraReturnId).map((p) => p.id), budget)).map((o) => [o.registrationId, o])
   );
   const linesOf = new Map<string, Awaited<ReturnType<typeof unreservedLines>>>();
   for (const parcel of parcels) linesOf.set(parcel.id, await unreservedLines(parcel.id));
@@ -117,14 +122,19 @@ export async function sweepReceiptShortfalls(
 
       // The parcel's own record, by its stored id.
       if (parcel.amphoraReturnId) {
-        const ret = amphora.get(parcel.amphoraReturnId);
-        if (!ret) {
+        const observed = refreshed.get(parcel.id);
+        if (!observed || observed.kind === "unreadable") {
+          throw new Error(`Amphora record ${parcel.amphoraReturnId} unreadable${observed ? `: ${observed.error}` : ""}`);
+        }
+        if (observed.kind === "absent") {
           if (lines.length > 0) await investigate("no_registration_record", null, `Amphora returned no record for ${parcel.amphoraReturnId}`);
-        } else {
-          const observed = await recordReceivedCount(job, parcel.id, ret);
-          // Nothing written (a member joined meanwhile): the next sweep decides this parcel.
-          if (observed.refused) continue;
-          if (observed.kind === "unreadable_count") await investigate("unreadable_count", null, `${parcel.amphoraReturnId}: ${observed.reason}`);
+        } else if (observed.kind === "refreshed") {
+          if (observed.observation.kind === "unreadable_count") {
+            await investigate("unreadable_count", null, `${parcel.amphoraReturnId}: ${observed.observation.reason}`);
+          }
+        } else if (observed.kind !== "not-refreshable") {
+          // Nothing written (a newer refresh, or a member joined): the next sweep decides this parcel.
+          continue;
         }
       }
 

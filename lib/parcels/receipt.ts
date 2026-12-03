@@ -3,7 +3,7 @@ import "server-only";
 // SKU, in aggregate — never per order, never by line order.
 //
 //   supply   = the registration's stored `received_items[sku]` (written only by
-//              `recordReceivedCount`, from a by-id Amphora read whose count is
+//              the refresh (lib/parcels/refresh.ts), from a by-id Amphora read whose count is
 //              finished) − Σ units already reserved on (registration, sku);
 //   demand   = Σ quantity of the registration's parcel lines of that SKU with
 //              no reservation yet;
@@ -21,7 +21,6 @@ import { readQuery, writeDb } from "@/db/drizzle";
 import { getAmphoraReturnsByIds, type AmphoraReturn } from "@/lib/server/amphora";
 import type { SystemTarget, WriteCapability } from "@/lib/server/identity";
 import { WAREHOUSE_STATUSES, parseAmphoraStamp } from "@/lib/autoApproveGate";
-import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, withFrozenMembers } from "./locks";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -160,36 +159,8 @@ export function observeCount(ret: Pick<AmphoraReturn, "internal_status" | "time_
   return { kind: "counted", items };
 }
 
-/**
- * The observer write (§4, R3-5): store a registration's Amphora status and,
- * when the read is a finished count, its supply. Under the observer locks
- * (member submissions, their shipments, the registration — lib/parcels/locks.ts),
- * and only for the record the registration STORES (by id: never a record found
- * by order). Returns what the read said.
- */
-export async function recordReceivedCount(
-  cap: SystemTarget | WriteCapability,
-  registrationId: string,
-  ret: AmphoraReturn
-): Promise<CountObservation & { recorded: boolean; refused?: typeof MEMBERSHIP_CHANGED }> {
-  const observation = observeCount(ret);
-  const items = observation.kind === "counted" ? JSON.stringify(observation.items) : null;
-  const status = String(ret.internal_status ?? "").trim().toUpperCase() || null;
-  const results = await withFrozenMembers(() => registrationMembers(registrationId), (members) => writeDb(cap as any).transact([
-    ...registrationLocks(registrationId, members),
-    sql`
-      UPDATE parcel_registrations
-         SET status = ${status},
-             received_items = COALESCE(${items}::jsonb, received_items),
-             received_observed_at = CASE WHEN ${items}::jsonb IS NULL THEN received_observed_at ELSE now() END
-       WHERE id = ${registrationId} AND amphora_return_id = ${String(ret.id)}
-      RETURNING id`,
-  ]));
-  // A member joined the parcel after the freeze: nothing written; the caller's
-  // next tick observes it again with the new set.
-  if (!results.ok) return { ...observation, recorded: false, refused: results.refused };
-  return { ...observation, recorded: (results.value[results.value.length - 1] ?? []).length === 1 };
-}
+// The observer write is lib/parcels/refresh.ts (F4-3 §7, R1): the ONE writer
+// of a registration's Amphora facts, its count included.
 
 // ── investigations (R3-6) ────────────────────────────────────────────────────
 
@@ -203,7 +174,11 @@ export type InvestigationCause =
   | "awaiting_registration"
   | "unreadable_shopify_read"
   | "missing_return_identity"
-  | "admission_refused";
+  | "admission_refused"
+  /** F4-3 §7: Amphora said FINISHED and FINISHED_REJECTED for one parcel. */
+  | "terminal_conflict"
+  /** F4-3 §8: dispatched, and no receipt within RECEIPT_BOUND_DAYS. */
+  | "stalled_before_receipt";
 
 /** Alerted at once; the rest (waiting on the warehouse) at 14 days, escalated at 21. */
 export const IMMEDIATE_CAUSES = new Set<InvestigationCause>([
@@ -214,6 +189,7 @@ export const IMMEDIATE_CAUSES = new Set<InvestigationCause>([
   "unreadable_shopify_read",
   "missing_return_identity",
   "admission_refused",
+  "terminal_conflict",
 ]);
 export const WAIT_ALERT_DAYS = 14;
 export const WAIT_ESCALATE_DAYS = 21;
@@ -248,16 +224,27 @@ export async function openInvestigation(
   detail: string,
   blockedSince: Date | null = null
 ): Promise<string> {
-  const rows = rowsOf(
-    await writeDb(job).execute(sql`
+  const rows = rowsOf(await writeDb(job).execute(investigationStatement(subject, cause, detail, blockedSince)));
+  return String(rows[0].id);
+}
+
+/** The same upsert as one statement, for a writer whose investigation must commit with its change (a CTE). */
+export function investigationStatement(
+  subject: InvestigationSubject,
+  cause: InvestigationCause,
+  detail: string,
+  blockedSince: Date | null = null,
+  /** Only if this holds (e.g. `EXISTS (SELECT 1 FROM up)` over the writer's CTE). */
+  onlyIf: SQL = sql`true`
+): SQL {
+  return sql`
       INSERT INTO parcel_investigations (subject_key, registration_id, submission_id, productsorder_id, order_id, cause, detail, blocked_since)
-      VALUES (${subjectKey(subject)}, ${subject.registrationId}, ${subject.submissionId}, ${subject.productsorderId ?? null}, ${subject.orderId},
-              ${cause}, ${detail}, COALESCE(${blockedSince ? blockedSince.toISOString() : null}::timestamptz, now()))
+      SELECT ${subjectKey(subject)}, ${subject.registrationId}::uuid, ${subject.submissionId}::uuid, ${subject.productsorderId ?? null}::int, ${subject.orderId},
+             ${cause}, ${detail}, COALESCE(${blockedSince ? blockedSince.toISOString() : null}::timestamptz, now())
+       WHERE ${onlyIf}
       ON CONFLICT (subject_key, cause) WHERE resolved_at IS NULL
         DO UPDATE SET detail = excluded.detail
-      RETURNING id`)
-  );
-  return String(rows[0].id);
+      RETURNING id`;
 }
 
 /**

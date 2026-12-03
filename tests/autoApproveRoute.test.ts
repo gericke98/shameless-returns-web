@@ -56,7 +56,7 @@ const parcels = vi.hoisted(() => ({
   /** Orders whose rows travel in no parcel at all (no registration). */
   unparcelled: new Set<string>(),
   /**
-   * When set, coverage is decided ONLY from the counts recordReceivedCount
+   * When set, coverage is decided ONLY from the counts the refresh
    * STORED (the production shape, lib/parcels/receipt.ts), never from the
    * live Amphora record — so the order of observe-then-decide is visible.
    */
@@ -92,21 +92,33 @@ vi.mock("@/lib/parcels/receipt", () => {
       parcels.idReads.push([...ids]);
       return new Map(state.returns.filter((r) => ids.includes(r.id)).map((r) => [r.id, r]));
     },
-    recordReceivedCount: async (_cap: unknown, registrationId: string, ret: any) => {
-      parcels.observed.push(registrationId);
-      if (parcels.storedCounts) {
-        parcels.storedCounts[registrationId] = Object.fromEntries(
-          (ret?.items ?? []).map((i: any) => [i.sku, Number(i.quantity_received ?? 0)])
-        );
-      }
-      return { kind: "counted", items: {}, recorded: true };
-    },
     openInvestigation: async (_job: unknown, subject: any, cause: string, detail: string) => {
       parcels.investigations.push({ registrationId: subject.registrationId, cause, detail, subject });
       return "inv-1";
     },
   };
 });
+const refusedRefresh = vi.hoisted(() => new Set<string>());
+// F4-3 §7: an armed run observes through the one writer of a parcel's facts.
+// Emulated over the same records: one by-id read, then the stored count.
+vi.mock("@/lib/parcels/refresh", () => ({
+  refreshRegistrations: async (_job: unknown, ids: string[]) => {
+    const storedId = (registrationId: string) => parcels.stored[registrationId.replace(/^reg-/, "")] ?? `SHP ${registrationId.replace(/^reg-/, "")}`;
+    parcels.idReads.push(ids.map(storedId));
+    return ids.map((registrationId) => {
+      if (refusedRefresh.has(registrationId)) return { kind: "stale-observation", registrationId, orderId: "" };
+      const record = state.returns.find((r) => r.id === storedId(registrationId));
+      if (!record) return { kind: "absent", registrationId, orderId: "", amphoraReturnId: storedId(registrationId) };
+      parcels.observed.push(registrationId);
+      if (parcels.storedCounts) {
+        parcels.storedCounts[registrationId] = Object.fromEntries(
+          (record.items ?? []).map((i: any) => [i.sku, Number(i.quantity_received ?? 0)])
+        );
+      }
+      return { kind: "refreshed", registrationId, orderId: "", record, observation: { kind: "counted", items: {} }, decision: {}, effects: [] };
+    });
+  },
+}));
 // Settlement executes a SUBMISSION (S2). Each order here has one submission,
 // `sub-<order id>`; the route groups the gate's rows by it and calls
 // `settleSubmission` once per submission, which reports every admitted row.
@@ -262,6 +274,17 @@ describe("auto-approve cron — settling", () => {
     expect(res.status).toBe(200);
     expect(settled).toEqual(["v1"]);
     expect(body.settled).toBe(1);
+  });
+
+  it("F4-3 R1: a parcel whose refresh lost to a newer one is held this run (the stored count is not this read's)", async () => {
+    refusedRefresh.add("reg-1001");
+    try {
+      const body = await (await call({ authorization: "Bearer s3cret" })).json();
+      expect(settled).toHaveLength(0);
+      expect(body.held).toContainEqual({ order: "#1001", reason: "receipt:observation-refused" });
+    } finally {
+      refusedRefresh.clear();
+    }
   });
 
   it("does not settle a return Shopify has already closed", async () => {

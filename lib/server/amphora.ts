@@ -76,12 +76,19 @@ export function nextAmphoraPage(base: string, next: unknown): string | null {
 }
 
 /** Every page of `GET /returns` for this filter, following `next_url` to the end. */
-async function getAllReturnPages(query: Record<string, string>): Promise<AmphoraReturn[]> {
+async function getAllReturnPages(
+  query: Record<string, string>,
+  /** F4-3 §8: the timeout of each page call (the caller's budget). None = no timeout. */
+  timeout?: () => number
+): Promise<AmphoraReturn[]> {
   const cfg = amphoraEnv();
   type Page = { return_orders?: AmphoraReturn[]; returns?: AmphoraReturn[]; next_url?: string | null };
   const all: AmphoraReturn[] = [];
   const seen = new Set<string>();
-  let page = await amphoraCall<Page>(cfg, "GET", `${cfg.base}/${encodeURIComponent(cfg.tenant)}/returns`, { query });
+  let page = await amphoraCall<Page>(cfg, "GET", `${cfg.base}/${encodeURIComponent(cfg.tenant)}/returns`, {
+    query,
+    ...(timeout ? { timeout: timeout() } : {}),
+  });
   for (;;) {
     all.push(...(page.return_orders ?? page.returns ?? []));
     const next = nextAmphoraPage(cfg.base, page.next_url);
@@ -89,7 +96,7 @@ async function getAllReturnPages(query: Record<string, string>): Promise<Amphora
     // A cursor that repeats would loop forever: a provider fault, said out loud.
     if (seen.has(next)) throw new Error(`Amphora next_url repeated: ${next}`);
     seen.add(next);
-    page = await amphoraCall<Page>(cfg, "GET", next);
+    page = await amphoraCall<Page>(cfg, "GET", next, timeout ? { timeout: timeout() } : {});
   }
 }
 
@@ -128,7 +135,7 @@ export type AmphoraReturn = {
 };
 
 export type CreateReturnInput = {
-  /** Amphora-internal order id (resolve via resolveAmphoraOrderId). */
+  /** Amphora-internal order id. */
   orderId: string;
   items: AmphoraLineItem[];
   /** Our own reference for idempotency/reconciliation (e.g. our return id). */
@@ -175,7 +182,7 @@ export type CreateOrderInput = {
  * legacyResourceId` (verified against live data: #39613 → "SHP 12952047911238",
  * #310443 → "SHP 13125264638278"). Our `orders.id` IS that Shopify id, so we can
  * derive the Amphora order id with no network call and no dependence on
- * Amphora's `/orders` retention window. Prefer this over `resolveAmphoraOrderId`.
+ * Amphora's `/orders` retention window.
  *
  * An ORDER reference only (a return's `order_id` field), never a RETURN id:
  * Amphora issues return ids as `SHP <id>` or `RET <n>` (#313313, 2026-12-02).
@@ -187,51 +194,6 @@ export function amphoraOrderIdFromShopifyId(shopifyOrderId: string): string {
 }
 
 // ── Reads (safe to run against production) ───────────────────────────────────
-
-/**
- * Map a Shopify order name (e.g. "#310228") to Amphora's internal order id via
- * `/orders`. Fallback for when only the name is known — note `/orders` has a
- * retention window, so orders long past their return window may not be found
- * (use `amphoraOrderIdFromShopifyId` when you have the Shopify order id).
- * Returns null if Amphora has no matching order.
- */
-export async function resolveAmphoraOrderId(orderName: string): Promise<string | null> {
-  // `order_names` is a selective server-side filter, but /orders applies a
-  // narrow default time window when `created_after` is omitted — so an older
-  // order (whose return arrives weeks later) wouldn't be found. Widen the
-  // window generously; the name filter still returns only the match(es).
-  const createdAfter = new Date(Date.now() - 730 * 24 * 60 * 60 * 1000).toISOString();
-  const data = await amphoraRequest<{ orders?: Array<{ id: string; name?: string }> }>(
-    "GET",
-    "/orders",
-    { query: { order_names: orderName, created_after: createdAfter } },
-  );
-  const orders = data.orders ?? [];
-  // Prefer an exact name match; fall back to the first result.
-  const match = orders.find((o) => o.name === orderName) ?? orders[0];
-  return match?.id ?? null;
-}
-
-/**
- * Fetch the Amphora return(s) for an order name — used after creation to read
- * back the assigned carrier + tracking for the confirmation email.
- */
-/**
- * Every return on the tenant, newest page first.
- *
- * Used by the status-sync cron, which has no order name to look up — it is
- * discovering which of OUR returns (the ones carrying `external_id`) have moved
- * since we last saw them. Amphora's own Shopify-channel returns come back with
- * `external_id: null` and are not ours to act on.
- */
-export async function getAmphoraReturns(createdAfter?: string): Promise<AmphoraReturn[]> {
-  const data = await amphoraRequest<{ return_orders?: AmphoraReturn[]; returns?: AmphoraReturn[] }>(
-    "GET",
-    "/returns",
-    { query: createdAfter ? { created_after: createdAfter } : undefined },
-  );
-  return data.return_orders ?? data.returns ?? [];
-}
 
 /** Every return for one order name, across ALL pages (F4 R3: a read-back that
  *  stops at page one can miss the record it is looking for). */
@@ -247,10 +209,10 @@ export async function getAmphoraReturnsByOrderNames(orderNames: readonly string[
 }
 
 /** The returns with these Amphora ids (max 50 per the spec), across all pages. */
-export async function getAmphoraReturnsByIds(ids: readonly string[]): Promise<AmphoraReturn[]> {
+export async function getAmphoraReturnsByIds(ids: readonly string[], timeout?: () => number): Promise<AmphoraReturn[]> {
   if (ids.length === 0) return [];
   if (ids.length > 50) throw new Error(`getAmphoraReturnsByIds: ${ids.length} ids, the API takes at most 50`);
-  return getAllReturnPages({ ids: ids.join(",") });
+  return getAllReturnPages({ ids: ids.join(",") }, timeout);
 }
 
 // ── Writes (create real returns/collections — never call during discovery) ───

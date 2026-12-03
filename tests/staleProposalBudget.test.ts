@@ -7,7 +7,7 @@ import { vid } from "./support/verified";
 // the Stripe calls. The REAL stripe-node client (its own timeout and retry
 // machinery) talks to a Stripe that never answers; the real sweep and the real
 // amphora-sync route run on PGlite. A stalled Stripe must not hold the sweep
-// past its deadline, and the rest of the cron (getAmphoraReturns) still runs.
+// past its deadline, and the rest of the cron (the registration refresh) still runs.
 
 const env = settlementDatabase();
 vi.mock("@/db/drizzle", async () =>
@@ -44,13 +44,14 @@ vi.mock("@/lib/stripe", async () => {
 
 // The rest of amphora-sync, at its boundaries.
 const amphora = vi.hoisted(() => ({ listed: 0 }));
-vi.mock("@/lib/server/amphora", () => ({
-  getAmphoraReturns: async () => {
+// F4-3 §7: the refresh pages (counted: the refresh still ran after the stalled Stripe).
+vi.mock("@/lib/parcels/refresh", () => ({
+  registrationsToRefresh: async () => {
     amphora.listed++;
     return [];
   },
+  refreshRegistrations: async () => [],
 }));
-vi.mock("@/lib/server/amphoraStatusSync", () => ({ applyReturnStatus: async () => ({}) }));
 vi.mock("@/lib/server/selfReturnSweep", () => ({ sweepSelfReturns: async () => ({}) }));
 vi.mock("@/lib/server/opsAlert", () => ({ alertOps: async () => {} }));
 vi.mock("@/lib/server/opsAlertOutbox", () => ({
@@ -122,7 +123,7 @@ describe("settleStaleProposals: the deadline holds inside the Stripe calls", () 
 });
 
 describe("amphora-sync with a stalled Stripe", () => {
-  it("the sweep gives up at its 15 s budget and getAmphoraReturns still runs, inside the 60 s invocation", async () => {
+  it("the sweep gives up at its 15 s budget and the registration refresh still runs, inside the 60 s invocation", async () => {
     await twoStaleProposals();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const start = Date.now();

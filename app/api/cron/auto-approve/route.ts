@@ -1,12 +1,13 @@
 import { NextResponse } from "next/server";
 import { type AmphoraReturn } from "@/lib/server/amphora";
+import { Budget } from "@/lib/budget";
+import { refreshRegistrations } from "@/lib/parcels/refresh";
 import { getOrdersWithUnsettledReturns, getReturnStatusesByIds } from "@/db/queries";
 import { decideAutoApprove, type GateLine } from "@/lib/autoApproveGate";
 import {
   amphoraReturnsByIds,
   openInvestigation,
   receiptCoverage,
-  recordReceivedCount,
   registrationsByIds,
 } from "@/lib/parcels/receipt";
 import { submissionForRow } from "@/lib/settlement/legacy";
@@ -35,6 +36,9 @@ import { describeError } from "@/lib/describeError";
 // (lib/settlement/), so a run killed mid-flight leaves a `dispatched` row that
 // the recovery cron judges from Shopify's own evidence — never a second card.
 export const maxDuration = 300;
+
+/** The observation's share of the run (F4-3 §8 budgets the rest in T9). */
+const OBSERVE_BUDGET_MS = 60_000;
 export const dynamic = "force-dynamic";
 
 /** Stop STARTING new settlements this long into the run, well inside
@@ -85,31 +89,40 @@ export async function GET(req: Request) {
   const parcels = await registrationsByIds(
     Array.from(new Set(Array.from(parcelOf.values()).filter((r): r is string => r !== null)))
   );
-  let amphoraById: Map<string, AmphoraReturn>;
-  try {
-    amphoraById = await amphoraReturnsByIds(parcels.map((p) => p.amphoraReturnId).filter((id): id is string => !!id));
-  } catch (error: any) {
-    console.error("[auto-approve] could not read Amphora returns:", describeError(error));
-    return NextResponse.json({ error: "Amphora unreachable" }, { status: 502 });
+  let amphoraById = new Map<string, AmphoraReturn>();
+  if (dry) {
+    // A dry run writes nothing, so it reads without the observer write.
+    try {
+      amphoraById = await amphoraReturnsByIds(parcels.map((p) => p.amphoraReturnId).filter((id): id is string => !!id));
+    } catch (error: any) {
+      console.error("[auto-approve] could not read Amphora returns:", describeError(error));
+      return NextResponse.json({ error: "Amphora unreachable" }, { status: 502 });
+    }
   }
-  // The observer write (armed runs only: a dry run writes nothing): each
-  // parcel's status, and its supply when the count is finished.
+  // The observer write (armed runs only: a dry run writes nothing), through
+  // the one writer of a parcel's facts (lib/parcels/refresh.ts, F4-3 §7 R1):
+  // each parcel's own record, read by its stored id, and written only if no
+  // newer refresh landed. The gate below decides from that SAME read.
   //
   // Codex verify 3: admission decides on the STORED count. A parcel whose
-  // observation was refused in this invocation (a submission joined it after
-  // the member freeze: nothing was written) still holds the PREVIOUS count,
-  // which this run's Amphora read may contradict. Such a parcel is not
-  // eligible in this invocation — its lines are held with a typed reason and
-  // the next tick observes it again. No retry here.
+  // refresh was refused in this invocation (a newer refresh, a member joined,
+  // Amphora unreadable: nothing was written) is not eligible in this
+  // invocation — its lines are held with a typed reason and the next tick
+  // observes it again. No retry here.
   const observationRefused = new Set<string>();
   if (!dry) {
-    for (const parcel of parcels) {
-      const ret = parcel.amphoraReturnId ? amphoraById.get(parcel.amphoraReturnId) : undefined;
-      if (!ret) continue;
-      const observed = await recordReceivedCount(systemTarget("auto-approve"), parcel.id, ret);
-      if (observed.refused) {
-        observationRefused.add(parcel.id);
-        console.warn(`[auto-approve] parcel ${parcel.id}: observation refused (${observed.refused}) — held, observed again next run`);
+    const ids = parcels.filter((p) => p.amphoraReturnId).map((p) => p.id);
+    const observed = await refreshRegistrations(systemTarget("auto-approve"), ids, Budget.of(OBSERVE_BUDGET_MS));
+    if (observed.length > 0 && observed.every((o) => o.kind === "unreadable")) {
+      console.error("[auto-approve] could not read Amphora returns:", (observed[0] as any).error);
+      return NextResponse.json({ error: "Amphora unreachable" }, { status: 502 });
+    }
+    for (const o of observed) {
+      if (o.kind === "refreshed") {
+        amphoraById.set(String(o.record.id), o.record);
+      } else if (o.kind !== "absent" && o.kind !== "not-refreshable") {
+        observationRefused.add(o.registrationId);
+        console.warn(`[auto-approve] parcel ${o.registrationId}: observation refused (${o.kind}) — held, observed again next run`);
       }
     }
   }

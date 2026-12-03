@@ -1,17 +1,22 @@
 import { timingSafeEqual } from "crypto";
 import { NextResponse } from "next/server";
-import { getOrderByIdFresh } from "@/db/queries";
+import { Budget } from "@/lib/budget";
 import { describeError } from "@/lib/describeError";
+import { refreshRegistration } from "@/lib/parcels/refresh";
 import { getAmphoraReturnsByIds } from "@/lib/server/amphora";
 import { registrationOfAmphoraReturn } from "@/lib/server/amphoraReturnOf";
-import { applyReturnStatus } from "@/lib/server/amphoraStatusSync";
 import { verifiedByAmphoraSecret } from "@/lib/server/identity";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import { amphoraWebhookEnv, ServiceNotConfigured } from "@/lib/server/serviceEnv";
-import type { AmphoraWebhookReturn } from "@/lib/amphoraWebhook";
+
+/** The webhook body's return: only `id` is used (the rest is logged for an orphan). */
+type AmphoraWebhookReturn = { id?: string | null; name?: string | null; internal_status?: string | null };
 
 /**
- * Amphora return-status webhooks.
+ * Amphora return-status webhooks: a TRIGGER (F4-3 §7, R1). The payload is
+ * ignored except for the return id; the parcel that stores that id is
+ * refreshed by its own by-id read (lib/parcels/refresh.ts), the one writer of
+ * its facts. A refused refresh answers 503 so Amphora redelivers.
  *
  * Amphora assigns the carrier after the request that created the return has
  * ended, so without a status channel the promise made in the collection email
@@ -19,10 +24,7 @@ import type { AmphoraWebhookReturn } from "@/lib/amphoraWebhook";
  * scheduled") can never be kept.
  *
  * NOTE: as of 2026-07-30 Amphora has NOT registered this endpoint, so it has
- * never fired. `app/api/cron/amphora-sync` polls for the same transitions and
- * shares the apply-step in `actions/amphoraStatusSync.ts` — that is what
- * actually keeps the promise today. Keep both: whichever notices first wins,
- * and the second is a no-op.
+ * never fired; `app/api/cron/amphora-sync` refreshes every live parcel.
  *
  * PUBLIC and not cookie-authenticated: `middleware.ts` matches only /dashboard
  * and /login. The shared `X-Secret` is the ONLY thing in front of this
@@ -102,20 +104,15 @@ export async function POST(req: Request) {
     );
   }
 
-  // Gap b: the return is ours only if a shipment STORED its id (the id
+  // Gap b: the return is ours only if a registration STORED its id (the id
   // Amphora answered our create with — `RET …` or `SHP …`, never derived).
   // No prefix parsing, no order-name fallback. Anything else is an orphan,
   // and always a 200 — a non-200 would have Amphora retry it forever.
   const returnId = typeof payload.id === "string" ? payload.id.trim() : "";
-  // F4-4a (Codex F10): the PARCEL that stores the id, whatever its number of
-  // member submissions — a shared legacy parcel is ours, never an orphan.
   const parcel = await registrationOfAmphoraReturn(returnId);
-  const order = parcel ? await getOrderByIdFresh(parcel.orderId) : null;
 
-  if (!parcel || !order) {
-    const why = parcel
-      ? `its parcel ${parcel.registrationId} names order ${parcel.orderId}, which is not in orders`
-      : await unstoredReturn(returnId);
+  if (!parcel) {
+    const why = await unstoredReturn(returnId);
     if (why === null) return NextResponse.json({ message: "ignored" });
     console.warn(`[amphora-webhook] orphan return ${returnId || "(no id)"}: ${why}`);
     await enqueueOpsAlert({
@@ -130,16 +127,30 @@ export async function POST(req: Request) {
         `Why:        ${why}`,
         ``,
         `If it is one of ours (a return created before the lifecycle, or by hand), record`,
-        `its id on the submission's shipment (scripts/backfill-amphora-return-ids.ts).`,
+        `its id on the parcel (registration-ops link).`,
       ].join("\n"),
     });
     return NextResponse.json({ message: "ignored" });
   }
 
-  // Authorized above by the shared X-Secret (F1 spec §11, G1).
-  const outcome = await applyReturnStatus(verifiedByAmphoraSecret(order), order as any, payload);
-  // Nothing was written (the parcel's membership changed under the write):
-  // non-2xx, so Amphora redelivers and the redelivery writes with the new set.
-  if (outcome.refused) return NextResponse.json({ message: "retry", refused: outcome.refused }, { status: 503 });
-  return NextResponse.json({ message: outcome.changed ? "ok" : "no-op" });
+  // Authorized above by the shared X-Secret (F1 spec §11, G1), for the
+  // order of the parcel that stores the id.
+  const job = verifiedByAmphoraSecret({ id: parcel.orderId });
+  const outcome = await refreshRegistration(job, parcel.registrationId, Budget.of(WEBHOOK_BUDGET_MS));
+  switch (outcome.kind) {
+    case "refreshed":
+      return NextResponse.json({ message: "ok" });
+    case "not-refreshable":
+      return NextResponse.json({ message: "ignored", why: outcome.why });
+    case "absent":
+      console.warn(`[amphora-webhook] parcel ${parcel.registrationId}: Amphora has no record ${outcome.amphoraReturnId}`);
+      return NextResponse.json({ message: "absent" });
+    default:
+      // Nothing written (a newer write, a member joined, Amphora unreadable):
+      // non-2xx, so Amphora redelivers and the redelivery reads again.
+      return NextResponse.json({ message: "retry", refused: outcome.kind }, { status: 503 });
+  }
 }
+
+/** The webhook's whole budget: its by-id read and the write. */
+const WEBHOOK_BUDGET_MS = 20_000;

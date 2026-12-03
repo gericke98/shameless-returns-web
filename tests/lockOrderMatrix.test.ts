@@ -17,6 +17,18 @@ import { sys, vid, vsub } from "./support/verified";
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
 vi.mock("axios", () => ({ default: { post: async () => ({ status: 200 }) } }));
 vi.mock("@/lib/server/opsAlert", () => ({ alertOps: async () => {} }));
+vi.mock("server-only", () => ({}));
+// F4-3 §7: the observer is the refresh; its by-id read answers these records.
+const amphoraRecords = vi.hoisted(() => new Map<string, any>());
+vi.mock("@/lib/server/amphora", () => ({
+  getAmphoraReturnsByIds: async (ids: string[]) => ids.map((id) => amphoraRecords.get(id)).filter(Boolean),
+}));
+const observe = async (registrationId: string, ret: any) => {
+  amphoraRecords.set(ret.id, ret);
+  const { refreshRegistration } = await import("@/lib/parcels/refresh");
+  const { Budget } = await import("@/lib/budget");
+  return refreshRegistration(sys as any, registrationId, Budget.of(60_000));
+};
 let active: any;
 vi.mock("@/db/drizzle", async () =>
   (await import("./support/drizzleMock")).drizzleModule({
@@ -110,20 +122,19 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
     expect(out.result).toMatchObject({ changed: true });
   });
 
-  it("the observer (recordReceivedCount) takes the parcel's submissions before the parcel", async () => {
-    const { recordReceivedCount } = await import("@/lib/parcels/receipt");
+  it("the observer (the refresh) takes the parcel's submissions before the parcel", async () => {
     await pg16.reset();
     const s = await seedSubmission(pg16.pool as any, { lines: [line(1)], parcel: { received: "none" } });
     const ret = {
       id: `RET ${s.registrationId}`, internal_status: "RECEIVED", time_processed: "2026-10-17T09:05:00",
       items: [{ sku: "SKU-1", quantity: "1", quantity_received: "1" }],
     } as any;
-    const out = await whileHeld("return_submissions", s.id, () => recordReceivedCount(sys as any, s.registrationId!, ret), [
+    const out = await whileHeld("return_submissions", s.id, () => observe(s.registrationId!, ret), [
       ["parcel_registrations", s.registrationId!],
     ]);
     expect(out.waiting).toBe(true);
     expect(out.taken).toEqual([]);
-    expect(out.result).toMatchObject({ kind: "counted", recorded: true });
+    expect(out.result).toMatchObject({ kind: "refreshed", observation: { kind: "counted" } });
   });
 
   it("admission takes the submission before the parcel and the reservations", async () => {
@@ -273,7 +284,6 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
 
   it("observer vs admission vs a terminal effect write, concurrently, both orders: all finish, no deadlock", async () => {
     const { terminalWrite, effectLocks } = await import("@/lib/lifecycle/effects");
-    const { recordReceivedCount } = await import("@/lib/parcels/receipt");
     const { insertAdmission } = await import("@/lib/settlement/ledger");
     for (let round = 0; round < 6; round += 1) {
       const { s, shipmentId, effectId } = await seedWithEffect();
@@ -283,7 +293,7 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
       } as any;
       const plan = planFor(s);
       const writers = [
-        () => recordReceivedCount(sys as any, s.registrationId!, ret),
+        () => observe(s.registrationId!, ret),
         () => insertAdmission(sys, { submissionId: s.id, rows: [1], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment }),
         () =>
           terminalWrite(
@@ -300,7 +310,6 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
   });
 
   it("observer vs the customer's final cancel, concurrently, both orders: both finish, no deadlock", async () => {
-    const { recordReceivedCount } = await import("@/lib/parcels/receipt");
     const { finishCancellation } = await import("@/lib/server/submissionScope");
     for (let round = 0; round < 6; round += 1) {
       await pg16.reset();
@@ -311,7 +320,7 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
         items: [{ sku: "SKU-1", quantity: "1", quantity_received: "1" }],
       } as any;
       const writers = [
-        () => recordReceivedCount(sys as any, s.registrationId!, ret),
+        () => observe(s.registrationId!, ret),
         () => finishCancellation(vid("100"), [vsub("100", s.id)]),
       ];
       const order = round % 2 === 0 ? writers : [...writers].reverse();
@@ -320,22 +329,4 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
     }
   });
 
-  it("Codex F10: the webhook/sync writer takes the parcel's submissions before the parcel and the order row", async () => {
-    const { applyReturnStatus } = await import("@/lib/server/amphoraStatusSync");
-    process.env.POSTMARK_SERVER_TOKEN = "pm";
-    await pg16.reset();
-    await pg16.pool.query(`DELETE FROM orders`);
-    await pg16.pool.query(`INSERT INTO orders (id, order_number, email, shipping_name, return_method) VALUES ('100', '#100', 'c@x.es', 'C', 'AMPHORA')`);
-    const s = await seedSubmission(pg16.pool as any, { lines: [line(1)], parcel: { received: "none", method: "AMPHORA" } });
-    const order = { id: "100", orderNumber: "#100", email: "c@x.es", shippingName: "C", returnMethod: "AMPHORA", returnStatus: null, locator: null } as any;
-    const out = await whileHeld(
-      "return_submissions",
-      s.id,
-      () => applyReturnStatus(vid("100"), order, { id: `RET ${s.registrationId}`, internal_status: "APROVED", carrier: "UPS", carrier_number: "1Z9" } as any),
-      [["parcel_registrations", s.registrationId!], ["orders", "100"]]
-    );
-    expect(out.waiting).toBe(true);
-    expect(out.taken).toEqual([]);
-    expect((await pg16.pool.query(`SELECT status FROM parcel_registrations WHERE id = $1`, [s.registrationId])).rows).toEqual([{ status: "APROVED" }]);
-  });
 });

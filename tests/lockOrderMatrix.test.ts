@@ -172,6 +172,35 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
     ]);
   });
 
+  it("Codex F4: the registration cancel freezes the membership AFTER its locks — a member that joined while it waited is in the command", async () => {
+    const ops = await import("@/lib/parcels/ops");
+    await pg16.reset();
+    const a = await seedSubmission(pg16.pool as any, { lines: [line(1)] });
+    const c = await seedSubmission(pg16.pool as any, { lines: [line(2)], parcel: false });
+    const reg = a.registrationId!;
+    const holder = await pg16.pool.connect();
+    await holder.query("BEGIN");
+    await holder.query(`SELECT 1 FROM return_submissions WHERE id = $1 FOR UPDATE`, [a.id]);
+    const providers = {
+      amphoraCancel: async () => ({ kind: "confirmed" as const }),
+      shopifyCancel: async () => ({ ok: true }),
+      refundFee: async () => ({ ok: true }),
+    };
+    const p = ops.cancelRegistration(sys, { registrationId: reg, by: "santi" }, providers, { write: true });
+    await wait(300);
+    // C joins the parcel while the cancel waits for A.
+    await holder.query(`INSERT INTO registration_links (registration_id, order_id, submission_id, shopify_return_id, decided_by)
+                        VALUES ($1, '100', $2, 'gid://shopify/Return/1', 'lifecycle')`, [reg, c.id]);
+    await holder.query(`INSERT INTO return_shipments (submission_id, order_id, method, registration_id) VALUES ($1, '100', 'AMPHORA', $2)`, [c.id, reg]);
+    await holder.query("COMMIT");
+    holder.release();
+    await p;
+    const [{ members }] = (await pg16.pool.query(`SELECT members FROM registration_commands`)).rows;
+    expect([...members].sort()).toEqual([a.id, c.id].sort());
+    // No member left accepted on a cancelled shipment.
+    expect((await pg16.pool.query(`SELECT state FROM return_submissions WHERE id = $1`, [c.id])).rows).toEqual([{ state: "cancelled" }]);
+  });
+
   it("observer vs admission vs a terminal effect write, concurrently, both orders: all finish, no deadlock", async () => {
     const { terminalWrite, effectLocks } = await import("@/lib/lifecycle/effects");
     const { recordReceivedCount } = await import("@/lib/parcels/receipt");

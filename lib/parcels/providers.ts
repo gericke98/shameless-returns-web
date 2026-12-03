@@ -10,6 +10,7 @@ import type { VerifiedOrderId } from "@/lib/server/identity";
 import { submissionOf } from "@/lib/server/submissionScope";
 import { shopifyGraphQL } from "@/lib/settlement/shopify";
 import { cancelShopifyReturn } from "@/lib/submissionCancellation";
+import { refundOrderPayment } from "@/lib/server/refundPayment";
 import { describeError } from "@/lib/describeError";
 import type { CutoverProviders, ShopifyReturnRead } from "./cutover";
 import type { CancelProviders, StaleSettler } from "./ops";
@@ -93,6 +94,17 @@ export const cancelProviders: CancelProviders = {
   shopifyCancel: async (gid) => {
     const r = await cancelShopifyReturn(gid);
     return { ok: r.success, detail: r.success ? undefined : JSON.stringify(r.errors ?? null) };
+  },
+  // The customer cancel's refund (handlers/customer/cancelReturn.ts step 3):
+  // the member's own PaymentIntent, or — a lone legacy member — the order's
+  // portal payment; keyed `cancel:<submission>`. `not-found` is nothing to refund.
+  refundFee: async (orderId, submissionId, payment) => {
+    if (payment.kind === "none") return { ok: true, detail: "free: nothing to refund" };
+    const [order] = ((await readQuery(sql`SELECT id, email, stripe_payment_intent FROM orders WHERE id = ${orderId}`)) as any)?.rows ?? [];
+    if (!order) return { ok: false, detail: `no order ${orderId}` };
+    const intent = payment.kind === "intent" ? payment.paymentIntent : (order.stripe_payment_intent ?? null);
+    const out = await refundOrderPayment({ id: String(order.id), email: String(order.email ?? ""), stripePaymentIntent: intent }, submissionId);
+    return out.refunded || out.reason === "not-found" ? { ok: true, detail: out.refunded ? "refunded" : "no payment found" } : { ok: false, detail: "Stripe refund failed" };
   },
 };
 

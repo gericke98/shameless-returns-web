@@ -37,7 +37,10 @@ async function sharedParcel() {
   return { a, b, reg };
 }
 
-const cancels = { amphora: [] as string[], shopify: [] as string[], answer: { kind: "confirmed" } as any };
+const cancels = {
+  amphora: [] as string[], shopify: [] as string[], refunds: [] as string[],
+  answer: { kind: "confirmed" } as any, shopifyOk: true, refundOk: true,
+};
 const providers = {
   amphoraCancel: async (id: string) => {
     cancels.amphora.push(id);
@@ -45,7 +48,11 @@ const providers = {
   },
   shopifyCancel: async (gid: string) => {
     cancels.shopify.push(gid);
-    return { ok: true };
+    return cancels.shopifyOk ? { ok: true } : { ok: false, detail: "userErrors" };
+  },
+  refundFee: async (_order: string, sub: string, payment: any) => {
+    cancels.refunds.push(`${sub}:${payment.kind}`);
+    return { ok: cancels.refundOk };
   },
 };
 
@@ -54,7 +61,7 @@ beforeAll(async () => {
 });
 beforeEach(async () => {
   await env.reset();
-  Object.assign(cancels, { amphora: [], shopify: [], answer: { kind: "confirmed" } });
+  Object.assign(cancels, { amphora: [], shopify: [], refunds: [], answer: { kind: "confirmed" }, shopifyOk: true, refundOk: true });
 });
 
 describe("registration-ops cancel (R3-9)", () => {
@@ -63,7 +70,9 @@ describe("registration-ops cancel (R3-9)", () => {
     const out = await (await ops()).cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W);
     expect(out).toMatch(/^cancelled parcel/);
     expect(cancels.amphora).toEqual([`RET ${reg}`]);
-    expect(cancels.shopify).toEqual(["gid://shopify/Return/1", "gid://shopify/Return/1"]);
+    // Codex F4: both members are on ONE Shopify return — it is cancelled once.
+    expect(cancels.shopify).toEqual(["gid://shopify/Return/1"]);
+    expect(cancels.refunds.sort()).toEqual([`${a.id}:none`, `${b.id}:none`].sort());
     expect(await q(`SELECT state FROM return_submissions WHERE id IN ($1, $2)`, [a.id, b.id])).toEqual([{ state: "cancelled" }, { state: "cancelled" }]);
     expect(await q(`SELECT state FROM parcel_registrations WHERE id = $1`, [reg])).toEqual([{ state: "cancelled" }]);
     // The cascade frees the rows: no live parcel line remains.
@@ -91,11 +100,50 @@ describe("registration-ops cancel (R3-9)", () => {
     expect(await q(`SELECT count(*)::int AS n FROM registration_commands`)).toEqual([{ n: 0 }]);
   });
 
-  it("an unknown outcome keeps the holds and is never dispatched twice", async () => {
-    const { reg } = await sharedParcel();
+  it("an unknown outcome keeps the holds, is never dispatched twice, and resumes once a human resolves it", async () => {
+    const { a, b, reg } = await sharedParcel();
     cancels.answer = { kind: "unknown", detail: "timeout" };
-    expect(await (await ops()).cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/unknown/);
-    expect(await (await ops()).cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/^refused/);
+    const o = await ops();
+    expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/unknown/);
+    expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/^refused: .*unknown/);
+    expect(cancels.amphora).toHaveLength(1);
+    const [{ id }] = await q(`SELECT id FROM registration_commands`);
+    expect(await o.resolveCancel(sys as any, { commandId: id, verdict: "confirmed", by: "santi", evidence: "Amphora shows CANCELLED" }, W)).toMatch(/confirmed/);
+    expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/^cancelled parcel/);
+    expect(cancels.amphora).toHaveLength(1);
+    expect(await q(`SELECT state FROM return_submissions WHERE id IN ($1, $2)`, [a.id, b.id])).toEqual([{ state: "cancelled" }, { state: "cancelled" }]);
+  });
+
+  it("Codex F4: a failed Shopify cancel or refund never finalizes; a re-run retries ONLY what failed, then finishes", async () => {
+    const { a, b, reg } = await sharedParcel();
+    await q(`UPDATE return_submissions SET returned_value_cents = 0, replacement_value_cents = 0, charged_fee_cents = 500, owed_cents = 0, residual_cents = 0, stripe_charge_cents = 500, waived_cents = 0, net_cents = -500, stripe_payment_intent = 'pi_' || left(id::text, 8) WHERE id = $1`, [a.id]);
+    cancels.shopifyOk = false;
+    const o = await ops();
+    expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/NOT finished.*Shopify gid:\/\/shopify\/Return\/1/);
+    expect(await q(`SELECT state FROM parcel_registrations WHERE id = $1`, [reg])).toEqual([{ state: "live" }]);
+    expect(await q(`SELECT state, holder FROM return_submissions WHERE id IN ($1, $2)`, [a.id, b.id])).toEqual([
+      { state: "accepted", holder: "cancellation" },
+      { state: "accepted", holder: "cancellation" },
+    ]);
+    // The fee is refunded like the customer's cancel: A paid, B was free.
+    expect(cancels.refunds.sort()).toEqual([`${a.id}:intent`, `${b.id}:none`].sort());
+    cancels.shopifyOk = true;
+    expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/^cancelled parcel/);
+    expect(cancels.amphora).toHaveLength(1);
+    expect(cancels.shopify).toEqual(["gid://shopify/Return/1", "gid://shopify/Return/1"]);
+    expect(cancels.refunds).toHaveLength(2); // the refunds that landed are not repeated
+    expect(await q(`SELECT state FROM parcel_registrations WHERE id = $1`, [reg])).toEqual([{ state: "cancelled" }]);
+  });
+
+  it("Codex F4: a crash after the claim resumes from the persisted command; dispatched past its fence becomes unknown, never re-sent", async () => {
+    const { reg } = await sharedParcel();
+    const o = await ops();
+    // A crash right after the send: dispatched, no outcome, fence passed.
+    cancels.answer = { kind: "unknown", detail: "x" };
+    await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W);
+    await q(`UPDATE registration_commands SET state = 'dispatched', outcome_at = NULL, dispatched_at = now() - interval '2 hours'`);
+    expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/unknown/);
+    expect(await q(`SELECT state FROM registration_commands`)).toEqual([{ state: "unknown" }]);
     expect(cancels.amphora).toHaveLength(1);
   });
 });

@@ -16,6 +16,7 @@
  *   bind-shortfall        --shortfall <id> --registration <id> --by
  *   reissue               --registration <id> [--label <id>] [--locator <x> --carrier <x>] --by --evidence
  *   cancel                --registration <id> --by
+ *   resolve-cancel        --command <id> --confirmed|--rejected --by --evidence   (an unknown Amphora cancel)
  *   resolve-investigation --investigation <id> --resolution settled|disposition:<id>|transferred:<id> --by --evidence
  *
  *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/registration-ops.ts <command> ... [--write]
@@ -51,6 +52,9 @@ async function main() {
       carrier: { type: "string" },
       investigation: { type: "string" },
       resolution: { type: "string" },
+      command: { type: "string" },
+      confirmed: { type: "boolean" },
+      rejected: { type: "boolean" },
     },
   });
   const ops = await import("@/lib/parcels/ops");
@@ -112,6 +116,12 @@ async function main() {
     case "cancel": {
       const { cancelProviders } = await import("@/lib/parcels/providers");
       result = await ops.cancelRegistration(job, { registrationId: need(v.registration, "registration"), by }, cancelProviders, write);
+      break;
+    }
+    case "resolve-cancel": {
+      const verdict = v.confirmed ? "confirmed" : v.rejected ? "rejected" : null;
+      if (!verdict) throw new Error("resolve-cancel takes --confirmed or --rejected");
+      result = await ops.resolveCancel(job, { commandId: need(v.command, "command"), verdict, by, evidence: evidence ?? "" }, write);
       break;
     }
     case "resolve-investigation":

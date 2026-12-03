@@ -104,6 +104,30 @@ async function membersOf(submissions: readonly VerifiedSubmission[]): Promise<
 }
 
 /**
+ * What a cancelled submission's fee refund is keyed to — ONE rule for the
+ * customer's cancel and the registration command (F4-4a R3-9, Codex F4):
+ * its own PaymentIntent when it paid; a legacy submission (no payment of its
+ * own on record) the order's single portal payment, only when it is the ONE
+ * submission cancelled; nothing when it was free.
+ */
+export function cancellationPayment(
+  m: { id: string; provenance: string; chargeCents: number; paymentIntent: string | null },
+  cancelledTogether: number
+): { ok: true; payment: CancellationMember["payment"] } | { ok: false; detail: string } {
+  if (m.provenance === "legacy") {
+    if (cancelledTogether !== 1) {
+      return { ok: false, detail: `legacy submission ${m.id} has no payment of its own and is cancelled with ${cancelledTogether - 1} other(s)` };
+    }
+    return { ok: true, payment: { kind: "order-payment" } };
+  }
+  if (m.chargeCents > 0) {
+    if (!m.paymentIntent) return { ok: false, detail: `submission ${m.id} was paid but stores no PaymentIntent` };
+    return { ok: true, payment: { kind: "intent", paymentIntent: m.paymentIntent } };
+  }
+  return { ok: true, payment: { kind: "none" } };
+}
+
+/**
  * Establish the COMPLETE set of submissions behind the return being cancelled,
  * with each one's own Shopify return and payment, then take them all. Every
  * confirmed, unsettled row must belong to a submission (a legacy one is
@@ -155,25 +179,9 @@ export async function claimOrderForCancellation(
         detail: `submission ${m.id} is on ${m.returnIds.length} Shopify returns`,
       };
     }
-    let payment: CancellationMember["payment"];
-    if (m.provenance === "legacy") {
-      if (ids.size !== 1) {
-        return {
-          ok: false,
-          reason: "needs-support",
-          detail: `legacy submission ${m.id} has no payment of its own and is cancelled with ${ids.size - 1} other(s)`,
-        };
-      }
-      payment = { kind: "order-payment" };
-    } else if (m.chargeCents > 0) {
-      if (!m.paymentIntent) {
-        return { ok: false, reason: "needs-support", detail: `submission ${m.id} was paid but stores no PaymentIntent` };
-      }
-      payment = { kind: "intent", paymentIntent: m.paymentIntent };
-    } else {
-      payment = { kind: "none" };
-    }
-    members.push({ submission: bound.get(m.id)!, returnId: m.returnIds[0], payment });
+    const payment = cancellationPayment(m, ids.size);
+    if (!payment.ok) return { ok: false, reason: "needs-support", detail: payment.detail };
+    members.push({ submission: bound.get(m.id)!, returnId: m.returnIds[0], payment: payment.payment });
   }
   if (members.length !== ids.size) {
     return { ok: false, reason: "needs-support", detail: "a submission could not be loaded" };

@@ -656,6 +656,30 @@ export function unrefundedUnownedPopulation<T extends Pick<LineFacts, "productso
 }
 
 /**
+ * F4-4a R3-3 / S2 (Codex F3): the RESIDUAL census population — every
+ * confirmed row no live submission owns and no human disposed, whatever its
+ * settled flag or `done` operation says. A done exchange whose replacement
+ * was cheaper is exactly what this must see; the other populations exclude it.
+ */
+export function residualCensusPopulation<T extends Pick<LineFacts, "productsorderId">>(
+  facts: readonly T[],
+  terminal: { owned: ReadonlySet<number>; disposed: ReadonlySet<number> }
+): T[] {
+  return facts.filter((l) => !terminal.owned.has(l.productsorderId) && !terminal.disposed.has(l.productsorderId));
+}
+
+/** One row's residual-census record: whether `approvalBasisOf` admits a payment. */
+export function residualCensusRecord(
+  line: Pick<LineFacts, "productsorderId" | "orderId" | "price" | "quantity">,
+  c: Classification
+): { productsorderId: number; orderId: string; admits: boolean; basis: "unpaid" | "swap" | null; capCents: number | null; cls: string; reason: string | null } {
+  const b = approvalBasisOf(line, c);
+  return b.ok
+    ? { productsorderId: line.productsorderId, orderId: line.orderId, admits: true, basis: b.basis, capCents: b.capCents, cls: c.cls, reason: null }
+    : { productsorderId: line.productsorderId, orderId: line.orderId, admits: false, basis: null, capCents: null, cls: c.cls, reason: b.reason };
+}
+
+/**
  * The residual of that population: what each row still needs before cutover
  * postcondition (a) holds, by its classification. A row whose class has a
  * writer here (`paid`) is not residual once written; everything else names

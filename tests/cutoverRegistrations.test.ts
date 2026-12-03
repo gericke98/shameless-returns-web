@@ -135,8 +135,8 @@ async function fixtures() {
   ];
 }
 
-const cutover = async (write: boolean, residual: number[] = []) =>
-  (await import("@/lib/parcels/cutover")).runCutover(sys as any, providers, { write, residual });
+const cutover = async (write: boolean) =>
+  (await import("@/lib/parcels/cutover")).runCutover(sys as any, providers, { write });
 const ops = () => import("@/lib/parcels/ops");
 
 /** The operator's sheet: the suggestion taken, edited where a human must decide. */
@@ -267,8 +267,8 @@ describe("cutover-registrations — the decided cutover", () => {
 });
 
 describe("cutover-registrations — each postcondition fails on its seeded violation", () => {
-  const failsOn = async (letter: string, residual: number[] = []) => {
-    const report = await cutover(true, residual);
+  const failsOn = async (letter: string) => {
+    const report = await cutover(true);
     expect(report.ok).toBe(false);
     expect(report.postconditions[letter].length).toBeGreaterThan(0);
   };
@@ -303,6 +303,35 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
     await failsOn("c");
   });
 
+  it("(c) Codex F7: a manifest line with NO local row, on a linked return, is found", async () => {
+    await q(`UPDATE cutover_evidence SET payload = jsonb_set(payload, '{lines}', payload -> 'lines' || $1::jsonb)
+              WHERE subject_kind = 'shopify_return' AND subject_id = $2`,
+      [JSON.stringify([{ returnLineItemId: rli(39), quantity: 1, sku: "SKU-39" }]), gid("300")]);
+    const report = await cutover(true);
+    expect(report.postconditions.c).toContainEqual(expect.objectContaining({ problem: "manifest line with 0 local rows", detail: rli(39) }));
+  });
+
+  it("(c) Codex F7: a manifest line in the WRONG registration (not the one linked to its return) is found", async () => {
+    // Move row 31's parcel line to order 300's... there is one parcel per order:
+    // fake a second live parcel of order 300 and put the line there.
+    await q(`INSERT INTO parcel_registrations (id, order_id, origin, state) VALUES ('99999999-9999-4999-8999-999999999999', '300', 'legacy', 'live')`)
+      .catch(async () => {
+        const [d] = await q(`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
+                             VALUES (gen_random_uuid(), '300', '{"kind":"test"}', 'santi', '{}') RETURNING id`);
+        await q(`INSERT INTO parcel_registrations (id, order_id, origin, state, decision_id)
+                 VALUES ('99999999-9999-4999-8999-999999999999', '300', 'legacy', 'live', $1)`, [d.id]);
+      });
+    await q(`UPDATE parcel_lines SET registration_id = '99999999-9999-4999-8999-999999999999', submission_id = NULL WHERE productsorder_id = 31`);
+    const report = await cutover(true);
+    expect(report.postconditions.c).toContainEqual(expect.objectContaining({ problem: "manifest line not in its return's registration", detail: rli(31) }));
+  });
+
+  it("(c) Codex F7: a return in a registration AND disposed is not exactly one", async () => {
+    await (await ops()).disposeSubject(sys as any, { orderId: "300", kind: "shopify_return", subjectId: gid("300"), disposition: "duplicate-record", by: "santi", evidence: "x" }, { write: true });
+    const report = await cutover(true);
+    expect(report.postconditions.c).toContainEqual(expect.objectContaining({ problem: "shopify return: 1 registrations + 1 dispositions", subject: gid("300") }));
+  });
+
   it("(d) a parcel line whose owner is not the live submission holding the row", async () => {
     await q(`UPDATE parcel_lines SET submission_id = NULL WHERE productsorder_id = 31`);
     await failsOn("d");
@@ -310,6 +339,12 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
 
   it("(e) an AMPHORA parcel with no Amphora id and not awaiting registration", async () => {
     await q(`UPDATE parcel_registrations SET amphora_return_id = NULL WHERE order_id = '300'`);
+    await failsOn("e");
+  });
+
+  it("(e) a pre-registered CORREOS parcel (a planned amphora_create effect) with no Amphora id", async () => {
+    const [sh] = await q(`SELECT sh.id FROM return_shipments sh WHERE sh.order_id = '200'`);
+    await q(`INSERT INTO shipment_effects (shipment_id, kind, seq) VALUES ($1, 'amphora_create', 1)`, [sh.id]);
     await failsOn("e");
   });
 
@@ -341,7 +376,33 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
     await failsOn("h");
   });
 
-  it("(i) a listed residual with neither an approval nor a no-payment-decided disposition", async () => {
-    await failsOn("i", [21]);
+  it("(i) Codex F3: a done exchange's residual is enumerated from the database, classified, and must be decided", async () => {
+    // €100 back, a €60 replacement shipped and recorded done by the
+    // reconciliation: settled, unowned — no other population lists it.
+    await q(`INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price, quantity, changed,
+               action, confirmed, return_id, return_line_item_id, refunded, credit)
+             VALUES (25, '200', 'li-25', 'p', 't', 'M', 'v', '100.00', 1, false, 'CAMBIO', true, $1, $2, true, false)`, [gid("200"), rli(25)]);
+    await q(`INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
+               charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
+               owed_cents, residual_cents, accepted_at)
+             VALUES ('66666666-6666-4666-8666-000000000001', '200', 'reconciled', 'legacy', 'refund', 'LEGACY', 0, 0, 0, 10000, 6000, 4000, 0, 0, 0, 0, now())`);
+    await q(`INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request, state)
+             VALUES (gen_random_uuid(), '66666666-6666-4666-8666-000000000001', 'exchange_order', 'exchange:i', '{25}', '{}', 'done')`);
+    // Unclassified: the census never saw it.
+    let report = await cutover(true);
+    expect(report.postconditions.i).toEqual([{ problem: "not classified", id: 25 }]);
+    // The census (reconcile-legacy --population residual-census --write) finds €40 admissible.
+    const { residualCensusPopulation } = await import("@/lib/settlement/reconcile");
+    expect(residualCensusPopulation([{ productsorderId: 25 }, { productsorderId: 21 }], { owned: new Set([21]), disposed: new Set() }))
+      .toEqual([{ productsorderId: 25 }]);
+    const { recordResidualCensus } = await import("@/lib/parcels/cutover");
+    await recordResidualCensus(sys as any, [{ productsorderId: 25, orderId: "200", admits: true, basis: "swap", capCents: 4000, cls: "paid", reason: null }], "santi");
+    report = await cutover(true);
+    expect(report.postconditions.i).toEqual([{ problem: "admitted residual undecided", id: 25 }]);
+    // Decided: no payment, recorded with evidence.
+    expect(await (await ops()).disposeRow(sys as any, { productsorderId: 25, disposition: "no-payment-decided", by: "santi", evidence: "customer agreed" }, { write: true }))
+      .toMatch(/^disposed/);
+    report = await cutover(true);
+    expect(report.postconditions.i).toEqual([]);
   });
 });

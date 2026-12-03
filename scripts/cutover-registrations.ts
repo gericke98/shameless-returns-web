@@ -12,17 +12,15 @@
  *                      legacy SELF tracking), binds open shortfalls by their
  *                      stored Amphora id, then checks the postconditions.
  *                      Idempotent: a second run writes nothing new.
- *   --residual <csv>   reconcile-legacy's `<out>.residual.csv`: postcondition
- *                      (i) checks each listed row now has an approval or a
- *                      `no-payment-decided` disposition.
+ *   Postcondition (i) reads the residual census the database holds
+ *   (`reconcile-legacy --population residual-census --write`), never a file.
  *
  * Exit 1 when any postcondition (a–i) returns a row; each is printed.
  *
  *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/cutover-registrations.ts \
- *     [--write] [--order <orders.id>] [--residual <file.csv>]
+ *     [--write] [--order <orders.id>]
  */
 import "dotenv/config";
-import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { describeErrorWithStack } from "@/lib/describeError";
 
@@ -31,23 +29,14 @@ async function main() {
     options: {
       write: { type: "boolean", default: false },
       order: { type: "string" },
-      residual: { type: "string" },
     },
   });
   const { runCutover, POSTCONDITIONS } = await import("@/lib/parcels/cutover");
   const { cutoverProviders } = await import("@/lib/parcels/providers");
   const { systemTarget } = await import("@/lib/server/identity");
-  const residual = values.residual
-    ? readFileSync(values.residual, "utf8")
-        .split(/\r?\n/)
-        .slice(1)
-        .filter((l) => l.trim() !== "")
-        .map((l) => Number(l.split(",")[0]))
-    : [];
   const report = await runCutover(systemTarget("cutover-registrations"), cutoverProviders, {
     write: values.write ?? false,
     order: values.order,
-    residual,
   });
   console.log(`${values.write ? "WRITE" : "DRY RUN"}: ${report.orders} orders, ${report.evidenceRead} evidence items read, ${report.evidenceWritten} stored`);
   for (const d of report.decisions) console.log(`decision ${d.decisionId}: ${d.outcome}`);

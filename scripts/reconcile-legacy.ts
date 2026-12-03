@@ -121,8 +121,8 @@ async function main() {
       population: { type: "string", default: "settled" },
     },
   });
-  if (values.population !== "settled" && values.population !== "unrefunded-unowned") {
-    throw new Error(`--population must be settled or unrefunded-unowned (got ${values.population})`);
+  if (!["settled", "unrefunded-unowned", "residual-census"].includes(String(values.population))) {
+    throw new Error(`--population must be settled, unrefunded-unowned or residual-census (got ${values.population})`);
   }
   if (!values.out) {
     throw new Error("usage: --out <file.csv> [--write] [--approve-file <csv>] [--by <name>] [--order <id>]");
@@ -213,9 +213,12 @@ async function main() {
   const coverage = await reconciliationCoverage();
   const { rejected, swapCandidates } = coverage;
   const unowned = values.population === "unrefunded-unowned";
-  const population = unowned
-    ? rec.unrefundedUnownedPopulation(facts, await terminalStates())
-    : rec.reconcilePopulation(facts, coverage);
+  const census = values.population === "residual-census";
+  const population = census
+    ? rec.residualCensusPopulation(facts, await terminalStates())
+    : unowned
+      ? rec.unrefundedUnownedPopulation(facts, await terminalStates())
+      : rec.reconcilePopulation(facts, coverage);
   console.error(
     `${facts.length} confirmed lines; ${population.length} settled lines to reconcile ` +
       `(${swapCandidates.size} already-recorded exchanges among them, for R2).`
@@ -376,6 +379,23 @@ async function main() {
   }
   const counts = out.reduce<Record<string, number>>((m, o) => ((m[o.c.cls] = (m[o.c.cls] ?? 0) + 1), m), {});
   console.error(`CSV: ${values.out} — ${JSON.stringify(counts)}`);
+
+  if (census) {
+    // F4-4a R3-3 / S2 (Codex F3): every unowned, undisposed confirmed row,
+    // classified; --write persists the census the cutover's postcondition (i)
+    // validates. It writes nothing else: each admitting row is then decided by
+    // --approve-file or `registration-ops dispose --disposition no-payment-decided`.
+    const records = out.map(({ line, c }) => rec.residualCensusRecord(line, c));
+    const admitting = records.filter((r) => r.admits);
+    console.error(`residual census: ${records.length} rows classified, ${admitting.length} admit a payment`);
+    for (const r of admitting) console.error(`  row ${r.productsorderId} (order ${r.orderId}): ${r.basis}, up to ${r.capCents} cents`);
+    if (values.write) {
+      const { recordResidualCensus } = await import("@/lib/parcels/cutover");
+      const n = await recordResidualCensus(job, records, by);
+      console.error(`residual census recorded: ${n} rows`);
+    }
+    return;
+  }
 
   // #8: the PENDING null-action lines (outside R1: never classified, never
   // written) listed read-only with what Shopify shows, for D3.

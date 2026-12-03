@@ -17,7 +17,8 @@ import "server-only";
 //                yet (decisions are written by `registration-ops decide`;
 //                NOTHING links without one, S1).
 //   shortfalls   open cases bound to the registration storing their Amphora id.
-//   postconditions a–i: SQL, every one must return zero rows.
+//   postconditions a–i: SQL, every one must return zero rows; (i) reads the
+//                persisted residual census (residual_census), never a file.
 //
 // Providers are injected: the script passes the real Shopify/Amphora reads,
 // the tests pass fakes. `write: false` (the default) reads and reports and
@@ -210,6 +211,31 @@ export async function bindOpenShortfalls(job: SystemTarget): Promise<{ bound: nu
   return { bound, unmatched };
 }
 
+/**
+ * The residual census (R3-3 / S2, Codex F3), written by
+ * `reconcile-legacy --population residual-census --write`: one record per
+ * classified row (a re-run re-classifies). Persisted so the cutover validates
+ * the WHOLE population from the database, never from a file.
+ */
+export async function recordResidualCensus(
+  job: SystemTarget,
+  records: ReadonlyArray<{ productsorderId: number; orderId: string; admits: boolean; basis: string | null; capCents: number | null; cls: string; reason: string | null }>,
+  by: string
+): Promise<number> {
+  if (!by.trim()) throw new Error("the residual census names who ran it");
+  let written = 0;
+  for (const r of records) {
+    await writeDb(job).execute(sql`
+      INSERT INTO residual_census (productsorder_id, order_id, admits, basis, cap_cents, class, reason, classified_by)
+      VALUES (${r.productsorderId}, ${r.orderId}, ${r.admits}, ${r.basis}, ${r.capCents}, ${r.cls}, ${r.reason}, ${by})
+      ON CONFLICT (productsorder_id) DO UPDATE SET
+        admits = excluded.admits, basis = excluded.basis, cap_cents = excluded.cap_cents, class = excluded.class,
+        reason = excluded.reason, classified_by = excluded.classified_by, classified_at = now()`);
+    written += 1;
+  }
+  return written;
+}
+
 // ── postconditions ──────────────────────────────────────────────────────────
 
 const live = (alias: SQL) => settlementEligible(alias);
@@ -227,7 +253,7 @@ const MANIFEST = sql`(
          jsonb_to_recordset(e.payload -> 'lines') AS m("returnLineItemId" text, quantity integer, sku text)
    WHERE e.subject_kind = 'shopify_return')`;
 
-export const POSTCONDITIONS: Record<string, { what: string; query: (residual: number[]) => SQL }> = {
+export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> = {
   a: {
     what: "confirmed unrefunded row with no live submission, no done op, no line disposition",
     query: () => sql`
@@ -249,46 +275,70 @@ export const POSTCONDITIONS: Record<string, { what: string; query: (residual: nu
                           WHERE k.submission_id = s.id AND k.decided_by <> 'lifecycle' AND k.decision_id IS NULL))`,
   },
   c: {
-    what: "membership: a discovered return / Amphora record / label in no registration and undisposed, or manifest ≠ parcel_lines",
+    what: "census (R3-2, Codex F7): every discovered return / Amphora record / label in EXACTLY one registration XOR one disposition; manifest ↔ the linked registration's parcel_lines both ways (incl. manifest lines with no local row)",
     query: () => sql`
-      SELECT 'manifest line not in a live parcel' AS problem, m.return_id AS subject, m.rli AS detail
-        FROM ${MANIFEST} m
-        JOIN productsorder p ON p.return_line_item_id = m.rli AND p.order_id = m.order_id
-       WHERE EXISTS (SELECT 1 FROM registration_links k WHERE k.shopify_return_id = m.return_id)
-         AND NOT EXISTS (SELECT 1 FROM parcel_lines l
-                          WHERE l.productsorder_id = p.id AND l.shopify_return_line_item_id = m.rli
-                            AND l.quantity = m.quantity AND l.registration_state = 'live')
+      WITH regs AS (
+        -- the registration a return travels in: its links, and the decision
+        -- that recorded a legacy parcel (a return whose rows were all settled
+        -- has no submission, so no link — the decision still names it)
+        SELECT k.shopify_return_id AS return_id, k.registration_id
+          FROM registration_links k JOIN parcel_registrations r ON r.id = k.registration_id
+         WHERE r.state IN ('live', 'cancelled') AND k.shopify_return_id IS NOT NULL
+        UNION
+        SELECT jsonb_array_elements_text(d.payload -> 'returns'), r.id
+          FROM parcel_registrations r JOIN parcel_decisions d ON d.id = r.decision_id
+         WHERE r.state IN ('live', 'cancelled') AND jsonb_typeof(d.payload -> 'returns') = 'array'
+      ),
+      counted AS (
+        SELECT 'shopify return' AS kind, e.subject_id, e.order_id,
+               (SELECT count(*) FROM regs WHERE regs.return_id = e.subject_id) AS n_reg,
+               (SELECT count(*) FROM parcel_dispositions d WHERE d.subject_kind = 'shopify_return' AND d.subject_id = e.subject_id) AS n_disp
+          FROM cutover_evidence e WHERE e.subject_kind = 'shopify_return'
+        UNION ALL
+        SELECT 'amphora record', e.subject_id, e.order_id,
+               (SELECT count(*) FROM parcel_registrations r WHERE r.amphora_return_id = e.subject_id AND r.state IN ('live', 'cancelled')),
+               (SELECT count(*) FROM parcel_dispositions d WHERE d.subject_kind = 'amphora_record' AND d.subject_id = e.subject_id)
+          FROM cutover_evidence e WHERE e.subject_kind = 'amphora_record'
+        UNION ALL
+        SELECT 'label', l.id::text, l.order_id,
+               (SELECT count(*) FROM parcel_registrations r WHERE r.id = l.registration_id AND r.state IN ('live', 'cancelled')),
+               (SELECT count(*) FROM parcel_dispositions d WHERE d.subject_kind = 'label' AND d.subject_id = l.id::text)
+          FROM return_labels l
+      )
+      SELECT kind || ': ' || n_reg || ' registrations + ' || n_disp || ' dispositions' AS problem,
+             subject_id AS subject, order_id AS detail
+        FROM counted WHERE n_reg + n_disp <> 1
       UNION ALL
-      SELECT 'manifest parcel line not in its manifest', l.registration_id::text, l.shopify_return_line_item_id
+      -- manifest → local row: exactly one row of the order carries the line
+      SELECT 'manifest line with ' || (SELECT count(*) FROM productsorder p
+                                        WHERE p.order_id = m.order_id AND p.return_line_item_id = m.rli) || ' local rows',
+             m.return_id, m.rli
+        FROM ${MANIFEST} m
+       WHERE EXISTS (SELECT 1 FROM regs WHERE regs.return_id = m.return_id)
+         AND (SELECT count(*) FROM productsorder p WHERE p.order_id = m.order_id AND p.return_line_item_id = m.rli) <> 1
+      UNION ALL
+      -- manifest → parcel line IN THE REGISTRATION LINKED TO ITS RETURN, same quantity
+      SELECT 'manifest line not in its return''s registration', m.return_id, m.rli
+        FROM ${MANIFEST} m JOIN regs ON regs.return_id = m.return_id
+        JOIN parcel_registrations r ON r.id = regs.registration_id AND r.state = 'live'
+       WHERE NOT EXISTS (SELECT 1 FROM parcel_lines l
+                          WHERE l.registration_id = regs.registration_id AND l.shopify_return_line_item_id = m.rli
+                            AND l.quantity = m.quantity)
+      UNION ALL
+      -- parcel line → a manifest line of a return linked to THAT registration
+      SELECT 'manifest parcel line not in a linked return''s manifest', l.registration_id::text, l.shopify_return_line_item_id
         FROM parcel_lines l
        WHERE l.source = 'shopify_return_manifest' AND l.registration_state = 'live'
-         AND NOT EXISTS (SELECT 1 FROM ${MANIFEST} m WHERE m.rli = l.shopify_return_line_item_id AND m.quantity = l.quantity)
+         AND NOT EXISTS (SELECT 1 FROM ${MANIFEST} m JOIN regs ON regs.return_id = m.return_id
+                          WHERE regs.registration_id = l.registration_id
+                            AND m.rli = l.shopify_return_line_item_id AND m.quantity = l.quantity)
       UNION ALL
       SELECT 'confirmed row claims a read return but is not in its manifest', p.return_id, p.id::text
         FROM productsorder p
        WHERE p.confirmed = true
          AND NOT EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = p.id)
          AND EXISTS (SELECT 1 FROM cutover_evidence e WHERE e.subject_kind = 'shopify_return' AND e.subject_id = p.return_id)
-         AND NOT EXISTS (SELECT 1 FROM ${MANIFEST} m WHERE m.return_id = p.return_id AND m.rli = p.return_line_item_id)
-      UNION ALL
-      SELECT 'shopify return in no registration', e.subject_id, e.order_id
-        FROM cutover_evidence e
-       WHERE e.subject_kind = 'shopify_return'
-         AND NOT EXISTS (SELECT 1 FROM registration_links k
-                          JOIN parcel_registrations r ON r.id = k.registration_id
-                         WHERE k.shopify_return_id = e.subject_id)
-         AND NOT EXISTS (SELECT 1 FROM parcel_dispositions d WHERE d.subject_kind = 'shopify_return' AND d.subject_id = e.subject_id)
-      UNION ALL
-      SELECT 'amphora record in no registration', e.subject_id, e.order_id
-        FROM cutover_evidence e
-       WHERE e.subject_kind = 'amphora_record'
-         AND NOT EXISTS (SELECT 1 FROM parcel_registrations r WHERE r.amphora_return_id = e.subject_id)
-         AND NOT EXISTS (SELECT 1 FROM parcel_dispositions d WHERE d.subject_kind = 'amphora_record' AND d.subject_id = e.subject_id)
-      UNION ALL
-      SELECT 'label in no registration', l.id::text, l.order_id
-        FROM return_labels l
-       WHERE l.registration_id IS NULL
-         AND NOT EXISTS (SELECT 1 FROM parcel_dispositions d WHERE d.subject_kind = 'label' AND d.subject_id = l.id::text)`,
+         AND NOT EXISTS (SELECT 1 FROM ${MANIFEST} m WHERE m.return_id = p.return_id AND m.rli = p.return_line_item_id)`,
   },
   d: {
     what: "parcel line whose owner is not the live submission holding the row",
@@ -300,12 +350,15 @@ export const POSTCONDITIONS: Record<string, { what: string; query: (residual: nu
        WHERE l.registration_state = 'live' AND l.submission_id IS DISTINCT FROM s.id`,
   },
   e: {
-    what: "AMPHORA / SELF registration with no Amphora id and not awaiting registration",
+    what: "AMPHORA / SELF / pre-registered CORREOS registration with no Amphora id and not awaiting registration",
     query: () => sql`
       SELECT r.id FROM parcel_registrations r
        WHERE r.state = 'live' AND r.amphora_return_id IS NULL AND r.awaiting_registration_since IS NULL
          AND EXISTS (SELECT 1 FROM return_shipments sh
-                      WHERE sh.registration_id = r.id AND sh.cancelled_at IS NULL AND sh.method IN ('AMPHORA', 'SELF'))`,
+                      WHERE sh.registration_id = r.id AND sh.cancelled_at IS NULL
+                        AND (sh.method IN ('AMPHORA', 'SELF')
+                             -- a pre-registered CORREOS parcel: its planned amphora_create effect (Codex r on item 13)
+                             OR EXISTS (SELECT 1 FROM shipment_effects e WHERE e.shipment_id = sh.id AND e.kind = 'amphora_create')))`,
   },
   f: {
     what: "open shortfall without a registration",
@@ -341,20 +394,28 @@ export const POSTCONDITIONS: Record<string, { what: string; query: (residual: nu
          AND NOT EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = m)`,
   },
   i: {
-    what: "listed residual (a payment approvalBasisOf admits) with neither an approval submission nor a no-payment-decided disposition",
-    query: (residual) => sql`
-      SELECT r.id FROM (SELECT (jsonb_array_elements_text(${JSON.stringify(residual)}::jsonb))::int AS id) r
-       WHERE NOT EXISTS (SELECT 1 FROM settlement_approvals a
+    what: "residual census: an unowned, undisposed confirmed row never classified, or one approvalBasisOf admits with neither an approval nor a no-payment-decided disposition",
+    query: () => sql`
+      SELECT 'not classified' AS problem, p.id FROM productsorder p
+       WHERE p.confirmed = true
+         AND NOT EXISTS (SELECT 1 FROM submission_lines sl JOIN return_submissions s ON s.id = sl.submission_id
+                          WHERE sl.productsorder_id = p.id AND ${live(sql`s`)})
+         AND NOT EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = p.id)
+         AND NOT EXISTS (SELECT 1 FROM residual_census c WHERE c.productsorder_id = p.id)
+      UNION ALL
+      SELECT 'admitted residual undecided', c.productsorder_id FROM residual_census c
+       WHERE c.admits
+         AND NOT EXISTS (SELECT 1 FROM settlement_approvals a
                           JOIN return_submissions s ON s.id = a.submission_id AND ${live(sql`s`)}
-                         WHERE a.productsorder_id = r.id)
+                         WHERE a.productsorder_id = c.productsorder_id)
          AND NOT EXISTS (SELECT 1 FROM line_dispositions d
-                          WHERE d.productsorder_id = r.id AND d.disposition = 'no-payment-decided')`,
+                          WHERE d.productsorder_id = c.productsorder_id AND d.disposition = 'no-payment-decided')`,
   },
 };
 
-export async function checkPostconditions(residual: number[] = []): Promise<Record<string, any[]>> {
+export async function checkPostconditions(): Promise<Record<string, any[]>> {
   const out: Record<string, any[]> = {};
-  for (const [key, pc] of Object.entries(POSTCONDITIONS)) out[key] = rowsOf(await readQuery(pc.query(residual)));
+  for (const [key, pc] of Object.entries(POSTCONDITIONS)) out[key] = rowsOf(await readQuery(pc.query()));
   return out;
 }
 
@@ -372,7 +433,7 @@ export type CutoverReport = {
 export async function runCutover(
   job: SystemTarget,
   providers: CutoverProviders,
-  opts: { write: boolean; order?: string; residual?: number[] }
+  opts: { write: boolean; order?: string }
 ): Promise<CutoverReport> {
   const orders = await censusOrders(opts.order);
   let evidenceRead = 0;
@@ -397,7 +458,7 @@ export async function runCutover(
       await readQuery(sql`SELECT id FROM receipt_shortfalls WHERE registration_id IS NULL AND resolved_at IS NULL ORDER BY id`)
     ).map((r) => String(r.id));
   }
-  const postconditions = await checkPostconditions(opts.residual ?? []);
+  const postconditions = await checkPostconditions();
   const ok = Object.values(postconditions).every((rows) => rows.length === 0);
   return { orders: orders.length, evidenceRead, evidenceWritten, decisions, shortfalls, postconditions, ok };
 }

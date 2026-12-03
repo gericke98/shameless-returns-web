@@ -375,6 +375,30 @@ DROP TRIGGER IF EXISTS "line_dispositions_write_once" ON "line_dispositions";
 CREATE TRIGGER "line_dispositions_write_once" BEFORE UPDATE OR DELETE ON "line_dispositions"
   FOR EACH ROW EXECUTE FUNCTION refuse_change();
 
+-- ── the residual census (R3-3 / S2, Codex F3) ─────────────────────────────
+-- What `reconcile-legacy --population residual-census --write` classified for
+-- EVERY confirmed row no live submission owns (refunded, done or not): whether
+-- `approvalBasisOf` admits a payment (an unpaid line, or a paid exchange whose
+-- replacement was cheaper with nothing else paid), its basis and cap. The
+-- cutover's postcondition (i) reads this table, not a file: an unclassified
+-- row, or an admitting one with neither an approval nor a `no-payment-decided`
+-- disposition, fails it. A re-run re-classifies (latest read wins).
+CREATE TABLE IF NOT EXISTS "residual_census" (
+  "productsorder_id" integer PRIMARY KEY,
+  "order_id" text NOT NULL,
+  "admits" boolean NOT NULL,
+  "basis" text CHECK ("basis" IN ('unpaid', 'swap')),
+  "cap_cents" integer,
+  "class" text NOT NULL,
+  "reason" text,
+  "classified_by" text NOT NULL,
+  "classified_at" timestamp with time zone NOT NULL DEFAULT now(),
+  CONSTRAINT "residual_census_row_fk"
+    FOREIGN KEY ("productsorder_id", "order_id") REFERENCES "productsorder" ("id", "order_id"),
+  CONSTRAINT "residual_census_admits_check"
+    CHECK (("admits" AND "basis" IS NOT NULL AND "cap_cents" > 0) OR (NOT "admits" AND "basis" IS NULL))
+);
+
 CREATE TABLE IF NOT EXISTS "parcel_dispositions" (
   "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   "order_id" text NOT NULL,

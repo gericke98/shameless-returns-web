@@ -322,6 +322,12 @@ describe("R2: the approval a line admits — never an amount", () => {
     expect(lineValues(line(), exchangePaid(3000))).toEqual({ returnedCents: 5000, replacementCents: 3000 });
     expect(approvalBasisOf(line(), exchangePaid(3000))).toEqual({ ok: true, basis: "swap", capCents: 2000 });
   });
+  it("Codex F3: the residual census records a cheaper done exchange as admitting, a dearer one as not", async () => {
+    const { residualCensusRecord } = await import("@/lib/settlement/reconcile");
+    const l = { ...line(), productsorderId: 1, orderId: "100" };
+    expect(residualCensusRecord(l, exchangePaid(3000))).toMatchObject({ admits: true, basis: "swap", capCents: 2000, cls: "paid" });
+    expect(residualCensusRecord(l, exchangePaid(6200))).toMatchObject({ admits: false, basis: null, capCents: null });
+  });
   it("an equal or dearer replacement owes nothing", () => {
     expect(approvalBasisOf(line(), exchangePaid(5000)).ok).toBe(false);
     expect(approvalBasisOf(line(), exchangePaid(6200)).ok).toBe(false);

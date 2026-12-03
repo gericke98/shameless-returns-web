@@ -715,6 +715,19 @@ export const lineDispositions = pgTable("line_dispositions", {
   decidedAt: timestamp("decided_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
+/** F4-4a R3-3 (Codex F3): the residual classification of every unowned confirmed row (drizzle/0018). */
+export const residualCensus = pgTable("residual_census", {
+  productsorderId: integer("productsorder_id").primaryKey(),
+  orderId: text("order_id").notNull(),
+  admits: boolean("admits").notNull(),
+  basis: text("basis"),
+  capCents: integer("cap_cents"),
+  class: text("class").notNull(),
+  reason: text("reason"),
+  classifiedBy: text("classified_by").notNull(),
+  classifiedAt: timestamp("classified_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const parcelDispositions = pgTable("parcel_dispositions", {
   id: uuid("id").primaryKey().defaultRandom(),
   orderId: text("order_id").notNull(),

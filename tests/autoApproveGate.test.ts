@@ -13,7 +13,7 @@ const DAY = 86_400_000;
 // investigate (a cause), or shortfall.
 function input(over: Partial<GateInput> = {}): GateInput {
   return {
-    lines: [{ id: "l1", return_id: "gid://shopify/Return/1", receipt: "covered" }],
+    lines: [{ id: "l1", shopify_return_id: "gid://shopify/Return/1", receipt: "covered" }],
     facts: { status: "RECEIVED", statusException: null, receivedAt: new Date("2026-08-17T12:56:05Z"), disputed: null },
     shopifyReturnStatus: { "gid://shopify/Return/1": "OPEN" },
     now: NOW,
@@ -67,7 +67,7 @@ describe("decideAutoApprove — D6: stored facts only, and disputed facts are a 
 
 describe("decideAutoApprove — before receipt: a wait inside its bound, an investigation after (§8, A4, D2)", () => {
   const travelling = (over: Partial<NonNullable<GateInput["facts"]>>) =>
-    input({ lines: [{ id: "l1", return_id: "gid://shopify/Return/1", receipt: "not_in_warehouse" }], facts: facts({ status: "APROVED", receivedAt: null, ...over }) });
+    input({ lines: [{ id: "l1", shopify_return_id: "gid://shopify/Return/1", receipt: "not_in_warehouse" }], facts: facts({ status: "APROVED", receivedAt: null, ...over }) });
 
   it("no dispatch evidence: a wait (the SELF run owns a parcel never posted)", () => {
     expect(hold(decideAutoApprove(travelling({})))).toMatchObject({ kind: "wait", wait: "awaiting-dispatch" });
@@ -124,7 +124,7 @@ describe("decideAutoApprove — Shopify says whether we already paid", () => {
   });
 
   it("a line carrying no return id", () => {
-    const v = decideAutoApprove(input({ lines: [{ ...input().lines[0], return_id: null }] }));
+    const v = decideAutoApprove(input({ lines: [{ ...input().lines[0], shopify_return_id: null }] }));
     expect(hold(v)).toMatchObject({ kind: "investigate", cause: "missing_return_identity", reason: "missing_return_identity:l1" });
   });
 

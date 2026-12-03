@@ -28,6 +28,7 @@ import { orders, productsOrder } from "@/db/schema";
 import type { Product } from "@/types";
 import { approvalsOf, standingReconciliations, submissionOfRow, type ApprovalBasis } from "./ledger";
 import { liveParcelOfRow, recordLegacyParcel } from "@/lib/parcels/legacyParcel";
+import { withFrozenReturnMethod } from "@/lib/parcels/cutover";
 import { isReconciled } from "@/lib/submissionStates";
 import {
   approvedTerms,
@@ -151,8 +152,9 @@ export async function recordApprovedLegacySubmission(cap: WriteCapability, appro
   }
   const orderIds = new Set(rows.map((r) => String(r.orderId)));
   if (orderIds.size !== 1) return { ok: false, held: "approved-lines-span-orders" };
-  const [order] = await db.select().from(orders).where(eq(orders.id, Array.from(orderIds)[0]));
-  if (!order) return { ok: false, held: "no-order" };
+  const [orderRow] = await db.select().from(orders).where(eq(orders.id, Array.from(orderIds)[0]));
+  if (!orderRow) return { ok: false, held: "no-order" };
+  const order = await withFrozenReturnMethod(orderRow);
   for (const id of ids) {
     if (await submissionOfRow(id)) return { ok: false, held: `already-in-submission:${id}` };
   }

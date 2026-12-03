@@ -23,8 +23,7 @@ import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
-import type { orders } from "@/db/schema";
-import { legacySubmissionCtes, type LegacyTerms } from "./legacyTerms";
+import { legacySubmissionCtes, type LegacyOrder, type LegacyTerms } from "./legacyTerms";
 import { finalizeStatements } from "./ledger";
 import type { Classification, LineFacts, PaidEvidence } from "./reconcile";
 import type { OpKind, ReconciliationRequest } from "./types";
@@ -32,7 +31,7 @@ import { variantGid } from "@/lib/shopifyIds";
 import { fundingCommand } from "./fundingCommand";
 import { isReconciled, isReconciledState, notVoided } from "@/lib/submissionStates";
 
-type Order = typeof orders.$inferSelect;
+type Order = LegacyOrder;
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
 /** The operation kind a lane's payment would have been. */

@@ -13,7 +13,6 @@ const world = vi.hoisted(() => ({
   calls: [] as string[][],
   outcome: (id: string): any => ({ kind: "refreshed", registrationId: id, orderId: "100", record: { internal_status: "APROVED" }, decision: { status: null, tracking: null, exception: undefined }, effects: [] }),
   listThrows: false,
-  sweepThrows: false,
 }));
 // The executor is the lifecycle's (tests/effectDispatch.test.ts); here only who is started.
 const parcelEffectsStarted = vi.hoisted(() => [] as string[]);
@@ -31,12 +30,6 @@ vi.mock("@/lib/parcels/refresh", () => ({
   refreshRegistrations: async (_job: unknown, ids: string[]) => {
     world.calls.push([...ids]);
     return ids.map((id) => world.outcome(id));
-  },
-}));
-vi.mock("@/lib/server/selfReturnSweep", () => ({
-  sweepSelfReturns: async () => {
-    if (world.sweepThrows) throw new Error("sweep broke");
-    return { reminded: 0, alerted: 0 };
   },
 }));
 const queued = vi.hoisted(() => [] as any[]);
@@ -67,7 +60,6 @@ beforeEach(() => {
   world.calls.length = 0;
   world.outcome = (id: string) => ({ kind: "refreshed", registrationId: id, orderId: "100", record: { internal_status: "APROVED" }, decision: { status: null, tracking: null, exception: undefined }, effects: [] });
   world.listThrows = false;
-  world.sweepThrows = false;
   queued.length = 0;
   alerts.length = 0;
   abandon.fn = vi.fn(async () => emptyReport());
@@ -132,16 +124,6 @@ describe("amphora-sync — failures are not silent", () => {
     }
   });
 
-  it("a broken self-return sweep alerts, after the refresh did its work", async () => {
-    world.sweepThrows = true;
-    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      expect((await call()).status).toBe(200);
-      expect(alerts.map((a) => a.subject)).toEqual(["[returns] SELF-RETURN SWEEP FAILED — no reminders sent this run"]);
-    } finally {
-      errors.mockRestore();
-    }
-  });
 });
 
 describe("amphora-sync — stale proposals ride along", () => {

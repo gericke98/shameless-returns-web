@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import { Budget } from "@/lib/budget";
 import { refreshRegistrations, registrationsToRefresh, type RefreshOutcome } from "@/lib/parcels/refresh";
-import { sweepSelfReturns } from "@/lib/server/selfReturnSweep";
 import { alertOps } from "@/lib/server/opsAlert";
 import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
 import { settleStaleProposals } from "@/lib/server/checkoutSettlement";
@@ -116,31 +115,10 @@ export async function GET(req: Request) {
     );
   }
 
-  let selfReturns = { reminded: 0, alerted: 0 };
-  try {
-    selfReturns = await sweepSelfReturns(job);
-  } catch (error: any) {
-    // The Amphora poll above already did its work; a sweep failure must not
-    // discard those results.
-    const detail = describeError(error);
-    console.error("[amphora-sync] self-return sweep failed:", detail);
-    // A healthy poll with a broken sweep is invisible to the total-failure
-    // alert above, and on 2026-09-03 the sweep failed on every run for ~15
-    // hours behind nothing but this console.error. Self-booked customers are
-    // the ones who go quiet here: the sweep is what reminds them to post their
-    // parcel and what flags the ones who never did.
-    await alertOps(
-      `[returns] SELF-RETURN SWEEP FAILED — no reminders sent this run`,
-      [
-        `The Amphora poll finished, but the self-return sweep threw:`,
-        ``,
-        `${detail}`,
-        ``,
-        `No self-booked customer was reminded and no stalled return was flagged`,
-        `on this run. It runs every 15 minutes, so it is still failing now.`,
-      ].join("\n")
-    );
-  }
+  // F4-2 §9 / A3: no order-level SELF sweep. A lifecycle SELF return is
+  // reminded and alerted by its own run (lib/lifecycle/lanes.ts); a legacy
+  // one awaiting tracking at cutover is on the cutover's ops list, with no
+  // automatic email.
 
   // Durable; /api/cron/ops-alerts delivers them.
   const { failed: alertsNotQueued } = await enqueueOpsAlerts(alertsToQueue);
@@ -154,7 +132,6 @@ export async function GET(req: Request) {
     unreadable: unreadable.length,
     absent: absent.length,
     budgetExhausted: budget.exhausted(),
-    selfReturns,
     alertsQueued: alertsToQueue.length - alertsNotQueued,
     alertsNotQueued,
     abandonedSubmissions,

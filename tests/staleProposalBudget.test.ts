@@ -52,7 +52,6 @@ vi.mock("@/lib/parcels/refresh", () => ({
   },
   refreshRegistrations: async () => [],
 }));
-vi.mock("@/lib/server/selfReturnSweep", () => ({ sweepSelfReturns: async () => ({}) }));
 vi.mock("@/lib/server/opsAlert", () => ({ alertOps: async () => {} }));
 vi.mock("@/lib/server/opsAlertOutbox", () => ({
   enqueueOpsAlert: async () => true,

@@ -31,7 +31,7 @@ const MS_PER_DAY = 86_400_000;
 export type GateLine = {
   id: string;
   /** The Shopify return of this submission in this parcel (registration_links); null = none recorded. */
-  return_id: string | null;
+  shopify_return_id: string | null;
   /** The parcel decision for this row; null = it travels in no live parcel. */
   receipt: ReceiptOutcome | null;
   /**
@@ -190,13 +190,13 @@ export function decideAutoApprove(input: GateInput): GateVerdict {
     // R10: an approved money-only payment on a closed/processed return, whose
     // goods hold their reservation, is admitted — admission's authority.
     if (line.approvedReserved) continue;
-    if (!line.return_id) return investigate("missing_return_identity", `missing_return_identity:${line.id}`);
-    const shopify = input.shopifyReturnStatus[line.return_id];
-    if (shopify === undefined) return investigate("unreadable_shopify_read", `unreadable_shopify_read:${line.return_id}`);
+    if (!line.shopify_return_id) return investigate("missing_return_identity", `missing_return_identity:${line.id}`);
+    const shopify = input.shopifyReturnStatus[line.shopify_return_id];
+    if (shopify === undefined) return investigate("unreadable_shopify_read", `unreadable_shopify_read:${line.shopify_return_id}`);
     // An unadmitted payable line on a CLOSED return: we may already have paid
     // outside the ledger, or never — a person decides (R3-6).
     if (shopify === "CLOSED") {
-      return investigate("closed_in_shopify_with_payable_lines", `closed_in_shopify_with_payable_lines:${line.return_id}`);
+      return investigate("closed_in_shopify_with_payable_lines", `closed_in_shopify_with_payable_lines:${line.shopify_return_id}`);
     }
     if (shopify !== "OPEN") return investigate("non_open_shopify_return", `non_open_shopify_return:${shopify}`);
   }

@@ -26,7 +26,14 @@ function ownerProblem(basket: Row[], returnOrderGid: string): string | null {
   if (orderIds.size !== 1) return "legacy-rows-span-orders";
   return returnOwnerProblem(Array.from(orderIds)[0], returnOrderGid);
 }
-type Order = typeof orders.$inferSelect;
+/**
+ * A legacy order with the lane it recorded before cutover — the frozen
+ * `orders.return_method` (§9), read only by lib/parcels/cutover.ts
+ * `withFrozenReturnMethod`. Required here so every legacy caller reads it
+ * through that one reader (the compiler finds them).
+ */
+export type LegacyOrder = typeof orders.$inferSelect & { frozenReturnMethod: string | null };
+type Order = LegacyOrder;
 
 export const idListOf = (ids: number[]) =>
   sql`(SELECT (jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))::int)`;
@@ -93,7 +100,7 @@ export async function legacyTerms(
     returnLegCents: fee.returnLegCents,
     outboundLegCents: fee.outboundLegCents,
     feeCents: fee.feeCents,
-    selfBooked: order.returnMethod === "SELF",
+    selfBooked: order.frozenReturnMethod === "SELF",
     tender,
   });
 
@@ -173,7 +180,7 @@ export function legacySubmissionCtes(
           id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
           charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
           stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at)
-        SELECT ${id ? sql`${id}::uuid` : sql`gen_random_uuid()`}, ${order.id}, ${state}, 'legacy', ${terms.tender}, ${order.returnMethod ?? "LEGACY"},
+        SELECT ${id ? sql`${id}::uuid` : sql`gen_random_uuid()`}, ${order.id}, ${state}, 'legacy', ${terms.tender}, ${order.frozenReturnMethod ?? "LEGACY"},
                ${a.returnLegCents}, ${a.outboundLegCents}, ${a.chargedFeeCents},
                ${a.returnedValueCents}, ${a.replacementValueCents}, ${a.netCents},
                ${a.stripeChargeCents}, ${a.waivedCents}, ${a.owedCents}, ${a.residualCents}, now()

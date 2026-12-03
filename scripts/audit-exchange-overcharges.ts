@@ -335,7 +335,7 @@ type ClassifyResult = {
 };
 
 type ProductsOrderRow = InferSelectModel<typeof productsOrder>;
-type OrdersRow = InferSelectModel<typeof orders>;
+type OrdersRow = InferSelectModel<typeof orders> & { frozenReturnMethod: string | null };
 
 type ClassifyContext = {
   byOrder: Map<string, ProductsOrderRow[]>;
@@ -419,7 +419,7 @@ async function classifyCandidate(orderId: string, ctx: ClassifyContext): Promise
   } else if (!basket.hasItems) {
     unsoundReason = "other";
     reason = "no active productsorder lines to reconstruct a basket from";
-  } else if (meta?.returnMethod === "SELF") {
+  } else if (meta?.frozenReturnMethod === "SELF") {
     // Defensive only: the self-booked lane (2026-08-24) postdates every
     // bundled-fee session by a month, so this should never actually fire.
     unsoundReason = "other";
@@ -546,7 +546,11 @@ async function main() {
   const orderMeta = allOrderIds.length
     ? await db.select().from(orders).where(inArray(orders.id, allOrderIds))
     : [];
-  const orderMetaById = new Map(orderMeta.map((o) => [o.id, o]));
+  // The legacy lane is a frozen order column (F4-2 §9): read through its one reader.
+  const { withFrozenReturnMethod } = await import("@/lib/parcels/cutover");
+  const orderMetaById = new Map(
+    await Promise.all(orderMeta.map(async (o) => [o.id, await withFrozenReturnMethod(o)] as const))
+  );
   const feeTable = await fetchFeeTable();
 
   const ctxBase = { byOrder, orderMetaById, sessionByOrder: sessionIndex.byOrder, feeTable };

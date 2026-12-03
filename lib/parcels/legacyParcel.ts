@@ -31,6 +31,7 @@ import { getProducts } from "@/db/queries";
 import { orders, productsOrder } from "@/db/schema";
 import type { WriteCapability } from "@/lib/server/identity";
 import { rowHolders, rowLocks, withFrozenMembers } from "./locks";
+import { withFrozenReturnMethod } from "./cutover";
 import { standingReconciliations, submissionOfRow } from "@/lib/settlement/ledger";
 import type { Product } from "@/types";
 import {
@@ -162,8 +163,9 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
   if (!decision) return { ok: false, held: "no-such-decision" };
   const orderId = String(decision.order_id);
   const payload = decision.payload as ParcelDecisionPayload;
-  const [order] = await db.select().from(orders).where(eq(orders.id, orderId));
-  if (!order) return { ok: false, held: "no-order" };
+  const [orderRow] = await db.select().from(orders).where(eq(orders.id, orderId));
+  if (!orderRow) return { ok: false, held: "no-order" };
+  const order = await withFrozenReturnMethod(orderRow);
   const all = await db.select().from(productsOrder).where(eq(productsOrder.orderId, orderId));
 
   // Membership: the manifest of every decided return, both ways.

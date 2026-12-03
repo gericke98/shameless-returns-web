@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { getTableConfig, type PgTable } from "drizzle-orm/pg-core";
 import { transactionsOver, type RunTransaction } from "@/db/transactions";
 import * as schema from "@/db/schema";
-import { MIGRATIONS, PARCEL_LINKS_RESET, PARCEL_TABLES_RESET } from "./settlementDb";
+import { FROZEN_ORDER_COLUMNS_DDL, MIGRATIONS, PARCEL_LINKS_RESET, PARCEL_TABLES_RESET } from "./settlementDb";
 
 const BIN = process.env.PG16_BIN ?? "/opt/homebrew/opt/postgresql@16/bin";
 export const pg16Available = existsSync(join(BIN, "pg_ctl")) && existsSync(join(BIN, "initdb"));
@@ -35,6 +35,7 @@ export async function startPg16() {
   );
   const pool = new Pool({ host: "127.0.0.1", port, user: "postgres", database: "postgres", max: 20 });
   await pool.query(createTableFromSchema(schema.orders));
+  await pool.query(FROZEN_ORDER_COLUMNS_DDL);
   await pool.query(createTableFromSchema(schema.productsOrder));
   await pool.query(createTableFromSchema(schema.returnLabels));
   for (const file of MIGRATIONS) await pool.query(readFileSync(file, "utf8"));

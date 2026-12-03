@@ -49,25 +49,6 @@ export const orders = pgTable("orders", {
   // A display NAME or an ISO-2 code, same as shipping_country — normalizeCountry
   // resolves either.
   deliveryCountry: text("delivery_country"),
-  // Tracking number (Correos CodEnvio for ES, or Amphora carrier_number for intl).
-  locator: text("locator"),
-  // Set for international (Amphora) returns: the carrier code + customer tracking URL.
-  carrier: text("carrier"),
-  carrierUrl: text("carrier_url"),
-  // Latest Amphora lifecycle status seen for this return (PENDING / APROVED —
-  // one P, that is the wire spelling / TRAVELLING / PROCESSING_WAREHOUSE /
-  // RECEIVED / FINISHED / EXCEPTION ...). Written only by the Amphora status
-  // webhook. Null means no webhook has been seen for this order yet.
-  returnStatus: text("return_status"),
-  /** The tracking notification we have already sent for this parcel:
-   *  "accepted" | "in_transit" | "received" | "problem". Null means we have
-   *  told the customer nothing yet. */
-  lastTrackingKey: text("last_tracking_key"),
-  /** WHICH parcel `lastTrackingKey` refers to. A re-registration produces a new
-   *  Correos code whose journey legitimately starts over — without this, the
-   *  new parcel's "accepted" notice would be suppressed because the old one had
-   *  already passed that milestone. */
-  lastTrackingLocator: text("last_tracking_locator"),
   // HISTORICAL (FX): the stock-hold draft order placed before FX for this
   // order's exchange. Nothing sets it any more; scripts/release-hold-drafts.ts
   // releases each pointed draft and clears the pointer, and drizzle/0015 then
@@ -76,38 +57,40 @@ export const orders = pgTable("orders", {
   exchangeReservationId: text("exchange_reservation_id"),
   // Language the customer chose in the portal; drives the transactional email.
   locale: text("locale"),
-  // The PaymentIntent behind the customer's portal charge, so a cancellation
-  // can refund it without a human searching Stripe. Written by the Stripe
-  // webhook. Null for free returns, and for anything booked before 2026-08-12
-  // — those are recovered by listing sessions for the customer's email.
-  stripePaymentIntent: text("stripe_payment_intent"),
   // Set when this order is one of OUR replacement orders (tags `Change` +
   // `Order #NNN`): the id of the order it replaced. Such an order carries only
   // a €0.01 placeholder payment and list prices, so anything that values or
   // refunds its lines must go back through this link. See
   // lib/replacementOrigin.ts.
   exchangeOf: text("exchange_of"),
-  // Which lane shipped this return: 'CORREOS' | 'AMPHORA' | 'SELF'. Null on
-  // rows created before self-booking existed, which are inferred by country
-  // exactly as they were.
-  returnMethod: text("return_method"),
-  // When the return was confirmed. `orders` has no other timestamp column, so
-  // without this there is nothing to measure the abandonment window against.
-  returnSubmittedAt: timestamp("return_submitted_at", { withTimezone: true }),
-  // Null while a SELF return is still waiting for the customer's tracking.
-  trackingSubmittedAt: timestamp("tracking_submitted_at", { withTimezone: true }),
-  // Self-booked tracking reaches Amphora (write-once) only once verified: by
-  // the carrier at submit, or by an admin in the dashboard. Null with a
-  // locator = waiting for ops. drizzle/0013_tracking_verification.sql.
-  trackingVerifiedAt: timestamp("tracking_verified_at", { withTimezone: true }),
-  trackingVerifiedBy: text("tracking_verified_by"),
-  // Identity of THIS tracking submission, new on every submit. Ops review acts
-  // on the submission it showed, never on "whatever the order holds now".
-  trackingSubmissionId: uuid("tracking_submission_id"),
-  // 0 none, 1 reminder sent, 2 ops alerted. A stored fact, so a cron running
-  // every 15 minutes cannot re-send by recomputing from age.
-  trackingNudgeStage: smallint("tracking_nudge_stage").notNull().default(0),
 });
+
+/**
+ * F4-2/F4-3 §9 (R11 guard): the order-level return and tracking columns the
+ * parcel registrations replaced. They still exist in the database, FROZEN at
+ * cutover: nothing writes them, and the one reader is lib/parcels/cutover.ts
+ * (the snapshot, the legacy SELF attempts, the census and the legacy lane),
+ * by raw SQL. They are deliberately NOT in the `orders` model above, so no
+ * typed query can read or write them; tests/frozenColumnsGuard.test.ts holds
+ * raw SQL to the same rule. Name → SQL type, for the test databases that build
+ * `orders` from this file.
+ */
+export const FROZEN_ORDER_COLUMNS = {
+  locator: "text",
+  carrier: "text",
+  carrier_url: "text",
+  return_status: "text",
+  last_tracking_key: "text",
+  last_tracking_locator: "text",
+  stripe_payment_intent: "text",
+  return_method: "text",
+  return_submitted_at: "timestamp with time zone",
+  tracking_submitted_at: "timestamp with time zone",
+  tracking_verified_at: "timestamp with time zone",
+  tracking_verified_by: "text",
+  tracking_submission_id: "uuid",
+  tracking_nudge_stage: "smallint NOT NULL DEFAULT 0",
+} as const;
 
 export const ordersRelations = relations(orders, ({ many }) => ({
   products: many(productsOrder),

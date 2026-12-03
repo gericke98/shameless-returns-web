@@ -3,7 +3,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { getTableConfig, type PgTable } from "drizzle-orm/pg-core";
 import * as schema from "@/db/schema";
-import { MIGRATIONS } from "./support/settlementDb";
+import { FROZEN_ORDER_COLUMNS_DDL, MIGRATIONS } from "./support/settlementDb";
 import { pg16Available, startPg16 } from "./support/pg16";
 
 // F4-4a migration (drizzle/0018): the parcel is its own entity, and its
@@ -24,6 +24,7 @@ function createTableFromSchema(table: PgTable): string {
 async function database(with0018: boolean) {
   const pg = new PGlite();
   await pg.exec(createTableFromSchema(schema.orders));
+  await pg.exec(FROZEN_ORDER_COLUMNS_DDL);
   await pg.exec(createTableFromSchema(schema.productsOrder));
   await pg.exec(`CREATE TABLE IF NOT EXISTS "return_labels" (id serial PRIMARY KEY, order_id text NOT NULL,
     tracking_number text NOT NULL, pdf_base64 text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`);

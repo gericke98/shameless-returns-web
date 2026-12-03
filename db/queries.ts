@@ -96,23 +96,6 @@ export async function getOrderByNumberFresh(orderNumber: string) {
 }
 
 /**
- * Self-booked returns still waiting for the customer's tracking number.
- *
- * Deliberately NOT cached — the nudge sweep must see stage changes made by its
- * own previous pass.
- */
-export async function getSelfReturnsAwaitingTracking() {
-  return db.query.orders.findMany({
-    where: and(
-      eq(orders.returnMethod, "SELF"),
-      isNull(orders.trackingSubmittedAt),
-      isNotNull(orders.returnSubmittedAt),
-      lt(orders.trackingNudgeStage, 2)
-    ),
-  });
-}
-
-/**
  * Orders with at least one confirmed line still awaiting settlement.
  *
  * Deliberately NOT cached, for the same reason as `getOrderByIdFresh`: the

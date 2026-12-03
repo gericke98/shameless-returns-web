@@ -170,7 +170,7 @@ async function write(lines: Array<{ id: number; c: any; over?: any }>, action?: 
     funding
   );
   const [order] = await q(`SELECT * FROM orders WHERE id='100'`);
-  return recordReconciliation(sys, { ...order, orderNumber: order.order_number, returnMethod: null } as any, t, record);
+  return recordReconciliation(sys, { ...order, orderNumber: order.order_number, frozenReturnMethod: null } as any, t, record);
 }
 
 beforeAll(() => env.ready);
@@ -516,7 +516,7 @@ describe("an approved payment is the amount Santi stated (D1/D2, 30 Oct)", () =>
     const rows = await db.select().from(productsOrder);
     const [order] = await db.select().from(orders);
     const never = async () => { throw new Error("valued a foreign return"); };
-    expect(await legacyTerms(order, rows, rows, { feeTable: never as any, catalogue: never as any })).toEqual({
+    expect(await legacyTerms({ ...order, frozenReturnMethod: null }, rows, rows, { feeTable: never as any, catalogue: never as any })).toEqual({
       ok: false,
       held: "return-of-other-order:gid://shopify/Order/11700404060486",
     });
@@ -1138,7 +1138,7 @@ describe("voiding a reconciled record built on another order's return", () => {
       "santi"
     );
     const [order] = await q(`SELECT * FROM orders WHERE id = '11625720185158'`);
-    const done = await recordReconciliation(sys, { ...order, orderNumber: order.order_number, returnMethod: null } as any, t, record);
+    const done = await recordReconciliation(sys, { ...order, orderNumber: order.order_number, frozenReturnMethod: null } as any, t, record);
     expect(done.recorded).toBe(true);
     const [sub] = await q(`SELECT id::text AS id FROM return_submissions`);
     const [op] = await q(`SELECT id::text AS id, kind, state FROM settlement_operations`);
@@ -1193,7 +1193,7 @@ describe("voiding a reconciled record built on another order's return", () => {
     const facts = lineFacts(181, { orderId: "11625720185158", returnId: RET, action: "CAMBIO", newVariantId: "42" });
     const record = reconciliationRecord(t, [{ line: facts, classification: { ...ambiguous(181), lane: "exchange" } as any, customerGid: CUSTOMER }], "test");
     const [order] = await q(`SELECT * FROM orders WHERE id = '11625720185158'`);
-    expect((await recordReconciliation(sys, { ...order, orderNumber: order.order_number, returnMethod: null } as any, t, record)).recorded).toBe(true);
+    expect((await recordReconciliation(sys, { ...order, orderNumber: order.order_number, frozenReturnMethod: null } as any, t, record)).recorded).toBe(true);
   });
 
   it("a voided record never sends, and holds no D3 decision on its row", async () => {

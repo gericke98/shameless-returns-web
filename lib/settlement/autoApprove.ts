@@ -180,7 +180,7 @@ async function decideCandidate(candidate: SettlementCandidate, ctx: Context): Pr
       ...(byParcel.get(key) ?? []),
       {
         id: String(line.productsorderId),
-        return_id: line.shopifyReturnId,
+        shopify_return_id: line.shopifyReturnId,
         receipt: key && c?.registrationId === key ? c.outcome : null,
         approvedReserved: line.approvedReserved,
       },

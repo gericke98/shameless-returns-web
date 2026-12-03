@@ -13,6 +13,14 @@ import { getTableConfig, type PgTable } from "drizzle-orm/pg-core";
 import { transactionsOver, type RunTransaction } from "@/db/transactions";
 import * as schema from "@/db/schema";
 
+/**
+ * Production's frozen order columns (db/schema.ts FROZEN_ORDER_COLUMNS): no
+ * longer in the model, still in the table — the cutover reads them.
+ */
+export const FROZEN_ORDER_COLUMNS_DDL = Object.entries(schema.FROZEN_ORDER_COLUMNS)
+  .map(([name, type]) => `ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "${name}" ${type};`)
+  .join("\n");
+
 function createTableFromSchema(table: PgTable): string {
   const config = getTableConfig(table);
   const columns = config.columns.map((c) => {
@@ -88,6 +96,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
   const pg = new PGlite();
   const ready = (async () => {
     await pg.exec(createTableFromSchema(schema.orders));
+    await pg.exec(FROZEN_ORDER_COLUMNS_DDL);
     await pg.exec(createTableFromSchema(schema.productsOrder));
     await pg.exec(createTableFromSchema(schema.returnLabels));
     // Production keeps `gift_card_id` for history; db/schema.ts no longer

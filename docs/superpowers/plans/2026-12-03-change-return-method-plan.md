@@ -157,3 +157,45 @@ paid change (both payments refunded once); paid-then-ineligible → refund oblig
 credit-unit case; approve OK but ticket fails → no booked email, alert; confirmation by refresh and by operator;
 crash before wake → recovery wakes; reissue between request and commit → membership-changed; instructions email in
 flight → refusal persisted.
+
+---
+# REV 3 — Codex r2 (REVISE; cap reached). Coordinator decisions, binding. SUPERSEDES rev 1–2 where it differs.
+- **R3-1 Payment relation is authoritative for EVERY writer [r2 #1].** `acceptPaidSubmission`
+  (`submissionScope.ts:352`), cutover `bindLegacyPayment` (`cutover.ts:374`), the method-change payment application
+  and any other binder write `submission_payments` in the same statement as today's write. `return_submissions.
+  payment_id` stays as the pointer to the `original` row (kept for existing readers); a migration test + a
+  postcondition (cutover (k)) assert every non-null `payment_id` has its `original` row. Both shared-payment checks
+  (`claimForCancellation`, `cancelRegistration` planner) read `submission_payments`. Free = `payment_provenance='free'`
+  (`schema.ts:361`). Test: a submission accepted AFTER the migration, topped up, then cancelled → both payments
+  refunded once.
+- **R3-2 One refund ledger, owned by the payment [r2 #2].** New table `payment_refunds (payment_id PK →
+  order_payments, reason, requested_by, state undispatched|dispatched|confirmed|unknown|rejected, claim_token,
+  outcome, timestamps)`; executor `lib/payments/refundLedger.ts` = claim → `refundPayment` (key
+  `payment-refund:<payment id>`) → record, with the effect engine's fence/unknown rules; dispatched after commit and
+  recovered by the existing `settlement-recovery` cron, independent of submission, shipment or registration state.
+  Both cancellation paths and the method change INSERT into it (`ON CONFLICT (payment_id) DO NOTHING`) instead of
+  calling Stripe themselves. Test: cancellation finishes before the top-up webhook, crash before refund dispatch →
+  recovery refunds once.
+- **R3-3 Booking confirmation only from explicit collection+date evidence [r2 #3].** Refresh records carrier
+  assignment only (`carrier_assigned_at`, evidence). `confirmed_date` is written ONLY by
+  `method-change confirm --change <id> --date --ticket-message <id> --by` (the operator, or the shameless-agent reading
+  Amphora's ticket reply), bound to the change's frozen target. The dated customer email is inserted by that writer.
+- **R3-4 Wake obligation independent of stage [r2 #4].** C4 inserts `lifecycle_wakes (id, submission_id,
+  method_change_id, delivered_at)` in the commit statement; the hook payload carries `{kind:'method-change', id}`;
+  recovery selects every undelivered wake regardless of the command's later stage; `delivered_at` set only after
+  `wakeLifecycle` answers. Test: approve confirmed, crash before wake → recovery wakes; SELF run ends.
+- **R3-5 Two Amphora identifiers [r2 #5].** The command freezes `amphora_return_id` (RET/SHP, for approve) AND
+  `amphora_order_id` (the return's explicit `order_id`, `amphora.ts:109`, for tickets). Ticket lookup/create uses the
+  order id; the returned ticket id is persisted and reused. Test: `RET 5` owned by `SHP 123`.
+- **R3-6 One payment application, first wins [r2 #6].** `applyMethodChangePayment(changeId, session)` locks the
+  command row; if a payment is already applied it returns the stored disposition (no C2 re-check, no refund);
+  otherwise it decides commit vs `refused_after_payment` once. Webhook and reconcile both call it. Tests: sequential
+  redelivery; concurrent webhook + reconcile (pg16).
+- **R3-7 Registration-scoped exclusion for physical sends [r2 #7].** C4 sets the registration's existing
+  `holder='method_change', holder_command=<change id>` (F4-4a holder mechanism) under the shared locks; reissue,
+  `cancelRegistration` and customer cancel refuse `held` while it is set; it is released only from a recorded
+  terminal outcome of the approve AND pickup effects, or an explicit `resolve-effect`. Test: sender paused after
+  claim while reissue and both cancel paths try → all refuse; release after outcome.
+Build order: B1 foundations (R2-1 fence, R3-1 relation, R3-2 refund ledger, R3-7 holder) → B2 command + effects +
+confirmation + wake (C1–C5, R2-3..R2-9, R3-3..R3-6) → B3 gateway API (C6) → one Codex code review.
+Live check before arming (unchanged): approve-without-carrier on one controlled case with Santi's OK.

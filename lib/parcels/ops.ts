@@ -282,10 +282,14 @@ export async function disposeSubject(
   return `disposed ${input.kind} ${input.subjectId} as ${input.disposition}`;
 }
 
-/** Split a short SKU by hand: one `allocation` reservation per named row (the capacity trigger caps them). */
+/**
+ * Split a short SKU by hand: one `allocation` reservation per named row, of
+ * that row's WHOLE parcel quantity (a reservation is never partial — Codex
+ * F1); the capacity trigger caps them.
+ */
 export async function allocate(
   job: SystemTarget,
-  input: { registrationId: string; sku: string; rows: Array<{ productsorderId: number; units: number }>; by: string; evidence: string },
+  input: { registrationId: string; sku: string; rows: number[]; by: string; evidence: string },
   opts: { write: boolean }
 ): Promise<string> {
   need(input.by, "--by");
@@ -299,17 +303,18 @@ export async function allocate(
       ...registrationLocks(input.registrationId),
       sql`
         INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source, decided_by, evidence)
-        SELECT v.po, ${input.registrationId}::uuid, ${reg.order_id}, ${input.sku}, v.units, 'allocation', ${input.by},
-               ${JSON.stringify({ note: input.evidence })}::jsonb
-          FROM jsonb_to_recordset(${JSON.stringify(input.rows.map((r) => ({ po: r.productsorderId, units: r.units })))}::jsonb)
-               AS v(po integer, units integer)`,
+        SELECT v.po, ${input.registrationId}::uuid, ${reg.order_id}, ${input.sku},
+               (SELECT l.quantity FROM parcel_lines l
+                 WHERE l.registration_id = ${input.registrationId}::uuid AND l.productsorder_id = v.po AND l.sku = ${input.sku}),
+               'allocation', ${input.by}, ${JSON.stringify({ note: input.evidence })}::jsonb
+          FROM unnest(${`{${input.rows.map(Number).join(",")}}`}::int[]) AS v(po)`,
     ]);
   } catch (error: any) {
     const pg = error?.cause?.code ? error.cause : error;
-    if (pg?.code === "23514" || pg?.code === "23503" || pg?.code === "23505") return `refused: ${pg.message}`;
+    if (["23514", "23503", "23505", "23502"].includes(pg?.code)) return `refused: ${pg.message}`;
     throw error;
   }
-  return `allocated ${input.rows.map((r) => `${r.units}×row ${r.productsorderId}`).join(", ")} of ${input.sku}`;
+  return `allocated rows ${input.rows.join(", ")} of ${input.sku}`;
 }
 
 /** Not registered at Amphora yet: starts the investigation clock (set once). */

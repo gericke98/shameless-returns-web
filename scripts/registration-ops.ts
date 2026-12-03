@@ -9,7 +9,7 @@
  *   dispose (a row)       --row <productsorder id> --disposition not-a-return|paid-outside|no-payment-decided --by --evidence
  *   dispose (a subject)   --order <id> --kind shopify_return|amphora_record|label --subject <id>
  *                         --disposition never-shipped|historical-settled|duplicate-record --by --evidence
- *   allocate              --registration <id> --sku <sku> --rows <po:units,po:units> --by --evidence
+ *   allocate              --registration <id> --sku <sku> --rows <po,po>  (each row's whole quantity) --by --evidence
  *   awaiting-registration --registration <id> --by
  *   release-stale         --submission <id> --by
  *   resolve-shortfall     --shortfall <id> --by --evidence
@@ -84,10 +84,9 @@ async function main() {
       result = await ops.allocate(job, {
         registrationId: need(v.registration, "registration"),
         sku: need(v.sku, "sku"),
-        rows: need(v.rows, "rows").split(",").map((pair) => {
-          const [po, units] = pair.split(":");
-          if (!/^[1-9]\d*$/.test(po ?? "") || !/^[1-9]\d*$/.test(units ?? "")) throw new Error(`--rows: "${pair}" is not <row>:<units>`);
-          return { productsorderId: Number(po), units: Number(units) };
+        rows: need(v.rows, "rows").split(",").map((po) => {
+          if (!/^[1-9]\d*$/.test(po)) throw new Error(`--rows: "${po}" is not a productsorder id`);
+          return Number(po);
         }),
         by,
         evidence,

@@ -212,8 +212,11 @@ BEGIN
     RAISE EXCEPTION 'receipt reservation: row % travels in parcel % with no SKU %',
       NEW.productsorder_id, NEW.registration_id, NEW.sku USING ERRCODE = 'foreign_key_violation';
   END IF;
-  IF NEW.units > line_qty THEN
-    RAISE EXCEPTION 'receipt reservation: % units for row % exceed its % in the parcel',
+  -- A reservation is the WHOLE line (Codex F1): coverage reads "reserved" as
+  -- "every unit of this line is paid for", so a partial one would pay for more
+  -- than was received. There is no partial-payment quantity model.
+  IF NEW.units <> line_qty THEN
+    RAISE EXCEPTION 'receipt reservation: % units for row % must be its whole % in the parcel',
       NEW.units, NEW.productsorder_id, line_qty USING ERRCODE = 'check_violation';
   END IF;
   IF NEW.source = 'historical' THEN

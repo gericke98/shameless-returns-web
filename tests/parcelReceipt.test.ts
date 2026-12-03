@@ -130,6 +130,25 @@ describe("receipt per parcel (PGlite)", () => {
     expect(await rows(env.pg, "SELECT * FROM receipt_reservations")).toEqual([]);
   });
 
+  it("Codex F1: a reservation always holds the line's FULL quantity — a partial one is refused, never covers the line", async () => {
+    // Row 1 is quantity 2; one unit received. A one-unit reservation would
+    // otherwise mark the whole two-unit line covered and pay for both.
+    const a = await seedSubmission(env.pg as any, { lines: [line(1, { quantity: 2 })], parcel: { received: "none" } });
+    const reg = a.registrationId!;
+    await env.pg.query(`UPDATE parcel_registrations SET status = 'RECEIVED', received_items = '{"SKU-1":1}', received_observed_at = now() WHERE id = $1`, [reg]);
+    await expect(
+      env.pg.query(`INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source, decided_by)
+                    VALUES (1, $1, '100', 'SKU-1', 1, 'allocation', 'santi')`, [reg])
+    ).rejects.toThrow(/receipt reservation/);
+    await expect(
+      env.pg.query(`INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source, decided_by)
+                    VALUES (1, $1, '100', 'SKU-1', 1, 'historical', 'cutover')`, [reg])
+    ).rejects.toThrow(/receipt reservation/);
+    expect((await coverage([1]))[0].outcome).toBe("short");
+    expect(await admit(a)).toMatchObject({ admitted: false });
+    expect(await rows(env.pg, "SELECT * FROM receipt_reservations")).toEqual([]);
+  });
+
   it("a row in no live parcel has no registration record", async () => {
     await seedSubmission(env.pg, { lines: [line(5)], parcel: false });
     expect((await coverage([5]))[0]).toMatchObject({ outcome: "no_registration_record", registrationId: null });

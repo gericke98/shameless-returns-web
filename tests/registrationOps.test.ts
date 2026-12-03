@@ -105,8 +105,8 @@ describe("registration-ops allocate / reissue / link / investigations", () => {
     const { reg } = await sharedParcel();
     await q(`UPDATE parcel_registrations SET status = 'RECEIVED', received_items = '{"SKU-1": 1}', received_observed_at = now() WHERE id = $1`, [reg]);
     const o = await ops();
-    expect(await o.allocate(sys as any, { registrationId: reg, sku: "SKU-1", rows: [{ productsorderId: 1, units: 1 }], by: "santi", evidence: "photo" }, W)).toMatch(/^allocated/);
-    expect(await o.allocate(sys as any, { registrationId: reg, sku: "SKU-1", rows: [{ productsorderId: 2, units: 1 }], by: "santi", evidence: "photo" }, W)).toMatch(/^refused/);
+    expect(await o.allocate(sys as any, { registrationId: reg, sku: "SKU-1", rows: [1], by: "santi", evidence: "photo" }, W)).toMatch(/^allocated/);
+    expect(await o.allocate(sys as any, { registrationId: reg, sku: "SKU-1", rows: [2], by: "santi", evidence: "photo" }, W)).toMatch(/^refused/);
   });
 
   it("reissue supersedes the old parcel (history kept) and moves the shipments and unreserved lines to a new one", async () => {

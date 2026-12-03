@@ -88,7 +88,7 @@ describe("GET /api/returns/commands/{id}", () => {
         payUrl: null,
         payExpiresAt: null,
         confirmedDate: null,
-        effects: { approve: undispatched, ticket: undispatched, payLinkEmail: null, arrangingEmail: undispatched, bookedEmail: null },
+        effects: { approve: undispatched, ticket: undispatched, payLinkNotify: null, arrangingNotify: undispatched, bookedNotify: null },
         effectUnknown: false,
       },
     });
@@ -102,7 +102,7 @@ describe("GET /api/returns/commands/{id}", () => {
       terminal: true,
       refusal: "pickup-too-soon",
       error: null,
-      effects: { approve: null, ticket: null, payLinkEmail: null, arrangingEmail: null, bookedEmail: null },
+      effects: { approve: null, ticket: null, payLinkNotify: null, arrangingNotify: null, bookedNotify: null },
     });
   });
 
@@ -117,7 +117,7 @@ describe("GET /api/returns/commands/{id}", () => {
       amountCents: 500,
       payUrl: "https://pay/cs_1",
       payExpiresAt: "2027-01-05T10:00:00.000Z",
-      effects: { approve: null, ticket: null, payLinkEmail: undispatched, arrangingEmail: null, bookedEmail: null },
+      effects: { approve: null, ticket: null, payLinkNotify: undispatched, arrangingNotify: null, bookedNotify: null },
     });
   });
 

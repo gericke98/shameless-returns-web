@@ -7,11 +7,11 @@ import "server-only";
 // 0025, ownership as data — rule 4) and is named by its command key
 // (keys.ts), never by position or text:
 //
-//   approve         amphora_approve  collection:<id>   Amphora arranges the collection
-//   ticket          amphora_pickup   pickup:<id>       the date asked on the order's ticket
-//   payLinkEmail    notify           pay-link:<id>
-//   arrangingEmail  notify           collection-arranging:<id>
-//   bookedEmail     notify           collection-booked:<id>   (only after `confirm`)
+//   approve          amphora_approve  collection:<id>   Amphora arranges the collection
+//   ticket           amphora_pickup   pickup:<id>       the date asked on the order's ticket
+//   payLinkNotify    notify           pay-link:<id>     the customer's emails ...
+//   arrangingNotify  notify           collection-arranging:<id>
+//   bookedNotify     notify           collection-booked:<id>   (only after `confirm`)
 //
 // ids and money only: no customer email, name or address, and no provider
 // text (`last_error` stays for operators).
@@ -26,7 +26,7 @@ import { isChangeFailed } from "./states";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
-export const CHANGE_EFFECTS = ["approve", "ticket", "payLinkEmail", "arrangingEmail", "bookedEmail"] as const;
+export const CHANGE_EFFECTS = ["approve", "ticket", "payLinkNotify", "arrangingNotify", "bookedNotify"] as const;
 export type ChangeEffect = (typeof CHANGE_EFFECTS)[number];
 
 /** drizzle/0017 `shipment_effects.resolution`: an operator's resolve-effect verdict. */
@@ -48,9 +48,9 @@ function owned(changeId: string): Record<ChangeEffect, { kind: string; key: stri
   return {
     approve: { kind: "amphora_approve", key: collectionApproveKey(changeId) },
     ticket: { kind: "amphora_pickup", key: pickupKey(changeId) },
-    payLinkEmail: { kind: "notify", key: payLinkKey(changeId) },
-    arrangingEmail: { kind: "notify", key: arrangingKey(changeId) },
-    bookedEmail: { kind: "notify", key: bookedKey(changeId) },
+    payLinkNotify: { kind: "notify", key: payLinkKey(changeId) },
+    arrangingNotify: { kind: "notify", key: arrangingKey(changeId) },
+    bookedNotify: { kind: "notify", key: bookedKey(changeId) },
   };
 }
 

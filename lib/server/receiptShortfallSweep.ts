@@ -122,6 +122,8 @@ export async function sweepReceiptShortfalls(
           if (lines.length > 0) await investigate("no_registration_record", null, `Amphora returned no record for ${parcel.amphoraReturnId}`);
         } else {
           const observed = await recordReceivedCount(job, parcel.id, ret);
+          // Nothing written (a member joined meanwhile): the next sweep decides this parcel.
+          if (observed.refused) continue;
           if (observed.kind === "unreadable_count") await investigate("unreadable_count", null, `${parcel.amphoraReturnId}: ${observed.reason}`);
         }
       }

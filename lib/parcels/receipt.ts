@@ -21,7 +21,7 @@ import { readQuery, writeDb } from "@/db/drizzle";
 import { getAmphoraReturnsByIds, type AmphoraReturn } from "@/lib/server/amphora";
 import type { SystemTarget, WriteCapability } from "@/lib/server/identity";
 import { WAREHOUSE_STATUSES, parseAmphoraStamp } from "@/lib/autoApproveGate";
-import { registrationLocks, registrationMembers, withFrozenMembers } from "./locks";
+import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, withFrozenMembers } from "./locks";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -171,7 +171,7 @@ export async function recordReceivedCount(
   cap: SystemTarget | WriteCapability,
   registrationId: string,
   ret: AmphoraReturn
-): Promise<CountObservation & { recorded: boolean }> {
+): Promise<CountObservation & { recorded: boolean; refused?: typeof MEMBERSHIP_CHANGED }> {
   const observation = observeCount(ret);
   const items = observation.kind === "counted" ? JSON.stringify(observation.items) : null;
   const status = String(ret.internal_status ?? "").trim().toUpperCase() || null;
@@ -185,7 +185,10 @@ export async function recordReceivedCount(
        WHERE id = ${registrationId} AND amphora_return_id = ${String(ret.id)}
       RETURNING id`,
   ]));
-  return { ...observation, recorded: (results[results.length - 1] ?? []).length === 1 };
+  // A member joined the parcel after the freeze: nothing written; the caller's
+  // next tick observes it again with the new set.
+  if (!results.ok) return { ...observation, recorded: false, refused: results.refused };
+  return { ...observation, recorded: (results.value[results.value.length - 1] ?? []).length === 1 };
 }
 
 // ── investigations (R3-6) ────────────────────────────────────────────────────

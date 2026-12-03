@@ -350,7 +350,9 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
                WHERE id = ${payload.labelId} AND order_id = ${orderId} AND registration_id IS NULL`
         : sql`SELECT 1`,
     ]));
-    void results;
+    // A submission came to hold one of the rows after the freeze: nothing
+    // written; the decision stays held and is recorded on its next run.
+    if (!results.ok) return { ok: false, held: results.refused };
   } catch (error: any) {
     // A basket's guard refused (owned, reconciled or disposed meanwhile): the
     // statement raised, so NOTHING of this decision was written.

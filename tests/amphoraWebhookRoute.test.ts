@@ -26,6 +26,8 @@ const ORDER: any = {
 const found: { order: any } = { order: ORDER };
 const writes: any[] = [];
 const emails: any[] = [];
+// Verify 2 #3: a transaction refused under the frozen member set.
+const transactFail: { error: any } = { error: null };
 
 const orderReads: string[] = [];
 vi.mock("@/db/queries", () => ({
@@ -77,7 +79,14 @@ vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).driz
     },
     where: () => ({ getSQL: () => ({}) }),
   };
-  return { default: chain, transact: async (statements: any[]) => statements.map(() => []) };
+  return {
+    default: chain,
+    readQuery: async () => ({ rows: [] }),
+    transact: async (statements: any[]) => {
+      if (transactFail.error) throw transactFail.error;
+      return statements.map(() => []);
+    },
+  };
 })()));
 
 // Mocked so an ops alert is not counted as a customer email: `alertOps` posts
@@ -128,6 +137,7 @@ beforeEach(() => {
   orderReads.length = 0;
   Object.assign(amphoraById, { records: [], fail: null, calls: [] });
   stored.clear();
+  transactFail.error = null;
   stored.set("SHP 13194624794950", { submissionId: "sub-shp", orderId: ORDER.id });
   found.order = { ...ORDER };
   process.env.AMPHORA_WEBHOOK_SECRET = "s3cret";
@@ -301,6 +311,15 @@ describe("POST /api/webhooks/amphora", () => {
     expect(queued).toHaveLength(0);
     expect(writes).toHaveLength(1);
     expect(orderReads).toEqual([ORDER.id]);
+  });
+
+  it("verify 2 #3: a write refused because a member joined the parcel answers 503 — Amphora redelivers; nothing written, no email", async () => {
+    stored.set("SHP 13194624794950", { submissionId: "sub-a", orderId: ORDER.id });
+    transactFail.error = Object.assign(new Error("membership-changed"), { code: "RG001" });
+    const res = await post(TRACKING, "s3cret");
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ refused: "membership-changed" });
+    expect(emails).toHaveLength(0);
   });
 
   it("a stored id whose order row is gone is an orphan too", async () => {

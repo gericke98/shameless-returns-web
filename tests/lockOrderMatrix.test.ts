@@ -174,7 +174,7 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
     ]);
   });
 
-  it("Codex F4: the registration cancel freezes the membership AFTER its locks — a member that joined while it waited is in the command", async () => {
+  it("Codex F4 + verify 2 #3: a member that joined while the cancel waited refuses that run (membership-changed); the next run includes it", async () => {
     const ops = await import("@/lib/parcels/ops");
     await pg16.reset();
     const a = await seedSubmission(pg16.pool as any, { lines: [line(1)] });
@@ -198,14 +198,19 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
     await holder.query(`INSERT INTO return_shipments (submission_id, order_id, method, registration_id) VALUES ($1, '100', 'AMPHORA', $2)`, [c.id, reg]);
     await holder.query("COMMIT");
     holder.release();
-    await p;
+    // The run froze {A}; C joined: refused, nothing claimed, never retried here.
+    expect(await p).toMatch(/^refused: membership-changed/);
+    expect((await pg16.pool.query(`SELECT count(*)::int AS n FROM registration_commands`)).rows).toEqual([{ n: 0 }]);
+    expect((await pg16.pool.query(`SELECT count(*)::int AS n FROM return_submissions WHERE holder IS NOT NULL`)).rows).toEqual([{ n: 0 }]);
+    // The NEXT invocation freezes {A, C} and cancels both.
+    expect(await ops.cancelRegistration(sys, { registrationId: reg, by: "santi" }, providers, { write: true })).toMatch(/^cancelled parcel/);
     const [{ members }] = (await pg16.pool.query(`SELECT members FROM registration_commands`)).rows;
     expect([...members].sort()).toEqual([a.id, c.id].sort());
     // No member left accepted on a cancelled shipment.
     expect((await pg16.pool.query(`SELECT state FROM return_submissions WHERE id = $1`, [c.id])).rows).toEqual([{ state: "cancelled" }]);
   });
 
-  it("verify New 3: a member that joins mid-way is locked in R3-5 order — its submission before its shipment and the parcel, never after", async () => {
+  it("verify 2 #3: a joining member is never locked out of order — the frozen run refuses WITHOUT touching it, once; the next run takes the new set", async () => {
     const ops = await import("@/lib/parcels/ops");
     await pg16.reset();
     const a = await seedSubmission(pg16.pool as any, { lines: [line(1)] });
@@ -222,18 +227,13 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
       finish: async (orderId: string, ids: string[], commandId: string) =>
         (await import("@/lib/parcels/providers")).registrationCancelFinisher((id) => vid(id))(orderId, ids, commandId),
     };
-    let settled = false;
-    const p = ops.cancelRegistration(sys, { registrationId: reg, by: "santi" }, providers, { write: true }).finally(() => (settled = true));
+    const p = ops.cancelRegistration(sys, { registrationId: reg, by: "santi" }, providers, { write: true });
     await wait(300);
-    // C joins the parcel, and connection 2 holds C's submission before connection 1 lets go.
+    // C joins the parcel; connection 2 queues on C's submission behind
+    // connection 1's key-share and is granted it when connection 1 commits.
     await one.query(`INSERT INTO registration_links (registration_id, order_id, submission_id, shopify_return_id, decided_by)
                      VALUES ($1, '100', $2, 'gid://shopify/Return/1', 'lifecycle')`, [reg, c.id]);
-    const [{ id: cShipment }] = (
-      await one.query(`INSERT INTO return_shipments (submission_id, order_id, method, registration_id) VALUES ($1, '100', 'AMPHORA', $2) RETURNING id`, [c.id, reg])
-    ).rows;
-    // Connection 2 queues on C (behind connection 1's key-share from the
-    // insert) BEFORE connection 1 commits, so it is granted C ahead of the
-    // cancel's retry.
+    await one.query(`INSERT INTO return_shipments (submission_id, order_id, method, registration_id) VALUES ($1, '100', 'AMPHORA', $2)`, [c.id, reg]);
     const two = await pg16.pool.connect();
     await two.query("BEGIN");
     const twoHolds = two.query(`SELECT 1 FROM return_submissions WHERE id = $1 FOR UPDATE`, [c.id]);
@@ -241,19 +241,34 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
     await one.query("COMMIT");
     one.release();
     await twoHolds;
-    await wait(400);
-    // The cancel now waits on C's SUBMISSION, holding neither C's shipment nor the parcel.
-    expect(settled).toBe(false);
-    const taken: string[] = [];
-    for (const [t, i] of [["return_shipments", cShipment], ["parcel_registrations", reg]] as Array<[string, string]>) {
-      if (!(await free(t, i))) taken.push(t);
+    // The frozen run ends while C's submission is STILL held by connection 2:
+    // it never asked for C (no out-of-order lock, no wait), and refused once.
+    try {
+      expect(await p).toMatch(/^refused: membership-changed/);
+      expect((await pg16.pool.query(`SELECT count(*)::int AS n FROM registration_commands`)).rows).toEqual([{ n: 0 }]);
+    } finally {
+      await two.query("COMMIT");
+      two.release();
     }
-    await two.query("COMMIT");
-    two.release();
-    expect(await p).toMatch(/^cancelled parcel/);
-    expect(taken).toEqual([]);
+    // The next invocation succeeds with the new set.
+    expect(await ops.cancelRegistration(sys, { registrationId: reg, by: "santi" }, providers, { write: true })).toMatch(/^cancelled parcel/);
     const [{ members }] = (await pg16.pool.query(`SELECT members FROM registration_commands`)).rows;
     expect([...members].sort()).toEqual([a.id, c.id].sort());
+  });
+
+  it("verify 2 #3: withFrozenMembers reads once and runs once — a membership refusal is returned, never retried", async () => {
+    const { withFrozenMembers, MEMBERSHIP_CHANGED } = await import("@/lib/parcels/locks");
+    let reads = 0;
+    let runs = 0;
+    const out = await withFrozenMembers(
+      async () => (reads += 1, ["x"]),
+      async () => {
+        runs += 1;
+        throw Object.assign(new Error(MEMBERSHIP_CHANGED), { code: "RG001" });
+      }
+    );
+    expect(out).toEqual({ ok: false, refused: MEMBERSHIP_CHANGED });
+    expect({ reads, runs }).toEqual({ reads: 1, runs: 1 });
   });
 
   it("observer vs admission vs a terminal effect write, concurrently, both orders: all finish, no deadlock", async () => {

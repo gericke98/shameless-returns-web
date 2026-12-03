@@ -27,13 +27,16 @@ import { cancellationPayment, type CancellationMember } from "@/lib/submissionCa
 import { SEND_FENCE_SECONDS } from "@/lib/lifecycle/effects";
 import { cancellableAccepted, cancelledState, isAwaitingPayment, isReconciled } from "@/lib/submissionStates";
 import { recordLegacyParcel, recordParcelDecision, type ParcelDecisionPayload } from "./legacyParcel";
-import { registrationLocks, registrationMembers, rowHolders, rowLocks, withFrozenMembers } from "./locks";
+import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, rowHolders, rowLocks, withFrozenMembers } from "./locks";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 const need = (value: string | undefined | null, what: string): string => {
   if (!value || !value.trim()) throw new Error(`${what} is required`);
   return value.trim();
 };
+
+/** A lock set refused because a submission joined the parcel after it was frozen (locks.ts). */
+const REFUSED_MEMBERSHIP = `refused: ${MEMBERSHIP_CHANGED} — a submission joined the parcel meanwhile; nothing was written, run it again`;
 
 // ── sheet / decide (R3-2) ────────────────────────────────────────────────────
 
@@ -222,7 +225,7 @@ export async function link(
   if (!reg || reg.state !== "live") return `refused: registration ${input.registrationId} is not live`;
   if (!opts.write) return `would link submission ${input.submissionId} to ${input.registrationId}`;
   const decisionId = randomUUID();
-  await withFrozenMembers(() => registrationMembers(input.registrationId), (members) => writeDb(job).transact([
+  const linked = await withFrozenMembers(() => registrationMembers(input.registrationId), (members) => writeDb(job).transact([
     ...registrationLocks(input.registrationId, members),
     sql`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
         VALUES (${decisionId}, ${reg.order_id},
@@ -232,6 +235,7 @@ export async function link(
         VALUES (${input.registrationId}, ${input.submissionId}, ${reg.order_id}, ${input.shopifyReturnId}, ${input.by}, ${decisionId})
         ON CONFLICT (registration_id, submission_id) DO NOTHING`,
   ]));
+  if (!linked.ok) return REFUSED_MEMBERSHIP;
   return `linked submission ${input.submissionId} to ${input.registrationId} (decision ${decisionId})`;
 }
 
@@ -266,7 +270,7 @@ export async function disposeRow(
   if (!opts.write) return `would dispose row ${po} as ${input.disposition}`;
   let results: any[];
   try {
-    results = await withFrozenMembers(() => rowHolders(po), (members) => writeDb(job).transact([
+    const disposed = await withFrozenMembers(() => rowHolders(po), (members) => writeDb(job).transact([
       ...rowLocks(po, members),
       sql`SELECT assert_true(NOT EXISTS (
             SELECT 1 FROM submission_lines sl
@@ -281,6 +285,8 @@ export async function disposeRow(
         ON CONFLICT (productsorder_id) DO NOTHING
         RETURNING productsorder_id`,
     ]));
+    if (!disposed.ok) return REFUSED_MEMBERSHIP;
+    results = disposed.value;
   } catch (error: any) {
     const pg = error?.cause?.code ? error.cause : error;
     if (pg?.code === "RG001") return `refused: ${pg.message}`;
@@ -327,7 +333,7 @@ export async function allocate(
   if (!reg) return `refused: no registration ${input.registrationId}`;
   if (!opts.write) return `would allocate ${JSON.stringify(input.rows)} of ${input.sku}`;
   try {
-    await withFrozenMembers(() => registrationMembers(input.registrationId), (members) => writeDb(job).transact([
+    const allocated = await withFrozenMembers(() => registrationMembers(input.registrationId), (members) => writeDb(job).transact([
       ...registrationLocks(input.registrationId, members),
       sql`
         INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source, decided_by, evidence)
@@ -337,6 +343,7 @@ export async function allocate(
                'allocation', ${input.by}, ${JSON.stringify({ note: input.evidence })}::jsonb
           FROM unnest(${`{${input.rows.map(Number).join(",")}}`}::int[]) AS v(po)`,
     ]));
+    if (!allocated.ok) return REFUSED_MEMBERSHIP;
   } catch (error: any) {
     const pg = error?.cause?.code ? error.cause : error;
     if (["23514", "23503", "23505", "23502"].includes(pg?.code)) return `refused: ${pg.message}`;
@@ -442,7 +449,7 @@ export async function reissue(
   if (!opts.write) return `would supersede ${input.registrationId} with a new parcel`;
   const next = randomUUID();
   const decisionId = randomUUID();
-  await withFrozenMembers(() => registrationMembers(input.registrationId), (members) => writeDb(job).transact([
+  const reissued = await withFrozenMembers(() => registrationMembers(input.registrationId), (members) => writeDb(job).transact([
     ...registrationLocks(input.registrationId, members),
     sql`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
         VALUES (${decisionId}, ${reg.order_id},
@@ -469,6 +476,7 @@ export async function reissue(
       ? sql`UPDATE return_labels SET registration_id = ${next} WHERE id = ${input.labelId} AND order_id = ${reg.order_id}`
       : sql`SELECT 1`,
   ]));
+  if (!reissued.ok) return REFUSED_MEMBERSHIP;
   return `superseded ${input.registrationId} by ${next}`;
 }
 
@@ -589,7 +597,7 @@ async function claimRegistrationCancel(job: SystemTarget, reg: any, by: string):
   const live = sql`(SELECT sh.submission_id FROM return_shipments sh
                      WHERE sh.registration_id = ${reg.id} AND sh.cancelled_at IS NULL)`;
   try {
-    await withFrozenMembers(
+    const claimed = await withFrozenMembers(
       () => registrationMembers(reg.id),
       (members) =>
         writeDb(job).transact([
@@ -619,6 +627,9 @@ async function claimRegistrationCancel(job: SystemTarget, reg: any, by: string):
                 ${`cancel-refused:a member is settled, held or already cancelled`})`,
         ])
     );
+    // Nothing was claimed (the transaction rolled back): the parcel stays
+    // claimable, and the next run freezes and plans the new member set.
+    if (!claimed.ok) return REFUSED_MEMBERSHIP;
   } catch (error: any) {
     const refused = refusalOf(error);
     if (refused) return refused;

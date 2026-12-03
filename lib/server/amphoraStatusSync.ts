@@ -13,7 +13,7 @@ import "server-only";
 // yet, so whichever path arrives second does nothing.
 import axios from "axios";
 import { eq, sql } from "drizzle-orm";
-import { registrationLocks, registrationMembers, withFrozenMembers } from "@/lib/parcels/locks";
+import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, withFrozenMembers } from "@/lib/parcels/locks";
 import { registrationOfAmphoraReturn } from "@/lib/server/amphoraReturnOf";
 import { writeDb } from "@/db/drizzle";
 import type { VerifiedOrderId } from "@/lib/server/identity";
@@ -57,6 +57,8 @@ export type SyncableOrder = {
 
 export type SyncOutcome = {
   changed: boolean;
+  /** Nothing written: a submission joined the parcel meanwhile (lib/parcels/locks.ts). */
+  refused?: typeof MEMBERSHIP_CHANGED;
   status?: string;
   emailsSent: string[];
   emailsFailed: string[];
@@ -135,7 +137,12 @@ export async function applyReturnStatus(
         RETURNING r.id`,
       ...orderWrite,
     ]));
-    parcelChanged = (results[registrationLocks(registrationId, []).length] ?? []).length === 1;
+    // A member joined the parcel after the freeze: NOTHING was written (the
+    // order row neither), so no email either. The caller answers it as a
+    // refusal — the webhook non-2xx so Amphora redelivers, the cron on its
+    // next tick.
+    if (!results.ok) return { changed: false, refused: results.refused, emailsSent: [], emailsFailed: [] };
+    parcelChanged = (results.value[registrationLocks(registrationId, []).length] ?? []).length === 1;
   } else if (persist) {
     await writeDb(id).transact(orderWrite);
   }

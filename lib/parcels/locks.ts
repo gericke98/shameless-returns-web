@@ -18,6 +18,9 @@ export function isMembershipChanged(error: any): boolean {
   return pg?.code === "RG001" && String(pg?.message ?? "").includes(MEMBERSHIP_CHANGED);
 }
 
+/** A lock set's answer: the run's value, or the refusal that a member joined after the freeze. */
+export type Frozen<T> = { ok: true; value: T } | { ok: false; refused: typeof MEMBERSHIP_CHANGED };
+
 /**
  * Codex verify New 3: a lock set names its members ONCE. Re-reading them in
  * each lock statement let a member that joined in between be locked at the
@@ -25,22 +28,21 @@ export function isMembershipChanged(error: any): boolean {
  * read first (`read`), every lock statement takes exactly that list, and the
  * set ends with an assertion — under the registration lock, which a joining
  * member's shipment needs (its FK takes KEY SHARE on the parcel) — that no
- * member outside the list exists. A member that joined meanwhile refuses the
- * transaction with MEMBERSHIP_CHANGED, and `run` is tried again with the
- * new set (at most `attempts` times; then the refusal stands).
+ * member outside the list exists. A member that joined meanwhile rolls the
+ * transaction back and the caller gets `{ ok: false, refused }`: it is never
+ * retried here (HARD RULE 1). The caller persists or returns the refusal and
+ * the NEXT invocation (the next run, tick or redelivery) freezes the new set.
  */
 export async function withFrozenMembers<T>(
   read: () => Promise<string[]>,
-  run: (members: string[]) => Promise<T>,
-  attempts = 3
-): Promise<T> {
-  for (let attempt = 1; ; attempt += 1) {
-    const members = await read();
-    try {
-      return await run(members);
-    } catch (error) {
-      if (!isMembershipChanged(error) || attempt >= attempts) throw error;
-    }
+  run: (members: string[]) => Promise<T>
+): Promise<Frozen<T>> {
+  const members = await read();
+  try {
+    return { ok: true, value: await run(members) };
+  } catch (error) {
+    if (isMembershipChanged(error)) return { ok: false, refused: MEMBERSHIP_CHANGED };
+    throw error;
   }
 }
 

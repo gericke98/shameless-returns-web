@@ -94,7 +94,10 @@ export async function GET(req: Request) {
   if (!dry) {
     for (const parcel of parcels) {
       const ret = parcel.amphoraReturnId ? amphoraById.get(parcel.amphoraReturnId) : undefined;
-      if (ret) await recordReceivedCount(systemTarget("auto-approve"), parcel.id, ret);
+      if (!ret) continue;
+      const observed = await recordReceivedCount(systemTarget("auto-approve"), parcel.id, ret);
+      // Nothing written: admission below reads the stored count; the next run observes again.
+      if (observed.refused) console.warn(`[auto-approve] parcel ${parcel.id}: observation refused (${observed.refused}) — next run`);
     }
   }
   const coverage = new Map((await receiptCoverage(pendingIds)).map((c) => [c.productsorderId, c]));

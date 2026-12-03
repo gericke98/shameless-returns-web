@@ -138,5 +138,8 @@ export async function POST(req: Request) {
 
   // Authorized above by the shared X-Secret (F1 spec §11, G1).
   const outcome = await applyReturnStatus(verifiedByAmphoraSecret(order), order as any, payload);
+  // Nothing was written (the parcel's membership changed under the write):
+  // non-2xx, so Amphora redelivers and the redelivery writes with the new set.
+  if (outcome.refused) return NextResponse.json({ message: "retry", refused: outcome.refused }, { status: 503 });
   return NextResponse.json({ message: outcome.changed ? "ok" : "no-op" });
 }

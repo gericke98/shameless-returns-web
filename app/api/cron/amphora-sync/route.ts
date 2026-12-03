@@ -230,6 +230,11 @@ export async function GET(req: Request) {
         carrier_url: ret.carrier_url,
       });
 
+      if (outcome.refused) {
+        // Nothing written; the next tick reads it again with the new members.
+        console.warn(`[amphora-sync] ${ret.name}: refused (${outcome.refused}) — retried on the next run`);
+        continue;
+      }
       if (outcome.changed) {
         changed.push({
           order: ret.name,

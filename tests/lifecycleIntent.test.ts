@@ -38,8 +38,7 @@ const line = (id: number, action: "DEVOLUCIÓN" | "CAMBIO", cents: number, repl 
 
 /** Free: a pure return. Paid: an exchange that owes 25.00 EUR. */
 async function propose(orderId: string, method: LaneMethod, paid = false): Promise<VerifiedSubmission> {
-  const { proposeSubmission, awaitingProposalOf } = await scope();
-  const prior = await awaitingProposalOf(vid(orderId));
+  const { proposeSubmission } = await scope();
   // Each order its own productsorder row (T9 R1-9): a row belongs to one order,
   // and drizzle/0017 lets only one submission hold it.
   const row = Number(orderId) * 10 + 1;
@@ -64,9 +63,6 @@ async function propose(orderId: string, method: LaneMethod, paid = false): Promi
       reason: "size",
       notes: null,
     })),
-    // The database half of a proposal: the earlier one is superseded by id
-    // and session (Stripe's half is tests/checkoutSettlement.test.ts).
-    supersede: prior ? { id: prior.submission.id, stripeSessionId: prior.stripeSessionId } : null,
   });
   if (!result.ok) throw new Error("conflict");
   return result.submission;

@@ -56,52 +56,40 @@ export const rowNotHeldBySettlement = (rowAlias: SQL) => sql`NOT EXISTS (
 const isUniqueViolation = (error: any) => (error?.code ?? error?.cause?.code) === "23505";
 
 /**
- * The order's proposal still awaiting payment, if any, with the Stripe session
- * its checkout attached (null while its checkout is still being created, or if
- * it never needed one). Read so the earlier proposal can be settled on
- * Stripe's evidence before a new one replaces it (lib/server/checkoutSettlement.ts).
- */
-export async function awaitingProposalOf(
-  orderId: VerifiedOrderId
-): Promise<{ submission: VerifiedSubmission; stripeSessionId: string | null; commandId: string | null } | null> {
-  const rows = rowsOf(
-    await readQuery(sql`
-      SELECT id, stripe_session_id, command_id FROM return_submissions
-       WHERE order_id = ${orderId} AND ${awaitingPayment(sql`return_submissions`)}`)
-  );
-  if (rows.length > 1) throw new Error(`order ${orderId} has ${rows.length} proposals awaiting payment`);
-  if (rows.length === 0) return null;
-  return {
-    submission: boundSubmission(orderId, String(rows[0].id)),
-    stripeSessionId: rows[0].stripe_session_id ? String(rows[0].stripe_session_id) : null,
-    // F5: the command that proposal belongs to — explicit identity, so a
-    // repeat of THAT command resumes it and never expires its session.
-    commandId: rows[0].command_id ? String(rows[0].command_id) : null,
-  };
-}
-
-/**
- * Record a new agreement for the order, superseding the earlier proposal
- * `supersede` names, in ONE transaction of TWO statements (F4-1 T9.1/T9.2):
+ * Resolve a submit command and record its agreement — F5b (Codex verify of
+ * 1651cc3, round-2 decision): command resolution and replacement are ONE
+ * locked write, never a lookup in one request and a branch in another (Neon
+ * HTTP transactions are non-interactive). One transaction, under the order
+ * row lock (the order-level prefix of R3-5; every proposal of the order
+ * serializes on it):
  *
- *   1. supersede the earlier proposal — by compare-and-set on its id AND the
- *      session it had when it was settled (`stripe_session_id IS NOT DISTINCT
- *      FROM`): a session that attached since is never superseded unseen;
- *   2. insert the new one and its lines.
+ *   1. `SELECT … FROM orders … FOR UPDATE`;
+ *   2. ONLY IF this command has no submission yet (read under the lock, in a
+ *      fresh READ COMMITTED snapshot taken after it), supersede the order's
+ *      other live proposals, RETURNING each with the session it had;
+ *   3. insert this command's proposal and its lines,
+ *      `ON CONFLICT (order_id, command_id) DO NOTHING`.
  *
- * `supersede` is required: the caller (checkoutSettlement.ts
- * `proposeAgreement`) has settled the earlier proposal on Stripe's evidence,
- * or read that there is none (`null`).
+ * Under the lock, (2) supersedes iff (3) inserts: nothing else creates a
+ * command's submission. A replay (the command already has its submission)
+ * therefore supersedes NOTHING and answers `replay`; the caller answers it
+ * from what that submission stored. Stripe is never called here: the caller
+ * expires, after this commit, only the sessions of the proposals superseded
+ * BY THIS write (checkoutSettlement.ts `proposeAgreement`). A proposal
+ * superseded before its session attached fails to attach and expires its own
+ * session (payments.ts); a payment that still lands on a superseded proposal
+ * is never accepted (the webhook's `superseded` outcome alerts a human).
  *
- * Two statements, not one: a line's `submission_state` follows its
- * submission's state by a cascading foreign key, and a referential action runs
- * at the END of the statement that changed the parent — while the one-holder
- * index is checked as each line is inserted. In one statement the superseded
- * proposal would still hold its lines when the new ones arrive. A proposal
- * still awaiting payment that this call did not supersede (a different session,
- * or one that appeared since) fails the one-awaiting index; a line another
- * submission holds fails the one-holder index: either is a unique violation,
- * reported as `conflict`.
+ * Three statements, not one CTE: a line's `submission_state` follows its
+ * submission's state by a cascading foreign key, which runs at the END of the
+ * statement that changed the parent, while the one-holder index is checked as
+ * each line is inserted (T9.1/T9.2) — in one statement the superseded
+ * proposal would still hold its lines when the new ones arrive. And a
+ * `FOR UPDATE` inside a CTE does not refresh that statement's snapshot, so
+ * the lock is its own first statement. A line another submission holds (or a
+ * proposal awaiting payment that appeared outside this protocol) is a unique
+ * violation, reported as `conflict`; the whole transaction, supersession
+ * included, rolls back.
  */
 export async function proposeSubmission(
   orderId: VerifiedOrderId,
@@ -109,35 +97,32 @@ export async function proposeSubmission(
     returnMethod: string;
     agreement: Agreement;
     lines: readonly SubmissionLineInput[];
-    supersede: { id: string; stripeSessionId: string | null } | null;
     /** F4-2 R5: the portal's submit command; UNIQUE (order_id, command_id) (drizzle/0017). */
     commandId: string;
   }
-): Promise<{ ok: true; submission: VerifiedSubmission } | { ok: false; conflict: true }> {
+): Promise<
+  | {
+      ok: true;
+      submission: VerifiedSubmission;
+      /** The proposals THIS write superseded, with the session each had (null: none attached yet). */
+      superseded: Array<{ submission: VerifiedSubmission; stripeSessionId: string | null }>;
+    }
+  | { ok: false; replay: true }
+  | { ok: false; conflict: true }
+> {
   const a = input.agreement;
   const lines = lineRecords(input.agreement, input.lines);
-  const supersede = input.supersede
-    ? [
-        sql`
-        UPDATE return_submissions SET state = 'superseded'
-         WHERE id = ${input.supersede.id} AND order_id = ${orderId}
-           AND ${awaitingPayment(sql`return_submissions`)}
-           AND stripe_session_id IS NOT DISTINCT FROM ${input.supersede.stripeSessionId}
-           -- F5: only ANOTHER command's proposal is ever replaced.
-           AND command_id IS DISTINCT FROM ${input.commandId}
-        RETURNING id`,
-      ]
-    : [];
-
   try {
     const results = await writeDb(orderId).transact([
-      // F5: the ORDER-LEVEL PREFIX of R3-5 — command resolution and proposal
-      // replacement serialize per order on the order row (nothing else locks
-      // it, and it is taken before any submission row). Under it: a command
-      // that already has its submission is never superseded (the CAS below)
-      // and its repeat fails UNIQUE (order_id, command_id) → the caller replays.
       sql`SELECT id FROM orders WHERE id = ${orderId} FOR UPDATE`,
-      ...supersede,
+      sql`
+        UPDATE return_submissions SET state = 'superseded'
+         WHERE order_id = ${orderId}
+           AND ${awaitingPayment(sql`return_submissions`)}
+           AND command_id IS DISTINCT FROM ${input.commandId}
+           AND NOT EXISTS (SELECT 1 FROM return_submissions c
+                            WHERE c.order_id = ${orderId} AND c.command_id = ${input.commandId})
+        RETURNING id, stripe_session_id`,
       sql`
         WITH ins AS (
           INSERT INTO return_submissions (
@@ -153,12 +138,26 @@ export async function proposeSubmission(
                   -- for (created + 23 h), frozen here so a repeated create
                   -- sends identical parameters under its idempotency key.
                   CASE WHEN ${a.stripeChargeCents}::int > 0 THEN now() + interval '23 hours' END)
+          ON CONFLICT (order_id, command_id) WHERE command_id IS NOT NULL DO NOTHING
           RETURNING id, state
         ),
         ${insertLines(lines)}
         SELECT id, (SELECT count(*) FROM lines)::int AS line_count FROM ins`,
     ]);
-    return { ok: true, submission: boundSubmission(orderId, insertedId(results.at(-1), lines.length)) };
+    const inserted = rowsOf(results.at(-1));
+    const superseded = rowsOf(results.at(-2));
+    if (inserted.length === 0) {
+      if (superseded.length > 0) throw new Error(`proposeSubmission: command ${input.commandId} replayed yet superseded ${superseded.length}`);
+      return { ok: false, replay: true };
+    }
+    return {
+      ok: true,
+      submission: boundSubmission(orderId, insertedId(results.at(-1), lines.length)),
+      superseded: superseded.map((r) => ({
+        submission: boundSubmission(orderId, String(r.id)),
+        stripeSessionId: r.stripe_session_id ? String(r.stripe_session_id) : null,
+      })),
+    };
   } catch (error: any) {
     if (isUniqueViolation(error)) return { ok: false, conflict: true };
     throw error;

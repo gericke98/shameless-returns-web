@@ -63,14 +63,12 @@ const rowId = (orderId: string, n: number) => Number(orderId.replace(/\D/g, ""))
  * has a session before it is replaced — is tests/checkoutSettlement.test.ts.
  */
 async function propose(orderId: string, lines = [line(rowId(orderId, 1), "DEVOLUCIÓN", 5000)]) {
-  const { proposeSubmission, awaitingProposalOf } = await repo();
-  const prior = await awaitingProposalOf(vid(orderId));
+  const { proposeSubmission } = await repo();
   const result = await proposeSubmission(vid(orderId), {
     commandId: crypto.randomUUID(),
     returnMethod: "CORREOS",
     agreement: agreementFor(lines),
     lines: lines.map((l) => meta(l.id, l.action === "CAMBIO" ? "gid://shopify/ProductVariant/9" : null)),
-    supersede: prior ? { id: prior.submission.id, stripeSessionId: prior.stripeSessionId } : null,
   });
   if (!result.ok) throw new Error("conflict");
   return result.submission;

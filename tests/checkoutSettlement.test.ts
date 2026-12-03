@@ -190,37 +190,46 @@ describe("one holder per line (drizzle/0017)", () => {
   });
 });
 
-describe("Stripe's evidence settles a proposal before it is replaced", () => {
-  it("(c) open: expired at Stripe BEFORE it is superseded, read again, then B is saved", async () => {
+// F5b (round-2 decision, Codex verify of 1651cc3): the new command's write
+// supersedes the earlier proposal under the order lock FIRST; Stripe is asked
+// only AFTER that commit, and only for the sessions that write superseded. A
+// payment that lands on the superseded proposal is never accepted: it is the
+// webhook's `superseded` outcome (PAID, NOT CONFIRMED → a human refunds or
+// honours it). Before F5b, the earlier proposal's payment won and B was refused.
+describe("the new command replaces the earlier proposal first; Stripe settles its session after the commit", () => {
+  it("(c) open: B is saved (A superseded), then A's session is expired and read again", async () => {
     const a = await awaitingWithSession("open");
     const b = await B();
     expect(b.ok).toBe(true);
     expect(stripe.calls).toEqual(["retrieve:cs_A", "expire:cs_A", "retrieve:cs_A"]);
-    expect(await stateOf(a.id)).toBe("abandoned");
+    expect(await stateOf(a.id)).toBe("superseded");
     expect(await holdersOfX()).toEqual([{ submission_id: (b as any).submission.id, submission_state: "awaiting_payment" }]);
   });
 
-  it("(c) complete: B is refused AND A is accepted at once (the webhook's path)", async () => {
+  it("(c) complete: B is saved; A's payment is NOT accepted (superseded → a human), nothing started", async () => {
     const a = await awaitingWithSession("complete");
-    expect(await B()).toEqual({ ok: false, reason: "submission-in-progress" });
-    expect(await stateOf(a.id)).toBe("processing");
-    expect(started).toEqual([{ submissionId: a.id, generation: 0 }]);
-    // Q1: the acceptance owns the payment; the order row is not written.
-    expect(await q(`SELECT p.stripe_payment_intent FROM return_submissions s JOIN order_payments p ON p.id = s.payment_id WHERE s.id = $1`, [a.id])).toEqual([{ stripe_payment_intent: "pi_cs_A" }]);
-    expect(await q(`SELECT stripe_payment_intent FROM orders WHERE id = $1`, [ORDER])).toEqual([{ stripe_payment_intent: null }]);
-    expect(await holdersOfX()).toEqual([{ submission_id: a.id, submission_state: "processing" }]);
-    expect(await q(`SELECT count(*)::int AS n FROM return_submissions`)).toEqual([{ n: 1 }]);
+    const b = await B();
+    expect(b.ok).toBe(true);
+    expect(await stateOf(a.id)).toBe("superseded");
+    expect(started).toEqual([]);
+    expect(await q(`SELECT count(*)::int AS n FROM order_payments`)).toEqual([{ n: 0 }]);
+    expect(await holdersOfX()).toEqual([{ submission_id: (b as any).submission.id, submission_state: "awaiting_payment" }]);
+    // The webhook's own delivery answers `superseded` (its alert path).
+    const { applyCheckoutPayment } = await import("@/lib/server/checkoutSettlement");
+    const { submissionOf } = await import("@/lib/server/submissionScope");
+    expect(await applyCheckoutPayment(vid(ORDER), (await submissionOf(vid(ORDER), a.id))!, stripe.sessions.get("cs_A") as any))
+      .toMatchObject({ kind: "superseded" });
   });
 
-  it("(c) the customer pays while the expiry is in flight: the re-read decides — accepted, B refused", async () => {
+  it("(c) the customer pays while the expiry is in flight: B stands, A is superseded and not accepted", async () => {
     const a = await awaitingWithSession("open");
     stripe.onExpire = (id) => {
       stripe.sessions.get(id)!.status = "complete"; // paid a moment before the expiry arrived
       throw new Error("Only Checkout Sessions with a status of open can be expired");
     };
-    expect(await B()).toEqual({ ok: false, reason: "submission-in-progress" });
-    expect(await stateOf(a.id)).toBe("processing");
-    expect(await holdersOfX()).toEqual([{ submission_id: a.id, submission_state: "processing" }]);
+    expect((await B()).ok).toBe(true);
+    expect(await stateOf(a.id)).toBe("superseded");
+    expect(started).toEqual([]);
   });
 });
 

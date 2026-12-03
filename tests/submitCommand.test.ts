@@ -61,7 +61,7 @@ vi.mock("@/lib/fulfillmentLines", () => ({
   resolveFulfillmentLineItems: async (lines: Array<{ productsorderId: number }>) =>
     new Map(lines.map((l) => [l.productsorderId, `gid://shopify/FulfillmentLineItem/${l.productsorderId}`])),
 }));
-const stripe = vi.hoisted(() => ({ created: [] as string[], expired: [] as string[], byKey: new Map<string, any>() }));
+const stripe = vi.hoisted(() => ({ created: [] as string[], expired: [] as string[], retrieved: [] as string[], byKey: new Map<string, any>() }));
 vi.mock("@/lib/stripe", () => ({
   stripeClient: () => ({
     checkout: {
@@ -78,7 +78,10 @@ vi.mock("@/lib/stripe", () => ({
           stripe.expired.push(id);
           return { id, status: "expired" };
         },
-        retrieve: async (id: string) => ({ id, status: "expired" }),
+        retrieve: async (id: string) => {
+          stripe.retrieved.push(id);
+          return { id, status: "expired" };
+        },
       },
     },
   }),
@@ -121,6 +124,7 @@ beforeEach(async () => {
   process.env.NEXT_PUBLIC_APP_URL = "https://returns.test";
   stripe.created.length = 0;
   stripe.expired.length = 0;
+  stripe.retrieved.length = 0;
   stripe.byKey.clear();
   world.starts.length = 0;
   world.basket = PAID;
@@ -193,7 +197,7 @@ describe("a repeated command is answered from what it stored", () => {
     const A = crypto.randomUUID();
     await submit(A);
     expect(await submit(crypto.randomUUID())).toEqual({ ok: true, value: { navigate: "https://stripe.test/2" } });
-    expect((await submissions()).map((s) => s.state)).toEqual(["abandoned", "awaiting_payment"]);
+    expect((await submissions()).map((s) => s.state)).toEqual(["superseded", "awaiting_payment"]); // F5b: replaced by the locked write, then its session expired
   });
 });
 
@@ -233,6 +237,34 @@ describe("F5 — a duplicate never expires its own command's Checkout", () => {
   it("another command's proposal is still settled and replaced (control)", async () => {
     await submit(crypto.randomUUID());
     expect(await submit(crypto.randomUUID())).toEqual({ ok: true, value: { navigate: "https://stripe.test/2" } });
-    expect((await submissions()).map((x) => x.state)).toEqual(["abandoned", "awaiting_payment"]);
+    expect((await submissions()).map((x) => x.state)).toEqual(["superseded", "awaiting_payment"]); // F5b
   });
 });
+
+// Codex verify of 1651cc3 (F5 still open) / round-2 decision F5b: command
+// resolution and replacement are ONE locked write — a duplicate that missed
+// its lookup can never touch a NEWER command's Checkout.
+describe("F5b — a stale duplicate never replaces a newer command", () => {
+  it("Codex X/Y probe: duplicate X paused after a miss; X completes; newer Y completes (replacing X); X resumes → Y's Checkout untouched, Y still awaits payment, X answers command-spent", async () => {
+    const X = crypto.randomUUID();
+    const Y = crypto.randomUUID();
+    let x: Awaited<ReturnType<typeof submit>> | null = null;
+    let y: Awaited<ReturnType<typeof submit>> | null = null;
+    pause.afterMiss = async () => {
+      x = await submit(X);
+      y = await submit(Y);
+    };
+    const dup = await submit(X);
+    expect(x).toEqual({ ok: true, value: { navigate: "https://stripe.test/1" } });
+    expect(y).toEqual({ ok: true, value: { navigate: "https://stripe.test/2" } });
+    expect(dup).toEqual({ ok: false, reason: "command-spent" });
+    // Y's session (cs_2) is never read, expired or replaced by the duplicate.
+    expect(stripe.retrieved).not.toContain("cs_2");
+    expect(stripe.expired).not.toContain("cs_2");
+    expect(await submissions()).toEqual([
+      expect.objectContaining({ command_id: X, state: "superseded", stripe_session_id: "cs_1" }),
+      expect.objectContaining({ command_id: Y, state: "awaiting_payment", stripe_session_id: "cs_2" }),
+    ]);
+  });
+});
+

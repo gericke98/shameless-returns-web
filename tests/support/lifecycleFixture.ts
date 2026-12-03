@@ -56,8 +56,6 @@ export async function propose(orderId: string, method: LaneMethod, paid = false)
       reason: "size",
       notes: null,
     })),
-    // One proposal per order here: nothing to supersede.
-    supersede: null,
   });
   if (!result.ok) throw new Error("conflict");
   return result.submission;

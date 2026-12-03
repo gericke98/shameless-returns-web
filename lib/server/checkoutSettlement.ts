@@ -27,7 +27,7 @@ import { stripeClient } from "@/lib/stripe";
 import { awaitingPayment, awaitsLifecycle } from "@/lib/submissionStates";
 import type { VerifiedOrderId, VerifiedSubmission } from "./identity";
 import { enqueueOpsAlert } from "./opsAlertOutbox";
-import { acceptPaidSubmission, awaitingProposalOf, proposeSubmission, submissionOf } from "./submissionScope";
+import { acceptPaidSubmission, proposeSubmission, submissionOf } from "./submissionScope";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -236,35 +236,33 @@ export async function settleCheckoutSession(
 }
 
 /**
- * Save a new agreement for the order (lib/server/submissionScope.ts
- * `proposeSubmission`), replacing the proposal still awaiting payment, if any
- * — but only once Stripe's evidence says the earlier one can no longer be
- * paid: its session is expired first (`settleCheckoutSession`). If Stripe says
- * it was paid, it is accepted now and the new proposal is refused
- * (`submission-in-progress`); if nothing proves it unpayable, the new one is
- * refused too. A proposal that never had a session is superseded by
- * compare-and-set on its id and "no session": its own checkout, still being
- * created, then fails to attach and expires its session (payments.ts).
+ * Save a new agreement for the order — F5b: `proposeSubmission` resolves the
+ * command and replaces the order's live proposal in ONE locked write. A
+ * replay (this command already has its submission) supersedes nothing and is
+ * answered `submission-in-progress`, which the submit handler answers from
+ * what that submission stored. Only AFTER the commit, and only for the
+ * sessions of proposals superseded by THIS write, is Stripe asked to expire
+ * them (`settleCheckoutSession`). Best effort: the proposal is already
+ * superseded, so a session that stays open cannot be accepted — a payment on
+ * it reaches a human as `superseded` (webhook) — and a session that never
+ * attached expires itself on its failed attach (payments.ts).
  */
 export async function proposeAgreement(
   orderId: VerifiedOrderId,
   input: { returnMethod: string; agreement: Agreement; lines: readonly SubmissionLineInput[]; commandId: string }
 ): Promise<{ ok: true; submission: VerifiedSubmission } | { ok: false; reason: "submission-in-progress" }> {
-  const prior = await awaitingProposalOf(orderId);
-  // F5 (Codex review 35f2719): the proposal awaiting payment belongs to THIS
-  // command (a concurrent duplicate created it after our command lookup
-  // missed): it is resumed by the caller's replay, never expired or
-  // superseded. Only another command's proposal is settled and replaced.
-  if (prior && prior.commandId === input.commandId) return { ok: false, reason: "submission-in-progress" };
-  if (prior?.stripeSessionId) {
-    const settled = await settleCheckoutSession(orderId, prior.submission, prior.stripeSessionId);
-    if (settled.kind !== "released") return { ok: false, reason: "submission-in-progress" };
+  const proposed = await proposeSubmission(orderId, input);
+  if (!proposed.ok) return { ok: false, reason: "submission-in-progress" };
+  for (const prior of proposed.superseded) {
+    if (!prior.stripeSessionId) continue;
+    try {
+      const settled = await settleCheckoutSession(orderId, prior.submission, prior.stripeSessionId);
+      if (settled.kind === "paid") console.error(`Superseded proposal ${prior.submission.id} was paid on ${prior.stripeSessionId}: ${settled.outcome.kind}`);
+    } catch (error) {
+      console.error(`Superseded proposal ${prior.submission.id}: session ${prior.stripeSessionId} not expired:`, describeError(error));
+    }
   }
-  const proposed = await proposeSubmission(orderId, {
-    ...input,
-    supersede: prior ? { id: prior.submission.id, stripeSessionId: prior.stripeSessionId } : null,
-  });
-  return proposed.ok ? proposed : { ok: false, reason: "submission-in-progress" };
+  return { ok: true, submission: proposed.submission };
 }
 
 export type StaleProposalReport = {

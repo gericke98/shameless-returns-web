@@ -192,23 +192,29 @@ describe.skipIf(!pg16Available)("one holder per line under two connections (Post
     await paidAKeepsItsLines(a.id);
   });
 
-  it("B reaches A's row first while the webhook's acceptance is pending: the webhook waits, B is refused — A keeps X", async () => {
+  // F5b (round-2 decision): B's locked write supersedes A BEFORE Stripe is
+  // asked. B reaching A's row first therefore wins; the webhook waits on A's
+  // row, then finds A superseded — never accepted (a human refunds or
+  // honours that payment). Before F5b, B settled A on Stripe first and lost.
+  it("F5b: B's locked write reaches A's row first: the webhook waits, B stands, A is superseded and its payment is not accepted", async () => {
     const { a, session } = await paidProposal();
     const { applyCheckoutPayment } = await import("@/lib/server/checkoutSettlement");
     const { submissionOf } = await import("@/lib/server/submissionScope");
     const sub = await submissionOf(vid(ORDER), a.id);
 
-    // B's first write to A's row (its own settlement of A: Stripe says complete) is held open.
-    const held = gate(TAKES_A);
+    const held = gate(TAKES_A); // B's supersession of A is held open
     const b = proposeAgreementB();
     await held.reached;
     const webhook = applyCheckoutPayment(vid(ORDER), sub, session as any);
     expect(await stillWaiting(webhook)).toBe(true); // the webhook's connection waits on A's row
 
     held.release();
-    expect(await b).toEqual({ ok: false, reason: "submission-in-progress" });
-    expect(await webhook).toMatchObject({ kind: "duplicate", state: "processing" });
-    await paidAKeepsItsLines(a.id);
+    const proposed = await b;
+    expect(proposed.ok).toBe(true);
+    expect(await webhook).toMatchObject({ kind: "superseded" });
+    expect(await q(`SELECT state FROM return_submissions WHERE id = $1`, [a.id])).toEqual([{ state: "superseded" }]);
+    expect(await holdersOfX()).toEqual([{ submission_id: (proposed as any).submission.id, submission_state: "awaiting_payment" }]);
+    expect(await q(`SELECT count(*)::int AS n FROM return_shipments`)).toEqual([{ n: 0 }]);
   });
 
   it("the abandonment job and the webhook apply one completed session together: one acceptance, one duplicate", async () => {

@@ -232,3 +232,78 @@ failure classes → handoff + alert; expiry with >40 newer attempts still expire
 recovery wakes the lifecycle; real-SQL races cron vs admin confirm vs reject (both winners).
 
 ## Open (Santi): quota — one-time 200 (89 left, shared with the agent). Built off until he adds TRACK17_TOKEN.
+
+---
+
+# REV 4 — refreshed against `feat/f4-2-3` @ 879a40d (F4-2/3 SHIP). SUPERSEDES rev 3 where it differs.
+Base changed: SELF tracking is now `tracking_attempts` (0017/0018/0020), `pinSelfTracking` is deleted, writers live in
+`lib/selfTracking.ts`. Inventory: scratchpad/t17-inventory (agent report, summarised here). Built on the same branch,
+deployed in the single F4 cutover, OFF until TRACK17_TOKEN exists.
+
+## R4-1 Verifier (R3-1 unchanged in substance)
+- `Verifier` (`lib/trackingVerification.ts:20`) gains `"track17"`; pure `track17Verdict(item, number, key)` per R3-1.
+- `CarrierOption` (`lib/carriers.ts`) gains `id` (portal option identity) separate from `code` (the value stored and
+  sent to Amphora, UNCHANGED), plus `track17Key?: number` and `track17Postcode?: true`. Service-specific options
+  ("DHL Parcel (Spain)", "GLS Spain") are new `id`s that keep the existing Amphora `code` ("DHL", "GLS"), so nothing
+  sent to Amphora and nothing in the claim index (`carrier` = code) changes. The submitted option id is stored on the
+  attempt (`carrier_option`), explicit, never re-derived from the carrier text.
+- `verifyWithCarrier(option, number)` takes the CarrierOption (key, postcode) instead of the bare verifier name.
+- Warehouse postcode: one constant `WAREHOUSE_POSTCODE` in `lib/warehouse.ts`; `lib/emails.ts:410-415` and
+  `actions/shipping.ts` use it (no third literal).
+- Enabled: UPS 100002, DHL Parcel ES 100392, GLS Spain 100189 (+postcode). CTT stays human-confirmed (no proven events).
+
+## R4-2 State and writers (replaces R3-2)
+- F4's four states stay the only decision (`submitted|verified|rejected|superseded`). No `verified_by` column: a
+  17track verification is `decided_by='carrier:track17'` (existing convention).
+- New migration `drizzle/0021_track17_auto_check.sql` (additive; applied with 0020 at cutover), on tracking_attempts:
+  `carrier_option text`, `auto_check boolean NOT NULL DEFAULT false`, `auto_until timestamptz`,
+  `registered_at timestamptz`, `last_check_at timestamptz`, `last_verdict text`, `evidence jsonb`;
+  CHECK `NOT auto_check OR auto_until IS NOT NULL`. Partial index `(last_check_at NULLS FIRST) WHERE auto_check AND
+  state='submitted'`.
+- **Customer submit** (`submitTrackingAttempt`): unchanged INSERT guards. If the option has a track17Key AND the token
+  is configured AND the submit-time verdict is not `verified`/`unknown`: insert with `auto_check=true`,
+  `auto_until = now()+72h`, and **no** `self-tracking-to-confirm` alert (it is replaced by the expiry alert). Else
+  today's behaviour exactly. Registration happens after commit (R4-4).
+- **Cron verify** reuses `confirmTrackingAttempt(order, attempt, 'carrier:track17', evidence)` — the existing held
+  check, `lifecycleMayDispatch`, approve-effect insert and the post-commit `startEffectDispatch` + `wakeLifecycle`.
+  Its one change: an optional `evidence` written in the same statement, and the CAS adds `AND t.auto_check` when the
+  caller is the cron (an operator who already decided wins; the cron never re-decides). The cron mints
+  `VerifiedOrderId` + submission from the attempt → shipment → order join exactly like `recovery.ts:181`.
+- **Admin confirm / reject**: unchanged; both also set `auto_check=false` in their statement.
+- **Amphora override** attempts (`refresh.ts:371-378`) are inserted with `auto_check=false` (Amphora decided them).
+- **Cutover** `recordSelfAttempts`: `auto_check=false` (A3 ops list stands).
+- Customer resubmission while auto-checking: `one_open` refuses `already-submitted` as today for any submitted
+  attempt; accepted (an operator reject frees it).
+
+## R4-3 Number claim (replaces R3-3)
+F4's index stands unchanged: `(carrier, number_key) WHERE state IN ('verified','superseded') AND number_released_at
+IS NULL`; `number_key` is the existing generated column. The plan's own index is DROPPED. Release stays the audited
+`registration-ops release-number`. Cron confirm refused `tracking-in-use` (held, or 23505) → one statement sets
+`auto_check=false`, `last_verdict='in-use'` with alert `tracking-in-use:<attempt>` (existing key). No savepoints: each
+attempt is its own transaction, like every other writer.
+
+## R4-4 Registration (R3-4, adjusted)
+After the submit commit (and by the cron for `auto_check AND registered_at IS NULL`): register one number with the
+option's key (+ `WAREHOUSE_POSTCODE` when `track17Postcode`). Accepted or -18019901 → `registered_at`. Quota, 401,
+-18010019, other code, timeout, malformed → one statement `auto_check=false`, `last_verdict='register-failed:<class>'`
++ alert `self-tracking-to-confirm:<attempt>` (the human queue, existing key). A crash between submit commit and
+register leaves `registered_at` NULL; the cron registers it.
+
+## R4-5 Cron `/api/cron/tracking-verify` every 2 h (R3-5, adjusted)
+`vercel.json` `crons` entry (same mechanism as the 7 existing crons; moving all of them to Vercel Schedules is a
+separate task). `verifyCronRequest`, one `Budget` (≤60 s), 3 req/s. Steps: (1) expiry — `auto_check AND
+state='submitted' AND now()>auto_until` → `auto_check=false, last_verdict='expired'` with
+`opsAlertStatement({dedupeKey:'self-tracking-unverified:<attempt>'}, onlyIf)` in ONE statement, then `noteQueued`;
+(2) registration of unregistered (≤40); (3) lookup — ≤40 due attempts (`last_check_at NULLS FIRST`), one bulk
+gettrackinfo; per attempt: verified → R4-2 cron confirm; `unknown` → `auto_check=false` + `self-tracking-to-confirm`
+alert (a human decides; the cron never rejects); unreadable → `last_check_at`, `last_verdict`, nothing else. HTTP 429
+ends the step. No token → route answers 200 `disabled` and touches nothing.
+Dashboard: `SelfTrackingReview` shows "checking automatically until <auto_until>" on `auto_check` rows (an operator
+may still decide early; the CAS makes either winner safe).
+
+## R4-6 Tests (R3-7 plus)
+Fixtures copied from scratchpad into `tests/fixtures/track17/`. Add: submit with token → auto_check, no to-confirm
+alert; without token → today's path byte-for-byte; cron verify vs admin confirm vs admin reject races (pg16, exactly
+one decision, one approve effect); cron confirm on a held number → in-use + alert, no verify; override attempt never
+auto-checked; expiry alert once across duplicate runs; crash after submit commit → cron registers; option id stored
+and Amphora code unchanged for "DHL Parcel (Spain)".

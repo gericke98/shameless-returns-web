@@ -174,3 +174,61 @@ refused. No-token submit → `human_pending` + alert.
   17track plan or a separate portal account is needed before arming. Until then the code is built and stays off.
 - T1 polling — Codex agreed (rationale corrected: the signature is documented; shared-account routing is the reason).
 - T2/T3/T4 agreed.
+
+---
+
+# REV 3 — Santi 2026-12-03: "if it's a real tracker and that's it". SUPERSEDES rev 2 where it differs.
+
+Codex r2 = REVISE (cap reached). Its P1 #1 (existence does not prove the parcel belongs to this return) is DECIDED by
+Santi: the bar is existence at the carrier, the same bar Correos/NACEX/bpost pin on today. R2-1 (c) first-event-after-
+acceptance and (d) recipient country are DROPPED. Still built inside F4 (rev 2 S1).
+
+## R3-1 Verdict `track17` (pure, from one gettrackinfo accepted item correlated by number AND our carrier key)
+- **verified** = number equal (normalised: whitespace removed, upper-case) AND `carrier` = our proven key AND
+  `latest_status.status` present and ≠ `NotFound` AND ≥1 event with a parseable `time_iso`.
+- **unknown** = `NotFound` with sub-status `NotFound_InvalidCode` (refuses at submit; customer corrects).
+- **unreadable** = everything else (incl. -18019909, `NotFound_Other`, any error, missing fields).
+- `register`/`origin` are never evidence. Order numbers, wrong key, made-up numbers → unreadable per fixtures.
+
+## R3-2 One state, F4's [r2 #2]
+No `verify_state`. F4's `tracking_attempts.state` (`submitted`/`verified`/`rejected`) stays the only decision.
+Added columns only for the re-check: `auto_check` boolean (stored at submit: carrier has a proven key AND token
+configured), `auto_until`, `last_check_at`, `last_verdict`, `evidence jsonb`, `verified_by` (`carrier:<x>` |
+`track17` | admin id). Every writer (customer submit, cron, admin confirm, admin reject) is the F4 handler path, by
+`attempt id` with `state='submitted'` CAS, in the F4-4a R3-5 lock order; COMMIT first, then the winner wakes the
+lifecycle (F4's existing hook resume; recovery already covers a crash in between, `lanes.ts:58`).
+
+## R3-3 Parcel uniqueness [r2 #3]
+`tracking_attempts.number_key` = normalised number, stored at submit; partial UNIQUE `(carrier, number_key) WHERE
+state='verified'`. A conflict (another verified attempt holds that parcel) → this attempt stays `submitted`,
+`auto_check=false`, one outbox alert; never aborts the batch (per-row savepoint). A cancelled/superseded shipment's
+attempt keeps its row (history); its uniqueness is released only by an operator reject.
+
+## R3-4 Registration [r2 #4]
+At submit (and by the cron for `auto_check` attempts with no `registered_at`): register one number with our key
+(+ warehouse postcode for GLS). Outcomes stored: accepted or -18019901 → `registered_at`; quota/daily-limit,
+401, -18010019, other code, timeout, malformed → `auto_check=false` + one outbox alert (human queue). Re-trying a
+lost registration is free (-18019901).
+
+## R3-5 Cron `/api/cron/tracking-verify`, every 2 h [r2 #5]
+Two independent steps, each with its own budget (≤ 60 s total, ≤ 2 requests per step, 3 req/s respected):
+(1) **expiry first**: every `auto_check` attempt with `now > auto_until` and `state='submitted'` → `auto_check=false`
+    AND its outbox alert (`self-tracking-unverified:<attempt id>`) in ONE statement (`enqueueOpsAlerts` onlyIf CTE);
+(2) **lookup**: up to 40 due attempts (`last_check_at NULLS FIRST`), one bulk gettrackinfo; per-row savepoint.
+Duplicate cron delivery is harmless (CAS on state). The account's request budget is shared with the agent tool:
+an HTTP 429 ends the step and is retried next run (no handoff needed; expiry still runs).
+Preview / no token: `auto_check=false` at submit, today's alert at once.
+
+## R3-6 Carriers
+UPS (100002) and DHL Parcel ES (100392) enabled; the portal's carrier list gets explicit service options where the
+key is service-specific ("DHL Parcel (Spain)" separate from other DHL, "GLS Spain" separate from other GLS); GLS Spain
+(100189, register with the warehouse postcode) enabled; CTT (16101) enabled ONLY after the pending re-read of
+DD516270548PT returns events. Every other carrier stays human-confirmed.
+
+## R3-7 Tests
+Verdict per fixture; a positive specimen = the UPS and GLS delivered captures (they pass the existence rule);
+order numbers / wrong key / made-up / CTT-empty → unreadable; normalised duplicate → conflict refusal; registration
+failure classes → handoff + alert; expiry with >40 newer attempts still expires; crash after verified commit →
+recovery wakes the lifecycle; real-SQL races cron vs admin confirm vs reject (both winners).
+
+## Open (Santi): quota — one-time 200 (89 left, shared with the agent). Built off until he adds TRACK17_TOKEN.

@@ -83,6 +83,7 @@ async function loadReturnRows(): Promise<DashboardReturn[]> {
       locator: reg?.locator ?? null,
       carrier: reg?.carrier ?? null,
       registrationStatus: reg?.status ?? null,
+      registrationException: reg?.statusException ?? null,
     };
     return sub.lines.map((line) => ({
       order,

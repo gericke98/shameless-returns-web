@@ -24,7 +24,7 @@ export type DashboardSubmissionRow = {
   submissionId: string;
   state: string;
   order: { id: string; orderNumber: string; email: string; shippingName: string };
-  registration: { id: string; status: string | null; locator: string | null; carrier: string | null } | null;
+  registration: { id: string; status: string | null; statusException: string | null; locator: string | null; carrier: string | null } | null;
   lines: DashboardLineRow[];
 };
 
@@ -35,7 +35,7 @@ export async function dashboardReturns(): Promise<DashboardSubmissionRow[]> {
   const rows = rowsOf(
     await readQuery(sql`
       SELECT s.id, s.state, s.order_id, o.order_number, o.email, o.shipping_name,
-             r.id AS registration_id, r.status, r.locator, r.carrier,
+             r.id AS registration_id, r.status, r.status_exception, r.locator, r.carrier,
              json_agg(json_build_object(
                'id', p.id, 'title', p.title, 'variant_title', p.variant_title, 'quantity', sl.quantity,
                'price', p.price, 'action', sl.action, 'refunded', p.refunded,
@@ -58,6 +58,8 @@ export async function dashboardReturns(): Promise<DashboardSubmissionRow[]> {
       ? {
           id: String(r.registration_id),
           status: r.status ? String(r.status) : null,
+          // F3b: the incident refresh stores apart from the ranked status (display only).
+          statusException: r.status_exception ? String(r.status_exception) : null,
           locator: r.locator ? String(r.locator) : null,
           carrier: r.carrier ? String(r.carrier) : null,
         }

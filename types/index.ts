@@ -234,6 +234,8 @@ export type DashboardOrder = {
   carrier: string | null;
   /** The registration's Amphora status, as observed. */
   registrationStatus: string | null;
+  /** F3b: an incident Amphora reported (EXCEPTION*), stored apart from the ranked status; shown beside it. */
+  registrationException?: string | null;
 };
 
 export type DashboardProduct = {

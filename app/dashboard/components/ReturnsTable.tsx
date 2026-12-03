@@ -356,6 +356,12 @@ function OrderGroup({ group, status }: { group: Group; status: TrackingStatus })
             <span className={`text-sm ${PHASE_STYLES[status.phase]}`}>
               {status.label}
             </span>
+            {/* F3b: an incident Amphora reported, stored apart from the status — shown beside it. */}
+            {order.registrationException && (
+              <span className="text-xs font-medium text-red-700 bg-red-50 rounded px-1.5 py-0.5">
+                Incidencia: {order.registrationException}
+              </span>
+            )}
             {products.length > 1 && (
               <span className="text-xs text-gray-500">
                 {products.length} garments · one parcel

@@ -40,6 +40,13 @@ describe("dashboardReturns", () => {
     expect(rb.lines.map((l) => l.id)).toEqual([2, 3]);
   });
 
+  it("F3b: the incident stored apart from the status is read beside it", async () => {
+    const a = await seedSubmission(env.pg, { lines: [line(1)], parcel: { received: "none" } });
+    await q(`UPDATE parcel_registrations SET status_exception = 'EXCEPTION' WHERE id = $1`, [a.registrationId]);
+    const [row] = await (await lib()).dashboardReturns();
+    expect(row.registration).toMatchObject({ status: "PENDING", statusException: "EXCEPTION" });
+  });
+
   it("superseded and abandoned proposals are not listed", async () => {
     const a = await seedSubmission(env.pg, { lines: [line(1)], parcel: { received: "none" } });
     await q(`UPDATE return_submissions SET state = 'superseded' WHERE id = $1`, [a.id]);

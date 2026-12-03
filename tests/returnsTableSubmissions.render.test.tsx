@@ -79,6 +79,19 @@ describe("ReturnsTable settlement actions", () => {
     ]);
   });
 
+  it("F3b: a registration incident is shown beside the status (display only)", async () => {
+    const r = { ...row(1, "A"), order: { ...ORDER, registrationException: "EXCEPTION_WAREHOUSE" } };
+    const { default: ReturnsTable } = await import("@/app/dashboard/components/ReturnsTable");
+    render(<ReturnsTable returns={[r] as any} />);
+    expect(screen.getByText("Incidencia: EXCEPTION_WAREHOUSE")).toBeTruthy();
+  });
+
+  it("F3b: no incident, no incident badge", async () => {
+    const { default: ReturnsTable } = await import("@/app/dashboard/components/ReturnsTable");
+    render(<ReturnsTable returns={[row(1, "A")] as any} />);
+    expect(screen.queryByText(/^Incidencia:/)).toBeNull();
+  });
+
   it("a lone exchange line of a submission keeps its own row button", async () => {
     const { default: ReturnsTable } = await import("@/app/dashboard/components/ReturnsTable");
     render(<ReturnsTable returns={[row(1, "A"), row(2, "B")] as any} />);

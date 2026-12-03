@@ -54,6 +54,10 @@ vi.mock("next/headers", () => ({
 }));
 vi.mock("@/lib/orderAccess", () => ({ hasOrderAccess: async () => true }));
 vi.mock("@/lib/server/submissionScope", () => ({
+  // Every submit here is a new command (R5 replay: tests/submitCommand.test.ts).
+  commandSubmission: async () => null,
+  // Read when the acceptance CAS lost: still awaiting here, so it is not a won race.
+  loadSubmission: async () => ({ submission: { state: "awaiting_payment" }, lines: [] }),
   acceptFreeSubmission: async (sub: { id: string }) => {
     calls.push(`accept:${sub.id}`);
     return accepted;
@@ -118,6 +122,7 @@ async function submit(method?: unknown) {
   const result = await submitReturnHandler(await customerCtx(order.id), {
     payout: "refund",
     method: (method ?? "CORREOS") as any,
+    commandId: crypto.randomUUID(),
   });
   return result;
 }
@@ -183,7 +188,7 @@ describe("the free path records intent and starts the lifecycle", () => {
   it("accepts, then starts the run for the submission and the generation the accept returned", async () => {
     accepted = { generation: 2 };
 
-    expect(await submit("SELF")).toMatchObject({ ok: true, value: { navigate: "/success" } });
+    expect(await submit("SELF")).toMatchObject({ ok: true, value: { navigate: expect.stringMatching(/^\/success\?submission=/) } });
 
     expect(calls).toEqual(["stripe:SELF", "accept:sub-1", `start:${order.id}:sub-1:g2`]);
     expect(alerts).toHaveLength(0);
@@ -192,7 +197,7 @@ describe("the free path records intent and starts the lifecycle", () => {
   it("a run that cannot be started still sends the customer to /success, with no alert (recovery owns it)", async () => {
     startThrows = true;
 
-    expect(await submit(undefined)).toMatchObject({ ok: true, value: { navigate: "/success" } });
+    expect(await submit(undefined)).toMatchObject({ ok: true, value: { navigate: expect.stringMatching(/^\/success\?submission=/) } });
 
     expect(alerts).toHaveLength(0);
   });

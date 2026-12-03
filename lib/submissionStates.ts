@@ -80,6 +80,12 @@ const OWN_BY_RETURN_LINE: States = ["accepted"];
  * against SUBMISSION_STATES).
  */
 const PAST_PAYMENT_FENCE: States = ["processing", "accepted", "failed", "cancelled", "reconciled", "voided"];
+/**
+ * F4-2 R5/Q2: a submit command that reached intent — its replay answers
+ * `/success?submission=<id>`. Every other state but `awaiting_payment` is a
+ * spent command (`command-spent`): the wizard mints a new one.
+ */
+const COMMAND_SUBMITTED: States = ["processing", "accepted", "failed"];
 /** F4-1 T6: intent is recorded and the Shopify return is not — a redelivery (re)starts its run. */
 const AWAITS_LIFECYCLE: States = ["processing"];
 /**
@@ -217,3 +223,5 @@ export const awaitsLifecycle = member(AWAITS_LIFECYCLE);
 export const isCancelled = member(CANCELLED);
 /** R1-8: failed — no operator decision on its effects is taken (resolveEffect.ts). */
 export const isFailedSubmission = member(FAILED);
+/** F4-2 R5/Q2: the command behind this submission reached intent (replay → /success). */
+export const isSubmittedCommand = member(COMMAND_SUBMITTED);

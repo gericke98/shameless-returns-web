@@ -69,7 +69,7 @@ async function twoStaleProposals() {
   for (const order of ["100", "200"]) {
     await seedOrder(q, order);
     const sub = await propose(order, "CORREOS", true);
-    expect(await attachStripeSession(sub, `cs_${order}`)).toBe(true);
+    expect(await attachStripeSession(sub, `cs_${order}`, null)).toEqual({ attached: true });
     ids.push(sub.id);
   }
   await q(`UPDATE return_submissions SET created_at = now() - interval '26 hours'`);

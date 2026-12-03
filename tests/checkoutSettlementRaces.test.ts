@@ -132,7 +132,7 @@ describe.skipIf(!pg16Available)("one holder per line under two connections (Post
     const { attachStripeSession } = await import("@/lib/server/submissionScope");
     const a = await proposeFixture(ORDER, "CORREOS", true);
     const [row] = await q(`SELECT stripe_charge_cents FROM return_submissions WHERE id = $1`, [a.id]);
-    await attachStripeSession(a, "cs_A");
+    await attachStripeSession(a, "cs_A", null);
     const session = {
       id: "cs_A",
       status: "complete",
@@ -152,6 +152,7 @@ describe.skipIf(!pg16Available)("one holder per line under two connections (Post
     const { proposeAgreement } = await import("@/lib/server/checkoutSettlement");
     const { buildAgreement } = await import("@/lib/agreement");
     return proposeAgreement(vid(ORDER), {
+      commandId: crypto.randomUUID(),
       returnMethod: "CORREOS",
       agreement: buildAgreement({
         lines: [{ id: X, action: "DEVOLUCIÓN", quantity: 1, returnedCents: 3000, replacementCents: 0, degraded: false }],

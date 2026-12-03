@@ -99,3 +99,32 @@ describe("portal wizard", () => {
     expect(canSubmit(s, empty)).toBe(false);
   });
 });
+
+// F4-2 R5: the submit command is data of the wizard — one per selection.
+describe("the submit command", () => {
+  const minted = run([{ type: "commandMinted", commandId: "c1" }]);
+
+  it("is minted once: a second mint keeps the first", () => {
+    expect(minted.commandId).toBe("c1");
+    expect(run([{ type: "commandMinted", commandId: "c2" }], minted).commandId).toBe("c1");
+  });
+
+  it.each<[string, WizardEvent]>([
+    ["an item edit", { type: "itemChanged" }],
+    ["an emptied selection", { type: "selectionEmptied" }],
+    ["a saved address (it can reprice)", { type: "addressSaved", ctx: owed }],
+    ["another lane", { type: "methodChanged", method: "SELF" }],
+    ["another payout", { type: "payoutChosen", payout: "credit" }],
+    ["a refused payout", { type: "payoutRefused" }],
+    ["the server saying it is spent", { type: "commandSpent" }],
+  ])("is voided by %s", (_l, event) => {
+    expect(run([event], minted).commandId).toBeNull();
+  });
+
+  it("survives navigation and the same payout chosen again", () => {
+    const chosen = run([{ type: "payoutChosen", payout: "refund" }, { type: "commandMinted", commandId: "c1" }]);
+    expect(
+      run([{ type: "back", ctx: owed }, { type: "next", ctx: owed }, { type: "payoutChosen", payout: "refund" }], chosen).commandId
+    ).toBe("c1");
+  });
+});

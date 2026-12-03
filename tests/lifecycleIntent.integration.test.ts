@@ -75,7 +75,7 @@ vi.mock("@/lib/server/payments", () => ({
     const submission = await propose(orderId, method, checkout.paid);
     if (!checkout.paid) return { ok: true, url: null, submission };
     const { attachStripeSession } = await import("@/lib/server/submissionScope");
-    if (!(await attachStripeSession(submission, checkout.sessionId))) throw new Error("not attached");
+    if (!(await attachStripeSession(submission, checkout.sessionId, null)).attached) throw new Error("not attached");
     return { ok: true, url: `https://checkout.stripe.example/${checkout.sessionId}`, submission };
   },
 }));
@@ -176,7 +176,7 @@ const deliver = () =>
 async function awaitingPayment(lane: Lane) {
   checkout.paid = true;
   await setUp(lane);
-  const res = await submitReturnHandler(ctx(), { payout: "refund", method: lane.method });
+  const res = await submitReturnHandler(ctx(), { payout: "refund", method: lane.method, commandId: crypto.randomUUID() });
   expect(res).toMatchObject({ ok: true, value: { navigate: `https://checkout.stripe.example/${checkout.sessionId}` } });
   const [sub] = await submissions();
   expect(sub.state).toBe("awaiting_payment");
@@ -217,8 +217,8 @@ const ownRuns = async () => (await runs()).filter((r) => !baseline.has(r.runId))
 describe.each(LANES)("free submit — $name", (lane) => {
   it("records intent and starts the lifecycle exactly once", async () => {
     await setUp(lane);
-    const res = await submitReturnHandler(ctx(), { payout: "refund", method: lane.method });
-    expect(res).toEqual({ ok: true, value: { navigate: "/success" } });
+    const res = await submitReturnHandler(ctx(), { payout: "refund", method: lane.method, commandId: crypto.randomUUID() });
+    expect(res).toEqual({ ok: true, value: { navigate: `/success?submission=${(await submissions())[0].id}` } });
 
     const [sub] = await submissions();
     expect(sub.return_method).toBe(lane.method);
@@ -276,8 +276,8 @@ describe("a crash between intent and start", () => {
   it("free submit: intent stands, the customer still gets /success, and recovery starts the run once its grace has passed", async () => {
     await setUp(lane);
     world.crashStarts = 1;
-    const res = await submitReturnHandler(ctx(), { payout: "refund", method: lane.method });
-    expect(res).toEqual({ ok: true, value: { navigate: "/success" } });
+    const res = await submitReturnHandler(ctx(), { payout: "refund", method: lane.method, commandId: crypto.randomUUID() });
+    expect(res).toEqual({ ok: true, value: { navigate: `/success?submission=${(await submissions())[0].id}` } });
 
     const [sub] = await submissions();
     expect(sub.state).toBe("processing");

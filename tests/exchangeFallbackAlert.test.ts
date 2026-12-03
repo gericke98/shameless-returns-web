@@ -105,11 +105,16 @@ vi.mock("@/lib/fulfillmentLines", () => ({
   resolveFulfillmentLineItems: async (lines: Array<{ productsorderId: number }>) =>
     new Map(lines.map((l) => [l.productsorderId, `gid://shopify/FulfillmentLineItem/${l.productsorderId}`])),
 }));
+const proposal = vi.hoisted(() => ({ row: null as Record<string, unknown> | null }));
 vi.mock("@/lib/server/checkoutSettlement", () => ({
-  proposeAgreement: async (orderId: string) => ({ ok: true, submission: { id: "sub-1", orderId } }),
+  proposeAgreement: async (orderId: string, input: any) => {
+    proposal.row = (await import("./support/storedProposal")).storedRowOf("sub-1", orderId, input);
+    return { ok: true, submission: { id: "sub-1", orderId } };
+  },
 }));
 vi.mock("@/lib/server/submissionScope", () => ({
-  attachStripeSession: async () => true,
+  attachStripeSession: async () => ({ attached: true }),
+  loadSubmission: async () => ({ submission: proposal.row, lines: [] }),
 }));
 vi.mock("@/lib/orderAccess", () => ({ hasOrderAccess: async () => true }));
 
@@ -157,7 +162,7 @@ describe("createStripeUrl alerts on a degraded exchange price", () => {
     order.products = [healthyLine()];
     const { createStripeUrl } = await import("@/lib/server/payments");
 
-    await createStripeUrl(vid(order.id), false, "COURIER" as any);
+    await createStripeUrl(vid(order.id), false, "COURIER" as any, crypto.randomUUID());
 
     expect(alerts).toHaveLength(0);
   });
@@ -167,7 +172,7 @@ describe("createStripeUrl alerts on a degraded exchange price", () => {
     order.products = [degradedLine("10.00")];
     const { createStripeUrl } = await import("@/lib/server/payments");
 
-    const result = await createStripeUrl(vid(order.id), false, "COURIER" as any);
+    const result = await createStripeUrl(vid(order.id), false, "COURIER" as any, crypto.randomUUID());
 
     expect(alerts).toHaveLength(1);
     expect(alerts[0]?.subject).toBe("EXCHANGE PRICED ON A FALLBACK — charging");
@@ -192,7 +197,7 @@ describe("createStripeUrl alerts on a degraded exchange price", () => {
     order.products = [degradedLine("80.00")]; // 80.00 return vs 69.00 exchange
     const { createStripeUrl } = await import("@/lib/server/payments");
 
-    const result = await createStripeUrl(vid(order.id), false, "COURIER" as any);
+    const result = await createStripeUrl(vid(order.id), false, "COURIER" as any, crypto.randomUUID());
 
     expect(result).toEqual({ ok: true, url: null, submission: vsub(order.id, "sub-1") });
     expect(alerts).toHaveLength(1);
@@ -214,7 +219,7 @@ describe("createStripeUrl alerts on a degraded exchange price", () => {
     order.products = [degradedLine("68.80")];
     const { createStripeUrl } = await import("@/lib/server/payments");
 
-    const result = await createStripeUrl(vid(order.id), false, "COURIER" as any);
+    const result = await createStripeUrl(vid(order.id), false, "COURIER" as any, crypto.randomUUID());
 
     expect(result).toEqual({ ok: true, url: null, submission: vsub(order.id, "sub-1") });
     expect(alerts).toHaveLength(1);

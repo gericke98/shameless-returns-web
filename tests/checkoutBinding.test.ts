@@ -1,9 +1,6 @@
-import { readFileSync } from "node:fs";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { vid, vsub } from "./support/verified";
-import { PGlite } from "@electric-sql/pglite";
-import { drizzle } from "drizzle-orm/pglite";
-import * as schema from "@/db/schema";
+import { settlementDatabase } from "./support/settlementDb";
 
 // Checkout saves the agreement, then binds the Stripe session to it. These run
 // the REAL createStripeUrl → proposal → db/submissions chain against the REAL
@@ -16,13 +13,17 @@ vi.mock("react", async (importOriginal) => {
   return { ...actual, cache: (fn: unknown) => fn };
 });
 
-const pg = new PGlite();
-const db = drizzle(pg, { schema });
-vi.mock("@/db/drizzle", async () => {
-  const { pgliteTransactions } = await import("./support/settlementDb");
-  const { transact, readQuery } = pgliteTransactions(pg);
-  return (await import("./support/drizzleMock")).drizzleModule({ default: db, transact, readQuery });
-});
+const env = settlementDatabase();
+const pg = env.pg;
+vi.mock("@/db/drizzle", async () =>
+  (await import("./support/drizzleMock")).drizzleModule({
+    get default() {
+      return env.db;
+    },
+    transact: (s: any[]) => env.transact(s),
+    readQuery: (s: any) => env.readQuery(s),
+  } as any)
+);
 
 const order = {
   id: "13221047697734",
@@ -43,6 +44,7 @@ const basket = {
 };
 
 const sessions: any[] = [];
+const byKey = new Map<string, { args: any; session: { id: string; url: string } }>();
 const expired: string[] = [];
 const stripeHook: { duringCreate: () => Promise<void> } = { duringCreate: async () => {} };
 const shopify = { shipped: true };
@@ -52,7 +54,10 @@ vi.mock("@/db/fees", () => ({
   getFeeTable: async () => ({ "*": [{ maxGrams: 2147483647, returnFeeCents: 500, exchangeFeeCents: 850 }] }),
 }));
 vi.mock("@/lib/loadBasket", () => ({ loadBasket: async () => ({ order, catalogue: [], basket }) }));
-vi.mock("@/db/queries", () => ({ getOrderTotal: async () => ({ id: order.id, fulfillments: [] }) }));
+vi.mock("@/db/queries", () => ({
+  getOrderTotal: async () => ({ id: order.id, fulfillments: [] }),
+  getOrderById: async () => order,
+}));
 vi.mock("@/lib/fulfillmentLines", () => ({
   resolveFulfillmentLineItems: async (lines: Array<{ productsorderId: number }>) =>
     new Map(
@@ -65,10 +70,21 @@ vi.mock("@/lib/stripe", () => ({
   stripeClient: () => ({
     checkout: {
       sessions: {
-        create: async (args: any) => {
+        // Stripe's idempotency (24 h): the same key with the same parameters
+        // returns the session the first request created; different
+        // parameters under a used key are refused.
+        create: async (args: any, options?: { idempotencyKey?: string }) => {
+          const key = options?.idempotencyKey;
+          const earlier = key ? byKey.get(key) : undefined;
+          if (earlier) {
+            if (JSON.stringify(earlier.args) !== JSON.stringify(args)) throw new Error("idempotency_error");
+            return earlier.session;
+          }
           const n = sessions.push(args);
+          const session = { id: `cs_${n}`, url: `https://stripe.test/${n}` };
+          if (key) byKey.set(key, { args, session });
           await stripeHook.duringCreate();
-          return { id: `cs_${n}`, url: `https://stripe.test/${n}` };
+          return session;
         },
         expire: async (id: string) => {
           expired.push(id);
@@ -81,21 +97,15 @@ vi.mock("@/lib/stripe", () => ({
 
 async function checkout() {
   const { createStripeUrl } = await import("@/lib/server/payments");
-  return createStripeUrl(vid(order.id), false, "CORREOS" as any);
+  return createStripeUrl(vid(order.id), false, "CORREOS" as any, crypto.randomUUID());
 }
 
-beforeAll(async () => {
-  await pg.exec(readFileSync("drizzle/0006_return_submissions.sql", "utf8"));
-  await pg.exec(readFileSync("drizzle/0007_settlement_operations.sql", "utf8"));
-  // 0017 (F4): the lines carry their submission's state (the one-holder index).
-  await pg.exec(`CREATE TABLE return_labels (id serial PRIMARY KEY, order_id text NOT NULL)`);
-  await pg.exec(`CREATE TABLE productsorder (id serial PRIMARY KEY, order_id text, line_item text)`);
-  await pg.exec(readFileSync("drizzle/0017_return_lifecycle.sql", "utf8"));
-});
+beforeAll(() => env.ready);
 
 beforeEach(async () => {
-  await pg.exec("DELETE FROM submission_lines; DELETE FROM return_submissions");
+  await env.reset();
   sessions.length = 0;
+  byKey.clear();
   expired.length = 0;
   stripeHook.duringCreate = async () => {};
   shopify.shipped = true;
@@ -153,5 +163,60 @@ describe("createStripeUrl binds the session to the agreement it saved", () => {
 
     expect(sessions).toHaveLength(0);
     expect((await pg.query<any>("SELECT count(*)::int AS n FROM return_submissions")).rows[0].n).toBe(0);
+  });
+});
+
+describe("F4-2 R5/Q2: one Checkout session per submission, built from what was stored", () => {
+  const submission = async () => (await pg.query<any>("SELECT * FROM return_submissions")).rows[0];
+
+  it("creates with idempotencyKey checkout:<id>, the stored expiry and /success?submission=<id>; stores the URL", async () => {
+    const result = await checkout();
+    const row = await submission();
+    expect(result).toMatchObject({ ok: true, url: "https://stripe.test/1" });
+    expect([...byKey.keys()]).toEqual([`checkout:${row.id}`]);
+    const expires = new Date(row.stripe_session_expires_at).getTime();
+    expect(expires - new Date(row.created_at).getTime()).toBe(23 * 3600_000);
+    expect(sessions[0].expires_at).toBe(Math.floor(expires / 1000));
+    expect(sessions[0].success_url).toBe(`https://returns.test/success?submission=${row.id}`);
+    expect(row).toMatchObject({ stripe_session_id: "cs_1", stripe_session_url: "https://stripe.test/1" });
+  });
+
+  it("a create that died before it attached is resumed under the same key: the same session, attached once", async () => {
+    stripeHook.duringCreate = async () => {
+      throw new Error("process died after Stripe answered");
+    };
+    await expect(checkout()).rejects.toThrow(/process died/);
+    stripeHook.duringCreate = async () => {};
+    const row = await submission();
+    expect(row.stripe_session_id).toBeNull();
+
+    const { checkoutFor } = await import("@/lib/server/payments");
+    expect(await checkoutFor(vid(order.id), vsub(order.id, row.id))).toMatchObject({ ok: true, url: "https://stripe.test/1" });
+    // ...and again: the attached session is the one Stripe returns (idempotent attach).
+    expect(await checkoutFor(vid(order.id), vsub(order.id, row.id))).toMatchObject({ ok: true, url: "https://stripe.test/1" });
+    expect(sessions).toHaveLength(1);
+    expect(expired).toEqual([]);
+    expect(await submission()).toMatchObject({ stripe_session_id: "cs_1" });
+  });
+
+  it("another session already attached: only the session THIS call received is expired, never the attached one", async () => {
+    stripeHook.duringCreate = async () => {
+      // A session we do not know of got attached while this one was created.
+      await pg.query(`UPDATE return_submissions SET stripe_session_id = 'cs_other', stripe_session_url = 'u'`);
+    };
+    expect(await checkout()).toEqual({ ok: false, reason: "submission-in-progress" });
+    expect(expired).toEqual(["cs_1"]);
+    expect(await submission()).toMatchObject({ stripe_session_id: "cs_other", state: "awaiting_payment" });
+  });
+
+  it("the attached session comes back for a submission no longer awaiting: nothing is expired", async () => {
+    await checkout();
+    const row = await submission();
+    await pg.query(`UPDATE return_submissions SET state = 'abandoned' WHERE id = $1`, [row.id]);
+    const { checkoutFor } = await import("@/lib/server/payments");
+    expect(await checkoutFor(vid(order.id), vsub(order.id, row.id))).toEqual({ ok: false, reason: "submission-in-progress" });
+    // Stripe returned the session already attached (same key): it is never expired by this call.
+    expect(sessions).toHaveLength(1);
+    expect(expired).toEqual([]);
   });
 });

@@ -37,6 +37,7 @@ export async function propose(orderId: string, method: LaneMethod, paid = false)
     ? [{ id: rows[0], action: "CAMBIO", quantity: 1, returnedCents: 3000, replacementCents: 6000, degraded: false }]
     : rows.map((id) => ({ id, action: "DEVOLUCIÓN" as const, quantity: 1, returnedCents: 4000, replacementCents: 0, degraded: false }));
   const result = await proposeSubmission(vid(orderId), {
+    commandId: crypto.randomUUID(),
     returnMethod: method,
     agreement: buildAgreement({
       lines,

@@ -146,7 +146,7 @@ describe("a submit refused before anything is booked", () => {
     const { submitReturn } = await import("@/actions/return");
 
     await expect(
-      submitReturn({ expectedOrderId: "13577291399494", payout: null, method: "CORREOS" })
+      submitReturn({ expectedOrderId: "13577291399494", payout: null, method: "CORREOS", commandId: crypto.randomUUID() })
     ).resolves.toEqual({ ok: false, reason: "payout-required" });
 
     expect(queued).toHaveLength(1);
@@ -165,7 +165,7 @@ describe("a submit refused before anything is booked", () => {
     const { submitReturn } = await import("@/actions/return");
 
     await expect(
-      submitReturn({ expectedOrderId: "13577291399494", payout: "refund", method: "CORREOS" })
+      submitReturn({ expectedOrderId: "13577291399494", payout: "refund", method: "CORREOS", commandId: crypto.randomUUID() })
     ).resolves.toEqual({ ok: false, reason: "failed" });
     expect(queued).toHaveLength(1);
     expect(queued[0].subject).toContain("submitReturn");

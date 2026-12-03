@@ -5,7 +5,7 @@
 // the current step, the terms and the actions it needs, instead of position,
 // credito and method being threaded through four layers of props (which is
 // how five different components each came to move the step on their own).
-import { createContext, useCallback, useContext, useMemo, useReducer, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useState } from "react";
 import type { Tender } from "@/lib/agreement";
 import { valueBasket } from "@/lib/basket";
 import {
@@ -32,6 +32,8 @@ export type PortalWizard = {
   readonly terms: SelectionTerms;
   readonly canContinue: boolean;
   readonly canSubmit: boolean;
+  /** F4-2 R5: the submit command for this selection (null until the summary step mints it). */
+  readonly commandId: string | null;
   next(): void;
   back(): void;
   itemChanged(): void;
@@ -39,22 +41,42 @@ export type PortalWizard = {
   choosePayout(payout: Tender): void;
   chooseMethod(method: ReturnMethod): void;
   payoutRefused(): void;
+  /** The server answered `command-spent` / `command-reused`: a new command is minted. */
+  commandSpent(): void;
+  /** The submit was answered with a page to go to: this tab's command is done. */
+  commandAnswered(): void;
+};
+
+/** R5: per order, per tab — a reload keeps the command, so a submit that got no answer is sent again as itself. */
+const commandKey = (orderId: string) => `return-command:${orderId}`;
+const storedCommand = (orderId: string): string | null => {
+  try {
+    return typeof window === "undefined" ? null : window.sessionStorage.getItem(commandKey(orderId));
+  } catch {
+    return null;
+  }
 };
 
 const WizardCtx = createContext<PortalWizard | null>(null);
 
 export function PortalWizardProvider({
+  orderId,
   items,
   allProducts,
   children,
 }: {
+  orderId: string;
   items: OrderItem[];
   allProducts: Product[];
   children: React.ReactNode;
 }) {
   // "CORREOS" is what the submit sent before self-booking existed; the server
-  // re-derives the real lane and honours only an explicit "SELF".
-  const [state, dispatch] = useReducer(wizardReducer, "CORREOS", initialWizard);
+  // re-derives the real lane and honours only an explicit "SELF". The command
+  // this tab stored for the order, if any, is restored (R5).
+  const [state, dispatch] = useReducer(wizardReducer, "CORREOS" as ReturnMethod, (method) => ({
+    ...initialWizard(method),
+    commandId: storedCommand(orderId),
+  }));
   const legs = useFeeLegs();
 
   const basket = useMemo(() => valueBasket(items, allProducts), [items, allProducts]);
@@ -91,16 +113,42 @@ export function PortalWizardProvider({
     []
   );
   const payoutRefused = useCallback(() => dispatch({ type: "payoutRefused" }), []);
+  const commandSpent = useCallback(() => dispatch({ type: "commandSpent" }), []);
+  const commandAnswered = useCallback(() => {
+    try {
+      window.sessionStorage.removeItem(commandKey(orderId));
+    } catch {
+      // Storage unavailable: nothing was kept.
+    }
+  }, [orderId]);
+
+  const step = currentStep(state, ctx);
+  // R5: the summary step mints the command for this selection; the tab keeps
+  // it (sessionStorage) until the terms change or the server answers.
+  useEffect(() => {
+    if (step === "summary" && state.commandId === null) {
+      dispatch({ type: "commandMinted", commandId: crypto.randomUUID() });
+    }
+  }, [step, state.commandId]);
+  useEffect(() => {
+    try {
+      if (state.commandId) window.sessionStorage.setItem(commandKey(orderId), state.commandId);
+      else window.sessionStorage.removeItem(commandKey(orderId));
+    } catch {
+      // Storage unavailable (private mode): the command lives as long as this page.
+    }
+  }, [orderId, state.commandId]);
 
   const value = useMemo<PortalWizard>(
     () => ({
-      step: currentStep(state, ctx),
+      step,
       payout: state.payout,
       method: state.method,
       basket,
       terms,
       canContinue: canContinue(state, ctx),
       canSubmit: canSubmit(state, ctx),
+      commandId: state.commandId,
       next,
       back,
       itemChanged,
@@ -108,8 +156,10 @@ export function PortalWizardProvider({
       choosePayout,
       chooseMethod,
       payoutRefused,
+      commandSpent,
+      commandAnswered,
     }),
-    [state, ctx, basket, terms, next, back, itemChanged, addressSaved, choosePayout, chooseMethod, payoutRefused]
+    [state, step, ctx, basket, terms, next, back, itemChanged, addressSaved, choosePayout, chooseMethod, payoutRefused, commandSpent, commandAnswered]
   );
 
   return <WizardCtx.Provider value={value}>{children}</WizardCtx.Provider>;

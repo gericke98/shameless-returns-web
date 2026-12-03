@@ -105,14 +105,14 @@ const proposalInput = {
     },
   ],
 };
-const B = () => proposeAgreement(vid(ORDER), proposalInput);
+const B = () => proposeAgreement(vid(ORDER), { ...proposalInput, commandId: crypto.randomUUID() });
 
 /** Proposal A for X, with its checkout session `S` attached (as createStripeUrl would). */
 async function awaitingWithSession(status: "open" | "complete" | "expired", sessionId = "cs_A") {
   const a = await proposeFixture(ORDER, "CORREOS", true);
   const [row] = await q(`SELECT stripe_charge_cents FROM return_submissions WHERE id = $1`, [a.id]);
   stripe.sessions.set(sessionId, { id: sessionId, status, amount_total: row.stripe_charge_cents, payment_intent: `pi_${sessionId}` });
-  expect(await attachStripeSession(a, sessionId)).toBe(true);
+  expect(await attachStripeSession(a, sessionId, null)).toEqual({ attached: true });
   return a;
 }
 const stateOf = async (id: string) => (await q(`SELECT state FROM return_submissions WHERE id = $1`, [id]))[0]?.state;
@@ -162,7 +162,7 @@ describe("one holder per line (drizzle/0017)", () => {
     // Abandonment by evidence: B's session expired at Stripe.
     const bSub = (b as any).submission;
     stripe.sessions.set("cs_B", { id: "cs_B", status: "expired", amount_total: 0, payment_intent: null });
-    await attachStripeSession(bSub, "cs_B");
+    await attachStripeSession(bSub, "cs_B", null);
     expect(await settleCheckoutSession(vid(ORDER), bSub, "cs_B")).toEqual({ kind: "released" });
     expect(await stateOf(bSub.id)).toBe("abandoned");
     expect(await holdersOfX()).toEqual([]);
@@ -171,6 +171,7 @@ describe("one holder per line (drizzle/0017)", () => {
     const { acceptFreeSubmission } = await import("@/lib/server/submissionScope");
     const c = await proposeAgreement(vid(ORDER), {
       ...proposalInput,
+      commandId: crypto.randomUUID(),
       agreement: buildAgreement({
         lines: [{ id: X, action: "DEVOLUCIÓN", quantity: 1, returnedCents: 3000, replacementCents: 0, degraded: false }],
         returnLegCents: 500,

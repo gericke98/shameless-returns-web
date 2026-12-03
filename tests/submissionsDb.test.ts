@@ -66,6 +66,7 @@ async function propose(orderId: string, lines = [line(rowId(orderId, 1), "DEVOLU
   const { proposeSubmission, awaitingProposalOf } = await repo();
   const prior = await awaitingProposalOf(vid(orderId));
   const result = await proposeSubmission(vid(orderId), {
+    commandId: crypto.randomUUID(),
     returnMethod: "CORREOS",
     agreement: agreementFor(lines),
     lines: lines.map((l) => meta(l.id, l.action === "CAMBIO" ? "gid://shopify/ProductVariant/9" : null)),
@@ -149,7 +150,7 @@ describe("db/submissions against Postgres", () => {
   it("accepts a paid submission once, only for its own session and amount", async () => {
     const { attachStripeSession, acceptPaidSubmission } = await repo();
     const id = await propose("o1", [line(1, "CAMBIO", 4000, 6000)]); // owes 25.00
-    expect(await attachStripeSession(id, "cs_1")).toBe(true);
+    expect(await attachStripeSession(id, "cs_1", null)).toEqual({ attached: true });
     const evidence = { sessionId: "cs_1", amountTotal: 2500, currency: "eur", paymentStatus: "paid", paymentIntent: "pi_1" };
 
     expect(await acceptPaidSubmission(id, { ...evidence, amountTotal: 2400 })).toMatchObject({ kind: "mismatch" });
@@ -165,7 +166,7 @@ describe("db/submissions against Postgres", () => {
   it("does not accept a payment for a superseded submission", async () => {
     const { attachStripeSession, acceptPaidSubmission } = await repo();
     const old = await propose("o1", [line(1, "CAMBIO", 4000, 6000)]);
-    await attachStripeSession(old, "cs_old");
+    await attachStripeSession(old, "cs_old", null);
     await propose("o1", [line(1, "CAMBIO", 4000, 6000)]);
 
     const outcome = await acceptPaidSubmission(old, {
@@ -240,9 +241,10 @@ describe("db/submissions against Postgres", () => {
     // A double click: two requests, same order, same instant.
     const { proposeSubmission } = await repo();
     const lines = [line(1, "DEVOLUCIÓN", 5000)];
-    const input = { returnMethod: "CORREOS", agreement: agreementFor(lines), lines: [meta(1)], supersede: null };
+    // Two commands (two tabs): the one-awaiting index, not the command index, decides.
+    const input = () => ({ returnMethod: "CORREOS", agreement: agreementFor(lines), lines: [meta(1)], supersede: null, commandId: crypto.randomUUID() });
 
-    const results = await Promise.all([proposeSubmission(vid("o1"), input), proposeSubmission(vid("o1"), input)]);
+    const results = await Promise.all([proposeSubmission(vid("o1"), input()), proposeSubmission(vid("o1"), input())]);
 
     const awaiting = (await pg.query<any>(
       "SELECT id FROM return_submissions WHERE order_id='o1' AND state='awaiting_payment'"
@@ -312,7 +314,7 @@ describe("db/submissions against Postgres", () => {
     const sub = await propose("o1");
     const forged = vsub("o2", sub.id);
 
-    expect(await attachStripeSession(forged, "cs_x")).toBe(false);
+    expect(await attachStripeSession(forged, "cs_x", null)).toMatchObject({ attached: false });
     expect(await acceptFreeSubmission(forged)).toBeNull();
     expect(await stateOf(sub)).toBe("awaiting_payment");
     expect((await pg.query("SELECT 1 FROM return_shipments")).rows).toHaveLength(0);

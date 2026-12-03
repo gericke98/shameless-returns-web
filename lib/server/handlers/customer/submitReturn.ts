@@ -17,7 +17,11 @@ import type { CustomerContext } from "@/lib/server/actions";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import { createStripeUrl } from "@/lib/server/payments";
-import { acceptFreeSubmission } from "@/lib/server/submissionScope";
+import { acceptFreeSubmission, commandSubmission, loadSubmission } from "@/lib/server/submissionScope";
+import { checkoutFor } from "@/lib/server/payments";
+import { tenderFromIsCredit } from "@/lib/selectionTerms";
+import { isAwaitingPayment, isSubmittedCommand } from "@/lib/submissionStates";
+import type { VerifiedSubmission } from "@/lib/server/identity";
 import { persistOrderLocale } from "@/lib/server/returnSubmission";
 import { startLifecycle } from "@/lib/lifecycle/run";
 import { describeErrorWithStack } from "@/lib/describeError";
@@ -28,9 +32,20 @@ export const submitReturnInput = z.strictObject({
   payout: z.enum(["refund", "credit"]).nullable(),
   /** A claim: the server resolves the real lane (`decideMethod`). */
   method: z.enum(["CORREOS", "AMPHORA", "SELF"]),
+  /**
+   * F4-2 R5: the wizard's submit command, minted once per selection on the
+   * summary step. A repeat with the same id answers from what the first one
+   * stored — never a second intent, never a second checkout.
+   */
+  commandId: z.string().uuid(),
 });
 
-export type SubmitReturnRefusal = ProposalRefusal;
+export type SubmitReturnRefusal =
+  | ProposalRefusal
+  /** R5: this command id was used for different terms. */
+  | "command-reused"
+  /** Q2: this command's submission was cancelled, abandoned or superseded: the wizard mints a new one. */
+  | "command-spent";
 
 /**
  * What the customer's claimed method actually resolves to, and the return-leg
@@ -96,12 +111,75 @@ async function alertSubmitRefused(id: VerifiedOrderId, isCredit: boolean | null,
   }
 }
 
+/** Where the customer goes once intent is recorded: that submission's page (§2, a UUID). */
+const successOf = (submissionId: string) => `/success?submission=${encodeURIComponent(submissionId)}`;
+
+/**
+ * Accept a proposal that needs no payment, then start its lifecycle run. The
+ * customer is sent to /success either way: once intent is recorded, lifecycle
+ * recovery (B7) starts a run that did not start here.
+ */
+async function acceptFree(id: VerifiedOrderId, submission: VerifiedSubmission) {
+  const accepted = await acceptFreeSubmission(submission);
+  if (!accepted) {
+    // The acceptance is a CAS: a concurrent repeat of the same command (R5)
+    // won it. Its submission's state is the answer.
+    const now = await loadSubmission(submission);
+    if (now && isSubmittedCommand(now.submission.state)) return ok({ navigate: successOf(submission.id) });
+    throw new Error(`submission ${submission.id} could not be accepted (no longer awaiting)`);
+  }
+  try {
+    await startLifecycle(id, submission.id, accepted.generation);
+  } catch (error) {
+    console.error(`submitReturn: lifecycle not started for submission ${submission.id} (recovery owns it):`, describeErrorWithStack(error));
+  }
+  return ok({ navigate: successOf(submission.id) });
+}
+
+/**
+ * R5 / Q2: answer a command that already has its submission, from the phase
+ * that submission persisted — never by doing the work a second time:
+ *   - different terms under the same id → `command-reused`;
+ *   - awaiting payment → its stored Checkout URL; with no session yet (the
+ *     first create died before it attached), the creation resumes from the
+ *     stored agreement under the same idempotency key; a free proposal whose
+ *     acceptance never ran is accepted now;
+ *   - intent recorded (processing, accepted, failed) → its /success page;
+ *   - anything else (cancelled, abandoned, superseded) → `command-spent`.
+ */
+async function replayCommand(
+  id: VerifiedOrderId,
+  stored: NonNullable<Awaited<ReturnType<typeof commandSubmission>>>,
+  request: { isCredit: boolean | null; method: ReturnMethod }
+): Promise<HandlerResult<{ navigate: string }, SubmitReturnRefusal>> {
+  // The terms the command carried: the lane the server resolves for the
+  // claim, and — only when money comes back — the payout (otherwise the
+  // tender moves nothing and is not the customer's choice, lib/selectionTerms).
+  const sameTender = stored.netCents <= 0 || stored.tender === tenderFromIsCredit(request.isCredit);
+  const sameLane = stored.returnMethod === (await decideMethod(id, request.method));
+  if (!sameTender || !sameLane) return refuse("command-reused");
+
+  if (isSubmittedCommand(stored.state)) return ok({ navigate: successOf(stored.submission.id) });
+  if (!isAwaitingPayment(stored.state)) return refuse("command-spent");
+  if (stored.stripeSessionUrl) return ok({ navigate: stored.stripeSessionUrl });
+  if (stored.stripeChargeCents === 0) return acceptFree(id, stored.submission);
+  const checkout = await checkoutFor(id, stored.submission);
+  if (!checkout.ok) return refuse(checkout.reason);
+  if (!checkout.url) throw new Error(`checkout for submission ${stored.submission.id} returned no URL`);
+  return ok({ navigate: checkout.url });
+}
+
 export async function submitReturnHandler(
   ctx: CustomerContext,
   input: Omit<z.infer<typeof submitReturnInput>, "expectedOrderId">
 ): Promise<HandlerResult<{ navigate: string }, SubmitReturnRefusal>> {
   const id = ctx.orderId;
   const isCredit = input.payout === null ? null : input.payout === "credit";
+
+  // R5: the FIRST step, before any selection check or checkout settlement —
+  // a repeated command is answered from what it stored.
+  const replayed = await commandSubmission(id, input.commandId);
+  if (replayed) return replayCommand(id, replayed, { isCredit, method: input.method });
 
   // Before the payment branch, so it covers BOTH outcomes: the free path
   // continues below, and the paid path goes to Stripe and comes back through
@@ -116,8 +194,14 @@ export async function submitReturnHandler(
   // Whether the customer owes anything is decided server-side, inside
   // createStripeUrl, which also saves the agreement as a submission. A null
   // URL means nothing to pay; the submission is then accepted right here.
-  const checkout = await createStripeUrl(id, isCredit, method);
+  const checkout = await createStripeUrl(id, isCredit, method, input.commandId);
   if (!checkout.ok) {
+    // A concurrent duplicate of THIS command won the insert (UNIQUE
+    // (order_id, command_id)): answer as its replay, from what it stored.
+    if (checkout.reason === "submission-in-progress") {
+      const winner = await commandSubmission(id, input.commandId);
+      if (winner) return replayCommand(id, winner, { isCredit, method: input.method });
+    }
     await alertSubmitRefused(id, isCredit, checkout.reason);
     if (checkout.reason === "payout-required") {
       // The server's basket is the truth, and this tab's may be stale (another
@@ -131,18 +215,6 @@ export async function submitReturnHandler(
   if (checkout.url) return ok({ navigate: checkout.url });
 
   // Nothing to pay: record intent (processing + its shipment + the lane's
-  // planned effects, one statement), then start the lifecycle run that does the
-  // work. The customer is sent to /success either way: once intent is
-  // recorded, lifecycle recovery (B7) starts a run that did not start here.
-  const submission = checkout.submission;
-  const accepted = await acceptFreeSubmission(submission);
-  if (!accepted) {
-    throw new Error(`submission ${submission.id} could not be accepted (no longer awaiting)`);
-  }
-  try {
-    await startLifecycle(id, submission.id, accepted.generation);
-  } catch (error) {
-    console.error(`submitReturn: lifecycle not started for submission ${submission.id} (recovery owns it):`, describeErrorWithStack(error));
-  }
-  return ok({ navigate: "/success" });
+  // planned effects, one statement), then start the lifecycle run.
+  return acceptFree(id, checkout.submission);
 }

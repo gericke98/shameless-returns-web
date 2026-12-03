@@ -6,7 +6,8 @@ import { dictionaries, readLocale } from "@/lib/i18n";
 import type { ReturnMethod } from "@/lib/returnMethods";
 import { proposeCurrentSelection, type ProposalRefusal } from "@/lib/submissionProposal";
 import type { VerifiedOrderId, VerifiedSubmission } from "./identity";
-import { attachStripeSession } from "./submissionScope";
+import { getOrderById } from "@/db/queries";
+import { attachStripeSession, loadSubmission } from "./submissionScope";
 import { describeError } from "@/lib/describeError";
 import { appEnv } from "./serviceEnv";
 
@@ -38,13 +39,14 @@ export type CheckoutOutcome =
 export const createStripeUrl = async (
   id: VerifiedOrderId,
   isCredit: boolean | null,
-  method: ReturnMethod
+  method: ReturnMethod,
+  commandId: string
 ): Promise<CheckoutOutcome> => {
   // The agreement — what the customer is shown, what Stripe takes and what is
   // later owed — saved BEFORE any session exists, so the webhook confirms what
   // was paid for rather than whatever the rows say by then. Built by the same
   // function the portal total reads (lib/agreement.ts).
-  const proposed = await proposeCurrentSelection(id, isCredit, method);
+  const proposed = await proposeCurrentSelection(id, isCredit, method, commandId);
   if (!proposed.ok) return proposed;
   const { submission, agreement } = proposed.proposal;
   const { order, basket } = proposed.proposal.loaded;
@@ -88,6 +90,30 @@ export const createStripeUrl = async (
   // makes a one-cent exchange shortfall possible). The agreement records
   // which, as `waived_cents`.
   if (agreement.stripeChargeCents === 0) return { ok: true, url: null, submission };
+  return checkoutFor(id, submission);
+};
+
+/**
+ * Create the submission's Checkout session and attach it (F4-2 R5/Q2). Every
+ * parameter comes from the STORED agreement — its amounts, its lane, its
+ * tender and the expiry frozen at proposal — and the create carries
+ * `idempotencyKey = checkout:<submission id>`: a repeat (a replayed command
+ * resuming a proposal whose first create died before it attached) sends the
+ * identical request and Stripe returns the same session. The attach is a CAS
+ * (no session yet, or this one); when another session is attached, only the
+ * session THIS call received is expired — never the attached one.
+ *
+ * The customer's email and the line labels' language are read from the order
+ * (not frozen): if either changed between two creates, Stripe refuses the
+ * repeat (an idempotency error) — no second session is ever made.
+ */
+export async function checkoutFor(id: VerifiedOrderId, submission: VerifiedSubmission): Promise<CheckoutOutcome> {
+  const stored = await loadSubmission(submission);
+  if (!stored) throw new Error(`checkout: submission ${submission.id} is gone`);
+  const agreed = stored.submission;
+  if (!agreed.stripeSessionExpiresAt) throw new Error(`checkout: submission ${submission.id} has no stored session expiry`);
+  const order = await getOrderById(id);
+  if (!order) throw new Error(`checkout: order ${id} is gone`);
 
   // Itemise the checkout the same way the on-site summary itemises it, so the
   // customer is not asked to approve a single "fee" that silently bundles a
@@ -104,18 +130,18 @@ export const createStripeUrl = async (
   };
 
   const lines = checkoutLines(
-    basket,
+    { netAmount: (agreed.returnedValueCents - agreed.replacementValueCents) / 100 },
     {
-      returnLegCents: method === "SELF" ? 0 : agreement.returnLegCents,
-      outboundLegCents: agreement.outboundLegCents,
+      returnLegCents: agreed.returnMethod === "SELF" ? 0 : agreed.returnLegCents,
+      outboundLegCents: agreed.outboundLegCents,
     },
-    agreement.stripeChargeCents
+    agreed.stripeChargeCents
   );
   const stripeLines = lines.length
     ? lines.map((line) => ({ name: LINE_LABEL[line.kind], amountCents: line.amountCents }))
-    : [{ name: "Returns & Exchanges Fee", amountCents: agreement.stripeChargeCents }];
+    : [{ name: "Returns & Exchanges Fee", amountCents: agreed.stripeChargeCents }];
 
-  const isCreditMeta = isCredit ? "true" : "false";
+  const isCreditMeta = agreed.tender === "credit" ? "true" : "false";
   const returnUrl = absoluteUrl("/");
   const stripeSession = await stripeClient().checkout.sessions.create({
     mode: "payment",
@@ -140,10 +166,13 @@ export const createStripeUrl = async (
       isCredit: isCreditMeta,
       submission_id: submission.id,
     },
-    success_url: returnUrl + "/success",
+    expires_at: Math.floor(agreed.stripeSessionExpiresAt.getTime() / 1000),
+    // §2: the submission id only (a UUID, no personal data); the page binds it to the session's order.
+    success_url: absoluteUrl(`/success?submission=${submission.id}`),
     cancel_url: returnUrl,
-  });
-  if (!(await attachStripeSession(submission, stripeSession.id))) {
+  }, { idempotencyKey: `checkout:${submission.id}` });
+  const attach = await attachStripeSession(submission, stripeSession.id, stripeSession.url);
+  if (!attach.attached && attach.attachedSession !== stripeSession.id) {
     // Superseded between the insert and now: a newer checkout owns the order.
     // This session's URL is never handed out, and it is expired so it can
     // never be paid (F4-1 T9.2): a proposal without a session never had a
@@ -161,5 +190,6 @@ export const createStripeUrl = async (
     }
     return { ok: false, reason: "submission-in-progress" };
   }
+  if (!attach.attached) return { ok: false, reason: "submission-in-progress" };
   return { ok: true, url: stripeSession.url, submission };
-};
+}

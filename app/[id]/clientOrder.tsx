@@ -12,7 +12,7 @@ import { PortalWizardProvider, usePortalWizard } from "./wizardContext";
 export const ClientOrder = (props: ClientOrderProps) => (
   // The wizard (lib/portalWizard) lives here: the lowest common ancestor of
   // the windows that move through it and the buttons below them.
-  <PortalWizardProvider items={props.items} allProducts={props.allProducts}>
+  <PortalWizardProvider orderId={props.id} items={props.items} allProducts={props.allProducts}>
     <ClientOrderShell {...props} />
   </PortalWizardProvider>
 );
@@ -76,7 +76,10 @@ const ClientOrderShell = ({
                 isCredit={wizard.payout === null ? null : wizard.payout === "credit"}
                 method={wizard.method}
                 disabled={!wizard.canSubmit}
+                commandId={wizard.commandId}
                 onPayoutRefused={wizard.payoutRefused}
+                onCommandSpent={wizard.commandSpent}
+                onAnswered={wizard.commandAnswered}
               />
             ) : wizard.step === "address" ? null : (
               // The address step submits its own form (SecondWindowForm).

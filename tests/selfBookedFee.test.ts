@@ -62,12 +62,18 @@ vi.mock("@/lib/fulfillmentLines", () => ({
 }));
 vi.mock("@/db/queries", () => ({
   getOrderTotal: async () => ({ id: order.id, fulfillments: [] }),
+  getOrderById: async () => order,
 }));
+const proposal = vi.hoisted(() => ({ row: null as Record<string, unknown> | null }));
 vi.mock("@/lib/server/checkoutSettlement", () => ({
-  proposeAgreement: async (orderId: string) => ({ ok: true, submission: { id: "sub-1", orderId } }),
+  proposeAgreement: async (orderId: string, input: any) => {
+    proposal.row = (await import("./support/storedProposal")).storedRowOf("sub-1", orderId, input);
+    return { ok: true, submission: { id: "sub-1", orderId } };
+  },
 }));
 vi.mock("@/lib/server/submissionScope", () => ({
-  attachStripeSession: async () => true,
+  attachStripeSession: async () => ({ attached: true }),
+  loadSubmission: async () => ({ submission: proposal.row, lines: [] }),
 }));
 vi.mock("@/lib/orderAccess", () => ({ hasOrderAccess: async () => true }));
 vi.mock("@/db/fees", () => ({
@@ -91,7 +97,7 @@ vi.mock("@/lib/stripe", () => ({
 
 async function priceIt(method: "AMPHORA" | "SELF") {
   const { createStripeUrl } = await import("@/lib/server/payments");
-  return createStripeUrl(vid(order.id), false, method);
+  return createStripeUrl(vid(order.id), false, method, crypto.randomUUID());
 }
 
 /** What Stripe was actually asked to charge, in cents. */

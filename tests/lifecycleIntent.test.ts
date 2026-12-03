@@ -45,6 +45,7 @@ async function propose(orderId: string, method: LaneMethod, paid = false): Promi
   const row = Number(orderId) * 10 + 1;
   const lines = paid ? [line(row, "CAMBIO", 4000, 6000)] : [line(row, "DEVOLUCIÓN", 5000)];
   const result = await proposeSubmission(vid(orderId), {
+    commandId: crypto.randomUUID(),
     returnMethod: method,
     agreement: buildAgreement({
       lines,
@@ -90,7 +91,7 @@ const PAID = { sessionId: "cs_1", amountTotal: 2500, currency: "eur", paymentSta
 async function paidSubmission(orderId: string, method: LaneMethod = "AMPHORA") {
   const { attachStripeSession } = await scope();
   const sub = await propose(orderId, method, true);
-  expect(await attachStripeSession(sub, "cs_1")).toBe(true);
+  expect(await attachStripeSession(sub, "cs_1", null)).toEqual({ attached: true });
   return sub;
 }
 

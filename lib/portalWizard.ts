@@ -19,6 +19,12 @@ export type WizardState = {
   /** Null until chosen on the payout step; voided by anything that reprices. */
   readonly payout: Tender | null;
   readonly method: ReturnMethod;
+  /**
+   * F4-2 R5: the submit command for THIS selection — minted on the summary
+   * step (`commandMinted`), voided by anything that changes the terms, and by
+   * the server saying it is spent. Null until minted.
+   */
+  readonly commandId: string | null;
 };
 
 /** What the wizard needs to know about the selection right now. */
@@ -46,10 +52,14 @@ export type WizardEvent =
   | { type: "methodChanged"; method: ReturnMethod }
   | { type: "payoutChosen"; payout: Tender }
   /** The server refused the submit because a payout is required (safety net). */
-  | { type: "payoutRefused" };
+  | { type: "payoutRefused" }
+  /** R5: the summary step minted (or restored) the command for this selection; ignored once one is set. */
+  | { type: "commandMinted"; commandId: string }
+  /** Q2: the server answered `command-spent` (or `command-reused`): the next submit needs a new command. */
+  | { type: "commandSpent" };
 
 export function initialWizard(method: ReturnMethod): WizardState {
-  return { step: "items", payout: null, method };
+  return { step: "items", payout: null, method, commandId: null };
 }
 
 /**
@@ -118,6 +128,8 @@ function repriced(state: WizardState): WizardState {
   return {
     ...state,
     payout: null,
+    // A changed selection is a different command (R5).
+    commandId: null,
     // Voiding the choice on the summary sends the customer to where it is
     // made (#312973). If nothing comes back any more, `currentStep` skips the
     // payout step and they stay on the summary.
@@ -137,7 +149,7 @@ export function wizardReducer(state: WizardState, event: WizardEvent): WizardSta
     case "itemChanged":
       return repriced(state);
     case "selectionEmptied":
-      return { ...state, step: "items", payout: null };
+      return { ...state, step: "items", payout: null, commandId: null };
     case "addressSaved": {
       // Idempotent by construction: a second save (double-tap, retried POST)
       // lands on the same step as the first, whatever order they resolve in.
@@ -149,8 +161,13 @@ export function wizardReducer(state: WizardState, event: WizardEvent): WizardSta
       if (event.method === state.method) return state;
       return { ...repriced(state), method: event.method };
     case "payoutChosen":
-      return { ...state, payout: event.payout };
+      if (event.payout === state.payout) return state;
+      return { ...state, payout: event.payout, commandId: null };
     case "payoutRefused":
-      return { ...state, payout: null, step: "payout" };
+      return { ...state, payout: null, step: "payout", commandId: null };
+    case "commandMinted":
+      return state.commandId === null ? { ...state, commandId: event.commandId } : state;
+    case "commandSpent":
+      return { ...state, commandId: null };
   }
 }

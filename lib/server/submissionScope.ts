@@ -104,6 +104,8 @@ export async function proposeSubmission(
     agreement: Agreement;
     lines: readonly SubmissionLineInput[];
     supersede: { id: string; stripeSessionId: string | null } | null;
+    /** F4-2 R5: the portal's submit command; UNIQUE (order_id, command_id) (drizzle/0017). */
+    commandId: string;
   }
 ): Promise<{ ok: true; submission: VerifiedSubmission } | { ok: false; conflict: true }> {
   const a = input.agreement;
@@ -127,11 +129,16 @@ export async function proposeSubmission(
           INSERT INTO return_submissions (
             order_id, tender, return_method, return_leg_cents, outbound_leg_cents,
             charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
-            stripe_charge_cents, waived_cents, owed_cents, residual_cents)
+            stripe_charge_cents, waived_cents, owed_cents, residual_cents, command_id,
+            stripe_session_expires_at)
           VALUES (${orderId}, ${a.tender}, ${input.returnMethod}, ${a.returnLegCents},
                   ${a.outboundLegCents}, ${a.chargedFeeCents}, ${a.returnedValueCents},
                   ${a.replacementValueCents}, ${a.netCents}, ${a.stripeChargeCents},
-                  ${a.waivedCents}, ${a.owedCents}, ${a.residualCents})
+                  ${a.waivedCents}, ${a.owedCents}, ${a.residualCents}, ${input.commandId},
+                  -- Q2: the expiry every creation of its Checkout session asks
+                  -- for (created + 23 h), frozen here so a repeated create
+                  -- sends identical parameters under its idempotency key.
+                  CASE WHEN ${a.stripeChargeCents}::int > 0 THEN now() + interval '23 hours' END)
           RETURNING id, state
         ),
         ${insertLines(lines)}
@@ -227,15 +234,59 @@ export async function loadSubmission(sub: VerifiedSubmission) {
   return { submission, lines };
 }
 
-/** Bind the Stripe session to the submission. False if it is no longer awaiting. */
-export async function attachStripeSession(sub: VerifiedSubmission, sessionId: string): Promise<boolean> {
-  const result = await writeDb(sub).execute(sql`
-    UPDATE return_submissions SET stripe_session_id = ${sessionId}
-     WHERE id = ${sub.id} AND order_id = ${sub.orderId}
-       AND ${awaitingPayment(sql`return_submissions`)} AND stripe_session_id IS NULL
-    RETURNING id
-  `);
-  return rowsOf(result).length === 1;
+/**
+ * The submission a submit command created, with what its replay answers from
+ * (F4-2 R5/Q2). Null when the command is new for this order.
+ */
+export async function commandSubmission(orderId: VerifiedOrderId, commandId: string) {
+  const [row] = rowsOf(
+    await readQuery(sql`
+      SELECT id, state, tender, return_method, net_cents, stripe_charge_cents, stripe_session_id, stripe_session_url
+        FROM return_submissions WHERE order_id = ${orderId} AND command_id = ${commandId}`)
+  );
+  if (!row) return null;
+  return {
+    submission: boundSubmission(orderId, String(row.id)),
+    state: String(row.state),
+    tender: String(row.tender),
+    returnMethod: String(row.return_method),
+    netCents: Number(row.net_cents),
+    stripeChargeCents: Number(row.stripe_charge_cents),
+    stripeSessionId: row.stripe_session_id ? String(row.stripe_session_id) : null,
+    stripeSessionUrl: row.stripe_session_url ? String(row.stripe_session_url) : null,
+  };
+}
+
+export type AttachOutcome =
+  | { attached: true }
+  /** Not attached: the session now attached (null: none) and whether the submission still awaits payment. */
+  | { attached: false; attachedSession: string | null; awaiting: boolean };
+
+/**
+ * Bind the Checkout session (and its URL) to the submission — Q2 attach CAS:
+ * it holds when no session is attached yet, or when THIS session already is
+ * (a repeated create under the same idempotency key returns the same session).
+ * Otherwise nothing is written and the caller learns what is attached.
+ */
+export async function attachStripeSession(sub: VerifiedSubmission, sessionId: string, url: string | null): Promise<AttachOutcome> {
+  const results = await writeDb(sub).transact([
+    sql`
+      UPDATE return_submissions SET stripe_session_id = ${sessionId}, stripe_session_url = ${url}
+       WHERE id = ${sub.id} AND order_id = ${sub.orderId}
+         AND ${awaitingPayment(sql`return_submissions`)}
+         AND (stripe_session_id IS NULL OR stripe_session_id = ${sessionId})
+      RETURNING id`,
+    sql`
+      SELECT stripe_session_id, ${awaitingPayment(sql`return_submissions`)} AS awaiting
+        FROM return_submissions WHERE id = ${sub.id} AND order_id = ${sub.orderId}`,
+  ]);
+  if (rowsOf(results[0]).length === 1) return { attached: true };
+  const [now] = rowsOf(results[1]);
+  return {
+    attached: false,
+    attachedSession: now?.stripe_session_id ? String(now.stripe_session_id) : null,
+    awaiting: now?.awaiting === true || now?.awaiting === "t",
+  };
 }
 
 /**

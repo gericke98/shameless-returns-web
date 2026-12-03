@@ -256,7 +256,7 @@ export async function settleCheckoutSession(
  */
 export async function proposeAgreement(
   orderId: VerifiedOrderId,
-  input: { returnMethod: string; agreement: Agreement; lines: readonly SubmissionLineInput[] }
+  input: { returnMethod: string; agreement: Agreement; lines: readonly SubmissionLineInput[]; commandId: string }
 ): Promise<{ ok: true; submission: VerifiedSubmission } | { ok: false; reason: "submission-in-progress" }> {
   const prior = await awaitingProposalOf(orderId);
   if (prior?.stripeSessionId) {

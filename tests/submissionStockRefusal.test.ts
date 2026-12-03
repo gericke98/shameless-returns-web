@@ -60,14 +60,14 @@ describe("submit refuses a replacement Amphora cannot cover", () => {
   it("covered → proposed", async () => {
     basketLines.value = [exchange(1)];
     stock.available[V] = 1;
-    expect(await proposeCurrentSelection(vid("o1"), null, "CORREOS")).toMatchObject({ ok: true });
+    expect(await proposeCurrentSelection(vid("o1"), null, "CORREOS", crypto.randomUUID())).toMatchObject({ ok: true });
     expect(proposeSubmission).toHaveBeenCalledOnce();
   });
 
   it("two lines × 1 against 1 → replacement-unavailable, nothing proposed", async () => {
     basketLines.value = [exchange(1), exchange(2)];
     stock.available[V] = 1;
-    expect(await proposeCurrentSelection(vid("o1"), null, "CORREOS")).toEqual({ ok: false, reason: "replacement-unavailable" });
+    expect(await proposeCurrentSelection(vid("o1"), null, "CORREOS", crypto.randomUUID())).toEqual({ ok: false, reason: "replacement-unavailable" });
     expect(proposeSubmission).not.toHaveBeenCalled();
   });
 
@@ -75,20 +75,20 @@ describe("submit refuses a replacement Amphora cannot cover", () => {
     basketLines.value = [exchange(1)];
     stock.available[V] = 1;
     openDemand.value = [{ submissionId: "s0", acceptedAt: new Date(), variantGid: V, quantity: 1 }];
-    expect(await proposeCurrentSelection(vid("o1"), null, "CORREOS")).toEqual({ ok: false, reason: "replacement-unavailable" });
+    expect(await proposeCurrentSelection(vid("o1"), null, "CORREOS", crypto.randomUUID())).toEqual({ ok: false, reason: "replacement-unavailable" });
     expect(proposeSubmission).not.toHaveBeenCalled();
   });
 
   it("Amphora unreadable → stock-unreadable, nothing proposed", async () => {
     basketLines.value = [exchange(1)];
     stock.reason = "amphora-transport:timeout";
-    expect(await proposeCurrentSelection(vid("o1"), null, "CORREOS")).toEqual({ ok: false, reason: "stock-unreadable" });
+    expect(await proposeCurrentSelection(vid("o1"), null, "CORREOS", crypto.randomUUID())).toEqual({ ok: false, reason: "stock-unreadable" });
     expect(proposeSubmission).not.toHaveBeenCalled();
   });
 
   it("a pure return never reads Amphora", async () => {
     basketLines.value = [refund(1)];
-    expect(await proposeCurrentSelection(vid("o1"), false, "CORREOS")).toMatchObject({ ok: true });
+    expect(await proposeCurrentSelection(vid("o1"), false, "CORREOS", crypto.randomUUID())).toMatchObject({ ok: true });
     expect(stock.reads).toBe(0);
   });
 });

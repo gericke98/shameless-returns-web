@@ -108,7 +108,8 @@ async function currentAgreement(orderId: VerifiedOrderId, isCredit: boolean | nu
 export async function proposeCurrentSelection(
   orderId: VerifiedOrderId,
   isCredit: boolean | null,
-  method: ReturnMethod
+  method: ReturnMethod,
+  commandId: string
 ): Promise<{ ok: true; proposal: Proposal } | { ok: false; reason: ProposalRefusal }> {
   const current = await currentAgreement(orderId, isCredit, method);
   if (!current.ok) return current;
@@ -130,6 +131,7 @@ export async function proposeCurrentSelection(
     returnMethod: method,
     agreement: current.agreement,
     lines: current.lines,
+    commandId,
   });
   if (!proposed.ok) return { ok: false, reason: "submission-in-progress" };
   return {

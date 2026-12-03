@@ -53,7 +53,7 @@ const B = "13217168851271";
 
 /** A valid input for each customer action, for order `id`. */
 const customer = async (id: string) => [
-  ["submitReturn", (await import("@/actions/return")).submitReturn, { expectedOrderId: id, payout: "refund", method: "CORREOS" }],
+  ["submitReturn", (await import("@/actions/return")).submitReturn, { expectedOrderId: id, payout: "refund", method: "CORREOS", commandId: "11111111-1111-4111-8111-111111111111" }],
   ["setLineSelection", (await import("@/actions/lines")).setLineSelection, { expectedOrderId: id, rowId: 1, action: "DEVOLUCIÓN", reason: "TOO_BIG", notes: "" }],
   ["clearLineSelection", (await import("@/actions/lines")).clearLineSelection, { expectedOrderId: id, rowId: 1 }],
   ["saveAddress", (await import("@/actions/address")).saveAddress, { expectedOrderId: id, name: "a", address1: "b", zip: "c", city: "d", delivery: null, deliveryBlockOffered: false }],

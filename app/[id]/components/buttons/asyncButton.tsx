@@ -12,7 +12,10 @@ export const AsyncButton = ({
   isCredit,
   method,
   disabled,
+  commandId,
   onPayoutRefused,
+  onCommandSpent,
+  onAnswered,
 }: {
   text: string;
   id: string;
@@ -31,8 +34,18 @@ export const AsyncButton = ({
    * customer from reaching it.
    */
   disabled: boolean;
+  /**
+   * F4-2 R5: the submit command for this selection. A repeat with the same id
+   * (a second tap, a retry after no answer) is answered from what the first
+   * stored. Null until the summary step minted it.
+   */
+  commandId: string | null;
   /** The server refused for a missing payout: send the customer to choose one. */
   onPayoutRefused: () => void;
+  /** The server said this command is spent or was used for other terms: mint a new one. */
+  onCommandSpent: () => void;
+  /** The server answered with a page: this command is done. */
+  onAnswered: () => void;
 }) => {
   const t = useT();
   const [isPending, startTransition] = useTransition();
@@ -44,7 +57,7 @@ export const AsyncButton = ({
       className={cn(
         // Matches ContinueButton — see nextButton.tsx for why the border stays.
         "bg-white text-black border border-black py-4 rounded-full hover:bg-gray-100 focus:bg-gray-100 transition-colors flex items-center justify-center w-full font-bold",
-        (isPending || disabled) && "opacity-60 cursor-not-allowed"
+        (isPending || disabled || !commandId) && "opacity-60 cursor-not-allowed"
       )}
       type="submit"
       // This submit takes ~8 seconds: a Shopify return, then an Amphora
@@ -55,16 +68,17 @@ export const AsyncButton = ({
       //
       // `isPending` stays true through the navigation that ends a successful
       // submit, so the button does not flicker back to clickable mid-flight.
-      disabled={isPending || disabled}
+      disabled={isPending || disabled || !commandId}
       aria-busy={isPending}
       onClick={() => {
-        if (isPending || disabled) return;
+        if (isPending || disabled || !commandId) return;
         setMessage(null);
         startTransition(async () => {
           const outcome = await callAction(submitReturn, {
             expectedOrderId: id,
             payout: isCredit === null ? null : isCredit ? "credit" : "refund",
             method,
+            commandId,
           });
           // No answer: whether the submit happened is unknown, so the crash
           // screen (unchanged until F4 resolves unknown outcomes).
@@ -73,6 +87,7 @@ export const AsyncButton = ({
           if (result.ok) {
             // Stripe Checkout or /success. A full navigation, so `isPending`
             // has no flicker back to clickable before the page leaves.
+            onAnswered();
             window.location.assign(result.value.navigate);
             await new Promise(() => {});
             return;
@@ -83,6 +98,10 @@ export const AsyncButton = ({
           if (result.reason === "submission-in-progress") return setMessage(t.action.submissionInProgress);
           if (result.reason === "replacement-unavailable") return setMessage(t.action.replacementUnavailable);
           if (result.reason === "stock-unreadable") return setMessage(t.action.stockUnreadable);
+          if (result.reason === "command-spent" || result.reason === "command-reused") {
+            onCommandSpent();
+            return setMessage(t.action.failed);
+          }
           setMessage(t.action[sharedRefusalKey(result.reason) ?? "failed"]);
         });
       }}

@@ -16,6 +16,7 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 const returnFunction = vi.fn();
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: () => {}, refresh: () => {} }) }));
 vi.mock("@/actions/return", () => ({
   submitReturn: (...args: unknown[]) => returnFunction(...args),
@@ -217,7 +218,7 @@ describe("the portal wizard", () => {
     expect(heading(en.last.title)).not.toBeNull();
     expect(heading(en.last.refundTitle)).not.toBeNull();
     await user.click(submitButton()!);
-    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: "refund", method: "CORREOS" });
+    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: "refund", method: "CORREOS", commandId: expect.stringMatching(UUID) });
   });
 
   // The second route: €4 back before a €5 fee. With our courier nothing comes
@@ -249,7 +250,7 @@ describe("the portal wizard", () => {
     expect(heading(en.last.refundTitle)).toBeNull();
     expect(heading(en.last.creditTitle)).toBeNull();
     await user.click(submitButton()!);
-    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: null, method: "CORREOS" });
+    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: null, method: "CORREOS", commandId: expect.stringMatching(UUID) });
   });
 
   it("self-booking is threaded to submit, and the total drops the return leg", async () => {
@@ -266,7 +267,7 @@ describe("the portal wizard", () => {
     expect(screen.queryByText("€45.00")).toBeNull();
     expect(screen.queryByText("-€5.00")).toBeNull();
     await user.click(submitButton()!);
-    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: "refund", method: "SELF" });
+    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: "refund", method: "SELF", commandId: expect.stringMatching(UUID) });
   });
 
   it("a server refusal for a missing payout returns to the payout step, not the crash screen", async () => {
@@ -336,5 +337,31 @@ describe("the portal wizard", () => {
     expect(continueButton()).toBeTruthy();
     expect(submitButton()).toBeNull();
   });
-});
 
+  // F4-2 R5: a second tap re-sends the SAME command; a spent one is replaced.
+  it("a repeated submit sends the same command; after command-spent the next submit sends a new one", async () => {
+    const user = userEvent.setup();
+    returnFunction.mockResolvedValueOnce({ ok: false, reason: "submission-in-progress" });
+    returnFunction.mockResolvedValueOnce({ ok: false, reason: "command-spent" });
+    returnFunction.mockResolvedValueOnce({ ok: false, reason: "submission-in-progress" });
+    renderPortal("4.00");
+    await toAddress(user);
+    await user.click(continueButton());
+    await waitFor(() => expect(heading(en.last.title)).not.toBeNull());
+
+    await user.click(submitButton()!);
+    await waitFor(() => expect(returnFunction).toHaveBeenCalledTimes(1));
+    await user.click(submitButton()!);
+    await waitFor(() => expect(returnFunction).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe(en.action.failed));
+    await waitFor(() => expect(submitButton()!.hasAttribute("disabled")).toBe(false));
+    await user.click(submitButton()!);
+    await waitFor(() => expect(returnFunction).toHaveBeenCalledTimes(3));
+
+    const sent = returnFunction.mock.calls.map((c) => (c[0] as { commandId: string }).commandId);
+    expect(sent[0]).toMatch(UUID);
+    expect(sent[1]).toBe(sent[0]);
+    expect(sent[2]).toMatch(UUID);
+    expect(sent[2]).not.toBe(sent[0]);
+  });
+});

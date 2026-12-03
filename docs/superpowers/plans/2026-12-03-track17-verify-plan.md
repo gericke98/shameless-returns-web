@@ -1,0 +1,176 @@
+# Verify self-booked tracking via 17track — plan rev 1, 2026-12-03
+
+Base: `main` @ `688bda8` (live). Tier: **HEAVY** — the verdict decides a WRITE-ONCE pin at Amphora (`carrier_number`,
+`amphora-pins-carrier-number`), and a wrong "verified" cannot be undone. So: this plan → Codex plan review (≤2) →
+build → one Codex code review.
+Inputs read: `docs/superpowers/plans/2026-11-24-verify-tracking-before-pin.md`, `lib/trackingVerification.ts`,
+`lib/carrierLookup.ts`, `lib/carriers.ts`, `handlers/customer/submitTracking.ts`, `handlers/admin/selfTrackingReview.ts`,
+`lib/pinSelfTracking.ts`, `tests/trackingVerification.test.ts`, `vercel.json`, `shameless-agent/tools/track.py`, the
+17track API doc (https://api.17track.net/en/doc — documents **v2.4**; v2.2 is kept online but no longer documented).
+
+Foundations (verbatim, Santi 17 Oct 2026): *1. Fix the root cause. Never a heuristic, tie-breaker, special case, flag,
+retry, regex over words, "until phase N" stopgap, or workaround for an existing weakness. If the root fix is bigger
+than the ask, say so and do the root fix (or stop and ask) — never ship the patch silently. 2. Before designing
+anything, read the official skills and docs for what already exists, and reuse it instead of rebuilding.*
+Primitives: 17track's official tracking API (register / gettrackinfo / getquota) and its official carrier list
+(`res.17track.net/asset/carrier/info/apicarrier.all.json`, field `key`); the existing verdict contract; Vercel cron;
+the ops-alert outbox; the existing admin-confirm claim. No scraping.
+
+## 1. Weakness
+Only Correos, NACEX and bpost can be asked. Every other carrier waits for a human click before the pin, and
+17track normally has no events for a few hours after registration, so even a 17track check at submit is mostly
+"unreadable". Root fix: a fourth verifier over 17track, plus an automatic re-check of pending numbers for a bounded
+window, before a human is asked.
+
+## 2. Verifier `track17` (pure verdict + network half, same split as today)
+- `lib/carriers.ts`: a carrier gets `verify: "track17"` and `track17Key: <int>` ONLY when its key is (a) taken from the
+  official carrier list and (b) proven against the live API with a real parcel of that carrier (fixture captured,
+  §6). Planned set: CTT, DHL, UPS (100002, verified 1 Sep), FedEx, Royal Mail, An Post, SEUR, MRW — each only once
+  proven. GLS stays without `verify` (17track does not support GLS Spain: both keys rejected, auto-detect has no
+  events). OTHER never.
+- We ALWAYS register with our key (never auto-detect), and `track17Verdict(register, info, number, key)`:
+  - **verified** = an accepted item whose `number` equals ours (normalised as `same()`), whose `carrier` equals our
+    key, whose `origin` is 1 or 2 (system-confirmed or our code confirmed — 3 is a guess), with
+    `latest_status.status ≠ NotFound` and ≥1 event in `track_info.tracking.providers[].events`;
+  - **unknown** = register rejected with -18010012 (invalid format), or `NotFound` with sub-status
+    `NotFound_InvalidCode`;
+  - **unreadable** = everything else: `NotFound_Other`, no events yet, `-18019901` without info, other error codes,
+    HTTP errors, 401/429/503, quota exhausted, any shape we do not recognise.
+- Register then gettrackinfo, one number, in `lib/carrierLookup.ts`, `TIMEOUT_MS` each; never throws.
+  `-18019901` (already registered) is not an error: we go on to gettrackinfo. Only register costs quota (one per
+  number); gettrackinfo is free, so re-checks cost nothing.
+- Env: `TRACK17_TOKEN` (Production only, entered by Santi; Preview keeps no key per F2a → verifier returns
+  `unreadable` and logs `[carrier-lookup] 17track not configured`, exactly like Correos today).
+
+## 3. Submit: unchanged contract
+`submitTracking` already treats verified → claim + pin, unknown → refuse (customer corrects), unreadable → claim
+pending. Only change: for a `track17` carrier, the ops alert at submit is NOT sent (the re-check owns the number,
+§4); for every other carrier it stays.
+
+## 4. Re-check of pending numbers — cron `/api/cron/tracking-verify`, every 2 h (`0 */2 * * *`)
+- Population: SELF orders with a `locator`, `tracking_verified_at IS NULL`, carrier with `verify`, and
+  `tracking_submitted_at` within the window (**72 h**: 17track refreshes a parcel every 6–12 h, so 72 h gives 6–12
+  refreshes; 48 h gives 4–8). Bounded batch (40 per run, oldest `tracking_verify_checked_at` first).
+- Per row: verdict (§2) for the stored `locator` with the carrier's key.
+  - verified → the SAME claim as admin confirm (`pendingSubmission(id, tracking_submission_id)` UPDATE …
+    `tracking_verified_by='track17'`), then `pinSelfTracking`. The admin-confirm claim is extracted into one shared
+    function so the cron and the dashboard cannot diverge; whoever wins the CAS pins, the other gets `not-pending`.
+  - unknown or unreadable → stamp `tracking_verify_checked_at` (+ `tracking_verify_last_verdict`) and leave it.
+    A re-check NEVER rejects: the customer has already posted the parcel; rejecting (and emailing them) stays a human
+    act.
+- Window expiry → one durable ops alert per submission (outbox key `self-tracking-unverified:<submission id>`,
+  same text as today's submit alert plus the last verdict). That is when it is a dashboard item.
+- Dashboard "Tracking to confirm": rows still inside the window show "checking automatically until <time>"; Confirm
+  /Reject stay available (a human may act early; the CAS makes it safe).
+- Migration `0018_tracking_verify_checks.sql` (additive): `orders.tracking_verify_checked_at timestamptz`,
+  `orders.tracking_verify_last_verdict text`. Additive → normal deploy order (DDL before deploy, verified with
+  `information_schema`).
+
+## 5. Quota and limits
+3 req/s, 40 numbers per request. One registration per submitted number. Before arming: `getquota` on the account
+(read by Santi or the agent session that holds the token). If `quota_remain` cannot cover the expected volume
+(non-ES SELF returns per month), Santi buys a plan; at runtime a quota error is `unreadable` plus one durable alert
+per day (`track17-quota:<date>`), so numbers fall back to the human queue, never to a pin.
+
+## 6. Tests (pinned to captured real responses, like `tests/trackingVerification.test.ts`)
+Fixtures captured once from the live API (by the session holding the token — the portal never copies it):
+Vanessa's CTT `DD516270548PT` (register + gettrackinfo, with CTT's key), a made-up CTT-format number, the order
+number `313127` (and `311595`) under CTT, a real UPS and DHL parcel, a GLS Spain number (to pin "not enabled"), and a
+register with a WRONG key (to pin that a carrier mismatch is not verified). Verdict tests per fixture; cron tests:
+verified → claim + pin once; admin wins first → cron `not-pending`, no second pin; unknown/unreadable → stamp only;
+expiry → one alert; Preview without token → unreadable. Each wiring test revert-proved.
+
+## 7. Same-deploy / records
+- F4 (`feat/f4-1-lifecycle`, `feat/f4-4a-registrations`) replaces `orders` tracking columns with `tracking_attempts`
+  and the pin with the lifecycle's `amphora_approve`; F4-2 must carry the re-check onto attempts (recorded in the
+  F4 plan's reader/writer list). The pure verdict and lookup move unchanged.
+- Inherited weakness, not fixed here (fixed in F4-1 F7): main's `pinSelfTracking` derives the Amphora id as
+  `SHP <shopify id>`; a SELF return whose ticket is `RET <n>` (#313313 shape) fails the pin with an alert, never
+  silently.
+
+## 8. Calls
+- **T1** polling (free gettrackinfo, our cron) over 17track's webhook: the webhook is account-wide (the shameless-agent
+  shares the account and tracks outbound parcels), its signature wording could not be verified from the doc, and it
+  adds a public endpoint; polling costs no quota.
+- **T2** window 72 h, every 2 h; re-check never rejects.
+- **T3** only carriers with a proven key; auto-detect never used (wrong carrier tracks silently).
+- **T4** v2.4 endpoints (the documented version).
+
+---
+
+# REV 2 — Codex r1 (REVISE, 7) + Santi 2026-12-03 + live fixtures. SUPERSEDES rev 1 where it differs.
+
+**Santi:** (S1) build it INSIDE F4, not on main: evidence is stored per `tracking_attempts` row and the pin is F4's
+durable `amphora_approve` effect with the STORED Amphora return id — this closes r1 #3 and #4 by reuse, not by a
+main-side patch. Until the F4 cutover, non-Correos/NACEX/bpost numbers keep the human Confirm. (S2) an automatic pin
+needs existence AND evidence the parcel is a return travelling to the warehouse after this return was accepted;
+anything less goes to the human queue with 17track's evidence shown.
+
+**Fixtures (v2.4, captured 3 Dec by the shameless-agent session, `scratchpad/t17-fixtures/`)** change the rules:
+- `register` accepts anything (made-up S10 number → origin 1; order numbers `313127`/`311595` → origin 2), so
+  register and `origin` are NEVER evidence (r1 #2 dissolves: origin is dropped from the rule).
+- gettrackinfo: order numbers and a real number under a wrong key → `NotFound` / `NotFound_Other`, 0 events;
+  a made-up CTT number and the REAL CTT `DD516270548PT` (key 16101) both → rejected `-18019909` "no tracking
+  information at this time" → both must be `unreadable`. CTT coverage unproven until a later re-read returns events.
+- Destination fields are sparse: `recipient_address.postal_code` null in every capture; country present for UPS
+  (GB) and DHL (IT), absent for GLS (city only in `street`). So the warehouse postcode cannot be required.
+- GLS Spain (key 100189) works but `register` REQUIRES `destination_postal_code` (else -18010019).
+- Quota: a ONE-TIME 200 per account, 89 left; 1 per NEW number; re-register (-18019901), changecarrier and
+  gettrackinfo are free. Shared with the shameless-agent tool.
+
+## R2-1 Evidence rule (S2) [r1 #1]
+`verified` (auto-pin) requires ALL, read from ONE gettrackinfo accepted item correlated by `number` AND our `carrier`
+key (both requests carry the key):
+(a) `number` equals the attempt's number (normalised) and `carrier` equals the carrier's proven key;
+(b) `latest_status.status` present and not `NotFound`, and ≥1 event with a parseable `time_iso`;
+(c) the EARLIEST event is after the submission's `accepted_at` (the parcel's journey began after this return was
+    agreed — an old delivered parcel fails);
+(d) `recipient_address.country` is present and equals the warehouse country (`ES`, from the Amphora return
+    address config, not a literal) — a structured field, never a city/street text match.
+Any condition unmet or absent → `unreadable` (human queue). `unknown` only for `NotFound_InvalidCode`. A
+number already pinned for another live attempt is refused by a partial UNIQUE on `tracking_attempts(carrier,
+locator)` among verified attempts (two returns cannot pin one parcel).
+This proves "a new parcel, at that carrier, to Spain, after this return"; it does not prove the customer's identity
+— the residual risk is a customer submitting someone else's fresh parcel to Spain, which the warehouse count
+(receipt pool) still catches before any money moves.
+
+## R2-2 Stored evidence and ownership (attempt-scoped) [r1 #2, #5, #7]
+`tracking_attempts` gains `verification` (`carrier`|`track17`|`human`), `verify_state` (`auto_pending` |
+`human_pending` | `verified` | `rejected`), `track17_registered_at`, `last_check_at`, `last_verdict`, `last_evidence
+jsonb` (the correlated accepted item), `auto_until` (= submitted_at + 72 h), `checks`. Every write is by
+`attempt id` AND its current `verify_state` (an old lookup can never stamp a newer attempt). Ownership is stored:
+`auto_pending` only when the carrier has a proven key AND `TRACK17_TOKEN` is configured at submit; otherwise
+`human_pending` at once with today's alert (Preview, missing token, unproven carrier).
+
+## R2-3 Re-check (F4 recovery cron's sibling, `/api/cron/tracking-verify`, every 2 h) [r1 #5, #6, #7]
+- Due set: `verify_state='auto_pending'`, ordered `last_check_at NULLS FIRST, submitted_at`, limit 40.
+- ONE gettrackinfo request for the whole batch (40 numbers, each with its key), ≤1 req per run, 10 s timeout; no
+  register in the loop (registration happens once, at submit, and is recorded in `track17_registered_at`; a
+  re-registration returning -18019901 is free and also recorded).
+- verified → in one transaction: `verify_state='verified'`, evidence frozen, and the lifecycle's SELF tracking hook is
+  resumed exactly as an admin confirm does today in F4 (the run's start hook; F4-1 T7) → durable `amphora_approve`
+  with the attempt id in its frozen request (F4-4a R3-5 guard).
+- `now > auto_until` → `human_pending` + one outbox alert keyed `self-tracking-unverified:<attempt id>`; the same
+  sweep catches attempts whose deadline passed while the cron was down (missed runs).
+- Never rejects.
+- Quota guard: before a register, `getquota` is NOT called per number; a register answered with a quota/daily-limit
+  error → attempt `human_pending` + one outbox alert per day `track17-quota:<date>`.
+
+## R2-4 Carriers enabled (proven keys only, frozen in `lib/carriers.ts`)
+UPS 100002, DHL Parcel ES 100392, GLS Spain 100189 (register with the warehouse postcode as
+`destination_postal_code`), CTT 16101 ONLY after a re-read of `DD516270548PT` returns events (else CTT stays
+human). Others stay human until a real parcel proves a key. Each key's service scope is the one proven (DHL Parcel
+ES, not DHL Express).
+
+## R2-5 Tests
+Every fixture above as a verdict test: order numbers, wrong key, made-up and real-but-empty CTT → `unreadable`;
+UPS (recipient GB) and DHL (recipient IT) → `unreadable` by (d); an event before `accepted_at` → `unreadable` by
+(c); a GLS register without postcode → refused shape. Real-SQL races: cron vs admin confirm vs reject on one attempt
+(both winners); a stale lookup after reject + resubmit stamps nothing. Two attempts with the same parcel → second
+refused. No-token submit → `human_pending` + alert.
+
+## Calls
+- **Q (Santi):** the one-time quota (89 left, shared with the agent) runs out after ~89 auto-checked returns; a paid
+  17track plan or a separate portal account is needed before arming. Until then the code is built and stays off.
+- T1 polling — Codex agreed (rationale corrected: the signature is documented; shared-account routing is the reason).
+- T2/T3/T4 agreed.

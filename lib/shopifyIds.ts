@@ -77,3 +77,17 @@ export function productGid(
   if (!/^\d+$/.test(numeric)) return null;
   return `${PRODUCT_PREFIX}${numeric}`;
 }
+
+const ORDER_GID = /^gid:\/\/shopify\/Order\/(\d+)$/;
+
+/**
+ * The bare order id our rows store (`orders.id`, `return_submissions.order_id`)
+ * from an Order global id — exactly `gid://shopify/Order/<digits>`, or null.
+ * Strict, unlike the variant/product builders above: this is a caller's
+ * input naming WHICH order, so anything else (a bare id, an order name like
+ * `#310741`, another resource) is refused rather than reshaped.
+ */
+export function orderIdOfGid(gid: string | null | undefined): string | null {
+  const m = ORDER_GID.exec(String(gid ?? ""));
+  return m ? m[1] : null;
+}

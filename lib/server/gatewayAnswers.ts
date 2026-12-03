@@ -1,0 +1,37 @@
+import "server-only";
+// Change-method C6 + R3-8: what each gateway route accepts (zod), and the
+// one `invalid` answer — so each route stays a credential check, a parse,
+// one domain call and its answer (docs/api/returns-gateway.md).
+//
+// Status codes: 200 a read; 202 a command accepted (its effects run after);
+// 400 `invalid`; 404 `submission-not-found` | `command-not-found`; 409
+// `refused` (a closed `refusal`); 422 `idempotency-conflict`; 503
+// `unavailable` (Amphora unread, nothing decided). ids and money only: no
+// customer data and no provider text leaves through here.
+//
+// NOT "use server".
+import type { z } from "zod";
+import { gatewayError } from "./gateway";
+
+/** 400 `invalid`, naming the fields (never echoing their values). */
+export function invalidAnswer(detail: string | z.ZodError): Response {
+  const said = typeof detail === "string" ? detail : detail.issues.map((i) => `${i.path.join(".") || "(body)"}: ${i.message}`).join("; ");
+  return gatewayError(400, "invalid", { detail: said });
+}
+
+/** The body as JSON, or null when it is not JSON. */
+export async function jsonBody(req: Request): Promise<{ ok: true; value: unknown } | { ok: false }> {
+  try {
+    return { ok: true, value: await req.json() };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/** The search parameters as a plain object; null when a name is repeated (which one was meant is not ours to pick). */
+export function queryOf(req: Request): Record<string, string> | null {
+  const params = new URL(req.url).searchParams;
+  const names = Array.from(params.keys());
+  if (new Set(names).size !== names.length) return null;
+  return Object.fromEntries(params);
+}

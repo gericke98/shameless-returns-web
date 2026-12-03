@@ -307,3 +307,20 @@ alert; without token → today's path byte-for-byte; cron verify vs admin confir
 one decision, one approve effect); cron confirm on a held number → in-use + alert, no verify; override attempt never
 auto-checked; expiry alert once across duplicate runs; crash after submit commit → cron registers; option id stored
 and Amphora code unchanged for "DHL Parcel (Spain)".
+
+## Codex r4 (REVISE: 1 P1, 1 P2) — coordinator decisions (binding; plan-review cap reached, technical)
+- **R4-7 One number identity [P1].** Canonical number = upper-case of the input with every character outside
+  ASCII `[A-Za-z0-9]` removed. Submit (and admin entry, Amphora override, cutover) first REFUSES input containing any
+  character that is not ASCII alphanumeric, Unicode whitespace (`\p{White_Space}`), a Unicode format char (`\p{Cf}`)
+  or `-`/`.`/`/` (`invalid-tracking`, nothing written); the stored `locator` is the canonical form. One JS function
+  `canonicalTrackingNumber()` replaces `same()` and every JS comparison (`trackingVerification.ts:22`,
+  `refresh.ts:253`, carrier requests). 0021 redefines the generated `number_key` as
+  `upper(regexp_replace(locator,'[^A-Za-z0-9]','','g'))` (identical result to the JS function by construction: the
+  class is ASCII-only), adds CHECK `number_key ~ '^[A-Z0-9]+$'`, and rebuilds `tracking_attempts_number_claim_uq`.
+  Before rebuilding, 0021 asserts no two claiming rows collide under the new key (`assert_true`, fails the migration
+  → census decides by hand). Held-number checks keep reading `number_key` (now canonical). Tests on pg16: NBSP,
+  U+FEFF, U+200B, spaces, dashes through submit, cron confirm, admin confirm, Amphora override → one claim.
+- **R4-8 Handoff without credentials [P2].** The cron's expiry step and a new handoff step run before and regardless
+  of the token: with no token, every `auto_check AND state='submitted'` attempt → `auto_check=false,
+  last_verdict='disabled'` + `self-tracking-to-confirm:<attempt>` alert in ONE statement (opsAlertStatement onlyIf).
+  Provider calls are gated after. Tests: token removed after submit (fresh and overdue), duplicate cron → one alert.

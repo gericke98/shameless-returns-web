@@ -19,6 +19,7 @@ import {
 } from "./ledger";
 import { recoverDispatchedOutcome, runOutcome, type RunResult } from "./run";
 import type { WriteCapability } from "@/lib/server/identity";
+import { recoverPaymentRefunds, type RefundRun } from "@/lib/payments/refundLedger";
 
 export type RecoveryReport = {
   /** `reason`: why a fresh exchange send waits (A1: Amphora unreadable). */
@@ -29,6 +30,11 @@ export type RecoveryReport = {
   stuckCancellations: number;
   /** A2: holds an operator took to settle by hand over 24 h ago and never recorded as done. */
   takenHoldsNotDone: number;
+  /**
+   * cm R3-2: every refund obligation nobody finished (payment_refunds) —
+   * owned by its payment, run whatever became of the submission that asked.
+   */
+  paymentRefunds: RefundRun[];
   budgetExhausted: boolean;
 };
 
@@ -40,6 +46,7 @@ export async function recoverSettlements(cap: WriteCapability, options: { deadli
     finalized: [],
     stuckCancellations: 0,
     takenHoldsNotDone: 0,
+    paymentRefunds: [],
     budgetExhausted: false,
   };
 
@@ -81,6 +88,15 @@ export async function recoverSettlements(cap: WriteCapability, options: { deadli
       ? await recoverDispatchedOutcome(cap, op, me)
       : await runOutcome(cap, op.id, me);
     report.ran.push({ op: op.id, kind: op.kind, from: op.state, ...outcome });
+  }
+
+  // cm R3-2: the refund ledger's open obligations — a crash between a
+  // planner's commit and its dispatch, a not-sent answer, or a dispatch past
+  // its send fence (-> unknown, never re-sent). The ledger raises its own alerts.
+  if (!report.budgetExhausted) {
+    const refunds = await recoverPaymentRefunds(cap, { deadline: options.deadline });
+    report.paymentRefunds = refunds.runs;
+    if (refunds.budgetExhausted) report.budgetExhausted = true;
   }
 
   // A1 (review #6): a replacement order not sent because Amphora could not be

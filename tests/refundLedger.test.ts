@@ -26,6 +26,12 @@ vi.mock("@/db/drizzle", async () =>
   } as any)
 );
 
+// Production's sender, for the paths that use the default (recoverSettlements): the same fake Stripe.
+vi.mock("@/lib/server/refundPayment", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/server/refundPayment")>()),
+  sendPaymentRefund: (payment: { id: string; paymentIntent: string }) => send(payment, `payment-refund:${payment.id}`),
+}));
+
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
 const ledger = () => import("@/lib/payments/refundLedger");
 const FAR = () => Date.now() + 60_000;
@@ -243,6 +249,16 @@ describe("R3-2: owned by the payment, recovered whatever became of the submissio
     ]);
     expect((await recoverPaymentRefunds(sys, { deadline: FAR() }, send)).runs).toEqual([]);
     expect(stripe.sent).toEqual([`payment-refund:${original}|pi_1`, `payment-refund:${topUp}|pi_topup`]);
+  });
+
+  it("the settlement-recovery cron's sweep (recoverSettlements) runs every open obligation, once", async () => {
+    const { paymentId } = await paid();
+    await request(paymentId);
+    const { recoverSettlements } = await import("@/lib/settlement/recovery");
+    const report = await recoverSettlements(sys, { deadline: FAR() });
+    expect(report.paymentRefunds).toEqual([{ paymentId, state: "confirmed", refunded: true, detail: null }]);
+    expect((await recoverSettlements(sys, { deadline: FAR() })).paymentRefunds).toEqual([]);
+    expect(stripe.sent).toEqual([`payment-refund:${paymentId}|pi_1`]);
   });
 
   it("recovery stops starting new sends at its deadline", async () => {

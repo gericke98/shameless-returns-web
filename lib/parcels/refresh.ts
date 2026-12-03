@@ -25,10 +25,11 @@ import { readQuery, writeDb } from "@/db/drizzle";
 import { Budget } from "@/lib/budget";
 import { describeError } from "@/lib/describeError";
 import { parseAmphoraStamp } from "@/lib/autoApproveGate";
-import { decideFacts, type FactDecision } from "@/lib/registrationFacts";
+import { decideFacts, UNKNOWN_CARRIER, type FactDecision } from "@/lib/registrationFacts";
 import { getAmphoraReturnsByIds, type AmphoraReturn } from "@/lib/server/amphora";
 import type { WriteCapability } from "@/lib/server/identity";
 import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
+import { claimsNumber } from "@/lib/trackingAttemptStates";
 import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, withFrozenMembers } from "./locks";
 import { investigationStatement, observeCount, type CountObservation } from "./receipt";
 
@@ -45,8 +46,16 @@ export type RefreshOutcome =
       decision: FactDecision;
       /** Effect rows this refresh inserted (milestones, incident) — to dispatch after commit. */
       effects: string[];
+      /** T8: the verified SELF attempt Amphora's number superseded in this write, if any. */
+      superseded: { attemptId: string; by: string; byState: "verified" | "submitted" } | null;
     }
   | { kind: "stale-observation"; registrationId: string; orderId: string }
+  /**
+   * T8 / Q6: the override's number was claimed by another attempt that
+   * committed while this write waited on the claim index — nothing written,
+   * no retry; the next refresh decides against the committed claim.
+   */
+  | { kind: "number-claim-lost"; registrationId: string; orderId: string }
   | { kind: typeof MEMBERSHIP_CHANGED; registrationId: string; orderId: string }
   | { kind: "absent"; registrationId: string; orderId: string; amphoraReturnId: string }
   | { kind: "unreadable"; registrationId: string; orderId: string; error: string }
@@ -62,6 +71,14 @@ type Stored = {
   statusException: string | null;
   providerStatus: string | null;
   locator: string | null;
+  /**
+   * T8: the verified tracking attempt of the parcel's live SELF shipment, as
+   * read before the provider call. The supersession is decided again under
+   * the locks, bound to THIS attempt id (still verified, number still
+   * different); `liveShipments` > 1 is a shared parcel (K6).
+   */
+  verifiedAttempt: { id: string; locator: string; carrier: string } | null;
+  liveShipments: number;
 };
 
 async function storedFacts(ids: readonly string[]): Promise<Map<string, Stored>> {
@@ -69,8 +86,19 @@ async function storedFacts(ids: readonly string[]): Promise<Map<string, Stored>>
   const list = sql`${`{${ids.join(",")}}`}::uuid[]`;
   const rows = rowsOf(
     await readQuery(sql`
-      SELECT id, order_id, amphora_return_id, state, fact_version, status, status_exception, provider_status, locator
-        FROM parcel_registrations WHERE id = ANY (${list})`)
+      SELECT r.id, r.order_id, r.amphora_return_id, r.state, r.fact_version, r.status, r.status_exception, r.provider_status,
+             r.locator, va.id AS attempt_id, va.locator AS attempt_locator, va.carrier AS attempt_carrier,
+             (SELECT count(*) FROM return_shipments x
+               WHERE x.registration_id = r.id AND x.order_id = r.order_id AND x.cancelled_at IS NULL)::int AS live_shipments
+        FROM parcel_registrations r
+        LEFT JOIN LATERAL (
+          SELECT t.id, t.locator, t.carrier FROM tracking_attempts t
+            JOIN return_shipments sh ON sh.id = t.shipment_id
+           WHERE sh.registration_id = r.id AND sh.order_id = r.order_id AND sh.cancelled_at IS NULL
+             AND sh.method = 'SELF' AND t.state = 'verified'
+           ORDER BY t.id LIMIT 1
+        ) va ON true
+       WHERE r.id = ANY (${list})`)
   );
   return new Map(
     rows.map((r) => [
@@ -85,6 +113,10 @@ async function storedFacts(ids: readonly string[]): Promise<Map<string, Stored>>
         statusException: r.status_exception ?? null,
         providerStatus: r.provider_status ?? null,
         locator: r.locator ?? null,
+        verifiedAttempt: r.attempt_id
+          ? { id: String(r.attempt_id), locator: String(r.attempt_locator), carrier: String(r.attempt_carrier) }
+          : null,
+        liveShipments: Number(r.live_shipments ?? 0),
       },
     ])
   );
@@ -209,53 +241,198 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
       }
     : null;
 
-  const results = await withFrozenMembers(
-    () => registrationMembers(s.id),
-    (members) =>
-      writeDb(job).transact([
-        ...registrationLocks(s.id, members),
-        sql`
-          WITH up AS (
-            UPDATE parcel_registrations r
-               SET status = COALESCE(${decision.status}::text, r.status),
-                   status_exception = CASE WHEN ${exceptionWrite} THEN ${decision.exception ?? null}::text ELSE r.status_exception END,
-                   provider_status = CASE WHEN ${providerStatusWrite} THEN ${decision.providerStatus ?? null}::text ELSE r.provider_status END,
-                   received_at = COALESCE(${receivedAt}::timestamptz, r.received_at),
-                   locator = CASE WHEN r.locator IS NULL THEN COALESCE(${t?.locator ?? null}::text, r.locator) ELSE r.locator END,
-                   carrier = CASE WHEN r.locator IS NULL AND ${t?.locator ?? null}::text IS NOT NULL THEN ${t?.carrier ?? null}::text ELSE r.carrier END,
-                   carrier_url = CASE WHEN r.locator IS NULL AND ${t?.locator ?? null}::text IS NOT NULL THEN ${t?.carrierUrl ?? null}::text ELSE r.carrier_url END,
-                   received_items = COALESCE(${items}::jsonb, r.received_items),
-                   received_observed_at = CASE WHEN ${items}::jsonb IS NULL THEN r.received_observed_at ELSE now() END,
-                   fact_version = r.fact_version + 1,
-                   refreshed_at = now()
-             WHERE r.id = ${s.id} AND r.order_id = ${s.orderId} AND r.state = 'live'
-               AND r.amphora_return_id = ${s.amphoraReturnId} AND r.fact_version = ${s.factVersion}
-            RETURNING r.id, r.order_id
-          ),
-          ms AS (
-            INSERT INTO shipment_effects (registration_id, order_id, kind, command_key)
-            SELECT up.id, up.order_id, 'notify', k FROM up, unnest(${keys}::text[]) AS k
-            ON CONFLICT (registration_id, command_key) WHERE registration_id IS NOT NULL DO NOTHING
-            RETURNING id
-          ),
-          inv AS (${conflict ? sql`${conflict}` : sql`SELECT NULL::uuid AS id WHERE false`}),
-          pinv AS (${providerStatus ? sql`${providerStatus}` : sql`SELECT NULL::uuid AS id WHERE false`}),
-          al AS (${incidentAlert ? opsAlertStatement(incidentAlert, sql`EXISTS (SELECT 1 FROM up)`) : sql`SELECT NULL::uuid AS id WHERE false`}),
-          pal AS (${providerAlert ? opsAlertStatement(providerAlert, sql`EXISTS (SELECT 1 FROM up)`) : sql`SELECT NULL::uuid AS id WHERE false`})
-          SELECT (SELECT count(*) FROM up)::int AS written,
-                 COALESCE((SELECT json_agg(id) FROM ms), '[]'::json) AS effects,
-                 (SELECT count(*) FROM al)::int AS alerted,
-                 (SELECT count(*) FROM pal)::int AS provider_alerted`,
-      ])
-  );
+  // T8 (§8, F4-3 R2-7, Q6): Amphora holds a different carrier number than the
+  // parcel's verified SELF attempt. Amphora's is the parcel's number now (it
+  // pins write-once at approve; nothing repoints it), so in THIS statement:
+  // the old attempt → `superseded` (superseded_by = a new `amphora_override`
+  // attempt with Amphora's number), its undispatched approval → `superseded`
+  // (terminal, never a stop), the parcel's tracking → Amphora's, an alert
+  // naming both numbers. The old attempt KEEPS its number's claim (Q6) until
+  // an audited release. A dispatched/unknown approval is untouched: the
+  // engine's read-back reconciles it. The new attempt is `verified` unless
+  // another attempt already holds Amphora's number — then `submitted` for a
+  // human, as any held number is (Q6). Decided only from a read whose status
+  // was written (D6), and only for a parcel's SOLE live shipment: a shared
+  // parcel's physical facts are an operator's (F4-4a K6) — alerted, nothing
+  // changed.
+  const amphoraNumber = String(record.carrier_number ?? "").trim();
+  const sameNumber = (a: string, b: string) => a.replace(/\s/g, "").toUpperCase() === b.replace(/\s/g, "").toUpperCase();
+  const mismatch =
+    decision.countWritable && amphoraNumber !== "" && s.verifiedAttempt !== null && !sameNumber(s.verifiedAttempt.locator, amphoraNumber);
+  const override = mismatch && s.liveShipments === 1 ? s.verifiedAttempt : null;
+  const overrideId = override ? crypto.randomUUID() : null;
+  const overrideCarrier = String(record.carrier ?? "").trim() || UNKNOWN_CARRIER;
+  const overrideUrl = String(record.carrier_url ?? "").trim();
+  const keyB = sql`upper(regexp_replace(${amphoraNumber}::text, '\\s', '', 'g'))`;
+  // Re-decided under the locks, bound to the attempt read before the call.
+  const overrideHolds = override
+    ? sql`(EXISTS (SELECT 1 FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id
+                    WHERE t.id = ${override.id}::uuid AND t.state = 'verified' AND t.number_key <> ${keyB}
+                      AND sh.registration_id = ${s.id} AND sh.order_id = ${s.orderId}
+                      AND sh.method = 'SELF' AND sh.cancelled_at IS NULL)
+           AND (SELECT count(*) FROM return_shipments x
+                 WHERE x.registration_id = ${s.id} AND x.order_id = ${s.orderId} AND x.cancelled_at IS NULL) = 1)`
+    : sql`false`;
+  const heldB = sql`EXISTS (SELECT 1 FROM tracking_attempts h
+                             WHERE h.carrier = ${overrideCarrier} AND h.number_key = ${keyB} AND ${claimsNumber(sql`h`)})`;
+  const supersededAlert = override
+    ? {
+        dedupeKey: `self-tracking-superseded:${override.id}`,
+        subject: `[returns] SELF TRACKING OVERRIDDEN BY AMPHORA — parcel ${s.id}`,
+        body: [
+          `Amphora holds a different carrier number for this SELF parcel than the one we verified.`,
+          `Amphora's number is the parcel's number from now on; ours is kept as history and stays`,
+          `claimed (no other return can use it) until someone releases it.`,
+          ``,
+          `Order:        ${s.orderId}`,
+          `Parcel:       ${s.id} (Amphora ${s.amphoraReturnId})`,
+          `Ours (old):   ${override.carrier} ${override.locator} (attempt ${override.id}, now superseded)`,
+          `Amphora's:    ${overrideCarrier} ${amphoraNumber} (attempt ${overrideId})`,
+          ``,
+          `An approval of the old number that was not sent yet will never be sent. If one was`,
+          `already sent, its outcome is decided by reading Amphora back.`,
+          `If our old number is free for another parcel, release it:`,
+          `  registration-ops release-number --attempt ${override.id} --by <you> --evidence "<why>"`,
+        ].join("\n"),
+      }
+    : null;
+  const overrideInUse = override
+    ? {
+        dedupeKey: `tracking-in-use:${overrideId}`,
+        subject: `[returns] TRACKING NUMBER ALREADY CLAIMED — parcel ${s.id}`,
+        body: [
+          `Amphora overrode a SELF parcel's number with one another return already holds. The new`,
+          `attempt was NOT verified; it waits for a human in "Tracking to confirm".`,
+          ``,
+          `Order:      ${s.orderId}`,
+          `Parcel:     ${s.id}`,
+          `Attempt:    ${overrideId}`,
+          `Carrier:    ${overrideCarrier}`,
+          `Tracking:   ${amphoraNumber}`,
+        ].join("\n"),
+      }
+    : null;
+  const sharedAlert =
+    mismatch && !override
+      ? {
+          dedupeKey: `self-tracking-override-shared:${s.id}:${amphoraNumber.replace(/\s/g, "").toUpperCase()}`,
+          subject: `[returns] SELF TRACKING OVERRIDE ON A SHARED PARCEL — parcel ${s.id}`,
+          body: [
+            `Amphora holds carrier number ${amphoraNumber} for parcel ${s.id} (order ${s.orderId}),`,
+            `which has more than one live shipment and a verified SELF number ${s.verifiedAttempt!.locator}`,
+            `(attempt ${s.verifiedAttempt!.id}). A shared parcel's physical facts are an operator's:`,
+            `nothing was changed. Decide which number is the parcel's.`,
+          ].join("\n"),
+        }
+      : null;
+
+  let results;
+  try {
+    results = await withFrozenMembers(
+      () => registrationMembers(s.id),
+      (members) =>
+        writeDb(job).transact([
+          ...registrationLocks(s.id, members),
+          sql`
+            WITH up AS (
+              UPDATE parcel_registrations r
+                 SET status = COALESCE(${decision.status}::text, r.status),
+                     status_exception = CASE WHEN ${exceptionWrite} THEN ${decision.exception ?? null}::text ELSE r.status_exception END,
+                     provider_status = CASE WHEN ${providerStatusWrite} THEN ${decision.providerStatus ?? null}::text ELSE r.provider_status END,
+                     received_at = COALESCE(${receivedAt}::timestamptz, r.received_at),
+                     locator = CASE WHEN ${overrideHolds} THEN ${amphoraNumber}::text
+                                    WHEN r.locator IS NULL THEN COALESCE(${t?.locator ?? null}::text, r.locator) ELSE r.locator END,
+                     carrier = CASE WHEN ${overrideHolds} THEN ${overrideCarrier}::text
+                                    WHEN r.locator IS NULL AND ${t?.locator ?? null}::text IS NOT NULL THEN ${t?.carrier ?? null}::text ELSE r.carrier END,
+                     carrier_url = CASE WHEN ${overrideHolds} THEN ${overrideUrl || null}::text
+                                        WHEN r.locator IS NULL AND ${t?.locator ?? null}::text IS NOT NULL THEN ${t?.carrierUrl ?? null}::text ELSE r.carrier_url END,
+                     received_items = COALESCE(${items}::jsonb, r.received_items),
+                     received_observed_at = CASE WHEN ${items}::jsonb IS NULL THEN r.received_observed_at ELSE now() END,
+                     fact_version = r.fact_version + 1,
+                     refreshed_at = now()
+               WHERE r.id = ${s.id} AND r.order_id = ${s.orderId} AND r.state = 'live'
+                 AND r.amphora_return_id = ${s.amphoraReturnId} AND r.fact_version = ${s.factVersion}
+              RETURNING r.id, r.order_id
+            ),
+            ms AS (
+              INSERT INTO shipment_effects (registration_id, order_id, kind, command_key)
+              SELECT up.id, up.order_id, 'notify', k FROM up, unnest(${keys}::text[]) AS k
+              ON CONFLICT (registration_id, command_key) WHERE registration_id IS NOT NULL DO NOTHING
+              RETURNING id
+            ),
+            inv AS (${conflict ? sql`${conflict}` : sql`SELECT NULL::uuid AS id WHERE false`}),
+            pinv AS (${providerStatus ? sql`${providerStatus}` : sql`SELECT NULL::uuid AS id WHERE false`}),
+            al AS (${incidentAlert ? opsAlertStatement(incidentAlert, sql`EXISTS (SELECT 1 FROM up)`) : sql`SELECT NULL::uuid AS id WHERE false`}),
+            pal AS (${providerAlert ? opsAlertStatement(providerAlert, sql`EXISTS (SELECT 1 FROM up)`) : sql`SELECT NULL::uuid AS id WHERE false`}),
+            held_b AS (SELECT ${heldB} AS yes),
+            sup AS (
+              ${
+                override
+                  ? sql`UPDATE tracking_attempts t
+                           SET state = 'superseded', superseded_by = ${overrideId}::uuid, superseded_at = now()
+                         WHERE t.id = ${override.id}::uuid AND EXISTS (SELECT 1 FROM up) AND ${overrideHolds}
+                        RETURNING t.id, t.shipment_id`
+                  : sql`SELECT NULL::uuid AS id, NULL::uuid AS shipment_id WHERE false`
+              }
+            ),
+            ov AS (
+              INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, source, state, decided_by, decided_at)
+              SELECT ${overrideId}::uuid, sup.shipment_id, ${amphoraNumber}, ${overrideCarrier}, ${overrideUrl}, 'amphora_override',
+                     CASE WHEN (SELECT yes FROM held_b) THEN 'submitted' ELSE 'verified' END,
+                     CASE WHEN (SELECT yes FROM held_b) THEN NULL ELSE 'amphora' END,
+                     CASE WHEN (SELECT yes FROM held_b) THEN NULL ELSE now() END
+                FROM sup
+              RETURNING id, state
+            ),
+            seff AS (
+              UPDATE shipment_effects e
+                 SET state = 'superseded', outcome_at = now(), last_error = 'tracking attempt superseded by ' || ${overrideId}::text
+                FROM sup
+               WHERE e.shipment_id = sup.shipment_id AND e.kind = 'amphora_approve'
+                 AND e.command_key = sup.id::text AND e.state = 'undispatched'
+              RETURNING e.id
+            ),
+            sal AS (${supersededAlert ? opsAlertStatement(supersededAlert, sql`EXISTS (SELECT 1 FROM sup)`) : sql`SELECT NULL::uuid AS id WHERE false`}),
+            ual AS (${overrideInUse ? opsAlertStatement(overrideInUse, sql`EXISTS (SELECT 1 FROM sup) AND (SELECT yes FROM held_b)`) : sql`SELECT NULL::uuid AS id WHERE false`}),
+            shal AS (${sharedAlert ? opsAlertStatement(sharedAlert, sql`EXISTS (SELECT 1 FROM up)`) : sql`SELECT NULL::uuid AS id WHERE false`})
+            SELECT (SELECT count(*) FROM up)::int AS written,
+                   (SELECT state FROM ov) AS override_state,
+                   (SELECT count(*) FROM seff)::int AS approvals_superseded,
+                   (SELECT count(*) FROM sal)::int AS superseded_alerted,
+                   (SELECT count(*) FROM ual)::int AS in_use_alerted,
+                   (SELECT count(*) FROM shal)::int AS shared_alerted,
+                   COALESCE((SELECT json_agg(id) FROM ms), '[]'::json) AS effects,
+                   (SELECT count(*) FROM al)::int AS alerted,
+                   (SELECT count(*) FROM pal)::int AS provider_alerted`,
+        ])
+    );
+  } catch (error) {
+    // The claim index decided a race this write lost (Q6): nothing written.
+    if (lostNumberClaim(error)) return { kind: "number-claim-lost", registrationId: s.id, orderId: s.orderId };
+    throw error;
+  }
   if (!results.ok) return { kind: MEMBERSHIP_CHANGED, registrationId: s.id, orderId: s.orderId };
   const [row] = results.value[results.value.length - 1] ?? [];
   if (!row || Number(row.written) !== 1) return { kind: "stale-observation", registrationId: s.id, orderId: s.orderId };
   if (incidentAlert && Number(row.alerted) > 0) noteQueued(incidentAlert);
   if (providerAlert && Number(row.provider_alerted) > 0) noteQueued(providerAlert);
+  if (supersededAlert && Number(row.superseded_alerted) > 0) noteQueued(supersededAlert);
+  if (overrideInUse && Number(row.in_use_alerted) > 0) noteQueued(overrideInUse);
+  if (sharedAlert && Number(row.shared_alerted) > 0) noteQueued(sharedAlert);
   if (decision.stale) console.warn(`[refresh] parcel ${s.id}: stale observation not written (${decision.stale})`);
   const effects = (typeof row.effects === "string" ? JSON.parse(row.effects) : row.effects ?? []).map(String);
-  return { kind: "refreshed", registrationId: s.id, orderId: s.orderId, record, observation, decision, effects };
+  const superseded =
+    override && row.override_state
+      ? { attemptId: override.id, by: overrideId!, byState: String(row.override_state) as "verified" | "submitted" }
+      : null;
+  return { kind: "refreshed", registrationId: s.id, orderId: s.orderId, record, observation, decision, effects, superseded };
+}
+
+/** A unique-index race on the carrier number's claim (drizzle/0020). */
+function lostNumberClaim(error: any): boolean {
+  const code = error?.code ?? error?.cause?.code;
+  const constraint = error?.constraint ?? error?.cause?.constraint;
+  return code === "23505" && constraint === "tracking_attempts_number_claim_uq";
 }
 
 /**

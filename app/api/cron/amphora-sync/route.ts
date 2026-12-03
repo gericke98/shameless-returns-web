@@ -150,6 +150,7 @@ export async function GET(req: Request) {
     changed: changed.length,
     stale: count("stale-observation"),
     membershipChanged: count("membership-changed"),
+    numberClaimLost: count("number-claim-lost"),
     unreadable: unreadable.length,
     absent: absent.length,
     budgetExhausted: budget.exhausted(),

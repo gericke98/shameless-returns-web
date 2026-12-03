@@ -10,8 +10,15 @@ import "server-only";
 // customer data and no provider text leaves through here.
 //
 // NOT "use server".
-import type { z } from "zod";
+import { z } from "zod";
 import { gatewayError } from "./gateway";
+
+/** GET …/change-method/preview */
+export const PreviewQuery = z.strictObject({
+  method: z.literal("AMPHORA"),
+  /** Europe/Madrid calendar date. */
+  pickupDate: z.iso.date(),
+});
 
 /** 400 `invalid`, naming the fields (never echoing their values). */
 export function invalidAnswer(detail: string | z.ZodError): Response {

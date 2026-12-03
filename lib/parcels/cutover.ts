@@ -298,8 +298,11 @@ const refusal = (error: any): string | null => {
 };
 
 /**
- * The census sheet's `payment` value for one Shopify return → the submission
- * that return travels in (its registration link), in one statement:
+ * F4 (Codex review 35f2719): the census sheet's `payment` decision for ONE
+ * legacy submission, named by its id (a `submission` row of the sheet) —
+ * never resolved through its Shopify return, which legacy reconstruction
+ * splits into one submission per return × tender. Several submissions may
+ * bind the same payment (one `order_payments` row). One statement:
  *   `<PaymentIntent id>`  the order's payment as Stripe answered the read by
  *                         id (cutover_evidence `stripe_payment`, succeeded):
  *                         one `order_payments` row per intent (shared by
@@ -311,17 +314,16 @@ const refusal = (error: any): string | null => {
  */
 export async function bindLegacyPayment(
   job: SystemTarget,
-  input: { orderId: string; shopifyReturnId: string; payment: string; by: string; evidence: Record<string, unknown> }
+  input: { orderId: string; submissionId: string; payment: string; by: string; evidence: Record<string, unknown> }
 ): Promise<string> {
   if (!input.by.trim()) throw new Error("a payment binding names who decided it");
   const sub = sql`
     sub AS (
       SELECT s.id, s.payment_id, s.payment_provenance FROM return_submissions s
-       WHERE s.order_id = ${input.orderId}
-         AND EXISTS (SELECT 1 FROM registration_links k
-                      WHERE k.submission_id = s.id AND k.shopify_return_id = ${input.shopifyReturnId})
+       WHERE s.id = ${input.submissionId}::uuid AND s.order_id = ${input.orderId}
+         AND EXISTS (SELECT 1 FROM registration_links k WHERE k.submission_id = s.id AND k.order_id = s.order_id)
        FOR UPDATE)`;
-  const one = sql`assert_true((SELECT count(*) FROM sub) = 1, ${`payment-not-one-submission:${input.shopifyReturnId}`})`;
+  const one = sql`assert_true((SELECT count(*) FROM sub) = 1, ${`payment-no-such-legacy-submission:${input.submissionId}`})`;
   const statement =
     input.payment === "free"
       ? sql`
@@ -334,7 +336,7 @@ export async function bindLegacyPayment(
             RETURNING s.id)
           SELECT ${one},
                  assert_true(EXISTS (SELECT 1 FROM upd) OR EXISTS (SELECT 1 FROM sub WHERE sub.payment_provenance = 'free'),
-                             ${`payment-bound-otherwise:${input.shopifyReturnId}`})`
+                             ${`payment-bound-otherwise:${input.submissionId}`})`
       : sql`
           WITH ${sub},
           ev AS (
@@ -362,7 +364,7 @@ export async function bindLegacyPayment(
           SELECT ${one},
                  assert_true(EXISTS (SELECT 1 FROM ev), ${`payment-no-succeeded-stripe-evidence:${input.payment}`}),
                  assert_true(EXISTS (SELECT 1 FROM upd) OR EXISTS (SELECT 1 FROM sub JOIN pay ON pay.id = sub.payment_id),
-                             ${`payment-bound-otherwise:${input.shopifyReturnId}`})`;
+                             ${`payment-bound-otherwise:${input.submissionId}`})`;
   try {
     await writeDb(job).transact([statement]);
     return input.payment === "free" ? "free" : `paid ${input.payment}`;

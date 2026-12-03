@@ -164,9 +164,9 @@ async function operatorSheet(): Promise<string> {
     if (["400", "410", "420"].includes(r.order_id)) r.method = "SELF";
     // No record and no label: the operator names the lane (no suggestion exists).
     if (r.order_id === "700") r.method = "CORREOS";
-    // Q1: every other Shopify return's submission took no portal payment
-    // (the order recorded no PaymentIntent): the operator says so.
-    if (r.subject_kind === "shopify_return" && !r.payment) r.payment = "free";
+    // Q1 / F4: every other legacy submission took no portal payment (the
+    // order recorded no PaymentIntent): the operator says so on its row.
+    if (r.subject_kind === "submission" && !r.payment) r.payment = "free";
   }
   return [SHEET_COLUMNS.join(","), ...rows.map((r) => SHEET_COLUMNS.map((c) => r[c]).join(","))].join("\n") + "\n";
 }
@@ -188,6 +188,9 @@ const state = async () => ({
 /** The full cutover to a state where every postcondition holds. */
 async function cutOver() {
   await cutover(true); // evidence first (the sheet reads it)
+  // F4: two passes — the parcels (and their legacy submissions) first, then
+  // the sheet lists each submission and its payment is decided by its id.
+  await (await ops()).decide(sys as any, await operatorSheet(), "santi", { write: true });
   const decided = await (await ops()).decide(sys as any, await operatorSheet(), "santi", { write: true });
   await (await ops()).disposeRow(sys as any, { productsorderId: 51, disposition: "not-a-return", by: "santi", evidence: "2023 order, never shipped" }, { write: true });
   await (await ops()).disposeRow(sys as any, { productsorderId: 71, disposition: "paid-outside", by: "santi", evidence: "refunded in admin 2025-03" }, { write: true });
@@ -292,32 +295,96 @@ describe("cutover-registrations — the decided cutover", () => {
     expect((await cutover(true)).opsItems.unboundPayments).toEqual([]);
   });
 
-  it("Q1: the `payment` column is prefilled only for one Shopify return and one Stripe payment", async () => {
+  it("Q1 / F4: the `payment` column is prefilled only on the submission row of an order with one legacy submission and one Stripe payment", async () => {
     world.intents.pi_600 = intent("pi_600");
     await q(`UPDATE orders SET stripe_payment_intent = 'pi_600' WHERE id = '600'`);
     await cutover(true);
-    const { sheet, parseSheet } = await ops();
+    const { sheet, parseSheet, decide } = await ops();
+    // Before any parcel is recorded there are no submissions: no payment cell at all.
+    expect(parseSheet(await sheet()).every((r) => r.payment === "" && r.subject_kind !== "submission")).toBe(true);
+    await decide(sys as any, await operatorSheet(), "santi", { write: true });
     const rows = parseSheet(await sheet());
-    const pay = (o: string) => rows.filter((r) => r.order_id === o && r.subject_kind === "shopify_return").map((r) => r.payment);
+    const pay = (o: string) => rows.filter((r) => r.order_id === o && r.subject_kind === "submission").map((r) => r.payment);
     expect(pay("300")).toEqual(["pi_300"]);
-    expect(pay("600")).toEqual(["", ""]); // two returns: a human binds it
+    expect(pay("600")).toEqual(["", ""]); // two submissions: a human binds each
     expect(pay("200")).toEqual([""]); // no PaymentIntent: nothing to suggest
-    expect(rows.filter((r) => r.subject_kind !== "shopify_return").every((r) => r.payment === "")).toBe(true);
+    expect(rows.filter((r) => r.subject_kind !== "submission").every((r) => r.payment === "")).toBe(true);
+    // Each submission row names a real legacy submission, suggested into its return's parcel.
+    const subs = await q(`SELECT id::text FROM return_submissions WHERE order_id = '300'`);
+    expect(rows.filter((r) => r.order_id === "300" && r.subject_kind === "submission").map((r) => [r.subject_id, r.suggested_parcel]))
+      .toEqual([[subs[0].id, "300-1"]]);
+  });
+
+  it("Codex F4 repro: refund and credit submissions sharing one registration and Shopify return each get their own binding", async () => {
+    await cutover(true);
+    const { decide, sheet, parseSheet, SHEET_COLUMNS } = await ops();
+    await decide(sys as any, await operatorSheet(), "santi", { write: true });
+    // Legacy reconstruction's mixed tender: a second (credit) submission in 300's return and registration.
+    const [a] = await q(`SELECT s.id, k.registration_id, k.shopify_return_id FROM return_submissions s
+                           JOIN registration_links k ON k.submission_id = s.id WHERE s.order_id = '300'`);
+    const [b] = await q(
+      `INSERT INTO return_submissions (order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
+         charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
+         owed_cents, residual_cents, accepted_at)
+       SELECT order_id, state, provenance, 'credit', return_method, return_leg_cents, outbound_leg_cents,
+         charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
+         owed_cents, residual_cents, accepted_at FROM return_submissions WHERE id = $1 RETURNING id`,
+      [a.id]
+    );
+    await q(`INSERT INTO registration_links (registration_id, submission_id, order_id, shopify_return_id, decided_by, decision_id)
+             SELECT registration_id, $2, order_id, shopify_return_id, decided_by, decision_id FROM registration_links WHERE submission_id = $1`,
+      [a.id, b.id]);
+    const rows = parseSheet(await sheet()).filter((r) => r.order_id === "300");
+    for (const r of rows) {
+      r.parcel = r.suggested_parcel;
+      if (r.subject_kind === "submission") r.payment = r.subject_id === a.id ? "pi_300" : "free";
+    }
+    expect(rows.filter((r) => r.subject_kind === "submission").map((r) => r.subject_id).sort()).toEqual([a.id, b.id].sort());
+    const csv = [SHEET_COLUMNS.join(","), ...rows.map((r) => SHEET_COLUMNS.map((c) => r[c]).join(","))].join("\n") + "\n";
+    const [out] = await decide(sys as any, csv, "santi", { write: true });
+    expect(out.result).toContain(`payment ${a.id}: paid pi_300`);
+    expect(out.result).toContain(`payment ${b.id}: free`);
+    expect(await q(`SELECT s.tender, s.payment_provenance, p.stripe_payment_intent FROM return_submissions s
+                      LEFT JOIN order_payments p ON p.id = s.payment_id WHERE s.order_id = '300' ORDER BY s.tender`)).toEqual([
+      { tender: "credit", payment_provenance: "free", stripe_payment_intent: null },
+      { tender: "refund", payment_provenance: "paid", stripe_payment_intent: "pi_300" },
+    ]);
+  });
+
+  it("F4: a submission row that is not a legacy submission of the parcel's returns is refused", async () => {
+    await cutover(true);
+    const { decide, sheet, parseSheet, SHEET_COLUMNS } = await ops();
+    await decide(sys as any, await operatorSheet(), "santi", { write: true });
+    const [foreign] = await q(`SELECT id FROM return_submissions WHERE order_id = '200'`);
+    const rows = parseSheet(await sheet()).filter((r) => r.order_id === "300");
+    for (const r of rows) {
+      r.parcel = r.suggested_parcel;
+      if (r.subject_kind === "submission") Object.assign(r, { subject_id: foreign.id, payment: "free" });
+    }
+    const csv = [SHEET_COLUMNS.join(","), ...rows.map((r) => SHEET_COLUMNS.map((c) => r[c]).join(","))].join("\n") + "\n";
+    expect((await decide(sys as any, csv, "santi", { write: true }))[0].result).toMatch(/^refused: submission .* is not a legacy submission/);
+    expect(await q(`SELECT payment_provenance FROM return_submissions WHERE id = $1`, [foreign.id])).toEqual([{ payment_provenance: null }]);
   });
 
   it("Q1: a payment that is not this order's succeeded Stripe read is refused and writes nothing", async () => {
     await cutover(true);
     const { decide, parseSheet, SHEET_COLUMNS } = await ops();
-    const rows = parseSheet(await operatorSheet()).filter((r) => r.order_id === "300");
-    const csv = (rs: typeof rows) => [SHEET_COLUMNS.join(","), ...rs.map((r) => SHEET_COLUMNS.map((c) => r[c]).join(","))].join("\n") + "\n";
-    rows.forEach((r) => r.subject_kind === "shopify_return" && (r.payment = "pi_other"));
-    expect((await decide(sys as any, csv(rows), "santi", { write: true }))[0].result).toMatch(/^refused: payment pi_other is not a Stripe payment read/);
+    const csv = (rs: Array<Record<string, string>>) => [SHEET_COLUMNS.join(","), ...rs.map((r) => SHEET_COLUMNS.map((c) => r[c]).join(","))].join("\n") + "\n";
+    // On a Shopify return row a payment is refused outright (F4: it is decided per submission).
+    const onReturn = parseSheet(await operatorSheet()).filter((r) => r.order_id === "300");
+    onReturn.forEach((r) => r.subject_kind === "shopify_return" && (r.payment = "pi_300"));
+    expect((await decide(sys as any, csv(onReturn), "santi", { write: true }))[0].result).toMatch(/^refused: payment on a shopify_return row/);
     expect(await q(`SELECT count(*)::int AS n FROM parcel_registrations`)).toEqual([{ n: 0 }]);
+    await decide(sys as any, csv(parseSheet(await operatorSheet()).filter((r) => r.order_id === "300")), "santi", { write: true });
+    const rows = parseSheet(await operatorSheet()).filter((r) => r.order_id === "300");
+    const [sub300] = await q(`SELECT id FROM return_submissions WHERE order_id = '300'`);
+    rows.forEach((r) => r.subject_kind === "submission" && (r.payment = "pi_other"));
+    expect((await decide(sys as any, csv(rows), "santi", { write: true }))[0].result).toMatch(/^refused: payment pi_other is not a Stripe payment read/);
     // Read, but not succeeded: the parcel is recorded, the binding refused.
     await q(`UPDATE cutover_evidence SET payload = jsonb_set(payload, '{status}', '"canceled"') WHERE subject_id = 'pi_300'`);
-    rows.forEach((r) => r.subject_kind === "shopify_return" && (r.payment = "pi_300"));
+    rows.forEach((r) => r.subject_kind === "submission" && (r.payment = "pi_300"));
     expect((await decide(sys as any, csv(rows), "santi", { write: true }))[0].result)
-      .toMatch(/^recorded .*; payment gid:\/\/shopify\/Return\/300: refused: payment-no-succeeded-stripe-evidence:pi_300/);
+      .toMatch(new RegExp(`^recorded .*; payment ${sub300.id}: refused: payment-no-succeeded-stripe-evidence:pi_300`));
     expect(await q(`SELECT count(*)::int AS n FROM order_payments`)).toEqual([{ n: 0 }]);
     expect(await q(`SELECT payment_provenance FROM return_submissions WHERE order_id = '300'`)).toEqual([{ payment_provenance: null }]);
     expect((await cutover(true)).postconditions.j).toContainEqual(expect.objectContaining({ problem: "paid-state submission with no payment and not free" }));
@@ -335,7 +402,8 @@ describe("cutover-registrations — the decided cutover", () => {
     await cutover(true);
     // The operator decides 400's submission took no portal payment (the prefill is a suggestion).
     const { decide, parseSheet, SHEET_COLUMNS } = await ops();
-    const rows = parseSheet(await operatorSheet()).map((r) => (r.order_id === "400" && r.subject_kind === "shopify_return" ? { ...r, payment: "free" } : r));
+    await decide(sys as any, await operatorSheet(), "santi", { write: true });
+    const rows = parseSheet(await operatorSheet()).map((r) => (r.order_id === "400" && r.subject_kind === "submission" ? { ...r, payment: "free" } : r));
     await decide(sys as any, [SHEET_COLUMNS.join(","), ...rows.map((r) => SHEET_COLUMNS.map((c) => (r as any)[c]).join(","))].join("\n") + "\n", "santi", { write: true });
     expect(await q(`SELECT payment_provenance FROM return_submissions WHERE order_id = '400'`)).toEqual([{ payment_provenance: "free" }]);
     expect((await cutover(true)).opsItems.unboundPayments).toEqual([

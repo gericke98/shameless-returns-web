@@ -64,8 +64,9 @@ export const SHEET_COLUMNS = [
   "carrier",
   "carrier_url",
   "status",
-  // Q1: on a shopify_return row — the PaymentIntent (cutover evidence) the
-  // submission of that return was paid with, or `free`. Human-confirmed.
+  // Q1 / F4: on a `submission` row (one per legacy submission, listed once
+  // `decide` has recorded its parcel) — the PaymentIntent (cutover evidence)
+  // THAT submission was paid with, or `free`. Human-confirmed.
   "payment",
   // Q4/R8: the order's notification-history key, kept on the rows of the ONE
   // parcel the customer was told about. Human-confirmed.
@@ -83,10 +84,18 @@ const csvCell = (v: unknown) => {
  * into one parcel when the order has exactly one Shopify return and at most
  * one Amphora record and one label; otherwise every subject gets its own
  * suggestion and the operator groups them. `parcel` is left for the operator.
+ *
+ * F4 (Codex review 35f2719): payment ownership is decided per SUBMISSION —
+ * legacy reconstruction makes one per Shopify return × tender, so a return
+ * is not a payment owner. Once `decide` has recorded a parcel, the sheet
+ * lists one `submission` row per legacy submission (subject_id = its id),
+ * suggested into its return's parcel; its `payment` is that submission's
+ * decision, and `decide` run again binds it by that id.
+ *
  * PREFILLS (a suggestion the operator confirms or clears, never a decision):
- * `payment` only when the order has ONE Shopify return (one legacy
- * submission) and ONE Stripe payment read; `notification` only when the
- * whole order is suggested as one parcel. Never by locator equality.
+ * `payment` only on a submission row of an order with ONE legacy submission
+ * and ONE Stripe payment read; `notification` only when the whole order is
+ * suggested as one parcel. Never by locator equality.
  */
 export async function sheet(order?: string): Promise<string> {
   const evidence = rowsOf(
@@ -111,6 +120,18 @@ export async function sheet(order?: string): Promise<string> {
                             ${order ? sql`AND order_id = ${order}` : sql``}`)
     ).map((h) => [String(h.order_id), String(h.key)])
   );
+  // F4: the legacy submissions recorded so far, by the Shopify return they travel in.
+  const legacySubs = new Map<string, Array<{ id: string; returnId: string }>>();
+  for (const r of rowsOf(
+    await readQuery(sql`
+      SELECT DISTINCT s.order_id, s.id, k.shopify_return_id FROM return_submissions s
+        JOIN registration_links k ON k.submission_id = s.id AND k.order_id = s.order_id
+       WHERE s.provenance = 'legacy' ${order ? sql`AND s.order_id = ${order}` : sql``}
+       ORDER BY s.order_id, k.shopify_return_id, s.id`)
+  )) {
+    const o = String(r.order_id);
+    legacySubs.set(o, [...(legacySubs.get(o) ?? []), { id: String(r.id), returnId: String(r.shopify_return_id) }]);
+  }
   const lines = [SHEET_COLUMNS.join(",")];
   for (const [orderId, items] of Array.from(byOrder)) {
     const count = (k: string) => items.filter((i) => i.subject_kind === k).length;
@@ -135,9 +156,7 @@ export async function sheet(order?: string): Promise<string> {
           item.subject_kind === "label" ? "CORREOS" : ret?.carrier ?? "",
           "",
           ret?.internal_status ?? "",
-          item.subject_kind === "shopify_return" && count("shopify_return") === 1 && payments.get(orderId)?.length === 1
-            ? payments.get(orderId)![0]
-            : "",
+          "",
           single ? history.get(orderId) ?? "" : "",
           "",
         ]
@@ -145,6 +164,15 @@ export async function sheet(order?: string): Promise<string> {
           .join(",")
       );
     });
+    const subs = legacySubs.get(orderId) ?? [];
+    for (const sub of subs) {
+      const n = items.findIndex((i) => i.subject_kind === "shopify_return" && String(i.subject_id) === sub.returnId);
+      const suggestion = single ? `${orderId}-1` : n >= 0 ? `${orderId}-${n + 1}` : "";
+      const prefill = subs.length === 1 && payments.get(orderId)?.length === 1 ? payments.get(orderId)![0] : "";
+      lines.push(
+        [orderId, "submission", sub.id, suggestion, "", "", "", "", "", "", "", "", prefill, "", ""].map(csvCell).join(",")
+      );
+    }
   }
   return lines.join("\n") + "\n";
 }
@@ -216,15 +244,32 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
     const returns = members.filter((m) => m.subject_kind === "shopify_return").map((m) => m.subject_id);
     if (returns.length === 0) problems.push("no Shopify return");
     const orderId = members[0].order_id;
-    // Q1: a payment is bound per Shopify return (the submission it travels
-    // in): `free` or a PaymentIntent this order's Stripe evidence holds.
+    // Q1 / F4: a payment is bound per SUBMISSION, on its own row (its id):
+    // `free` or a PaymentIntent this order's Stripe evidence holds. The
+    // submission must be a legacy one travelling in one of THIS parcel's
+    // Shopify returns.
     const intents = new Set(
       rowsOf(await readQuery(sql`SELECT subject_id FROM cutover_evidence WHERE subject_kind = 'stripe_payment' AND order_id = ${orderId}`))
         .map((r) => String(r.subject_id))
     );
+    const subRows = members.filter((m) => m.subject_kind === "submission");
+    const ofParcel = new Set(
+      subRows.length === 0
+        ? []
+        : rowsOf(
+            await readQuery(sql`
+              SELECT s.id FROM return_submissions s
+                JOIN registration_links k ON k.submission_id = s.id AND k.order_id = s.order_id
+               WHERE s.order_id = ${orderId} AND s.provenance = 'legacy'
+                 AND k.shopify_return_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(returns)}::jsonb))`)
+          ).map((r) => String(r.id))
+    );
     for (const m of members) {
+      if (m.subject_kind === "submission" && !ofParcel.has(m.subject_id)) {
+        problems.push(`submission ${m.subject_id} is not a legacy submission of this parcel's Shopify returns`);
+      }
       if (!m.payment) continue;
-      if (m.subject_kind !== "shopify_return") problems.push(`payment on a ${m.subject_kind} row`);
+      if (m.subject_kind !== "submission") problems.push(`payment on a ${m.subject_kind} row (decide it on its submission row)`);
       else if (m.payment !== "free" && !intents.has(m.payment)) problems.push(`payment ${m.payment} is not a Stripe payment read for order ${orderId}`);
     }
     // Q4: the notification confirmation names the order's recorded key exactly.
@@ -244,10 +289,10 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
       amphoraReturnId: one("amphora_return_id")[0] ?? null,
       labelId: one("label_id")[0] ? Number(one("label_id")[0]) : null,
     };
-    const paymentsOf = members.filter((m) => m.payment).map((m) => ({ gid: m.subject_id, payment: m.payment }));
+    const paymentsOf = members.filter((m) => m.payment).map((m) => ({ submissionId: m.subject_id, payment: m.payment }));
     if (!opts.write) {
       const extra = [
-        ...paymentsOf.map((p) => `payment ${p.gid}: would bind ${p.payment}`),
+        ...paymentsOf.map((p) => `payment ${p.submissionId}: would bind ${p.payment}`),
         ...notified.map((k) => `notification: would bind ${k}`),
       ];
       out.push({ parcel, orderId, decisionId: null, result: [`would decide ${JSON.stringify(payload)}`, ...extra].join("; ") });
@@ -275,7 +320,7 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
     const bindings: string[] = [];
     for (const p of paymentsOf) {
       const evidence = { sheetParcel: parcel, decisionId, note: one("evidence_note")[0] ?? null };
-      bindings.push(`payment ${p.gid}: ${await bindLegacyPayment(job, { orderId, shopifyReturnId: p.gid, payment: p.payment, by, evidence })}`);
+      bindings.push(`payment ${p.submissionId}: ${await bindLegacyPayment(job, { orderId, submissionId: p.submissionId, payment: p.payment, by, evidence })}`);
     }
     if (notified.length === 1) {
       bindings.push(`notification: ${await bindNotificationHistory(job, { orderId, registrationId: result.registrationId, key: notified[0], by })}`);

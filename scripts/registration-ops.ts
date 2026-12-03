@@ -5,8 +5,10 @@
  *
  *   sheet                 --out <file.csv> [--order <id>]
  *   decide                --file <edited sheet.csv> --by <name>
- *                         (also binds each `payment` — a PaymentIntent or `free` —
- *                         and the `notification` confirmation, Q1/Q4)
+ *                         (also binds the `notification` confirmation, Q4, and each
+ *                         `payment` — a PaymentIntent or `free` — on a `submission`
+ *                         row, Q1/F4: run `sheet` again once `decide` has recorded the
+ *                         parcels; it then lists one row per legacy submission, by id)
  *   link                  --registration <id> --submission <id> --return <gid> --by --evidence
  *   dispose (a row)       --row <productsorder id> --disposition not-a-return|paid-outside|no-payment-decided --by --evidence
  *   dispose (a subject)   --order <id> --kind shopify_return|amphora_record|label --subject <id>

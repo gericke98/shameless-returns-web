@@ -35,11 +35,15 @@ const world = vi.hoisted(() => ({
   amphora: [] as any[],
   shopify: {} as Record<string, string>,
   shopifyThrows: false,
+  amphoraThrows: false,
   settleCalls: [] as Array<{ submissionId: string; ids: number[] }>,
   alerts: [] as string[],
 }));
 vi.mock("@/lib/server/amphora", () => ({
-  getAmphoraReturnsByIds: async (ids: string[]) => world.amphora.filter((r) => ids.includes(r.id)),
+  getAmphoraReturnsByIds: async (ids: string[]) => {
+    if (world.amphoraThrows) throw new Error("Amphora 503");
+    return world.amphora.filter((r) => ids.includes(r.id));
+  },
 }));
 vi.mock("@/db/queries", async () => ({
   getReturnStatusesByIds: async (ids: string[]) => {
@@ -93,6 +97,7 @@ beforeEach(async () => {
   world.amphora = [];
   world.shopify = { [RETURN]: "OPEN" };
   world.shopifyThrows = false;
+  world.amphoraThrows = false;
   world.settleCalls = [];
   world.alerts = [];
   process.env.CRON_SECRET = "s3cret";
@@ -315,6 +320,29 @@ describe("auto-approve — refusals", () => {
     const run = await call();
     expect(run.status).toBe(502);
     expect(await checkedAt(a.id)).toBeNull();
+    expect(world.settleCalls).toEqual([]);
+  });
+
+  it("D9: a refused run is not silent — one outbox alert per UTC day, queued before the 502", async () => {
+    await received("100", [1]);
+    world.shopifyThrows = true;
+    const day = new Date().toISOString().slice(0, 10);
+    expect((await call()).status).toBe(502);
+    expect((await call()).status).toBe(502);
+    const alerts = await q(`SELECT dedupe_key, subject FROM ops_alerts WHERE dedupe_key LIKE 'auto-approve-refused:%'`);
+    expect(alerts).toEqual([
+      { dedupe_key: `auto-approve-refused:${day}`, subject: `[returns] AUTO-APPROVE REFUSED ITS RUN — Shopify unreadable (${day} UTC)` },
+    ]);
+  });
+
+  it("D9: an Amphora read that fails for every parcel refuses the run the same way", async () => {
+    await received("100", [1]);
+    world.amphoraThrows = true;
+    const day = new Date().toISOString().slice(0, 10);
+    expect((await call()).status).toBe(502);
+    expect(await q(`SELECT dedupe_key FROM ops_alerts WHERE dedupe_key LIKE 'auto-approve-refused:%'`)).toEqual([
+      { dedupe_key: `auto-approve-refused:${day}` },
+    ]);
     expect(world.settleCalls).toEqual([]);
   });
 });

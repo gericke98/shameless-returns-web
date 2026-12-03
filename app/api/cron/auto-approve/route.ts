@@ -3,6 +3,7 @@ import { Budget } from "@/lib/budget";
 import { AmphoraUnreachable, ShopifyUnreachable, runAutoApprove } from "@/lib/settlement/autoApprove";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { systemTarget } from "@/lib/server/identity";
+import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
 
 /**
  * Settle the returns that are already sitting in the warehouse.
@@ -42,6 +43,30 @@ const BUDGET_MS = 60_000;
  * seconds ago would settle. Blank is not a number; it is an absent value, and
  * an absent value takes the default.
  */
+/**
+ * D9: a refused run is never silent. One durable alert per UTC day
+ * (`auto-approve-refused:<date>`, the outbox dedupes the rest of that day's
+ * runs), queued BEFORE the 502 is answered.
+ */
+async function alertRefused(now: Date, provider: "Shopify" | "Amphora", detail: string): Promise<void> {
+  const day = now.toISOString().slice(0, 10);
+  await enqueueOpsAlerts([
+    {
+      dedupeKey: `auto-approve-refused:${day}`,
+      subject: `[returns] AUTO-APPROVE REFUSED ITS RUN — ${provider} unreadable (${day} UTC)`,
+      body: [
+        `The auto-approve run could not read ${provider}, so it refused to settle anything:`,
+        `without that read, paid cannot be told from unpaid.`,
+        ``,
+        `First refusal today: ${now.toISOString()}`,
+        `Error: ${detail}`,
+        ``,
+        `Nothing was paid or stamped. The next run reads again; this alert is sent once per UTC day.`,
+      ].join("\n"),
+    },
+  ]);
+}
+
 function intEnv(name: string, fallback: number): number {
   const value = (process.env[name] ?? "").trim();
   if (value === "") return fallback;
@@ -83,11 +108,13 @@ export async function GET(req: Request) {
   } catch (error) {
     if (error instanceof AmphoraUnreachable) {
       console.error("[auto-approve] could not read Amphora returns:", error.message);
+      await alertRefused(new Date(), "Amphora", error.message);
       return NextResponse.json({ error: "Amphora unreachable" }, { status: 502 });
     }
     if (error instanceof ShopifyUnreachable) {
       // Without it paid cannot be told from unpaid. Refuse the run.
       console.error("[auto-approve] could not read Shopify return statuses:", error.message);
+      await alertRefused(new Date(), "Shopify", error.message);
       return NextResponse.json({ error: "Shopify unreachable" }, { status: 502 });
     }
     throw error;

@@ -57,3 +57,22 @@ export const isMethodChangeRefusal = (code: unknown): code is MethodChangeRefusa
 /** Days ahead a pickup must be (Europe/Madrid calendar days), by how the change is paid. */
 export const PICKUP_MIN_DAYS = 3;
 export const PICKUP_MIN_DAYS_PAY_LINK = 4;
+
+/**
+ * R3-8 item 6: the CLOSED set of reasons a `method-change confirm` attempt is
+ * refused (lib/methodChange/confirm.ts), persisted on its own attempt row.
+ */
+export const METHOD_CHANGE_CONFIRM_REFUSALS = [
+  /** The change is not waiting for a date (its ticket was not sent, or it is already confirmed, done or failed). */
+  "not-awaiting-confirmation",
+  /** The ticket named is not the one the change's pickup wrote on. */
+  "ticket-mismatch",
+  /** Amphora does not list that ticket on the change's frozen Amphora order. */
+  "ticket-not-on-order",
+  /** Amphora lists no message of its own with that stamp on that ticket. */
+  "message-not-found",
+  /** The date is before today (Europe/Madrid). */
+  "date-past",
+] as const;
+
+export type MethodChangeConfirmRefusal = (typeof METHOD_CHANGE_CONFIRM_REFUSALS)[number];

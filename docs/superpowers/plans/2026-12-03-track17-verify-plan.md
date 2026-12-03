@@ -380,3 +380,11 @@ attempt committed during a scan; (c) a run started but never recorded, then veri
   Tests: wake throws transiently → retried and recorded; verified commit during a recovery scan → woken next scan;
   run started but unrecorded then verified → repaired; duplicate wake harmless.
 These land on `feat/f4-track17` (the stack ships as one cutover); `feat/f4-2-3` alone is NOT shippable without W2.
+
+## Fix round record (9616599 R4-10, 2e4f8ec R4-11, 19c911b W1, ba0a053 W2) — F4-2/3 + 17track SHIP (2026-12-03)
+Divergences 1–5 accepted (Codex: FOUNDATION). Codex verify: both R4-10 reproductions and all three recovery holes
+CLOSED; isOrderReference FOUNDATION as input validation; no P1/P2. **SHIP.**
+Coordinator gates at ba0a053: tsc 0, eslint 0, 205 files / 2137 passed; lifecycleRuntime 10/10 (implementer 20/20 ×2).
+Cutover order (load-bearing): 0020 → 0021 → 0022 applied by Santi BEFORE the code serves (Drizzle select lists every
+column — PR #38 outage class). The stack ships as one: feat/f4-2-3 alone is not shippable without W2.
+Still before cutover: D4 screenshots, `free` prefill (Santi), TRACK17_TOKEN + quota plan (Santi; off without it).

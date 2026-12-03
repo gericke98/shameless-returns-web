@@ -42,6 +42,17 @@ export const ChangeMethodBody = z.strictObject({
   }),
 });
 
+/** POST /api/returns/commands/{id}/confirm */
+export const ConfirmBody = z.strictObject({
+  /** The collection date Amphora confirmed, Europe/Madrid calendar date. */
+  date: z.iso.date(),
+  amphoraTicketId: text,
+  /** Amphora's message on that ticket: its `date` stamp exactly as tickets/get returns it. */
+  ticketMessageId: text,
+  by: text,
+  idempotencyKey: z.uuid(),
+});
+
 /** 400 `invalid`, naming the fields (never echoing their values). */
 export function invalidAnswer(detail: string | z.ZodError): Response {
   const said = typeof detail === "string" ? detail : detail.issues.map((i) => `${i.path.join(".") || "(body)"}: ${i.message}`).join("; ");

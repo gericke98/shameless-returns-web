@@ -65,10 +65,19 @@ const record = (id: string, orderId: string) => ({
   id, order_id: `SHP ${orderId}`, external_id: orderId, name: `#${orderId}`, internal_status: "RECEIVED", items: [],
 });
 
-async function order(id: string, over: { method?: string; locator?: string; carrier?: string } = {}) {
+const ATTEMPT_400 = "40040040-0400-4400-8400-000000000400";
+const ATTEMPT_410 = "41041041-0410-4410-8410-000000000410";
+async function order(
+  id: string,
+  over: { method?: string; locator?: string; carrier?: string; attempt?: string | null; verifiedBy?: string | null } = {}
+) {
   await q(
-    `INSERT INTO orders (id, order_number, return_method, locator, carrier, carrier_url) VALUES ($1, $2, $3, $4, $5, $6)`,
-    [id, `#${id}`, over.method ?? null, over.locator ?? null, over.carrier ?? null, over.locator ? "https://track" : null]
+    `INSERT INTO orders (id, order_number, return_method, locator, carrier, carrier_url, tracking_submission_id,
+                         tracking_submitted_at, tracking_verified_at, tracking_verified_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7::uuid, CASE WHEN $4::text IS NULL THEN NULL ELSE '2026-10-01T10:00:00Z'::timestamptz END,
+             CASE WHEN $8::text IS NULL THEN NULL ELSE '2026-10-02T10:00:00Z'::timestamptz END, $8)`,
+    [id, `#${id}`, over.method ?? null, over.locator ?? null, over.carrier ?? null, over.locator ? "https://track" : null,
+     over.attempt ?? null, over.verifiedBy ?? null]
   );
 }
 async function row(id: number, orderId: string, returnId: string | null) {
@@ -87,15 +96,25 @@ async function fixtures() {
   await order("200");
   await row(21, "200", gid("200"));
   await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64) VALUES ('200', 'PQ200', 'x')`);
+  // The customer was told about PQ200 (order-level notification evidence).
+  await q(`UPDATE orders SET last_tracking_key = 'in_transit', last_tracking_locator = 'PQ200' WHERE id = '200'`);
   world.returns["200"] = [{ id: gid("200"), status: "OPEN", lines: manifestOf([21]) }];
   // AMPHORA.
   await order("300");
   await row(31, "300", gid("300"));
   world.returns["300"] = [{ id: gid("300"), status: "OPEN", lines: manifestOf([31]) }];
-  // SELF: an Amphora ticket and the customer's tracking on the order.
-  await order("400", { method: "SELF", locator: "TRK400", carrier: "NACEX" });
+  // SELF: an Amphora ticket and the customer's tracking on the order —
+  // verified (400), still under review (410), overridden by Amphora (420:
+  // the webhook cleared the attempt id and verified as `amphora`).
+  await order("400", { method: "SELF", locator: "TRK400", carrier: "NACEX", attempt: ATTEMPT_400, verifiedBy: "ops" });
   await row(41, "400", gid("400"));
   world.returns["400"] = [{ id: gid("400"), status: "OPEN", lines: manifestOf([41]) }];
+  await order("410", { method: "SELF", locator: "TRK410", carrier: "DHL", attempt: ATTEMPT_410 });
+  await row(411, "410", gid("410"));
+  world.returns["410"] = [{ id: gid("410"), status: "OPEN", lines: manifestOf([411]) }];
+  await order("420", { method: "SELF", locator: "TRK420", carrier: "UPS", attempt: null, verifiedBy: "amphora" });
+  await row(421, "420", gid("420"));
+  world.returns["420"] = [{ id: gid("420"), status: "OPEN", lines: manifestOf([421]) }];
   // Ancient: confirmed, no return identity at all.
   await order("500");
   await row(51, "500", null);
@@ -111,7 +130,9 @@ async function fixtures() {
   await order("700");
   await row(71, "700", gid("700"));
   world.returns["700"] = [{ id: gid("700"), status: "OPEN", lines: manifestOf([71, 79]) }];
-  world.amphora = [record("RET 300", "300"), record("RET 400", "400"), record("RET 600", "600")];
+  world.amphora = [
+    record("RET 300", "300"), record("RET 400", "400"), record("RET 410", "410"), record("RET 420", "420"), record("RET 600", "600"),
+  ];
 }
 
 const cutover = async (write: boolean, residual: number[] = []) =>
@@ -128,7 +149,7 @@ async function operatorSheet(): Promise<string> {
       r.method = "AMPHORA";
       r.amphora_return_id = "RET 600";
     }
-    if (r.order_id === "400") r.method = "SELF";
+    if (["400", "410", "420"].includes(r.order_id)) r.method = "SELF";
     // No record and no label: the operator names the lane (no suggestion exists).
     if (r.order_id === "700") r.method = "CORREOS";
   }
@@ -144,7 +165,8 @@ const state = async () => ({
   submissions: await q(`SELECT order_id, state, provenance FROM return_submissions ORDER BY order_id`),
   shipments: await q(`SELECT order_id, method FROM return_shipments ORDER BY order_id`),
   snapshots: await q(`SELECT order_id, order_columns FROM order_return_snapshots ORDER BY order_id`),
-  attempts: await q(`SELECT t.locator, t.carrier, t.source FROM tracking_attempts t ORDER BY t.locator`),
+  attempts: await q(`SELECT t.id, t.locator, t.carrier, t.source, t.state, t.decided_by, t.submitted_at, t.decided_at
+                       FROM tracking_attempts t ORDER BY t.locator`),
   labels: await q(`SELECT id, registration_id IS NOT NULL AS bound FROM return_labels ORDER BY id`),
 });
 
@@ -172,10 +194,10 @@ beforeEach(async () => {
 describe("cutover-registrations — dry run", () => {
   it("reads every order, lists what blocks, and writes nothing", async () => {
     const report = await cutover(false);
-    expect(report.orders).toBe(6);
-    expect(world.reads).toBe(6);
+    expect(report.orders).toBe(8);
+    expect(world.reads).toBe(8);
     expect(report.ok).toBe(false);
-    expect(report.postconditions.a.map((r: any) => Number(r.id)).sort()).toEqual([21, 31, 41, 51, 61, 62, 71]);
+    expect(report.postconditions.a.map((r: any) => Number(r.id)).sort((x: number, y: number) => x - y)).toEqual([21, 31, 41, 51, 61, 62, 71, 411, 421]);
     expect(await q(`SELECT count(*)::int AS n FROM cutover_evidence`)).toEqual([{ n: 0 }]);
     expect(await q(`SELECT count(*)::int AS n FROM parcel_registrations`)).toEqual([{ n: 0 }]);
   });
@@ -188,6 +210,8 @@ describe("cutover-registrations — the decided cutover", () => {
       ["200-1", "recorded"],
       ["300-1", "recorded"],
       ["400-1", "recorded"],
+      ["410-1", "recorded"],
+      ["420-1", "recorded"],
       ["600-1", "recorded"],
       ["700-1", `held:manifest-mismatch:${gid("700")}:${rli(79)}:0-rows`],
     ]);
@@ -203,8 +227,32 @@ describe("cutover-registrations — the decided cutover", () => {
     // CORREOS: the label is bound and the locator/carrier come from the label (R3-4).
     expect(s.registrations.find((r: any) => r.order_id === "200")).toMatchObject({ locator: "PQ200", carrier: "CORREOS" });
     expect(s.labels).toEqual([{ id: expect.any(Number), bound: true }]);
-    // SELF: the order's tracking became a legacy attempt on its SELF shipment.
-    expect(s.attempts).toEqual([{ locator: "TRK400", carrier: "NACEX", source: "legacy_order" }]);
+    // SELF (Codex F8): each order's tracking became an attempt on its SELF
+    // shipment keeping the recorded id, state, stamps and source; only the
+    // Amphora override (no id recorded) gets a minted id.
+    const at = (iso: string) => new Date(iso);
+    expect(s.attempts).toEqual([
+      { id: ATTEMPT_400, locator: "TRK400", carrier: "NACEX", source: "legacy_order", state: "verified", decided_by: "ops",
+        submitted_at: at("2026-10-01T10:00:00Z"), decided_at: at("2026-10-02T10:00:00Z") },
+      { id: ATTEMPT_410, locator: "TRK410", carrier: "DHL", source: "legacy_order", state: "submitted", decided_by: null,
+        submitted_at: at("2026-10-01T10:00:00Z"), decided_at: null },
+      { id: expect.any(String), locator: "TRK420", carrier: "UPS", source: "amphora_override", state: "verified", decided_by: "amphora",
+        submitted_at: at("2026-10-01T10:00:00Z"), decided_at: at("2026-10-02T10:00:00Z") },
+    ]);
+    // Codex F16: notification history is copied verbatim and left UNBOUND — a
+    // matching locator is not a decision about which parcel it was.
+    expect(await q(`SELECT order_id, registration_id, key, locator FROM notification_history ORDER BY order_id`)).toEqual([
+      { order_id: "200", registration_id: null, key: "in_transit", locator: "PQ200" },
+    ]);
+    // The SELF parcels take the carrier from the Amphora read; Amphora's record carries none here.
+    expect(s.registrations.find((r: any) => r.order_id === "400")).toMatchObject({ amphora_return_id: "RET 400" });
+  });
+
+  it("Codex F16: history copied once a parcel with that locator exists is still unbound", async () => {
+    await cutOver();
+    await q(`DELETE FROM notification_history`);
+    await (await import("@/lib/parcels/cutover")).snapshotOrders(sys as any, ["200"]);
+    expect(await q(`SELECT registration_id, locator FROM notification_history`)).toEqual([{ registration_id: null, locator: "PQ200" }]);
   });
 
   it("--write twice is identical", async () => {

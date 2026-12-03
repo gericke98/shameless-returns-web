@@ -68,9 +68,12 @@ async function manifest(gid: string, ids: number[]) {
 }
 async function decide(returns: string[]) {
   const { recordParcelDecision } = await import("@/lib/parcels/legacyParcel");
+  await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload)
+           VALUES ('100', 'amphora_record', 'RET 7', $1::jsonb) ON CONFLICT DO NOTHING`,
+    [JSON.stringify({ id: "RET 7", internal_status: "FINISHED", carrier: "UPS", carrier_number: "1Z7", carrier_url: "https://ups/1Z7" })]);
   return recordParcelDecision(sys as any, {
     orderId: "100",
-    payload: { returns, method: "AMPHORA", amphoraReturnId: "RET 7", labelId: null, locator: null, carrier: null, carrierUrl: null, status: "FINISHED" },
+    payload: { returns, method: "AMPHORA", amphoraReturnId: "RET 7", labelId: null },
     decidedBy: "santi",
     evidence: { sheetRow: 3 },
   });
@@ -94,6 +97,50 @@ beforeEach(async () => {
 });
 
 describe("recordLegacyParcel", () => {
+  it("Codex F16: a CORREOS parcel keeps Correos' locator and carrier — Amphora's UPS carrier is ignored", async () => {
+    await row(1);
+    await manifest(R1, [1]);
+    await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload)
+             VALUES ('100', 'amphora_record', 'RET 7', $1::jsonb)`,
+      [JSON.stringify({ id: "RET 7", internal_status: "RECEIVED", carrier: "UPS", carrier_number: "1Z7", carrier_url: "https://ups/1Z7" })]);
+    const [label] = await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64) VALUES ('100', 'PQ123ES', 'x') RETURNING id`);
+    const { recordParcelDecision } = await import("@/lib/parcels/legacyParcel");
+    const decision = await recordParcelDecision(sys as any, {
+      orderId: "100",
+      payload: { returns: [R1], method: "CORREOS", amphoraReturnId: "RET 7", labelId: label.id, carrier: "UPS", locator: "1Z7" } as any,
+      decidedBy: "santi",
+      evidence: { sheetRow: 4 },
+    });
+    expect(await record(decision)).toMatchObject({ ok: true });
+    expect(await q(`SELECT locator, carrier, carrier_url, status FROM parcel_registrations`)).toEqual([
+      { locator: "PQ123ES", carrier: "CORREOS", carrier_url: null, status: "RECEIVED" },
+    ]);
+  });
+
+  it("Codex F13: a replay after set-line-action attaches the new owner to the EXISTING manifest line", async () => {
+    await row(1);
+    await row(2, { action: null }); // no action yet: travels unowned
+    await manifest(R1, [1, 2]);
+    const decision = await decide([R1]);
+    expect(await record(decision)).toMatchObject({ ok: true });
+    expect((await snapshot()).lines).toEqual([
+      { productsorder_id: 1, owned: true, sku: "SKU-1" },
+      { productsorder_id: 2, owned: false, sku: "SKU-2" },
+    ]);
+    // set-line-action gives row 2 its action; the replay records its basket.
+    await q(`UPDATE productsorder SET action = 'DEVOLUCIÓN' WHERE id = 2`);
+    const again = await record(decision);
+    expect(again).toMatchObject({ ok: true });
+    const lines = await q(`SELECT l.productsorder_id, l.submission_id, l.shopify_return_line_item_id, sl.submission_id AS line_owner
+                             FROM parcel_lines l LEFT JOIN submission_lines sl
+                               ON sl.productsorder_id = l.productsorder_id AND sl.submission_id = l.submission_id
+                            ORDER BY l.productsorder_id`);
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toMatchObject({ productsorder_id: 2, shopify_return_line_item_id: rli(2) });
+    expect(lines[1].submission_id).not.toBeNull();
+    expect(lines[1].line_owner).toBe(lines[1].submission_id);
+  });
+
   it("records the whole manifest in one parcel: a submission per return × tender, settled siblings unowned and spent", async () => {
     await row(1);
     await row(2, { credit: true });

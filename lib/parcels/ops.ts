@@ -163,7 +163,9 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
     const one = (k: (typeof SHEET_COLUMNS)[number]) => Array.from(new Set(members.map((m) => m[k]).filter(Boolean)));
     const problems: string[] = [];
     if (orders.size !== 1) problems.push("rows of several orders");
-    for (const k of ["method", "amphora_return_id", "label_id", "locator", "carrier", "carrier_url", "status"] as const) {
+    // locator / carrier / carrier_url / status are shown for the operator only:
+    // the registration's facts come from the evidence (R3-4, Codex F16).
+    for (const k of ["method", "amphora_return_id", "label_id"] as const) {
       if (one(k).length > 1) problems.push(`several ${k} values`);
     }
     const method = one("method")[0];
@@ -180,10 +182,6 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
       method: method as ParcelDecisionPayload["method"],
       amphoraReturnId: one("amphora_return_id")[0] ?? null,
       labelId: one("label_id")[0] ? Number(one("label_id")[0]) : null,
-      locator: one("locator")[0] ?? null,
-      carrier: one("carrier")[0] ?? null,
-      carrierUrl: one("carrier_url")[0] ?? null,
-      status: one("status")[0] ?? null,
     };
     if (!opts.write) {
       out.push({ parcel, orderId, decisionId: null, result: `would decide ${JSON.stringify(payload)}` });

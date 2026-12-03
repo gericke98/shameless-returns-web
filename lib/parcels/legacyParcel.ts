@@ -30,6 +30,7 @@ import { getFeeTable } from "@/db/fees";
 import { getProducts } from "@/db/queries";
 import { orders, productsOrder } from "@/db/schema";
 import type { WriteCapability } from "@/lib/server/identity";
+import { rowLocks } from "./locks";
 import { standingReconciliations, submissionOfRow } from "@/lib/settlement/ledger";
 import type { Product } from "@/types";
 import {
@@ -49,14 +50,64 @@ export type ParcelDecisionPayload = {
   /** The Shopify returns (gids) that travel in this parcel. */
   returns: string[];
   method: "CORREOS" | "AMPHORA" | "SELF";
+  /** The Amphora record that travels with this parcel (its by-id read is in cutover_evidence). */
   amphoraReturnId: string | null;
+  /** The Correos label of this parcel (return_labels.id). */
   labelId: number | null;
-  locator: string | null;
-  carrier: string | null;
-  carrierUrl: string | null;
-  /** Amphora's status from the by-id read, when there is a record. */
-  status: string | null;
+  // No locator / carrier / status here (Codex F16, R3-4): the registration's
+  // physical facts come from the EVIDENCE the decision names, never from what
+  // a sheet cell says — see physicalFacts.
 };
+
+type PhysicalFacts = { locator: string | null; carrier: string | null; carrierUrl: string | null; status: string | null };
+
+/**
+ * The registration's physical facts, by field authority (R3-4):
+ *   CORREOS  locator from the decided label (else the snapshot's order
+ *            locator), carrier CORREOS; Amphora's carrier is ignored (it stays
+ *            as read in cutover_evidence) — only its status is kept;
+ *   AMPHORA  locator, carrier, URL and status from the Amphora by-id read;
+ *   SELF     carrier from the Amphora read when there is a ticket, else the
+ *            customer's own tracking as the snapshot holds it (the same source
+ *            the legacy SELF attempt keeps).
+ * A named label or Amphora record with no evidence refuses the decision.
+ */
+async function physicalFacts(orderId: string, payload: ParcelDecisionPayload): Promise<{ ok: true; facts: PhysicalFacts } | { ok: false; held: string }> {
+  let amphora: any = null;
+  if (payload.amphoraReturnId) {
+    const [row] = rowsOf(
+      await readQuery(sql`SELECT payload FROM cutover_evidence
+                           WHERE subject_kind = 'amphora_record' AND subject_id = ${payload.amphoraReturnId} AND order_id = ${orderId}`)
+    );
+    if (!row) return { ok: false, held: `no-amphora-evidence:${payload.amphoraReturnId}` };
+    amphora = row.payload;
+  }
+  let label: { tracking_number: string } | null = null;
+  if (payload.labelId !== null) {
+    const [row] = rowsOf(
+      await readQuery(sql`SELECT tracking_number FROM return_labels WHERE id = ${payload.labelId} AND order_id = ${orderId}`)
+    );
+    if (!row) return { ok: false, held: `no-label:${payload.labelId}` };
+    label = row;
+  }
+  const [snap] = rowsOf(await readQuery(sql`SELECT order_columns FROM order_return_snapshots WHERE order_id = ${orderId}`));
+  const order = (snap?.order_columns ?? {}) as Record<string, string | null>;
+  const text = (v: unknown) => (v === null || v === undefined || String(v).trim() === "" ? null : String(v));
+  const status = amphora ? text(amphora.internal_status) : null;
+  if (payload.method === "CORREOS") {
+    const locator = label ? label.tracking_number : text(order.locator);
+    return { ok: true, facts: { locator, carrier: "CORREOS", carrierUrl: null, status } };
+  }
+  if (payload.method === "AMPHORA" || amphora) {
+    return {
+      ok: true,
+      facts: amphora
+        ? { locator: text(amphora.carrier_number), carrier: text(amphora.carrier), carrierUrl: text(amphora.carrier_url), status }
+        : { locator: null, carrier: null, carrierUrl: null, status: null },
+    };
+  }
+  return { ok: true, facts: { locator: text(order.locator), carrier: text(order.carrier), carrierUrl: text(order.carrier_url), status: null } };
+}
 
 /** The manifest of one Shopify return as the cutover read it by id (`cutover_evidence`). */
 export type ManifestLine = { returnLineItemId: string; quantity: number; sku: string };
@@ -136,6 +187,9 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
   }
   const ids = Array.from(manifest.keys()).sort((a, b) => a - b);
   if (ids.length === 0) return { ok: false, held: "decision-names-no-rows" };
+  const physical = await physicalFacts(orderId, payload);
+  if (!physical.ok) return physical;
+  const facts = physical.facts;
   const settled = await settledRows(ids);
 
   // The registration (one per decision): found again on a rerun.
@@ -197,15 +251,23 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
         RETURNING 1
       ),
       pl AS (
+        -- A manifest line an earlier call of this decision recorded UNOWNED
+        -- (no action yet, Codex F13) gets its owner now — the same line, same
+        -- return line id, quantity and SKU; anything else is not this line.
         INSERT INTO parcel_lines (registration_id, registration_state, order_id, productsorder_id, submission_id,
                                   shopify_return_line_item_id, sku, quantity, source)
         SELECT ${registrationId}::uuid, 'live', ${orderId}, v.productsorder_id, ins.id, v.return_line_item_id, v.sku,
                v.quantity, 'shopify_return_manifest'
           FROM ins, jsonb_to_recordset(${JSON.stringify(lines)}::jsonb)
                AS v(productsorder_id integer, return_line_item_id text, sku text, quantity integer)
+        ON CONFLICT (registration_id, productsorder_id) DO UPDATE SET submission_id = excluded.submission_id
+         WHERE parcel_lines.submission_id IS NULL
+           AND parcel_lines.shopify_return_line_item_id = excluded.shopify_return_line_item_id
+           AND parcel_lines.quantity = excluded.quantity AND parcel_lines.sku = excluded.sku
         RETURNING 1
       )
-    SELECT assert_true((SELECT count(*) FROM ins) = 1, ${`legacy-not-recorded:${gid}`}) AS ok`);
+    SELECT assert_true((SELECT count(*) FROM ins) = 1, ${`legacy-not-recorded:${gid}`}) AS ok,
+           assert_true((SELECT count(*) FROM pl) = ${lines.length}, ${`legacy-line-mismatch:${gid}`}) AS lines_ok`);
   }
 
   // Every other manifest row travels in the parcel too (the WHOLE manifest):
@@ -232,11 +294,14 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
 
   try {
     const results = await writeDb(cap).transact([
-      sql`SELECT id FROM productsorder WHERE id IN ${idListOf(ids)} FOR UPDATE`,
+      // R3-5 (Codex F6): every submission that already holds one of the rows
+      // (an existing owner this decision links), their shipments, the parcels
+      // (the rows' live ones and this decision's), then the rows themselves.
+      ...rowLocks(ids, [registrationId]),
       sql`
         INSERT INTO parcel_registrations (id, order_id, origin, decision_id, amphora_return_id, locator, carrier, carrier_url, status)
-        VALUES (${registrationId}, ${orderId}, 'legacy', ${decisionId}, ${payload.amphoraReturnId}, ${payload.locator},
-                ${payload.carrier}, ${payload.carrierUrl}, ${payload.status})
+        VALUES (${registrationId}, ${orderId}, 'legacy', ${decisionId}, ${payload.amphoraReturnId}, ${facts.locator},
+                ${facts.carrier}, ${facts.carrierUrl}, ${facts.status})
         ON CONFLICT (id) DO NOTHING`,
       sql`SELECT id FROM parcel_registrations WHERE id = ${registrationId} AND decision_id = ${decisionId} FOR UPDATE`,
       ...writes,

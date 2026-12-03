@@ -9,9 +9,10 @@ import "server-only";
 //                with each manifest; Amphora records by order name (all
 //                pages) and each by id (RET records via `order_id`); every
 //                label. Stored write-once in `cutover_evidence`.
-//   snapshot     `order_return_snapshots` (the order's columns and labels),
-//                `notification_history` verbatim, legacy SELF tracking as a
-//                `legacy_order` attempt on the order's SELF shipment.
+//   snapshot     `order_return_snapshots` (the order's columns and labels) and
+//                `notification_history` verbatim, unbound — BEFORE decisions;
+//   attempts     legacy SELF tracking as an attempt on the order's SELF
+//                shipment, keeping its recorded id, state, stamps and source.
 //   decisions    recordLegacyParcel for every decision with no registration
 //                yet (decisions are written by `registration-ops decide`;
 //                NOTHING links without one, S1).
@@ -111,10 +112,7 @@ export async function storeEvidence(job: SystemTarget, items: readonly EvidenceI
   return written;
 }
 
-/**
- * The order-level snapshot, notification history and legacy SELF tracking —
- * each write-once (a rerun changes nothing).
- */
+/** The order-level snapshot and notification history — each write-once (a rerun changes nothing). */
 export async function snapshotOrders(job: SystemTarget, orderIds: readonly string[]): Promise<void> {
   for (const orderId of orderIds) {
     await writeDb(job).execute(sql`
@@ -124,30 +122,51 @@ export async function snapshotOrders(job: SystemTarget, orderIds: readonly strin
                                 'return_status', o.return_status, 'return_method', o.return_method,
                                 'return_submitted_at', o.return_submitted_at, 'tracking_submitted_at', o.tracking_submitted_at,
                                 'last_tracking_key', o.last_tracking_key, 'last_tracking_locator', o.last_tracking_locator,
-                                'tracking_nudge_stage', o.tracking_nudge_stage),
+                                'tracking_nudge_stage', o.tracking_nudge_stage,
+                                'tracking_submission_id', o.tracking_submission_id,
+                                'tracking_verified_at', o.tracking_verified_at, 'tracking_verified_by', o.tracking_verified_by),
              COALESCE((SELECT jsonb_agg(jsonb_build_object('id', l.id, 'tracking_number', l.tracking_number,
                                                            'shipment_id', l.shipment_id) ORDER BY l.id)
                          FROM return_labels l WHERE l.order_id = o.id), '[]'::jsonb)
         FROM orders o WHERE o.id = ${orderId}
       ON CONFLICT (order_id) DO NOTHING`);
+    // Verbatim, and UNBOUND (Codex F16): which parcel a past notification was
+    // about is not inferred from a locator match — no decision binds it here.
     await writeDb(job).execute(sql`
       INSERT INTO notification_history (order_id, registration_id, key, locator, nudge_stage, source)
-      SELECT o.id,
-             (SELECT r.id FROM parcel_registrations r
-               WHERE r.order_id = o.id AND r.state = 'live' AND r.locator IS NOT DISTINCT FROM o.last_tracking_locator
-                 AND o.last_tracking_locator IS NOT NULL
-               ORDER BY r.id LIMIT 1),
-             o.last_tracking_key, o.last_tracking_locator, o.tracking_nudge_stage, 'orders'
+      SELECT o.id, NULL::uuid, o.last_tracking_key, o.last_tracking_locator, COALESCE(o.tracking_nudge_stage, 0), 'orders'
         FROM orders o
        WHERE o.id = ${orderId} AND (o.last_tracking_key IS NOT NULL OR o.tracking_nudge_stage > 0)
       ON CONFLICT (order_id) DO NOTHING`);
-    // Legacy SELF tracking: the order's locator, on its ONE live SELF shipment.
+  }
+}
+
+/**
+ * Legacy SELF tracking → an attempt on the order's ONE live SELF shipment,
+ * write-once, keeping what was recorded (Codex F8): the attempt id is
+ * `orders.tracking_submission_id`; its state is `verified` only when the
+ * order recorded a verification (by whom, when), else `submitted` (under
+ * review); `submitted_at` is the order's own stamp. Only an Amphora override —
+ * which cleared the id (`lib/amphoraWebhook.ts`) and verified as `amphora` —
+ * gets a minted id, with source `amphora_override`. Any other order with a
+ * locator and no id is left for postcondition (g).
+ */
+export async function recordSelfAttempts(job: SystemTarget, orderIds: readonly string[]): Promise<void> {
+  for (const orderId of orderIds) {
     await writeDb(job).execute(sql`
-      INSERT INTO tracking_attempts (shipment_id, locator, carrier, carrier_url, state, decided_by, decided_at, source)
-      SELECT sh.id, o.locator, o.carrier, COALESCE(o.carrier_url, ''), 'verified', 'cutover', now(), 'legacy_order'
+      INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state, decided_by, submitted_at, decided_at, source)
+      SELECT COALESCE(o.tracking_submission_id, gen_random_uuid()), sh.id, o.locator, o.carrier, COALESCE(o.carrier_url, ''),
+             CASE WHEN o.tracking_verified_at IS NOT NULL THEN 'verified' ELSE 'submitted' END,
+             CASE WHEN o.tracking_verified_at IS NOT NULL THEN o.tracking_verified_by END,
+             COALESCE(o.tracking_submitted_at, o.tracking_verified_at, o.return_submitted_at),
+             o.tracking_verified_at,
+             CASE WHEN o.tracking_submission_id IS NULL THEN 'amphora_override' ELSE 'legacy_order' END
         FROM orders o
         JOIN return_shipments sh ON sh.order_id = o.id AND sh.method = 'SELF' AND sh.cancelled_at IS NULL
        WHERE o.id = ${orderId} AND o.return_method = 'SELF' AND o.locator IS NOT NULL AND o.carrier IS NOT NULL
+         AND (o.tracking_submission_id IS NOT NULL
+              OR (o.tracking_verified_by = 'amphora' AND o.tracking_verified_at IS NOT NULL))
+         AND COALESCE(o.tracking_submitted_at, o.tracking_verified_at, o.return_submitted_at) IS NOT NULL
          AND (SELECT count(*) FROM return_shipments x
                WHERE x.order_id = o.id AND x.method = 'SELF' AND x.cancelled_at IS NULL) = 1
          AND NOT EXISTS (SELECT 1 FROM tracking_attempts t WHERE t.shipment_id = sh.id)`);
@@ -368,8 +387,10 @@ export async function runCutover(
   let shortfalls = { bound: 0, unmatched: [] as string[] };
   if (opts.write) {
     evidenceWritten = await storeEvidence(job, items);
-    decisions = await recordPendingDecisions(job, opts.order);
+    // The snapshot first (§6.1): a decision's physical facts read it (R3-4).
     await snapshotOrders(job, orders.map((o) => o.id));
+    decisions = await recordPendingDecisions(job, opts.order);
+    await recordSelfAttempts(job, orders.map((o) => o.id));
     shortfalls = await bindOpenShortfalls(job);
   } else {
     shortfalls.unmatched = rowsOf(

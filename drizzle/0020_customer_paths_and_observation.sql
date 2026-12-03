@@ -155,17 +155,24 @@ CREATE INDEX IF NOT EXISTS "shipment_effects_unplanned_idx"
 ALTER TABLE "parcel_registrations" ADD COLUMN IF NOT EXISTS "fact_version" integer NOT NULL DEFAULT 0;
 ALTER TABLE "parcel_registrations" ADD COLUMN IF NOT EXISTS "refreshed_at" timestamp with time zone;
 ALTER TABLE "parcel_registrations" ADD COLUMN IF NOT EXISTS "status_exception" text;
+-- D1: a non-exception Amphora status outside the rank (e.g. CANCELLED) is
+-- evidence, never only a log line: stored here beside the rank (cleared by a
+-- later ranked read) with an investigation `provider_status` and an alert.
+ALTER TABLE "parcel_registrations" ADD COLUMN IF NOT EXISTS "provider_status" text;
+-- D6: Amphora's `time_received` as last stored by the refresh — the gate's
+-- grace anchor is a STORED fact, never the raw provider record.
+ALTER TABLE "parcel_registrations" ADD COLUMN IF NOT EXISTS "received_at" timestamp with time zone;
 CREATE INDEX IF NOT EXISTS "parcel_registrations_refresh_idx"
   ON "parcel_registrations" ("refreshed_at" NULLS FIRST, "id")
   WHERE "state" = 'live' AND "amphora_return_id" IS NOT NULL;
 
--- ── investigations: two new causes (§7 terminal conflict, §8 stall) ───────
+-- ── investigations: new causes (§7 terminal conflict, §8 stall, D1 provider status, D2 no carrier) ─
 ALTER TABLE "parcel_investigations" DROP CONSTRAINT IF EXISTS "parcel_investigations_cause_check";
 ALTER TABLE "parcel_investigations" ADD CONSTRAINT "parcel_investigations_cause_check" CHECK ("cause" IN (
     'unreadable_count', 'closed_in_shopify_with_payable_lines', 'non_open_shopify_return',
     'no_registration_record', 'not_counted', 'not_in_warehouse', 'awaiting_registration',
     'unreadable_shopify_read', 'missing_return_identity', 'admission_refused',
-    'stalled_before_receipt', 'terminal_conflict'));
+    'stalled_before_receipt', 'terminal_conflict', 'provider_status', 'no_carrier_assigned'));
 
 -- ── notification history: the human binding to a registration (R8, Q4) ───
 ALTER TABLE "notification_history" ADD COLUMN IF NOT EXISTS "bound_by" text;

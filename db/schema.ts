@@ -664,6 +664,8 @@ export const parcelRegistrations = pgTable("parcel_registrations", {
   factVersion: integer("fact_version").notNull().default(0),
   refreshedAt: timestamp("refreshed_at", { withTimezone: true }),
   statusException: text("status_exception"),
+  providerStatus: text("provider_status"),
+  receivedAt: timestamp("received_at", { withTimezone: true }),
 });
 
 export const registrationLinks = pgTable(

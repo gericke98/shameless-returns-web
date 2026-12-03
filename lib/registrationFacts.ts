@@ -14,6 +14,13 @@
 //     (registration, milestone), inserted when first reached.
 //   - Tracking is only ever ADDED: a registration that holds a locator (our
 //     Correos label, a pinned SELF number) keeps it.
+//   - D1: a non-exception status OUTSIDE the rank (e.g. CANCELLED) never moves
+//     the rank either, and is never only logged: it is stored in
+//     `provider_status` (cleared by a later ranked read) and opens the
+//     investigation `provider_status` with an ops alert (refresh.ts, same
+//     statement).
+//   - D6: a stale or conflicting read writes NO count: what the warehouse
+//     counted is only ever taken from a read whose status was written.
 
 export const STATUS_RANK: Readonly<Record<string, number>> = {
   PENDING: 0,
@@ -46,6 +53,8 @@ export const isException = (status: string) => status.startsWith("EXCEPTION");
 export type StoredFacts = {
   status: string | null;
   statusException: string | null;
+  /** D1: the out-of-rank status last stored, if any. */
+  providerStatus: string | null;
   locator: string | null;
   /** The version the facts were read at; the incident key names v + 1. */
   factVersion: number;
@@ -73,8 +82,12 @@ export type FactDecision = {
   stale: string | null;
   /** FINISHED vs FINISHED_REJECTED: a human's (investigation). */
   conflict: string | null;
-  /** A non-exception status outside the rank (e.g. CANCELLED): logged, not written. */
+  /** D1: a non-exception status outside the rank (e.g. CANCELLED): never the rank; investigated. */
   unranked: string | null;
+  /** D1: `provider_status` to store (null clears it), or undefined to keep it. */
+  providerStatus: string | null | undefined;
+  /** D6: whether this read's count (and receipt time) may be stored. */
+  countWritable: boolean;
 };
 
 export function decideFacts(stored: StoredFacts, observed: ObservedFacts): FactDecision {
@@ -87,6 +100,8 @@ export function decideFacts(stored: StoredFacts, observed: ObservedFacts): FactD
     stale: null,
     conflict: null,
     unranked: null,
+    providerStatus: undefined,
+    countWritable: true,
   };
   const status = String(observed.status ?? "").trim().toUpperCase();
 
@@ -118,15 +133,19 @@ export function decideFacts(stored: StoredFacts, observed: ObservedFacts): FactD
   const rank = STATUS_RANK[status];
   if (rank === undefined) {
     decision.unranked = status;
+    if (stored.providerStatus !== status) decision.providerStatus = status;
     return decision;
   }
+  if (stored.providerStatus !== null) decision.providerStatus = null;
   const storedRank = stored.status ? STATUS_RANK[stored.status.toUpperCase()] ?? -1 : -1;
   if (rank === TERMINAL_RANK && storedRank === TERMINAL_RANK && status !== stored.status?.toUpperCase()) {
     decision.conflict = `${stored.status} stored, ${status} observed`;
+    decision.countWritable = false;
     return decision;
   }
   if (rank < storedRank) {
     decision.stale = `${status} observed below ${stored.status}`;
+    decision.countWritable = false;
     return decision;
   }
   if (rank === storedRank) return decision;

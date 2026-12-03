@@ -1,15 +1,9 @@
 import { NextResponse } from "next/server";
-import { type AmphoraReturn } from "@/lib/server/amphora";
 import { Budget } from "@/lib/budget";
 import { refreshRegistrations } from "@/lib/parcels/refresh";
 import { getOrdersWithUnsettledReturns, getReturnStatusesByIds } from "@/db/queries";
 import { decideAutoApprove, type GateLine } from "@/lib/autoApproveGate";
-import {
-  amphoraReturnsByIds,
-  openInvestigation,
-  receiptCoverage,
-  registrationsByIds,
-} from "@/lib/parcels/receipt";
+import { openInvestigation, receiptCoverage, registrationsByIds, storedFactsByIds } from "@/lib/parcels/receipt";
 import { submissionForRow } from "@/lib/settlement/legacy";
 import { systemTarget } from "@/lib/server/identity";
 import { submissionOfRow } from "@/lib/settlement/ledger";
@@ -89,20 +83,14 @@ export async function GET(req: Request) {
   const parcels = await registrationsByIds(
     Array.from(new Set(Array.from(parcelOf.values()).filter((r): r is string => r !== null)))
   );
-  let amphoraById = new Map<string, AmphoraReturn>();
-  if (dry) {
-    // A dry run writes nothing, so it reads without the observer write.
-    try {
-      amphoraById = await amphoraReturnsByIds(parcels.map((p) => p.amphoraReturnId).filter((id): id is string => !!id));
-    } catch (error: any) {
-      console.error("[auto-approve] could not read Amphora returns:", describeError(error));
-      return NextResponse.json({ error: "Amphora unreachable" }, { status: 502 });
-    }
-  }
-  // The observer write (armed runs only: a dry run writes nothing), through
-  // the one writer of a parcel's facts (lib/parcels/refresh.ts, F4-3 §7 R1):
-  // each parcel's own record, read by its stored id, and written only if no
-  // newer refresh landed. The gate below decides from that SAME read.
+  // The observer write (armed runs only: a dry run writes nothing — it
+  // decides from what amphora-sync last stored), through the one writer of a
+  // parcel's facts (lib/parcels/refresh.ts, F4-3 §7 R1): each parcel's own
+  // record, read by its stored id, and written only if no newer refresh landed.
+  //
+  // D6: the gate decides from the parcel's STORED facts, read back after that
+  // write — never from the raw provider record, which the refresh may have
+  // refused (a lower rank, FINISHED vs FINISHED_REJECTED). One source of truth.
   //
   // Codex verify 3: admission decides on the STORED count. A parcel whose
   // refresh was refused in this invocation (a newer refresh, a member joined,
@@ -110,6 +98,8 @@ export async function GET(req: Request) {
   // invocation — its lines are held with a typed reason and the next tick
   // observes it again. No retry here.
   const observationRefused = new Set<string>();
+  /** D6: this run's read was a conflict or a status outside the rank — a human's first. */
+  const factsDisputed = new Map<string, string>();
   if (!dry) {
     const ids = parcels.filter((p) => p.amphoraReturnId).map((p) => p.id);
     const observed = await refreshRegistrations(systemTarget("auto-approve"), ids, Budget.of(OBSERVE_BUDGET_MS));
@@ -119,7 +109,8 @@ export async function GET(req: Request) {
     }
     for (const o of observed) {
       if (o.kind === "refreshed") {
-        amphoraById.set(String(o.record.id), o.record);
+        if (o.decision.conflict) factsDisputed.set(o.registrationId, "receipt:facts-disputed:terminal_conflict");
+        else if (o.decision.unranked) factsDisputed.set(o.registrationId, "receipt:facts-disputed:provider_status");
       } else if (o.kind !== "absent" && o.kind !== "not-refreshable") {
         observationRefused.add(o.registrationId);
         console.warn(`[auto-approve] parcel ${o.registrationId}: observation refused (${o.kind}) — held, observed again next run`);
@@ -127,6 +118,7 @@ export async function GET(req: Request) {
     }
   }
   const coverage = new Map((await receiptCoverage(pendingIds)).map((c) => [c.productsorderId, c]));
+  const storedFacts = await storedFactsByIds(parcels.map((p) => p.id));
   const parcelById = new Map(parcels.map((p) => [p.id, p]));
 
   // One batched Shopify read for the whole run, not one per order.
@@ -191,10 +183,15 @@ export async function GET(req: Request) {
           held.push({ order: label, reason: OBSERVATION_REFUSED });
           continue;
         }
+        const disputed = registrationId ? factsDisputed.get(registrationId) : undefined;
+        if (disputed) {
+          held.push({ order: label, reason: disputed });
+          continue;
+        }
         const parcel = registrationId ? parcelById.get(registrationId) : undefined;
         const verdict = decideAutoApprove({
           lines,
-          amphora: (parcel?.amphoraReturnId ? (amphoraById.get(parcel.amphoraReturnId) as any) : null) ?? null,
+          facts: parcel?.amphoraReturnId ? storedFacts.get(parcel.id) ?? null : null,
           shopifyReturnStatus,
           now: new Date(),
           graceDays,

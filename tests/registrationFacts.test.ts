@@ -6,6 +6,7 @@ import { decideFacts, incidentKey, milestoneKey } from "@/lib/registrationFacts"
 const stored = (over: Partial<Parameters<typeof decideFacts>[0]> = {}) => ({
   status: null as string | null,
   statusException: null as string | null,
+  providerStatus: null as string | null,
   locator: null as string | null,
   factVersion: 4,
   ...over,
@@ -15,13 +16,14 @@ describe("decideFacts", () => {
   it("rank is monotone: higher is written, lower is stale, equal is nothing", () => {
     expect(decideFacts(stored({ status: "APROVED" }), { status: "TRAVELLING" }).status).toBe("TRAVELLING");
     const lower = decideFacts(stored({ status: "RECEIVED" }), { status: "TRAVELLING" });
-    expect(lower).toMatchObject({ status: null, stale: expect.any(String), notify: [] });
+    expect(lower).toMatchObject({ status: null, stale: expect.any(String), notify: [], countWritable: false });
     expect(decideFacts(stored({ status: "TRAVELLING" }), { status: "travelling " })).toMatchObject({ status: null, notify: [] });
   });
 
   it("FINISHED vs FINISHED_REJECTED is a conflict for a human, never a write", () => {
     const d = decideFacts(stored({ status: "FINISHED" }), { status: "FINISHED_REJECTED" });
-    expect(d).toMatchObject({ status: null, conflict: "FINISHED stored, FINISHED_REJECTED observed" });
+    // D6: and its count is never stored.
+    expect(d).toMatchObject({ status: null, conflict: "FINISHED stored, FINISHED_REJECTED observed", countWritable: false });
   });
 
   it("EXCEPTION* is recorded beside the rank; from NULL it is an incident keyed by the next version", () => {
@@ -52,7 +54,21 @@ describe("decideFacts", () => {
     expect(decideFacts(stored({ locator: "PQ1" }), { status: "PENDING", carrierNumber: "CEX9" }).tracking).toBeNull();
   });
 
-  it("a status outside the rank is logged, not written", () => {
-    expect(decideFacts(stored({ status: "APROVED" }), { status: "CANCELLED" })).toMatchObject({ status: null, unranked: "CANCELLED" });
+  it("D1: a status outside the rank never moves the rank; it is stored as provider_status, cleared by a ranked read", () => {
+    expect(decideFacts(stored({ status: "APROVED" }), { status: "CANCELLED" })).toMatchObject({
+      status: null,
+      unranked: "CANCELLED",
+      providerStatus: "CANCELLED",
+    });
+    // Already stored: kept (undefined), still unranked (the investigation is re-asserted).
+    expect(decideFacts(stored({ status: "APROVED", providerStatus: "CANCELLED" }), { status: "CANCELLED" })).toMatchObject({
+      unranked: "CANCELLED",
+      providerStatus: undefined,
+    });
+    expect(decideFacts(stored({ status: "APROVED", providerStatus: "CANCELLED" }), { status: "TRAVELLING" })).toMatchObject({
+      status: "TRAVELLING",
+      providerStatus: null,
+    });
+    expect(decideFacts(stored({ status: "APROVED" }), { status: "TRAVELLING" }).countWritable).toBe(true);
   });
 });

@@ -24,6 +24,7 @@ import { sql } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import { Budget } from "@/lib/budget";
 import { describeError } from "@/lib/describeError";
+import { parseAmphoraStamp } from "@/lib/autoApproveGate";
 import { decideFacts, type FactDecision } from "@/lib/registrationFacts";
 import { getAmphoraReturnsByIds, type AmphoraReturn } from "@/lib/server/amphora";
 import type { WriteCapability } from "@/lib/server/identity";
@@ -59,6 +60,7 @@ type Stored = {
   factVersion: number;
   status: string | null;
   statusException: string | null;
+  providerStatus: string | null;
   locator: string | null;
 };
 
@@ -67,7 +69,7 @@ async function storedFacts(ids: readonly string[]): Promise<Map<string, Stored>>
   const list = sql`${`{${ids.join(",")}}`}::uuid[]`;
   const rows = rowsOf(
     await readQuery(sql`
-      SELECT id, order_id, amphora_return_id, state, fact_version, status, status_exception, locator
+      SELECT id, order_id, amphora_return_id, state, fact_version, status, status_exception, provider_status, locator
         FROM parcel_registrations WHERE id = ANY (${list})`)
   );
   return new Map(
@@ -81,6 +83,7 @@ async function storedFacts(ids: readonly string[]): Promise<Map<string, Stored>>
         factVersion: Number(r.fact_version),
         status: r.status ?? null,
         statusException: r.status_exception ?? null,
+        providerStatus: r.provider_status ?? null,
         locator: r.locator ?? null,
       },
     ])
@@ -145,12 +148,17 @@ export async function refreshRegistration(job: WriteCapability, id: string, budg
 /** The CAS write of one read (step 3). */
 async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn): Promise<RefreshOutcome> {
   const decision = decideFacts(
-    { status: s.status, statusException: s.statusException, locator: s.locator, factVersion: s.factVersion },
+    { status: s.status, statusException: s.statusException, providerStatus: s.providerStatus, locator: s.locator, factVersion: s.factVersion },
     { status: record.internal_status, carrier: record.carrier, carrierNumber: record.carrier_number, carrierUrl: record.carrier_url }
   );
   const observation = observeCount(record);
-  const items = observation.kind === "counted" ? JSON.stringify(observation.items) : null;
+  // D6: a read whose status was refused (stale, conflicting) stores no count
+  // and no receipt time — the stored facts never mix two reads' answers.
+  const items = decision.countWritable && observation.kind === "counted" ? JSON.stringify(observation.items) : null;
+  const receivedMs = decision.countWritable ? parseAmphoraStamp(record.time_received) : null;
+  const receivedAt = receivedMs === null ? null : new Date(receivedMs).toISOString();
   const exceptionWrite = decision.exception !== undefined;
+  const providerStatusWrite = decision.providerStatus !== undefined;
   const t = decision.tracking;
   const keys = `{${decision.notify.map((k) => `"${k}"`).join(",")}}`;
 
@@ -177,6 +185,30 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
       )
     : null;
 
+  // D1: an out-of-rank status is a human's, in the same statement as the write.
+  const providerStatus = decision.unranked
+    ? investigationStatement(
+        { orderId: s.orderId, registrationId: s.id, submissionId: null },
+        "provider_status",
+        `${s.amphoraReturnId}: Amphora status ${decision.unranked} is outside the status rank`,
+        null,
+        sql`EXISTS (SELECT 1 FROM up)`
+      )
+    : null;
+  const providerAlert = decision.unranked
+    ? {
+        dedupeKey: `registration-provider-status:${s.id}:${decision.unranked}`,
+        subject: `[returns] UNKNOWN AMPHORA STATUS — parcel ${s.id}`,
+        body: [
+          `Amphora reports status ${decision.unranked} for parcel ${s.id} (order ${s.orderId}, Amphora ${s.amphoraReturnId}).`,
+          `It is outside the statuses the returns flow understands, so the parcel's status was NOT changed`,
+          `and settlement holds it while the investigation is open.`,
+          `Find out what Amphora means by it, then resolve the investigation:`,
+          `  registration-ops resolve-investigation (cause provider_status, parcel ${s.id})`,
+        ].join("\n"),
+      }
+    : null;
+
   const results = await withFrozenMembers(
     () => registrationMembers(s.id),
     (members) =>
@@ -187,6 +219,8 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
             UPDATE parcel_registrations r
                SET status = COALESCE(${decision.status}::text, r.status),
                    status_exception = CASE WHEN ${exceptionWrite} THEN ${decision.exception ?? null}::text ELSE r.status_exception END,
+                   provider_status = CASE WHEN ${providerStatusWrite} THEN ${decision.providerStatus ?? null}::text ELSE r.provider_status END,
+                   received_at = COALESCE(${receivedAt}::timestamptz, r.received_at),
                    locator = CASE WHEN r.locator IS NULL THEN COALESCE(${t?.locator ?? null}::text, r.locator) ELSE r.locator END,
                    carrier = CASE WHEN r.locator IS NULL AND ${t?.locator ?? null}::text IS NOT NULL THEN ${t?.carrier ?? null}::text ELSE r.carrier END,
                    carrier_url = CASE WHEN r.locator IS NULL AND ${t?.locator ?? null}::text IS NOT NULL THEN ${t?.carrierUrl ?? null}::text ELSE r.carrier_url END,
@@ -205,18 +239,21 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
             RETURNING id
           ),
           inv AS (${conflict ? sql`${conflict}` : sql`SELECT NULL::uuid AS id WHERE false`}),
-          al AS (${incidentAlert ? opsAlertStatement(incidentAlert, sql`EXISTS (SELECT 1 FROM up)`) : sql`SELECT NULL::uuid AS id WHERE false`})
+          pinv AS (${providerStatus ? sql`${providerStatus}` : sql`SELECT NULL::uuid AS id WHERE false`}),
+          al AS (${incidentAlert ? opsAlertStatement(incidentAlert, sql`EXISTS (SELECT 1 FROM up)`) : sql`SELECT NULL::uuid AS id WHERE false`}),
+          pal AS (${providerAlert ? opsAlertStatement(providerAlert, sql`EXISTS (SELECT 1 FROM up)`) : sql`SELECT NULL::uuid AS id WHERE false`})
           SELECT (SELECT count(*) FROM up)::int AS written,
                  COALESCE((SELECT json_agg(id) FROM ms), '[]'::json) AS effects,
-                 (SELECT count(*) FROM al)::int AS alerted`,
+                 (SELECT count(*) FROM al)::int AS alerted,
+                 (SELECT count(*) FROM pal)::int AS provider_alerted`,
       ])
   );
   if (!results.ok) return { kind: MEMBERSHIP_CHANGED, registrationId: s.id, orderId: s.orderId };
   const [row] = results.value[results.value.length - 1] ?? [];
   if (!row || Number(row.written) !== 1) return { kind: "stale-observation", registrationId: s.id, orderId: s.orderId };
   if (incidentAlert && Number(row.alerted) > 0) noteQueued(incidentAlert);
+  if (providerAlert && Number(row.provider_alerted) > 0) noteQueued(providerAlert);
   if (decision.stale) console.warn(`[refresh] parcel ${s.id}: stale observation not written (${decision.stale})`);
-  if (decision.unranked) console.warn(`[refresh] parcel ${s.id}: status ${decision.unranked} is outside the rank — not written`);
   const effects = (typeof row.effects === "string" ? JSON.parse(row.effects) : row.effects ?? []).map(String);
   return { kind: "refreshed", registrationId: s.id, orderId: s.orderId, record, observation, decision, effects };
 }

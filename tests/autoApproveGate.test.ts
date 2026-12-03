@@ -11,7 +11,7 @@ const NOW = new Date("2026-08-25T12:00:00Z");
 function input(over: Partial<GateInput> = {}): GateInput {
   return {
     lines: [{ id: "l1", return_id: "gid://shopify/Return/1", refunded: false, confirmed: true, receipt: "covered" }],
-    amphora: { internal_status: "RECEIVED", time_received: "2026-08-17T12:56:05" },
+    facts: { status: "RECEIVED", statusException: null, receivedAt: new Date("2026-08-17T12:56:05Z"), disputed: null },
     shopifyReturnStatus: { "gid://shopify/Return/1": "OPEN" },
     now: NOW,
     graceDays: 2,
@@ -27,7 +27,7 @@ describe("decideAutoApprove — the happy path", () => {
 
   it("accepts every warehouse status in the allowlist", () => {
     for (const s of ["RECEIVED", "PROCESSING_WAREHOUSE", "FINISHED"]) {
-      const v = decideAutoApprove(input({ amphora: { ...input().amphora!, internal_status: s } }));
+      const v = decideAutoApprove(input({ facts: { ...input().facts!, status: s } }));
       expect(v.settle, s).toBe(true);
     }
   });
@@ -37,19 +37,33 @@ describe("decideAutoApprove — Amphora status is an allowlist", () => {
   it("refuses a status we have never seen, rather than assuming it is fine", () => {
     // No EXCEPTION* return exists in live data, so an unknown string is the
     // realistic case — it must not pay anyone out.
-    const v = decideAutoApprove(input({ amphora: { ...input().amphora!, internal_status: "SOMETHING_NEW" } }));
+    const v = decideAutoApprove(input({ facts: { ...input().facts!, status: "SOMETHING_NEW" } }));
     expect(v).toMatchObject({ settle: false, reason: "status-not-in-warehouse:SOMETHING_NEW" });
   });
 
   it("refuses a return still travelling", () => {
-    const v = decideAutoApprove(input({ amphora: { ...input().amphora!, internal_status: "TRAVELLING" } }));
+    const v = decideAutoApprove(input({ facts: { ...input().facts!, status: "TRAVELLING" } }));
     expect(v.settle).toBe(false);
   });
 
   it("refuses when there is no Amphora record at all", () => {
-    expect(decideAutoApprove(input({ amphora: null }))).toEqual({
+    expect(decideAutoApprove(input({ facts: null }))).toEqual({
       settle: false, reason: "receipt:no_registration_record", investigate: "no_registration_record",
     });
+  });
+});
+
+describe("decideAutoApprove — D6: stored facts only, and disputed facts hold", () => {
+  it("an open terminal conflict or provider-status investigation holds, before anything else is read", () => {
+    for (const cause of ["terminal_conflict", "provider_status"] as const) {
+      const v = decideAutoApprove(input({ facts: { ...input().facts!, status: "FINISHED", disputed: cause } }));
+      expect(v).toEqual({ settle: false, reason: `receipt:facts-disputed:${cause}` });
+    }
+  });
+
+  it("a stored exception holds even while the rank says the warehouse has it", () => {
+    const v = decideAutoApprove(input({ facts: { ...input().facts!, statusException: "EXCEPTION_DAMAGED" } }));
+    expect(v).toEqual({ settle: false, reason: "status-exception:EXCEPTION_DAMAGED" });
   });
 });
 
@@ -86,26 +100,14 @@ describe("decideAutoApprove — Shopify says whether we already paid", () => {
 describe("decideAutoApprove — the grace period", () => {
   it("refuses a return received an hour ago", () => {
     const v = decideAutoApprove(input({
-      amphora: { ...input().amphora!, time_received: "2026-08-25T11:00:00" },
+      facts: { ...input().facts!, receivedAt: new Date("2026-08-25T11:00:00Z") },
     }));
     expect(v).toMatchObject({ settle: false, reason: "within-grace" });
   });
 
-  it("reads a bare stamp as UTC, not as the runner's local time", () => {
-    // Bare and offset-aware forms of the same instant must decide identically,
-    // or the job behaves differently on a laptop than on Vercel.
-    const bare = decideAutoApprove(input({
-      amphora: { ...input().amphora!, time_received: "2026-08-23T11:59:00" },
-    }));
-    const offset = decideAutoApprove(input({
-      amphora: { ...input().amphora!, time_received: "2026-08-23T11:59:00+00:00" },
-    }));
-    expect(bare).toEqual(offset);
-  });
-
   it("refuses when there is no receipt timestamp to measure from", () => {
     const v = decideAutoApprove(input({
-      amphora: { ...input().amphora!, time_received: null },
+      facts: { ...input().facts!, receivedAt: null },
     }));
     expect(v).toMatchObject({ settle: false, reason: "no-receipt-timestamp" });
   });

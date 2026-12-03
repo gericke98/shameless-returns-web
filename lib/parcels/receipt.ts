@@ -178,7 +178,11 @@ export type InvestigationCause =
   /** F4-3 §7: Amphora said FINISHED and FINISHED_REJECTED for one parcel. */
   | "terminal_conflict"
   /** F4-3 §8: dispatched, and no receipt within RECEIPT_BOUND_DAYS. */
-  | "stalled_before_receipt";
+  | "stalled_before_receipt"
+  /** D1: Amphora reported a non-exception status outside the rank (e.g. CANCELLED). */
+  | "provider_status"
+  /** D2: an AMPHORA collection booked (create confirmed) and no carrier assigned within 48 h. */
+  | "no_carrier_assigned";
 
 /** Alerted at once; the rest (waiting on the warehouse) at 14 days, escalated at 21. */
 export const IMMEDIATE_CAUSES = new Set<InvestigationCause>([
@@ -190,6 +194,7 @@ export const IMMEDIATE_CAUSES = new Set<InvestigationCause>([
   "missing_return_identity",
   "admission_refused",
   "terminal_conflict",
+  "provider_status",
 ]);
 export const WAIT_ALERT_DAYS = 14;
 export const WAIT_ESCALATE_DAYS = 21;
@@ -322,6 +327,48 @@ export async function registrationsByIds(ids: readonly string[]): Promise<Parcel
     amphoraReturnId: r.amphora_return_id ? String(r.amphora_return_id) : null,
     state: String(r.state),
   }));
+}
+
+/**
+ * D6: a parcel's Amphora facts AS STORED by the one writer (refresh.ts) — the
+ * only Amphora input settlement decides from, never a raw provider record.
+ * `disputed` names an open investigation that says the stored facts are not a
+ * basis for paying (FINISHED vs FINISHED_REJECTED, a status outside the rank).
+ */
+export type StoredParcelFacts = {
+  id: string;
+  status: string | null;
+  statusException: string | null;
+  receivedAt: Date | null;
+  disputed: InvestigationCause | null;
+};
+
+export const FACT_DISPUTE_CAUSES: readonly InvestigationCause[] = ["terminal_conflict", "provider_status"];
+
+export async function storedFactsByIds(ids: readonly string[]): Promise<Map<string, StoredParcelFacts>> {
+  if (ids.length === 0) return new Map();
+  const list = sql`${`{${ids.join(",")}}`}::uuid[]`;
+  const causes = sql`${`{${FACT_DISPUTE_CAUSES.join(",")}}`}::text[]`;
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT r.id, r.status, r.status_exception, r.received_at,
+             (SELECT i.cause FROM parcel_investigations i
+               WHERE i.registration_id = r.id AND i.resolved_at IS NULL AND i.cause = ANY (${causes})
+               ORDER BY i.cause LIMIT 1) AS disputed
+        FROM parcel_registrations r WHERE r.id = ANY (${list})`)
+  );
+  return new Map(
+    rows.map((r) => [
+      String(r.id),
+      {
+        id: String(r.id),
+        status: r.status ?? null,
+        statusException: r.status_exception ?? null,
+        receivedAt: r.received_at ? new Date(r.received_at) : null,
+        disputed: (r.disputed ?? null) as InvestigationCause | null,
+      },
+    ])
+  );
 }
 
 /** Amphora records by their ids, 50 per call (the API's limit). Absent = not returned (e.g. cancelled). */

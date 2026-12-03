@@ -52,6 +52,7 @@ const parcels = vi.hoisted(() => ({
   stored: {} as Record<string, string>,
   idReads: [] as string[][],
   observed: [] as string[],
+  disputed: {} as Record<string, string>,
   investigations: [] as Array<{ registrationId: string | null; cause: string; detail: string; subject?: any }>,
   /** Orders whose rows travel in no parcel at all (no registration). */
   unparcelled: new Set<string>(),
@@ -88,10 +89,22 @@ vi.mock("@/lib/parcels/receipt", () => {
         const orderId = id.replace(/^reg-/, "");
         return { id, orderId, amphoraReturnId: storedId(orderId), state: "live" };
       }),
-    amphoraReturnsByIds: async (ids: string[]) => {
-      parcels.idReads.push([...ids]);
-      return new Map(state.returns.filter((r) => ids.includes(r.id)).map((r) => [r.id, r]));
-    },
+    // D6: the gate's Amphora input is the parcel's STORED facts — here, what
+    // the refresh (or amphora-sync, for a dry run) stored from the record.
+    storedFactsByIds: async (ids: string[]) =>
+      new Map(
+        ids.flatMap((id) => {
+          const record = state.returns.find((r) => r.id === storedId(id.replace(/^reg-/, "")));
+          if (!record) return [];
+          return [[id, {
+            id,
+            status: record.internal_status ?? null,
+            statusException: null,
+            receivedAt: record.time_received ? new Date(`${record.time_received}${/[Z+]/.test(record.time_received) ? "" : "Z"}`) : null,
+            disputed: parcels.disputed[id] ?? null,
+          }]];
+        })
+      ),
     openInvestigation: async (_job: unknown, subject: any, cause: string, detail: string) => {
       parcels.investigations.push({ registrationId: subject.registrationId, cause, detail, subject });
       return "inv-1";
@@ -221,6 +234,7 @@ beforeEach(() => {
   parcels.observed.length = 0;
   parcels.storedCounts = null;
   parcels.investigations.length = 0;
+  for (const k of Object.keys(parcels.disputed)) delete parcels.disputed[k];
   parcels.unparcelled.clear();
   settleCalls.length = 0;
   settleCaps.length = 0;

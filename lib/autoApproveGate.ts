@@ -36,16 +36,25 @@ export type GateLine = {
   receipt: ReceiptOutcome | null;
 };
 
-export type GateAmphoraReturn = {
-  internal_status: string;
-  time_received?: string | null;
+/**
+ * D6: the parcel's Amphora facts AS STORED by the one writer of them
+ * (lib/parcels/refresh.ts) — never the raw provider record, which the refresh
+ * may have refused (a lower rank, a terminal conflict).
+ */
+export type GateParcelFacts = {
+  status: string | null;
+  statusException: string | null;
+  /** Amphora's time_received, as stored. */
+  receivedAt: Date | null;
+  /** An open investigation saying the stored facts are no basis for paying. */
+  disputed: InvestigationCause | null;
 };
 
 export type GateInput = {
   /** The pending rows of one registration. */
   lines: GateLine[];
-  /** The registration's OWN Amphora record, read by its stored id. */
-  amphora: GateAmphoraReturn | null;
+  /** The registration's stored Amphora facts (null: no parcel). */
+  facts: GateParcelFacts | null;
   /** Shopify `Return.status` by return gid. A gid ABSENT from this map could
    *  not be read, and must never be treated as OPEN. */
   shopifyReturnStatus: Record<string, string | undefined>;
@@ -75,6 +84,10 @@ export function decideAutoApprove(input: GateInput): GateVerdict {
   const pending = input.lines.filter((l) => l.confirmed === true && !l.refunded);
   if (pending.length === 0) return { settle: false, reason: "nothing-to-settle" };
 
+  // D6: facts a human must reconcile first are no basis for anything below.
+  // The investigation is already open (the refresh opened it); this only holds.
+  if (input.facts?.disputed) return { settle: false, reason: `receipt:facts-disputed:${input.facts.disputed}` };
+
   // Did the goods come back? The parcel's aggregate receipt decision, per SKU
   // and net of every reservation (F4-4a): a row is covered only when the
   // whole parcel's unreserved demand of its SKU is.
@@ -90,14 +103,15 @@ export function decideAutoApprove(input: GateInput): GateVerdict {
     }
   }
 
-  const ret = input.amphora;
-  if (!ret) return { settle: false, reason: "receipt:no_registration_record", investigate: "no_registration_record" };
-  const status = String(ret.internal_status ?? "").trim().toUpperCase();
+  const facts = input.facts;
+  if (!facts) return { settle: false, reason: "receipt:no_registration_record", investigate: "no_registration_record" };
+  if (facts.statusException) return { settle: false, reason: `status-exception:${facts.statusException}` };
+  const status = String(facts.status ?? "").trim().toUpperCase();
   if (!WAREHOUSE_STATUSES.has(status)) {
     return { settle: false, reason: `status-not-in-warehouse:${status || "(empty)"}` };
   }
-  const receivedAt = parseAmphoraStamp(ret.time_received);
-  if (receivedAt == null) return { settle: false, reason: "no-receipt-timestamp" };
+  const receivedAt = facts.receivedAt ? facts.receivedAt.getTime() : null;
+  if (receivedAt == null || !Number.isFinite(receivedAt)) return { settle: false, reason: "no-receipt-timestamp" };
   if (input.now.getTime() - receivedAt < input.graceDays * MS_PER_DAY) {
     return { settle: false, reason: "within-grace" };
   }

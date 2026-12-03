@@ -135,3 +135,74 @@ describe("auto-approve — a refused observation is no basis for settlement (Cod
     expect(await q(`SELECT count(*)::int AS n FROM settlement_operations`)).toEqual([{ n: 0 }]);
   });
 });
+
+describe("auto-approve — D6: the gate decides from STORED facts; a refused read is no basis", () => {
+  it("stored FINISHED_REJECTED, a fresh read says FINISHED with every unit counted: held, no reservation, no operation, count unchanged", async () => {
+    const a = await seedSubmission(env.pg, { lines: [line(1), line(2)], parcel: { received: "none" } });
+    seeded.set(a.id, a);
+    const reg = a.registrationId!;
+    await q(`UPDATE parcel_registrations SET status = 'FINISHED_REJECTED' WHERE id = $1`, [reg]);
+    const before = (await q(`SELECT received_items, received_at FROM parcel_registrations WHERE id = $1`, [reg]))[0];
+    world.amphora = [{
+      id: `RET ${reg}`, order_id: "SHP 100", external_id: "100", internal_status: "FINISHED",
+      time_received: "2026-08-17T12:56:05", time_processed: "2026-08-17T13:00:00",
+      items: [{ sku: "SKU-1", quantity: "1", quantity_received: "1" }, { sku: "SKU-2", quantity: "1", quantity_received: "1" }],
+    }];
+
+    const run = await call();
+    expect(run.status).toBe(200);
+    expect(run.body.held).toEqual([{ order: "#100", reason: "receipt:facts-disputed:terminal_conflict" }]);
+    expect(await q(`SELECT count(*)::int AS n FROM receipt_reservations WHERE source <> 'historical'`)).toEqual([{ n: 0 }]);
+    expect(await q(`SELECT count(*)::int AS n FROM settlement_operations`)).toEqual([{ n: 0 }]);
+    expect((await q(`SELECT received_items, received_at, status FROM parcel_registrations WHERE id = $1`, [reg]))[0]).toEqual({
+      ...before,
+      status: "FINISHED_REJECTED",
+    });
+    expect(await q(`SELECT cause FROM parcel_investigations WHERE registration_id = $1 AND resolved_at IS NULL`, [reg])).toEqual([
+      { cause: "terminal_conflict" },
+    ]);
+
+    // The next run's read agrees with nothing new: the open investigation still holds the parcel.
+    const again = await call();
+    expect(again.body.held).toEqual([{ order: "#100", reason: "receipt:facts-disputed:terminal_conflict" }]);
+    expect(await q(`SELECT count(*)::int AS n FROM settlement_operations`)).toEqual([{ n: 0 }]);
+  });
+
+  it("D1: a status outside the rank holds the parcel and opens provider_status; the stored rank is untouched", async () => {
+    const a = await seedSubmission(env.pg, { lines: [line(1)], parcel: { received: "all" } });
+    seeded.set(a.id, a);
+    const reg = a.registrationId!;
+    await q(`UPDATE parcel_registrations SET status = 'RECEIVED', received_at = '2026-08-17T12:56:05Z' WHERE id = $1`, [reg]);
+    world.amphora = [{
+      id: `RET ${reg}`, order_id: "SHP 100", external_id: "100", internal_status: "CANCELLED",
+      time_received: "2026-08-17T12:56:05", time_processed: "2026-08-17T13:00:00",
+      items: [{ sku: "SKU-1", quantity: "1", quantity_received: "1" }],
+    }];
+    const run = await call();
+    expect(run.body.held).toEqual([{ order: "#100", reason: "receipt:facts-disputed:provider_status" }]);
+    expect(await q(`SELECT count(*)::int AS n FROM settlement_operations`)).toEqual([{ n: 0 }]);
+    expect((await q(`SELECT status, provider_status FROM parcel_registrations WHERE id = $1`, [reg]))[0]).toEqual({
+      status: "RECEIVED",
+      provider_status: "CANCELLED",
+    });
+    expect(await q(`SELECT cause FROM parcel_investigations WHERE registration_id = $1`, [reg])).toEqual([{ cause: "provider_status" }]);
+    expect((await q(`SELECT dedupe_key FROM ops_alerts`)).map((r) => r.dedupe_key)).toContain(`registration-provider-status:${reg}:CANCELLED`);
+  });
+
+  it("a consistent read settles from the stored facts it wrote (status, count, receipt time)", async () => {
+    const a = await seedSubmission(env.pg, { lines: [line(1)], parcel: { received: "none" } });
+    seeded.set(a.id, a);
+    const reg = a.registrationId!;
+    world.amphora = [{
+      id: `RET ${reg}`, order_id: "SHP 100", external_id: "100", internal_status: "RECEIVED",
+      time_received: "2026-08-17T12:56:05", time_processed: "2026-08-17T13:00:00",
+      items: [{ sku: "SKU-1", quantity: "1", quantity_received: "1" }],
+    }];
+    const run = await call();
+    expect(run.body.held).toEqual([]);
+    expect(run.body.settled).toBe(1);
+    expect((await q(`SELECT received_at FROM parcel_registrations WHERE id = $1`, [reg]))[0].received_at.toISOString()).toBe(
+      "2026-08-17T12:56:05.000Z"
+    );
+  });
+});

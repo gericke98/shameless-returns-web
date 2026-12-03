@@ -199,3 +199,25 @@ flight → refusal persisted.
 Build order: B1 foundations (R2-1 fence, R3-1 relation, R3-2 refund ledger, R3-7 holder) → B2 command + effects +
 confirmation + wake (C1–C5, R2-3..R2-9, R3-3..R3-6) → B3 gateway API (C6) → one Codex code review.
 Live check before arming (unchanged): approve-without-carrier on one controlled case with Santi's OK.
+
+## R3-8 Gateway contract review (shameless-gateway-87, 2026-12-03) — all 7 accepted (coordinator, binding; builds in B3)
+1. `GET /api/returns?shopifyOrderId=<gid>` → `[{submissionId, method, state, amphoraReturnId, amphoraOrderId}]`,
+   read-only; never by order name.
+2. Preview returns `agreementVersion` (= `admission_seq`) and `currency:'EUR'`. POST carries `expected
+   {agreementVersion, oldChargedFeeCents, newChargedFeeCents, settlement, amountCents}`; the request statement
+   compares it under the locks; any difference → refusal `price-changed`, persisted like every refusal.
+3. Same key + different body → **422 `idempotency-conflict`** (distinct from 409 refusals); a closed refusal-code enum
+   (`RefusalCode` union, exported in the API doc) — the enum is generated from the type, no free-text codes.
+4. GET command echoes the immutable request, `terminal: boolean`; unknown id → 404 `{"error":"command-not-found"}`.
+   The command row (accepted or refused) is written in the SAME transaction that decides the POST's answer; for a
+   pay link the row is inserted `awaiting_payment` first, then the Stripe session (idempotency key
+   `method-change:<id>`) is attached by CAS, so a lost response is always findable.
+5. returns-web sends the pay-link email (effect `notify pay-link:<id>`, owned by the command); POST/GET return
+   `payUrl` + `payExpiresAt`. Email copy → Santi (with the D4 copy batch).
+6. `POST /api/returns/commands/{id}/confirm {date, amphoraTicketId, ticketMessageId, by, idempotencyKey}` — the same
+   function as the CLI; it READS Amphora to verify the ticket belongs to the frozen `amphora_order_id` and the message
+   exists on it; same replay/conflict rules; confirm attempts are their own idempotent rows.
+7. `pickupDate` = Europe/Madrid calendar date; refusal codes `pickup-too-soon`, `pickup-weekend`,
+   `pickup-too-soon-for-pay-link`; Bearer `GATEWAY_SECRET` (gateway stores it as RETURNS_WEB_SECRET); NO customer
+   email/address in any response (ids and money only).
+The gateway will not call POST until the live approve-without-carrier check has passed and is recorded.

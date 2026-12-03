@@ -1,0 +1,22 @@
+{
+ "request": {
+  "number": "610003228800080017",
+  "carrier": 100189
+ },
+ "response": {
+  "code": 0,
+  "data": {
+   "accepted": [],
+   "rejected": [
+    {
+     "carrier": 100189,
+     "number": "610003228800080017",
+     "error": {
+      "code": -18010019,
+      "message": "The 'destination_postal_code' field is required for this tracking. Please provide postal code. Example: '123456'."
+     }
+    }
+   ]
+  }
+ }
+}

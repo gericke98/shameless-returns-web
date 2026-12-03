@@ -1,0 +1,496 @@
+{
+ "request": {
+  "number": "JJD00026866038333887001",
+  "carrier": 100392
+ },
+ "response": {
+  "code": 0,
+  "data": {
+   "accepted": [
+    {
+     "number": "JJD00026866038333887001",
+     "carrier": 100392,
+     "param": null,
+     "tag": "",
+     "track_info": {
+      "shipping_info": {
+       "shipper_address": {
+        "country": "ES",
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       },
+       "recipient_address": {
+        "country": "IT",
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      "latest_status": {
+       "status": "Exception",
+       "sub_status": "Exception_Returning",
+       "sub_status_descr": null
+      },
+      "latest_event": {
+       "time_iso": "2026-11-27T12:14:00+02:00",
+       "time_utc": "2026-11-27T10:14:00Z",
+       "time_raw": {
+        "date": "2026-11-27",
+        "time": "12:14:00",
+        "timezone": null
+       },
+       "description": "In transit in",
+       "location": "Italy",
+       "stage": null,
+       "sub_status": "Exception_Returning",
+       "address": {
+        "country": "IT",
+        "state": null,
+        "city": "Italy",
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      "time_metrics": {
+       "days_after_order": 13,
+       "days_of_transit": 13,
+       "days_of_transit_done": 0,
+       "days_after_last_update": 6,
+       "estimated_delivery_date": {
+        "source": null,
+        "from": null,
+        "to": null
+       }
+      },
+      "milestone": [
+       {
+        "key_stage": "InfoReceived",
+        "time_iso": null,
+        "time_utc": null,
+        "time_raw": {
+         "date": null,
+         "time": null,
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "PickedUp",
+        "time_iso": null,
+        "time_utc": null,
+        "time_raw": {
+         "date": null,
+         "time": null,
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "Departure",
+        "time_iso": null,
+        "time_utc": null,
+        "time_raw": {
+         "date": null,
+         "time": null,
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "Arrival",
+        "time_iso": null,
+        "time_utc": null,
+        "time_raw": {
+         "date": null,
+         "time": null,
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "AvailableForPickup",
+        "time_iso": null,
+        "time_utc": null,
+        "time_raw": {
+         "date": null,
+         "time": null,
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "OutForDelivery",
+        "time_iso": "2026-11-26T13:29:00+02:00",
+        "time_utc": "2026-11-26T11:29:00Z",
+        "time_raw": {
+         "date": "2026-11-26",
+         "time": "13:29:00",
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "Delivered",
+        "time_iso": null,
+        "time_utc": null,
+        "time_raw": {
+         "date": null,
+         "time": null,
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "Returning",
+        "time_iso": "2026-11-26T14:35:00+02:00",
+        "time_utc": "2026-11-26T12:35:00Z",
+        "time_raw": {
+         "date": "2026-11-26",
+         "time": "14:35:00",
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "Returned",
+        "time_iso": null,
+        "time_utc": null,
+        "time_raw": {
+         "date": null,
+         "time": null,
+         "timezone": null
+        }
+       }
+      ],
+      "misc_info": {
+       "risk_factor": 0,
+       "service_type": "B2C",
+       "weight_raw": "2",
+       "weight_kg": null,
+       "pieces": "1",
+       "dimensions": null,
+       "customer_number": null,
+       "reference_number": "SHP 13581690175814",
+       "local_number": null,
+       "local_provider": null,
+       "local_key": 0
+      },
+      "tracking": {
+       "providers_hash": -54704647,
+       "providers": [
+        {
+         "provider": {
+          "key": 100392,
+          "name": "DHL Parcel (ES)",
+          "alias": "DHL Parcel (ES)",
+          "tel": "+34 932982816",
+          "homepage": "https://www.dhl.com/es-en/parcel/home.html",
+          "country": "ES"
+         },
+         "provider_lang": null,
+         "service_type": "B2C",
+         "latest_sync_status": "Success",
+         "latest_sync_time": "2026-12-03T00:43:41Z",
+         "events_hash": 1690947912,
+         "provider_tips": null,
+         "events": [
+          {
+           "time_iso": "2026-11-27T12:14:00+02:00",
+           "time_utc": "2026-11-27T10:14:00Z",
+           "time_raw": {
+            "date": "2026-11-27",
+            "time": "12:14:00",
+            "timezone": null
+           },
+           "description": "In transit in",
+           "location": "Italy",
+           "stage": null,
+           "sub_status": "Exception_Returning",
+           "address": {
+            "country": "IT",
+            "state": null,
+            "city": "Italy",
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-26T14:35:00+02:00",
+           "time_utc": "2026-11-26T12:35:00Z",
+           "time_raw": {
+            "date": "2026-11-26",
+            "time": "14:35:00",
+            "timezone": null
+           },
+           "description": "Shipment being returned to sender",
+           "location": "Italy",
+           "stage": "Returning",
+           "sub_status": "Exception_Returning",
+           "address": {
+            "country": "IT",
+            "state": null,
+            "city": "Italy",
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-26T14:35:00+02:00",
+           "time_utc": "2026-11-26T12:35:00Z",
+           "time_raw": {
+            "date": "2026-11-26",
+            "time": "14:35:00",
+            "timezone": null
+           },
+           "description": "Incorrect address details: delivery not possible",
+           "location": "Italy",
+           "stage": null,
+           "sub_status": "DeliveryFailure_InvalidAddress",
+           "address": {
+            "country": "IT",
+            "state": null,
+            "city": "Italy",
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-26T13:29:00+02:00",
+           "time_utc": "2026-11-26T11:29:00Z",
+           "time_raw": {
+            "date": "2026-11-26",
+            "time": "13:29:00",
+            "timezone": null
+           },
+           "description": "Out for delivery",
+           "location": "Italy",
+           "stage": "OutForDelivery",
+           "sub_status": "OutForDelivery_Other",
+           "address": {
+            "country": "IT",
+            "state": null,
+            "city": "Italy",
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-26T09:11:00+02:00",
+           "time_utc": "2026-11-26T07:11:00Z",
+           "time_raw": {
+            "date": "2026-11-26",
+            "time": "09:11:00",
+            "timezone": null
+           },
+           "description": "In transit in",
+           "location": "Italy",
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": "IT",
+            "state": null,
+            "city": "Italy",
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-25T14:40:00+02:00",
+           "time_utc": "2026-11-25T12:40:00Z",
+           "time_raw": {
+            "date": "2026-11-25",
+            "time": "14:40:00",
+            "timezone": null
+           },
+           "description": "Arrived at",
+           "location": "Italy",
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": "IT",
+            "state": null,
+            "city": "Italy",
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-25T14:40:00+02:00",
+           "time_utc": "2026-11-25T12:40:00Z",
+           "time_raw": {
+            "date": "2026-11-25",
+            "time": "14:40:00",
+            "timezone": null
+           },
+           "description": "In transit in",
+           "location": "Italy",
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": "IT",
+            "state": null,
+            "city": "Italy",
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-24T02:48:00+02:00",
+           "time_utc": "2026-11-24T00:48:00Z",
+           "time_raw": {
+            "date": "2026-11-24",
+            "time": "02:48:00",
+            "timezone": null
+           },
+           "description": "Departed from",
+           "location": "Barcelona",
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": "Barcelona",
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-23T06:28:00+02:00",
+           "time_utc": "2026-11-23T04:28:00Z",
+           "time_raw": {
+            "date": "2026-11-23",
+            "time": "06:28:00",
+            "timezone": null
+           },
+           "description": "In transit in",
+           "location": "Barcelona",
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": "Barcelona",
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-20T23:44:00+02:00",
+           "time_utc": "2026-11-20T21:44:00Z",
+           "time_raw": {
+            "date": "2026-11-20",
+            "time": "23:44:00",
+            "timezone": null
+           },
+           "description": "Shipment data received",
+           "location": "Madrid",
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": "Madrid",
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-20T23:31:00+02:00",
+           "time_utc": "2026-11-20T21:31:00Z",
+           "time_raw": {
+            "date": "2026-11-20",
+            "time": "23:31:00",
+            "timezone": null
+           },
+           "description": "Departed from",
+           "location": "Madrid",
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": "Madrid",
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          }
+         ]
+        }
+       ]
+      }
+     },
+     "lang": null,
+     "destination_postal_code": null,
+     "origin_country": null,
+     "origin_city": null,
+     "origin_state": null,
+     "origin_postal_code": null,
+     "destination_country": null,
+     "destination_city": null,
+     "destination_state": null,
+     "service_type": null,
+     "ship_date": null,
+     "shipper": null,
+     "consignee": null,
+     "phone_number_last_4": null,
+     "phone_number": null,
+     "cpf_or_cnpj": null,
+     "special_tracking_info": null,
+     "labels": null
+    }
+   ],
+   "rejected": []
+  }
+ }
+}

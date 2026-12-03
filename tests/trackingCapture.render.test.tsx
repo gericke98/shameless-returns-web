@@ -20,8 +20,8 @@ const sentSubmissions: string[] = [];
 vi.mock("@/actions/tracking", () => ({
   submitTracking: (input: any) =>
     sentSubmissions.push(input.submissionId) && input.trackingUrl === undefined
-      ? submitReturnTracking(input.expectedOrderId, input.carrierCode, input.trackingNumber)
-      : submitReturnTracking(input.expectedOrderId, input.carrierCode, input.trackingNumber, input.trackingUrl),
+      ? submitReturnTracking(input.expectedOrderId, input.carrierOption, input.trackingNumber)
+      : submitReturnTracking(input.expectedOrderId, input.carrierOption, input.trackingNumber, input.trackingUrl),
 }));
 
 vi.mock("@/lib/i18n/context", () => ({

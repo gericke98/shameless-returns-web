@@ -6,7 +6,7 @@ import { submitTracking } from "@/actions/tracking";
 import { useCallAction } from "@/lib/callAction";
 import {
   CARRIERS,
-  carrierByCode,
+  carrierById,
   checkTrackingNumber,
   type TrackingNumberProblem,
 } from "@/lib/carriers";
@@ -30,7 +30,8 @@ import { useT } from "@/lib/i18n/context";
  */
 export function TrackingCapture({ id, submissionId, orderNumber }: { id: string; submissionId: string; orderNumber: string }) {
   const t = useT();
-  const [carrier, setCarrier] = useState(CARRIERS[0].code);
+  // The OPTION's id (17track R4-1): "DHL Parcel (Spain)" and "DHL" share an Amphora code.
+  const [carrier, setCarrier] = useState(CARRIERS[0].id);
   const [number, setNumber] = useState("");
   const [link, setLink] = useState("");
   const [confirming, setConfirming] = useState(false);
@@ -48,7 +49,7 @@ export function TrackingCapture({ id, submissionId, orderNumber }: { id: string;
 
   // Derived during render: whether this carrier needs the customer's link,
   // and whether what they typed is one.
-  const option = carrierByCode(carrier);
+  const option = carrierById(carrier);
   const needsLink = option?.link.kind === "customer";
   const trimmed = number.trim();
   // The server's own check (lib/carriers), run as the customer types.
@@ -86,7 +87,7 @@ export function TrackingCapture({ id, submissionId, orderNumber }: { id: string;
           }}
         >
           {CARRIERS.map((c) => (
-            <option key={c.code} value={c.code}>
+            <option key={c.id} value={c.id}>
               {c.label}
             </option>
           ))}
@@ -185,7 +186,7 @@ export function TrackingCapture({ id, submissionId, orderNumber }: { id: string;
             const outcome = await callAction(submitTracking, {
               expectedOrderId: id,
               submissionId,
-              carrierCode: carrier,
+              carrierOption: carrier,
               trackingNumber: trimmed,
               ...(needsLink ? { trackingUrl: link.trim() } : {}),
             });

@@ -23,8 +23,8 @@ vi.mock("@/lib/server/submissionScope", () => ({
 let verdict: "verified" | "unknown" | "unreadable" = "verified";
 const lookedUp: Array<{ verifier: string; number: string }> = [];
 vi.mock("@/lib/carrierLookup", () => ({
-  verifyWithCarrier: async (verifier: string, number: string) => {
-    lookedUp.push({ verifier, number });
+  verifyWithCarrier: async (option: { verify: string }, number: string) => {
+    lookedUp.push({ verifier: option.verify, number });
     return verdict;
   },
 }));
@@ -60,7 +60,7 @@ async function submit(carrier = "DHL", number = "JD0123456789", url?: unknown, s
   return submitTracking({
     expectedOrderId: order.id,
     submissionId,
-    carrierCode: carrier,
+    carrierOption: carrier,
     trackingNumber: number,
     ...(url === undefined ? {} : { trackingUrl: url as string }),
   });
@@ -107,7 +107,7 @@ describe("refused before anything is written", () => {
     const { submitTracking } = await import("@/actions/tracking");
     for (const junk of [{ toString: () => "1Z999" }, ["1Z999"], 1234, null, undefined]) {
       expect(
-        await submitTracking({ expectedOrderId: order.id, submissionId: SUB, carrierCode: "DHL", trackingNumber: junk as any })
+        await submitTracking({ expectedOrderId: order.id, submissionId: SUB, carrierOption: "DHL", trackingNumber: junk as any })
       ).toEqual({ ok: false, reason: "invalid-input" });
     }
     expect(attempts).toEqual([]);

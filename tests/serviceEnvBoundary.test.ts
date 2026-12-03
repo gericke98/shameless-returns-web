@@ -35,6 +35,7 @@ const SERVICE_KEYS = new Set([
   "POSTMARK_SERVER_TOKEN",
   "STRIPE_API_KEY",
   "STRIPE_WEBHOOK_SECRET",
+  "TRACK17_TOKEN",
 ]);
 
 // Paths whose reads are allowed by policy (tooling, tests, docs, SQL, static files).

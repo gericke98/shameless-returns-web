@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CARRIERS, carrierByCode, checkTrackingNumber, isOrderReference, nacexParts } from "@/lib/carriers";
+import { CARRIERS, carrierById, checkTrackingNumber, isOrderReference, nacexParts } from "@/lib/carriers";
 
 // Each built link was opened in a browser on 2026-11-24 and lands on the
 // number's tracking. These pin the exact shapes that were checked.
@@ -18,7 +18,7 @@ const CHECKED: Record<string, [string, string]> = {
 
 describe("carrier tracking links", () => {
   it.each(Object.entries(CHECKED))("%s builds the link that was checked", (code, [n, url]) => {
-    const c = carrierByCode(code)!;
+    const c = carrierById(code)!;
     expect(c.link.kind).toBe("built");
     if (c.link.kind === "built") expect(c.link.build(n)).toBe(url);
   });
@@ -28,9 +28,15 @@ describe("carrier tracking links", () => {
     expect(customer.sort()).toEqual(["MRW", "OTHER"]);
   });
 
-  it("codes are unique and none would be read as Correos's own label", () => {
-    const codes = CARRIERS.map((c) => c.code);
-    expect(new Set(codes).size).toBe(codes.length);
+  it("option ids are unique; a service-specific option keeps its Amphora code (17track R4-1)", () => {
+    const ids = CARRIERS.map((c) => c.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(carrierById("DHL_PARCEL_ES")!.code).toBe("DHL");
+    expect(carrierById("GLS_ES")!.code).toBe("GLS");
+    // Every code is one of the Amphora carriers that existed before the option ids.
+    expect([...new Set(CARRIERS.map((c) => c.code))].sort()).toEqual(
+      ["ANPOST", "BPOST", "CORREOS", "CTT", "DHL", "FEDEX", "GLS", "MRW", "NACEX", "OTHER", "ROYALMAIL", "SEUR", "UPS"]
+    );
   });
 });
 
@@ -57,13 +63,13 @@ describe("isOrderReference", () => {
 
 describe("checkTrackingNumber — the one check the portal and the server share", () => {
   const order = { orderNumber: "#313127", id: "13579117199686" };
-  const dhl = carrierByCode("DHL")!;
+  const dhl = carrierById("DHL")!;
   it.each([
     [dhl, { n: 1 }, "empty-tracking"],
     [dhl, "   ", "empty-tracking"],
     [dhl, "1".repeat(65), "too-long"],
     [dhl, "#313127", "order-number"],
-    [carrierByCode("NACEX")!, "13972666", "wrong-format"],
+    [carrierById("NACEX")!, "13972666", "wrong-format"],
   ] as const)("%#: refuses with %s", (carrier, raw, reason) => {
     expect(checkTrackingNumber(carrier, raw, order)).toEqual({ ok: false, reason });
   });
@@ -74,6 +80,6 @@ describe("checkTrackingNumber — the one check the portal and the server share"
       number: "CY444710999DE",
       link: "https://www.dhl.com/global-en/home/tracking.html?tracking-id=CY444710999DE&submit=1",
     });
-    expect(checkTrackingNumber(carrierByCode("OTHER")!, "X1", order)).toEqual({ ok: true, number: "X1", link: null });
+    expect(checkTrackingNumber(carrierById("OTHER")!, "X1", order)).toEqual({ ok: true, number: "X1", link: null });
   });
 });

@@ -29,7 +29,14 @@ export type CarrierLink =
   | { readonly kind: "customer" };
 
 export type CarrierOption = {
-  /** Stored in orders.carrier and sent to Amphora as carrier_data.carrier. */
+  /**
+   * The portal option's identity (17track R4-1): what the customer picked,
+   * stored on the attempt as `carrier_option`. Separate from `code` because
+   * one Amphora carrier can have several options whose 17track key differs by
+   * service ("DHL Parcel (Spain)" and "DHL" are both Amphora's DHL).
+   */
+  readonly id: string;
+  /** Stored as the attempt's `carrier` and sent to Amphora as carrier_data.carrier. UNCHANGED by `id`. */
   readonly code: string;
   readonly label: string;
   readonly link: CarrierLink;
@@ -41,6 +48,14 @@ export type CarrierOption = {
    * API that needs an account), so ops confirms the number instead.
    */
   readonly verify?: Verifier;
+  /**
+   * `verify: "track17"`: the carrier key in 17track's official carrier list,
+   * PROVEN against the live API with a real parcel of this service (fixtures
+   * in tests/fixtures/track17). Never auto-detected.
+   */
+  readonly track17Key?: number;
+  /** 17track refuses to register this key without `destination_postal_code` (-18010019): we send the warehouse's. */
+  readonly track17Postcode?: true;
 };
 
 const built = (build: (trackingNumber: string) => string | null): CarrierLink => ({
@@ -68,6 +83,7 @@ export function nacexParts(n: string): { agency: string; note: string } | null {
 
 export const CARRIERS: readonly CarrierOption[] = Object.freeze([
   {
+    id: "CORREOS",
     code: "CORREOS",
     label: "Correos",
     verify: "correos",
@@ -78,11 +94,13 @@ export const CARRIERS: readonly CarrierOption[] = Object.freeze([
       `https://www.correos.es/es/es/herramientas/localizador/envios/detalle?tracking-number=${q(n)}`),
   },
   {
+    id: "SEUR",
     code: "SEUR",
     label: "SEUR",
     link: built((n) => `https://www.seur.com/livetracking/?segOnlineIdentificador=${q(n)}`),
   },
   {
+    id: "NACEX",
     code: "NACEX",
     label: "NACEX",
     verify: "nacex",
@@ -95,6 +113,7 @@ export const CARRIERS: readonly CarrierOption[] = Object.freeze([
     }),
   },
   {
+    id: "MRW",
     code: "MRW",
     label: "MRW",
     // MRW's tracking page is for account holders; there is no public link to
@@ -102,11 +121,36 @@ export const CARRIERS: readonly CarrierOption[] = Object.freeze([
     link: { kind: "customer" },
   },
   {
+    // 17track R3-6/R4-1: GLS Spain (national) is its own 17track key; the
+    // Amphora code stays "GLS". 100189, proven 3 Dec 2026 on 610003228800080017
+    // (delivered, 12 events) — registering it requires the destination postcode.
+    id: "GLS_ES",
+    code: "GLS",
+    label: "GLS Spain",
+    verify: "track17",
+    track17Key: 100189,
+    track17Postcode: true,
+    link: built((n) => `https://gls-group.com/ES/es/seguimiento-envio?match=${q(n)}`),
+  },
+  {
+    id: "GLS",
     code: "GLS",
     label: "GLS",
     link: built((n) => `https://gls-group.com/ES/es/seguimiento-envio?match=${q(n)}`),
   },
   {
+    // DHL Parcel Spain is its own 17track key (100392, proven 3 Dec 2026 on
+    // JJD00026866038333887001, 11 events); other DHL services (Express, Paket)
+    // stay human-confirmed under "DHL". Amphora's code stays "DHL".
+    id: "DHL_PARCEL_ES",
+    code: "DHL",
+    label: "DHL Parcel (Spain)",
+    verify: "track17",
+    track17Key: 100392,
+    link: built((n) => `https://www.dhl.com/global-en/home/tracking.html?tracking-id=${q(n)}&submit=1`),
+  },
+  {
+    id: "DHL",
     code: "DHL",
     label: "DHL",
     // The global page with submit=1 follows the number into DHL Paket and
@@ -114,16 +158,22 @@ export const CARRIERS: readonly CarrierOption[] = Object.freeze([
     link: built((n) => `https://www.dhl.com/global-en/home/tracking.html?tracking-id=${q(n)}&submit=1`),
   },
   {
+    id: "UPS",
     code: "UPS",
     label: "UPS",
+    // 100002, proven 3 Dec 2026 on 1Z3EF3226828092006 (delivered, 15 events).
+    verify: "track17",
+    track17Key: 100002,
     link: built((n) => `https://www.ups.com/track?tracknum=${q(n)}`),
   },
   {
+    id: "FEDEX",
     code: "FEDEX",
     label: "FedEx",
     link: built((n) => `https://www.fedex.com/fedextrack/?trknbr=${q(n)}`),
   },
   {
+    id: "CTT",
     code: "CTT",
     label: "CTT",
     // Opens with the number filled in; CTT itself asks for a captcha before
@@ -131,22 +181,26 @@ export const CARRIERS: readonly CarrierOption[] = Object.freeze([
     link: built((n) => `https://appserver2.ctt.pt/feapl_2/app/open/objectSearch/objectSearch.jspx?objects=${q(n)}`),
   },
   {
+    id: "ROYALMAIL",
     code: "ROYALMAIL",
     label: "Royal Mail",
     link: built((n) => `https://www.royalmail.com/track-your-item#/tracking-results/${q(n)}`),
   },
   {
+    id: "BPOST",
     code: "BPOST",
     label: "bpost",
     verify: "bpost",
     link: built((n) => `https://track.bpost.cloud/btr/web/#/search?itemCode=${q(n)}&lang=en`),
   },
   {
+    id: "ANPOST",
     code: "ANPOST",
     label: "An Post",
     link: built((n) => `https://www.anpost.com/Post-Parcels/Track/History?item=${q(n)}`),
   },
   {
+    id: "OTHER",
     code: "OTHER",
     label: "Other",
     // No link we can build, so the customer gives it (TrackingCapture
@@ -156,8 +210,9 @@ export const CARRIERS: readonly CarrierOption[] = Object.freeze([
   },
 ]);
 
-export function carrierByCode(code: string): CarrierOption | null {
-  return CARRIERS.find((c) => c.code === code) ?? null;
+/** The portal option the customer picked, by its id (17track R4-1). */
+export function carrierById(id: string): CarrierOption | null {
+  return CARRIERS.find((c) => c.id === id) ?? null;
 }
 
 /**

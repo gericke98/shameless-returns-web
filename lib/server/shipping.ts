@@ -4,6 +4,7 @@ import { getOrderByIdFresh, latestRegistrationLabel } from "@/db/queries";
 import { base64img } from "@/placeholder";
 import { buildCorreosEmail, type ExchangeInfo } from "@/lib/emails";
 import { exchangeFromProducts } from "@/lib/exchange";
+import { WAREHOUSE_POSTCODE } from "@/lib/warehouse";
 import {
   UNKNOWN_TRACKING,
   parseCorreosTracking,
@@ -186,7 +187,7 @@ export function generateSoapBody(sender: CorreosSender, parcel: readonly Correos
               <Localidad>Algete</Localidad>
               <Provincia>Madrid</Provincia>
             </DatosDireccion>
-            <CP>28110</CP>
+            <CP>${WAREHOUSE_POSTCODE}</CP>
             <Telefonocontacto>644371629</Telefonocontacto>
             <Email>hello@shamelesscollective.com</Email>
             <DatosSMS>

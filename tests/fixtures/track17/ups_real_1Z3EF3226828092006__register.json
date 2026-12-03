@@ -1,0 +1,22 @@
+{
+ "request": {
+  "number": "1Z3EF3226828092006",
+  "carrier": 100002
+ },
+ "response": {
+  "code": 0,
+  "data": {
+   "accepted": [],
+   "rejected": [
+    {
+     "carrier": 100002,
+     "number": "1Z3EF3226828092006",
+     "error": {
+      "code": -18019901,
+      "message": "The tracking number '1Z3EF3226828092006' has been registered, don't need to repeat registration."
+     }
+    }
+   ]
+  }
+ }
+}

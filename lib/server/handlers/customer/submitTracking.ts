@@ -9,7 +9,7 @@ import "server-only";
 // its Amphora approval effect, dispatched after the commit by the
 // unplanned-effect executor; otherwise `submitted` for ops to confirm.
 import { z } from "zod";
-import { carrierByCode, checkTrackingNumber, type TrackingNumberProblem } from "@/lib/carriers";
+import { carrierById, checkTrackingNumber, type TrackingNumberProblem } from "@/lib/carriers";
 import { checkTrackingUrl } from "@/lib/trackingUrl";
 import { verifyWithCarrier } from "@/lib/carrierLookup";
 import { ok, refuse, type HandlerResult } from "@/lib/actionResult";
@@ -26,7 +26,8 @@ export const submitTrackingInput = z.strictObject({
   expectedOrderId: z.string(),
   /** R3: the submission this tracking is for, as the order page rendered it. */
   submissionId: z.string().max(64),
-  carrierCode: z.string().max(64),
+  /** The portal option the customer picked (lib/carriers `id`, 17track R4-1) — not the Amphora code. */
+  carrierOption: z.string().max(64),
   trackingNumber: z.string().max(1000),
   trackingUrl: z.string().max(4000).optional(),
 });
@@ -46,9 +47,9 @@ export async function submitTrackingHandler(
   input: Omit<z.infer<typeof submitTrackingInput>, "expectedOrderId">
 ): Promise<HandlerResult<{ pending: boolean }, TrackingRefusal>> {
   const id = ctx.orderId;
-  const { carrierCode, trackingNumber, trackingUrl } = input;
+  const { carrierOption, trackingNumber, trackingUrl } = input;
 
-  const carrier = carrierByCode(carrierCode);
+  const carrier = carrierById(carrierOption);
   if (!carrier) return refuse("unknown-carrier");
 
   const order = await ctx.order.read();
@@ -79,7 +80,7 @@ export async function submitTrackingHandler(
   // BEFORE the write, so a number the carrier says it does not know writes
   // nothing and the customer can correct it. "unreadable" proves nothing
   // either way: it goes to ops like a carrier we cannot ask.
-  const verdict = carrier.verify ? await verifyWithCarrier(carrier.verify, number) : null;
+  const verdict = carrier.verify ? await verifyWithCarrier(carrier, number) : null;
   if (verdict === "unknown") return refuse("not-at-carrier");
 
   const outcome = await submitTrackingAttempt(submission, {

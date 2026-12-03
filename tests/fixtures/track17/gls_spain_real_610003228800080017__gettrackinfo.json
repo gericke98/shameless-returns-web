@@ -1,0 +1,520 @@
+{
+ "request": {
+  "number": "610003228800080017",
+  "carrier": 100189
+ },
+ "response": {
+  "code": 0,
+  "data": {
+   "accepted": [
+    {
+     "number": "610003228800080017",
+     "carrier": 100189,
+     "param": null,
+     "tag": "",
+     "track_info": {
+      "shipping_info": {
+       "shipper_address": {
+        "country": "ES",
+        "state": null,
+        "city": null,
+        "street": "ALGETE",
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       },
+       "recipient_address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": "VALENCIA",
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      "latest_status": {
+       "status": "Delivered",
+       "sub_status": "Delivered_Other",
+       "sub_status_descr": null
+      },
+      "latest_event": {
+       "time_iso": "2026-12-02T18:45:00+01:00",
+       "time_utc": "2026-12-02T17:45:00Z",
+       "time_raw": {
+        "date": "2026-12-02",
+        "time": "18:45:00",
+        "timezone": null
+       },
+       "description": "Delivered",
+       "location": null,
+       "stage": "Delivered",
+       "sub_status": "Delivered_Other",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      "time_metrics": {
+       "days_after_order": 7,
+       "days_of_transit": 7,
+       "days_of_transit_done": 7,
+       "days_after_last_update": 0,
+       "estimated_delivery_date": {
+        "source": null,
+        "from": null,
+        "to": null
+       }
+      },
+      "milestone": [
+       {
+        "key_stage": "InfoReceived",
+        "time_iso": "2026-11-25T19:46:00+01:00",
+        "time_utc": "2026-11-25T18:46:00Z",
+        "time_raw": {
+         "date": "2026-11-25",
+         "time": "19:46:00",
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "PickedUp",
+        "time_iso": "2026-11-26T16:31:00+01:00",
+        "time_utc": "2026-11-26T15:31:00Z",
+        "time_raw": {
+         "date": "2026-11-26",
+         "time": "16:31:00",
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "Departure",
+        "time_iso": null,
+        "time_utc": null,
+        "time_raw": {
+         "date": null,
+         "time": null,
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "Arrival",
+        "time_iso": null,
+        "time_utc": null,
+        "time_raw": {
+         "date": null,
+         "time": null,
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "AvailableForPickup",
+        "time_iso": "2026-11-30T13:04:00+01:00",
+        "time_utc": "2026-11-30T12:04:00Z",
+        "time_raw": {
+         "date": "2026-11-30",
+         "time": "13:04:00",
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "OutForDelivery",
+        "time_iso": "2026-11-30T09:35:00+01:00",
+        "time_utc": "2026-11-30T08:35:00Z",
+        "time_raw": {
+         "date": "2026-11-30",
+         "time": "09:35:00",
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "Delivered",
+        "time_iso": "2026-12-02T18:45:00+01:00",
+        "time_utc": "2026-12-02T17:45:00Z",
+        "time_raw": {
+         "date": "2026-12-02",
+         "time": "18:45:00",
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "Returning",
+        "time_iso": null,
+        "time_utc": null,
+        "time_raw": {
+         "date": null,
+         "time": null,
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "Returned",
+        "time_iso": null,
+        "time_utc": null,
+        "time_raw": {
+         "date": null,
+         "time": null,
+         "timezone": null
+        }
+       }
+      ],
+      "misc_info": {
+       "risk_factor": 0,
+       "service_type": null,
+       "weight_raw": "1.2",
+       "weight_kg": null,
+       "pieces": "1",
+       "dimensions": null,
+       "customer_number": null,
+       "reference_number": "394326732320910",
+       "local_number": null,
+       "local_provider": null,
+       "local_key": 0
+      },
+      "tracking": {
+       "providers_hash": -36171379,
+       "providers": [
+        {
+         "provider": {
+          "key": 100189,
+          "name": "GLS Spain (National)",
+          "alias": "GLS Spain (National)",
+          "tel": "",
+          "homepage": "https://www.gls-spain.es/en/",
+          "country": "ES"
+         },
+         "provider_lang": "en",
+         "service_type": null,
+         "latest_sync_status": "Success",
+         "latest_sync_time": "2026-12-03T00:42:01Z",
+         "events_hash": 1465749512,
+         "provider_tips": null,
+         "events": [
+          {
+           "time_iso": "2026-12-02T18:45:00+01:00",
+           "time_utc": "2026-12-02T17:45:00Z",
+           "time_raw": {
+            "date": "2026-12-02",
+            "time": "18:45:00",
+            "timezone": null
+           },
+           "description": "Delivered",
+           "location": null,
+           "stage": "Delivered",
+           "sub_status": "Delivered_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-30T13:04:00+01:00",
+           "time_utc": "2026-11-30T12:04:00Z",
+           "time_raw": {
+            "date": "2026-11-30",
+            "time": "13:04:00",
+            "timezone": null
+           },
+           "description": "Deposited in PS IBERTINTA VALENCIA",
+           "location": null,
+           "stage": "AvailableForPickup",
+           "sub_status": "AvailableForPickup_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-30T13:04:00+01:00",
+           "time_utc": "2026-11-30T12:04:00Z",
+           "time_raw": {
+            "date": "2026-11-30",
+            "time": "13:04:00",
+            "timezone": null
+           },
+           "description": "Received in PS IBERTINTA VALENCIA",
+           "location": null,
+           "stage": null,
+           "sub_status": "DeliveryFailure_NoBody",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-30T12:46:00+01:00",
+           "time_utc": "2026-11-30T11:46:00Z",
+           "time_raw": {
+            "date": "2026-11-30",
+            "time": "12:46:00",
+            "timezone": null
+           },
+           "description": "Absent",
+           "location": null,
+           "stage": null,
+           "sub_status": "DeliveryFailure_NoBody",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-30T12:46:00+01:00",
+           "time_utc": "2026-11-30T11:46:00Z",
+           "time_raw": {
+            "date": "2026-11-30",
+            "time": "12:46:00",
+            "timezone": null
+           },
+           "description": "Shipment redirected to GLS Point PS IBERTINTA VALENCIA",
+           "location": null,
+           "stage": null,
+           "sub_status": "DeliveryFailure_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-30T09:35:00+01:00",
+           "time_utc": "2026-11-30T08:35:00Z",
+           "time_raw": {
+            "date": "2026-11-30",
+            "time": "09:35:00",
+            "timezone": null
+           },
+           "description": "Out for delivery",
+           "location": null,
+           "stage": "OutForDelivery",
+           "sub_status": "OutForDelivery_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-30T09:22:00+01:00",
+           "time_utc": "2026-11-30T08:22:00Z",
+           "time_raw": {
+            "date": "2026-11-30",
+            "time": "09:22:00",
+            "timezone": null
+           },
+           "description": "At delivery agency",
+           "location": null,
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-28T03:34:00+01:00",
+           "time_utc": "2026-11-28T02:34:00Z",
+           "time_raw": {
+            "date": "2026-11-28",
+            "time": "03:34:00",
+            "timezone": null
+           },
+           "description": "In transit to destination",
+           "location": null,
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-27T09:20:00+01:00",
+           "time_utc": "2026-11-27T08:20:00Z",
+           "time_raw": {
+            "date": "2026-11-27",
+            "time": "09:20:00",
+            "timezone": null
+           },
+           "description": "At delivery agency",
+           "location": null,
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-26T18:02:00+01:00",
+           "time_utc": "2026-11-26T17:02:00Z",
+           "time_raw": {
+            "date": "2026-11-26",
+            "time": "18:02:00",
+            "timezone": null
+           },
+           "description": "Shipment redirected to GLS Point PS IBERTINTA VALENCIA",
+           "location": null,
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-26T16:31:00+01:00",
+           "time_utc": "2026-11-26T15:31:00Z",
+           "time_raw": {
+            "date": "2026-11-26",
+            "time": "16:31:00",
+            "timezone": null
+           },
+           "description": "Parcel picked up by GLS. Pending to arrive to final destination",
+           "location": null,
+           "stage": "PickedUp",
+           "sub_status": "InTransit_PickedUp",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-25T19:46:00+01:00",
+           "time_utc": "2026-11-25T18:46:00Z",
+           "time_raw": {
+            "date": "2026-11-25",
+            "time": "19:46:00",
+            "timezone": null
+           },
+           "description": "Label created. The shipment has not yet been delivered to GLS by the sender",
+           "location": null,
+           "stage": "InfoReceived",
+           "sub_status": "InfoReceived",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          }
+         ]
+        }
+       ]
+      }
+     },
+     "lang": null,
+     "destination_postal_code": "46006",
+     "origin_country": null,
+     "origin_city": null,
+     "origin_state": null,
+     "origin_postal_code": null,
+     "destination_country": null,
+     "destination_city": null,
+     "destination_state": null,
+     "service_type": null,
+     "ship_date": null,
+     "shipper": null,
+     "consignee": null,
+     "phone_number_last_4": null,
+     "phone_number": null,
+     "cpf_or_cnpj": null,
+     "special_tracking_info": null,
+     "labels": null
+    }
+   ],
+   "rejected": []
+  }
+ }
+}

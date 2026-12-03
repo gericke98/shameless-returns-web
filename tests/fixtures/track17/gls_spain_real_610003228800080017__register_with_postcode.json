@@ -1,0 +1,22 @@
+{
+ "request": [
+  {
+   "number": "610003228800080017",
+   "carrier": 100189,
+   "destination_postal_code": "46006"
+  }
+ ],
+ "response": {
+  "code": 0,
+  "data": {
+   "accepted": [
+    {
+     "number": "610003228800080017",
+     "carrier": 100189,
+     "origin": 2
+    }
+   ],
+   "rejected": []
+  }
+ }
+}

@@ -8,6 +8,7 @@
 // always "es".
 import { dictionaries, type Locale } from "@/lib/i18n";
 import type { TrackingKey } from "@/lib/trackingUpdate";
+import { WAREHOUSE_POSTCODE } from "@/lib/warehouse";
 
 const FROM = "hello@shamelesscollective.com";
 const MAILTO = `<a href="mailto:${FROM}">${FROM}</a>`;
@@ -410,7 +411,7 @@ export function buildTrackingUpdateEmail(
 const WAREHOUSE_LINES = [
   "Shameless Collective (Amphora Logistics)",
   "Calle Pelaya 25, Poligono Industrial Rio de Janeiro",
-  "28110 Algete, Madrid",
+  `${WAREHOUSE_POSTCODE} Algete, Madrid`,
   "España",
 ];
 const WAREHOUSE_ADDRESS = WAREHOUSE_LINES.join("<br/>");

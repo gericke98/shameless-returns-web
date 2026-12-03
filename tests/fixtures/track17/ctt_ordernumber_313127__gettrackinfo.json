@@ -1,0 +1,117 @@
+{
+ "request": {
+  "number": "313127",
+  "carrier": 16101
+ },
+ "response": {
+  "code": 0,
+  "data": {
+   "accepted": [
+    {
+     "number": "313127",
+     "carrier": 16101,
+     "param": null,
+     "tag": "",
+     "track_info": {
+      "shipping_info": {
+       "shipper_address": {
+        "country": "PT",
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       },
+       "recipient_address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      "latest_status": {
+       "status": "NotFound",
+       "sub_status": "NotFound_Other",
+       "sub_status_descr": null
+      },
+      "latest_event": null,
+      "time_metrics": {
+       "days_after_order": 0,
+       "days_of_transit": 0,
+       "days_of_transit_done": 0,
+       "days_after_last_update": 0,
+       "estimated_delivery_date": {
+        "source": null,
+        "from": null,
+        "to": null
+       }
+      },
+      "milestone": [],
+      "misc_info": {
+       "risk_factor": 0,
+       "service_type": null,
+       "weight_raw": null,
+       "weight_kg": null,
+       "pieces": null,
+       "dimensions": null,
+       "customer_number": null,
+       "reference_number": null,
+       "local_number": null,
+       "local_provider": null,
+       "local_key": 0
+      },
+      "tracking": {
+       "providers_hash": 0,
+       "providers": [
+        {
+         "provider": {
+          "key": 16101,
+          "name": "CTT",
+          "alias": "CTT",
+          "tel": "",
+          "homepage": "http://www.ctt.pt/",
+          "country": "PT"
+         },
+         "provider_lang": null,
+         "service_type": null,
+         "latest_sync_status": "Success",
+         "latest_sync_time": "2026-12-03T00:45:00Z",
+         "events_hash": 0,
+         "provider_tips": null,
+         "events": []
+        }
+       ]
+      }
+     },
+     "lang": null,
+     "destination_postal_code": null,
+     "origin_country": null,
+     "origin_city": null,
+     "origin_state": null,
+     "origin_postal_code": null,
+     "destination_country": null,
+     "destination_city": null,
+     "destination_state": null,
+     "service_type": null,
+     "ship_date": null,
+     "shipper": null,
+     "consignee": null,
+     "phone_number_last_4": null,
+     "phone_number": null,
+     "cpf_or_cnpj": null,
+     "special_tracking_info": null,
+     "labels": null
+    }
+   ],
+   "rejected": []
+  }
+ }
+}

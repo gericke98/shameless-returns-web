@@ -1,0 +1,592 @@
+{
+ "request": {
+  "number": "1Z3EF3226828092006",
+  "carrier": 100002
+ },
+ "response": {
+  "code": 0,
+  "data": {
+   "accepted": [
+    {
+     "number": "1Z3EF3226828092006",
+     "carrier": 100002,
+     "param": null,
+     "tag": "",
+     "track_info": {
+      "shipping_info": {
+       "shipper_address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       },
+       "recipient_address": {
+        "country": "GB",
+        "state": null,
+        "city": "CAMBRIDGE",
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      "latest_status": {
+       "status": "Delivered",
+       "sub_status": "Delivered_Other",
+       "sub_status_descr": null
+      },
+      "latest_event": {
+       "time_iso": "2026-12-02T13:29:07+00:00",
+       "time_utc": "2026-12-02T13:29:07Z",
+       "time_raw": {
+        "date": "2026-12-02",
+        "time": "13:29:07",
+        "timezone": "+00:00"
+       },
+       "description": "Delivered, DELIVERED",
+       "location": "CAMBRIDGE, GB",
+       "stage": "Delivered",
+       "sub_status": "Delivered_Other",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      "time_metrics": {
+       "days_after_order": 7,
+       "days_of_transit": 6,
+       "days_of_transit_done": 6,
+       "days_after_last_update": 0,
+       "estimated_delivery_date": {
+        "source": null,
+        "from": null,
+        "to": null
+       }
+      },
+      "milestone": [
+       {
+        "key_stage": "InfoReceived",
+        "time_iso": "2026-11-26T12:16:18+01:00",
+        "time_utc": "2026-11-26T11:16:18Z",
+        "time_raw": {
+         "date": "2026-11-26",
+         "time": "12:16:18",
+         "timezone": "+01:00"
+        }
+       },
+       {
+        "key_stage": "PickedUp",
+        "time_iso": "2026-11-26T16:01:47+01:00",
+        "time_utc": "2026-11-26T15:01:47Z",
+        "time_raw": {
+         "date": "2026-11-26",
+         "time": "16:01:47",
+         "timezone": "+01:00"
+        }
+       },
+       {
+        "key_stage": "Departure",
+        "time_iso": null,
+        "time_utc": null,
+        "time_raw": {
+         "date": null,
+         "time": null,
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "Arrival",
+        "time_iso": null,
+        "time_utc": null,
+        "time_raw": {
+         "date": null,
+         "time": null,
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "AvailableForPickup",
+        "time_iso": null,
+        "time_utc": null,
+        "time_raw": {
+         "date": null,
+         "time": null,
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "OutForDelivery",
+        "time_iso": "2026-12-02T07:53:52+00:00",
+        "time_utc": "2026-12-02T07:53:52Z",
+        "time_raw": {
+         "date": "2026-12-02",
+         "time": "07:53:52",
+         "timezone": "+00:00"
+        }
+       },
+       {
+        "key_stage": "Delivered",
+        "time_iso": "2026-12-02T13:29:07+00:00",
+        "time_utc": "2026-12-02T13:29:07Z",
+        "time_raw": {
+         "date": "2026-12-02",
+         "time": "13:29:07",
+         "timezone": "+00:00"
+        }
+       },
+       {
+        "key_stage": "Returning",
+        "time_iso": null,
+        "time_utc": null,
+        "time_raw": {
+         "date": null,
+         "time": null,
+         "timezone": null
+        }
+       },
+       {
+        "key_stage": "Returned",
+        "time_iso": null,
+        "time_utc": null,
+        "time_raw": {
+         "date": null,
+         "time": null,
+         "timezone": null
+        }
+       }
+      ],
+      "misc_info": {
+       "risk_factor": 0,
+       "service_type": "UPS Standard®",
+       "weight_raw": null,
+       "weight_kg": null,
+       "pieces": null,
+       "dimensions": null,
+       "customer_number": null,
+       "reference_number": null,
+       "local_number": null,
+       "local_provider": null,
+       "local_key": 0
+      },
+      "tracking": {
+       "providers_hash": 511597197,
+       "providers": [
+        {
+         "provider": {
+          "key": 100002,
+          "name": "UPS",
+          "alias": "UPS",
+          "tel": "+1 (800) 742-5877",
+          "homepage": "https://www.ups.com/",
+          "country": "US"
+         },
+         "provider_lang": null,
+         "service_type": "UPS Standard®",
+         "latest_sync_status": "Success",
+         "latest_sync_time": "2026-12-02T19:30:57Z",
+         "events_hash": -122270391,
+         "provider_tips": null,
+         "events": [
+          {
+           "time_iso": "2026-12-02T13:29:07+00:00",
+           "time_utc": "2026-12-02T13:29:07Z",
+           "time_raw": {
+            "date": "2026-12-02",
+            "time": "13:29:07",
+            "timezone": "+00:00"
+           },
+           "description": "Delivered, DELIVERED",
+           "location": "CAMBRIDGE, GB",
+           "stage": "Delivered",
+           "sub_status": "Delivered_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-12-02T07:53:52+00:00",
+           "time_utc": "2026-12-02T07:53:52Z",
+           "time_raw": {
+            "date": "2026-12-02",
+            "time": "07:53:52",
+            "timezone": "+00:00"
+           },
+           "description": "Out for Delivery, Out For Delivery Today",
+           "location": "Bury St Edmunds, United Kingdom",
+           "stage": "OutForDelivery",
+           "sub_status": "OutForDelivery_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-12-02T05:52:20+00:00",
+           "time_utc": "2026-12-02T05:52:20Z",
+           "time_raw": {
+            "date": "2026-12-02",
+            "time": "05:52:20",
+            "timezone": "+00:00"
+           },
+           "description": "Processing at UPS Facility",
+           "location": "Bury St Edmunds, United Kingdom",
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-12-02T05:00:00+00:00",
+           "time_utc": "2026-12-02T05:00:00Z",
+           "time_raw": {
+            "date": "2026-12-02",
+            "time": "05:00:00",
+            "timezone": "+00:00"
+           },
+           "description": "On the Way, Arrived at Facility",
+           "location": "Bury St Edmunds, United Kingdom",
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-12-02T03:08:00+00:00",
+           "time_utc": "2026-12-02T03:08:00Z",
+           "time_raw": {
+            "date": "2026-12-02",
+            "time": "03:08:00",
+            "timezone": "+00:00"
+           },
+           "description": "Departed from Facility",
+           "location": "Stanford Le Hope, United Kingdom",
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-12-01T19:18:11+00:00",
+           "time_utc": "2026-12-01T19:18:11Z",
+           "time_raw": {
+            "date": "2026-12-01",
+            "time": "19:18:11",
+            "timezone": "+00:00"
+           },
+           "description": "Import Scan",
+           "location": "Stanford Le Hope, United Kingdom",
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-12-01T13:10:00+00:00",
+           "time_utc": "2026-12-01T13:10:00Z",
+           "time_raw": {
+            "date": "2026-12-01",
+            "time": "13:10:00",
+            "timezone": "+00:00"
+           },
+           "description": "Arrived at Facility",
+           "location": "Stanford Le Hope, United Kingdom",
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-12-01T10:00:00+00:00",
+           "time_utc": "2026-12-01T10:00:00Z",
+           "time_raw": {
+            "date": "2026-12-01",
+            "time": "10:00:00",
+            "timezone": "+00:00"
+           },
+           "description": "A late UPS trailer arrival has delayed delivery. We're adjusting plans to deliver your package as quickly as possible. / Delivery will be delayed by one business day.",
+           "location": null,
+           "stage": null,
+           "sub_status": "Exception_Delayed",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-12-01T04:20:00+01:00",
+           "time_utc": "2026-12-01T03:20:00Z",
+           "time_raw": {
+            "date": "2026-12-01",
+            "time": "04:20:00",
+            "timezone": "+01:00"
+           },
+           "description": "Departed from Facility",
+           "location": "Corbeil Essonnes, France",
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-30T11:25:00+01:00",
+           "time_utc": "2026-11-30T10:25:00Z",
+           "time_raw": {
+            "date": "2026-11-30",
+            "time": "11:25:00",
+            "timezone": "+01:00"
+           },
+           "description": "Arrived at Facility",
+           "location": "Corbeil Essonnes, France",
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-27T22:18:00+01:00",
+           "time_utc": "2026-11-27T21:18:00Z",
+           "time_raw": {
+            "date": "2026-11-27",
+            "time": "22:18:00",
+            "timezone": "+01:00"
+           },
+           "description": "Departed from Facility",
+           "location": "Coslada, Spain",
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-26T22:50:27+01:00",
+           "time_utc": "2026-11-26T21:50:27Z",
+           "time_raw": {
+            "date": "2026-11-26",
+            "time": "22:50:27",
+            "timezone": "+01:00"
+           },
+           "description": "Your package is on the way",
+           "location": null,
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-26T18:00:54+01:00",
+           "time_utc": "2026-11-26T17:00:54Z",
+           "time_raw": {
+            "date": "2026-11-26",
+            "time": "18:00:54",
+            "timezone": "+01:00"
+           },
+           "description": "Arrived at Facility",
+           "location": "Coslada, Spain",
+           "stage": null,
+           "sub_status": "InTransit_Other",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-26T16:01:47+01:00",
+           "time_utc": "2026-11-26T15:01:47Z",
+           "time_raw": {
+            "date": "2026-11-26",
+            "time": "16:01:47",
+            "timezone": "+01:00"
+           },
+           "description": "We have your Package, Pickup Scan",
+           "location": "Coslada, Spain",
+           "stage": "PickedUp",
+           "sub_status": "InTransit_PickedUp",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          },
+          {
+           "time_iso": "2026-11-26T12:16:18+01:00",
+           "time_utc": "2026-11-26T11:16:18Z",
+           "time_raw": {
+            "date": "2026-11-26",
+            "time": "12:16:18",
+            "timezone": "+01:00"
+           },
+           "description": "Label Created, Shipper created a label, UPS has not received the package yet.",
+           "location": "Spain",
+           "stage": "InfoReceived",
+           "sub_status": "InfoReceived",
+           "address": {
+            "country": null,
+            "state": null,
+            "city": null,
+            "street": null,
+            "postal_code": null,
+            "coordinates": {
+             "longitude": null,
+             "latitude": null
+            }
+           }
+          }
+         ]
+        }
+       ]
+      }
+     },
+     "lang": null,
+     "destination_postal_code": null,
+     "origin_country": null,
+     "origin_city": null,
+     "origin_state": null,
+     "origin_postal_code": null,
+     "destination_country": null,
+     "destination_city": null,
+     "destination_state": null,
+     "service_type": null,
+     "ship_date": null,
+     "shipper": null,
+     "consignee": null,
+     "phone_number_last_4": null,
+     "phone_number": null,
+     "cpf_or_cnpj": null,
+     "special_tracking_info": null,
+     "labels": null
+    }
+   ],
+   "rejected": []
+  }
+ }
+}

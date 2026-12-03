@@ -57,7 +57,7 @@ const customer = async (id: string) => [
   ["setLineSelection", (await import("@/actions/lines")).setLineSelection, { expectedOrderId: id, rowId: 1, action: "DEVOLUCIÓN", reason: "TOO_BIG", notes: "" }],
   ["clearLineSelection", (await import("@/actions/lines")).clearLineSelection, { expectedOrderId: id, rowId: 1 }],
   ["saveAddress", (await import("@/actions/address")).saveAddress, { expectedOrderId: id, name: "a", address1: "b", zip: "c", city: "d", delivery: null, deliveryBlockOffered: false }],
-  ["submitTracking", (await import("@/actions/tracking")).submitTracking, { expectedOrderId: id, submissionId: "s", carrierCode: "DHL", trackingNumber: "JD1" }],
+  ["submitTracking", (await import("@/actions/tracking")).submitTracking, { expectedOrderId: id, submissionId: "s", carrierOption: "DHL", trackingNumber: "JD1" }],
   ["cancelReturn", (await import("@/actions/cancelReturn")).cancelReturn, { expectedOrderId: id, submissionId: "11111111-1111-4111-8111-111111111111" }],
 ] as Array<[string, (input: any) => Promise<any>, any]>;
 

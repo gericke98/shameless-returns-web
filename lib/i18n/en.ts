@@ -181,6 +181,15 @@ export const en: Dictionary = {
     body: "We have received your request and sent you an email with the next steps.",
     carrierLabel: "Carrier",
     trackingLabel: "Tracking number",
+    processing:
+      "We're processing your return. In a few seconds you'll see your label or collection here; if it takes longer, we'll email it to you.",
+    processingTimeout: "This is taking a little longer. We'll email you your label or collection as soon as it's ready.",
+    paymentPending: "We're waiting for your payment to be confirmed. As soon as it is, we'll process your return.",
+    takingLonger: "Your return is taking longer than usual. We'll email you as soon as it's ready.",
+    labelPending: "We're preparing your label. We'll email it to you as soon as it's ready.",
+    needsAttention: "We need to look at your return. We'll email you with the next steps.",
+    labelByEmail: "We've emailed you your label.",
+    collectionBooked: "We've booked the collection of your parcel.",
   },
   error: {
     title: "Something went wrong",

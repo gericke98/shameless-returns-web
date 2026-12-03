@@ -187,6 +187,16 @@ export const es = {
     body: "Hemos recibido tu solicitud y te hemos enviado un correo electrónico con los próximos pasos.",
     carrierLabel: "Transportista",
     trackingLabel: "Número de seguimiento",
+    // F4-2 /success per submission (A1 verbatim; the rest is new copy for review).
+    processing:
+      "Estamos procesando tu devolución. En unos segundos verás aquí tu etiqueta o recogida; si tarda más, te la enviaremos por email.",
+    processingTimeout: "Está tardando un poco más. Te enviaremos tu etiqueta o recogida por email en cuanto esté lista.",
+    paymentPending: "Estamos esperando la confirmación de tu pago. En cuanto llegue, procesaremos tu devolución.",
+    takingLonger: "Tu devolución está tardando más de lo normal. Te escribiremos por email en cuanto esté lista.",
+    labelPending: "Estamos preparando tu etiqueta. Te la enviaremos por email en cuanto esté lista.",
+    needsAttention: "Necesitamos revisar tu devolución. Te escribiremos por email con los próximos pasos.",
+    labelByEmail: "Te hemos enviado la etiqueta por email.",
+    collectionBooked: "Hemos programado la recogida de tu paquete.",
   },
   error: {
     title: "Algo ha salido mal",

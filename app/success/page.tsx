@@ -5,32 +5,30 @@ import Link from "next/link";
 import { cookies } from "next/headers";
 import { LOCALE_COOKIE, dictionaries, readLocale } from "@/lib/i18n";
 import { currentOrderId } from "@/lib/orderAccess";
-import { getOrderById } from "@/db/queries";
-import { returnOutcome } from "@/lib/returnOutcome";
+import { successInputOf } from "@/lib/server/successRead";
+import { successView, type SuccessView } from "@/lib/successPresentation";
+import { selfInstructions } from "@/lib/emails";
+import { SuccessRefresh } from "./successRefresh";
 
-// Reaching this page proves nothing: `returnFunction` ends in an unconditional
-// redirect("/success") whether the return succeeded, failed, or threw. Order
-// #310185 was reverted and still landed here, and the customer wrote in asking
-// what she had done wrong.
-//
-// So the page verifies rather than assumes. Verifying — instead of being handed
-// a ?state= flag — is also what makes it work for the PAID path: the customer
-// returns from Stripe Checkout by a top-level navigation that carries nothing,
-// which is exactly why the session cookie is sameSite "lax".
+// F4-2 §4 / R9 / Q5: `/success?submission=<id>` shows THAT submission, read
+// from its own data for the portal session's order — never "the order's
+// return". Reaching the page proves nothing by itself, so the page verifies:
+// an unknown id, another order's id or no session is the neutral page.
 export const dynamic = "force-dynamic";
 
-export default async function SuccessPage() {
+export default async function SuccessPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ [key: string]: string | string[] | undefined }>;
+}) {
   const locale = readLocale((await cookies()).get(LOCALE_COOKIE)?.value);
   const t = dictionaries[locale];
 
+  const { submission } = await searchParams;
   const orderId = await currentOrderId();
-  const order = orderId ? await getOrderById(orderId) : null;
-  const outcome = returnOutcome(order);
-
-  // `unknown` is not a failure. The session lasts two hours and a slow checkout
-  // can outlive it, so an order we cannot read means we cannot tell — and a
-  // customer whose return is fine must not be told it broke.
-  const failed = outcome.state === "missing";
+  const view: SuccessView =
+    orderId && typeof submission === "string" ? successView(await successInputOf(orderId, submission)) : { kind: "generic" };
+  const attention = view.kind === "needs-attention";
 
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-brand-paper p-4">
@@ -38,34 +36,18 @@ export default async function SuccessPage() {
         <Link href="https://shamelesscollective.com">
           {/* 96px — half the 192px the old PNG rendered at. See header.tsx for
               why the width is pinned in CSS and why the SVG is unoptimized. */}
-          <Image
-            src={Logo}
-            alt="Logo"
-            width={96}
-            height={34}
-            className="w-24 h-auto"
-            unoptimized
-          />
+          <Image src={Logo} alt="Logo" width={96} height={34} className="w-24 h-auto" unoptimized />
         </Link>
         <span className="border w-full border-slate-100 mt-5" />
         <div className="flex flex-col items-center px-2">
-          {!failed && (
-            <Image
-              src={SuccessIcon}
-              alt="Icon 1"
-              width={100}
-              height={100}
-              className="mt-5"
-            />
+          {view.kind === "booked" && (
+            <Image src={SuccessIcon} alt="Icon 1" width={100} height={100} className="mt-5" />
           )}
           <h1 className="text-base sm:text-lg font-semibold mt-5 mb-2 text-center px-5">
-            {failed ? t.error.title : t.success.title}
+            {attention ? t.error.title : t.success.title}
           </h1>
-          <h5 className="text-sm sm:text-base text-center">
-            {failed ? t.error.body : t.success.body}
-          </h5>
-
-          {failed && orderId && (
+          <SuccessBody view={view} t={t} locale={locale} />
+          {attention && orderId && (
             <Link
               href={`/${orderId}`}
               className="mt-5 mb-2 bg-white text-black border border-black py-3 px-8 rounded-full hover:bg-gray-100 transition-colors font-bold text-sm"
@@ -73,31 +55,74 @@ export default async function SuccessPage() {
               {t.error.retry}
             </Link>
           )}
+        </div>
+      </div>
+    </div>
+  );
+}
 
-          {outcome.tracking && (
+type Dict = (typeof dictionaries)[keyof typeof dictionaries];
+
+function SuccessBody({ view, t, locale }: { view: SuccessView; t: Dict; locale: keyof typeof dictionaries }) {
+  const line = (text: string) => <h5 className="text-sm sm:text-base text-center">{text}</h5>;
+  switch (view.kind) {
+    case "generic":
+      return line(t.success.body);
+    case "payment-pending":
+      return line(t.success.paymentPending);
+    case "processing":
+      return <SuccessRefresh processing={t.success.processing} timedOut={t.success.processingTimeout} />;
+    case "taking-longer":
+      return line(t.success.takingLonger);
+    case "label-pending":
+      return line(t.success.labelPending);
+    case "needs-attention":
+      return line(t.success.needsAttention);
+    case "booked":
+      return (
+        <>
+          {view.lane === "SELF" ? <SelfInstructions locale={locale} /> : line(view.lane === "CORREOS" ? t.success.labelByEmail : t.success.collectionBooked)}
+          {view.tracking && (
             <div className="mt-5 mb-2 w-full text-center text-sm">
-              {outcome.tracking.carrier && (
+              {view.tracking.carrier && (
                 <p>
-                  {t.success.carrierLabel}: {outcome.tracking.carrier}
+                  {t.success.carrierLabel}: {view.tracking.carrier}
                 </p>
               )}
               <p className="font-semibold break-all">
-                {t.success.trackingLabel}: {outcome.tracking.locator}
+                {t.success.trackingLabel}: {view.tracking.locator}
               </p>
-              {outcome.tracking.carrierUrl && (
-                <a
-                  href={outcome.tracking.carrierUrl}
-                  className="underline break-all"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  {outcome.tracking.carrierUrl}
+              {view.tracking.carrierUrl && (
+                <a href={view.tracking.carrierUrl} className="underline break-all" target="_blank" rel="noopener noreferrer">
+                  {view.tracking.carrierUrl}
                 </a>
               )}
             </div>
           )}
-        </div>
-      </div>
+        </>
+      );
+  }
+}
+
+/** Q5: a booked self-booked return shows the instructions (the email's own copy). */
+function SelfInstructions({ locale }: { locale: keyof typeof dictionaries }) {
+  const c = selfInstructions(locale);
+  return (
+    <div className="mt-3 text-sm sm:text-base">
+      <p className="font-semibold">{c.stepsTitle}</p>
+      <ol className="list-decimal ml-5 mt-2 space-y-1">
+        {c.steps.map((step) => (
+          <li key={step}>{step}</li>
+        ))}
+      </ol>
+      <p className="font-semibold mt-4">{c.addressTitle}</p>
+      <p>
+        {c.address.map((l) => (
+          <span key={l} className="block">
+            {l}
+          </span>
+        ))}
+      </p>
     </div>
   );
 }

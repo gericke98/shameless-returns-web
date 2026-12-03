@@ -407,12 +407,13 @@ export function buildTrackingUpdateEmail(
 
 /** Where the customer posts the parcel. Same warehouse the Correos label is
  *  addressed to — see generateSoapBody in actions/shipping.ts. */
-const WAREHOUSE_ADDRESS = [
+const WAREHOUSE_LINES = [
   "Shameless Collective (Amphora Logistics)",
   "Calle Pelaya 25, Poligono Industrial Rio de Janeiro",
   "28110 Algete, Madrid",
   "España",
-].join("<br/>");
+];
+const WAREHOUSE_ADDRESS = WAREHOUSE_LINES.join("<br/>");
 
 const SELF_COPY = {
   es: {
@@ -623,4 +624,14 @@ export function buildSelfTrackingConfirmedEmail(
     TextBody: c.confirmedBody(number, carrier),
     HtmlBody: html,
   };
+}
+
+/**
+ * The self-booked instructions as plain text, for the success page (F4-2 Q5:
+ * a booked SELF return shows them) — the same steps and address the email
+ * sends, from the one copy.
+ */
+export function selfInstructions(locale: Locale): { stepsTitle: string; steps: readonly string[]; addressTitle: string; address: readonly string[] } {
+  const c = SELF_COPY[locale];
+  return { stepsTitle: c.stepsTitle, steps: c.steps, addressTitle: c.addressTitle, address: WAREHOUSE_LINES };
 }

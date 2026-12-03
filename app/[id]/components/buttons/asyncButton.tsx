@@ -96,6 +96,7 @@ export const AsyncButton = ({
           if (result.reason === "no-session") return;
           if (result.reason === "nothing-selected") return setMessage(t.action.nothingSelected);
           if (result.reason === "submission-in-progress") return setMessage(t.action.submissionInProgress);
+          if (result.reason === "previous-return-paid") return setMessage(t.action.previousReturnPaid);
           if (result.reason === "replacement-unavailable") return setMessage(t.action.replacementUnavailable);
           if (result.reason === "stock-unreadable") return setMessage(t.action.stockUnreadable);
           if (result.reason === "command-spent" || result.reason === "command-reused") {

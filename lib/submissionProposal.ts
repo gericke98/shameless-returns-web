@@ -28,6 +28,8 @@ export type ProposalRefusal =
   | "nothing-selected"
   | "payout-required"
   | "submission-in-progress"
+  /** F5c: the order's earlier proposal was paid meanwhile; it was accepted and stands. */
+  | "previous-return-paid"
   /** FX §#1: Amphora cannot cover an exchange line of the agreement. */
   | "replacement-unavailable"
   /** FX §#1: Amphora could not be read; nothing was saved. */
@@ -133,7 +135,7 @@ export async function proposeCurrentSelection(
     lines: current.lines,
     commandId,
   });
-  if (!proposed.ok) return { ok: false, reason: "submission-in-progress" };
+  if (!proposed.ok) return { ok: false, reason: proposed.reason };
   return {
     ok: true,
     proposal: { submission: proposed.submission, agreement: current.agreement, loaded: current.loaded },

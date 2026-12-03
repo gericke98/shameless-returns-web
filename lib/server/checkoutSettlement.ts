@@ -27,7 +27,7 @@ import { stripeClient } from "@/lib/stripe";
 import { awaitingPayment, awaitsLifecycle } from "@/lib/submissionStates";
 import type { VerifiedOrderId, VerifiedSubmission } from "./identity";
 import { enqueueOpsAlert } from "./opsAlertOutbox";
-import { acceptPaidSubmission, proposeSubmission, submissionOf } from "./submissionScope";
+import { acceptPaidSubmission, proposeSubmission, resolveCommand, submissionOf } from "./submissionScope";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -184,6 +184,30 @@ function withinBudget(deadline: number | undefined): Stripe.RequestOptions | und
 }
 
 /**
+ * Stripe's half of settling a session, shared by `settleCheckoutSession` and
+ * `proposeAgreement` (F5c): read it; if still open, expire it and read it
+ * AGAIN — the second read decides (the customer may have paid a moment
+ * before the expiry arrived), never the expiry's error. Writes nothing.
+ */
+async function expireAndRead(
+  sessionId: string,
+  options: { deadline?: number } = {}
+): Promise<{ session: Stripe.Checkout.Session; expireFailed: string | null }> {
+  const sessions = stripeClient().checkout.sessions;
+  let session = await sessions.retrieve(sessionId, undefined, withinBudget(options.deadline));
+  let expireFailed: string | null = null;
+  if (session.status === "open") {
+    try {
+      await sessions.expire(sessionId, undefined, withinBudget(options.deadline));
+    } catch (error) {
+      expireFailed = describeError(error);
+    }
+    session = await sessions.retrieve(sessionId, undefined, withinBudget(options.deadline));
+  }
+  return { session, expireFailed };
+}
+
+/**
  * Settle the proposal `sub`, whose checkout session is `sessionId`, on
  * Stripe's evidence (above). `job` is the caller's credential for the order.
  * With `deadline` (epoch ms), every Stripe call is bounded by the time left
@@ -197,18 +221,7 @@ export async function settleCheckoutSession(
   options: { deadline?: number } = {}
 ): Promise<CheckoutSettlement> {
   if (sub.orderId !== job) throw new Error(`settleCheckoutSession: submission ${sub.id} is not order ${job}'s`);
-  const sessions = stripeClient().checkout.sessions;
-  let session = await sessions.retrieve(sessionId, undefined, withinBudget(options.deadline));
-  let expireFailed: string | null = null;
-  if (session.status === "open") {
-    try {
-      await sessions.expire(sessionId, undefined, withinBudget(options.deadline));
-    } catch (error) {
-      // Possibly completed meanwhile: the read below decides, never this error.
-      expireFailed = describeError(error);
-    }
-    session = await sessions.retrieve(sessionId, undefined, withinBudget(options.deadline));
-  }
+  const { session, expireFailed } = await expireAndRead(sessionId, options);
   if (session.id !== sessionId) return { kind: "unsettled", detail: `Stripe answered session ${session.id} for ${sessionId}` };
 
   switch (session.status) {
@@ -236,33 +249,47 @@ export async function settleCheckoutSession(
 }
 
 /**
- * Save a new agreement for the order — F5b: `proposeSubmission` resolves the
- * command and replaces the order's live proposal in ONE locked write. A
- * replay (this command already has its submission) supersedes nothing and is
- * answered `submission-in-progress`, which the submit handler answers from
- * what that submission stored. Only AFTER the commit, and only for the
- * sessions of proposals superseded by THIS write, is Stripe asked to expire
- * them (`settleCheckoutSession`). Best effort: the proposal is already
- * superseded, so a session that stays open cannot be accepted — a payment on
- * it reaches a human as `superseded` (webhook) — and a session that never
- * attached expires itself on its failed attach (payments.ts).
+ * Save a new agreement for the order — F5c, paid wins (round-2 decision):
+ *
+ *   1. `resolveCommand` (locked read): a replay is answered
+ *      `submission-in-progress` (the submit handler answers it from what the
+ *      command stored); otherwise the order's live proposal, if any, and its
+ *      session id.
+ *   2. That session is expired at Stripe and read again (`expireAndRead`).
+ *      Complete → the earlier proposal is ACCEPTED through the webhook's own
+ *      path (`applyCheckoutPayment`, the acceptance `settleCheckoutSession`
+ *      runs) and the new submit is refused `previous-return-paid`: a
+ *      customer's completed payment is never turned into a refund by hand.
+ *      Anything but expired → `submission-in-progress`, nothing written.
+ *   3. `proposeSubmission` (locked write) supersedes that proposal only if
+ *      this command still has no submission AND its session is the one
+ *      Stripe answered for; otherwise replay / conflict.
+ *
+ * A stale duplicate finds its own command in (1) or (3) and never touches a
+ * newer proposal; it can at most ask Stripe about a proposal that was
+ * already replaced (whose session the replacing call already expired).
  */
 export async function proposeAgreement(
   orderId: VerifiedOrderId,
   input: { returnMethod: string; agreement: Agreement; lines: readonly SubmissionLineInput[]; commandId: string }
-): Promise<{ ok: true; submission: VerifiedSubmission } | { ok: false; reason: "submission-in-progress" }> {
-  const proposed = await proposeSubmission(orderId, input);
-  if (!proposed.ok) return { ok: false, reason: "submission-in-progress" };
-  for (const prior of proposed.superseded) {
-    if (!prior.stripeSessionId) continue;
-    try {
-      const settled = await settleCheckoutSession(orderId, prior.submission, prior.stripeSessionId);
-      if (settled.kind === "paid") console.error(`Superseded proposal ${prior.submission.id} was paid on ${prior.stripeSessionId}: ${settled.outcome.kind}`);
-    } catch (error) {
-      console.error(`Superseded proposal ${prior.submission.id}: session ${prior.stripeSessionId} not expired:`, describeError(error));
+): Promise<{ ok: true; submission: VerifiedSubmission } | { ok: false; reason: "submission-in-progress" | "previous-return-paid" }> {
+  const resolved = await resolveCommand(orderId, input.commandId);
+  if (resolved.kind === "replay") return { ok: false, reason: "submission-in-progress" };
+  const prior = resolved.prior;
+  if (prior?.stripeSessionId) {
+    const { session } = await expireAndRead(prior.stripeSessionId);
+    if (session.id !== prior.stripeSessionId) return { ok: false, reason: "submission-in-progress" };
+    if (session.status === "complete") {
+      await applyCheckoutPayment(orderId, prior.submission, session);
+      return { ok: false, reason: "previous-return-paid" };
     }
+    if (session.status !== "expired") return { ok: false, reason: "submission-in-progress" };
   }
-  return { ok: true, submission: proposed.submission };
+  const proposed = await proposeSubmission(orderId, {
+    ...input,
+    prior: prior ? { id: prior.submission.id, stripeSessionId: prior.stripeSessionId } : null,
+  });
+  return proposed.ok ? proposed : { ok: false, reason: "submission-in-progress" };
 }
 
 export type StaleProposalReport = {

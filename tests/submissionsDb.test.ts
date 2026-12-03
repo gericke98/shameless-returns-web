@@ -63,9 +63,13 @@ const rowId = (orderId: string, n: number) => Number(orderId.replace(/\D/g, ""))
  * has a session before it is replaced — is tests/checkoutSettlement.test.ts.
  */
 async function propose(orderId: string, lines = [line(rowId(orderId, 1), "DEVOLUCIÓN", 5000)]) {
-  const { proposeSubmission } = await repo();
+  const { proposeSubmission, resolveCommand } = await repo();
+  const commandId = crypto.randomUUID();
+  const resolved = await resolveCommand(vid(orderId), commandId);
+  if (resolved.kind !== "new") throw new Error("replay");
   const result = await proposeSubmission(vid(orderId), {
-    commandId: crypto.randomUUID(),
+    commandId,
+    prior: resolved.prior ? { id: resolved.prior.submission.id, stripeSessionId: resolved.prior.stripeSessionId } : null,
     returnMethod: "CORREOS",
     agreement: agreementFor(lines),
     lines: lines.map((l) => meta(l.id, l.action === "CAMBIO" ? "gid://shopify/ProductVariant/9" : null)),
@@ -120,6 +124,27 @@ describe("db/submissions against Postgres", () => {
     expect(lines.map((l: any) => l.pay_cents).reduce((a: number, b: number) => a + b) + s.residual_cents).toBe(8500);
     expect(lines[0].new_variant_id).toBeNull();
     expect(lines[1].new_variant_id).toBe("gid://shopify/ProductVariant/9");
+  });
+
+  it("F5c step 3: a session that attached after the locked read is never superseded unseen → conflict, nothing written", async () => {
+    const first = await propose("o1");
+    const { resolveCommand, proposeSubmission, attachStripeSession } = await repo();
+    const commandId = crypto.randomUUID();
+    const resolved = await resolveCommand(vid("o1"), commandId);
+    expect(resolved).toMatchObject({ kind: "new", prior: { submission: { id: first.id }, stripeSessionId: null } });
+    // Between the read and the write, the earlier proposal's checkout attaches a session.
+    expect(await attachStripeSession(first, "cs_late", null)).toEqual({ attached: true });
+    const lines = [line(rowId("o1", 1), "DEVOLUCIÓN", 5000)];
+    const result = await proposeSubmission(vid("o1"), {
+      commandId,
+      prior: { id: first.id, stripeSessionId: null },
+      returnMethod: "CORREOS",
+      agreement: agreementFor(lines),
+      lines: lines.map((l) => meta(l.id, null)),
+    });
+    expect(result).toEqual({ ok: false, conflict: true });
+    expect(await stateOf(first)).toBe("awaiting_payment");
+    expect((await pg.query<any>("SELECT count(*)::int AS n FROM return_submissions WHERE command_id = $1", [commandId])).rows[0].n).toBe(0);
   });
 
   it("supersedes the earlier awaiting submission of the same order only", async () => {
@@ -240,7 +265,7 @@ describe("db/submissions against Postgres", () => {
     const { proposeSubmission } = await repo();
     const lines = [line(1, "DEVOLUCIÓN", 5000)];
     // Two commands (two tabs): the one-awaiting index, not the command index, decides.
-    const input = () => ({ returnMethod: "CORREOS", agreement: agreementFor(lines), lines: [meta(1)], supersede: null, commandId: crypto.randomUUID() });
+    const input = () => ({ returnMethod: "CORREOS", agreement: agreementFor(lines), lines: [meta(1)], prior: null, commandId: crypto.randomUUID() });
 
     const results = await Promise.all([proposeSubmission(vid("o1"), input()), proposeSubmission(vid("o1"), input())]);
 

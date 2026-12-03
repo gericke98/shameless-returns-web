@@ -206,6 +206,7 @@ export const en: Dictionary = {
     invalidInput: "Please check the details and try again.",
     nothingSelected: "You have not chosen any item. Go back and choose what to return or exchange.",
     submissionInProgress: "We are already processing your request. Wait a few seconds before trying again.",
+    previousReturnPaid: "Your earlier request was already paid, so we have registered that one. Reload the page to see it.",
     notEditable: "This item can no longer be changed. Please reload the page.",
     variantNotOffered: "That size is no longer available. Please choose another.",
     replacementUnavailable: "We have no stock left of that size to send you. Choose another size or item, or return it instead of exchanging it.",

@@ -38,13 +38,18 @@ const line = (id: number, action: "DEVOLUCIÓN" | "CAMBIO", cents: number, repl 
 
 /** Free: a pure return. Paid: an exchange that owes 25.00 EUR. */
 async function propose(orderId: string, method: LaneMethod, paid = false): Promise<VerifiedSubmission> {
-  const { proposeSubmission } = await scope();
+  const { proposeSubmission, resolveCommand } = await scope();
+  const commandId = crypto.randomUUID();
+  const resolved = await resolveCommand(vid(orderId), commandId);
+  if (resolved.kind !== "new") throw new Error("replay");
   // Each order its own productsorder row (T9 R1-9): a row belongs to one order,
   // and drizzle/0017 lets only one submission hold it.
   const row = Number(orderId) * 10 + 1;
   const lines = paid ? [line(row, "CAMBIO", 4000, 6000)] : [line(row, "DEVOLUCIÓN", 5000)];
   const result = await proposeSubmission(vid(orderId), {
-    commandId: crypto.randomUUID(),
+    commandId,
+    // The database half of a proposal (Stripe's half is tests/checkoutSettlement.test.ts).
+    prior: resolved.prior ? { id: resolved.prior.submission.id, stripeSessionId: resolved.prior.stripeSessionId } : null,
     returnMethod: method,
     agreement: buildAgreement({
       lines,

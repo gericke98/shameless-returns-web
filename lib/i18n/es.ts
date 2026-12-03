@@ -216,6 +216,7 @@ export const es = {
     invalidInput: "Revisa los datos e inténtalo de nuevo.",
     nothingSelected: "No has elegido ningún artículo. Vuelve atrás y elige qué quieres devolver o cambiar.",
     submissionInProgress: "Ya estamos procesando tu solicitud. Espera unos segundos antes de volver a intentarlo.",
+    previousReturnPaid: "Tu solicitud anterior ya estaba pagada, así que hemos registrado esa. Recarga la página para verla.",
     notEditable: "Este artículo ya no se puede cambiar. Recarga la página.",
     variantNotOffered: "Esa talla ya no está disponible. Elige otra.",
     replacementUnavailable: "No nos queda stock de esa talla para enviarte. Elige otra talla u otro artículo, o devuélvelo en lugar de cambiarlo.",

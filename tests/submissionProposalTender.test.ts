@@ -81,8 +81,14 @@ describe("proposeCurrentSelection tender", () => {
 
   it("answers submission-in-progress when another proposal won the race", async () => {
     basketLines.value = [line(1, 7800)];
-    proposeSubmission.mockResolvedValue({ ok: false, conflict: true });
+    proposeSubmission.mockResolvedValue({ ok: false, reason: "submission-in-progress" });
     expect(await propose(vid("o1"), false, "CORREOS", crypto.randomUUID())).toEqual({ ok: false, reason: "submission-in-progress" });
+  });
+
+  it("F5c: passes previous-return-paid through (the earlier proposal was paid and accepted)", async () => {
+    basketLines.value = [line(1, 7800)];
+    proposeSubmission.mockResolvedValue({ ok: false, reason: "previous-return-paid" });
+    expect(await propose(vid("o1"), false, "CORREOS", crypto.randomUUID())).toEqual({ ok: false, reason: "previous-return-paid" });
   });
 
   it("answers nothing-selected for an empty basket", async () => {

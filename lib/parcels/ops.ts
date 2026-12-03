@@ -40,6 +40,7 @@ import { rowNotHeldBySettlement } from "@/lib/server/submissionScope";
 import { recordLegacyParcel, recordParcelDecision, type ParcelDecisionPayload } from "./legacyParcel";
 import { bindLegacyPayment, bindNotificationHistory } from "./cutover";
 import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, rowHolders, rowLocks, withFrozenMembers } from "./locks";
+import { heldByMethodChange } from "@/lib/methodChange/holder";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 const need = (value: string | undefined | null, what: string): string => {
@@ -643,36 +644,52 @@ export async function reissue(
   need(input.evidence, "--evidence");
   const [reg] = rowsOf(await readQuery(sql`SELECT * FROM parcel_registrations WHERE id = ${input.registrationId}`));
   if (!reg || reg.state !== "live") return `refused: ${input.registrationId} is not live`;
+  const [held] = rowsOf(await readQuery(sql`
+    SELECT s.holder_method_change FROM return_shipments sh JOIN return_submissions s ON s.id = sh.submission_id
+     WHERE sh.registration_id = ${input.registrationId} AND sh.cancelled_at IS NULL AND ${heldByMethodChange(sql`s`)}`));
+  if (held) return `refused: held — method change ${held.holder_method_change} holds this parcel; resolve it first`;
   if (!opts.write) return `would supersede ${input.registrationId} with a new parcel`;
   const next = randomUUID();
   const decisionId = randomUUID();
-  const reissued = await withFrozenMembers(() => registrationMembers(input.registrationId), (members) => writeDb(job).transact([
-    ...registrationLocks(input.registrationId, members),
-    sql`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
-        VALUES (${decisionId}, ${reg.order_id},
-                ${JSON.stringify({ kind: "reissue", from: input.registrationId, to: next, labelId: input.labelId })}::jsonb,
-                ${input.by}, ${JSON.stringify({ note: input.evidence })}::jsonb)`,
-    sql`INSERT INTO parcel_registrations (id, order_id, origin, decision_id, locator, carrier)
-        VALUES (${next}, ${reg.order_id}, 'legacy', ${decisionId}, ${input.locator}, ${input.carrier})`,
-    sql`UPDATE parcel_registrations SET state = 'superseded', superseded_by = ${next}, superseded_at = now()
-         WHERE id = ${input.registrationId}`,
-    sql`INSERT INTO registration_links (registration_id, submission_id, order_id, shopify_return_id, decided_by, decision_id)
-        SELECT ${next}::uuid, k.submission_id, k.order_id, COALESCE(k.shopify_return_id, s.shopify_return_id), ${input.by}, ${decisionId}::uuid
-          FROM registration_links k JOIN return_submissions s ON s.id = k.submission_id
-         WHERE k.registration_id = ${input.registrationId}`,
-    sql`UPDATE return_shipments SET registration_id = ${next}
-         WHERE registration_id = ${input.registrationId} AND cancelled_at IS NULL`,
-    sql`INSERT INTO parcel_lines (registration_id, registration_state, order_id, productsorder_id, submission_id,
-                                  shopify_return_line_item_id, sku, quantity, source)
-        SELECT ${next}::uuid, 'live', l.order_id, l.productsorder_id, l.submission_id, l.shopify_return_line_item_id,
-               l.sku, l.quantity, l.source
-          FROM parcel_lines l
-         WHERE l.registration_id = ${input.registrationId}
-           AND NOT EXISTS (SELECT 1 FROM receipt_reservations x WHERE x.productsorder_id = l.productsorder_id)`,
-    input.labelId !== null
-      ? sql`UPDATE return_labels SET registration_id = ${next} WHERE id = ${input.labelId} AND order_id = ${reg.order_id}`
-      : sql`SELECT 1`,
-  ]));
+  let reissued;
+  try {
+    reissued = await withFrozenMembers(() => registrationMembers(input.registrationId), (members) => writeDb(job).transact([
+      ...registrationLocks(input.registrationId, members),
+      // Change-method R3-7: under the locks, no live member is held by a method change.
+      sql`SELECT assert_true(NOT EXISTS (SELECT 1 FROM return_shipments sh JOIN return_submissions s ON s.id = sh.submission_id
+                                          WHERE sh.registration_id = ${input.registrationId} AND sh.cancelled_at IS NULL
+                                            AND ${heldByMethodChange(sql`s`)}),
+                          ${`held — a method change holds this parcel; resolve it first`})`,
+      sql`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
+          VALUES (${decisionId}, ${reg.order_id},
+                  ${JSON.stringify({ kind: "reissue", from: input.registrationId, to: next, labelId: input.labelId })}::jsonb,
+                  ${input.by}, ${JSON.stringify({ note: input.evidence })}::jsonb)`,
+      sql`INSERT INTO parcel_registrations (id, order_id, origin, decision_id, locator, carrier)
+          VALUES (${next}, ${reg.order_id}, 'legacy', ${decisionId}, ${input.locator}, ${input.carrier})`,
+      sql`UPDATE parcel_registrations SET state = 'superseded', superseded_by = ${next}, superseded_at = now()
+           WHERE id = ${input.registrationId}`,
+      sql`INSERT INTO registration_links (registration_id, submission_id, order_id, shopify_return_id, decided_by, decision_id)
+          SELECT ${next}::uuid, k.submission_id, k.order_id, COALESCE(k.shopify_return_id, s.shopify_return_id), ${input.by}, ${decisionId}::uuid
+            FROM registration_links k JOIN return_submissions s ON s.id = k.submission_id
+           WHERE k.registration_id = ${input.registrationId}`,
+      sql`UPDATE return_shipments SET registration_id = ${next}
+           WHERE registration_id = ${input.registrationId} AND cancelled_at IS NULL`,
+      sql`INSERT INTO parcel_lines (registration_id, registration_state, order_id, productsorder_id, submission_id,
+                                    shopify_return_line_item_id, sku, quantity, source)
+          SELECT ${next}::uuid, 'live', l.order_id, l.productsorder_id, l.submission_id, l.shopify_return_line_item_id,
+                 l.sku, l.quantity, l.source
+            FROM parcel_lines l
+           WHERE l.registration_id = ${input.registrationId}
+             AND NOT EXISTS (SELECT 1 FROM receipt_reservations x WHERE x.productsorder_id = l.productsorder_id)`,
+      input.labelId !== null
+        ? sql`UPDATE return_labels SET registration_id = ${next} WHERE id = ${input.labelId} AND order_id = ${reg.order_id}`
+        : sql`SELECT 1`,
+    ]));
+  } catch (error) {
+    const refused = refusalOf(error);
+    if (refused) return refused;
+    throw error;
+  }
   if (!reissued.ok) return REFUSED_MEMBERSHIP;
   return `superseded ${input.registrationId} by ${next}`;
 }
@@ -816,6 +833,10 @@ async function claimRegistrationCancel(job: SystemTarget, reg: any, by: string):
              WHERE r.id = ${reg.id}
                AND assert_true(r.state = 'live', ${`cancel-refused:the parcel is not live`})
                AND assert_true(EXISTS ${live}, ${`cancel-refused:the parcel has no live member`})`,
+          // Change-method R3-7: a member held by a method change refuses the parcel, by name.
+          sql`SELECT assert_true(
+                NOT EXISTS (SELECT 1 FROM return_submissions s WHERE s.id IN ${live} AND ${heldByMethodChange(sql`s`)}),
+                ${`cancel-refused:held — a method change holds a member; resolve it first`})`,
           sql`
             UPDATE return_submissions
                SET holder = 'cancellation', holder_since = now(), holder_command = ${commandId}

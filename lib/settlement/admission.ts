@@ -97,6 +97,9 @@ export async function admit(
   }
 }
 
+/** Change-method R3-7: the submission is held by a method change (`holder = 'method_change'`). */
+export const METHOD_CHANGE_HELD = "method-change";
+
 /** The admission hold of a spent budget: nothing was written. */
 export const BUDGET_EXHAUSTED = "budget-exhausted";
 
@@ -114,6 +117,8 @@ async function admitWithin(
     const { submission, lines } = loaded;
     if (!isSettlementEligible(submission.state)) return { ok: false, held: `not-accepted:${submission.state}` };
     if (submission.holder === "cancellation") return { ok: false, held: "cancelling" };
+    // Change-method R3-7: a method change's sends are in flight — no money moves until they are final.
+    if (submission.holder === "method_change") return { ok: false, held: METHOD_CHANGE_HELD };
     // FX §#7 / A2: a hold blocks everything of the submission; one settled by
     // hand blocks it forever.
     const hold = await holdOf(submissionId);
@@ -258,5 +263,6 @@ async function admitWithin(
   }
   const after = await loadSubmission(submissionId);
   if (after?.submission.holder === "cancellation") return { ok: false, held: "cancelling" };
+  if (after?.submission.holder === "method_change") return { ok: false, held: METHOD_CHANGE_HELD };
   return { ok: false, held: "admission-contended" };
 }

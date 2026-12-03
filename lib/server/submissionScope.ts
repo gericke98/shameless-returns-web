@@ -544,7 +544,8 @@ export async function recordConfirmation(
  *   parcel is presumed in the network (cancelEligibility's own rule).
  * - `cancelled`: another cancellation holds it, or has already finished it.
  * - `held`: a settlement hold blocks it (open, or settled by hand — FX §#7):
- *   an operator decides it, never the customer.
+ *   an operator decides it, never the customer; or a method change holds it
+ *   while its sends are in flight (change-method R3-7).
  * - `settled`: settlement holds it, has planned operations for it, or it is
  *   no longer an accepted submission.
  */
@@ -651,7 +652,7 @@ export async function claimForCancellationWithPayments(
   // The most final reason first, as lib/cancelEligibility.ts orders them:
   // gone, then an operator's or settlement's, then movement.
   if (isCancelled(row.state) || row.holder === "cancellation") return refused("cancelled");
-  if (row.held === true) return refused("held");
+  if (row.held === true || row.holder === "method_change") return refused("held");
   if (row.operations === true || row.cancellable !== true || row.holder !== null) return refused("settled");
   if (row.in_transit === true) return refused("in-transit");
   if (row.shared === true) return refused("shared-parcel");

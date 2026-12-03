@@ -5,6 +5,8 @@
  *
  *   sheet                 --out <file.csv> [--order <id>]
  *   decide                --file <edited sheet.csv> --by <name>
+ *                         (also binds each `payment` — a PaymentIntent or `free` —
+ *                         and the `notification` confirmation, Q1/Q4)
  *   link                  --registration <id> --submission <id> --return <gid> --by --evidence
  *   dispose (a row)       --row <productsorder id> --disposition not-a-return|paid-outside|no-payment-decided --by --evidence
  *   dispose (a subject)   --order <id> --kind shopify_return|amphora_record|label --subject <id>

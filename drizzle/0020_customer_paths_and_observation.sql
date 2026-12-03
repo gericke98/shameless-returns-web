@@ -205,3 +205,20 @@ ALTER TABLE "notification_history" DROP CONSTRAINT IF EXISTS "notification_histo
 ALTER TABLE "notification_history" ADD CONSTRAINT "notification_history_bound_check"
   CHECK (("bound_by" IS NULL) = ("bound_at" IS NULL)
      AND ("bound_by" IS NULL OR "registration_id" IS NOT NULL));
+
+-- ── cutover: legacy payment ownership from evidence (Q1, T10) ────────────
+-- The cutover reads each order's frozen PaymentIntent at Stripe, BY ID, and
+-- stores the read write-once as evidence like every other provider read.
+ALTER TABLE "cutover_evidence" DROP CONSTRAINT IF EXISTS "cutover_evidence_subject_kind_check";
+ALTER TABLE "cutover_evidence" ADD CONSTRAINT "cutover_evidence_subject_kind_check"
+  CHECK ("subject_kind" IN ('shopify_return', 'amphora_record', 'label', 'order_returns', 'stripe_payment'));
+-- A legacy submission's payment is a human decision on the census sheet's
+-- `payment` column: who bound it, and the evidence they bound it on (the
+-- Stripe read, or the evidenced no-payment). Portal submissions own theirs
+-- through the paid-acceptance statement and leave these NULL.
+ALTER TABLE "return_submissions" ADD COLUMN IF NOT EXISTS "payment_bound_by" text;
+ALTER TABLE "return_submissions" ADD COLUMN IF NOT EXISTS "payment_evidence" jsonb;
+ALTER TABLE "return_submissions" DROP CONSTRAINT IF EXISTS "return_submissions_payment_bound_check";
+ALTER TABLE "return_submissions" ADD CONSTRAINT "return_submissions_payment_bound_check"
+  CHECK (("payment_bound_by" IS NULL) = ("payment_evidence" IS NULL)
+     AND ("payment_bound_by" IS NULL OR "payment_provenance" IS NOT NULL));

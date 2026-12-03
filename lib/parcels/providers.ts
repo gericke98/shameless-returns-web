@@ -12,6 +12,7 @@ import { shopifyGraphQL } from "@/lib/settlement/shopify";
 import { cancelShopifyReturn } from "@/lib/submissionCancellation";
 import { refundPayment } from "@/lib/server/refundPayment";
 import { describeError } from "@/lib/describeError";
+import { stripeClient } from "@/lib/stripe";
 import type { CutoverProviders, ShopifyReturnRead } from "./cutover";
 import type { CancelProviders, StaleSettler } from "./ops";
 
@@ -72,6 +73,27 @@ export const cutoverProviders: CutoverProviders = {
     const out = [];
     for (let i = 0; i < ids.length; i += 50) out.push(...(await getAmphoraReturnsByIds(ids.slice(i, i + 50))));
     return out;
+  },
+  // Q1: a read BY ID — never a search — so the evidence is exactly the intent
+  // the order recorded.
+  paymentIntent: async (id) => {
+    try {
+      const pi = await stripeClient().paymentIntents.retrieve(id);
+      return {
+        ok: true,
+        intent: {
+          id: pi.id,
+          status: pi.status,
+          amount: pi.amount,
+          amountReceived: pi.amount_received,
+          currency: pi.currency,
+          created: pi.created,
+          metadata: { ...(pi.metadata ?? {}) },
+        },
+      };
+    } catch (error) {
+      return { ok: false, error: describeError(error) };
+    }
   },
 };
 

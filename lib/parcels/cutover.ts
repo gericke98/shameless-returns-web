@@ -17,8 +17,17 @@ import "server-only";
 //                yet (decisions are written by `registration-ops decide`;
 //                NOTHING links without one, S1).
 //   shortfalls   open cases bound to the registration storing their Amphora id.
-//   postconditions a–i: SQL, every one must return zero rows; (i) reads the
+//   payments     (Q1) each order's frozen PaymentIntent read at Stripe BY ID,
+//                stored as evidence; the census sheet's `payment` column binds
+//                it (or an evidenced no-payment) to a legacy submission.
+//   history      (Q4) the census sheet's `notification` column binds an
+//                order's notification history to a registration; a mapped
+//                key becomes ONE `historical` effect (LEGACY_TRACKING_KEYS).
+//   postconditions a–j: SQL, every one must return zero rows; (i) reads the
 //                persisted residual census (residual_census), never a file.
+//   ops items    unbound Stripe payments, unmapped / unbound notification
+//                history, legacy SELF returns awaiting tracking (A3): listed
+//                for a person, nothing sent.
 //
 // Providers are injected: the script passes the real Shopify/Amphora reads,
 // the tests pass fakes. `write: false` (the default) reads and reports and
@@ -27,17 +36,31 @@ import { sql, type SQL } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { AmphoraReturn } from "@/lib/server/amphora";
 import type { SystemTarget } from "@/lib/server/identity";
-import { settlementEligible } from "@/lib/submissionStates";
+import { paymentTaken, settlementEligible } from "@/lib/submissionStates";
+import { milestoneKey, type JourneyMilestone } from "@/lib/registrationFacts";
+import type { TrackingKey } from "@/lib/trackingUpdate";
 import { recordLegacyParcel, type ManifestLine } from "./legacyParcel";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
 export type ShopifyReturnRead = { id: string; status: string; lines: ManifestLine[] };
+/** A PaymentIntent as Stripe answered a read BY ID — the evidence a legacy payment binding cites. */
+export type StripePaymentRead = {
+  id: string;
+  status: string;
+  amount: number;
+  amountReceived: number;
+  currency: string;
+  created: number;
+  metadata: Record<string, string>;
+};
 export type CutoverProviders = {
   /** Every Shopify return of the order (all pages), each with its manifest; or why it could not be read. */
   orderReturns(orderGid: string): Promise<{ ok: true; returns: ShopifyReturnRead[] } | { ok: false; error: string }>;
   amphoraByOrderNames(names: string[]): Promise<AmphoraReturn[]>;
   amphoraByIds(ids: string[]): Promise<AmphoraReturn[]>;
+  /** Stripe's PaymentIntent, read by its id (Q1); or why it could not be read. */
+  paymentIntent(id: string): Promise<{ ok: true; intent: StripePaymentRead } | { ok: false; error: string }>;
 };
 
 export const orderGidOf = (orderId: string) => `gid://shopify/Order/${orderId}`;
@@ -66,7 +89,12 @@ export async function censusOrders(only?: string): Promise<Array<{ id: string; o
   ).map((r) => ({ id: String(r.id), orderNumber: r.order_number ? String(r.order_number) : null }));
 }
 
-export type EvidenceItem = { orderId: string; kind: "shopify_return" | "amphora_record" | "label" | "order_returns"; id: string; payload: unknown };
+export type EvidenceItem = {
+  orderId: string;
+  kind: "shopify_return" | "amphora_record" | "label" | "order_returns" | "stripe_payment";
+  id: string;
+  payload: unknown;
+};
 
 /** Read one order's evidence. Throws when a read the decision depends on fails: no partial census. */
 export async function readEvidence(
@@ -104,6 +132,16 @@ export async function readEvidence(
       payload: { trackingNumber: l.tracking_number, shipmentId: l.shipment_id, createdAt: l.created_at },
     });
   }
+  // Q1: the order's frozen PaymentIntent (orders.stripe_payment_intent, no
+  // writer since F4-2), read at Stripe by id. Unreadable → no partial census.
+  const [paid] = rowsOf(await readQuery(sql`SELECT stripe_payment_intent FROM orders WHERE id = ${order.id}`));
+  if (paid?.stripe_payment_intent) {
+    const intent = String(paid.stripe_payment_intent);
+    const read = await providers.paymentIntent(intent);
+    if (!read.ok) throw new Error(`order ${order.id}: Stripe PaymentIntent ${intent} unreadable (${read.error})`);
+    if (read.intent.id !== intent) throw new Error(`order ${order.id}: Stripe answered ${read.intent.id} for ${intent}`);
+    items.push({ orderId: order.id, kind: "stripe_payment", id: intent, payload: read.intent });
+  }
   return items;
 }
 
@@ -135,7 +173,8 @@ export async function snapshotOrders(job: SystemTarget, orderIds: readonly strin
                                 'last_tracking_key', o.last_tracking_key, 'last_tracking_locator', o.last_tracking_locator,
                                 'tracking_nudge_stage', o.tracking_nudge_stage,
                                 'tracking_submission_id', o.tracking_submission_id,
-                                'tracking_verified_at', o.tracking_verified_at, 'tracking_verified_by', o.tracking_verified_by),
+                                'tracking_verified_at', o.tracking_verified_at, 'tracking_verified_by', o.tracking_verified_by,
+                                'stripe_payment_intent', o.stripe_payment_intent),
              COALESCE((SELECT jsonb_agg(jsonb_build_object('id', l.id, 'tracking_number', l.tracking_number,
                                                            'shipment_id', l.shipment_id) ORDER BY l.id)
                          FROM return_labels l WHERE l.order_id = o.id), '[]'::jsonb)
@@ -247,6 +286,179 @@ export async function recordResidualCensus(
 }
 
 // ── postconditions ──────────────────────────────────────────────────────────
+
+// ── Q1: legacy payment ownership, a human binding on evidence ─────────────
+
+/** What a refused binding statement says (assert_true → RG001); anything else is a real error. */
+const refusal = (error: any): string | null => {
+  const pg = error?.cause?.code ? error.cause : error;
+  if (pg?.code === "RG001") return `refused: ${pg.message}`;
+  if (pg?.code === "23514") return `refused: ${pg.constraint ?? "a CHECK"} (${pg.message})`;
+  return null;
+};
+
+/**
+ * The census sheet's `payment` value for one Shopify return → the submission
+ * that return travels in (its registration link), in one statement:
+ *   `<PaymentIntent id>`  the order's payment as Stripe answered the read by
+ *                         id (cutover_evidence `stripe_payment`, succeeded):
+ *                         one `order_payments` row per intent (shared by
+ *                         every submission bound to it), `payment_id` set;
+ *   `free`                evidenced no-payment: `payment_provenance='free'`.
+ * Who bound it and on what evidence is stored on the submission. A
+ * submission already bound to the same payment is a no-op; bound to another,
+ * or the evidence absent / not succeeded, refuses and writes nothing.
+ */
+export async function bindLegacyPayment(
+  job: SystemTarget,
+  input: { orderId: string; shopifyReturnId: string; payment: string; by: string; evidence: Record<string, unknown> }
+): Promise<string> {
+  if (!input.by.trim()) throw new Error("a payment binding names who decided it");
+  const sub = sql`
+    sub AS (
+      SELECT s.id, s.payment_id, s.payment_provenance FROM return_submissions s
+       WHERE s.order_id = ${input.orderId}
+         AND EXISTS (SELECT 1 FROM registration_links k
+                      WHERE k.submission_id = s.id AND k.shopify_return_id = ${input.shopifyReturnId})
+       FOR UPDATE)`;
+  const one = sql`assert_true((SELECT count(*) FROM sub) = 1, ${`payment-not-one-submission:${input.shopifyReturnId}`})`;
+  const statement =
+    input.payment === "free"
+      ? sql`
+          WITH ${sub},
+          upd AS (
+            UPDATE return_submissions s
+               SET payment_provenance = 'free', payment_bound_by = ${input.by},
+                   payment_evidence = ${JSON.stringify({ ...input.evidence, decision: "free" })}::jsonb
+              FROM sub WHERE s.id = sub.id AND sub.payment_provenance IS NULL
+            RETURNING s.id)
+          SELECT ${one},
+                 assert_true(EXISTS (SELECT 1 FROM upd) OR EXISTS (SELECT 1 FROM sub WHERE sub.payment_provenance = 'free'),
+                             ${`payment-bound-otherwise:${input.shopifyReturnId}`})`
+      : sql`
+          WITH ${sub},
+          ev AS (
+            SELECT e.payload FROM cutover_evidence e
+             WHERE e.subject_kind = 'stripe_payment' AND e.subject_id = ${input.payment} AND e.order_id = ${input.orderId}
+               AND e.payload ->> 'status' = 'succeeded'),
+          ins AS (
+            INSERT INTO order_payments (order_id, stripe_payment_intent, provenance, evidence)
+            SELECT ${input.orderId}, ${input.payment}, 'legacy_evidence',
+                   jsonb_build_object('source', 'cutover_evidence:stripe_payment', 'stripe', ev.payload)
+              FROM ev WHERE (SELECT count(*) FROM sub) = 1
+            ON CONFLICT (stripe_payment_intent) DO NOTHING
+            RETURNING id),
+          pay AS (
+            SELECT id FROM ins
+            UNION ALL
+            SELECT p.id FROM order_payments p WHERE p.stripe_payment_intent = ${input.payment} AND p.order_id = ${input.orderId}),
+          upd AS (
+            UPDATE return_submissions s
+               SET payment_id = (SELECT id FROM pay LIMIT 1), payment_provenance = 'paid', payment_bound_by = ${input.by},
+                   payment_evidence = ${JSON.stringify({ ...input.evidence, decision: "paid", stripePaymentIntent: input.payment })}::jsonb
+              FROM sub WHERE s.id = sub.id AND sub.payment_provenance IS NULL AND EXISTS (SELECT 1 FROM ev)
+                         AND EXISTS (SELECT 1 FROM pay)
+            RETURNING s.id)
+          SELECT ${one},
+                 assert_true(EXISTS (SELECT 1 FROM ev), ${`payment-no-succeeded-stripe-evidence:${input.payment}`}),
+                 assert_true(EXISTS (SELECT 1 FROM upd) OR EXISTS (SELECT 1 FROM sub JOIN pay ON pay.id = sub.payment_id),
+                             ${`payment-bound-otherwise:${input.shopifyReturnId}`})`;
+  try {
+    await writeDb(job).transact([statement]);
+    return input.payment === "free" ? "free" : `paid ${input.payment}`;
+  } catch (error) {
+    const refused = refusal(error);
+    if (refused) return refused;
+    throw error;
+  }
+}
+
+// ── Q4: legacy notification history → milestones ─────────────────────────
+
+/**
+ * EVERY legacy `orders.last_tracking_key` value the old tracking code wrote
+ * (lib/trackingUpdate.ts `TrackingKey`; `satisfies` makes a value added
+ * there fail to compile here), mapped to what it told the customer in the
+ * new vocabulary: a journey milestone, or an incident. A stored value not in
+ * this map is UNMAPPED: its row stays raw evidence, suppresses nothing, and
+ * is an ops item.
+ */
+export const LEGACY_TRACKING_KEYS = {
+  accepted: { kind: "journey", milestone: "collection" },
+  in_transit: { kind: "journey", milestone: "in_transit" },
+  received: { kind: "journey", milestone: "received" },
+  problem: { kind: "incident" },
+} as const satisfies Record<TrackingKey, { kind: "journey"; milestone: JourneyMilestone } | { kind: "incident" }>;
+
+export const isMappedTrackingKey = (key: string): key is TrackingKey => Object.hasOwn(LEGACY_TRACKING_KEYS, key);
+
+/**
+ * The census sheet's `notification` confirmation → the order's notification
+ * history bound to ONE registration (`bound_by`/`bound_at`), and, for a mapped
+ * key, ONE effect in state `historical` with the mapped key — a journey
+ * milestone's `milestone:<name>`, or an incident at the registration's current
+ * `fact_version` (the state the customer was told about; a later
+ * NULL → exception refresh is a new incident). One statement: a history row
+ * bound to another registration, or a milestone of that key already planned
+ * and not historical/confirmed, refuses and writes nothing. Re-running is a
+ * no-op.
+ */
+export async function bindNotificationHistory(
+  job: SystemTarget,
+  input: { orderId: string; registrationId: string; key: string; by: string }
+): Promise<string> {
+  if (!input.by.trim()) throw new Error("a notification binding names who decided it");
+  const mapped = isMappedTrackingKey(input.key) ? LEGACY_TRACKING_KEYS[input.key] : null;
+  const commandKey = !mapped
+    ? null
+    : mapped.kind === "journey"
+      ? sql`${milestoneKey(mapped.milestone)}::text`
+      : sql`'incident:' || reg.fact_version::text`;
+  const statement = sql`
+    WITH reg AS (
+      SELECT r.id, r.order_id, r.fact_version FROM parcel_registrations r
+       WHERE r.id = ${input.registrationId} AND r.order_id = ${input.orderId}
+       FOR UPDATE),
+    bound AS (
+      UPDATE notification_history n SET registration_id = reg.id, bound_by = ${input.by}, bound_at = now()
+        FROM reg
+       WHERE n.order_id = reg.order_id AND n.key = ${input.key} AND n.registration_id IS NULL
+      RETURNING n.order_id, n.key, n.locator, n.nudge_stage, n.copied_at),
+    already AS (
+      SELECT n.order_id, n.key, n.locator, n.nudge_stage, n.copied_at FROM notification_history n, reg
+       WHERE n.order_id = reg.order_id AND n.key = ${input.key} AND n.registration_id = reg.id),
+    h AS (SELECT * FROM bound UNION ALL SELECT * FROM already)
+    ${
+      commandKey
+        ? sql`,
+    ins AS (
+      -- outcome_at: when this outcome became KNOWN to the lifecycle (the
+      -- binding); the legacy record never stamped the send itself.
+      INSERT INTO shipment_effects (registration_id, order_id, kind, command_key, state, outcome_at, evidence)
+      SELECT reg.id, reg.order_id, 'notify', ${commandKey}, 'historical', now(),
+             jsonb_build_object('source', 'notification_history', 'legacy_key', h.key, 'locator', h.locator,
+                                'nudge_stage', h.nudge_stage, 'copied_at', h.copied_at, 'bound_by', ${input.by}::text)
+        FROM reg, h
+      ON CONFLICT (registration_id, command_key) WHERE registration_id IS NOT NULL DO NOTHING
+      RETURNING id)
+    SELECT assert_true(EXISTS (SELECT 1 FROM h), ${`history-not-bindable:${input.orderId}`}),
+           assert_true(EXISTS (SELECT 1 FROM ins)
+                       OR EXISTS (SELECT 1 FROM shipment_effects e, reg
+                                   WHERE e.registration_id = reg.id AND e.command_key = ${commandKey}
+                                     AND e.state IN ('historical', 'confirmed')),
+                       ${`history-milestone-already-planned:${input.orderId}`})`
+        : sql`
+    SELECT assert_true(EXISTS (SELECT 1 FROM h), ${`history-not-bindable:${input.orderId}`})`
+    }`;
+  try {
+    await writeDb(job).transact([statement]);
+    return mapped ? `bound (${mapped.kind === "journey" ? milestoneKey(mapped.milestone) : "incident"} historical)` : "bound (unmapped: raw, ops item)";
+  } catch (error) {
+    const refused = refusal(error);
+    if (refused) return refused;
+    throw error;
+  }
+}
 
 const live = (alias: SQL) => settlementEligible(alias);
 /** A row holds a terminal state (R3-3): a live submission, a `done` op, or a disposition. */
@@ -423,7 +635,71 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
          AND NOT EXISTS (SELECT 1 FROM line_dispositions d
                           WHERE d.productsorder_id = c.productsorder_id AND d.disposition = 'no-payment-decided')`,
   },
+  j: {
+    what: "payment ownership (Q1): a submission in a paid state with neither a payment nor an evidenced no-payment; an order's frozen PaymentIntent with no Stripe evidence",
+    query: () => sql`
+      SELECT 'paid-state submission with no payment and not free' AS problem, s.id::text AS id FROM return_submissions s
+       WHERE ${paymentTaken(sql`s`)} AND s.payment_id IS NULL AND s.payment_provenance IS DISTINCT FROM 'free'
+      UNION ALL
+      SELECT 'snapshot PaymentIntent with no Stripe evidence', o.order_id FROM order_return_snapshots o
+       WHERE o.order_columns ->> 'stripe_payment_intent' IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM cutover_evidence e
+                          WHERE e.subject_kind = 'stripe_payment' AND e.subject_id = o.order_columns ->> 'stripe_payment_intent')`,
+  },
 };
+
+/**
+ * What a person must look at, listed, never sent and never blocking:
+ *   unboundPayments      a succeeded Stripe payment no submission owns (Q1);
+ *   unmappedHistory      notification history whose key is not in
+ *                        LEGACY_TRACKING_KEYS (raw, suppresses nothing — Q4);
+ *   unboundHistory       mapped history no human bound to a registration;
+ *   legacySelfAwaitingTracking  A3: legacy SELF returns the frozen order shows
+ *                        submitted with no tracking, whose live SELF shipment
+ *                        has no tracking attempt — no automatic email.
+ * Nudge-only history (no key) has no consumer (A3) and stays raw evidence.
+ */
+export async function cutoverOpsItems(): Promise<Record<string, any[]>> {
+  const mapped = sql`(SELECT jsonb_array_elements_text(${JSON.stringify(Object.keys(LEGACY_TRACKING_KEYS))}::jsonb))`;
+  return {
+    unboundPayments: rowsOf(
+      await readQuery(sql`
+        SELECT e.order_id, e.subject_id AS stripe_payment_intent, e.payload ->> 'amount' AS amount, e.payload ->> 'currency' AS currency
+          FROM cutover_evidence e
+         WHERE e.subject_kind = 'stripe_payment' AND e.payload ->> 'status' = 'succeeded'
+           AND NOT EXISTS (SELECT 1 FROM order_payments p
+                            JOIN return_submissions s ON s.payment_id = p.id
+                           WHERE p.stripe_payment_intent = e.subject_id)
+         ORDER BY e.order_id`)
+    ),
+    unmappedHistory: rowsOf(
+      await readQuery(sql`
+        SELECT n.order_id, n.key, n.locator, n.registration_id FROM notification_history n
+         WHERE n.key IS NOT NULL AND n.key NOT IN ${mapped}
+         ORDER BY n.order_id`)
+    ),
+    unboundHistory: rowsOf(
+      await readQuery(sql`
+        SELECT n.order_id, n.key, n.locator FROM notification_history n
+         WHERE n.key IN ${mapped} AND n.registration_id IS NULL
+         ORDER BY n.order_id`)
+    ),
+    legacySelfAwaitingTracking: rowsOf(
+      await readQuery(sql`
+        SELECT o.order_id, sh.submission_id, sh.registration_id, sh.id AS shipment_id,
+               o.order_columns ->> 'return_submitted_at' AS return_submitted_at,
+               o.order_columns ->> 'tracking_nudge_stage' AS nudge_stage
+          FROM order_return_snapshots o
+          JOIN return_shipments sh ON sh.order_id = o.order_id AND sh.method = 'SELF' AND sh.cancelled_at IS NULL
+          JOIN return_submissions s ON s.id = sh.submission_id AND s.provenance = 'legacy' AND ${settlementEligible(sql`s`)}
+         WHERE o.order_columns ->> 'return_method' = 'SELF'
+           AND o.order_columns ->> 'return_submitted_at' IS NOT NULL
+           AND o.order_columns ->> 'tracking_submitted_at' IS NULL
+           AND NOT EXISTS (SELECT 1 FROM tracking_attempts t WHERE t.shipment_id = sh.id)
+         ORDER BY o.order_id`)
+    ),
+  };
+}
 
 export async function checkPostconditions(): Promise<Record<string, any[]>> {
   const out: Record<string, any[]> = {};
@@ -438,6 +714,8 @@ export type CutoverReport = {
   decisions: Array<{ decisionId: string; outcome: string }>;
   shortfalls: { bound: number; unmatched: string[] };
   postconditions: Record<string, any[]>;
+  /** Listed for a person; they never block the cutover (cutoverOpsItems). */
+  opsItems: Record<string, any[]>;
   ok: boolean;
 };
 
@@ -472,5 +750,6 @@ export async function runCutover(
   }
   const postconditions = await checkPostconditions();
   const ok = Object.values(postconditions).every((rows) => rows.length === 0);
-  return { orders: orders.length, evidenceRead, evidenceWritten, decisions, shortfalls, postconditions, ok };
+  const opsItems = await cutoverOpsItems();
+  return { orders: orders.length, evidenceRead, evidenceWritten, decisions, shortfalls, postconditions, opsItems, ok };
 }

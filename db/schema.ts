@@ -356,6 +356,9 @@ export const returnSubmissions = pgTable("return_submissions", {
   // (many submissions may share one); 'paid' | 'free' once accepted.
   paymentId: uuid("payment_id"),
   paymentProvenance: text("payment_provenance"),
+  // T10 (Q1): a legacy submission's payment, bound by a human on the census sheet.
+  paymentBoundBy: text("payment_bound_by"),
+  paymentEvidence: jsonb("payment_evidence"),
   // R5/Q2: the Checkout session's URL (command replay) and its stored expiry.
   stripeSessionUrl: text("stripe_session_url"),
   stripeSessionExpiresAt: timestamp("stripe_session_expires_at", { withTimezone: true }),

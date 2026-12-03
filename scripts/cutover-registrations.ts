@@ -3,7 +3,8 @@
  * Run INSIDE the pause, after 0018 and before 0019.
  *
  *   dry run (default)  reads the census, Shopify `order.returns` (all pages)
- *                      and Amphora (by name, then each by id), and checks the
+ *                      and Amphora (by name, then each by id), and each order's
+ *                      frozen PaymentIntent at Stripe (by id), and checks the
  *                      postconditions. Writes NOTHING.
  *   --write            stores the evidence (write-once), records every parcel
  *                      decision with no registration yet (decisions come from
@@ -15,7 +16,10 @@
  *   Postcondition (i) reads the residual census the database holds
  *   (`reconcile-legacy --population residual-census --write`), never a file.
  *
- * Exit 1 when any postcondition (a–i) returns a row; each is printed.
+ * Exit 1 when any postcondition (a–j) returns a row; each is printed. The ops
+ * items (unbound Stripe payments, unmapped / unbound notification history,
+ * legacy SELF returns awaiting tracking — A3) are printed for a person and
+ * never block; nothing is sent to a customer.
  *
  *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/cutover-registrations.ts \
  *     [--write] [--order <orders.id>]
@@ -44,6 +48,10 @@ async function main() {
   for (const [key, rows] of Object.entries(report.postconditions)) {
     console.log(`(${key}) ${POSTCONDITIONS[key].what}: ${rows.length}`);
     for (const row of rows.slice(0, 50)) console.log(`    ${JSON.stringify(row)}`);
+  }
+  for (const [key, rows] of Object.entries(report.opsItems)) {
+    console.log(`ops item ${key}: ${rows.length}`);
+    for (const row of rows) console.log(`    ${JSON.stringify(row)}`);
   }
   if (!report.ok) {
     console.error("POSTCONDITIONS FAIL — fix each item with its registration-ops command and run again.");

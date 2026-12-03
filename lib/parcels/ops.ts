@@ -37,6 +37,7 @@ import {
 } from "@/lib/submissionStates";
 import { rowNotHeldBySettlement } from "@/lib/server/submissionScope";
 import { recordLegacyParcel, recordParcelDecision, type ParcelDecisionPayload } from "./legacyParcel";
+import { bindLegacyPayment, bindNotificationHistory } from "./cutover";
 import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, rowHolders, rowLocks, withFrozenMembers } from "./locks";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -63,6 +64,12 @@ export const SHEET_COLUMNS = [
   "carrier",
   "carrier_url",
   "status",
+  // Q1: on a shopify_return row — the PaymentIntent (cutover evidence) the
+  // submission of that return was paid with, or `free`. Human-confirmed.
+  "payment",
+  // Q4/R8: the order's notification-history key, kept on the rows of the ONE
+  // parcel the customer was told about. Human-confirmed.
+  "notification",
   "evidence_note",
 ] as const;
 
@@ -76,6 +83,10 @@ const csvCell = (v: unknown) => {
  * into one parcel when the order has exactly one Shopify return and at most
  * one Amphora record and one label; otherwise every subject gets its own
  * suggestion and the operator groups them. `parcel` is left for the operator.
+ * PREFILLS (a suggestion the operator confirms or clears, never a decision):
+ * `payment` only when the order has ONE Shopify return (one legacy
+ * submission) and ONE Stripe payment read; `notification` only when the
+ * whole order is suggested as one parcel. Never by locator equality.
  */
 export async function sheet(order?: string): Promise<string> {
   const evidence = rowsOf(
@@ -87,6 +98,19 @@ export async function sheet(order?: string): Promise<string> {
   );
   const byOrder = new Map<string, any[]>();
   for (const e of evidence) byOrder.set(String(e.order_id), [...(byOrder.get(String(e.order_id)) ?? []), e]);
+  const payments = new Map<string, string[]>();
+  for (const p of rowsOf(
+    await readQuery(sql`SELECT order_id, subject_id FROM cutover_evidence WHERE subject_kind = 'stripe_payment'
+                          ${order ? sql`AND order_id = ${order}` : sql``} ORDER BY subject_id`)
+  )) {
+    payments.set(String(p.order_id), [...(payments.get(String(p.order_id)) ?? []), String(p.subject_id)]);
+  }
+  const history = new Map(
+    rowsOf(
+      await readQuery(sql`SELECT order_id, key FROM notification_history WHERE key IS NOT NULL
+                            ${order ? sql`AND order_id = ${order}` : sql``}`)
+    ).map((h) => [String(h.order_id), String(h.key)])
+  );
   const lines = [SHEET_COLUMNS.join(",")];
   for (const [orderId, items] of Array.from(byOrder)) {
     const count = (k: string) => items.filter((i) => i.subject_kind === k).length;
@@ -111,6 +135,10 @@ export async function sheet(order?: string): Promise<string> {
           item.subject_kind === "label" ? "CORREOS" : ret?.carrier ?? "",
           "",
           ret?.internal_status ?? "",
+          item.subject_kind === "shopify_return" && count("shopify_return") === 1 && payments.get(orderId)?.length === 1
+            ? payments.get(orderId)![0]
+            : "",
+          single ? history.get(orderId) ?? "" : "",
           "",
         ]
           .map(csvCell)
@@ -188,6 +216,24 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
     const returns = members.filter((m) => m.subject_kind === "shopify_return").map((m) => m.subject_id);
     if (returns.length === 0) problems.push("no Shopify return");
     const orderId = members[0].order_id;
+    // Q1: a payment is bound per Shopify return (the submission it travels
+    // in): `free` or a PaymentIntent this order's Stripe evidence holds.
+    const intents = new Set(
+      rowsOf(await readQuery(sql`SELECT subject_id FROM cutover_evidence WHERE subject_kind = 'stripe_payment' AND order_id = ${orderId}`))
+        .map((r) => String(r.subject_id))
+    );
+    for (const m of members) {
+      if (!m.payment) continue;
+      if (m.subject_kind !== "shopify_return") problems.push(`payment on a ${m.subject_kind} row`);
+      else if (m.payment !== "free" && !intents.has(m.payment)) problems.push(`payment ${m.payment} is not a Stripe payment read for order ${orderId}`);
+    }
+    // Q4: the notification confirmation names the order's recorded key exactly.
+    const notified = one("notification");
+    if (notified.length > 1) problems.push("several notification values");
+    if (notified.length === 1) {
+      const [h] = rowsOf(await readQuery(sql`SELECT key FROM notification_history WHERE order_id = ${orderId}`));
+      if (!h || h.key !== notified[0]) problems.push(`notification ${notified[0]} is not order ${orderId}'s recorded key`);
+    }
     if (problems.length) {
       out.push({ parcel, orderId, decisionId: null, result: `refused: ${problems.join("; ")}` });
       continue;
@@ -198,8 +244,13 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
       amphoraReturnId: one("amphora_return_id")[0] ?? null,
       labelId: one("label_id")[0] ? Number(one("label_id")[0]) : null,
     };
+    const paymentsOf = members.filter((m) => m.payment).map((m) => ({ gid: m.subject_id, payment: m.payment }));
     if (!opts.write) {
-      out.push({ parcel, orderId, decisionId: null, result: `would decide ${JSON.stringify(payload)}` });
+      const extra = [
+        ...paymentsOf.map((p) => `payment ${p.gid}: would bind ${p.payment}`),
+        ...notified.map((k) => `notification: would bind ${k}`),
+      ];
+      out.push({ parcel, orderId, decisionId: null, result: [`would decide ${JSON.stringify(payload)}`, ...extra].join("; ") });
       continue;
     }
     // Idempotent per sheet parcel: the same parcel decided again is found, not duplicated.
@@ -216,7 +267,20 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
           evidence: { sheetParcel: parcel, subjects: members.map((m) => `${m.subject_kind}:${m.subject_id}`), note: one("evidence_note") },
         });
     const result = await recordLegacyParcel(job as any, decisionId);
-    out.push({ parcel, orderId, decisionId, result: result.ok ? `recorded ${result.registrationId}` : `held:${result.held}` });
+    if (!result.ok) {
+      out.push({ parcel, orderId, decisionId, result: `held:${result.held}` });
+      continue;
+    }
+    // Bound only once the parcel (and the submissions travelling in it) exist.
+    const bindings: string[] = [];
+    for (const p of paymentsOf) {
+      const evidence = { sheetParcel: parcel, decisionId, note: one("evidence_note")[0] ?? null };
+      bindings.push(`payment ${p.gid}: ${await bindLegacyPayment(job, { orderId, shopifyReturnId: p.gid, payment: p.payment, by, evidence })}`);
+    }
+    if (notified.length === 1) {
+      bindings.push(`notification: ${await bindNotificationHistory(job, { orderId, registrationId: result.registrationId, key: notified[0], by })}`);
+    }
+    out.push({ parcel, orderId, decisionId, result: [`recorded ${result.registrationId}`, ...bindings].join("; ") });
   }
   return out;
 }

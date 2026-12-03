@@ -52,6 +52,7 @@ const world = {
   returns: {} as Record<string, Array<{ id: string; status: string; lines: Array<{ returnLineItemId: string; quantity: number; sku: string }> }>>,
   amphora: [] as any[],
   reads: 0,
+  intents: {} as Record<string, any>,
 };
 const providers = {
   orderReturns: async (orderGid: string) => {
@@ -60,7 +61,16 @@ const providers = {
   },
   amphoraByOrderNames: async (names: string[]) => world.amphora.filter((r) => names.includes(r.name)),
   amphoraByIds: async (ids: string[]) => world.amphora.filter((r) => ids.includes(r.id)),
+  paymentIntent: async (id: string) =>
+    world.intents[id] === "unreadable"
+      ? { ok: false as const, error: "HTTP 500" }
+      : world.intents[id]
+        ? { ok: true as const, intent: world.intents[id] }
+        : { ok: false as const, error: "No such payment_intent" },
 };
+const intent = (id: string, status = "succeeded") => ({
+  id, status, amount: 500, amountReceived: status === "succeeded" ? 500 : 0, currency: "eur", created: 1759312800, metadata: { id: "x" },
+});
 const record = (id: string, orderId: string) => ({
   id, order_id: `SHP ${orderId}`, external_id: orderId, name: `#${orderId}`, internal_status: "RECEIVED", items: [],
 });
@@ -99,8 +109,10 @@ async function fixtures() {
   // The customer was told about PQ200 (order-level notification evidence).
   await q(`UPDATE orders SET last_tracking_key = 'in_transit', last_tracking_locator = 'PQ200' WHERE id = '200'`);
   world.returns["200"] = [{ id: gid("200"), status: "OPEN", lines: manifestOf([21]) }];
-  // AMPHORA.
+  // AMPHORA, paid for at the portal: the order recorded ONE PaymentIntent (Q1).
   await order("300");
+  await q(`UPDATE orders SET stripe_payment_intent = 'pi_300' WHERE id = '300'`);
+  world.intents.pi_300 = intent("pi_300");
   await row(31, "300", gid("300"));
   world.returns["300"] = [{ id: gid("300"), status: "OPEN", lines: manifestOf([31]) }];
   // SELF: an Amphora ticket and the customer's tracking on the order —
@@ -152,6 +164,9 @@ async function operatorSheet(): Promise<string> {
     if (["400", "410", "420"].includes(r.order_id)) r.method = "SELF";
     // No record and no label: the operator names the lane (no suggestion exists).
     if (r.order_id === "700") r.method = "CORREOS";
+    // Q1: every other Shopify return's submission took no portal payment
+    // (the order recorded no PaymentIntent): the operator says so.
+    if (r.subject_kind === "shopify_return" && !r.payment) r.payment = "free";
   }
   return [SHEET_COLUMNS.join(","), ...rows.map((r) => SHEET_COLUMNS.map((c) => r[c]).join(","))].join("\n") + "\n";
 }
@@ -188,6 +203,7 @@ beforeEach(async () => {
   world.returns = {};
   world.amphora = [];
   world.reads = 0;
+  world.intents = {};
   await fixtures();
 });
 
@@ -215,7 +231,7 @@ describe("cutover-registrations — the decided cutover", () => {
       ["600-1", "recorded"],
       ["700-1", `held:manifest-mismatch:${gid("700")}:${rli(79)}:0-rows`],
     ]);
-    expect(report.postconditions).toEqual({ a: [], b: [], c: [], d: [], e: [], f: [], g: [], h: [], i: [] });
+    expect(report.postconditions).toEqual({ a: [], b: [], c: [], d: [], e: [], f: [], g: [], h: [], i: [], j: [] });
     expect(report.ok).toBe(true);
 
     const s = await state();
@@ -239,10 +255,11 @@ describe("cutover-registrations — the decided cutover", () => {
       { id: expect.any(String), locator: "TRK420", carrier: "UPS", source: "amphora_override", state: "verified", decided_by: "amphora",
         submitted_at: at("2026-10-01T10:00:00Z"), decided_at: at("2026-10-02T10:00:00Z") },
     ]);
-    // Codex F16: notification history is copied verbatim and left UNBOUND — a
-    // matching locator is not a decision about which parcel it was.
-    expect(await q(`SELECT order_id, registration_id, key, locator FROM notification_history ORDER BY order_id`)).toEqual([
-      { order_id: "200", registration_id: null, key: "in_transit", locator: "PQ200" },
+    // Q4/R8: notification history is bound by the operator's sheet (the
+    // prefilled `notification` confirmation they kept), never by a locator.
+    const [reg200] = await q(`SELECT id FROM parcel_registrations WHERE order_id = '200'`);
+    expect(await q(`SELECT order_id, registration_id, key, locator, bound_by FROM notification_history ORDER BY order_id`)).toEqual([
+      { order_id: "200", registration_id: reg200.id, key: "in_transit", locator: "PQ200", bound_by: "santi" },
     ]);
     // The SELF parcels take the carrier from the Amphora read; Amphora's record carries none here.
     expect(s.registrations.find((r: any) => r.order_id === "400")).toMatchObject({ amphora_return_id: "RET 400" });
@@ -253,6 +270,156 @@ describe("cutover-registrations — the decided cutover", () => {
     await q(`DELETE FROM notification_history`);
     await (await import("@/lib/parcels/cutover")).snapshotOrders(sys as any, ["200"]);
     expect(await q(`SELECT registration_id, locator FROM notification_history`)).toEqual([{ registration_id: null, locator: "PQ200" }]);
+  });
+
+  it("Q1: the portal payment is bound from Stripe's read by id; the free ones are evidenced; (j) holds", async () => {
+    await cutOver();
+    expect(await q(`SELECT order_columns ->> 'stripe_payment_intent' AS pi FROM order_return_snapshots WHERE order_id = '300'`))
+      .toEqual([{ pi: "pi_300" }]);
+    expect(await q(`SELECT order_id, stripe_payment_intent, provenance, evidence -> 'stripe' ->> 'status' AS status FROM order_payments`))
+      .toEqual([{ order_id: "300", stripe_payment_intent: "pi_300", provenance: "legacy_evidence", status: "succeeded" }]);
+    expect(await q(`SELECT s.order_id, s.payment_provenance, p.stripe_payment_intent, s.payment_bound_by,
+                           s.payment_evidence ->> 'decision' AS decision
+                      FROM return_submissions s LEFT JOIN order_payments p ON p.id = s.payment_id ORDER BY s.order_id, s.id`)).toEqual([
+      { order_id: "200", payment_provenance: "free", stripe_payment_intent: null, payment_bound_by: "santi", decision: "free" },
+      { order_id: "300", payment_provenance: "paid", stripe_payment_intent: "pi_300", payment_bound_by: "santi", decision: "paid" },
+      { order_id: "400", payment_provenance: "free", stripe_payment_intent: null, payment_bound_by: "santi", decision: "free" },
+      { order_id: "410", payment_provenance: "free", stripe_payment_intent: null, payment_bound_by: "santi", decision: "free" },
+      { order_id: "420", payment_provenance: "free", stripe_payment_intent: null, payment_bound_by: "santi", decision: "free" },
+      { order_id: "600", payment_provenance: "free", stripe_payment_intent: null, payment_bound_by: "santi", decision: "free" },
+      { order_id: "600", payment_provenance: "free", stripe_payment_intent: null, payment_bound_by: "santi", decision: "free" },
+    ]);
+    expect((await cutover(true)).opsItems.unboundPayments).toEqual([]);
+  });
+
+  it("Q1: the `payment` column is prefilled only for one Shopify return and one Stripe payment", async () => {
+    world.intents.pi_600 = intent("pi_600");
+    await q(`UPDATE orders SET stripe_payment_intent = 'pi_600' WHERE id = '600'`);
+    await cutover(true);
+    const { sheet, parseSheet } = await ops();
+    const rows = parseSheet(await sheet());
+    const pay = (o: string) => rows.filter((r) => r.order_id === o && r.subject_kind === "shopify_return").map((r) => r.payment);
+    expect(pay("300")).toEqual(["pi_300"]);
+    expect(pay("600")).toEqual(["", ""]); // two returns: a human binds it
+    expect(pay("200")).toEqual([""]); // no PaymentIntent: nothing to suggest
+    expect(rows.filter((r) => r.subject_kind !== "shopify_return").every((r) => r.payment === "")).toBe(true);
+  });
+
+  it("Q1: a payment that is not this order's succeeded Stripe read is refused and writes nothing", async () => {
+    await cutover(true);
+    const { decide, parseSheet, SHEET_COLUMNS } = await ops();
+    const rows = parseSheet(await operatorSheet()).filter((r) => r.order_id === "300");
+    const csv = (rs: typeof rows) => [SHEET_COLUMNS.join(","), ...rs.map((r) => SHEET_COLUMNS.map((c) => r[c]).join(","))].join("\n") + "\n";
+    rows.forEach((r) => r.subject_kind === "shopify_return" && (r.payment = "pi_other"));
+    expect((await decide(sys as any, csv(rows), "santi", { write: true }))[0].result).toMatch(/^refused: payment pi_other is not a Stripe payment read/);
+    expect(await q(`SELECT count(*)::int AS n FROM parcel_registrations`)).toEqual([{ n: 0 }]);
+    // Read, but not succeeded: the parcel is recorded, the binding refused.
+    await q(`UPDATE cutover_evidence SET payload = jsonb_set(payload, '{status}', '"canceled"') WHERE subject_id = 'pi_300'`);
+    rows.forEach((r) => r.subject_kind === "shopify_return" && (r.payment = "pi_300"));
+    expect((await decide(sys as any, csv(rows), "santi", { write: true }))[0].result)
+      .toMatch(/^recorded .*; payment gid:\/\/shopify\/Return\/300: refused: payment-no-succeeded-stripe-evidence:pi_300/);
+    expect(await q(`SELECT count(*)::int AS n FROM order_payments`)).toEqual([{ n: 0 }]);
+    expect(await q(`SELECT payment_provenance FROM return_submissions WHERE order_id = '300'`)).toEqual([{ payment_provenance: null }]);
+    expect((await cutover(true)).postconditions.j).toContainEqual(expect.objectContaining({ problem: "paid-state submission with no payment and not free" }));
+  });
+
+  it("Q1: an unreadable PaymentIntent stops the census (no partial evidence)", async () => {
+    world.intents.pi_300 = "unreadable";
+    await expect(cutover(true)).rejects.toThrow(/Stripe PaymentIntent pi_300 unreadable/);
+    expect(await q(`SELECT count(*)::int AS n FROM cutover_evidence`)).toEqual([{ n: 0 }]);
+  });
+
+  it("Q1: a succeeded payment no submission owns is an ops item", async () => {
+    world.intents.pi_400 = intent("pi_400");
+    await q(`UPDATE orders SET stripe_payment_intent = 'pi_400' WHERE id = '400'`);
+    await cutover(true);
+    // The operator decides 400's submission took no portal payment (the prefill is a suggestion).
+    const { decide, parseSheet, SHEET_COLUMNS } = await ops();
+    const rows = parseSheet(await operatorSheet()).map((r) => (r.order_id === "400" && r.subject_kind === "shopify_return" ? { ...r, payment: "free" } : r));
+    await decide(sys as any, [SHEET_COLUMNS.join(","), ...rows.map((r) => SHEET_COLUMNS.map((c) => (r as any)[c]).join(","))].join("\n") + "\n", "santi", { write: true });
+    expect(await q(`SELECT payment_provenance FROM return_submissions WHERE order_id = '400'`)).toEqual([{ payment_provenance: "free" }]);
+    expect((await cutover(true)).opsItems.unboundPayments).toEqual([
+      { order_id: "400", stripe_payment_intent: "pi_400", amount: "500", currency: "eur" },
+    ]);
+  });
+
+  it("Q4: a mapped key bound by a human is ONE historical effect with the mapped key", async () => {
+    await cutOver();
+    const [reg] = await q(`SELECT id FROM parcel_registrations WHERE order_id = '200'`);
+    expect(await q(`SELECT registration_id, order_id, kind, command_key, state, claim_token, dispatched_at,
+                           evidence ->> 'legacy_key' AS legacy_key, evidence ->> 'locator' AS locator
+                      FROM shipment_effects WHERE registration_id IS NOT NULL`)).toEqual([
+      { registration_id: reg.id, order_id: "200", kind: "notify", command_key: "milestone:in_transit", state: "historical",
+        claim_token: null, dispatched_at: null, legacy_key: "in_transit", locator: "PQ200" },
+    ]);
+    // Idempotent: binding again is a no-op.
+    const { bindNotificationHistory } = await import("@/lib/parcels/cutover");
+    expect(await bindNotificationHistory(sys as any, { orderId: "200", registrationId: reg.id, key: "in_transit", by: "santi" }))
+      .toBe("bound (milestone:in_transit historical)");
+    expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE registration_id IS NOT NULL`)).toEqual([{ n: 1 }]);
+  });
+
+  it("Q4: the legacy map is explicit and total over the old vocabulary", async () => {
+    const { LEGACY_TRACKING_KEYS } = await import("@/lib/parcels/cutover");
+    expect(LEGACY_TRACKING_KEYS).toEqual({
+      accepted: { kind: "journey", milestone: "collection" },
+      in_transit: { kind: "journey", milestone: "in_transit" },
+      received: { kind: "journey", milestone: "received" },
+      problem: { kind: "incident" },
+    });
+  });
+
+  it("Q4: `problem` becomes the registration's incident at its current fact_version", async () => {
+    await q(`UPDATE orders SET last_tracking_key = 'problem' WHERE id = '200'`);
+    await cutOver();
+    expect(await q(`SELECT command_key, state FROM shipment_effects WHERE registration_id IS NOT NULL`)).toEqual([
+      { command_key: "incident:0", state: "historical" },
+    ]);
+  });
+
+  it("Q4: an unmapped key is bound raw (no effect) and listed; unbound history is listed; nudge-only stays raw", async () => {
+    await q(`UPDATE orders SET last_tracking_key = 'devuelto' WHERE id = '200'`);
+    await q(`UPDATE orders SET last_tracking_key = 'received', last_tracking_locator = 'X' WHERE id = '300'`);
+    await q(`UPDATE orders SET tracking_nudge_stage = 1 WHERE id = '400'`);
+    await cutover(true);
+    const { decide, sheet, parseSheet, SHEET_COLUMNS } = await ops();
+    // 300's prefilled confirmation is cleared by the operator: left unbound.
+    const rows = parseSheet(await operatorSheet()).map((r) => (r.order_id === "300" ? { ...r, notification: "" } : r));
+    expect(parseSheet(await sheet()).filter((r) => r.order_id === "300").map((r) => r.notification)).toEqual(["received", "received"]);
+    await decide(sys as any, [SHEET_COLUMNS.join(","), ...rows.map((r) => SHEET_COLUMNS.map((c) => (r as any)[c]).join(","))].join("\n") + "\n", "santi", { write: true });
+    const report = await cutover(true);
+    expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE registration_id IS NOT NULL`)).toEqual([{ n: 0 }]);
+    expect(report.opsItems.unmappedHistory).toEqual([
+      { order_id: "200", key: "devuelto", locator: "PQ200", registration_id: expect.any(String) },
+    ]);
+    expect(report.opsItems.unboundHistory).toEqual([{ order_id: "300", key: "received", locator: "X" }]);
+    // 400's nudge-only row is evidence, not an item.
+    expect(await q(`SELECT key, nudge_stage FROM notification_history WHERE order_id = '400'`)).toEqual([{ key: null, nudge_stage: 1 }]);
+  });
+
+  it("Q4: history bound to one parcel cannot be bound to another of the order", async () => {
+    await cutOver();
+    const [d] = await q(`INSERT INTO parcel_decisions (order_id, payload, decided_by, evidence) VALUES ('200', '{"kind":"test"}', 'santi', '{}') RETURNING id`);
+    const [other] = await q(`INSERT INTO parcel_registrations (order_id, origin, state, decision_id) VALUES ('200', 'legacy', 'live', $1) RETURNING id`, [d.id]);
+    const { bindNotificationHistory } = await import("@/lib/parcels/cutover");
+    expect(await bindNotificationHistory(sys as any, { orderId: "200", registrationId: other.id, key: "in_transit", by: "bea" }))
+      .toBe("refused: history-not-bindable:200");
+    expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE registration_id = $1`, [other.id])).toEqual([{ n: 0 }]);
+  });
+
+  it("A3: a legacy SELF return submitted with no tracking is an ops item, nothing sent", async () => {
+    await q(`UPDATE orders SET locator = NULL, carrier = NULL, carrier_url = NULL, tracking_submission_id = NULL, tracking_submitted_at = NULL,
+                               tracking_verified_at = NULL, tracking_verified_by = NULL, return_submitted_at = '2026-09-30T08:00:00Z'
+              WHERE id = '420'`);
+    await q(`UPDATE orders SET return_submitted_at = '2026-09-30T08:00:00Z' WHERE id IN ('400', '410')`);
+    // 400 never stamped tracking_submitted_at, but its tracking IS recorded (an attempt from its verification): not awaiting.
+    await q(`UPDATE orders SET tracking_submitted_at = NULL WHERE id = '400'`);
+    const { report } = await cutOver();
+    const [sub] = await q(`SELECT id FROM return_submissions WHERE order_id = '420'`);
+    expect(report.opsItems.legacySelfAwaitingTracking).toEqual([
+      expect.objectContaining({ order_id: "420", submission_id: sub.id, nudge_stage: "0" }),
+    ]);
+    expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE kind = 'notify'`)).toEqual([{ n: 1 }]); // 200's historical only
   });
 
   it("--write twice is identical", async () => {
@@ -374,6 +541,18 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
     await q(`INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request, state)
              VALUES (gen_random_uuid(), '55555555-5555-4555-8555-000000000001', 'process_refund', 'money:h', '{24}', '{}', 'unresolved')`);
     await failsOn("h");
+  });
+
+  it("(j) a submission in a paid state with no payment and not free", async () => {
+    await q(`UPDATE return_submissions SET payment_provenance = NULL, payment_bound_by = NULL, payment_evidence = NULL WHERE order_id = '400'`);
+    await failsOn("j");
+  });
+
+  it("(j) a frozen PaymentIntent with no Stripe evidence", async () => {
+    // (A rerun would read Stripe again and store it: check the database as it stands.)
+    await q(`DELETE FROM cutover_evidence WHERE subject_kind = 'stripe_payment'`);
+    const { checkPostconditions } = await import("@/lib/parcels/cutover");
+    expect((await checkPostconditions()).j).toEqual([{ problem: "snapshot PaymentIntent with no Stripe evidence", id: "300" }]);
   });
 
   it("(i) Codex F3: a done exchange's residual is enumerated from the database, classified, and must be decided", async () => {

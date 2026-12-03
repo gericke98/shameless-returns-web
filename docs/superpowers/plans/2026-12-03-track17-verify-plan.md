@@ -324,3 +324,22 @@ and Amphora code unchanged for "DHL Parcel (Spain)".
   of the token: with no token, every `auto_check AND state='submitted'` attempt → `auto_check=false,
   last_verdict='disabled'` + `self-tracking-to-confirm:<attempt>` alert in ONE statement (opsAlertStatement onlyIf).
   Provider calls are gated after. Tests: token removed after submit (fresh and overdue), duplicate cron → one alert.
+
+## Build record (feat/f4-track17 4f8d55e..c57ae30) + R4-9 (coordinator, binding; corrects R4-7)
+Divergences ACCEPTED: 2 (no admin number writer), 3 (`self-tracking-override-refused:<registration>`), 4, 5 (Zod
+`carrierOption`; stored `carrier` stays the Amphora code), 6 (quota lands in `code:<n>`, same handoff), 7 (failed
+lookup stamps only, bounded by the 72 h expiry; hourly `tracking-verify-failed:<hour>`; 400 ms spacing;
+maxDuration 90; gettrackinfo only at submit), 8.
+**R4-9, which REJECTS divergence 1 and corrects R4-7.** R4-7 wrongly made the stored `locator` the canonical form,
+so NACEX "7280/13972666" was pinned at Amphora (write-once) as "728013972666". Identity and the number are two
+values:
+- `locator` = the carrier's own form: the input with Unicode whitespace (`\p{White_Space}`) and format characters
+  (`\p{Cf}`) removed, separators `-` `.` `/` kept, upper-cased. This is what is stored, shown, sent to the carrier
+  lookups and pinned at Amphora.
+- `number_key` = `canonicalTrackingNumber(locator)` = the generated column (ASCII `[A-Za-z0-9]` only, upper-cased),
+  used for the claim, held checks and every comparison.
+- The input refusal (`invalid-tracking`) stays as in R4-7, so `locator` only ever holds ASCII alphanumerics plus
+  `-./`, and the SQL key equals the JS key by construction.
+- `amphoraApprove` read-back compares canonical forms, which is correct; the value sent is `locator`.
+- Tests: NACEX "7280/13972666" is stored and pinned with its slash and claims as "728013972666"; NBSP, U+FEFF and
+  U+200B variants give the same `locator` and the same claim.

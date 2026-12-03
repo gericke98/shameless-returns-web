@@ -281,8 +281,8 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
         -- the registration a return travels in: its links, and the decision
         -- that recorded a legacy parcel (a return whose rows were all settled
         -- has no submission, so no link — the decision still names it).
-        -- Every registration but a superseded one (superseded_at IS NULL is
-        -- state <> 'superseded', by parcel_registrations_superseded_check).
+        -- Every registration but a superseded one: superseded_at is set
+        -- exactly for those (parcel_registrations_superseded_check).
         SELECT k.shopify_return_id AS return_id, k.registration_id
           FROM registration_links k JOIN parcel_registrations r ON r.id = k.registration_id
          WHERE r.superseded_at IS NULL AND k.shopify_return_id IS NOT NULL

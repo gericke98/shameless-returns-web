@@ -4,7 +4,6 @@ import {
   filterGroups,
   groupReturns,
   exchangeBatches,
-  settlementKeyOf,
 } from "@/lib/dashboardGrouping";
 import { ACTIONS } from "@/placeholder";
 
@@ -146,17 +145,17 @@ describe("countProducts", () => {
 });
 
 describe("exchangeBatches — one settlement action per SUBMISSION (finding 10)", () => {
-  const line = (id: number, action: string, settlementKey = "submission:A", refunded = false) => ({
+  const line = (id: number, action: string, submissionId = "submission:A", refunded = false) => ({
     id,
     action,
     refunded,
-    settlementKey,
+    submissionId,
   });
 
   it("collects one submission's exchange lines into one action", () => {
     const products = [line(1, ACTIONS.CHANGE), line(2, ACTIONS.CHANGE)];
     expect(exchangeBatches(products, ACTIONS.CHANGE)).toEqual([
-      { settlementKey: "submission:A", lines: products },
+      { submissionId: "submission:A", lines: products },
     ]);
   });
 
@@ -166,7 +165,7 @@ describe("exchangeBatches — one settlement action per SUBMISSION (finding 10)"
       line(2, ACTIONS.CHANGE, "submission:B"),
       line(3, ACTIONS.CHANGE, "submission:A"),
     ];
-    expect(exchangeBatches(products, ACTIONS.CHANGE).map((b) => [b.settlementKey, b.lines.map((l) => l.id)])).toEqual([
+    expect(exchangeBatches(products, ACTIONS.CHANGE).map((b) => [b.submissionId, b.lines.map((l) => l.id)])).toEqual([
       ["submission:A", [1, 3]],
       ["submission:B", [2]],
     ]);
@@ -184,15 +183,5 @@ describe("exchangeBatches — one settlement action per SUBMISSION (finding 10)"
   it("matches the accented DEVOLUCION constant, not a lookalike string", () => {
     expect(ACTIONS.RETURN).toBe("DEVOLUCI\u00d3N");
     expect(exchangeBatches([line(1, "DEVOLUCION")], ACTIONS.CHANGE)).toEqual([]);
-  });
-});
-
-describe("settlementKeyOf", () => {
-  it("is the accepted submission the row belongs to", () => {
-    expect(settlementKeyOf({ id: 1, return_id: "gid://shopify/Return/1" }, new Map([[1, "s-1"]]))).toBe("submission:s-1");
-  });
-
-  it("for a row no submission covers yet, is its Shopify return — what a click records as one legacy submission", () => {
-    expect(settlementKeyOf({ id: 1, return_id: "gid://shopify/Return/1" }, new Map())).toBe("return:gid://shopify/Return/1");
   });
 });

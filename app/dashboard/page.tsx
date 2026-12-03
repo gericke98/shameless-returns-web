@@ -18,8 +18,6 @@ import {
   amphoraTrackingStatus,
   tracksWithCorreos,
 } from "@/lib/trackingStatus";
-import { submissionsOfRows } from "@/lib/settlement/ledger";
-import { settlementKeyOf } from "@/lib/dashboardGrouping";
 import { describeErrorWithStack } from "@/lib/describeError";
 
 export const metadata: Metadata = {
@@ -68,9 +66,6 @@ async function loadReturnRows(): Promise<DashboardReturn[]> {
     console.error("Error fetching variant info:", describeErrorWithStack(error));
   }
 
-  // Which submission each row's settle button executes (finding 10).
-  const submissionByRow = await submissionsOfRows(submissions.flatMap((s) => s.lines.map((l) => l.id)));
-
   return submissions.flatMap((sub) => {
     const reg = sub.registration;
     // The initial status, before the client asks the carrier. An Amphora
@@ -93,7 +88,7 @@ async function loadReturnRows(): Promise<DashboardReturn[]> {
       order,
       product: {
         id: line.id,
-        settlementKey: settlementKeyOf(line, submissionByRow),
+        submissionId: sub.submissionId,
         title: line.title,
         variant_title: line.variant_title,
         quantity: line.quantity,

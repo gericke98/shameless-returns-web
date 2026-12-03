@@ -262,17 +262,19 @@ const COLUMNS = [
 ];
 
 /**
- * Settle the submission a row belongs to (`settleRow`). Only the row id is
- * sent; on a refusal or no answer, a message and no local status change.
+ * Settle a row of the submission the dashboard showed it in (`settleRow`):
+ * the submission id and the row id are sent (D3); on a refusal or no answer, a message and no local status change.
  */
 function SettleButton({
+  submissionId,
   rowId,
   className,
   title,
   ariaLabel,
   children,
 }: {
-  rowId: number | string;
+  submissionId: string;
+  rowId: number;
   className: string;
   title?: string;
   ariaLabel: string;
@@ -291,7 +293,7 @@ function SettleButton({
         onClick={() =>
           startTransition(async () => {
             setMessage(null);
-            const outcome = await callAction(settleRow, { rowId: Number(rowId) });
+            const outcome = await callAction(settleRow, { submissionId, rowId });
             if (outcome.kind === "unknown") return setMessage("No answer from the server. Refresh before retrying.");
             const { result } = outcome;
             if (result.ok) return;
@@ -361,11 +363,12 @@ function OrderGroup({ group, status }: { group: Group; status: TrackingStatus })
             )}
             {batches.map((batch) => (
               <SettleButton
-                key={batch.settlementKey}
+                key={batch.submissionId}
+                submissionId={batch.submissionId}
                 rowId={batch.lines[0].id}
                 className="ml-auto bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-1.5 rounded-md text-sm transition-colors"
-                title={batch.settlementKey}
-                ariaLabel={`Process the exchange ${batch.settlementKey} for ${order.orderNumber} — ${batch.lines.length} garments in one order`}
+                title={batch.submissionId}
+                ariaLabel={`Process the exchange ${batch.submissionId} for ${order.orderNumber} — ${batch.lines.length} garments in one order`}
               >
                 Process exchange · {batch.lines.length} garments
               </SettleButton>
@@ -453,6 +456,7 @@ function ProductRow({
           </span>
         ) : (
           <SettleButton
+            submissionId={product.submissionId}
             rowId={product.id}
             className="bg-blue-500 hover:bg-blue-600 text-white px-4 py-2 rounded-md text-sm transition-colors"
             ariaLabel={`Refund ${product.title}`}

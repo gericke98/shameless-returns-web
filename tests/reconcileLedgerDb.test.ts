@@ -632,9 +632,8 @@ describe("a line with no Shopify return: needs-human, and nothing writes it", ()
     );
     expect(record.ops).toEqual([]);
 
-    const { recordApprovedLegacySubmission, submissionForRow } = await import("@/lib/settlement/legacy");
+    const { recordApprovedLegacySubmission } = await import("@/lib/settlement/legacy");
     expect(await recordApprovedLegacySubmission(sys, [approval(30)])).toEqual({ ok: false, held: "not-confirmed" });
-    expect(await submissionForRow(vid("100"), 30)).toEqual({ ok: false, held: "not-confirmed" });
     const { decideLineAction } = await import("@/lib/settlement/lineAction");
     expect((await decideLineAction(sys, { productsorderId: 30, action: "DEVOLUCIÓN", newVariantId: null, by: "santi", evidence: "x" })).ok).toBe(false);
 

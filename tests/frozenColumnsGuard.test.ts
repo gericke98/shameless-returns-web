@@ -236,10 +236,6 @@ export const MIRROR_ALLOWED: Record<string, Allowed> = {
     read: ["return_id"],
     why: "cancellation lists the Shopify returns its rows carry, to cancel them",
   },
-  [join("lib", "dashboardGrouping.ts")]: {
-    read: ["return_id"],
-    why: "the dashboard groups legacy rows (no submission) by their Shopify return",
-  },
   [join("app", "[id]", "components", "productLineClient.tsx")]: {
     read: ["confirmed"],
     why: "the wizard shows a row already in a return as locked",

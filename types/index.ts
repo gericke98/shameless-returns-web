@@ -238,9 +238,9 @@ export type DashboardOrder = {
 
 export type DashboardProduct = {
   id: number;
-  /** Which settlement a click on this row executes: `submission:<id>`, or
-   *  `return:<Shopify return id>` for a row no submission covers yet. */
-  settlementKey: string;
+  /** The submission a click on this row settles: the one the dashboard read
+   *  the row from (D3 — explicit, never looked up from the row's id). */
+  submissionId: string;
   title: string;
   variant_title: string;
   quantity: number;

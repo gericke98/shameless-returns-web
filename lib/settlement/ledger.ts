@@ -252,24 +252,6 @@ export async function submissionOfRow(productsorderId: number): Promise<string |
   return rows[0] ? String(rows[0].submission_id) : null;
 }
 
-/** `submissionOfRow` for many rows at once (the dashboard's grouping). */
-export async function submissionsOfRows(productsorderIds: readonly number[]): Promise<Map<number, string>> {
-  if (productsorderIds.length === 0) return new Map();
-  const rows = rowsOf(
-    await readQuery(sql`
-      SELECT sl.productsorder_id, sl.submission_id
-        FROM submission_lines sl
-        JOIN return_submissions s ON s.id = sl.submission_id
-        JOIN productsorder p ON p.id = sl.productsorder_id
-       WHERE sl.productsorder_id IN (SELECT (jsonb_array_elements_text(${JSON.stringify(productsorderIds)}::jsonb))::int)
-         AND ${settlementEligible(sql`s`)}
-         AND sl.return_line_item_id IS NOT NULL
-         AND sl.return_line_item_id = p.return_line_item_id
-    `)
-  );
-  return new Map(rows.map((r) => [Number(r.productsorder_id), String(r.submission_id)]));
-}
-
 /** The first of `ids` a human disposed (line_dispositions), or null. */
 export async function firstDisposition(ids: readonly number[]): Promise<{ productsorderId: number; disposition: string } | null> {
   if (ids.length === 0) return null;

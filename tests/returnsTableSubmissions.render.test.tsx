@@ -1,18 +1,19 @@
 // @vitest-environment jsdom
 
-// Finding 10: the dashboard groups and labels settlement actions by the
-// SUBMISSION a click executes, never by order. Two exchange submissions on one
+// Finding 10 + D3: the dashboard groups and labels settlement actions by the
+// SUBMISSION a click executes, never by order, and the click NAMES that
+// submission (never derived from the row's id). Two exchange submissions on one
 // order are two parcels and two replacement orders: one button per
 // submission, each settling a row of its own submission.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
-const clicked: number[] = [];
+const clicked: Array<{ submissionId: string; rowId: number }> = [];
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: () => {}, refresh: () => {} }) }));
 vi.mock("@/actions/refund", () => ({
-  settleRow: async (input: { rowId: number }) => {
-    clicked.push(input.rowId);
+  settleRow: async (input: { submissionId: string; rowId: number }) => {
+    clicked.push(input);
     return { ok: true, value: { lines: [] } };
   },
 }));
@@ -30,12 +31,12 @@ const ORDER = {
 };
 const STATUS = { label: "En tránsito", phase: "en_transito" } as any;
 
-const row = (id: number, settlementKey: string, action = "CAMBIO") => ({
+const row = (id: number, submissionId: string, action = "CAMBIO") => ({
   order: ORDER,
   status: STATUS,
   product: {
     id,
-    settlementKey,
+    submissionId,
     title: `Garment ${id}`,
     variant_title: "M",
     quantity: 1,
@@ -58,33 +59,36 @@ describe("ReturnsTable settlement actions", () => {
     render(
       <ReturnsTable
         returns={[
-          row(1, "submission:A"),
-          row(2, "submission:B"),
-          row(3, "submission:A"),
-          row(4, "submission:B"),
+          row(1, "A"),
+          row(2, "B"),
+          row(3, "A"),
+          row(4, "B"),
         ] as any}
       />
     );
     const buttons = screen.getAllByRole("button", { name: /Process the exchange/ });
     expect(buttons.map((b) => b.getAttribute("aria-label"))).toEqual([
-      "Process the exchange submission:A for #311000 — 2 garments in one order",
-      "Process the exchange submission:B for #311000 — 2 garments in one order",
+      "Process the exchange A for #311000 — 2 garments in one order",
+      "Process the exchange B for #311000 — 2 garments in one order",
     ]);
     fireEvent.click(buttons[0]);
     fireEvent.click(buttons[1]);
-    expect(clicked).toEqual([1, 2]);
+    expect(clicked).toEqual([
+      { submissionId: "A", rowId: 1 },
+      { submissionId: "B", rowId: 2 },
+    ]);
   });
 
   it("a lone exchange line of a submission keeps its own row button", async () => {
     const { default: ReturnsTable } = await import("@/app/dashboard/components/ReturnsTable");
-    render(<ReturnsTable returns={[row(1, "submission:A"), row(2, "submission:B")] as any} />);
+    render(<ReturnsTable returns={[row(1, "A"), row(2, "B")] as any} />);
     expect(screen.queryAllByRole("button", { name: /Process the exchange/ })).toEqual([]);
     expect(screen.getAllByRole("button", { name: /^Refund Garment/ })).toHaveLength(2);
   });
 
   it("shows a line's total, rounded once: 2 units stored at 15.505 are 31.01 €, never 15.505 or 31.02", async () => {
     const { default: ReturnsTable } = await import("@/app/dashboard/components/ReturnsTable");
-    const r = row(1, "submission:A", "DEVOLUCIÓN");
+    const r = row(1, "A", "DEVOLUCIÓN");
     r.product = { ...r.product, quantity: 2, price: "15.505" };
     render(<ReturnsTable returns={[r] as any} />);
     expect(screen.getByRole("columnheader", { name: "Line total" })).toBeTruthy();

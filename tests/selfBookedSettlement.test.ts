@@ -150,12 +150,6 @@ vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).driz
   return { default: chain };
 })()));
 
-async function settleLine(product: Record<string, any>) {
-  // The admin settle (F1 `settleRow`), called with the context `adminAction` builds.
-  const { settleRowHandler } = await import("@/lib/server/handlers/admin/settleRow");
-  await settleRowHandler(adminCtx("ops@example.com"), { rowId: Number(product.id) });
-}
-
 beforeEach(() => {
   agreed.returnMethod = "CORREOS";
   agreed.returnLegCents = 650;

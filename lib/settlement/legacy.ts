@@ -60,47 +60,6 @@ const isOneHolderViolation = (error: any) =>
   (error?.code ?? error?.cause?.code) === "23505" &&
   (error?.constraint ?? error?.cause?.constraint) === "submission_lines_one_holder";
 
-/**
- * The accepted submission a row of `orderId` belongs to. A row of any other
- * order is `no-such-line` (F1 §10): the caller's credential is for the order,
- * and the row id is only a filter.
- *
- * F4-4a §5 [F4] / S1: a legacy submission is recorded ONLY with its parcel,
- * by `recordLegacyParcel` from an operator's decision. A row with no
- * submission is recorded here only when it travels in a decided legacy parcel
- * (the decision is replayed, idempotently); otherwise it is refused
- * `no-parcel-decision` — after cutover no legacy submission exists without its
- * parcel, and none is ever inferred from the order.
- */
-export async function submissionForRow(orderId: VerifiedOrderId, productsorderId: number): Promise<SubmissionLookup> {
-  const [owned] = await db
-    .select({ id: productsOrder.id })
-    .from(productsOrder)
-    .where(and(eq(productsOrder.id, productsorderId), eq(productsOrder.orderId, orderId)));
-  if (!owned) return { ok: false, held: "no-such-line" };
-  const existing = await submissionOfRow(productsorderId);
-  if (existing) return { ok: true, submissionId: existing };
-
-  // The row's own facts first: a row that is no return, or is settled, or
-  // that the reconciliation found paid / left for a human, is never put in a
-  // submission — whatever parcel it travels in.
-  const [row] = await db
-    .select()
-    .from(productsOrder)
-    .where(and(eq(productsOrder.id, productsorderId), eq(productsOrder.orderId, orderId)));
-  if (row.confirmed !== true || !row.return_id || !row.return_line_item_id) return { ok: false, held: "not-confirmed" };
-  if (row.refunded) return { ok: false, held: "already-refunded" };
-  const reconciled = await standingReconciliations([row.id]);
-  if (reconciled.has(row.id)) return { ok: false, held: `reconciliation-${reconciled.get(row.id)!.state}` };
-
-  const parcel = await liveParcelOfRow(productsorderId);
-  if (!parcel?.decisionId) return { ok: false, held: "no-parcel-decision" };
-  const recorded = await recordLegacyParcel(orderId, parcel.decisionId);
-  if (!recorded.ok) return recorded;
-  const found = await submissionOfRow(productsorderId);
-  return found ? { ok: true, submissionId: found } : { ok: false, held: "legacy-not-recorded" };
-}
-
 /** One line Santi approved, with the amount HE stated (never computed). */
 export type ApprovalInput = {
   productsorderId: number;

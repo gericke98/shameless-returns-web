@@ -4,41 +4,33 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // HTTP endpoint that `middleware.ts` does not cover. It settles money, so it
 // must be unreachable without an admin session (kept IN ADDITION to the
 // ledger's ownership, S2 plan L7), and nothing the caller sends may decide
-// what is paid: only the clicked row's id is read, and settlement executes the
-// submission that row belongs to.
+// what is paid. D3 (rule 4): the button names the submission the dashboard
+// showed the row in, and the row; the row must be a line of that submission,
+// and settlement executes that submission — never one looked up from the row.
 
 const session = { value: null as unknown };
 vi.mock("next-auth", () => ({ getServerSession: async () => session.value }));
 vi.mock("@/lib/auth", () => ({ authOptions: {} }));
 vi.mock("next/cache", () => ({ revalidatePath: () => {}, revalidateTag: () => {} }));
 vi.mock("@/lib/server/orderScope", () => ({ orderScope: () => ({}) }));
-// The handler reads which order the clicked row belongs to (F1 §10).
-const ROW_ORDER: Record<number, string> = { 7: "1" };
-vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).drizzleModule(await (() => {
-  let wanted: number | undefined;
-  const chain: any = {
-    select: () => chain,
-    from: () => chain,
-    where: (cond: any) => {
-      // eq(productsOrder.id, n): the bound value is the clicked row id.
-      wanted = cond?.queryChunks?.find((c: any) => typeof c?.value === "number")?.value;
-      return Promise.resolve(ROW_ORDER[wanted!] ? [{ orderId: ROW_ORDER[wanted!] }] : []);
-    },
-  };
-  return { default: chain };
-})()));
-vi.mock("@/lib/server/opsAlertOutbox", () => ({ enqueueOpsAlert: async () => true }));
 
-const calls = { lookup: [] as number[], orders: [] as string[], settle: [] as Array<[unknown, string, number[]]> };
-const lookup = { value: { ok: true, submissionId: "sub-1" } as any };
-
-vi.mock("@/lib/settlement/legacy", () => ({
-  submissionForRow: async (orderId: string, id: number) => {
-    calls.lookup.push(id);
-    calls.orders.push(String(orderId));
-    return lookup.value;
+const SUB = "11111111-1111-4111-8111-111111111111";
+const OTHER = "22222222-2222-4222-8222-222222222222";
+/** submission_lines as the handler reads them: (submission, row). */
+const LINES = new Set([`${SUB}:7`]);
+const reads: Array<{ submissionId: unknown; rowId: unknown }> = [];
+vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).drizzleModule({
+  default: {},
+  readQuery: async (statement: any) => {
+    const values = (statement?.queryChunks ?? []).filter((c: any) => typeof c !== "object");
+    const [submissionId, rowId] = values;
+    reads.push({ submissionId, rowId });
+    return { rows: LINES.has(`${submissionId}:${rowId}`) ? [{ id: submissionId }] : [] };
   },
 }));
+vi.mock("@/lib/server/opsAlertOutbox", () => ({ enqueueOpsAlert: async () => true }));
+
+const calls = { settle: [] as Array<[unknown, string, number[]]> };
 vi.mock("@/lib/settlement/settle", () => ({
   settleSubmission: async (cap: unknown, submissionId: string, ids: number[]) => {
     calls.settle.push([cap, submissionId, ids]);
@@ -46,28 +38,22 @@ vi.mock("@/lib/settlement/settle", () => ({
   },
 }));
 
-const product = { id: 7, variant_id: "v1", price: "9999.00", credit: true, return_id: "r-evil" };
-
-// The client sends only the row id now (F1 §4); anything else is refused by
-// the strict schema before the handler runs.
-async function click(p: any = product) {
+async function click(input: any = { submissionId: SUB, rowId: 7 }) {
   const { settleRow } = await import("@/actions/refund");
-  return settleRow({ rowId: p.id } as any);
+  return settleRow(input);
 }
 
 beforeEach(() => {
-  calls.lookup.length = 0;
-  calls.orders.length = 0;
   calls.settle.length = 0;
+  reads.length = 0;
   session.value = null;
-  lookup.value = { ok: true, submissionId: "sub-1" };
   vi.resetModules();
 });
 
-describe("validateReturn authorization", () => {
+describe("settleRow authorization", () => {
   it("settles nothing for an unauthenticated caller", async () => {
     expect(await click()).toEqual({ ok: false, reason: "not-admin" });
-    expect(calls.lookup).toHaveLength(0);
+    expect(reads).toHaveLength(0);
     expect(calls.settle).toHaveLength(0);
   });
 
@@ -77,49 +63,37 @@ describe("validateReturn authorization", () => {
     expect(calls.settle).toHaveLength(0);
   });
 
-  it("proceeds for an admin session", async () => {
+  it("proceeds for an admin session, settling the NAMED submission", async () => {
     session.value = { user: { role: "admin" } };
     await click();
     // Settled under the admin session's capability (F1 spec §11).
-    expect(calls.settle).toEqual([[{ admin: "admin" }, "sub-1", [7]]]);
+    expect(calls.settle).toEqual([[{ admin: "admin" }, SUB, [7]]]);
+    expect(reads).toEqual([{ submissionId: SUB, rowId: 7 }]);
   });
 });
 
-describe("validateReturn does not trust caller-supplied money", () => {
-  it("passes settlement the row id and nothing else the caller sent", async () => {
+describe("settleRow does not trust the caller", () => {
+  it("pays nothing for a row that is not a line of the named submission", async () => {
     session.value = { user: { role: "admin" } };
-    await click();
-    expect(calls.lookup).toEqual([7]);
-    // …under the order that row belongs to, read from our database.
-    expect(calls.orders).toEqual(["1"]);
-    // No price, credit flag, return id or order object crosses into settlement.
-    expect(JSON.stringify(calls.settle)).not.toContain("9999");
-    expect(JSON.stringify(calls.settle)).not.toContain("r-evil");
-  });
-
-  it("pays nothing for a row id that is not a positive integer", async () => {
-    session.value = { user: { role: "admin" } };
-    expect(await click({ ...product, id: "7; DROP TABLE" })).toEqual({ ok: false, reason: "invalid-input" });
-    expect(await click({ ...product, id: -1 })).toEqual({ ok: false, reason: "invalid-input" });
-    expect(calls.lookup).toHaveLength(0);
+    expect(await click({ submissionId: OTHER, rowId: 7 })).toEqual({ ok: false, reason: "not-settleable" });
+    expect(await click({ submissionId: SUB, rowId: 8 })).toEqual({ ok: false, reason: "not-settleable" });
     expect(calls.settle).toHaveLength(0);
   });
 
-  it("pays nothing for a line no submission can be found or recorded for", async () => {
-    // A missing row, an unconfirmed one, or one already refunded: the lookup
-    // holds it, and settlement is never started.
+  it("pays nothing for a malformed submission or row id", async () => {
     session.value = { user: { role: "admin" } };
-    lookup.value = { ok: false, held: "already-refunded" };
-    expect(await click()).toEqual({ ok: false, reason: "not-settleable" });
+    expect(await click({ submissionId: SUB, rowId: "7; DROP TABLE" })).toEqual({ ok: false, reason: "invalid-input" });
+    expect(await click({ submissionId: SUB, rowId: -1 })).toEqual({ ok: false, reason: "invalid-input" });
+    expect(await click({ rowId: 7 })).toEqual({ ok: false, reason: "invalid-input" });
+    expect(await click({ submissionId: "not-a-uuid", rowId: 7 })).toEqual({ ok: false, reason: "invalid-input" });
+    expect(reads).toHaveLength(0);
     expect(calls.settle).toHaveLength(0);
   });
-});
 
-describe("settleRow's input is the row id alone", () => {
-  it("refuses any other field the caller adds", async () => {
+  it("refuses any other field the caller adds (no price, credit flag or return id crosses)", async () => {
     session.value = { user: { role: "admin" } };
-    const { settleRow } = await import("@/actions/refund");
-    expect(await settleRow({ rowId: 7, price: "9999.00" } as any)).toEqual({ ok: false, reason: "invalid-input" });
+    expect(await click({ submissionId: SUB, rowId: 7, price: "9999.00" })).toEqual({ ok: false, reason: "invalid-input" });
+    expect(await click({ submissionId: SUB, rowId: 7, return_id: "r-evil" })).toEqual({ ok: false, reason: "invalid-input" });
     expect(calls.settle).toHaveLength(0);
   });
 });

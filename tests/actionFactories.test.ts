@@ -62,7 +62,7 @@ const customer = async (id: string) => [
 ] as Array<[string, (input: any) => Promise<any>, any]>;
 
 const admin = async () => [
-  ["settleRow", (await import("@/actions/refund")).settleRow, { rowId: 1 }],
+  ["settleRow", (await import("@/actions/refund")).settleRow, { submissionId: "11111111-1111-4111-8111-111111111111", rowId: 1 }],
   ["saveShippingFee", (await import("@/actions/shippingFees")).saveShippingFee, { country: "ES", band: 1000, returnFee: "5.00", exchangeFee: "5.00" }],
   ["confirmSelfTracking", (await import("@/actions/selfTrackingReview")).confirmSelfTracking, { orderId: A, attemptId: "s" }],
   ["rejectSelfTracking", (await import("@/actions/selfTrackingReview")).rejectSelfTracking, { orderId: A, attemptId: "s" }],

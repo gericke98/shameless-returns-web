@@ -249,23 +249,3 @@ describe("recordLegacyParcel", () => {
   });
 });
 
-describe("submissionForRow after cutover", () => {
-  it("a row in no decided parcel is refused — no legacy submission is inferred from the order", async () => {
-    await row(1);
-    const { submissionForRow } = await import("@/lib/settlement/legacy");
-    expect(await submissionForRow(vid("100"), 1)).toEqual({ ok: false, held: "no-parcel-decision" });
-    expect(await q(`SELECT * FROM return_submissions`)).toEqual([]);
-  });
-
-  it("a row in a decided parcel gets its submission from the decision (replayed, idempotent)", async () => {
-    await row(1);
-    await manifest(R1, [1]);
-    const decision = await decide([R1]);
-    // The parcel exists (recorded once, e.g. by registration-ops decide) but the row's submission is looked up later.
-    expect(await record(decision)).toMatchObject({ ok: true });
-    const { submissionForRow } = await import("@/lib/settlement/legacy");
-    const found = await submissionForRow(vid("100"), 1);
-    expect(found).toMatchObject({ ok: true });
-    expect(await q(`SELECT count(*)::int AS n FROM return_submissions`)).toEqual([{ n: 1 }]);
-  });
-});

@@ -114,36 +114,25 @@ export function filterGroups<O extends GroupableOrder, P, S>(
  * lines are one action. Two submissions on one order are two actions: a
  * single button would promise both garments and settle only one.
  *
- * `settlementKey` is explicit data computed on the server
- * (`settlementKeyOf`): the accepted submission's id, or — for a row no
- * submission covers yet, which a click records as one legacy submission per
- * Shopify return — that return's id. Order of first appearance is kept.
+ * `submissionId` is the row's own submission — the one the dashboard read the
+ * row from (lib/server/dashboardReturns.ts), explicit data, never looked up
+ * from the row's id (D3, rule 4). Order of first appearance is kept.
  *
  * Returns (DEVOLUCIÓN) are excluded — each is refunded individually and keeps
  * its own button. `changeAction` is passed in rather than imported so this
  * module stays free of `@/placeholder`, a 350kB catalogue.
  */
 export function exchangeBatches<
-  P extends { action?: string | null; refunded?: boolean | null; settlementKey: string }
->(products: P[], changeAction: string): Array<{ settlementKey: string; lines: P[] }> {
+  P extends { action?: string | null; refunded?: boolean | null; submissionId: string }
+>(products: P[], changeAction: string): Array<{ submissionId: string; lines: P[] }> {
   const batches = new Map<string, P[]>();
   for (const product of products ?? []) {
     if (product.action !== changeAction || product.refunded) continue;
-    const lines = batches.get(product.settlementKey);
+    const lines = batches.get(product.submissionId);
     if (lines) lines.push(product);
-    else batches.set(product.settlementKey, [product]);
+    else batches.set(product.submissionId, [product]);
   }
-  return Array.from(batches, ([settlementKey, lines]) => ({ settlementKey, lines }));
-}
-
-/** The settlement identity of a dashboard row (see `exchangeBatches`). */
-export function settlementKeyOf(
-  row: { id: number; return_id?: string | null },
-  submissionByRow: ReadonlyMap<number, string>
-): string {
-  const submission = submissionByRow.get(row.id);
-  if (submission) return `submission:${submission}`;
-  return row.return_id ? `return:${row.return_id}` : `row:${row.id}`;
+  return Array.from(batches, ([submissionId, lines]) => ({ submissionId, lines }));
 }
 
 /**

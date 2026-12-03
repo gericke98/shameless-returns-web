@@ -57,4 +57,30 @@ describe("applyReturnStatus writes the parcel (Codex F10)", () => {
       { status: "TRAVELLING", locator: "PQ1", carrier: "CORREOS", carrier_url: null },
     ]);
   });
+
+  it("verify F10: a carrier assigned later at an UNCHANGED status still reaches the parcel (decided from the parcel's own state)", async () => {
+    const s = await seedSubmission(env.pg as any, { lines: [line(1)], parcel: { received: "none", method: "AMPHORA" } });
+    await q(`UPDATE parcel_registrations SET status = 'APROVED' WHERE id = $1`, [s.registrationId]);
+    await q(`UPDATE orders SET return_status = 'APROVED' WHERE id = '100'`);
+    const out = await (await import("@/lib/server/amphoraStatusSync")).applyReturnStatus(
+      vid("100"),
+      { ...order, returnStatus: "APROVED" },
+      { id: `RET ${s.registrationId}`, internal_status: "APROVED", carrier: "UPS", carrier_number: "1Z9", carrier_url: "https://ups/1Z9" } as any
+    );
+    expect(out.changed).toBe(true);
+    expect(await q(`SELECT status, locator, carrier, carrier_url FROM parcel_registrations WHERE id = $1`, [s.registrationId])).toEqual([
+      { status: "APROVED", locator: "1Z9", carrier: "UPS", carrier_url: "https://ups/1Z9" },
+    ]);
+  });
+
+  it("verify F10: nothing new for the parcel or the order → no write, no change", async () => {
+    const s = await seedSubmission(env.pg as any, { lines: [line(1)], parcel: { received: "none", method: "AMPHORA" } });
+    await q(`UPDATE parcel_registrations SET status = 'APROVED', locator = '1Z9', carrier = 'UPS' WHERE id = $1`, [s.registrationId]);
+    const out = await (await import("@/lib/server/amphoraStatusSync")).applyReturnStatus(
+      vid("100"),
+      { ...order, returnStatus: "APROVED", locator: "1Z9" },
+      { id: `RET ${s.registrationId}`, internal_status: "APROVED", carrier: "UPS", carrier_number: "1Z9" } as any
+    );
+    expect(out.changed).toBe(false);
+  });
 });

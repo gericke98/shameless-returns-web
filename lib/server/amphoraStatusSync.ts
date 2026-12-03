@@ -99,38 +99,47 @@ export async function applyReturnStatus(
   // The capability names the row written: never another order's.
   if (String(order.id) !== id) throw new Error(`applyReturnStatus: ${id} is not order ${order.id}`);
   const actions = decideWebhookActions(order, payload);
-  if (actions.noop || !actions.persist) {
-    return { changed: false, emailsSent: [], emailsFailed: [] };
-  }
+  const persist = actions.noop ? null : actions.persist;
 
-  // F4-4a (Codex F10): the PARCEL that stores this Amphora id is written in
-  // the same transaction as the order, under R3-5 — its member submissions,
-  // its shipments, the registration, then the order row. Its status always;
-  // its physical tracking only where the parcel holds none yet (R3-4: our own
-  // Correos label, written at booking, is never replaced by Amphora's
-  // carrier). A return no parcel stores (pre-lifecycle) writes the order only.
-  const parcel = payload.id ? await registrationOfAmphoraReturn(String(payload.id)) : null;
-  const orderWrite = writeDb(id).update(orders).set(actions.persist).where(eq(orders.id, id)).getSQL();
-  const persist = actions.persist;
-  if (parcel && parcel.orderId === String(id)) {
+  // F4-4a (Codex F10 + verify): the PARCEL that stores this Amphora id is
+  // decided from its OWN stored state, not from the order's: a carrier
+  // Amphora assigns later at an unchanged status (the order's status equality
+  // makes `decideWebhookActions` a no-op) still reaches the registration the
+  // lifecycle reads. Written in the same transaction as the order, under
+  // R3-5 — its frozen member submissions, its shipments, the registration,
+  // then the order row. Its status whenever Amphora sends one; its physical
+  // tracking only where the parcel holds none yet (R3-4: our own Correos
+  // label is never replaced by Amphora's carrier). A return no parcel stores
+  // (pre-lifecycle) writes the order only.
+  const found = payload.id ? await registrationOfAmphoraReturn(String(payload.id)) : null;
+  const parcel = found && found.orderId === String(id) ? found : null;
+  const orderWrite = persist ? [writeDb(id).update(orders).set(persist).where(eq(orders.id, id)).getSQL()] : [];
+  let parcelChanged = false;
+  if (parcel) {
+    const status = String(payload.internal_status ?? "").trim() || null;
     const number = payload.carrier_number || null;
     const registrationId = parcel.registrationId;
-    await withFrozenMembers(() => registrationMembers(registrationId), (members) => writeDb(id).transact([
+    const results = await withFrozenMembers(() => registrationMembers(registrationId), (members) => writeDb(id).transact([
       ...registrationLocks(registrationId, members),
       sql`
         UPDATE parcel_registrations r
-           SET status = ${persist.returnStatus},
+           SET status = COALESCE(${status}::text, r.status),
                locator = CASE WHEN r.locator IS NULL THEN ${number}::text ELSE r.locator END,
                carrier = CASE WHEN r.locator IS NULL AND ${number}::text IS NOT NULL
                               THEN ${payload.carrier || UNKNOWN_CARRIER}::text ELSE r.carrier END,
                carrier_url = CASE WHEN r.locator IS NULL AND ${number}::text IS NOT NULL
                                   THEN ${payload.carrier_url || null}::text ELSE r.carrier_url END
-         WHERE r.id = ${parcel.registrationId} AND r.order_id = ${id} AND r.amphora_return_id = ${String(payload.id)}`,
-      orderWrite,
+         WHERE r.id = ${registrationId} AND r.order_id = ${id} AND r.amphora_return_id = ${String(payload.id)}
+           AND (r.status IS DISTINCT FROM COALESCE(${status}::text, r.status)
+                OR (r.locator IS NULL AND ${number}::text IS NOT NULL))
+        RETURNING r.id`,
+      ...orderWrite,
     ]));
-  } else {
-    await writeDb(id).transact([orderWrite]);
+    parcelChanged = (results[registrationLocks(registrationId, []).length] ?? []).length === 1;
+  } else if (persist) {
+    await writeDb(id).transact(orderWrite);
   }
+  if (!persist) return { changed: parcelChanged, emailsSent: [], emailsFailed: [] };
 
   const locale = readLocale(order.locale);
   const exchange = exchangeFromProducts((order as any).products);
@@ -166,7 +175,7 @@ export async function applyReturnStatus(
     } else {
       emailsFailed.push(email);
       console.error(
-        `[amphora-sync] order ${order.id}: status saved as ${actions.persist.returnStatus} but the "${email}" email FAILED (${status}). Customer needs a manual notice.`
+        `[amphora-sync] order ${order.id}: status saved as ${persist.returnStatus} but the "${email}" email FAILED (${status}). Customer needs a manual notice.`
       );
     }
   }
@@ -208,7 +217,7 @@ export async function applyReturnStatus(
 
   return {
     changed: true,
-    status: actions.persist.returnStatus,
+    status: persist.returnStatus,
     emailsSent,
     emailsFailed,
   };

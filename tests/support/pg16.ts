@@ -77,6 +77,7 @@ export async function startPg16() {
       DELETE FROM hold_draft_releases; DELETE FROM settlement_holds;
       DELETE FROM replacement_lines; DELETE FROM settlement_operations;
       ${PARCEL_TABLES_RESET}
+      UPDATE return_submissions SET self_woken_attempt_id = NULL WHERE self_woken_attempt_id IS NOT NULL;
       DELETE FROM tracking_attempts; DELETE FROM shipment_effects; DELETE FROM return_labels;
       DELETE FROM return_shipments; ${PARCEL_LINKS_RESET} DELETE FROM submission_lines; DELETE FROM return_submissions;
       DELETE FROM order_payments; DELETE FROM ops_alerts; DELETE FROM productsorder; DELETE FROM orders;`);

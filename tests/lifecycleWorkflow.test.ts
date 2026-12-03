@@ -106,6 +106,10 @@ describe("Codex #2: an operator's confirmation is applied by effect identity, no
     expect(reminder).toMatchObject({ state: "resolved", resolution: "confirmed" });
     expect(reminder.applied_at).not.toBeNull();
     // A run that ended `done` is not restarted: no new generation every cycle.
-    expect((await lifecycleCandidates(10)).map((c) => c.submissionId)).toEqual([]);
+    // (W2: the attempt's wake was never delivered here — no producer ran — so
+    // recovery owes only that wake, which finds no run and is recorded.)
+    expect((await lifecycleCandidates(10)).map((c) => ({ id: c.submissionId, needsRun: c.needsRun, owed: c.verifiedAttempt }))).toEqual([
+      { id: expect.any(String), needsRun: false, owed: ATTEMPT },
+    ]);
   });
 });

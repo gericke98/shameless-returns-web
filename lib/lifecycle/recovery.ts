@@ -20,10 +20,17 @@ import "server-only";
 //     the run, F4-1 T9.3): the run applies it and stops again. Once applied
 //     (or refused back to `unknown`) it is no longer a reason.
 //
+//   - OR (W2) a SELF wake is owed: a verified attempt of its live SELF shipment
+//     whose id is not `self_woken_attempt_id` — the wake lib/lifecycle/run.ts
+//     `wakeLifecycle` records only once Workflow answered. Explicit progress,
+//     never a clock watermark: a wake that failed, or an attempt decided while
+//     a scan ran, stays owed until delivered.
+//
 // Fair rotation (C4): candidates are read oldest-CHECKED first
 // (`lifecycle_checked_at NULLS FIRST, id`) and stamped as each is checked, so
 // those recovery can only skip (a SELF run waiting for tracking) move to the
-// back and never monopolise the scan.
+// back and never monopolise the scan. `lifecycle_checked_at` is read for this
+// rotation ONLY.
 //
 // Per candidate:
 //   - configuration is asked of what the run will do FIRST → skip
@@ -34,9 +41,14 @@ import "server-only";
 //         configuration of THOSE confirmations' own providers, whatever the
 //         next effect needs (Codex T9 review #3; gap c);
 //       - otherwise, the next undispatched effect's;
-//   - its run is `running` → skip; a SELF run whose shipment has a `verified`
-//     attempt with no `amphora_approve` for it is re-woken from the data
-//     (round-2 C7: a producer that died between commit and resume);
+//   - its run is `running` → skip; a SELF wake owed (W2) is delivered first:
+//     - `running`/`pending`: woken (round-2 C7: a producer that died between
+//       commit and resume, or whose resume failed);
+//     - ended: `wakeLifecycle` finds no run (HookNotFound, success) and records
+//       it; restarted below only if the run still has work;
+//     - no run recorded: the start path below (same generation) — it finds a
+//       run started but never recorded (HookConflict) and records it, or starts
+//       one; the next scan wakes it;
 //   - `pending` → start the SAME generation: the SDK re-publishes a pending
 //     run's lost first queue message on a duplicate start (C6);
 //   - no run recorded → start this generation (idempotent per token);
@@ -80,8 +92,8 @@ type Candidate = {
   /** The operator confirmations on this shipment not applied yet (§1c, T9.3), in apply order. */
   unapplied: Array<{ kind: EffectKind; commandKey: string }>;
   /**
-   * F4-2 R7: a SELF shipment's verified attempt that recovery has not looked at
-   * since it was decided: its run, if still waiting, is woken to end.
+   * W2: a SELF shipment's verified attempt whose wake is still owed (not
+   * `self_woken_attempt_id`): its run, if still waiting, is woken to end.
    */
   verifiedAttempt: string | null;
   /** Unfinished and not stopped, or an operator confirmation to apply: the run has work. */
@@ -121,20 +133,15 @@ export async function lifecycleCandidates(limit: number): Promise<Candidate[]> {
                        WHERE e.shipment_id = sh.id AND e.state = 'resolved' AND e.resolution = 'confirmed'
                          AND e.applied_at IS NULL)
   )`;
-  const selfWake = sql`(
-           -- R7 SELF wake: a verified attempt not looked at since it was decided,
-           -- while a run is recorded (a producer may have died before resuming it).
-           (sh.method = 'SELF' AND s.workflow_run_id IS NOT NULL AND EXISTS (
-                 SELECT 1 FROM tracking_attempts t
-                  WHERE t.shipment_id = sh.id AND t.state = 'verified'
-                    AND (s.lifecycle_checked_at IS NULL OR s.lifecycle_checked_at < t.decided_at)))
-  )`;
+  // W2: a verified attempt whose wake was not delivered — recorded or not, a
+  // run may be waiting for it (an unrecorded one is found by the start path).
+  const owedWake = sql`t.shipment_id = sh.id AND t.state = 'verified' AND t.id IS DISTINCT FROM s.self_woken_attempt_id`;
+  const selfWake = sql`(sh.method = 'SELF' AND EXISTS (SELECT 1 FROM tracking_attempts t WHERE ${owedWake}))`;
   return rowsOf(
     await readQuery(sql`
       SELECT s.id, s.order_id, sh.method,
              (SELECT t.id FROM tracking_attempts t
-               WHERE t.shipment_id = sh.id AND t.state = 'verified'
-                 AND (s.lifecycle_checked_at IS NULL OR s.lifecycle_checked_at < t.decided_at)
+               WHERE sh.method = 'SELF' AND ${owedWake}
                ORDER BY t.decided_at, t.id LIMIT 1) AS verified_attempt,
              ${needsRun} AS needs_run,
              next_effect.kind AS next_kind, next_effect.command_key AS next_command_key,
@@ -200,18 +207,24 @@ export async function recoverLifecycles(
     const job = mint(orderId);
     try {
       await stampChecked(job, submissionId);
-      // R7 SELF wake: its tracking is verified; a run still waiting is woken
-      // to end. Nothing is (re)started for it: the approval is not the run's.
+      // W2 SELF wake owed: its tracking is verified; a run still waiting is
+      // woken to end (the approval is not the run's). wakeLifecycle records
+      // the delivery once Workflow answered; if it throws, it stays owed.
       if (candidate.method === "SELF" && candidate.verifiedAttempt) {
         const { state } = await lifecycleRunState(submissionId, orderId);
-        if (state === "running" || state === "pending") {
-          report.running++;
+        if (state !== "none") {
           if ((await wakeLifecycle(job, submissionId, candidate.verifiedAttempt)).woken) {
             report.woken.push({ submission: submissionId, attempt: candidate.verifiedAttempt });
           }
-          continue;
+          if (state === "running" || state === "pending") {
+            report.running++;
+            continue;
+          }
+          // Ended: no run to wake (recorded); restarted below only if it has work.
+          if (!candidate.needsRun) continue;
         }
-        if (!candidate.needsRun) continue;
+        // No run recorded: the start path below finds (HookConflict) or starts
+        // this generation's run; the next scan wakes it.
       }
       // What the run does first needs its configuration here (see the header).
       const first = candidate.unapplied.length > 0 ? candidate.unapplied : candidate.next ? [candidate.next] : [];

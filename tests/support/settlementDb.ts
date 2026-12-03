@@ -46,6 +46,7 @@ export const MIGRATIONS = [
   "drizzle/0018_parcel_registrations.sql",
   "drizzle/0020_customer_paths_and_observation.sql",
   "drizzle/0021_track17_auto_check.sql",
+  "drizzle/0022_self_woken_attempt.sql",
 ];
 
 /**
@@ -94,6 +95,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
   const migrations = MIGRATIONS.slice(0, last + 1);
   const withParcels = migrations.includes("drizzle/0018_parcel_registrations.sql");
   const withPayments = migrations.includes("drizzle/0020_customer_paths_and_observation.sql");
+  const withSelfWoken = migrations.includes("drizzle/0022_self_woken_attempt.sql");
   const pg = new PGlite();
   const ready = (async () => {
     await pg.exec(createTableFromSchema(schema.orders));
@@ -116,6 +118,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
       DELETE FROM legacy_replacement_census; DELETE FROM replacement_funding_decisions; DELETE FROM reconciliation_voids;
       DELETE FROM hold_draft_releases; DELETE FROM settlement_holds; DELETE FROM replacement_lines; DELETE FROM settlement_operations;
       ${withParcels ? PARCEL_TABLES_RESET : ""}
+      ${withSelfWoken ? "UPDATE return_submissions SET self_woken_attempt_id = NULL WHERE self_woken_attempt_id IS NOT NULL;" : ""}
       DELETE FROM tracking_attempts; DELETE FROM shipment_effects; DELETE FROM return_labels;
       DELETE FROM return_shipments; ${withParcels ? PARCEL_LINKS_RESET : ""} DELETE FROM submission_lines; DELETE FROM return_submissions;
       ${withPayments ? "DELETE FROM order_payments;" : ""} DELETE FROM ops_alerts; DELETE FROM productsorder; DELETE FROM orders;`);

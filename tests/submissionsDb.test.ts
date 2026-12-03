@@ -105,6 +105,9 @@ beforeAll(async () => {
   await pg.exec(readFileSync("drizzle/0005_receipt_shortfalls.sql", "utf8"));
   await pg.exec(readFileSync("drizzle/0018_parcel_registrations.sql", "utf8"));
   await pg.exec(readFileSync("drizzle/0020_customer_paths_and_observation.sql", "utf8"));
+  // 0022 (W2): db/schema.ts selects `self_woken_attempt_id` (0021 first: it is the chain).
+  await pg.exec(readFileSync("drizzle/0021_track17_auto_check.sql", "utf8"));
+  await pg.exec(readFileSync("drizzle/0022_self_woken_attempt.sql", "utf8"));
 });
 
 beforeEach(async () => {

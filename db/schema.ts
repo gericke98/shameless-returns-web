@@ -352,6 +352,9 @@ export const returnSubmissions = pgTable("return_submissions", {
   workflowRunId: text("workflow_run_id"),
   // T7 §5: when lifecycle recovery last checked it (fair rotation).
   lifecycleCheckedAt: timestamp("lifecycle_checked_at", { withTimezone: true }),
+  // W2 (drizzle/0022): the verified tracking attempt whose wake of this
+  // lifecycle was delivered (lib/lifecycle/run.ts wakeLifecycle).
+  selfWokenAttemptId: uuid("self_woken_attempt_id"),
   // F4-2 (drizzle/0020). R6/Q1: the payment this submission was paid with
   // (many submissions may share one); 'paid' | 'free' once accepted.
   paymentId: uuid("payment_id"),

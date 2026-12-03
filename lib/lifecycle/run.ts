@@ -89,8 +89,12 @@ export async function lifecycleRunState(submissionId: string, orderId: string): 
  *     before the run opens it;
  *   - it is not admitted yet, or has ended: `HookNotFoundError` — success, no
  *     run is alive, and any run admitted later reads Postgres after the commit.
- * Used by the F4-2 tracking writer, and by lifecycle recovery to re-wake a
- * running SELF run from the data if a producer died between commit and resume.
+ * W2: only once Workflow has answered (either way) is the wake recorded as
+ * delivered — `self_woken_attempt_id`, by compare-and-set, and only for a
+ * verified attempt of THIS submission's shipment. A wake that throws records
+ * nothing, so lifecycle recovery still owes it and retries.
+ * Used by every producer (the customer's submit, ops' confirm, the 17track
+ * cron), and by lifecycle recovery to deliver a wake still owed.
  */
 export async function wakeLifecycle(
   job: VerifiedOrderId,
@@ -103,13 +107,22 @@ export async function wakeLifecycle(
   );
   if (!row) throw new Error(`no submission ${submissionId} for order ${job as string}`);
   const generation = Number(row.lifecycle_generation);
+  let woken: boolean;
   try {
     await resumeHook(lifecycleToken(submissionId, generation), { attemptId });
-    return { woken: true, generation };
+    woken = true;
   } catch (error) {
-    if (HookNotFoundError.is(error)) return { woken: false, generation };
-    throw error;
+    if (!HookNotFoundError.is(error)) throw error;
+    woken = false;
   }
+  await writeDb(job).execute(sql`
+    UPDATE return_submissions s SET self_woken_attempt_id = ${attemptId}::uuid
+     WHERE s.id = ${submissionId} AND s.order_id = ${job}
+       AND s.self_woken_attempt_id IS DISTINCT FROM ${attemptId}::uuid
+       AND EXISTS (SELECT 1 FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id
+                    WHERE t.id = ${attemptId}::uuid AND t.state = 'verified'
+                      AND sh.submission_id = s.id AND sh.order_id = s.order_id)`);
+  return { woken, generation };
 }
 
 /**

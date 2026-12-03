@@ -194,9 +194,12 @@ describe("lifecycle recovery: which submissions are unfinished", () => {
     await q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state)
              VALUES ($1, $2, 'NX9', 'NACEX', 'u', 'submitted')`, [ATTEMPT, A.ship]);
     expect(await ids()).toEqual([A.sub]);
-    // Verified, with its approval still undispatched: the run has nothing left.
+    // Verified, with its approval still undispatched: the run has nothing left
+    // (W2: only its wake is owed, until delivered).
     await q(`UPDATE tracking_attempts SET state = 'verified', decided_by = 'ops', decided_at = now() WHERE id = $1`, [ATTEMPT]);
     await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key) VALUES ($1, 'amphora_approve', $2)`, [A.ship, ATTEMPT]);
+    expect(await lifecycleCandidates(50)).toMatchObject([{ submissionId: A.sub, needsRun: false, verifiedAttempt: ATTEMPT }]);
+    await q(`UPDATE return_submissions SET self_woken_attempt_id = $2 WHERE id = $1`, [A.sub, ATTEMPT]);
     expect(await ids()).toEqual([]);
   });
 });
@@ -380,11 +383,14 @@ describe("lifecycle recovery: what it does per run state", () => {
     wf.status.set("r1", "completed");
     await q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state, decided_by, decided_at)
              VALUES ($1, $2, 'NX9', 'NACEX', 'u', 'verified', 'ops', now())`, [ATTEMPT, A.ship]);
+    // An ended run released its token: the wake finds no run (documented success) and is recorded (W2).
+    wf.resumeHook.mockRejectedValue(new HookNotFoundError(lifecycleToken(A.sub, 1)));
     const report = await recover();
     expect(report.started).toEqual([]);
     expect(report.woken).toEqual([]);
     expect(wf.start).not.toHaveBeenCalled();
-    expect(await sub(A)).toMatchObject({ lifecycle_generation: 1 });
+    expect(await sub(A)).toMatchObject({ lifecycle_generation: 1, self_woken_attempt_id: ATTEMPT });
+    expect(await ids()).toEqual([]);
   });
 
   it("a start that fails is reported and alerted (hourly dedupe)", async () => {
@@ -395,6 +401,100 @@ describe("lifecycle recovery: what it does per run state", () => {
     expect((await q(`SELECT dedupe_key FROM ops_alerts`)).map((r) => r.dedupe_key)).toEqual([
       expect.stringMatching(/^lifecycle-recovery-failed:/),
     ]);
+  });
+});
+
+describe("W2: a SELF wake owed is explicit data (self_woken_attempt_id), never a clock watermark", () => {
+  const selfDone = async (t: Seed, runId: string | null) => {
+    await seed(t, "SELF", { runId });
+    for (const [k, c] of [["shopify_return", ""], ["amphora_create", ""], ["notify", "instructions"]]) await confirm(t, k, c);
+  };
+  const verified = (t: Seed, decidedAt: string | null = null, id = ATTEMPT) =>
+    q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state, decided_by, decided_at)
+       VALUES ($1, $2, 'NX9', 'NACEX', 'u', 'verified', 'ops', COALESCE($3::timestamptz, now()))`, [id, t.ship, decidedAt]);
+  const woken = async (t: Seed) => (await sub(t)).self_woken_attempt_id;
+
+  it("a wake that fails is retried by the next scan, and recorded only once Workflow answered", async () => {
+    await selfDone(A, "r1");
+    wf.status.set("r1", "running");
+    await verified(A);
+    wf.resumeHook.mockRejectedValueOnce(new Error("world unreachable"));
+    const one = await recover();
+    expect(one.failedToStart).toEqual([{ submission: A.sub, error: "world unreachable" }]);
+    expect(one.woken).toEqual([]);
+    expect(await woken(A)).toBeNull();
+    // The scan stamped it checked; the wake is still owed, so the next scan delivers it.
+    wf.resumeHook.mockResolvedValue({});
+    expect((await recover()).woken).toEqual([{ submission: A.sub, attempt: ATTEMPT }]);
+    expect(await woken(A)).toBe(ATTEMPT);
+    wf.resumeHook.mockClear();
+    expect((await recover()).woken).toEqual([]);
+    expect(wf.resumeHook).not.toHaveBeenCalled();
+    expect(await ids()).toEqual([]);
+  });
+
+  it("an attempt decided while a scan ran (decided_at before the scan's stamp) is woken by the next scan", async () => {
+    await selfDone(A, "r1");
+    wf.status.set("r1", "running");
+    wf.resumeHook.mockResolvedValue({});
+    // The scan reads A (a SELF run waiting), then stamps it checked …
+    expect(await recover()).toMatchObject({ running: 1, woken: [] });
+    const [{ lifecycle_checked_at }] = await q(`SELECT lifecycle_checked_at FROM return_submissions WHERE id = $1`, [A.sub]);
+    // … while ops' confirmation, whose transaction began before that stamp
+    // (decided_at = its now()), commits after it — and its own wake is lost.
+    await verified(A, new Date(new Date(lifecycle_checked_at).getTime() - 1).toISOString());
+    expect((await recover()).woken).toEqual([{ submission: A.sub, attempt: ATTEMPT }]);
+    expect(wf.resumeHook).toHaveBeenLastCalledWith(lifecycleToken(A.sub, 1), { attemptId: ATTEMPT });
+    expect(await woken(A)).toBe(ATTEMPT);
+  });
+
+  it("a run started but never recorded, then verified: the start path finds it (same generation), and the next scan wakes it", async () => {
+    await selfDone(A, null);
+    await verified(A);
+    // The run is alive; only its recording was lost (the start's request died after start()).
+    wf.start.mockRejectedValueOnce(new (await import("workflow/errors")).HookConflictError(lifecycleToken(A.sub, 1), "r-live"));
+    expect((await recover()).started).toEqual([{ submission: A.sub, generation: 1 }]);
+    expect(await sub(A)).toMatchObject({ lifecycle_generation: 1, workflow_run_id: "r-live", self_woken_attempt_id: null });
+    wf.status.set("r-live", "running");
+    wf.resumeHook.mockResolvedValue({});
+    expect((await recover()).woken).toEqual([{ submission: A.sub, attempt: ATTEMPT }]);
+    expect(await woken(A)).toBe(ATTEMPT);
+    expect(await ids()).toEqual([]);
+  });
+
+  it("a duplicate wake (the producer's, then another) is harmless: recorded once, recovery owes nothing", async () => {
+    await selfDone(A, "r1");
+    wf.status.set("r1", "running");
+    await verified(A);
+    wf.resumeHook.mockResolvedValue({});
+    const job = systemTarget(A.order, "producer");
+    expect(await wakeLifecycle(job, A.sub, ATTEMPT)).toEqual({ woken: true, generation: 1 });
+    expect(await wakeLifecycle(job, A.sub, ATTEMPT)).toEqual({ woken: true, generation: 1 });
+    expect(await woken(A)).toBe(ATTEMPT);
+    wf.resumeHook.mockClear();
+    expect((await recover()).woken).toEqual([]);
+    expect(wf.resumeHook).not.toHaveBeenCalled();
+  });
+
+  it("wakeLifecycle records only after Workflow answered, and only a verified attempt of THIS submission", async () => {
+    await selfDone(A, "r1");
+    await selfDone(B, "r2");
+    await verified(A);
+    const job = systemTarget(A.order, "producer");
+    wf.resumeHook.mockRejectedValueOnce(new Error("network"));
+    await expect(wakeLifecycle(job, A.sub, ATTEMPT)).rejects.toThrow("network");
+    expect(await woken(A)).toBeNull();
+    // HookNotFoundError: no run holds the token — documented success, so recorded.
+    wf.resumeHook.mockRejectedValueOnce(new HookNotFoundError(lifecycleToken(A.sub, 1)));
+    expect(await wakeLifecycle(job, A.sub, ATTEMPT)).toEqual({ woken: false, generation: 1 });
+    expect(await woken(A)).toBe(ATTEMPT);
+    // Another submission's attempt, or one not verified, is never recorded on B.
+    wf.resumeHook.mockResolvedValue({});
+    expect((await wakeLifecycle(systemTarget(B.order, "producer"), B.sub, ATTEMPT)).woken).toBe(true);
+    const PENDING = "66666666-6666-4666-8666-666666666666";
+    await q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state) VALUES ($1, $2, 'NX8', 'NACEX', 'u', 'submitted')`, [PENDING, B.ship]);
+    await wakeLifecycle(systemTarget(B.order, "producer"), B.sub, PENDING);
+    expect(await woken(B)).toBeNull();
   });
 });
 

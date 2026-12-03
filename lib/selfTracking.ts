@@ -28,16 +28,18 @@ import type { VerifiedOrderId, VerifiedSubmission } from "@/lib/server/identity"
 import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
 import { lifecycleMayDispatch } from "@/lib/submissionStates";
 import { claimsNumber, everVerified } from "@/lib/trackingAttemptStates";
+import { acceptTrackingNumber } from "@/lib/trackingNumber";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
-/** The number as the claim compares it: what drizzle/0020's generated `number_key` stores. */
-const numberKey = (number: string) => sql`upper(regexp_replace(${number}::text, '\\s', '', 'g'))`;
-
-/** Another attempt holds this carrier number (Q6). */
+/**
+ * Another attempt holds this carrier number (Q6). `number` is CANONICAL
+ * (lib/trackingNumber, R4-7), which is exactly what drizzle/0021's generated
+ * `number_key` stores for it — one identity on both sides.
+ */
 const numberHeld = (carrier: string, number: string, except: SQL = sql`true`) => sql`EXISTS (
   SELECT 1 FROM tracking_attempts held
-   WHERE held.carrier = ${carrier} AND held.number_key = ${numberKey(number)}
+   WHERE held.carrier = ${carrier} AND held.number_key = ${number}::text
      AND ${claimsNumber(sql`held`)}
      AND ${except})`;
 
@@ -65,6 +67,7 @@ function lostRace(error: any): "one-open" | "number-claim" | null {
 
 export type SubmitAttempt = {
   carrier: string;
+  /** CANONICAL (lib/trackingNumber `acceptTrackingNumber`, R4-7): stored as the locator. */
   number: string;
   carrierUrl: string;
   /** `carrier:<code>` when the carrier itself confirmed the number; null when ops must. */
@@ -79,7 +82,7 @@ export type SubmitAttempt = {
 export type SubmitOutcome =
   | { kind: "verified"; attemptId: string; approveEffectId: string }
   | { kind: "submitted"; attemptId: string }
-  | { kind: "refused"; reason: "no-active-self-return" | "already-submitted" | "tracking-in-use" };
+  | { kind: "refused"; reason: "no-active-self-return" | "already-submitted" | "tracking-in-use" | "invalid-tracking" };
 
 /**
  * The customer's tracking for THIS submission (R3: the portal names it, bound
@@ -88,6 +91,9 @@ export type SubmitOutcome =
  * attempt `submitted|verified`.
  */
 export async function submitTrackingAttempt(sub: VerifiedSubmission, a: SubmitAttempt): Promise<SubmitOutcome> {
+  // R4-7: the writer stores only the canonical number; anything else is the
+  // caller's bug, refused before a row exists.
+  if (acceptTrackingNumber(a.number) !== a.number) return { kind: "refused", reason: "invalid-tracking" };
   const attemptId = crypto.randomUUID();
   const toConfirm = {
     dedupeKey: `self-tracking-to-confirm:${attemptId}`,
@@ -203,10 +209,10 @@ export async function confirmTrackingAttempt(orderId: VerifiedOrderId, attemptId
   const found = await attemptOf(orderId, attemptId);
   if (!found) return { kind: "refused", reason: "not-pending" };
   const statement = sql`
-    WITH me AS (SELECT carrier, locator FROM tracking_attempts WHERE id = ${attemptId}),
+    WITH me AS (SELECT carrier, number_key FROM tracking_attempts WHERE id = ${attemptId}),
     held AS (
       SELECT EXISTS (SELECT 1 FROM tracking_attempts h, me
-                      WHERE h.carrier = me.carrier AND h.number_key = upper(regexp_replace(me.locator, '\\s', '', 'g'))
+                      WHERE h.carrier = me.carrier AND h.number_key = me.number_key
                         AND ${claimsNumber(sql`h`)}
                         AND h.id <> ${attemptId}) AS yes
     ),

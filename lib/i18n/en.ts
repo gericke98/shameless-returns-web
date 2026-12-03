@@ -175,6 +175,7 @@ export const en: Dictionary = {
     notAtCarrier:
       "The carrier doesn't recognise this number. Check it is copied exactly from the receipt or their email. If you've only just sent the parcel, try again in a few hours.",
     tooLong: "That is too long for a tracking number. Check you copied only the number.",
+    invalidTracking: "A tracking number has only letters and digits (spaces, - . / are fine). Check you copied only the number.",
   },
   success: {
     title: "We have received your request!",

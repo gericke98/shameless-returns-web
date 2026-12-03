@@ -79,7 +79,7 @@ describe.skipIf(!pg16Available)("SELF tracking under two connections (PostgreSQL
 
   const attempt = (verifiedBy: string | null) => ({
     carrier: "NACEX",
-    number: "7280/13972666",
+    number: "728013972666", // canonical (17track R4-7)
     carrierUrl: "https://nacex/7280",
     verifiedBy,
     why: verifiedBy ? null : "NACEX did not answer our check",
@@ -159,11 +159,11 @@ describe.skipIf(!pg16Available)("SELF tracking under two connections (PostgreSQL
     amphora.approve.mockImplementation(async () => {
       await gate;
       approved = true;
-      return { id: "RET 7", internal_status: "APPROVED", carrier_number: "7280/13972666" };
+      return { id: "RET 7", internal_status: "APPROVED", carrier_number: "728013972666" };
     });
     amphora.byIds.mockImplementation(async () => [
       approved
-        ? { id: "RET 7", internal_status: "APPROVED", carrier: "NACEX", carrier_number: "7280/13972666" }
+        ? { id: "RET 7", internal_status: "APPROVED", carrier: "NACEX", carrier_number: "728013972666" }
         : { id: "RET 7", internal_status: "PENDING", carrier: null, carrier_number: null },
     ]);
     // Recovery and a late producer both run it.

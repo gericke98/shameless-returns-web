@@ -181,6 +181,7 @@ export const es = {
     notAtCarrier:
       "El transportista no reconoce este número. Revisa que esté bien copiado del recibo o de su email. Si acabas de enviar el paquete, vuelve a intentarlo en unas horas.",
     tooLong: "Es demasiado largo para un número de seguimiento. Revisa que hayas copiado solo el número.",
+    invalidTracking: "Un número de seguimiento solo tiene letras y números (espacios, - . / valen). Revisa que hayas copiado solo el número.",
   },
   success: {
     title: "¡Hemos recibido tu solicitud correctamente!",

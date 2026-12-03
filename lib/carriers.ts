@@ -1,5 +1,6 @@
 // Pure — the carriers a customer may pick when shipping a return themselves.
 import type { Verifier } from "@/lib/trackingVerification";
+import { acceptTrackingNumber, canonicalTrackingNumber } from "@/lib/trackingNumber";
 //
 // A fixed list rather than free text, for two reasons: it gives us a real
 // tracking URL to store, and it gives `tracksWithCorreos` a value it can reason
@@ -53,9 +54,15 @@ const q = encodeURIComponent;
  * A NACEX reference is the origin agency (4 digits) and the delivery note,
  * written "7280/13972666". Both halves are needed for its tracking page, so a
  * number that does not split into them cannot be a NACEX one we can link.
+ *
+ * Two spellings split: what a customer types ("7280/13972666", the separator
+ * marking where the agency ends, so "72/13972666" is refused rather than
+ * re-read as 7213/972666), and its CANONICAL form ("728013972666", R4-7 — what
+ * is stored and what the verifier is handed), where the agency is the first 4
+ * digits.
  */
 export function nacexParts(n: string): { agency: string; note: string } | null {
-  const m = /^(\d{4})\s*[/-]\s*(\d{5,10})$/.exec(n.trim());
+  const m = /^(\d{4})\s*[/-]\s*(\d{5,10})$/.exec(n.trim()) ?? /^(\d{4})(\d{5,10})$/.exec(n.trim());
   return m ? { agency: m[1], note: m[2] } : null;
 }
 
@@ -171,10 +178,9 @@ export function isOrderReference(
   trackingNumber: string,
   order: { orderNumber?: string | null; id?: string | null }
 ): boolean {
-  const bare = (s: string) => s.replace(/[^0-9a-z]/gi, "").toUpperCase();
-  const typed = bare(trackingNumber);
+  const typed = canonicalTrackingNumber(trackingNumber);
   if (typed === "") return false;
-  return [order.orderNumber, order.id].some((ref) => !!ref && bare(ref) === typed);
+  return [order.orderNumber, order.id].some((ref) => !!ref && canonicalTrackingNumber(ref) === typed);
 }
 
 /**
@@ -184,11 +190,12 @@ export function isOrderReference(
  */
 export const MAX_TRACKING_NUMBER_LENGTH = 64;
 
-export type TrackingNumberProblem = "empty-tracking" | "too-long" | "wrong-format" | "order-number";
+export type TrackingNumberProblem = "empty-tracking" | "too-long" | "invalid-tracking" | "wrong-format" | "order-number";
 
 export type TrackingNumberCheck =
   | {
       ok: true;
+      /** The CANONICAL number (lib/trackingNumber, R4-7): what is stored, claimed and sent. */
       number: string;
       /** The link we build for this carrier, or null where the customer gives it. */
       link: string | null;
@@ -209,11 +216,20 @@ export function checkTrackingNumber(
   // A server action receives whatever the caller sent: never coerce an object
   // or an array into a number that gets pinned.
   if (typeof raw !== "string") return { ok: false, reason: "empty-tracking" };
-  const number = raw.trim();
-  if (number === "") return { ok: false, reason: "empty-tracking" };
-  if (number.length > MAX_TRACKING_NUMBER_LENGTH) return { ok: false, reason: "too-long" };
-  if (isOrderReference(number, order)) return { ok: false, reason: "order-number" };
+  const typed = raw.trim();
+  if (typed === "") return { ok: false, reason: "empty-tracking" };
+  if (typed.length > MAX_TRACKING_NUMBER_LENGTH) return { ok: false, reason: "too-long" };
+  // The order's own reference first: "#311595" is the more useful answer
+  // (isOrderReference compares canonical forms, so the "#" does not hide it).
+  if (isOrderReference(typed, order)) return { ok: false, reason: "order-number" };
+  // R4-7: one identity — refused when it holds a character a tracking number
+  // cannot; otherwise only its canonical form goes on.
+  const number = acceptTrackingNumber(typed);
+  if (number === null) return { ok: false, reason: "invalid-tracking" };
   if (carrier.link.kind === "customer") return { ok: true, number, link: null };
+  // The shape is judged on what was typed (a separator can carry structure:
+  // NACEX's agency/note); the link is built from the canonical number.
+  if (carrier.link.build(typed) === null) return { ok: false, reason: "wrong-format" };
   const link = carrier.link.build(number);
   return link === null ? { ok: false, reason: "wrong-format" } : { ok: true, number, link };
 }

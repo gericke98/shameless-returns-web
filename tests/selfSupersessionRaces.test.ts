@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { pg16Available, startPg16 } from "./support/pg16";
 import { processingSubmission } from "./support/lifecycleFixture";
 import { transactionsOver } from "@/db/transactions";
+import { acceptTrackingNumber } from "@/lib/trackingNumber";
 
 // F4-3 T8 (§8, Q6), layer "races" on real concurrent connections
 // (PostgreSQL 16): Amphora's override supersedes a verified SELF attempt, and
@@ -131,7 +132,8 @@ describe.skipIf(!pg16Available)("SELF supersession under two connections (Postgr
       const again = await st.submitTrackingAttempt(other, attempt("A111", "#901"));
       expect(again).toEqual({ kind: "refused", reason: "already-submitted" }); // its first (held) attempt waits for ops
       const third = (await processingSubmission(q, "902", "SELF")).sub;
-      expect(await st.submitTrackingAttempt(third, attempt("a 111", "#902"))).toEqual({ kind: "refused", reason: "tracking-in-use" });
+      // 17track R4-7: another spelling of A is A (the handler canonicalises it).
+      expect(await st.submitTrackingAttempt(third, attempt(acceptTrackingNumber("a 111")!, "#902"))).toEqual({ kind: "refused", reason: "tracking-in-use" });
       expect(await claims("A111")).toEqual([{ state: "superseded", source: "portal" }]);
       expect(await claims("B222")).toEqual([{ state: "verified", source: "amphora_override" }]);
     }

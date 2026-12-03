@@ -45,6 +45,7 @@ export const MIGRATIONS = [
   "drizzle/0017_return_lifecycle.sql",
   "drizzle/0018_parcel_registrations.sql",
   "drizzle/0020_customer_paths_and_observation.sql",
+  "drizzle/0021_track17_auto_check.sql",
 ];
 
 /**

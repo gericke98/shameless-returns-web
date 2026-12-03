@@ -119,6 +119,10 @@ export function TrackingCapture({ id, submissionId, orderNumber }: { id: string;
         <p role="alert" className="text-xs text-red-600">
           {t.tracking.tooLong}
         </p>
+      ) : shownNumberProblem === "invalid-tracking" ? (
+        <p role="alert" className="text-xs text-red-600">
+          {t.tracking.invalidTracking}
+        </p>
       ) : shownNumberProblem === "not-at-carrier" ? (
         <p role="alert" className="text-xs text-red-600">
           {t.tracking.notAtCarrier}
@@ -201,6 +205,7 @@ export function TrackingCapture({ id, submissionId, orderNumber }: { id: string;
                 reason === "order-number" ||
                 reason === "wrong-format" ||
                 reason === "too-long" ||
+                reason === "invalid-tracking" ||
                 reason === "not-at-carrier"
               ) {
                 setRefusedNumber(reason);
@@ -210,7 +215,8 @@ export function TrackingCapture({ id, submissionId, orderNumber }: { id: string;
           });
         }}
       >
-        {confirming ? `${t.tracking.submit} — ${trimmed}` : t.tracking.submit}
+        {/* What will be pinned: the canonical number (R4-7), shown back before the click that pins it. */}
+        {confirming && numberCheck?.ok ? `${t.tracking.submit} — ${numberCheck.number}` : t.tracking.submit}
       </button>
     </div>
   );

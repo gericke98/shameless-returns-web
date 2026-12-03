@@ -38,6 +38,7 @@ import type { AmphoraReturn } from "@/lib/server/amphora";
 import type { SystemTarget } from "@/lib/server/identity";
 import { paymentTaken, settlementEligible } from "@/lib/submissionStates";
 import { milestoneKey, type JourneyMilestone } from "@/lib/registrationFacts";
+import { acceptTrackingNumber } from "@/lib/trackingNumber";
 import type { TrackingKey } from "@/lib/trackingUpdate";
 import { recordLegacyParcel, type ManifestLine } from "./legacyParcel";
 
@@ -200,12 +201,25 @@ export async function snapshotOrders(job: SystemTarget, orderIds: readonly strin
  * which cleared the id (`lib/amphoraWebhook.ts`) and verified as `amphora` —
  * gets a minted id, with source `amphora_override`. Any other order with a
  * locator and no id is left for postcondition (g).
+ *
+ * R4-7: the locator is input like a customer's: stored in its CANONICAL form
+ * (lib/trackingNumber), and an order whose locator holds a character a
+ * tracking number cannot is NOT recorded — postcondition (g) lists it and the
+ * census decides it by hand.
  */
 export async function recordSelfAttempts(job: SystemTarget, orderIds: readonly string[]): Promise<void> {
   for (const orderId of orderIds) {
+    const [order] = rowsOf(await readQuery(sql`SELECT locator FROM orders WHERE id = ${orderId} AND locator IS NOT NULL`));
+    if (!order) continue;
+    const raw = String(order.locator);
+    const locator = acceptTrackingNumber(raw);
+    if (locator === null) {
+      console.warn(`[cutover] order ${orderId}: SELF locator ${JSON.stringify(raw)} is not an acceptable tracking number; left for postcondition (g)`);
+      continue;
+    }
     await writeDb(job).execute(sql`
       INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state, decided_by, submitted_at, decided_at, source)
-      SELECT COALESCE(o.tracking_submission_id, gen_random_uuid()), sh.id, o.locator, o.carrier, COALESCE(o.carrier_url, ''),
+      SELECT COALESCE(o.tracking_submission_id, gen_random_uuid()), sh.id, ${locator}::text, o.carrier, COALESCE(o.carrier_url, ''),
              CASE WHEN o.tracking_verified_at IS NOT NULL THEN 'verified' ELSE 'submitted' END,
              CASE WHEN o.tracking_verified_at IS NOT NULL THEN o.tracking_verified_by END,
              COALESCE(o.tracking_submitted_at, o.tracking_verified_at, o.return_submitted_at),
@@ -213,7 +227,7 @@ export async function recordSelfAttempts(job: SystemTarget, orderIds: readonly s
              CASE WHEN o.tracking_submission_id IS NULL THEN 'amphora_override' ELSE 'legacy_order' END
         FROM orders o
         JOIN return_shipments sh ON sh.order_id = o.id AND sh.method = 'SELF' AND sh.cancelled_at IS NULL
-       WHERE o.id = ${orderId} AND o.return_method = 'SELF' AND o.locator IS NOT NULL AND o.carrier IS NOT NULL
+       WHERE o.id = ${orderId} AND o.return_method = 'SELF' AND o.locator = ${raw} AND o.carrier IS NOT NULL
          AND (o.tracking_submission_id IS NOT NULL
               OR (o.tracking_verified_by = 'amphora' AND o.tracking_verified_at IS NOT NULL))
          AND COALESCE(o.tracking_submitted_at, o.tracking_verified_at, o.return_submitted_at) IS NOT NULL

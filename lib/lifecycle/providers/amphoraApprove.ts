@@ -15,6 +15,7 @@ import { correosTrackingUrl } from "@/lib/correosLabel";
 import type { DispatchOutcome, LifecycleScope, ReconcileOutcome } from "@/lib/lifecycle/effects";
 import { approveAmphoraReturn, getAmphoraReturnsByIds, type AmphoraCarrierData } from "@/lib/server/amphora";
 import { DOMESTIC_APPROVAL_KEY } from "@/lib/lifecycle/lanes";
+import { sameTrackingNumber } from "@/lib/trackingNumber";
 import { amphoraEvidence, classifyAmphoraError } from "./amphoraCreate";
 import { attemptNotifyKey } from "./notify";
 import { providerConfig } from "./config";
@@ -39,7 +40,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Amphora holds this return approved, pinned to OUR carrier number. */
 async function approvedWithOurs(request: AmphoraApproveRequest) {
   const ret = (await getAmphoraReturnsByIds([request.returnId])).find((r) => r.id === request.returnId);
-  const ours = !!ret && ret.internal_status !== "PENDING" && ret.carrier_number === request.carrierData.carrier_number;
+  const ours = !!ret && ret.internal_status !== "PENDING" && sameTrackingNumber(ret.carrier_number, request.carrierData.carrier_number);
   return { ret, ours };
 }
 

@@ -30,6 +30,7 @@ import { getAmphoraReturnsByIds, type AmphoraReturn } from "@/lib/server/amphora
 import type { WriteCapability } from "@/lib/server/identity";
 import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
 import { claimsNumber } from "@/lib/trackingAttemptStates";
+import { acceptTrackingNumber, sameTrackingNumber } from "@/lib/trackingNumber";
 import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, withFrozenMembers } from "./locks";
 import { investigationStatement, observeCount, type CountObservation } from "./receipt";
 
@@ -249,15 +250,21 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
   // was written (D6), and only for a parcel's SOLE live shipment: a shared
   // parcel's physical facts are an operator's (F4-4a K6) — alerted, nothing
   // changed.
-  const amphoraNumber = String(record.carrier_number ?? "").trim();
-  const sameNumber = (a: string, b: string) => a.replace(/\s/g, "").toUpperCase() === b.replace(/\s/g, "").toUpperCase();
+  //
+  // R4-7: Amphora's number is input like a customer's — refused (nothing
+  // written, an operator is told) when it holds a character a tracking number
+  // cannot; otherwise only its CANONICAL form is compared, claimed and stored.
+  const amphoraRaw = String(record.carrier_number ?? "").trim();
+  const amphoraNumber = amphoraRaw === "" ? "" : acceptTrackingNumber(amphoraRaw) ?? "";
+  const refusedNumber = decision.countWritable && amphoraRaw !== "" && amphoraNumber === "" && s.verifiedAttempt !== null;
   const mismatch =
-    decision.countWritable && amphoraNumber !== "" && s.verifiedAttempt !== null && !sameNumber(s.verifiedAttempt.locator, amphoraNumber);
+    decision.countWritable && amphoraNumber !== "" && s.verifiedAttempt !== null && !sameTrackingNumber(s.verifiedAttempt.locator, amphoraNumber);
   const override = mismatch && s.liveShipments === 1 ? s.verifiedAttempt : null;
   const overrideId = override ? crypto.randomUUID() : null;
   const overrideCarrier = String(record.carrier ?? "").trim() || UNKNOWN_CARRIER;
   const overrideUrl = String(record.carrier_url ?? "").trim();
-  const keyB = sql`upper(regexp_replace(${amphoraNumber}::text, '\\s', '', 'g'))`;
+  // Canonical, so it IS its own number_key (drizzle/0021).
+  const keyB = sql`${amphoraNumber}::text`;
   // Re-decided under the locks, bound to the attempt read before the call.
   const overrideHolds = override
     ? sql`(EXISTS (SELECT 1 FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id
@@ -309,7 +316,7 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
   const sharedAlert =
     mismatch && !override
       ? {
-          dedupeKey: `self-tracking-override-shared:${s.id}:${amphoraNumber.replace(/\s/g, "").toUpperCase()}`,
+          dedupeKey: `self-tracking-override-shared:${s.id}:${amphoraNumber}`,
           subject: `[returns] SELF TRACKING OVERRIDE ON A SHARED PARCEL — parcel ${s.id}`,
           body: [
             `Amphora holds carrier number ${amphoraNumber} for parcel ${s.id} (order ${s.orderId}),`,
@@ -319,6 +326,24 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
           ].join("\n"),
         }
       : null;
+
+  const refusedAlert = refusedNumber
+    ? {
+        dedupeKey: `self-tracking-override-refused:${s.id}`,
+        subject: `[returns] AMPHORA CARRIER NUMBER NOT ACCEPTED — parcel ${s.id}`,
+        body: [
+          `Amphora holds a carrier number for this SELF parcel that is not a tracking number we can`,
+          `accept (a character other than letters, digits, spaces or - . /). Nothing was changed:`,
+          `the parcel keeps our verified number ${s.verifiedAttempt!.locator} (attempt ${s.verifiedAttempt!.id}).`,
+          ``,
+          `Order:      ${s.orderId}`,
+          `Parcel:     ${s.id} (Amphora ${s.amphoraReturnId})`,
+          `Amphora's:  ${JSON.stringify(amphoraRaw)}`,
+          ``,
+          `Find out from Amphora which number the parcel really carries.`,
+        ].join("\n"),
+      }
+    : null;
 
   let results;
   try {
@@ -387,13 +412,15 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
             ),
             sal AS (${supersededAlert ? opsAlertStatement(supersededAlert, sql`EXISTS (SELECT 1 FROM sup)`) : sql`SELECT NULL::uuid AS id WHERE false`}),
             ual AS (${overrideInUse ? opsAlertStatement(overrideInUse, sql`EXISTS (SELECT 1 FROM sup) AND (SELECT yes FROM held_b)`) : sql`SELECT NULL::uuid AS id WHERE false`}),
-            shal AS (${sharedAlert ? opsAlertStatement(sharedAlert, sql`EXISTS (SELECT 1 FROM up)`) : sql`SELECT NULL::uuid AS id WHERE false`})
+            shal AS (${sharedAlert ? opsAlertStatement(sharedAlert, sql`EXISTS (SELECT 1 FROM up)`) : sql`SELECT NULL::uuid AS id WHERE false`}),
+            ral AS (${refusedAlert ? opsAlertStatement(refusedAlert, sql`EXISTS (SELECT 1 FROM up)`) : sql`SELECT NULL::uuid AS id WHERE false`})
             SELECT (SELECT count(*) FROM up)::int AS written,
                    (SELECT state FROM ov) AS override_state,
                    (SELECT count(*) FROM seff)::int AS approvals_superseded,
                    (SELECT count(*) FROM sal)::int AS superseded_alerted,
                    (SELECT count(*) FROM ual)::int AS in_use_alerted,
                    (SELECT count(*) FROM shal)::int AS shared_alerted,
+                   (SELECT count(*) FROM ral)::int AS refused_alerted,
                    COALESCE((SELECT json_agg(id) FROM ms), '[]'::json) AS effects,
                    (SELECT count(*) FROM al)::int AS alerted`,
         ])
@@ -410,6 +437,7 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
   if (supersededAlert && Number(row.superseded_alerted) > 0) noteQueued(supersededAlert);
   if (overrideInUse && Number(row.in_use_alerted) > 0) noteQueued(overrideInUse);
   if (sharedAlert && Number(row.shared_alerted) > 0) noteQueued(sharedAlert);
+  if (refusedAlert && Number(row.refused_alerted) > 0) noteQueued(refusedAlert);
   if (decision.stale) console.warn(`[refresh] parcel ${s.id}: stale observation not written (${decision.stale})`);
   const effects = (typeof row.effects === "string" ? JSON.parse(row.effects) : row.effects ?? []).map(String);
   const superseded =

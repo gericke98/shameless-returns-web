@@ -14,13 +14,15 @@
 //                  recognise). Never read as either of the above: the caller
 //                  sends it to ops, it neither refuses nor approves.
 
+import { sameTrackingNumber } from "@/lib/trackingNumber";
+
 export type Verdict = "verified" | "unknown" | "unreadable";
 
 /** Which carriers we can ask. Named on the carrier (lib/carriers `verify`). */
 export type Verifier = "correos" | "nacex" | "bpost";
 
-const same = (a: unknown, b: string) =>
-  typeof a === "string" && a.replace(/\s+/g, "").toUpperCase() === b.replace(/\s+/g, "").toUpperCase();
+/** R4-7: one identity for a number — its canonical form (lib/trackingNumber). */
+const same = (a: unknown, b: string) => sameTrackingNumber(a, b);
 
 /**
  * Correos localizador (`eventos_envio_servicio_auth`). It answers for any

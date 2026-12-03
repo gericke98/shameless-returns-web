@@ -119,6 +119,12 @@ describe("refused before anything is written", () => {
     expect(attempts).toEqual([]);
   });
 
+  it("17track R4-7: a character a tracking number cannot hold is refused before any lookup", async () => {
+    expect(await submit("UPS", "1Z3EF3226828092é06")).toEqual({ ok: false, reason: "invalid-tracking" });
+    expect(attempts).toEqual([]);
+    expect(lookedUp).toEqual([]);
+  });
+
   it("a number the carrier says it does not know", async () => {
     verdict = "unknown";
     expect(await submit("CORREOS", "PQ0000000000000000000XX")).toEqual({ ok: false, reason: "not-at-carrier" });
@@ -133,6 +139,12 @@ describe("the attempt", () => {
     expect(attempts[0]).toMatchObject({ sub: { id: SUB }, carrier: "CORREOS", number: "PQ0B7K0000043680128110B", verifiedBy: "carrier:correos", why: null });
     expect(dispatched).toEqual(["eff-1"]);
     expect(woken).toEqual([{ submission: SUB, attempt: "att-1" }]);
+  });
+
+  it("17track R4-7: the carrier is asked about, and the writer stores, the CANONICAL number", async () => {
+    await submit("CORREOS", " pq0b7k\u00A00000043680128110b\uFEFF ");
+    expect(lookedUp).toEqual([{ verifier: "correos", number: "PQ0B7K0000043680128110B" }]);
+    expect(attempts[0].number).toBe("PQ0B7K0000043680128110B");
   });
 
   it("a NACEX number NACEX verified carries its NACEX tracking page", async () => {

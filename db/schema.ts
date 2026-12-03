@@ -444,9 +444,10 @@ export const trackingAttempts = pgTable("tracking_attempts", {
   decidedBy: text("decided_by"),
   submittedAt: timestamp("submitted_at", { withTimezone: true }).notNull().defaultNow(),
   decidedAt: timestamp("decided_at", { withTimezone: true }),
-  // F4-2 (drizzle/0020): the normalised number (whitespace removed, upper-case)
-  // whose claim outlives the attempt until an operator releases it (Q6).
-  numberKey: text("number_key").generatedAlwaysAs(sql`upper(regexp_replace(locator, '\\s', '', 'g'))`),
+  // drizzle/0021 (17track R4-7): the CANONICAL number (lib/trackingNumber —
+  // upper-case, only ASCII letters and digits) whose claim outlives the
+  // attempt until an operator releases it (Q6).
+  numberKey: text("number_key").generatedAlwaysAs(sql`upper(regexp_replace(locator, '[^A-Za-z0-9]', '', 'g'))`),
   supersededBy: uuid("superseded_by"),
   supersededAt: timestamp("superseded_at", { withTimezone: true }),
   numberReleasedAt: timestamp("number_released_at", { withTimezone: true }),

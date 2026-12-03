@@ -38,7 +38,9 @@ describe("nacexParts", () => {
   it.each([["7280/13972666"], ["7280 / 13972666"], ["7280-13972666"]])("splits %s", (n) => {
     expect(nacexParts(n)).toEqual({ agency: "7280", note: "13972666" });
   });
-  it.each([["13972666"], ["728013972666"], ["72/13972666"], ["ABCD/13972666"]])("refuses %s", (n) => {
+  // "728013972666" is the canonical form of 7280/13972666 (17track R4-7): it splits.
+  it("splits the canonical form 728013972666", () => expect(nacexParts("728013972666")).toEqual({ agency: "7280", note: "13972666" }));
+  it.each([["13972666"], ["72/13972666"], ["ABCD/13972666"]])("refuses %s", (n) => {
     expect(nacexParts(n)).toBeNull();
   });
 });

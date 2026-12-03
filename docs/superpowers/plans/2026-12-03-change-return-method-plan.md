@@ -244,3 +244,13 @@ their own transaction; crash window covered by the 1 h stuck-cancellation alert 
 Codex code review. Follow-ups decided (coordinator): `blocked` class (401/403/no client) alerts once per payment
 (`payment-refund-blocked:<payment id>`) and stays undispatched; the customer cancel answer carries refund states only
 (no payment ids); a pg16 race test for the ledger claim.
+
+## B1 DONE (feat/change-method @ 39530ec): coordinator gates tsc 0, eslint 0, 209 files / 2180 passed.
+Follow-ups 302b4fb (blocked class + one alert), ecece2a (customer answer `{refunds:[{state}]}` with public states
+refunded | pending | needs-support — ACCEPTED; describeError for detail), 39530ec (pg16 claim race, 8 rounds).
+**B2 scope (binding):** C1, C2 (with R2-6), C3 (R2-4), C4 (R2-1 helper `rewriteAgreementStatement`), C5, C7, R2-3, R2-5,
+R2-7→R3-4, R2-8→R3-5, R2-9, R3-3, R3-6, R3-7 revised, R3-8 items 2/4/5/6 at the domain level (expected money,
+immutable request + terminal, pay-link email effect, confirm function used by CLI and later API). Method-change
+payments write `submission_payments role method_change` and refunds go through `payment_refunds`.
+Customer copy (pay-link email, "arranging your collection", "collection booked for <date>") is built as templates
+marked PENDING SANTI and shown to him with the D4 batch before arming.

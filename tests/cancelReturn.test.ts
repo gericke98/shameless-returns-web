@@ -203,9 +203,12 @@ const nothingExternal = () => {
   expect(calls.finish).toHaveLength(0);
   expect(calls.customerEmail).toHaveLength(0);
 };
-const confirmed = (paymentId = PAYMENT.id) => ({ paymentId, state: "confirmed", refunded: true, detail: null });
-/** The handler's answer: success, with where each refund stands (cm R3-2). */
-const paidOk = () => ({ ok: true, value: { refunds: [confirmed()] } });
+/**
+ * The handler's answer: success, with a coarse public state per refund (cm
+ * R3-2). Payment ids and the ledger's detail stay server-side (logs, alerts).
+ */
+const refunded = { state: "refunded" };
+const paidOk = () => ({ ok: true, value: { refunds: [refunded] } });
 
 beforeEach(() => {
   for (const key of Object.keys(calls)) (calls as any)[key].length = 0;
@@ -260,7 +263,7 @@ describe("cancelling an eligible return", () => {
   it("R3-1/R3-2: a topped-up submission records ONE obligation per payment it owns, and dispatches each", async () => {
     const TOP_UP = { id: "33333333-3333-4333-8333-333333333333", paymentIntent: "pi_topup" };
     behaviour.claim = { ...paidMember(), member: { ...paidMember().member, payments: [PAYMENT, TOP_UP] } };
-    expect(await cancel()).toEqual({ ok: true, value: { refunds: [confirmed(), confirmed(TOP_UP.id)] } });
+    expect(await cancel()).toEqual({ ok: true, value: { refunds: [refunded, refunded] } });
     expect(calls.obligations.map((o) => o.paymentIds)).toEqual([[PAYMENT.id, TOP_UP.id]]);
     expect(calls.refund).toEqual([PAYMENT.id, TOP_UP.id]);
   });
@@ -385,16 +388,39 @@ describe("when a step fails", () => {
 
   it("a refund the ledger could not finish is reported in the answer; the LEDGER owns it and alerts (not the handler)", async () => {
     behaviour.refundRun = { state: "unknown", refunded: false, detail: "socket hang up" };
-    expect(await cancel()).toEqual({ ok: true, value: { refunds: [{ paymentId: PAYMENT.id, state: "unknown", refunded: false, detail: "socket hang up" }] } });
+    expect(await cancel()).toEqual({ ok: true, value: { refunds: [{ state: "needs-support" }] } });
     expect(calls.opsAlert).toEqual([]);
+  });
+
+  it("security: the customer's answer carries ONLY a coarse state per refund — no payment id, no detail, whatever the ledger said", async () => {
+    const cases: Array<[any, string]> = [
+      [{ state: "confirmed", refunded: true, detail: null }, "refunded"],
+      [{ state: "resolved", refunded: true, detail: "re_hand" }, "refunded"],
+      [{ state: "undispatched", refunded: false, detail: "blocked: StripeAuthenticationError (401): Invalid API Key sk_live_…" }, "pending"],
+      [{ state: "dispatched", refunded: false, detail: null }, "pending"],
+      [{ state: "not-run", refunded: false, detail: "not dispatched: neon: password authentication failed" }, "pending"],
+      [{ state: "rejected", refunded: false, detail: "charge_disputed (400): …" }, "needs-support"],
+      [{ state: "unknown", refunded: false, detail: "socket hang up" }, "needs-support"],
+      [{ state: "resolved", refunded: false, detail: "none in Stripe" }, "needs-support"],
+    ];
+    for (const [run, state] of cases) {
+      behaviour.refundRun = run;
+      behaviour.live = freshLive();
+      const out: any = await cancel();
+      expect(out).toEqual({ ok: true, value: { refunds: [{ state }] } });
+      for (const r of out.value.refunds) expect(Object.keys(r)).toEqual(["state"]);
+      expect(JSON.stringify(out)).not.toContain(PAYMENT.id);
+    }
+    behaviour.recordFails = true;
+    behaviour.live = freshLive();
+    const out: any = await cancel();
+    expect(out).toEqual({ ok: true, value: { refunds: [{ state: "needs-support" }] } });
+    expect(JSON.stringify(out)).not.toMatch(/connection terminated|11111111/);
   });
 
   it("an obligation that could not be recorded: alerts a human naming the payment and its intent, dispatches nothing, and says so", async () => {
     behaviour.recordFails = true;
-    expect(await cancel()).toEqual({
-      ok: true,
-      value: { refunds: [{ paymentId: PAYMENT.id, state: "not-recorded", refunded: false, detail: expect.stringMatching(/connection terminated/) }] },
-    });
+    expect(await cancel()).toEqual({ ok: true, value: { refunds: [{ state: "needs-support" }] } });
     expect(calls.refund).toEqual([]);
     const alert = calls.opsAlert.find((a) => a.startsWith("Refund NOT recorded"))!;
     expect(alert).toContain(PAYMENT.id);

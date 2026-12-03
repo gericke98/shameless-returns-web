@@ -24,12 +24,29 @@ export const cancelReturnInput = z.strictObject({ expectedOrderId: z.string(), s
 export type CancelRefusal = CancelBlockedReason | "carrier-cancel-failed" | "needs-support";
 
 /**
- * Where each refund the cancellation owes stands (cm R3-2): the ledger's
- * state after this request's dispatch, or `not-recorded` when the obligation
- * itself could not be written (a human was alerted with the payment).
+ * What the CUSTOMER is told of each refund the cancellation owes (cm R3-2):
+ * a coarse public state, nothing else — no payment id, no ledger detail
+ * (Stripe and database text stay in the logs and the ops alerts).
+ *  - `refunded`: Stripe holds the refund (or an operator recorded that it does);
+ *  - `pending`: owed and recorded; the ledger or settlement-recovery sends it;
+ *  - `needs-support`: a human has it (Stripe refused, the outcome is unknown,
+ *    or the obligation could not be recorded).
  */
-export type CancelRefund = Omit<RefundReport, "state"> & { state: RefundReport["state"] | "not-recorded" };
-export type CancelResult = { refunds: CancelRefund[] };
+export type PublicRefundState = "refunded" | "pending" | "needs-support";
+export type CancelResult = { refunds: Array<{ state: PublicRefundState }> };
+
+function publicState(report: RefundReport | "not-recorded"): PublicRefundState {
+  if (report === "not-recorded") return "needs-support";
+  if (report.refunded) return "refunded";
+  switch (report.state) {
+    case "undispatched":
+    case "dispatched":
+    case "not-run":
+      return "pending";
+    default:
+      return "needs-support";
+  }
+}
 
 
 /**
@@ -172,11 +189,17 @@ export async function cancelReturnHandler(
   }
 
   // 5. The refunds, after the commit: the ledger sends each once and keeps
-  //    whatever it cannot finish (settlement-recovery runs it).
-  const refunds: CancelRefund[] =
-    notRecorded === null
-      ? await dispatchPaymentRefunds(orderId, paymentIds)
-      : paymentIds.map((paymentId) => ({ paymentId, state: "not-recorded", refunded: false, detail: notRecorded }));
+  //    whatever it cannot finish (settlement-recovery runs it). The ids and
+  //    the detail are logged here; the customer gets the coarse state only.
+  const reports: Array<RefundReport | "not-recorded"> =
+    notRecorded === null ? await dispatchPaymentRefunds(orderId, paymentIds) : paymentIds.map(() => "not-recorded" as const);
+  reports.forEach((r, i) =>
+    console.log(
+      `[cancel ${orderId}/${sub.id}] refund of payment ${r === "not-recorded" ? paymentIds[i] : r.paymentId}: ` +
+        (r === "not-recorded" ? `not recorded (${notRecorded})` : `${r.state}${r.detail ? ` (${r.detail})` : ""}`)
+    )
+  );
+  const refunds = reports.map((r) => ({ state: publicState(r) }));
 
   // 6. Tell them — through the effect engine, after the commit (F7). A start
   //    that fails, or a crash before it, is recovery's unplanned phase.

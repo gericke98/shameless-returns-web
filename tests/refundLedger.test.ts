@@ -224,6 +224,26 @@ describe("the executor", () => {
   });
 });
 
+describe("dispatchPaymentRefunds", () => {
+  it("never throws: a run whose write fails is not-run, described by describeError — never the query's bound params", async () => {
+    const { paymentId } = await paid();
+    const { dispatchPaymentRefunds } = await ledger();
+    await request(paymentId);
+    await env.pg.exec(`
+      CREATE FUNCTION refund_claim_fails() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'claim refused by test'; END $$;
+      CREATE TRIGGER refund_claim_fails BEFORE UPDATE ON payment_refunds FOR EACH ROW EXECUTE FUNCTION refund_claim_fails();`);
+    try {
+      const [r] = await dispatchPaymentRefunds(sys, [paymentId], send);
+      expect(r).toMatchObject({ paymentId, state: "not-run", refunded: false, detail: expect.stringMatching(/^not dispatched: .*claim refused by test/) });
+      // drizzle's own message lists every bound value of the failed query; describeError never does.
+      expect(r.detail).not.toMatch(/params:/);
+      expect(stripe.sent).toEqual([]);
+    } finally {
+      await env.pg.exec(`DROP TRIGGER refund_claim_fails ON payment_refunds; DROP FUNCTION refund_claim_fails();`);
+    }
+  });
+});
+
 describe("resolve-payment-refund: a human's decision, with evidence", () => {
   it("refuses without who and what was seen, writes nothing on a dry run, and a redispatch past the fence is sent once by recovery", async () => {
     const { paymentId } = await paid();

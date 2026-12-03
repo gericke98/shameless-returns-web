@@ -35,6 +35,7 @@ import { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
 import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
 import { SEND_FENCE_SECONDS } from "@/lib/lifecycle/effects";
+import { describeError } from "@/lib/describeError";
 import { paymentRefundKey, sendPaymentRefund, type OwnedPayment, type RefundDispatch } from "@/lib/server/refundPayment";
 
 export type RefundState = "undispatched" | "dispatched" | "confirmed" | "rejected" | "unknown" | "resolved";
@@ -340,7 +341,8 @@ export async function dispatchPaymentRefunds(
     try {
       out.push(await runPaymentRefund(cap, id, send));
     } catch (error) {
-      const why = error instanceof Error ? error.message : String(error);
+      // describeError: never a failed query's bound values (drizzle's own message lists them).
+      const why = describeError(error);
       console.error(`Refund of payment ${id} not dispatched (settlement-recovery owns it): ${why}`);
       out.push({ paymentId: id, state: "not-run", refunded: false, detail: `not dispatched: ${why}` });
     }

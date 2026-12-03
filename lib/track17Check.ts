@@ -19,9 +19,22 @@ import { sql } from "drizzle-orm";
 import { readQuery } from "@/db/drizzle";
 import type { Budget } from "@/lib/budget";
 import { carrierById } from "@/lib/carriers";
-import { track17Register, track17Number, type Track17Number } from "@/lib/carrierLookup";
+import type { OpsAlert } from "@/db/opsAlertInsert";
+import { TRACK17_BATCH, track17Register, track17Number, track17TrackInfo, type Track17Number } from "@/lib/carrierLookup";
+import { startEffectDispatch, wakeLifecycle } from "@/lib/lifecycle/run";
 import type { VerifiedOrderId } from "@/lib/server/identity";
-import { handOffAttempt, markAttemptRegistered, toConfirmAlert, type AttemptFacts } from "@/lib/selfTracking";
+import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
+import { dashboardLinkForAlert, track17Configured } from "@/lib/server/serviceEnv";
+import {
+  AUTO_CHECK_WINDOW,
+  confirmTrackingAttempt,
+  handOffAttempt,
+  inUseAlert,
+  markAttemptRegistered,
+  stampAttemptCheck,
+  toConfirmAlert,
+  type AttemptFacts,
+} from "@/lib/selfTracking";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -114,6 +127,218 @@ export async function registerAttempts(
     } else {
       await handOff(attempt, outcome.failure);
     }
+  }
+  return report;
+}
+
+/** 17track's documented limit is 3 requests per second per account: the cron's two requests are spaced. */
+const REQUEST_SPACING_MS = 400;
+/** The expiry and no-token handoffs' page per run (each attempt is its own statement). */
+const HANDOFF_PAGE = 200;
+
+/** R4-5 step 1: the cron could not verify the number in its window — ops' (`self-tracking-unverified:<attempt>`). */
+export function unverifiedAlert(a: OwnedAttempt): OpsAlert {
+  return {
+    dedupeKey: `self-tracking-unverified:${a.attemptId}`,
+    subject: `[returns] SELF TRACKING NOT VERIFIED AUTOMATICALLY — ${a.orderNumber}`,
+    body: [
+      `17track did not confirm this tracking number within ${AUTO_CHECK_WINDOW}.`,
+      `It is saved but NOT sent to the warehouse until someone confirms it.`,
+      ``,
+      `Order:      ${a.orderNumber} (id ${a.orderId})`,
+      `Submission: ${a.submissionId}`,
+      `Attempt:    ${a.attemptId}`,
+      `Customer:   ${a.email ?? "(no email)"}`,
+      `Carrier:    ${a.carrier}`,
+      `Tracking:   ${a.number}`,
+      `Link:       ${a.carrierUrl}`,
+      `Last check: ${a.lastVerdict ?? "never read"}`,
+      ``,
+      `Open the link. If the parcel is real, Confirm it in the dashboard;`,
+      `otherwise Reject it and the customer is asked for the right number:`,
+      a.dashboardLink,
+    ].join("\n"),
+  };
+}
+
+export type Track17CheckReport = {
+  /** No TRACK17_TOKEN here: every attempt the cron owned was handed to ops (R4-8). */
+  disabled: boolean;
+  expired: string[];
+  handedOff: string[];
+  registration: RegistrationReport | null;
+  verified: string[];
+  inUse: string[];
+  unknown: string[];
+  unreadable: string[];
+  notPending: string[];
+  /** 17track answered 429 to the lookup: the step ended, the next run retries. */
+  rateLimited: boolean;
+  lookupFailed: string | null;
+  budgetExhausted: boolean;
+  errors: Array<{ attempt: string; error: string }>;
+};
+
+const describe = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/**
+ * `/api/cron/tracking-verify` (R4-5, every 2 h). Steps, each bounded by the
+ * one budget:
+ *   1. expiry — every owned attempt past `auto_until` → ops
+ *      (`last_verdict = 'expired'`, alert `self-tracking-unverified:<attempt>`),
+ *      first and whatever else happens, so a backlog never delays it;
+ *   R4-8. no token — every owned attempt → ops (`'disabled'`, alert
+ *      `self-tracking-to-confirm:<attempt>`), and nothing is sent to 17track;
+ *   2. registration of the owned attempts not registered yet (≤ 40, one request);
+ *   3. lookup — ≤ 40 registered attempts, oldest-checked first, one
+ *      `gettrackinfo`: verified → the cron's confirmation (then the approval is
+ *      dispatched and the run woken, after the commit; recovery covers a
+ *      crash); unknown → ops; unreadable → stamped. HTTP 429 ends the step.
+ * A duplicate delivery is harmless: every write is a CAS on ownership.
+ * `mint` is the route's per-order credential (F1 boundary, as lifecycle recovery).
+ */
+export async function runTrack17Check(
+  mint: (orderId: string) => VerifiedOrderId,
+  budget: Budget,
+  options: { sleep?: (ms: number) => Promise<void> } = {}
+): Promise<Track17CheckReport> {
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const link = dashboardLinkForAlert();
+  const report: Track17CheckReport = {
+    disabled: false,
+    expired: [],
+    handedOff: [],
+    registration: null,
+    verified: [],
+    inUse: [],
+    unknown: [],
+    unreadable: [],
+    notPending: [],
+    rateLimited: false,
+    lookupFailed: null,
+    budgetExhausted: false,
+    errors: [],
+  };
+  const each = async (attempts: OwnedAttempt[], act: (a: OwnedAttempt) => Promise<void>) => {
+    for (const a of attempts) {
+      if (budget.exhausted()) {
+        report.budgetExhausted = true;
+        return false;
+      }
+      try {
+        await act(a);
+      } catch (error) {
+        report.errors.push({ attempt: a.attemptId, error: describe(error) });
+      }
+    }
+    return true;
+  };
+
+  // 1. Expiry, before and regardless of the token (R4-8).
+  const expired = await ownedAttempts(sql`t.auto_until < now()`, sql`t.auto_until, t.id`, HANDOFF_PAGE, link);
+  if (
+    !(await each(expired, async (a) => {
+      if (await handOffAttempt(mint(a.orderId), a.attemptId, "expired", unverifiedAlert(a), false)) report.expired.push(a.attemptId);
+    }))
+  ) {
+    return finish(report);
+  }
+
+  // R4-8: without the token the cron owns nothing — every attempt goes to ops.
+  if (!track17Configured()) {
+    report.disabled = true;
+    const owned = await ownedAttempts(sql`true`, sql`t.submitted_at, t.id`, HANDOFF_PAGE, link);
+    await each(owned, async (a) => {
+      const alert = toConfirmAlert(a, "17track is not configured in this environment, so it was not checked automatically");
+      if (await handOffAttempt(mint(a.orderId), a.attemptId, "disabled", alert, false)) report.handedOff.push(a.attemptId);
+    });
+    return finish(report);
+  }
+
+  // 2. Registration of what the submit could not register (a crash, a 429).
+  let requests = 0;
+  const unregistered = await ownedAttempts(sql`t.registered_at IS NULL`, sql`t.submitted_at, t.id`, TRACK17_BATCH, link);
+  if (unregistered.length > 0) {
+    if (budget.exhausted()) {
+      report.budgetExhausted = true;
+      return finish(report);
+    }
+    report.registration = await registerAttempts(unregistered, mint, budget);
+    requests++;
+  }
+
+  // 3. Lookup.
+  const due = await ownedAttempts(sql`t.registered_at IS NOT NULL`, sql`t.last_check_at ASC NULLS FIRST, t.submitted_at, t.id`, TRACK17_BATCH, link);
+  const asked: Array<{ attempt: OwnedAttempt; request: Track17Number }> = [];
+  await each(due, async (a) => {
+    const request = requestFor(a);
+    if (request) asked.push({ attempt: a, request });
+    else if (await handOffAttempt(mint(a.orderId), a.attemptId, "no-proven-key", toConfirmAlert(a, "its carrier option has no proven 17track key"))) {
+      report.handedOff.push(a.attemptId);
+    }
+  });
+  if (asked.length === 0) return finish(report);
+  if (budget.exhausted()) {
+    report.budgetExhausted = true;
+    return finish(report);
+  }
+  if (requests > 0) await sleep(REQUEST_SPACING_MS);
+  const answer = await track17TrackInfo(asked.map((a) => a.request), budget.call("17track gettrackinfo"));
+  if (answer.kind === "rate-limited") {
+    report.rateLimited = true;
+    return finish(report);
+  }
+  if (answer.kind === "disabled") return finish(report);
+  if (answer.kind === "failed") {
+    report.lookupFailed = answer.failure;
+    await each(asked.map((a) => a.attempt), async (a) => {
+      await stampAttemptCheck(mint(a.orderId), a.attemptId, `lookup-failed:${answer.failure}`);
+    });
+    return finish(report);
+  }
+  const results = new Map(asked.map((a, i) => [a.attempt.attemptId, answer.results[i]]));
+  await each(asked.map((a) => a.attempt), async (a) => {
+    const { verdict, item } = results.get(a.attemptId)!;
+    const job = mint(a.orderId);
+    if (verdict === "verified") {
+      const out = await confirmTrackingAttempt(job, a.attemptId, "carrier:track17", { evidence: item, inUse: inUseAlert(a) });
+      if (out.kind === "refused") {
+        (out.reason === "tracking-in-use" ? report.inUse : report.notPending).push(a.attemptId);
+        return;
+      }
+      report.verified.push(a.attemptId);
+      // Committed: the approval is dispatched by its executor and the SELF
+      // run woken. Either may fail here; lifecycle recovery starts both.
+      try {
+        await startEffectDispatch(job, out.approveEffectId);
+        await wakeLifecycle(job, out.submissionId, a.attemptId);
+      } catch (error) {
+        console.error(`[tracking-verify] attempt ${a.attemptId}: dispatch after commit failed; recovery owns it`, error);
+      }
+    } else if (verdict === "unknown") {
+      // The cron never rejects: the customer may have posted the parcel.
+      const alert = toConfirmAlert(a, "17track says the carrier has no such number (NotFound_InvalidCode)");
+      if (await handOffAttempt(job, a.attemptId, "unknown", alert)) report.unknown.push(a.attemptId);
+    } else if (await stampAttemptCheck(job, a.attemptId, "unreadable")) {
+      report.unreadable.push(a.attemptId);
+    }
+  });
+  return finish(report);
+}
+
+/** A failure is never silent: one alert per hour naming them (lifecycle recovery's convention). */
+async function finish(report: Track17CheckReport): Promise<Track17CheckReport> {
+  if (report.errors.length > 0) {
+    await enqueueOpsAlert({
+      dedupeKey: `tracking-verify-failed:${new Date().toISOString().slice(0, 13)}`,
+      subject: `[returns] 17TRACK CHECK FAILED — ${report.errors.length} attempt(s)`,
+      body: [
+        `The 17track check could not process some self-booked tracking attempts.`,
+        `It runs every 2 hours; an attempt it cannot verify reaches ops at its 72 h deadline.`,
+        ``,
+        ...report.errors.map((e) => `  ${e.attempt}: ${e.error}`),
+      ].join("\n"),
+    });
   }
   return report;
 }

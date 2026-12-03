@@ -42,6 +42,9 @@ export const dynamic = "force-dynamic";
  *  yet run is finished by /api/cron/settlement-recovery. */
 const BUDGET_MS = 40_000;
 
+/** Hold reason: this run's observation of the parcel was refused, so its stored count is not this run's. */
+const OBSERVATION_REFUSED = "receipt:observation-refused";
+
 /**
  * Read a non-negative integer from the environment.
  *
@@ -91,13 +94,23 @@ export async function GET(req: Request) {
   }
   // The observer write (armed runs only: a dry run writes nothing): each
   // parcel's status, and its supply when the count is finished.
+  //
+  // Codex verify 3: admission decides on the STORED count. A parcel whose
+  // observation was refused in this invocation (a submission joined it after
+  // the member freeze: nothing was written) still holds the PREVIOUS count,
+  // which this run's Amphora read may contradict. Such a parcel is not
+  // eligible in this invocation — its lines are held with a typed reason and
+  // the next tick observes it again. No retry here.
+  const observationRefused = new Set<string>();
   if (!dry) {
     for (const parcel of parcels) {
       const ret = parcel.amphoraReturnId ? amphoraById.get(parcel.amphoraReturnId) : undefined;
       if (!ret) continue;
       const observed = await recordReceivedCount(systemTarget("auto-approve"), parcel.id, ret);
-      // Nothing written: admission below reads the stored count; the next run observes again.
-      if (observed.refused) console.warn(`[auto-approve] parcel ${parcel.id}: observation refused (${observed.refused}) — next run`);
+      if (observed.refused) {
+        observationRefused.add(parcel.id);
+        console.warn(`[auto-approve] parcel ${parcel.id}: observation refused (${observed.refused}) — held, observed again next run`);
+      }
     }
   }
   const coverage = new Map((await receiptCoverage(pendingIds)).map((c) => [c.productsorderId, c]));
@@ -161,6 +174,10 @@ export async function GET(req: Request) {
       }
       const eligible: GateLine[] = [];
       for (const [registrationId, lines] of Array.from(byParcel)) {
+        if (registrationId && observationRefused.has(registrationId)) {
+          held.push({ order: label, reason: OBSERVATION_REFUSED });
+          continue;
+        }
         const parcel = registrationId ? parcelById.get(registrationId) : undefined;
         const verdict = decideAutoApprove({
           lines,

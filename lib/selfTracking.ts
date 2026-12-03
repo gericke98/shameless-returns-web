@@ -253,15 +253,23 @@ async function attemptOf(orderId: VerifiedOrderId, attemptId: string) {
 export type ConfirmOutcome =
   | { kind: "confirmed"; submissionId: string; approveEffectId: string }
   | { kind: "refused"; reason: "not-pending" | "tracking-in-use" };
+/** The cron's confirmation may also find its deadline passed (R4-10): handed to ops, never verified. */
+export type AutomaticConfirmOutcome = ConfirmOutcome | { kind: "refused"; reason: "expired" };
 
 /**
  * 17track R4-2: the cron's confirmation. The CAS also requires `auto_check`
  * (an operator who already decided, or took it over, wins: the cron never
- * re-decides); the correlated 17track item is frozen as `evidence` in the same
- * statement. A held number (R4-3) is handed to ops in the SAME statement:
- * `auto_check = false`, `last_verdict = 'in-use'`, alert `tracking-in-use:<attempt>`.
+ * re-decides) AND `auto_until > now()` (R4-10: the cron's ownership ends at
+ * its deadline, whenever the lookup ran); the correlated 17track item is
+ * frozen as `evidence` in the same statement. In the SAME statement, an attempt
+ * the cron may no longer decide is handed to ops instead:
+ *   - its deadline passed (R4-10): `auto_check = false`, `last_verdict =
+ *     'expired'`, alert `self-tracking-unverified:<attempt>` (`expired`) —
+ *     never verified, never given an approval;
+ *   - its number is held (R4-3): `auto_check = false`, `last_verdict =
+ *     'in-use'`, alert `tracking-in-use:<attempt>` (`inUse`).
  */
-export type AutomaticConfirm = { evidence: unknown; inUse: OpsAlert };
+export type AutomaticConfirm = { evidence: unknown; inUse: OpsAlert; expired: OpsAlert };
 
 /**
  * Ops opened the link and the parcel is real — or the 17track cron saw it at
@@ -270,12 +278,19 @@ export type AutomaticConfirm = { evidence: unknown; inUse: OpsAlert };
  * `submitted`, its submission may still dispatch, and no other attempt holds
  * the number. Every confirmation ends the cron's ownership (`auto_check = false`).
  */
+export async function confirmTrackingAttempt(orderId: VerifiedOrderId, attemptId: string, by: string): Promise<ConfirmOutcome>;
+export async function confirmTrackingAttempt(
+  orderId: VerifiedOrderId,
+  attemptId: string,
+  by: string,
+  automatic: AutomaticConfirm
+): Promise<AutomaticConfirmOutcome>;
 export async function confirmTrackingAttempt(
   orderId: VerifiedOrderId,
   attemptId: string,
   by: string,
   automatic?: AutomaticConfirm
-): Promise<ConfirmOutcome> {
+): Promise<AutomaticConfirmOutcome> {
   const found = await attemptOf(orderId, attemptId);
   if (!found) return { kind: "refused", reason: "not-pending" };
   const isAuto = automatic !== undefined;
@@ -295,7 +310,7 @@ export async function confirmTrackingAttempt(
              last_check_at = CASE WHEN ${isAuto} THEN now() ELSE t.last_check_at END,
              last_verdict = CASE WHEN ${isAuto} THEN 'verified' ELSE t.last_verdict END
         FROM return_shipments sh, return_submissions s
-       WHERE t.id = ${attemptId} AND t.state = 'submitted' AND (NOT ${isAuto} OR t.auto_check)
+       WHERE t.id = ${attemptId} AND t.state = 'submitted' AND (NOT ${isAuto} OR (t.auto_check AND t.auto_until > now()))
          AND sh.id = t.shipment_id AND sh.order_id = ${orderId} AND sh.cancelled_at IS NULL
          AND s.id = sh.submission_id AND s.order_id = sh.order_id AND ${lifecycleMayDispatch(sql`s`)}
          AND NOT (SELECT yes FROM held)
@@ -306,15 +321,24 @@ export async function confirmTrackingAttempt(
       SELECT upd.shipment_id, 'amphora_approve', upd.id::text FROM upd
       RETURNING id
     ),
+    expire AS (
+      UPDATE tracking_attempts t
+         SET auto_check = false, last_verdict = 'expired'
+       WHERE t.id = ${attemptId} AND ${isAuto} AND t.state = 'submitted' AND t.auto_check
+         AND t.auto_until <= now()
+      RETURNING t.id
+    ),
     inuse AS (
       UPDATE tracking_attempts t
          SET auto_check = false, last_check_at = now(), last_verdict = 'in-use'
        WHERE t.id = ${attemptId} AND ${isAuto} AND t.state = 'submitted' AND t.auto_check
-         AND (SELECT yes FROM held)
+         AND t.auto_until > now() AND (SELECT yes FROM held)
       RETURNING t.id
     ),
-    al AS (${isAuto ? opsAlertStatement(automatic.inUse, sql`EXISTS (SELECT 1 FROM inuse)`) : sql`SELECT NULL::uuid AS id WHERE false`})
-    SELECT (SELECT id FROM eff) AS effect_id, (SELECT yes FROM held) AS held, (SELECT count(*) FROM al)::int AS alerted`;
+    al AS (${isAuto ? opsAlertStatement(automatic.inUse, sql`EXISTS (SELECT 1 FROM inuse)`) : sql`SELECT NULL::uuid AS id WHERE false`}),
+    ex AS (${isAuto ? opsAlertStatement(automatic.expired, sql`EXISTS (SELECT 1 FROM expire)`) : sql`SELECT NULL::uuid AS id WHERE false`})
+    SELECT (SELECT id FROM eff) AS effect_id, (SELECT yes FROM held) AS held, EXISTS (SELECT 1 FROM expire) AS expired,
+           (SELECT count(*) FROM al)::int AS alerted, (SELECT count(*) FROM ex)::int AS expiry_alerted`;
   let row: any;
   try {
     const results = await writeDb(orderId).transact([...selfLocks(orderId, found.submissionId), statement]);
@@ -328,7 +352,9 @@ export async function confirmTrackingAttempt(
     return { kind: "refused", reason: "tracking-in-use" };
   }
   if (isAuto && Number(row?.alerted) > 0) noteQueued(automatic.inUse);
+  if (isAuto && Number(row?.expiry_alerted) > 0) noteQueued(automatic.expired);
   if (row?.effect_id) return { kind: "confirmed", submissionId: found.submissionId, approveEffectId: String(row.effect_id) };
+  if (row?.expired === true || row?.expired === "t") return { kind: "refused", reason: "expired" };
   return { kind: "refused", reason: row?.held ? "tracking-in-use" : "not-pending" };
 }
 

@@ -133,8 +133,12 @@ export async function registerAttempts(
 
 /** 17track's documented limit is 3 requests per second per account: the cron's two requests are spaced. */
 const REQUEST_SPACING_MS = 400;
-/** The expiry and no-token handoffs' page per run (each attempt is its own statement). */
+/** The expiry and no-token handoffs' page (each attempt is its own statement). */
 const HANDOFF_PAGE = 200;
+
+/** R4-10: the cron's ownership ends at `auto_until`; past it the attempt is ops' (step 1), never decided. */
+const OVERDUE = sql`t.auto_until <= now()`;
+const IN_WINDOW = sql`t.auto_until > now()`;
 
 /** R4-5 step 1: the cron could not verify the number in its window — ops' (`self-tracking-unverified:<attempt>`). */
 export function unverifiedAlert(a: OwnedAttempt): OpsAlert {
@@ -165,6 +169,8 @@ export type Track17CheckReport = {
   /** No TRACK17_TOKEN here: every attempt the cron owned was handed to ops (R4-8). */
   disabled: boolean;
   expired: string[];
+  /** R4-10: attempts past their deadline still the cron's after this run (budget, or an error): alerted hourly. */
+  expiryBacklog: number;
   handedOff: string[];
   registration: RegistrationReport | null;
   verified: string[];
@@ -186,7 +192,12 @@ const describe = (error: unknown) => (error instanceof Error ? error.message : S
  * one budget:
  *   1. expiry — every owned attempt past `auto_until` → ops
  *      (`last_verdict = 'expired'`, alert `self-tracking-unverified:<attempt>`),
- *      first and whatever else happens, so a backlog never delays it;
+ *      first and whatever else happens, in pages of 200 while the budget
+ *      lasts; what is left is reported (`expiryBacklog`) and alerted hourly.
+ *      R4-10: the deadline is ALSO enforced where the cron decides — its
+ *      confirmation hands off, in the same statement, an attempt whose
+ *      deadline passed meanwhile — and steps 2 and 3 only read attempts
+ *      inside their window;
  *   R4-8. no token — every owned attempt → ops (`'disabled'`, alert
  *      `self-tracking-to-confirm:<attempt>`), and nothing is sent to 17track;
  *   2. registration of the owned attempts not registered yet (≤ 40, one request);
@@ -207,6 +218,7 @@ export async function runTrack17Check(
   const report: Track17CheckReport = {
     disabled: false,
     expired: [],
+    expiryBacklog: 0,
     handedOff: [],
     registration: null,
     verified: [],
@@ -234,20 +246,28 @@ export async function runTrack17Check(
     return true;
   };
 
-  // 1. Expiry, before and regardless of the token (R4-8).
-  const expired = await ownedAttempts(sql`t.auto_until < now()`, sql`t.auto_until, t.id`, HANDOFF_PAGE, link);
-  if (
-    !(await each(expired, async (a) => {
+  // 1. Expiry, before and regardless of the token (R4-8), drained page by
+  // page while the budget lasts (R4-10). The pages are keyed by the last
+  // attempt's id, so an attempt whose handoff failed is not read twice.
+  let after: string | null = null;
+  for (;;) {
+    const from: ReturnType<typeof sql> = after
+      ? sql`(t.auto_until, t.id) > ((SELECT auto_until FROM tracking_attempts WHERE id = ${after}::uuid), ${after}::uuid)`
+      : sql`true`;
+    const page = await ownedAttempts(sql`${OVERDUE} AND ${from}`, sql`t.auto_until, t.id`, HANDOFF_PAGE, link);
+    const drained = await each(page, async (a) => {
       if (await handOffAttempt(mint(a.orderId), a.attemptId, "expired", unverifiedAlert(a), false)) report.expired.push(a.attemptId);
-    }))
-  ) {
-    return finish(report);
+    });
+    if (!drained || page.length < HANDOFF_PAGE) break;
+    after = page[page.length - 1].attemptId;
   }
+  report.expiryBacklog = await overdueCount();
+  if (report.budgetExhausted) return finish(report);
 
   // R4-8: without the token the cron owns nothing — every attempt goes to ops.
   if (!track17Configured()) {
     report.disabled = true;
-    const owned = await ownedAttempts(sql`true`, sql`t.submitted_at, t.id`, HANDOFF_PAGE, link);
+    const owned = await ownedAttempts(IN_WINDOW, sql`t.submitted_at, t.id`, HANDOFF_PAGE, link);
     await each(owned, async (a) => {
       const alert = toConfirmAlert(a, "17track is not configured in this environment, so it was not checked automatically");
       if (await handOffAttempt(mint(a.orderId), a.attemptId, "disabled", alert, false)) report.handedOff.push(a.attemptId);
@@ -257,7 +277,7 @@ export async function runTrack17Check(
 
   // 2. Registration of what the submit could not register (a crash, a 429).
   let requests = 0;
-  const unregistered = await ownedAttempts(sql`t.registered_at IS NULL`, sql`t.submitted_at, t.id`, TRACK17_BATCH, link);
+  const unregistered = await ownedAttempts(sql`t.registered_at IS NULL AND ${IN_WINDOW}`, sql`t.submitted_at, t.id`, TRACK17_BATCH, link);
   if (unregistered.length > 0) {
     if (budget.exhausted()) {
       report.budgetExhausted = true;
@@ -268,7 +288,7 @@ export async function runTrack17Check(
   }
 
   // 3. Lookup.
-  const due = await ownedAttempts(sql`t.registered_at IS NOT NULL`, sql`t.last_check_at ASC NULLS FIRST, t.submitted_at, t.id`, TRACK17_BATCH, link);
+  const due = await ownedAttempts(sql`t.registered_at IS NOT NULL AND ${IN_WINDOW}`, sql`t.last_check_at ASC NULLS FIRST, t.submitted_at, t.id`, TRACK17_BATCH, link);
   const asked: Array<{ attempt: OwnedAttempt; request: Track17Number }> = [];
   await each(due, async (a) => {
     const request = requestFor(a);
@@ -301,9 +321,14 @@ export async function runTrack17Check(
     const { verdict, item } = results.get(a.attemptId)!;
     const job = mint(a.orderId);
     if (verdict === "verified") {
-      const out = await confirmTrackingAttempt(job, a.attemptId, "carrier:track17", { evidence: item, inUse: inUseAlert(a) });
+      const out = await confirmTrackingAttempt(job, a.attemptId, "carrier:track17", {
+        evidence: item,
+        inUse: inUseAlert(a),
+        expired: unverifiedAlert(a),
+      });
       if (out.kind === "refused") {
-        (out.reason === "tracking-in-use" ? report.inUse : report.notPending).push(a.attemptId);
+        // R4-10: the deadline passed while 17track was being asked — ops', never verified.
+        (out.reason === "tracking-in-use" ? report.inUse : out.reason === "expired" ? report.expired : report.notPending).push(a.attemptId);
         return;
       }
       report.verified.push(a.attemptId);
@@ -326,11 +351,34 @@ export async function runTrack17Check(
   return finish(report);
 }
 
-/** A failure is never silent: one alert per hour naming them (lifecycle recovery's convention). */
+/** The attempts past their deadline the cron still owns. */
+async function overdueCount(): Promise<number> {
+  const [row] = rowsOf(
+    await readQuery(sql`SELECT count(*)::int AS n FROM tracking_attempts t WHERE t.auto_check AND t.state = 'submitted' AND ${OVERDUE}`)
+  );
+  return Number(row?.n ?? 0);
+}
+
+/** A failure, or an expiry backlog, is never silent: one alert per hour (lifecycle recovery's convention). */
 async function finish(report: Track17CheckReport): Promise<Track17CheckReport> {
+  const hour = new Date().toISOString().slice(0, 13);
+  if (report.expiryBacklog > 0) {
+    await enqueueOpsAlert({
+      dedupeKey: `tracking-verify-backlog:${hour}`,
+      subject: `[returns] 17TRACK CHECK BEHIND — ${report.expiryBacklog} attempt(s) past their deadline`,
+      body: [
+        `The 17track check could not hand every self-booked tracking attempt past`,
+        `its ${AUTO_CHECK_WINDOW} deadline to ops in one run (its time budget ran out, or a`,
+        `handoff failed). None of them can be verified automatically any more; the`,
+        `next run, in at most 2 hours, hands them on.`,
+        ``,
+        `Still waiting: ${report.expiryBacklog}`,
+      ].join("\n"),
+    });
+  }
   if (report.errors.length > 0) {
     await enqueueOpsAlert({
-      dedupeKey: `tracking-verify-failed:${new Date().toISOString().slice(0, 13)}`,
+      dedupeKey: `tracking-verify-failed:${hour}`,
       subject: `[returns] 17TRACK CHECK FAILED — ${report.errors.length} attempt(s)`,
       body: [
         `The 17track check could not process some self-booked tracking attempts.`,

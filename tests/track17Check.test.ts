@@ -25,9 +25,13 @@ const capture = (name: string) => async (items: Array<{ number: string; key: num
 process.env.AMPHORA_API_KEY = "amphora-key";
 process.env.AMPHORA_TENANT_ID = "Shameless";
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
+const enqueued = vi.hoisted(() => [] as string[]);
 vi.mock("@/lib/server/opsAlertOutbox", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/server/opsAlertOutbox")>()),
-  enqueueOpsAlert: async () => true,
+  enqueueOpsAlert: async (alert: { dedupeKey: string }) => {
+    enqueued.push(alert.dedupeKey);
+    return true;
+  },
 }));
 const run = vi.hoisted(() => ({ dispatched: [] as string[], woken: [] as Array<{ submission: string; attempt: string }>, fail: false }));
 vi.mock("@/lib/lifecycle/run", async (importOriginal) => ({
@@ -111,6 +115,7 @@ describe.skipIf(!pg16Available)("17track: attempt writers (PostgreSQL 16)", () =
     run.dispatched.length = 0;
     run.woken.length = 0;
     run.fail = false;
+    enqueued.length = 0;
     delete process.env.TRACK17_TOKEN;
     t17.register.mockReset();
     t17.trackInfo.mockReset();
@@ -135,7 +140,9 @@ describe.skipIf(!pg16Available)("17track: attempt writers (PostgreSQL 16)", () =
   });
   const auto = async (attemptId: string) => {
     const st = await import("@/lib/selfTracking");
-    return { evidence: { number: UPS_NUMBER, carrier: 100002 }, inUse: st.inUseAlert(facts(attemptId)) };
+    const { unverifiedAlert } = await import("@/lib/track17Check");
+    const owned = { ...facts(attemptId), carrierOption: "UPS", registeredAt: null, autoUntil: null, lastVerdict: null };
+    return { evidence: { number: UPS_NUMBER, carrier: 100002 }, inUse: st.inUseAlert(facts(attemptId)), expired: unverifiedAlert(owned) };
   };
 
   describe("customer submit (R4-2)", () => {
@@ -204,6 +211,23 @@ describe.skipIf(!pg16Available)("17track: attempt writers (PostgreSQL 16)", () =
       const manual = (await st.submitTrackingAttempt(b.sub, attempt({ autoCheck: false, number: "1Z999AA10123456784", orderNumber: "#901" }))) as any;
       expect(await st.confirmTrackingAttempt(systemTarget("901", "t"), manual.attemptId, "carrier:track17", await auto(manual.attemptId))).toEqual({ kind: "refused", reason: "not-pending" });
       expect(await row(manual.attemptId)).toMatchObject({ state: "submitted" });
+    });
+
+    it("R4-10: past its deadline the cron never verifies — ops' in the same statement (expired, unverified alert), no approval", async () => {
+      const { systemTarget } = await import("@/lib/server/identity");
+      const st = await import("@/lib/selfTracking");
+      const { sub, shipmentId } = await processingSubmission(q, "900", "SELF");
+      const { attemptId } = (await st.submitTrackingAttempt(sub, attempt())) as any;
+      await q(`UPDATE tracking_attempts SET auto_until = now() - interval '1 second' WHERE id = $1`, [attemptId]);
+      expect(await st.confirmTrackingAttempt(systemTarget("900", "t"), attemptId, "carrier:track17", await auto(attemptId))).toEqual({ kind: "refused", reason: "expired" });
+      expect(await row(attemptId)).toMatchObject({ state: "submitted", decided_by: null, auto_check: false, last_verdict: "expired", has_evidence: false });
+      expect(await q(`SELECT id FROM shipment_effects WHERE shipment_id = $1 AND kind = 'amphora_approve'`, [shipmentId])).toEqual([]);
+      expect(await alerts()).toEqual([`self-tracking-unverified:${attemptId}`]);
+      // A second automatic confirmation finds it ops': nothing more is written.
+      expect(await st.confirmTrackingAttempt(systemTarget("900", "t"), attemptId, "carrier:track17", await auto(attemptId))).toEqual({ kind: "refused", reason: "not-pending" });
+      expect(await alerts()).toEqual([`self-tracking-unverified:${attemptId}`]);
+      // Ops is not bound by the cron's deadline.
+      expect((await st.confirmTrackingAttempt(systemTarget("900", "t"), attemptId, "ops")).kind).toBe("confirmed");
     });
 
     it("a held number: not verified; ops' in one statement (auto_check off, in-use, alert)", async () => {
@@ -454,6 +478,75 @@ describe.skipIf(!pg16Available)("17track: attempt writers (PostgreSQL 16)", () =
       expect((await alerts()).filter((k) => k.startsWith("self-tracking-unverified:"))).toEqual([`self-tracking-unverified:${overdue.attemptId}`]);
       // The register page is 40: the 41st is registered by the next run.
       expect(t17.sent.filter((c) => c.path === "register").map((c) => c.items.length)).toEqual([40, 1]);
+    });
+
+    it("R4-10 (Codex 9840589 reproduction 1): 201 overdue attempts with valid evidence — 201 handoffs, 0 verifications, 0 approvals, nothing asked", async () => {
+      process.env.TRACK17_TOKEN = "t";
+      const seeded: string[] = [];
+      for (let i = 0; i < 201; i++) {
+        seeded.push((await owned(String(2000 + i), { number: `1Z00000000000002${String(i).padStart(3, "0")}` })).attemptId);
+      }
+      await q(`UPDATE tracking_attempts SET auto_until = now() - interval '1 day', submitted_at = now() - interval '4 days'`);
+      t17.trackInfo.mockImplementation(capture("ups_real_1Z3EF3226828092006__gettrackinfo"));
+      const [one, two] = [await cron(), await cron()];
+      // One run drains every page (200, then 1) within its budget.
+      expect(one.expired.sort()).toEqual([...seeded].sort());
+      expect(one).toMatchObject({ verified: [], expiryBacklog: 0, budgetExhausted: false });
+      expect(two).toMatchObject({ expired: [], verified: [], expiryBacklog: 0 });
+      expect(t17.sent.filter((c) => c.path === "gettrackinfo")).toEqual([]);
+      expect(run.dispatched).toEqual([]);
+      expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE kind = 'amphora_approve'`)).toEqual([{ n: 0 }]);
+      expect(await q(`SELECT state, auto_check, last_verdict, count(*)::int AS n FROM tracking_attempts GROUP BY 1, 2, 3`)).toEqual([
+        { state: "submitted", auto_check: false, last_verdict: "expired", n: 201 },
+      ]);
+      expect((await alerts()).filter((k) => k.startsWith("self-tracking-unverified:"))).toHaveLength(201);
+      expect(enqueued).toEqual([]);
+    }, 120_000);
+
+    it("R4-10: an expiry the budget cannot finish is reported as a backlog, alerted once an hour, and finished by the next run", async () => {
+      process.env.TRACK17_TOKEN = "t";
+      for (let i = 0; i < 6; i++) await owned(String(3000 + i), { number: `1Z00000000000003${String(i).padStart(2, "0")}` });
+      await q(`UPDATE tracking_attempts SET auto_until = now() - interval '1 hour'`);
+      t17.trackInfo.mockImplementation(capture("ups_real_1Z3EF3226828092006__gettrackinfo"));
+      const { runTrack17Check } = await import("@/lib/track17Check");
+      const { systemTarget } = await import("@/lib/server/identity");
+      const { Budget } = await import("@/lib/budget");
+      // A clock that moves one unit per question: the budget allows four handoffs.
+      let tick = 0;
+      const short = Budget.of(5, () => tick++);
+      const one = await runTrack17Check((id) => systemTarget(id, "tracking-verify"), short, { sleep: async () => {} });
+      expect(one).toMatchObject({ budgetExhausted: true, expiryBacklog: 2, verified: [] });
+      expect(one.expired).toHaveLength(4);
+      expect(enqueued).toEqual([expect.stringMatching(/^tracking-verify-backlog:\d{4}-\d{2}-\d{2}T\d{2}$/)]);
+      expect(t17.sent).toEqual([]);
+      const two = await cron();
+      expect(two).toMatchObject({ expiryBacklog: 0, verified: [] });
+      expect(two.expired).toHaveLength(2);
+      expect(enqueued).toHaveLength(1);
+      expect((await alerts()).filter((k) => k.startsWith("self-tracking-unverified:"))).toHaveLength(6);
+      expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE kind = 'amphora_approve'`)).toEqual([{ n: 0 }]);
+    });
+
+    it("R4-10 (Codex 9840589 reproduction 2): the deadline passes while gettrackinfo is in flight — no verification, no dispatch, one handoff", async () => {
+      process.env.TRACK17_TOKEN = "t";
+      const a = await owned("900");
+      const answer = capture("ups_real_1Z3EF3226828092006__gettrackinfo");
+      t17.trackInfo.mockImplementation(async (items: any[]) => {
+        // 17track answers after the attempt's 72 h ran out.
+        await q(`UPDATE tracking_attempts SET auto_until = now() - interval '1 second' WHERE id = $1`, [a.attemptId]);
+        return answer(items);
+      });
+      const report = await cron();
+      expect(t17.sent.map((c) => c.path)).toEqual(["gettrackinfo"]);
+      expect(report).toMatchObject({ verified: [], expired: [a.attemptId], notPending: [], inUse: [] });
+      expect(await row(a.attemptId)).toMatchObject({ state: "submitted", decided_by: null, auto_check: false, last_verdict: "expired", has_evidence: false });
+      expect(await q(`SELECT id FROM shipment_effects WHERE shipment_id = $1 AND kind = 'amphora_approve'`, [a.shipmentId])).toEqual([]);
+      expect(run.dispatched).toEqual([]);
+      expect(run.woken).toEqual([]);
+      expect(await alerts()).toEqual([`self-tracking-unverified:${a.attemptId}`]);
+      // The next run has nothing to hand off again.
+      expect((await cron()).expired).toEqual([]);
+      expect(await alerts()).toEqual([`self-tracking-unverified:${a.attemptId}`]);
     });
 
     it("R4-8: the token removed after submit — fresh attempts go to ops (disabled), overdue ones expire; nothing is sent; once", async () => {

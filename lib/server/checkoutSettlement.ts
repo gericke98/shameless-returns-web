@@ -251,6 +251,11 @@ export async function proposeAgreement(
   input: { returnMethod: string; agreement: Agreement; lines: readonly SubmissionLineInput[]; commandId: string }
 ): Promise<{ ok: true; submission: VerifiedSubmission } | { ok: false; reason: "submission-in-progress" }> {
   const prior = await awaitingProposalOf(orderId);
+  // F5 (Codex review 35f2719): the proposal awaiting payment belongs to THIS
+  // command (a concurrent duplicate created it after our command lookup
+  // missed): it is resumed by the caller's replay, never expired or
+  // superseded. Only another command's proposal is settled and replaced.
+  if (prior && prior.commandId === input.commandId) return { ok: false, reason: "submission-in-progress" };
   if (prior?.stripeSessionId) {
     const settled = await settleCheckoutSession(orderId, prior.submission, prior.stripeSessionId);
     if (settled.kind !== "released") return { ok: false, reason: "submission-in-progress" };

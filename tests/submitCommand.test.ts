@@ -83,6 +83,24 @@ vi.mock("@/lib/stripe", () => ({
     },
   }),
 }));
+// F5: a request paused right after its command lookup MISSED (the seam
+// Codex's reproduction pauses at).
+const pause = vi.hoisted(() => ({ afterMiss: null as null | (() => Promise<void>) }));
+vi.mock("@/lib/server/submissionScope", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/server/submissionScope")>();
+  return {
+    ...actual,
+    commandSubmission: async (...args: Parameters<typeof actual.commandSubmission>) => {
+      const found = await actual.commandSubmission(...args);
+      if (!found && pause.afterMiss) {
+        const step = pause.afterMiss;
+        pause.afterMiss = null;
+        await step();
+      }
+      return found;
+    },
+  };
+});
 vi.mock("@/lib/lifecycle/run", () => ({
   startLifecycle: async (_o: string, submissionId: string) => {
     world.starts.push(submissionId);
@@ -106,6 +124,7 @@ beforeEach(async () => {
   stripe.byKey.clear();
   world.starts.length = 0;
   world.basket = PAID;
+  pause.afterMiss = null;
 });
 
 describe("a repeated command is answered from what it stored", () => {
@@ -175,5 +194,45 @@ describe("a repeated command is answered from what it stored", () => {
     await submit(A);
     expect(await submit(crypto.randomUUID())).toEqual({ ok: true, value: { navigate: "https://stripe.test/2" } });
     expect((await submissions()).map((s) => s.state)).toEqual(["abandoned", "awaiting_payment"]);
+  });
+});
+
+// Codex whole-branch review (35f2719) finding 5 / fix F5: a duplicate whose
+// command lookup missed must not expire the Checkout the same command's
+// winner attached meanwhile — it resumes it.
+describe("F5 — a duplicate never expires its own command's Checkout", () => {
+  it("Codex repro: B's lookup misses, A completes the same paid command, B resumes → both get A's URL, nothing expired, the submission still awaits payment", async () => {
+    const C = crypto.randomUUID();
+    let a: Awaited<ReturnType<typeof submit>> | null = null;
+    pause.afterMiss = async () => {
+      a = await submit(C);
+    };
+    const b = await submit(C);
+    expect(a).toEqual({ ok: true, value: { navigate: "https://stripe.test/1" } });
+    expect(b).toEqual(a);
+    expect(stripe.expired).toEqual([]);
+    expect(stripe.created).toHaveLength(1);
+    expect(await submissions()).toEqual([expect.objectContaining({ state: "awaiting_payment", command_id: C, stripe_session_id: "cs_1" })]);
+  });
+
+  it("free: the same interleaving accepts once and both answers are its /success page", async () => {
+    world.basket = REFUND;
+    const C = crypto.randomUUID();
+    let a: Awaited<ReturnType<typeof submit>> | null = null;
+    pause.afterMiss = async () => {
+      a = await submit(C);
+    };
+    const b = await submit(C);
+    expect(a).toMatchObject({ ok: true });
+    expect(b).toEqual(a);
+    const rows = await submissions();
+    expect(rows).toHaveLength(1);
+    expect(world.starts).toEqual([rows[0].id]);
+  });
+
+  it("another command's proposal is still settled and replaced (control)", async () => {
+    await submit(crypto.randomUUID());
+    expect(await submit(crypto.randomUUID())).toEqual({ ok: true, value: { navigate: "https://stripe.test/2" } });
+    expect((await submissions()).map((x) => x.state)).toEqual(["abandoned", "awaiting_payment"]);
   });
 });

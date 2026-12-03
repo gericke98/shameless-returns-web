@@ -63,10 +63,10 @@ const isUniqueViolation = (error: any) => (error?.code ?? error?.cause?.code) ==
  */
 export async function awaitingProposalOf(
   orderId: VerifiedOrderId
-): Promise<{ submission: VerifiedSubmission; stripeSessionId: string | null } | null> {
+): Promise<{ submission: VerifiedSubmission; stripeSessionId: string | null; commandId: string | null } | null> {
   const rows = rowsOf(
     await readQuery(sql`
-      SELECT id, stripe_session_id FROM return_submissions
+      SELECT id, stripe_session_id, command_id FROM return_submissions
        WHERE order_id = ${orderId} AND ${awaitingPayment(sql`return_submissions`)}`)
   );
   if (rows.length > 1) throw new Error(`order ${orderId} has ${rows.length} proposals awaiting payment`);
@@ -74,6 +74,9 @@ export async function awaitingProposalOf(
   return {
     submission: boundSubmission(orderId, String(rows[0].id)),
     stripeSessionId: rows[0].stripe_session_id ? String(rows[0].stripe_session_id) : null,
+    // F5: the command that proposal belongs to — explicit identity, so a
+    // repeat of THAT command resumes it and never expires its session.
+    commandId: rows[0].command_id ? String(rows[0].command_id) : null,
   };
 }
 
@@ -120,12 +123,20 @@ export async function proposeSubmission(
          WHERE id = ${input.supersede.id} AND order_id = ${orderId}
            AND ${awaitingPayment(sql`return_submissions`)}
            AND stripe_session_id IS NOT DISTINCT FROM ${input.supersede.stripeSessionId}
+           -- F5: only ANOTHER command's proposal is ever replaced.
+           AND command_id IS DISTINCT FROM ${input.commandId}
         RETURNING id`,
       ]
     : [];
 
   try {
     const results = await writeDb(orderId).transact([
+      // F5: the ORDER-LEVEL PREFIX of R3-5 — command resolution and proposal
+      // replacement serialize per order on the order row (nothing else locks
+      // it, and it is taken before any submission row). Under it: a command
+      // that already has its submission is never superseded (the CAS below)
+      // and its repeat fails UNIQUE (order_id, command_id) → the caller replays.
+      sql`SELECT id FROM orders WHERE id = ${orderId} FOR UPDATE`,
       ...supersede,
       sql`
         WITH ins AS (

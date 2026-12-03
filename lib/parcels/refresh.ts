@@ -345,6 +345,18 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
       }
     : null;
 
+  // R3-3: Amphora's record names a carrier and its number for the frozen return.
+  const carrierEvidence =
+    String(record.carrier ?? "").trim() && String(record.carrier_number ?? "").trim()
+      ? {
+          returnId: s.amphoraReturnId,
+          carrier: record.carrier ?? null,
+          carrierNumber: record.carrier_number ?? null,
+          status: record.internal_status ?? null,
+          observedAt: new Date().toISOString(),
+        }
+      : null;
+
   let results;
   try {
     results = await withFrozenMembers(
@@ -415,7 +427,18 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
             sal AS (${supersededAlert ? opsAlertStatement(supersededAlert, sql`EXISTS (SELECT 1 FROM sup)`) : sql`SELECT NULL::uuid AS id WHERE false`}),
             ual AS (${overrideInUse ? opsAlertStatement(overrideInUse, sql`EXISTS (SELECT 1 FROM sup) AND (SELECT yes FROM held_b)`) : sql`SELECT NULL::uuid AS id WHERE false`}),
             shal AS (${sharedAlert ? opsAlertStatement(sharedAlert, sql`EXISTS (SELECT 1 FROM up)`) : sql`SELECT NULL::uuid AS id WHERE false`}),
-            ral AS (${refusedAlert ? opsAlertStatement(refusedAlert, sql`EXISTS (SELECT 1 FROM up)`) : sql`SELECT NULL::uuid AS id WHERE false`})
+            ral AS (${refusedAlert ? opsAlertStatement(refusedAlert, sql`EXISTS (SELECT 1 FROM up)`) : sql`SELECT NULL::uuid AS id WHERE false`}),
+            -- Change-method R3-3: a committed change on this parcel records
+            -- that Amphora assigned a carrier — once, with the record as
+            -- evidence. Never a confirmation: no state, no date.
+            mca AS (
+              UPDATE method_changes mc
+                 SET carrier_assigned_at = now(), carrier_evidence = ${JSON.stringify(carrierEvidence)}::jsonb
+               WHERE ${carrierEvidence !== null}::boolean AND EXISTS (SELECT 1 FROM up)
+                 AND mc.registration_id = ${s.id}::uuid AND mc.amphora_return_id = ${s.amphoraReturnId}
+                 AND mc.committed_at IS NOT NULL AND mc.carrier_assigned_at IS NULL
+              RETURNING mc.id
+            )
             SELECT (SELECT count(*) FROM up)::int AS written,
                    (SELECT state FROM ov) AS override_state,
                    (SELECT count(*) FROM seff)::int AS approvals_superseded,

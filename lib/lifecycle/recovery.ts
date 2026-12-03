@@ -76,6 +76,8 @@ export type LifecycleRecoveryReport = {
   running: number;
   woken: Array<{ submission: string; attempt: string }>;
   waitingForConfig: Array<{ submission: string; kind: EffectKind; commandKey: string }>;
+  /** Change-method R2-5 / C7: changes alerted `method-change-unconfirmed:<id>` this scan. */
+  unconfirmedChanges: string[];
   /** Change-method R3-4: method-change wakes delivered (lifecycle_wakes). */
   changeWakes: Array<{ submission: string; change: string }>;
   /** F4-2 R7: unplanned effects whose executor was (re)started. */
@@ -196,6 +198,7 @@ export async function recoverLifecycles(
     running: 0,
     woken: [],
     changeWakes: [],
+    unconfirmedChanges: [],
     waitingForConfig: [],
     dispatched: [],
     failedToStart: [],
@@ -285,6 +288,12 @@ export async function recoverLifecycles(
     } catch (error) {
       report.failedToStart.push({ submission: effect.submissionId, error: error instanceof Error ? error.message : String(error) });
     }
+  }
+
+  // R2-5 / C7: a sent pickup ticket whose date nobody confirmed in 3 days.
+  if (Date.now() < options.deadline) {
+    const { alertUnconfirmedChanges } = await import("@/lib/methodChange/unconfirmed");
+    report.unconfirmedChanges = await alertUnconfirmedChanges(options.limit ?? 50);
   }
 
   if (report.failedToStart.length > 0) {

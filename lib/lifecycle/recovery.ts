@@ -47,11 +47,12 @@ import { readQuery, writeDb } from "@/db/drizzle";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import { lifecycleMayDispatch } from "@/lib/submissionStates";
-import type { EffectKind } from "./effects";
+import { SEND_FENCE_SECONDS, type EffectKind } from "./effects";
+import { approvePrerequisite } from "./providers/amphoraApprove";
 import { stopsLifecycleSql } from "./lanes";
 import { labelOnFile } from "./preconditions";
 import { effectConfigured } from "./providers/config";
-import { advanceGeneration, lifecycleRunState, startLifecycle, wakeLifecycle } from "./run";
+import { advanceGeneration, lifecycleRunState, startEffectDispatch, startLifecycle, wakeLifecycle } from "./run";
 
 /** Leave a fresh submission to the request that is starting it. */
 const GRACE = "2 minutes";
@@ -61,6 +62,8 @@ export type LifecycleRecoveryReport = {
   running: number;
   woken: Array<{ submission: string; attempt: string }>;
   waitingForConfig: Array<{ submission: string; kind: EffectKind; commandKey: string }>;
+  /** F4-2 R7: unplanned effects whose executor was (re)started. */
+  dispatched: Array<{ effect: string; kind: EffectKind; commandKey: string }>;
   failedToStart: Array<{ submission: string; error: string }>;
   budgetExhausted: boolean;
 };
@@ -171,6 +174,7 @@ export async function recoverLifecycles(
     running: 0,
     woken: [],
     waitingForConfig: [],
+    dispatched: [],
     failedToStart: [],
     budgetExhausted: false,
   };
@@ -214,6 +218,24 @@ export async function recoverLifecycles(
     }
   }
 
+  // R7: the unplanned effects, independent of any booking lifecycle.
+  for (const effect of await unplannedEffectsToRecover(options.limit ?? 50)) {
+    if (Date.now() >= options.deadline) {
+      report.budgetExhausted = true;
+      break;
+    }
+    try {
+      if (!effectConfigured(effect)) {
+        report.waitingForConfig.push({ submission: effect.submissionId, kind: effect.kind, commandKey: effect.commandKey });
+        continue;
+      }
+      await startEffectDispatch(mint(effect.orderId), effect.effectId);
+      report.dispatched.push({ effect: effect.effectId, kind: effect.kind, commandKey: effect.commandKey });
+    } catch (error) {
+      report.failedToStart.push({ submission: effect.submissionId, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
   if (report.failedToStart.length > 0) {
     await enqueueOpsAlert({
       dedupeKey: `lifecycle-recovery-failed:${new Date().toISOString().slice(0, 13)}`,
@@ -227,4 +249,45 @@ export async function recoverLifecycles(
     });
   }
   return report;
+}
+
+type UnplannedEffect = { effectId: string; orderId: string; submissionId: string; kind: EffectKind; commandKey: string };
+
+/**
+ * F4-2 R7: the unplanned effects (`seq IS NULL`) whose executor must run, with
+ * no `processing_at` and no generation requirement — the effect row is the
+ * owner:
+ *   - `undispatched`, past the 2-minute grace its producer has to start it,
+ *     its submission may still dispatch, and not waiting on a prerequisite
+ *     (Q3: an approval whose parcel has no confirmed Amphora record is woken
+ *     by the writer of that record, not polled);
+ *   - `dispatched` past the send fence: the executor re-enters it — never a
+ *     re-send — and records `unknown` with its alert;
+ *   - an operator's confirmation not applied yet: the executor applies it.
+ * Oldest first.
+ */
+export async function unplannedEffectsToRecover(limit: number): Promise<UnplannedEffect[]> {
+  return rowsOf(
+    await readQuery(sql`
+      SELECT e.id, sh.order_id, sh.submission_id, e.kind, e.command_key
+        FROM shipment_effects e
+        JOIN return_shipments sh ON sh.id = e.shipment_id
+        JOIN return_submissions s ON s.id = sh.submission_id AND s.order_id = sh.order_id
+       WHERE e.seq IS NULL
+         AND (
+           (e.state = 'undispatched' AND e.created_at < now() - ${GRACE}::interval
+             AND ${lifecycleMayDispatch(sql`s`)}
+             AND (e.kind <> 'amphora_approve' OR ${approvePrerequisite(sql`sh`)}))
+           OR (e.state = 'dispatched' AND e.dispatched_at < now() - make_interval(secs => ${SEND_FENCE_SECONDS}))
+           OR (e.state = 'resolved' AND e.resolution = 'confirmed' AND e.applied_at IS NULL)
+         )
+       ORDER BY e.created_at, e.id
+       LIMIT ${limit}`)
+  ).map((r) => ({
+    effectId: String(r.id),
+    orderId: String(r.order_id),
+    submissionId: String(r.submission_id),
+    kind: r.kind as EffectKind,
+    commandKey: String(r.command_key),
+  }));
 }

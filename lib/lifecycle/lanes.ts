@@ -68,6 +68,8 @@ export const SELF_ALERT_AFTER_DAYS = 10;
  * lifecycle recovery, which re-wakes a running SELF run from the data.
  */
 export const lifecycleToken = (submissionId: string, generation: number) => `submission:${submissionId}:g${generation}`;
+/** F4-2 §1: the start token of an unplanned effect's executor (workflows/effectDispatch.ts). */
+export const effectToken = (effectId: string) => `effect:${effectId}`;
 
 // ── what stops a lifecycle (T7 §2, round-2 N2) ─────────────────────────────
 
@@ -122,6 +124,10 @@ export function resultStops(kind: EffectKind, planned: boolean, result: EffectRe
       return stopsLifecycle({ kind, planned, state: "unknown", resolution: null });
     case "withheld":
       return stopsLifecycle({ kind, planned, state: "refused", resolution: null });
+    case "waiting":
+      // Q3: its prerequisite is another effect's or an operator's data; the
+      // writer of that data wakes it. The run stops here, nothing is refused.
+      return true;
     case "rejected":
       return stopsLifecycle({
         kind,

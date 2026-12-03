@@ -24,6 +24,7 @@ import { amphoraCreateEffect } from "./providers/amphoraCreate";
 import { correosLabelEffect } from "./providers/correosLabel";
 import { notifyEffect, type NotifyTemplate } from "./providers/notify";
 import { shopifyReturnEffect } from "./providers/shopifyReturn";
+import { wakeWaitingApprovals } from "./dispatch";
 
 /** What the run is started with. Serializable: Workflow stores it. */
 export type LifecycleInput = { submissionId: string; orderId: string; generation: number };
@@ -65,6 +66,11 @@ function providerFor(scope: LifecycleScope, shipmentId: string, effect: PlannedE
     case "amphora_approve":
       return amphoraApproveEffect(scope, shipmentId, effect.commandKey);
     case "notify":
+      // The reminder is claim-guarded (§1d) wherever it runs: the SELF run or
+      // the unplanned-effect executor (F4-2 §1).
+      if (effect.commandKey === "reminder") {
+        return { ...notifyEffect(scope, shipmentId, "reminder"), claimGuard: () => reminderClaimGuard };
+      }
       return notifyEffect(scope, shipmentId, effect.commandKey as NotifyTemplate);
   }
 }
@@ -76,11 +82,16 @@ export async function runPlanned(
   shipmentId: string,
   effect: PlannedEffect
 ): Promise<EffectResult> {
-  return runEffect(specOf(scopeOf(job, input), { shipmentId, kind: effect.kind, commandKey: effect.commandKey }));
+  const result = await runEffect(specOf(scopeOf(job, input), { shipmentId, kind: effect.kind, commandKey: effect.commandKey }));
+  // Q3 wakers: the confirmation stored the parcel's Amphora record; approvals
+  // waiting on it are started now (lib/lifecycle/dispatch.ts). A crash here is
+  // covered by recovery's unplanned phase.
+  if (effect.kind === "amphora_create" && result.status === "confirmed") await wakeWaitingApprovals(job, shipmentId);
+  return result;
 }
 
 /** The engine spec of one effect: its kind's provider, its ref, the run's scope. */
-function specOf(scope: LifecycleScope, ref: EffectRef): EffectSpec<unknown> {
+export function specOf(scope: LifecycleScope, ref: EffectRef): EffectSpec<unknown> {
   const provider = providerFor(scope, ref.shipmentId, ref) as Omit<EffectSpec<unknown>, "ref" | "scope">;
   return { ...provider, ref, scope };
 }
@@ -95,7 +106,10 @@ export async function applyResolutions(job: VerifiedOrderId, input: LifecycleInp
   const scope = scopeOf(job, input);
   let applied = 0;
   for (const ref of await resolutionsToApply(scope, shipmentId)) {
-    if (await applyResolution(specOf(scope, ref))) applied += 1;
+    if (await applyResolution(specOf(scope, ref))) {
+      applied += 1;
+      if (ref.kind === "amphora_create") await wakeWaitingApprovals(job, shipmentId);
+    }
   }
   return applied;
 }
@@ -156,12 +170,7 @@ export async function selfNudge(
     const ref = { shipmentId, kind: "notify" as const, commandKey: "reminder" };
     await ensureEffect(scope, ref);
     // Its outcome is alerted by the engine with the state change (T9.4).
-    await runEffect({
-      ...(notifyEffect(scope, shipmentId, "reminder") as Omit<EffectSpec<unknown>, "ref" | "scope">),
-      claimGuard: () => reminderClaimGuard,
-      ref,
-      scope,
-    });
+    await runEffect(specOf(scope, ref));
     return;
   }
   if (await hasTrackingAttempt(input, shipmentId)) return;

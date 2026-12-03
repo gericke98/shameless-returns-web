@@ -15,7 +15,8 @@ import { HookConflictError, HookNotFoundError } from "workflow/errors";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { returnLifecycle } from "@/workflows/returnLifecycle";
-import { lifecycleToken } from "./lanes";
+import { effectDispatch } from "@/workflows/effectDispatch";
+import { effectToken, lifecycleToken } from "./lanes";
 
 export { lifecycleToken };
 
@@ -108,5 +109,24 @@ export async function wakeLifecycle(
   } catch (error) {
     if (HookNotFoundError.is(error)) return { woken: false, generation };
     throw error;
+  }
+}
+
+/**
+ * F4-2 §1: start (or find) the executor of ONE unplanned effect — after the
+ * commit that inserted it or made it runnable. The effect id is the start
+ * token: a duplicate start while the run lives returns that run
+ * (HookConflictError); once it has ended, a new run only reads the outcome the
+ * row already holds (lib/lifecycle/dispatch.ts). Safe to call any number of times.
+ */
+export async function startEffectDispatch(job: VerifiedOrderId, effectId: string): Promise<{ runId: string }> {
+  try {
+    const run = await start(effectDispatch, [{ effectId, orderId: job as string }], {
+      experimental_hook: { token: effectToken(effectId) },
+    });
+    return { runId: run.runId };
+  } catch (error) {
+    if (!HookConflictError.is(error) || !error.conflictingRunId) throw error;
+    return { runId: error.conflictingRunId };
   }
 }

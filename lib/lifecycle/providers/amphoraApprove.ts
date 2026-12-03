@@ -79,6 +79,31 @@ export function approveClaimGuard(commandKey: string, request: AmphoraApproveReq
   };
 }
 
+/**
+ * F4-2 Q3: an approval may be prepared only once its PARCEL holds the Amphora
+ * record it approves, written by its authority:
+ *   - a lifecycle parcel (its shipments carry an `amphora_create` effect):
+ *     that create is confirmed — by the provider, or by an operator's
+ *     resolution already applied — and the id is stored;
+ *   - a legacy parcel (no create effect anywhere on it): the id stored by the
+ *     cutover backfill (H1 evidence) or an operator's `link`.
+ * Over a `return_shipments` alias `sh` (the claim's, or a reader's).
+ */
+export function approvePrerequisite(sh: SQL): SQL {
+  return sql`(EXISTS (SELECT 1 FROM parcel_registrations pr
+                       WHERE pr.id = ${sh}.registration_id AND pr.order_id = ${sh}.order_id
+                         AND pr.amphora_return_id IS NOT NULL)
+              AND NOT EXISTS (SELECT 1 FROM shipment_effects ce
+                                JOIN return_shipments csh ON csh.id = ce.shipment_id
+                               WHERE csh.registration_id = ${sh}.registration_id
+                                 AND ce.kind = 'amphora_create'
+                                 AND NOT (ce.state = 'confirmed'
+                                          OR (ce.state = 'resolved' AND ce.resolution = 'confirmed'
+                                              AND ce.applied_at IS NOT NULL))))`;
+}
+
+const PREREQUISITE_REASON = "the parcel has no confirmed Amphora record yet (amphora_create, or an operator link)";
+
 export function amphoraApproveEffect(
   scope: LifecycleScope,
   shipmentId: string,
@@ -87,6 +112,19 @@ export function amphoraApproveEffect(
   const { submissionId, orderId } = scope;
   return {
     claimGuard: (request) => approveClaimGuard(commandKey, request),
+    prerequisite: {
+      async ready() {
+        const rows = rowsOf(
+          await readQuery(sql`
+            SELECT 1 FROM return_shipments sh
+             WHERE sh.id = ${shipmentId} AND sh.submission_id = ${submissionId} AND sh.order_id = ${orderId}
+               AND ${approvePrerequisite(sql`sh`)}`)
+        );
+        return rows.length === 1;
+      },
+      holds: approvePrerequisite(sql`sh`),
+      reason: PREREQUISITE_REASON,
+    },
     async prepare() {
       providerConfig("amphora_approve"); // D3: refuses before anything is claimed
       // F4-4a: the Amphora record and the locator are the PARCEL's.

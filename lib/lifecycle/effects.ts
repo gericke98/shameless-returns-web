@@ -55,11 +55,17 @@ export type EffectKind = "shopify_return" | "correos_label" | "amphora_create" |
 export type EffectRef = { shipmentId: string; kind: EffectKind; commandKey: string };
 
 /**
- * Who is running the lifecycle: the submission, its order, the generation (R1),
+ * Who is running the effect: the submission, its order, the generation (R1),
  * and the write capability — minted by the workflow step that runs it (a step
  * is invoked only by Workflow's own queue), never here.
+ *
+ * `generation: null` is the unplanned-effect executor (F4-2 §1, R7:
+ * workflows/effectDispatch.ts): an effect with no plan position (`seq IS
+ * NULL`) is owned by its own row — claim token, `dispatched_at`, state — not
+ * by a submission generation, so it may be claimed by whoever runs it while
+ * the submission may still dispatch, and the claim writes no generation.
  */
-export type LifecycleScope = { submissionId: string; orderId: string; generation: number; job: VerifiedOrderId };
+export type LifecycleScope = { submissionId: string; orderId: string; generation: number | null; job: VerifiedOrderId };
 
 export type EffectState = "undispatched" | "dispatched" | "confirmed" | "rejected" | "unknown" | "resolved" | "refused";
 export const EFFECT_STATES: readonly EffectState[] = [
@@ -136,6 +142,7 @@ export type EffectResult =
   | { status: "confirmed"; externalId: string | null; evidence: unknown }
   | { status: "rejected"; reason: string; state: "rejected" | "resolved" | "refused" }
   | { status: "withheld"; reason: string }
+  | { status: "waiting"; reason: string }
   | { status: "unknown"; effectId: string };
 
 export type EffectSpec<Req> = {
@@ -161,6 +168,16 @@ export type EffectSpec<Req> = {
    * lanes.ts), so the claim's commit is the send boundary.
    */
   claimGuard?: (request: Req) => { holds: SQL; reason: string };
+  /**
+   * F4-2 Q3 (rev 2 R2): what must already be TRUE elsewhere before this
+   * effect may even be prepared — data written by another effect or an
+   * operator (an approval needs its parcel's Amphora record). `ready` is read
+   * BEFORE `prepare`; `holds` is the same condition over the claim's `sh`,
+   * re-checked by the claim under the R3-5 locks. Not ready → `waiting`:
+   * nothing changes, the effect stays `undispatched`, and the writer of the
+   * missing data wakes it (lib/lifecycle/dispatch.ts) — never a refusal.
+   */
+  prerequisite?: { ready: () => Promise<boolean>; holds: SQL; reason: string };
   dispatch: (request: Req, effectId: string) => Promise<DispatchOutcome>;
   /** Only for providers with a correlation key (Amphora: external_id). */
   reconcile?: (row: EffectRow) => Promise<ReconcileOutcome>;
@@ -347,7 +364,7 @@ const owned = (scope: LifecycleScope, effectId: string) => sql`
          e.id = ${effectId} AND e.state = 'undispatched'
          AND sh.id = e.shipment_id AND sh.submission_id = ${scope.submissionId} AND sh.order_id = ${scope.orderId}
          AND s.id = sh.submission_id AND s.order_id = sh.order_id
-         AND s.lifecycle_generation = ${scope.generation}
+         AND ${scope.generation === null ? sql`e.seq IS NULL` : sql`s.lifecycle_generation = ${scope.generation}`}
          AND ${lifecycleMayDispatch(sql`s`)}`;
 
 /**
@@ -376,7 +393,11 @@ export function lifecycleLockPrefix(scope: { submissionId: string; orderId: stri
   ];
 }
 
-type ClaimResult = { kind: "claimed"; token: string } | { kind: "withheld"; reason: string } | { kind: "lost" };
+type ClaimResult =
+  | { kind: "claimed"; token: string }
+  | { kind: "withheld"; reason: string }
+  | { kind: "waiting"; reason: string }
+  | { kind: "lost" };
 
 /**
  * Claim: undispatched → dispatched, for THIS generation only, with the request
@@ -393,6 +414,9 @@ async function claim<Req>(spec: EffectSpec<Req>, effectId: string, request: unkn
   // parcel and attempt it was prepared for — never to whatever is current.
   const guard = spec.claimGuard?.(request as Req);
   const withheld = guard ? `withheld: ${guard.reason}` : null;
+  // Q3: the prerequisite, re-checked under the same locks; a guard refusal is
+  // written only when it holds (an effect that waits is not refused).
+  const ready = spec.prerequisite ? sql`AND (${spec.prerequisite.holds})` : sql``;
   const prefix = lifecycleLockPrefix(scope, spec.ref.shipmentId);
   const results = await writer(scope).transact([
     // Submission, shipment, registration (R3-5). A cancellation takes this
@@ -408,6 +432,7 @@ async function claim<Req>(spec: EffectSpec<Req>, effectId: string, request: unkn
              request = ${JSON.stringify(request ?? null)}::jsonb, dispatched_at = now(), last_error = NULL
         FROM return_shipments sh, return_submissions s
        WHERE ${owned(scope, effectId)}
+         ${ready}
          ${guard ? sql`AND (${guard.holds})` : sql``}
       RETURNING e.claim_token`,
     ...(guard
@@ -417,14 +442,26 @@ async function claim<Req>(spec: EffectSpec<Req>, effectId: string, request: unkn
                SET state = 'refused', last_error = ${withheld}, outcome_at = now()
               FROM return_shipments sh, return_submissions s
              WHERE ${owned(scope, effectId)}
+               ${ready}
                AND NOT (${guard.holds})
             RETURNING e.id`,
+        ]
+      : []),
+    ...(spec.prerequisite
+      ? [
+          sql`
+            SELECT e.id FROM shipment_effects e, return_shipments sh, return_submissions s
+             WHERE ${owned(scope, effectId)}
+               AND NOT (${spec.prerequisite.holds})`,
         ]
       : []),
   ]);
   const claimed = results[prefix.length] ?? [];
   if (claimed.length === 1) return { kind: "claimed", token: String(claimed[0].claim_token) };
   if (guard && (results[prefix.length + 1] ?? []).length === 1) return { kind: "withheld", reason: guard.reason };
+  if (spec.prerequisite && (results[results.length - 1] ?? []).length === 1) {
+    return { kind: "waiting", reason: spec.prerequisite.reason };
+  }
   return { kind: "lost" };
 }
 
@@ -672,7 +709,9 @@ async function finish<Req>(spec: EffectSpec<Req>, row: EffectRow | null, effectI
   if (settled) return settled;
   if (row.state === "dispatched") return reenter(spec, row);
   throw new FatalError(
-    `effect ${row.id}: generation ${spec.scope.generation} no longer owns submission ${spec.scope.submissionId}`
+    spec.scope.generation === null
+      ? `effect ${row.id}: submission ${spec.scope.submissionId} may no longer dispatch`
+      : `effect ${row.id}: generation ${spec.scope.generation} no longer owns submission ${spec.scope.submissionId}`
   );
 }
 
@@ -694,7 +733,11 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
   // without `onConfirmed`. Every answer below goes through `finish`.
   if (row.state !== "undispatched") return finish(spec, row, row.id);
 
-  // undispatched
+  // undispatched. Q3: what must be true first is read before anything is
+  // prepared — a missing prerequisite is a wait, never a refusal.
+  if (spec.prerequisite && !(await spec.prerequisite.ready())) {
+    return { status: "waiting", reason: spec.prerequisite.reason };
+  }
   let request: Req;
   try {
     request = await spec.prepare();
@@ -713,6 +756,7 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
 
   const claimed = await claim(spec, row.id, request);
   if (claimed.kind === "withheld") return { status: "withheld", reason: claimed.reason };
+  if (claimed.kind === "waiting") return { status: "waiting", reason: claimed.reason };
   if (claimed.kind === "lost") return afterLostClaim(spec, row);
   const token = claimed.token;
 

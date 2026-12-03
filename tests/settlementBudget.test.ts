@@ -38,6 +38,20 @@ vi.mock("@/lib/settlement/shopify", async (importOriginal) => {
   };
 });
 
+// The Amphora stock reader (exchange authorization): plenty of everything;
+// each read can spend the clock (F6).
+const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, reason: null as string | null, reads: 0, spend: 0 }));
+vi.mock("@/lib/server/amphoraStock", async () => {
+  const mod = (await import("./support/amphoraStockMock")).amphoraStockModule(stock);
+  return {
+    ...mod,
+    readAvailable: async (...args: Parameters<typeof mod.readAvailable>) => {
+      clock.t += stock.spend;
+      return mod.readAvailable(...args);
+    },
+  };
+});
+
 const ME = "00000000-0000-4000-8000-0000000000aa";
 const budget = (ms: number) => Budget.of(ms, () => clock.t);
 const q = async (sql: string, params: any[] = []) => (await env.pg.query<any>(sql, params)).rows;
@@ -49,6 +63,8 @@ beforeEach(async () => {
   clock.t = 0;
   clock.spendPerCall = 0;
   sent.length = 0;
+  stock.spend = 0;
+  stock.reads = 0;
 });
 
 describe("admission under the Budget", () => {
@@ -111,5 +127,41 @@ describe("operation dispatch under the Budget", () => {
     expect(b.exhausted()).toBe(true);
     if (ids[1]) await expect(runOutcome(sys, ids[1], ME, b)).rejects.toBeInstanceOf(BudgetExhausted);
     expect(sent).toHaveLength(1);
+  });
+});
+
+// Codex whole-branch review (35f2719) finding 6 / fix F6: the exchange's
+// stock authorization runs between the claim and the send on the same
+// budget; the send's timeout must be computed at the send boundary.
+describe("F6 — an exchange send re-asks the budget after its stock authorization", () => {
+  async function exchangeAdmitted() {
+    const s = await seedSubmission(env.pg, {
+      lines: [line(1, { action: "CAMBIO", newVariantId: "gid://shopify/ProductVariant/11", payCents: 0 })],
+    });
+    const plan = planFor(s);
+    const { insertAdmission } = await import("@/lib/settlement/ledger");
+    await insertAdmission(sys, { submissionId: s.id, rows: [1], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
+    const [op] = await q(`SELECT id FROM settlement_operations WHERE kind = 'exchange_order'`);
+    return String(op.id);
+  }
+
+  it("Codex repro: 5 000 ms, the covered stock read spends all of it → nothing sent, the claim goes back undispatched", async () => {
+    const opId = await exchangeAdmitted();
+    stock.spend = 5_000;
+    const { runOutcome } = await import("@/lib/settlement/run");
+    await expect(runOutcome(sys, opId, ME, budget(5_000))).rejects.toBeInstanceOf(BudgetExhausted);
+    expect(stock.reads).toBe(1); // authorization ran (and said covered)
+    expect(sent).toEqual([]);
+    expect(await q(`SELECT state, attempt, owner, dispatched_at FROM settlement_operations WHERE id = $1`, [opId])).toEqual([
+      { state: "pending", attempt: 0, owner: null, dispatched_at: null },
+    ]);
+  });
+
+  it("the stock read spends part of it: the send's timeout is what is left at the send", async () => {
+    const opId = await exchangeAdmitted();
+    stock.spend = 3_000;
+    const { runOutcome } = await import("@/lib/settlement/run");
+    await runOutcome(sys, opId, ME, budget(5_000));
+    expect(sent.map((x) => x.timeoutMs)).toEqual([2_000]);
   });
 });

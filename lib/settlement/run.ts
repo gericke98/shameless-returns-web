@@ -3,7 +3,7 @@
 //
 // NOT "use server". Reached only from settleSubmission (dashboard,
 // auto-approve) and the recovery cron.
-import type { Budget } from "@/lib/budget";
+import { BudgetExhausted, type Budget } from "@/lib/budget";
 import { randomUUID } from "node:crypto";
 import { send } from "./effects";
 import {
@@ -114,12 +114,26 @@ export async function runOutcome(
 ): Promise<RunOutcome> {
   const refused = notConfigured(opId);
   if (refused) return refused;
-  const timeout = budget?.call("an operation dispatch");
+  budget?.call("an operation dispatch");
   const claimed = await claim(cap, opId, me);
   if (!claimed) return { result: "not-claimed" };
   if (claimed.kind === "exchange_order") {
     const authorized = await authorizeExchangeSend(cap, claimed, me, budget);
     if (authorized.result !== "covered") return authorized as RunOutcome;
+  }
+  // F6 (Codex review 35f2719): the work between the claim and here (the
+  // exchange's Shopify/SKU/Amphora stock reads) spends the same budget, so
+  // the send's timeout is computed HERE, at the send boundary, before the
+  // dispatch is recorded. Spent → the claim goes back undispatched (pending,
+  // attempt restored), nothing is sent, and the caller sees BudgetExhausted
+  // as for a refusal before the claim.
+  let timeout: number | undefined;
+  try {
+    timeout = budget?.call("an operation send");
+  } catch (error) {
+    if (!(error instanceof BudgetExhausted)) throw error;
+    await returnClaimForStock(cap, claimed, me, null);
+    throw error;
   }
   return { result: await dispatchAndSend(cap, claimed, me, timeout) };
 }

@@ -44,7 +44,8 @@ vi.mock("react", async (importOriginal) => ({
 import { getRun, resumeHook, start } from "workflow/api";
 import { HookConflictError } from "workflow/errors";
 import { getWorld } from "workflow/runtime";
-import { waitForHook, waitForSleep } from "@workflow/vitest";
+import { waitForSleep } from "@workflow/vitest";
+import { hydrateResourceIO, observabilityRevivers } from "workflow/observability";
 import { returnLifecycle } from "@/workflows/returnLifecycle";
 import { DOMESTIC_APPROVAL_KEY, lifecycleToken, type LaneMethod } from "@/lib/lifecycle/lanes";
 import { advanceGeneration, startEffectDispatch, startLifecycle, wakeLifecycle } from "@/lib/lifecycle/run";
@@ -151,11 +152,29 @@ const approvalConfirmed = (attemptId: string) =>
     { timeout: 15_000 }
   );
 
-const live: string[] = [];
 async function begin(submissionId: string, generation: number) {
   const { runId } = await startLifecycle(job, submissionId, generation);
-  live.push(runId);
   return getRun(runId);
+}
+
+/**
+ * W1: the body is parked on its tracking hook — its LAST Postgres read of the
+ * wait (the third `selfWaitState`: at the start, after the reminder, after the
+ * alert) has completed with nothing verified, so only the hook can end it.
+ * `waitForHook` cannot say this: a start Hook exists from the run's admission
+ * (workflow docs, start.mdx), long before the body reaches its wait. Read from
+ * the run's own event log, hydrated with the SDK's observability helper.
+ */
+async function parkedOnTracking(runId: string) {
+  await vi.waitFor(
+    async () => {
+      const reads = stepEvents(await events(runId), "selfWaitState").filter((e) => e.eventType === "step_completed");
+      expect(reads).toHaveLength(3);
+      const last: any = hydrateResourceIO(reads[2], observabilityRevivers);
+      expect(last.eventData.result).toMatchObject({ verifiedAttemptId: null });
+    },
+    { timeout: 30_000, interval: 50 }
+  );
 }
 
 beforeAll(async () => {
@@ -168,11 +187,26 @@ afterAll(() => {
   vi.unstubAllGlobals();
 });
 beforeEach(async () => {
-  // A run a test left waiting must not act on the next test's rows.
-  for (const runId of live.splice(0)) {
-    const run = getRun(runId);
-    if (!["completed", "failed", "cancelled"].includes(await run.status)) await run.cancel();
-  }
+  // W1: no run a test left behind — a lifecycle run, or an effect executor
+  // started by the test or by a run — may act on the next test's rows. Every
+  // run in the test world is ended before the rows are reset. Cancelling does
+  // not stop a step already queued or executing (workflow docs,
+  // foundations/cancellation.mdx: "Steps that are currently executing will
+  // run to completion"), so an executor — one step, it always ends — is
+  // awaited; a lifecycle run, parked on its sleep or tracking hook, is
+  // cancelled.
+  const world = await getWorld();
+  let cursor: string | null = null;
+  do {
+    const page: any = await world.runs.list({ pagination: { limit: 100, ...(cursor ? { cursor } : {}) } } as any);
+    for (const { runId } of page.data) {
+      const run = getRun(runId);
+      if (["completed", "failed", "cancelled"].includes(await run.status)) continue;
+      if (String(await run.workflowName).endsWith("//effectDispatch")) await run.returnValue.catch(() => undefined);
+      else await run.cancel();
+    }
+    cursor = page.hasMore ? page.cursor : null;
+  } while (cursor);
   taps.length = 0;
   await db.reset();
   providers.reset();
@@ -184,7 +218,6 @@ describe("(a) one run per generation token", () => {
     const { sub, generation } = await lifecycle("SELF");
 
     const first = await startLifecycle(job, sub.id, generation);
-    live.push(first.runId);
     const second = await startLifecycle(job, sub.id, generation);
 
     expect(second).toEqual({ runId: first.runId, recorded: true });
@@ -231,7 +264,6 @@ describe("(b, c) an ended run, the next generation, and a FatalError", () => {
     const row = await submission(sub.id);
     expect(row.lifecycle_generation).toBe(generation + 1);
     expect(row.workflow_run_id).not.toBe(g0.runId);
-    live.push(row.workflow_run_id);
     expect(await getRun(row.workflow_run_id).returnValue).toEqual({ done: true });
 
     // Every provider call happened exactly once across both generations.
@@ -258,7 +290,6 @@ describe("(b, c) an ended run, the next generation, and a FatalError", () => {
     const stale = await start(returnLifecycle, [{ submissionId: sub.id, orderId: ORDER, generation }], {
       experimental_hook: { token: lifecycleToken(sub.id, generation) },
     });
-    live.push(stale.runId);
     await expect(stale.returnValue).rejects.toThrow(new RegExp(`generation ${generation} no longer owns submission ${sub.id}`));
     expect(providers.count("postmark")).toBe(0);
     const attempts = stepEvents(await events(stale.runId), "runPlanned").filter((e) => e.eventType === "step_retrying");
@@ -271,7 +302,6 @@ describe("(b, c) an ended run, the next generation, and a FatalError", () => {
       { submission: sub.id, generation: generation + 1 },
     ]);
     const current = (await submission(sub.id)).workflow_run_id;
-    live.push(current);
     expect(await getRun(current).returnValue).toEqual({ done: true });
     expect(providers.count("postmark", "collection")).toBe(1);
     expect((await effects()).find((e) => e.kind === "notify")).toMatchObject({ state: "confirmed", generation: generation + 1 });
@@ -312,7 +342,6 @@ describe("(d) SELF: the tracking wait", () => {
     taps.push({ match: (text) => text.includes("verified_attempt_id"), run: async () => void (await verify(attempt)) });
 
     const { runId } = await startLifecycle(job, sub.id, generation);
-    live.push(runId);
     await resumeHook(lifecycleToken(sub.id, generation), { attemptId: attempt });
     const run = getRun(runId);
     expect(await run.returnValue).toEqual({ done: true });
@@ -348,7 +377,7 @@ describe("(d) SELF: the tracking wait", () => {
     expect(await alerts()).not.toContain(`self-no-tracking:${sub.id}`);
 
     await run.wakeUp({ correlationIds: [alertSleep] });
-    await waitForHook(run, { token: lifecycleToken(sub.id, generation) });
+    await parkedOnTracking(run.runId);
     await vi.waitFor(async () => expect(await alerts()).toContain(`self-no-tracking:${sub.id}`));
 
     // The producer contract: commit verified, start the executor, then wake (lib/lifecycle/run.ts).
@@ -374,7 +403,6 @@ describe("(d) SELF: the tracking wait", () => {
       { submission: sub.id, generation: generation + 1 },
     ]);
     const g1 = getRun((await submission(sub.id)).workflow_run_id);
-    live.push(g1.runId);
     await waitForSleep(g1);
 
     const waits = ofType(await events(g1.runId), "wait_created");
@@ -390,7 +418,7 @@ describe("(d) SELF: the tracking wait", () => {
     await processingAgo(sub.id, 12 * DAY);
 
     const run = await begin(sub.id, generation);
-    await waitForHook(run, { token: lifecycleToken(sub.id, generation) });
+    await parkedOnTracking(run.runId);
     await vi.waitFor(async () => expect(await alerts()).toContain(`self-no-tracking:${sub.id}`));
     expect(ofType(await events(run.runId), "wait_created")).toEqual([]);
     expect(providers.count("postmark", "reminder")).toBe(1);
@@ -506,7 +534,6 @@ describe("(e) every way the body stops", () => {
       { submission: sub.id, generation: generation + 1 },
     ]);
     const g1 = (await submission(sub.id)).workflow_run_id;
-    live.push(g1);
     expect(await getRun(g1).returnValue).toEqual({ done: true });
 
     expect(providers.count("correos")).toBe(1);
@@ -578,7 +605,6 @@ describe("(T9.5 f, R1-5) a lost Shopify answer, then an operator's confirmation:
       { submission: sub.id, generation: generation + 1 },
     ]);
     const g1 = getRun((await submission(sub.id)).workflow_run_id);
-    live.push(g1.runId);
     if (c.lane === "SELF") await waitForSleep(g1);
     else expect(await g1.returnValue).toEqual({ done: true });
 

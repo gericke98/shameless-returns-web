@@ -7,6 +7,7 @@ import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
 import { settleStaleProposals } from "@/lib/server/checkoutSettlement";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { systemTarget } from "@/lib/server/identity";
+import { startParcelEffects } from "@/lib/lifecycle/dispatch";
 import { describeError } from "@/lib/describeError";
 
 /**
@@ -70,6 +71,13 @@ export async function GET(req: Request) {
     console.error("[amphora-sync] could not list registrations:", describeError(error));
     return NextResponse.json({ error: "registrations unreadable" }, { status: 500 });
   }
+
+  // After every commit: the parcel emails the refreshes recorded go to the
+  // executor (a failed start is recovery's).
+  await startParcelEffects(
+    (orderId) => systemTarget(orderId, "amphora-sync"),
+    outcomes.flatMap((o) => (o.kind === "refreshed" ? [o] : []))
+  );
 
   const count = (kind: RefreshOutcome["kind"]) => outcomes.filter((o) => o.kind === kind).length;
   const unreadable = outcomes.filter((o): o is Extract<RefreshOutcome, { kind: "unreadable" }> => o.kind === "unreadable");

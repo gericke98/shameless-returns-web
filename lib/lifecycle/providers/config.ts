@@ -49,6 +49,11 @@ const NOTIFY_READERS = {
   reminder: () => ({ postmark: postmarkEnv(), app: appEnv() }),
   "tracking-rejected": () => ({ postmark: postmarkEnv(), app: appEnv() }),
   "tracking-confirmed": () => ({ postmark: postmarkEnv() }),
+  // A parcel's milestone and incident emails (F4-3 Q4): Postmark only.
+  "milestone:collection": () => ({ postmark: postmarkEnv() }),
+  "milestone:in_transit": () => ({ postmark: postmarkEnv() }),
+  "milestone:received": () => ({ postmark: postmarkEnv() }),
+  incident: () => ({ postmark: postmarkEnv() }),
 } satisfies { [T in NotifyTemplate]: () => { postmark: unknown } };
 
 /** The kind's configuration, or `ServiceNotConfigured` (nothing is sent). */

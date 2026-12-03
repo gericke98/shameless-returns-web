@@ -148,6 +148,28 @@ ALTER TABLE "shipment_effects" ADD CONSTRAINT "shipment_effects_historical_check
   CHECK ("state" <> 'historical'
          OR ("claim_token" IS NULL AND "dispatched_at" IS NULL AND "generation" IS NULL
              AND "registration_id" IS NOT NULL AND "evidence" IS NOT NULL));
+-- R8: a parcel that leaves `live` (cancelled, or superseded by a reissue)
+-- never sends the emails it had not sent yet: its undispatched effects become
+-- `superseded` in the SAME transaction as the state change — every writer of
+-- that change (cancellation, release-failed, reissue, cutover) holds the
+-- registration's lock already, and the effect rows are the next level of
+-- R3-5. A reissue's new parcel gets its own milestones. Dispatched / unknown
+-- ones are untouched: they may have been sent.
+CREATE OR REPLACE FUNCTION supersede_parcel_effects() RETURNS trigger AS $$
+BEGIN
+  UPDATE shipment_effects
+     SET state = 'superseded', outcome_at = now(),
+         last_error = 'parcel ' || NEW.state
+   WHERE registration_id = NEW.id AND state = 'undispatched';
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS "parcel_registrations_supersede_effects" ON "parcel_registrations";
+CREATE TRIGGER "parcel_registrations_supersede_effects"
+  AFTER UPDATE OF "state" ON "parcel_registrations"
+  FOR EACH ROW WHEN (OLD."state" = 'live' AND NEW."state" <> 'live')
+  EXECUTE FUNCTION supersede_parcel_effects();
+
 CREATE INDEX IF NOT EXISTS "shipment_effects_unplanned_idx"
   ON "shipment_effects" ("created_at") WHERE "seq" IS NULL AND "state" IN ('undispatched', 'dispatched');
 

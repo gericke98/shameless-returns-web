@@ -158,7 +158,7 @@ describe("the executor", () => {
 
   it("refuses an effect of another order", async () => {
     const { approveId } = await selfWithVerifiedAttempt();
-    await expect(dispatchEffect(systemTarget("999", "test"), { effectId: approveId, orderId: "999" })).rejects.toThrow(/not a shipment effect/);
+    await expect(dispatchEffect(systemTarget("999", "test"), { effectId: approveId, orderId: "999" })).rejects.toThrow(/not an effect of order 999/);
   });
 
   it("wakers start every waiting approval of the parcel", async () => {

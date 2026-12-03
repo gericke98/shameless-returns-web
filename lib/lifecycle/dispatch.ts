@@ -18,7 +18,14 @@ import { sql } from "drizzle-orm";
 import { FatalError } from "workflow";
 import { readQuery } from "@/db/drizzle";
 import type { VerifiedOrderId } from "@/lib/server/identity";
-import { applyResolution, runEffect, type EffectKind, type EffectResult, type LifecycleScope } from "./effects";
+import {
+  applyResolution,
+  runEffect,
+  type EffectKind,
+  type EffectResult,
+  type LifecycleScope,
+  type RegistrationScope,
+} from "./effects";
 import { startEffectDispatch } from "./run";
 import { specOf } from "./steps";
 import { attemptNotifyKey } from "./providers/notify";
@@ -39,15 +46,25 @@ const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
  * undispatched one.
  */
 export async function dispatchEffect(job: VerifiedOrderId, input: DispatchInput): Promise<DispatchResult> {
+  // The effect's owner: a submission's shipment, or (F4-3 R8) a parcel of the order.
   const [row] = rowsOf(
     await readQuery(sql`
-      SELECT e.kind, e.command_key, e.shipment_id, e.seq, sh.submission_id
+      SELECT e.kind, e.command_key, e.shipment_id, e.registration_id, e.seq, sh.submission_id
         FROM shipment_effects e
-        JOIN return_shipments sh ON sh.id = e.shipment_id
-       WHERE e.id = ${input.effectId} AND sh.order_id = ${input.orderId}`)
+        LEFT JOIN return_shipments sh ON sh.id = e.shipment_id
+       WHERE e.id = ${input.effectId}
+         AND ((e.shipment_id IS NOT NULL AND sh.order_id = ${input.orderId})
+              OR (e.registration_id IS NOT NULL AND e.order_id = ${input.orderId}))`)
   );
-  if (!row) throw new FatalError(`effect ${input.effectId} is not a shipment effect of order ${input.orderId}`);
+  if (!row) throw new FatalError(`effect ${input.effectId} is not an effect of order ${input.orderId}`);
   if (row.seq !== null) return { status: "planned" };
+  if (row.registration_id) {
+    // A parcel's email: no submission, no consequence, no follow-ups.
+    const scope: RegistrationScope = { submissionId: null, orderId: input.orderId, generation: null, job };
+    const spec = specOf(scope, { registrationId: String(row.registration_id), kind: "notify", commandKey: String(row.command_key) });
+    if (await applyResolution(spec)) return { status: "applied" };
+    return runEffect(spec);
+  }
   const scope: LifecycleScope = {
     submissionId: String(row.submission_id),
     orderId: input.orderId,
@@ -68,6 +85,33 @@ export async function dispatchEffect(job: VerifiedOrderId, input: DispatchInput)
     await startFollowUps(job, row.kind as EffectKind, String(row.shipment_id), String(row.command_key));
   }
   return result;
+}
+
+/**
+ * Start the executor for the parcel emails a refresh (or Correos
+ * tracking-sync) just inserted — AFTER the commit that inserted them. A start
+ * that fails, or a crash before it, is recovery's (the unplanned phase, past
+ * its 2-minute grace). `mint` is the caller's credential for each order: the
+ * route's (F1 boundary), never minted here.
+ */
+export async function startParcelEffects(
+  mint: (orderId: string) => VerifiedOrderId,
+  inserted: ReadonlyArray<{ orderId: string; effects: readonly string[] }>
+): Promise<{ started: number; failed: number }> {
+  let started = 0;
+  let failed = 0;
+  for (const { orderId, effects } of inserted) {
+    for (const effectId of effects) {
+      try {
+        await startEffectDispatch(mint(orderId), effectId);
+        started += 1;
+      } catch (error) {
+        failed += 1;
+        console.error(`[dispatch] could not start parcel effect ${effectId} (order ${orderId}); recovery will:`, error);
+      }
+    }
+  }
+  return { started, failed };
 }
 
 /**

@@ -270,6 +270,7 @@ export async function recoverLifecycles(
   return report;
 }
 
+/** `owner`: the submission id, or `parcel:<registration id>` for a parcel's email (R8). */
 type UnplannedEffect = { effectId: string; orderId: string; submissionId: string; kind: EffectKind; commandKey: string };
 
 /**
@@ -277,26 +278,32 @@ type UnplannedEffect = { effectId: string; orderId: string; submissionId: string
  * no `processing_at` and no generation requirement — the effect row is the
  * owner:
  *   - `undispatched`, past the 2-minute grace its producer has to start it,
- *     its submission may still dispatch, and not waiting on a prerequisite
- *     (Q3: an approval whose parcel has no confirmed Amphora record is woken
- *     by the writer of that record, not polled);
+ *     and its owner may still send it: a shipment's submission may still
+ *     dispatch and it is not waiting on a prerequisite (Q3: an approval whose
+ *     parcel has no confirmed Amphora record is woken by the writer of that
+ *     record, not polled); a parcel's email (R8) while the parcel is `live`;
  *   - `dispatched` past the send fence: the executor re-enters it — never a
  *     re-send — and records `unknown` with its alert;
  *   - an operator's confirmation not applied yet: the executor applies it.
- * Oldest first.
+ * Oldest first. `submissionId` reports the owner: the submission, or
+ * `parcel:<registration id>`.
  */
 export async function unplannedEffectsToRecover(limit: number): Promise<UnplannedEffect[]> {
   return rowsOf(
     await readQuery(sql`
-      SELECT e.id, sh.order_id, sh.submission_id, e.kind, e.command_key
+      SELECT e.id, COALESCE(sh.order_id, e.order_id) AS order_id,
+             COALESCE(sh.submission_id::text, 'parcel:' || e.registration_id::text) AS owner, e.kind, e.command_key
         FROM shipment_effects e
-        JOIN return_shipments sh ON sh.id = e.shipment_id
-        JOIN return_submissions s ON s.id = sh.submission_id AND s.order_id = sh.order_id
+        LEFT JOIN return_shipments sh ON sh.id = e.shipment_id
+        LEFT JOIN return_submissions s ON s.id = sh.submission_id AND s.order_id = sh.order_id
+        LEFT JOIN parcel_registrations r ON r.id = e.registration_id AND r.order_id = e.order_id
        WHERE e.seq IS NULL
+         AND (s.id IS NOT NULL OR r.id IS NOT NULL)
          AND (
            (e.state = 'undispatched' AND e.created_at < now() - ${GRACE}::interval
-             AND ${lifecycleMayDispatch(sql`s`)}
-             AND (e.kind <> 'amphora_approve' OR ${approvePrerequisite(sql`sh`)}))
+             AND (CASE WHEN e.registration_id IS NOT NULL THEN r.state = 'live'
+                       ELSE ${lifecycleMayDispatch(sql`s`)}
+                            AND (e.kind <> 'amphora_approve' OR ${approvePrerequisite(sql`sh`)}) END))
            OR (e.state = 'dispatched' AND e.dispatched_at < now() - make_interval(secs => ${SEND_FENCE_SECONDS}))
            OR (e.state = 'resolved' AND e.resolution = 'confirmed' AND e.applied_at IS NULL)
          )
@@ -305,7 +312,7 @@ export async function unplannedEffectsToRecover(limit: number): Promise<Unplanne
   ).map((r) => ({
     effectId: String(r.id),
     orderId: String(r.order_id),
-    submissionId: String(r.submission_id),
+    submissionId: String(r.owner),
     kind: r.kind as EffectKind,
     commandKey: String(r.command_key),
   }));

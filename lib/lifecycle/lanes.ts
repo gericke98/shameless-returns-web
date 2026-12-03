@@ -120,6 +120,9 @@ export function resultStops(kind: EffectKind, planned: boolean, result: EffectRe
   switch (result.status) {
     case "confirmed":
       return false;
+    case "superseded":
+      // §8 / R8: terminal and non-blocking — never to be sent, never a stop.
+      return false;
     case "unknown":
       return stopsLifecycle({ kind, planned, state: "unknown", resolution: null });
     case "withheld":

@@ -50,7 +50,7 @@ vi.mock("@/lib/server/opsAlert", () => ({
 }));
 
 const sweep = async (now = new Date()) =>
-  (await import("@/lib/server/receiptShortfallSweep")).sweepReceiptShortfalls(sys, now);
+  (await import("@/lib/server/receiptShortfallSweep")).sweepReceiptShortfalls(sys, (o: string) => o as any, now);
 const dispatch = async () => (await import("@/lib/server/opsAlertOutbox")).dispatchOpsAlerts();
 const expireLeases = () => env.pg.exec(`UPDATE ops_alerts SET last_attempt_at = now() - interval '1 hour'`);
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;

@@ -21,7 +21,7 @@ export async function GET(req: Request) {
   }
 
   try {
-    return NextResponse.json(await sweepReceiptShortfalls(systemTarget("receipt-shortfalls")));
+    return NextResponse.json(await sweepReceiptShortfalls(systemTarget("receipt-shortfalls"), (orderId) => systemTarget(orderId, "receipt-shortfalls")));
   } catch (error: any) {
     // An upstream read failed (Amphora, Shopify, the database): nothing was
     // decided, nothing opened or resolved. The next run starts over.

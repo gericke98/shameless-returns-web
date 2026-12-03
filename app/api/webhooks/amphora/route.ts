@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { Budget } from "@/lib/budget";
 import { describeError } from "@/lib/describeError";
 import { refreshRegistration } from "@/lib/parcels/refresh";
+import { startParcelEffects } from "@/lib/lifecycle/dispatch";
 import { getAmphoraReturnsByIds } from "@/lib/server/amphora";
 import { registrationOfAmphoraReturn } from "@/lib/server/amphoraReturnOf";
 import { verifiedByAmphoraSecret } from "@/lib/server/identity";
@@ -139,6 +140,8 @@ export async function POST(req: Request) {
   const outcome = await refreshRegistration(job, parcel.registrationId, Budget.of(WEBHOOK_BUDGET_MS));
   switch (outcome.kind) {
     case "refreshed":
+      // After the commit: the parcel emails it recorded go to the executor.
+      await startParcelEffects(() => job, [outcome]);
       return NextResponse.json({ message: "ok" });
     case "not-refreshable":
       return NextResponse.json({ message: "ignored", why: outcome.why });

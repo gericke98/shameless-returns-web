@@ -39,15 +39,39 @@ import { notifyConfig } from "./config";
  * `<template>:<attempt id>` (F4-2 §3, A2) — the attempt id is explicit data in
  * the key, the effect's identity, never matched from content.
  */
-export type NotifyTemplate = "label" | "collection" | "instructions" | "reminder" | "tracking-rejected" | "tracking-confirmed";
+export type NotifyTemplate =
+  | "label"
+  | "collection"
+  | "instructions"
+  | "reminder"
+  | "tracking-rejected"
+  | "tracking-confirmed"
+  | ParcelTemplate;
+/**
+ * A PARCEL's emails (F4-3 R8 / Q4), owned by its registration: one template
+ * per journey milestone key (`milestone:<m>`) and one for every incident key
+ * (`incident:<fact_version>`) — lib/lifecycle/providers/parcelNotify.ts.
+ */
+export type ParcelTemplate = "milestone:collection" | "milestone:in_transit" | "milestone:received" | "incident";
+export const PARCEL_TEMPLATES: readonly ParcelTemplate[] = [
+  "milestone:collection",
+  "milestone:in_transit",
+  "milestone:received",
+  "incident",
+];
 type AttemptTemplate = "tracking-rejected" | "tracking-confirmed";
 const ATTEMPT_TEMPLATES: readonly AttemptTemplate[] = ["tracking-rejected", "tracking-confirmed"];
 const LANE_TEMPLATES: readonly NotifyTemplate[] = ["label", "collection", "instructions", "reminder"];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const INCIDENT_KEY = /^incident:(0|[1-9][0-9]*)$/;
 
 /** A notify command key, read as the effect's identity: its template and, for an attempt email, the attempt. */
 export function notifyKey(commandKey: string): { template: NotifyTemplate; attemptId: string | null } {
   if ((LANE_TEMPLATES as readonly string[]).includes(commandKey)) return { template: commandKey as NotifyTemplate, attemptId: null };
+  if ((PARCEL_TEMPLATES as readonly string[]).includes(commandKey) && commandKey !== "incident") {
+    return { template: commandKey as ParcelTemplate, attemptId: null };
+  }
+  if (INCIDENT_KEY.test(commandKey)) return { template: "incident", attemptId: null };
   const sep = commandKey.indexOf(":");
   const template = commandKey.slice(0, sep) as AttemptTemplate;
   const attemptId = commandKey.slice(sep + 1);
@@ -173,8 +197,11 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, commandK
           template === "tracking-rejected"
             ? { template, name: order.shippingName, orderId: order.id, portalUrl: notifyConfig(template).app.publicUrl, number: String(attempt.locator) }
             : { template, name: order.shippingName, number: String(attempt.locator), carrier: String(attempt.carrier) };
-      } else {
+      } else if (template === "instructions" || template === "reminder") {
         vars = { template, name: order.shippingName, orderId: order.id, portalUrl: notifyConfig(template).app.publicUrl };
+      } else {
+        // A parcel's email is its registration's (parcelNotify.ts), never a shipment's.
+        throw new FatalError(`${commandKey} is a parcel's email, not shipment ${shipmentId}'s`);
       }
 
       const subject = render({ locale, vars }).Subject;

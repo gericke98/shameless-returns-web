@@ -15,6 +15,14 @@ const world = vi.hoisted(() => ({
   listThrows: false,
   sweepThrows: false,
 }));
+// The executor is the lifecycle's (tests/effectDispatch.test.ts); here only who is started.
+const parcelEffectsStarted = vi.hoisted(() => [] as string[]);
+vi.mock("@/lib/lifecycle/dispatch", () => ({
+  startParcelEffects: async (_mint: unknown, inserted: Array<{ effects: string[] }>) => {
+    for (const i of inserted) parcelEffectsStarted.push(...i.effects);
+    return { started: 0, failed: 0 };
+  },
+}));
 vi.mock("@/lib/parcels/refresh", () => ({
   registrationsToRefresh: async (limit: number) => {
     if (world.listThrows) throw new Error("db down");

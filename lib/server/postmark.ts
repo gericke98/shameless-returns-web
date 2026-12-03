@@ -28,7 +28,7 @@ export type PostmarkMessage = {
   from?: string;
   textBody?: string;
   attachments?: PostmarkAttachment[];
-  metadata: { submission_id: string; effect_id: string };
+  metadata: { submission_id: string; effect_id: string } | { registration_id: string; effect_id: string };
   tag?: string;
 };
 

@@ -22,6 +22,8 @@ const MODULE = join("lib", "submissionStates.ts");
 // submission state also has; attempt-state comparisons live in their own one
 // place, which this guard cannot tell apart by text.
 const ATTEMPT_MODULE = join("lib", "trackingAttemptStates.ts");
+// F4-3 R8: effects gained `superseded` too (drizzle/0020); same reason.
+const EFFECT_MODULE = join("lib", "lifecycle", "effectStates.ts");
 
 function walk(dir: string): string[] {
   let entries: string[] = [];
@@ -81,7 +83,7 @@ export function rawStateComparisons(text: string): string[] {
 
 describe("submission states guard", () => {
   it("no raw submission-state comparison outside lib/submissionStates.ts", () => {
-    const files = ROOTS.flatMap(walk).filter((path) => path !== MODULE && path !== ATTEMPT_MODULE);
+    const files = ROOTS.flatMap(walk).filter((path) => path !== MODULE && path !== ATTEMPT_MODULE && path !== EFFECT_MODULE);
     expect(files.length).toBeGreaterThan(100);
     const offenders = files.flatMap((path) =>
       rawStateComparisons(readFileSync(path, "utf8")).map((hit) => `${path}:${hit}`)

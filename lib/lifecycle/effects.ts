@@ -47,12 +47,23 @@ import { lifecycleMayDispatch, mayBeConfirmed } from "@/lib/submissionStates";
 import type { VerifiedOrderId, WriteCapability } from "@/lib/server/identity";
 import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
 import { ServiceNotConfigured } from "@/lib/server/serviceEnv";
+import { neverSendsAgain } from "./effectStates";
+import { registrationLocks, registrationMembers, withFrozenMembers, MEMBERSHIP_CHANGED } from "@/lib/parcels/locks";
 import { REFUSAL_CONTINUES } from "./lanes";
 
 export type EffectKind = "shopify_return" | "correos_label" | "amphora_create" | "amphora_approve" | "notify";
 
-/** An effect is named by its shipment, kind and command key — never by content. */
-export type EffectRef = { shipmentId: string; kind: EffectKind; commandKey: string };
+/** An effect is named by its owner, kind and command key — never by content. */
+export type ShipmentEffectRef = { shipmentId: string; kind: EffectKind; commandKey: string };
+/**
+ * F4-3 R8 / Q4: an effect owned by a PARCEL (registration), not by one
+ * submission's shipment — a milestone or incident email, one per parcel
+ * (UNIQUE (registration_id, command_key)). Only `notify`, never planned
+ * (drizzle/0020 one-owner CHECK).
+ */
+export type RegistrationEffectRef = { registrationId: string; kind: "notify"; commandKey: string };
+export type EffectRef = ShipmentEffectRef | RegistrationEffectRef;
+export const isRegistrationRef = (ref: EffectRef): ref is RegistrationEffectRef => "registrationId" in ref;
 
 /**
  * Who is running the effect: the submission, its order, the generation (R1),
@@ -67,7 +78,31 @@ export type EffectRef = { shipmentId: string; kind: EffectKind; commandKey: stri
  */
 export type LifecycleScope = { submissionId: string; orderId: string; generation: number | null; job: VerifiedOrderId };
 
-export type EffectState = "undispatched" | "dispatched" | "confirmed" | "rejected" | "unknown" | "resolved" | "refused";
+/**
+ * Who runs a REGISTRATION-owned effect: its order and the executor's
+ * credential. No submission (the parcel owns it, whoever its members are) and
+ * no generation (it is unplanned: the row is its own owner, R7). It has no
+ * consequence for any submission.
+ */
+export type RegistrationScope = { submissionId: null; orderId: string; generation: null; job: VerifiedOrderId };
+export type EffectScope = LifecycleScope | RegistrationScope;
+
+/**
+ * `historical` (R8): a send made before the lifecycle, converted at cutover —
+ * never claimed, never dispatched, counts for suppression. `superseded`
+ * (R8, §8): never to be sent — its parcel left `live`, or (T8) its approval's
+ * attempt was overridden. Both terminal; no engine writer matches them.
+ */
+export type EffectState =
+  | "undispatched"
+  | "dispatched"
+  | "confirmed"
+  | "rejected"
+  | "unknown"
+  | "resolved"
+  | "refused"
+  | "historical"
+  | "superseded";
 export const EFFECT_STATES: readonly EffectState[] = [
   "undispatched",
   "dispatched",
@@ -76,6 +111,8 @@ export const EFFECT_STATES: readonly EffectState[] = [
   "unknown",
   "resolved",
   "refused",
+  "historical",
+  "superseded",
 ];
 
 /**
@@ -88,7 +125,9 @@ export const SEND_FENCE_SECONDS = 30 * 60;
 
 export type EffectRow = {
   id: string;
-  shipment_id: string;
+  /** The owner: exactly one of the two (drizzle/0020 one-owner CHECK). */
+  shipment_id: string | null;
+  registration_id: string | null;
   kind: EffectKind;
   command_key: string;
   state: EffectState;
@@ -143,11 +182,13 @@ export type EffectResult =
   | { status: "rejected"; reason: string; state: "rejected" | "resolved" | "refused" }
   | { status: "withheld"; reason: string }
   | { status: "waiting"; reason: string }
+  | { status: "superseded" }
   | { status: "unknown"; effectId: string };
 
 export type EffectSpec<Req> = {
   ref: EffectRef;
-  scope: LifecycleScope;
+  /** A shipment ref runs under a LifecycleScope, a registration ref under a RegistrationScope. */
+  scope: EffectScope;
   /**
    * Build the frozen request. Reads configuration first: a
    * `ServiceNotConfigured` here (a preview without that provider, D3) leaves the
@@ -161,7 +202,8 @@ export type EffectSpec<Req> = {
   prepare: () => Promise<Req>;
   /**
    * T7 §1d: a condition the claim itself must satisfy, evaluated AFTER the
-   * effect's shipment row is locked (`sh` is that row), in the claim's fresh
+   * effect's owner is locked (`sh` is the shipment row; for a registration-
+   * owned effect `r` is the registration row), in the claim's fresh
    * READ COMMITTED snapshot. False → the effect is `refused` ("withheld:
    * <reason>", no alert) and the run gets `withheld`. A writer that could make
    * it false takes the same shipment lock first (the producer contract in
@@ -201,7 +243,7 @@ export type EffectSpec<Req> = {
 };
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
-const writer = (scope: LifecycleScope) => writeDb(scope.job);
+const writer = (scope: EffectScope) => writeDb(scope.job);
 
 type Alert = { dedupeKey: string; subject: string; body: string };
 
@@ -252,7 +294,7 @@ export async function terminalWrite(
 }
 
 /** A state change and the alert that reports it, with no consequence (`terminalWrite`). True if it happened. */
-async function changeWithAlert(scope: LifecycleScope, locks: SQL[], change: SQL, alert: Alert): Promise<boolean> {
+async function changeWithAlert(scope: EffectScope, locks: SQL[], change: SQL, alert: Alert): Promise<boolean> {
   return (await terminalWrite(scope.job, locks, change, alert)).changed;
 }
 
@@ -334,7 +376,7 @@ export async function refusalConsequence(
 }
 
 /** Insert the effect if it does not exist (SELF approvals are per tracking attempt). */
-export async function ensureEffect(scope: LifecycleScope, ref: EffectRef): Promise<void> {
+export async function ensureEffect(scope: LifecycleScope, ref: ShipmentEffectRef): Promise<void> {
   await writer(scope).execute(sql`
     INSERT INTO shipment_effects (shipment_id, kind, command_key)
     SELECT ${ref.shipmentId}, ${ref.kind}, ${ref.commandKey}
@@ -344,28 +386,141 @@ export async function ensureEffect(scope: LifecycleScope, ref: EffectRef): Promi
     ON CONFLICT (shipment_id, kind, command_key) DO NOTHING`);
 }
 
-/** The effect row, scoped to the lifecycle's own shipment. Null if absent. */
-export async function loadEffect(scope: LifecycleScope, ref: EffectRef): Promise<EffectRow | null> {
+/** The effect row, scoped to its owner — the lifecycle's own shipment, or the parcel of the order. Null if absent. */
+export async function loadEffect(scope: EffectScope, ref: EffectRef): Promise<EffectRow | null> {
   const rows = rowsOf(
-    await readQuery(sql`
+    await readQuery(
+      isRegistrationRef(ref)
+        ? sql`
+      SELECT e.* FROM shipment_effects e
+       WHERE e.registration_id = ${ref.registrationId} AND e.order_id = ${scope.orderId}
+         AND e.kind = ${ref.kind} AND e.command_key = ${ref.commandKey}`
+        : sql`
       SELECT e.* FROM shipment_effects e
         JOIN return_shipments sh ON sh.id = e.shipment_id
        WHERE e.shipment_id = ${ref.shipmentId} AND e.kind = ${ref.kind} AND e.command_key = ${ref.commandKey}
-         AND sh.submission_id = ${scope.submissionId} AND sh.order_id = ${scope.orderId}`)
+         AND sh.submission_id = ${scope.submissionId} AND sh.order_id = ${scope.orderId}`
+    )
   );
   return (rows[0] as EffectRow | undefined) ?? null;
 }
 
 /**
- * `e` is still undispatched and THIS generation owns its submission (R1): the
- * condition every claim — and every refusal — is written under.
+ * Who owns an effect, for every writer of it: a submission's shipment (the
+ * lifecycle, R1) or a parcel (F4-3 R8 / Q4).
  */
-const owned = (scope: LifecycleScope, effectId: string) => sql`
+type Owner =
+  | { kind: "shipment"; scope: LifecycleScope; shipmentId: string }
+  | { kind: "registration"; scope: RegistrationScope; registrationId: string };
+
+function ownerOf(spec: Pick<EffectSpec<unknown>, "ref" | "scope">): Owner {
+  if (isRegistrationRef(spec.ref)) {
+    if (spec.scope.submissionId !== null) throw new Error(`registration effect ${spec.ref.commandKey} run under a submission scope`);
+    return { kind: "registration", scope: spec.scope as RegistrationScope, registrationId: spec.ref.registrationId };
+  }
+  if (spec.scope.submissionId === null) throw new Error(`shipment effect ${spec.ref.kind} run without a submission`);
+  return { kind: "shipment", scope: spec.scope as LifecycleScope, shipmentId: spec.ref.shipmentId };
+}
+
+/** The owner's lines in an alert. */
+const ownerLines = (owner: Owner): string[] =>
+  owner.kind === "shipment" ? [`Submission:  ${owner.scope.submissionId}`] : [`Parcel:      ${owner.registrationId} (registration)`];
+const ownerName = (owner: Owner) =>
+  owner.kind === "shipment" ? `submission ${owner.scope.submissionId}` : `parcel ${owner.registrationId}`;
+
+/**
+ * R3-5 for every writer of ONE effect, taken FIRST, then the effect row:
+ *  - a shipment's effect: its submission → shipment → registration
+ *    (`lifecycleLockPrefix`);
+ *  - a registration's effect (Q4): its member submissions, FROZEN once
+ *    (`withFrozenMembers`), → their shipments → the registration — the
+ *    observer's prefix (lib/parcels/locks.ts). A member that joined after
+ *    the freeze refuses (`membership-changed`); nothing is retried here — the
+ *    effect stays as it was and the next invocation re-plans (rule 1).
+ */
+/** Whose locks an effect write takes: identity only, no credential (the write's caller holds that). */
+type LockOwner =
+  | { kind: "shipment"; scope: { submissionId: string; orderId: string }; shipmentId: string }
+  | { kind: "registration"; registrationId: string };
+
+async function withOwnerLocks<T>(owner: LockOwner, effectId: string, body: (locks: SQL[]) => Promise<T>): Promise<
+  { ok: true; value: T } | { ok: false; refused: typeof MEMBERSHIP_CHANGED }
+> {
+  const effectLock = sql`SELECT id FROM shipment_effects WHERE id = ${effectId} FOR UPDATE`;
+  if (owner.kind === "shipment") {
+    return { ok: true, value: await body([...lifecycleLockPrefix(owner.scope, owner.shipmentId), effectLock]) };
+  }
+  return withFrozenMembers(
+    () => registrationMembers(owner.registrationId),
+    (members) => body([...registrationLocks(owner.registrationId, members), effectLock])
+  );
+}
+
+/**
+ * An operator's decision on ONE effect (resolveEffect.ts) under its owner's
+ * R3-5 prefix, then the effect — the same locks a claim takes. A parcel's
+ * member set is frozen; a member that joined refuses (`membership-changed`).
+ */
+export function withEffectOwnerLocks<T>(
+  owner: { submissionId: string; orderId: string; shipmentId: string } | { registrationId: string },
+  effectId: string,
+  body: (locks: SQL[]) => Promise<T>
+) {
+  return withOwnerLocks(
+    "registrationId" in owner
+      ? { kind: "registration", registrationId: owner.registrationId }
+      : { kind: "shipment", scope: { submissionId: owner.submissionId, orderId: owner.orderId }, shipmentId: owner.shipmentId },
+    effectId,
+    body
+  );
+}
+
+/**
+ * The claimant's OWN outcome write (confirmed / rejected / unknown / release)
+ * of a registration's effect: the registration, then the effect — an ordered
+ * suffix of R3-5 (it never takes an earlier level after a later one), with no
+ * member set to go stale: what a sent email's outcome records must never be
+ * lost to a parcel gaining a member. A shipment's effect takes its full prefix.
+ */
+function outcomeLocks(owner: Owner, effectId: string): SQL[] {
+  const effectLock = sql`SELECT id FROM shipment_effects WHERE id = ${effectId} FOR UPDATE`;
+  if (owner.kind === "shipment") return [...lifecycleLockPrefix(owner.scope, owner.shipmentId), effectLock];
+  return [
+    sql`SELECT r.id FROM parcel_registrations r
+         WHERE r.id = ${owner.registrationId} AND r.order_id = ${owner.scope.orderId} FOR UPDATE`,
+    effectLock,
+  ];
+}
+
+/**
+ * `e` is still undispatched and its owner may send it: the condition every
+ * claim — and every refusal — is written under, with the FROM it needs.
+ *  - a shipment's: THIS generation owns its submission (R1), which may still
+ *    dispatch;
+ *  - a registration's: unplanned, of THIS parcel of THIS order, and the parcel
+ *    is `live` (a cancelled or reissued parcel's emails are superseded).
+ */
+function ownedBy(owner: Owner, effectId: string): { from: SQL; where: SQL } {
+  if (owner.kind === "registration") {
+    return {
+      from: sql`parcel_registrations r`,
+      where: sql`
+         e.id = ${effectId} AND e.state = 'undispatched' AND e.seq IS NULL
+         AND e.registration_id = ${owner.registrationId} AND e.order_id = ${owner.scope.orderId}
+         AND r.id = e.registration_id AND r.order_id = e.order_id AND r.state = 'live'`,
+    };
+  }
+  const scope = owner.scope;
+  return {
+    from: sql`return_shipments sh, return_submissions s`,
+    where: sql`
          e.id = ${effectId} AND e.state = 'undispatched'
          AND sh.id = e.shipment_id AND sh.submission_id = ${scope.submissionId} AND sh.order_id = ${scope.orderId}
          AND s.id = sh.submission_id AND s.order_id = sh.order_id
          AND ${scope.generation === null ? sql`e.seq IS NULL` : sql`s.lifecycle_generation = ${scope.generation}`}
-         AND ${lifecycleMayDispatch(sql`s`)}`;
+         AND ${lifecycleMayDispatch(sql`s`)}`,
+  };
+}
 
 /**
  * F4-4a R3-5: the one lock order, everywhere —
@@ -409,6 +564,7 @@ type ClaimResult =
  */
 async function claim<Req>(spec: EffectSpec<Req>, effectId: string, request: unknown): Promise<ClaimResult> {
   const { scope } = spec;
+  const owner = ownerOf(spec);
   const token = crypto.randomUUID();
   // Codex F9: the guard binds to the FROZEN request this claim writes — the
   // parcel and attempt it was prepared for — never to whatever is current.
@@ -417,48 +573,55 @@ async function claim<Req>(spec: EffectSpec<Req>, effectId: string, request: unkn
   // Q3: the prerequisite, re-checked under the same locks; a guard refusal is
   // written only when it holds (an effect that waits is not refused).
   const ready = spec.prerequisite ? sql`AND (${spec.prerequisite.holds})` : sql``;
-  const prefix = lifecycleLockPrefix(scope, spec.ref.shipmentId);
-  const results = await writer(scope).transact([
-    // Submission, shipment, registration (R3-5). A cancellation takes this
-    // same prefix before its hold (submissionScope.ts claimForCancellation),
-    // so the two serialise: the guard below sees a hold committed before it,
-    // and a hold taken after waits for this claim and then reads it
-    // dispatched (gap a). An observer of the parcel locks it after the same
-    // shipments, so a guard reading the registration reads it settled.
-    ...prefix,
-    sql`
-      UPDATE shipment_effects e
-         SET state = 'dispatched', claim_token = ${token}, generation = ${scope.generation},
-             request = ${JSON.stringify(request ?? null)}::jsonb, dispatched_at = now(), last_error = NULL
-        FROM return_shipments sh, return_submissions s
-       WHERE ${owned(scope, effectId)}
-         ${ready}
-         ${guard ? sql`AND (${guard.holds})` : sql``}
-      RETURNING e.claim_token`,
-    ...(guard
-      ? [
-          sql`
-            UPDATE shipment_effects e
-               SET state = 'refused', last_error = ${withheld}, outcome_at = now()
-              FROM return_shipments sh, return_submissions s
-             WHERE ${owned(scope, effectId)}
-               ${ready}
-               AND NOT (${guard.holds})
-            RETURNING e.id`,
-        ]
-      : []),
-    ...(spec.prerequisite
-      ? [
-          sql`
-            SELECT e.id FROM shipment_effects e, return_shipments sh, return_submissions s
-             WHERE ${owned(scope, effectId)}
-               AND NOT (${spec.prerequisite.holds})`,
-        ]
-      : []),
-  ]);
-  const claimed = results[prefix.length] ?? [];
+  const { from, where } = ownedBy(owner, effectId);
+  const locked = await withOwnerLocks(owner, effectId, async (locks) => {
+    const results = await writer(scope).transact([
+      // The owner's prefix (R3-5). A cancellation takes this same prefix
+      // before its hold (submissionScope.ts claimForCancellation), so the two
+      // serialise: the guard below sees a hold committed before it, and a hold
+      // taken after waits for this claim and then reads it dispatched (gap a).
+      // An observer of the parcel locks it after the same shipments, so a
+      // guard reading the registration reads it settled.
+      ...locks,
+      sql`
+        UPDATE shipment_effects e
+           SET state = 'dispatched', claim_token = ${token}, generation = ${scope.generation},
+               request = ${JSON.stringify(request ?? null)}::jsonb, dispatched_at = now(), last_error = NULL
+          FROM ${from}
+         WHERE ${where}
+           ${ready}
+           ${guard ? sql`AND (${guard.holds})` : sql``}
+        RETURNING e.claim_token`,
+      ...(guard
+        ? [
+            sql`
+              UPDATE shipment_effects e
+                 SET state = 'refused', last_error = ${withheld}, outcome_at = now()
+                FROM ${from}
+               WHERE ${where}
+                 ${ready}
+                 AND NOT (${guard.holds})
+              RETURNING e.id`,
+          ]
+        : []),
+      ...(spec.prerequisite
+        ? [
+            sql`
+              SELECT e.id FROM shipment_effects e, ${from}
+               WHERE ${where}
+                 AND NOT (${spec.prerequisite.holds})`,
+          ]
+        : []),
+    ]);
+    return { results, prefix: locks.length };
+  });
+  // A member joined the parcel after the freeze: nothing was written, the
+  // effect is still undispatched; the next invocation re-plans (rule 1).
+  if (!locked.ok) return { kind: "waiting", reason: MEMBERSHIP_CHANGED };
+  const { results, prefix } = locked.value;
+  const claimed = results[prefix] ?? [];
   if (claimed.length === 1) return { kind: "claimed", token: String(claimed[0].claim_token) };
-  if (guard && (results[prefix.length + 1] ?? []).length === 1) return { kind: "withheld", reason: guard.reason };
+  if (guard && (results[prefix + 1] ?? []).length === 1) return { kind: "withheld", reason: guard.reason };
   if (spec.prerequisite && (results[results.length - 1] ?? []).length === 1) {
     return { kind: "waiting", reason: spec.prerequisite.reason };
   }
@@ -487,8 +650,8 @@ async function recordConfirmed<Req>(
     // R3-5: submission, shipment, registration, then the effect — anyone else
     // touching this effect or its parcel waits for this transaction, and
     // `onConfirmed` (which may update the submission) holds every lock it needs.
-    ...lifecycleLockPrefix(spec.scope, spec.ref.shipmentId),
-    sql`SELECT id FROM shipment_effects WHERE id = ${effectId} FOR UPDATE`,
+    // A registration's effect: the parcel, then the effect (`outcomeLocks`).
+    ...outcomeLocks(ownerOf(spec), effectId),
     ...(spec.onConfirmed?.(outcome, guard, request) ?? []),
     sql`
       UPDATE shipment_effects
@@ -507,16 +670,18 @@ async function recordConfirmed<Req>(
  * for a `shopify_return` — the submission's failure, one statement (T9.4).
  */
 async function recordRejected(
-  scope: LifecycleScope,
+  owner: Owner,
   row: EffectRow,
   token: string,
   reason: string,
   evidence: unknown
 ): Promise<boolean> {
-  const consequence = await refusalConsequence(row.kind, "provider-rejected", { ...scope, reason });
+  const scope = owner.scope;
+  const consequence =
+    owner.kind === "shipment" ? await refusalConsequence(row.kind, "provider-rejected", { ...owner.scope, reason }) : null;
   const written = await terminalWrite(
     scope.job,
-    effectLocks(scope, row.shipment_id, row.id),
+    outcomeLocks(owner, row.id),
     sql`
       UPDATE shipment_effects
          SET state = 'rejected', last_error = ${reason},
@@ -530,11 +695,13 @@ async function recordRejected(
         `The provider refused ${row.kind}${row.command_key ? ` (${row.command_key})` : ""}. It will not be sent again.`,
         ``,
         `Order:       ${scope.orderId}`,
-        `Submission:  ${scope.submissionId}`,
+        ...ownerLines(owner),
         `Effect:      ${row.id}`,
         `Reason:      ${reason}`,
         ``,
-        afterRefusal(row.kind, consequence),
+        owner.kind === "registration"
+          ? `A parcel's email: nothing else depends on it. Tell the customer by hand if they need it.`
+          : afterRefusal(row.kind, consequence),
       ].join("\n"),
     },
     consequence
@@ -550,7 +717,7 @@ function afterRefusal(kind: EffectKind, consequence: Consequence | null): string
 }
 
 /** Provably not sent: give the claim back so a retry can claim afresh. */
-async function release(scope: LifecycleScope, effectId: string, token: string, reason: string) {
+async function release(scope: EffectScope, effectId: string, token: string, reason: string) {
   await writer(scope).execute(sql`
     UPDATE shipment_effects
        SET state = 'undispatched', claim_token = NULL, generation = NULL, request = NULL,
@@ -562,26 +729,29 @@ async function release(scope: LifecycleScope, effectId: string, token: string, r
  * T7 §1b: OUR prerequisite for this effect failed — never dispatched. Guarded
  * like a claim (undispatched, this generation). Null when the guard lost.
  */
-async function recordRefused(scope: LifecycleScope, row: EffectRow, reason: string): Promise<boolean> {
-  const consequence = await refusalConsequence(row.kind, "our-refused", { ...scope, reason });
-  const written = await terminalWrite(
+async function recordRefused(owner: Owner, row: EffectRow, reason: string): Promise<boolean | typeof MEMBERSHIP_CHANGED> {
+  const scope = owner.scope;
+  const consequence =
+    owner.kind === "shipment" ? await refusalConsequence(row.kind, "our-refused", { ...owner.scope, reason }) : null;
+  const { from, where } = ownedBy(owner, row.id);
+  const written = await withOwnerLocks(owner, row.id, (locks) => terminalWrite(
     scope.job,
-    effectLocks(scope, row.shipment_id, row.id),
+    locks,
     sql`
       UPDATE shipment_effects e
          SET state = 'refused', last_error = ${reason}, outcome_at = now()
-        FROM return_shipments sh, return_submissions s
-       WHERE ${owned(scope, row.id)}
+        FROM ${from}
+       WHERE ${where}
       RETURNING e.id`,
     {
       dedupeKey: `effect-refused:${row.id}`,
-      subject: `RETURN EFFECT REFUSED — ${row.kind} for submission ${scope.submissionId}`,
+      subject: `RETURN EFFECT REFUSED — ${row.kind} for ${ownerName(owner)}`,
       body: [
         `The return lifecycle refused to send a ${row.kind}${row.command_key ? ` (${row.command_key})` : ""}:`,
         `something it needs first is not true. Nothing was sent; the lifecycle has stopped.`,
         ``,
         `Order:       ${scope.orderId}`,
-        `Submission:  ${scope.submissionId}`,
+        ...ownerLines(owner),
         `Effect:      ${row.id}`,
         `Why:         ${reason}`,
         ``,
@@ -594,8 +764,9 @@ async function recordRefused(scope: LifecycleScope, row: EffectRow, reason: stri
       ].join("\n"),
     },
     consequence
-  );
-  return written.changed;
+  ));
+  if (!written.ok) return MEMBERSHIP_CHANGED;
+  return written.value.changed;
 }
 
 /** dispatched → unknown, by whoever holds the row now (re-entry has no token of its own). */
@@ -606,15 +777,16 @@ async function recordRefused(scope: LifecycleScope, row: EffectRow, reason: stri
  * (`afterLostOutcome`), never a fabricated `unknown` (Codex T9 review #4).
  */
 async function markUnknown(
-  scope: LifecycleScope,
-  row: Pick<EffectRow, "id" | "kind" | "command_key" | "shipment_id">,
+  owner: Owner,
+  row: Pick<EffectRow, "id" | "kind" | "command_key">,
   token: string,
   reason: string,
   evidence?: unknown
 ): Promise<boolean> {
+  const scope = owner.scope;
   return changeWithAlert(
     scope,
-    effectLocks(scope, row.shipment_id, row.id),
+    outcomeLocks(owner, row.id),
     sql`
       UPDATE shipment_effects
          SET state = 'unknown', last_error = ${reason},
@@ -624,13 +796,13 @@ async function markUnknown(
       RETURNING id`,
     {
       dedupeKey: `effect-unknown:${row.id}`,
-      subject: `RETURN EFFECT UNKNOWN — ${row.kind} for submission ${scope.submissionId}`,
+      subject: `RETURN EFFECT UNKNOWN — ${row.kind} for ${ownerName(owner)}`,
       body: [
         `The return lifecycle sent a ${row.kind}${row.command_key ? ` (${row.command_key})` : ""} and cannot`,
         `tell whether it happened. It will NOT be sent again automatically.`,
         ``,
         `Order:       ${scope.orderId}`,
-        `Submission:  ${scope.submissionId}`,
+        ...ownerLines(owner),
         `Effect:      ${row.id}`,
         `Why:         ${reason}`,
         ``,
@@ -644,21 +816,22 @@ async function markUnknown(
 }
 
 /** D3: the service is not configured here. Nothing left the process. */
-async function markNotConfigured(scope: LifecycleScope, row: EffectRow, error: ServiceNotConfigured) {
+async function markNotConfigured(owner: Owner, row: EffectRow, error: ServiceNotConfigured) {
   const reason = `not-configured:${error.service}`;
+  const scope = owner.scope;
   await changeWithAlert(
     scope,
-    effectLocks(scope, row.shipment_id, row.id),
+    outcomeLocks(owner, row.id),
     sql`UPDATE shipment_effects SET last_error = ${reason} WHERE id = ${row.id} AND state = 'undispatched' RETURNING id`,
     {
       dedupeKey: `effect-not-configured:${row.id}`,
-      subject: `RETURN EFFECT NOT CONFIGURED — ${row.kind} for submission ${scope.submissionId}`,
+      subject: `RETURN EFFECT NOT CONFIGURED — ${row.kind} for ${ownerName(owner)}`,
       body: [
         `The return lifecycle could not send a ${row.kind}: ${error.message}.`,
         `Nothing was sent. The effect stays undispatched; the run has ended.`,
         ``,
         `Order:       ${scope.orderId}`,
-        `Submission:  ${scope.submissionId}`,
+        ...ownerLines(owner),
         `Effect:      ${row.id}`,
         ``,
         `Configure the service; lifecycle recovery restarts the run.`,
@@ -681,6 +854,8 @@ function settledOf(row: EffectRow): Settled | null {
   if (row.state === "rejected") return { status: "rejected", reason: row.last_error ?? "rejected", state: "rejected" };
   if (row.state === "refused") return { status: "rejected", reason: row.last_error ?? "refused", state: "refused" };
   if (row.state === "unknown") return { status: "unknown", effectId: row.id };
+  // Never to be sent (R8): a parcel that left `live`, or a historical send.
+  if (neverSendsAgain(row.state)) return { status: "superseded" };
   if (row.state === "resolved") {
     if (row.resolution === "confirmed") {
       return row.applied_at === null
@@ -708,10 +883,13 @@ async function finish<Req>(spec: EffectSpec<Req>, row: EffectRow | null, effectI
   if (settled?.status === "awaits-application") return adoptResolved(spec, settled.row);
   if (settled) return settled;
   if (row.state === "dispatched") return reenter(spec, row);
+  const owner = ownerOf(spec);
   throw new FatalError(
-    spec.scope.generation === null
-      ? `effect ${row.id}: submission ${spec.scope.submissionId} may no longer dispatch`
-      : `effect ${row.id}: generation ${spec.scope.generation} no longer owns submission ${spec.scope.submissionId}`
+    owner.kind === "registration"
+      ? `effect ${row.id}: parcel ${owner.registrationId} is not live`
+      : spec.scope.generation === null
+        ? `effect ${row.id}: submission ${spec.scope.submissionId} may no longer dispatch`
+        : `effect ${row.id}: generation ${spec.scope.generation} no longer owns submission ${spec.scope.submissionId}`
   );
 }
 
@@ -722,10 +900,9 @@ async function finish<Req>(spec: EffectSpec<Req>, row: EffectRow | null, effectI
  */
 export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResult> {
   const row = await loadEffect(spec.scope, spec.ref);
+  const owner = ownerOf(spec);
   if (!row) {
-    throw new FatalError(
-      `effect ${spec.ref.kind}/${spec.ref.commandKey} of shipment ${spec.ref.shipmentId} does not exist`
-    );
+    throw new FatalError(`effect ${spec.ref.kind}/${spec.ref.commandKey} of ${ownerName(owner)} does not exist`);
   }
 
   // §1c + N3: an operator's confirmation is applied once — domain writes or
@@ -743,12 +920,14 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
     request = await spec.prepare();
   } catch (error) {
     if (error instanceof ServiceNotConfigured) {
-      await markNotConfigured(spec.scope, row, error);
+      await markNotConfigured(owner, row, error);
       throw new FatalError(`not-configured:${error.service}`);
     }
     if (FatalError.is(error)) {
       const reason = error.message;
-      if (await recordRefused(spec.scope, row, reason)) return { status: "rejected", reason, state: "refused" };
+      const refused = await recordRefused(owner, row, reason);
+      if (refused === MEMBERSHIP_CHANGED) return { status: "waiting", reason: MEMBERSHIP_CHANGED };
+      if (refused) return { status: "rejected", reason, state: "refused" };
       return afterLostClaim(spec, row);
     }
     throw error; // a read failed before anything was claimed: Workflow retries the step
@@ -776,7 +955,7 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
       return afterLostOutcome(spec, row.id);
     }
     case "rejected": {
-      if (await recordRejected(spec.scope, row, token, outcome.reason, outcome.evidence)) {
+      if (await recordRejected(owner, row, token, outcome.reason, outcome.evidence)) {
         return { status: "rejected", reason: outcome.reason, state: "rejected" };
       }
       return afterLostOutcome(spec, row.id);
@@ -800,7 +979,7 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
           return afterLostOutcome(spec, row.id);
         }
       }
-      if (await markUnknown(spec.scope, row, token, outcome.reason, outcome.evidence)) {
+      if (await markUnknown(owner, row, token, outcome.reason, outcome.evidence)) {
         return { status: "unknown", effectId: row.id };
       }
       return afterLostOutcome(spec, row.id);
@@ -839,7 +1018,7 @@ export async function applyResolution<Req>(spec: EffectSpec<Req>): Promise<boole
 }
 
 /** The refs of a shipment's effects awaiting application, in a stable order. */
-export async function resolutionsToApply(scope: LifecycleScope, shipmentId: string): Promise<EffectRef[]> {
+export async function resolutionsToApply(scope: LifecycleScope, shipmentId: string): Promise<ShipmentEffectRef[]> {
   const rows = rowsOf(
     await readQuery(sql`
       SELECT e.kind, e.command_key FROM shipment_effects e
@@ -874,7 +1053,7 @@ async function reenter<Req>(spec: EffectSpec<Req>, row: EffectRow): Promise<Effe
     }
   }
   const reason = "dispatched by an earlier attempt with no recorded outcome; provider evidence does not show it";
-  if (row.claim_token && (await markUnknown(spec.scope, row, row.claim_token, reason))) {
+  if (row.claim_token && (await markUnknown(ownerOf(spec), row, row.claim_token, reason))) {
     return { status: "unknown", effectId: row.id };
   }
   return afterLostOutcome(spec, row.id);
@@ -911,23 +1090,24 @@ async function adoptResolved<Req>(spec: EffectSpec<Req>, row: EffectRow): Promis
   } catch (error) {
     if (!FatalError.is(error)) throw error; // a failed read: Workflow retries the step
     const reason = `adoption refused: ${error.message}`;
+    const owner = ownerOf(spec);
     await changeWithAlert(
       spec.scope,
-      effectLocks(spec.scope, spec.ref.shipmentId, row.id),
+      outcomeLocks(owner, row.id),
       sql`
         UPDATE shipment_effects g SET state = 'unknown', last_error = ${reason}, outcome_at = now()
          WHERE ${unapplied}
         RETURNING g.id`,
       {
         dedupeKey: `adoption-refused:${R}`,
-        subject: `RETURN EFFECT ADOPTION REFUSED — ${row.kind} for submission ${spec.scope.submissionId}`,
+        subject: `RETURN EFFECT ADOPTION REFUSED — ${row.kind} for ${ownerName(owner)}`,
         body: [
           `An operator recorded ${row.kind}${row.command_key ? ` (${row.command_key})` : ""} as confirmed with`,
           `id ${row.external_id}, and the provider's own record contradicts it. Nothing was applied;`,
           `the effect is unknown again and the lifecycle waits for a new decision.`,
           ``,
           `Order:       ${spec.scope.orderId}`,
-          `Submission:  ${spec.scope.submissionId}`,
+          ...ownerLines(owner),
           `Effect:      ${row.id}`,
           `Why:         ${error.message}`,
           ``,
@@ -941,12 +1121,16 @@ async function adoptResolved<Req>(spec: EffectSpec<Req>, row: EffectRow): Promis
   }
 
   const guard = sql`EXISTS (SELECT 1 FROM shipment_effects g WHERE ${unapplied})`;
-  const results = await writer(spec.scope).transact([
-    ...lifecycleLockPrefix(spec.scope, spec.ref.shipmentId),
-    sql`SELECT id FROM shipment_effects WHERE id = ${row.id} FOR UPDATE`,
-    ...(spec.onConfirmed?.(outcome, guard, request) ?? []),
-    sql`UPDATE shipment_effects g SET applied_at = now() WHERE ${unapplied} RETURNING g.id`,
-  ]);
+  const applied = await withOwnerLocks(ownerOf(spec), row.id, (locks) =>
+    writer(spec.scope).transact([
+      ...locks,
+      ...(spec.onConfirmed?.(outcome, guard, request) ?? []),
+      sql`UPDATE shipment_effects g SET applied_at = now() WHERE ${unapplied} RETURNING g.id`,
+    ])
+  );
+  // A member joined the parcel after the freeze: nothing applied; the next invocation does it.
+  if (!applied.ok) return { status: "waiting", reason: MEMBERSHIP_CHANGED };
+  const results = applied.value;
   if ((results[results.length - 1] ?? []).length === 1) {
     return { status: "confirmed", externalId: outcome.externalId, evidence: outcome.evidence };
   }

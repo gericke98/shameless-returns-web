@@ -114,6 +114,14 @@ vi.mock("@/lib/parcels/receipt", () => {
 const refusedRefresh = vi.hoisted(() => new Set<string>());
 // F4-3 §7: an armed run observes through the one writer of a parcel's facts.
 // Emulated over the same records: one by-id read, then the stored count.
+// The executor is the lifecycle's (tests/effectDispatch.test.ts); here only who is started.
+const parcelEffectsStarted = vi.hoisted(() => [] as string[]);
+vi.mock("@/lib/lifecycle/dispatch", () => ({
+  startParcelEffects: async (_mint: unknown, inserted: Array<{ effects: string[] }>) => {
+    for (const i of inserted) parcelEffectsStarted.push(...i.effects);
+    return { started: 0, failed: 0 };
+  },
+}));
 vi.mock("@/lib/parcels/refresh", () => ({
   refreshRegistrations: async (_job: unknown, ids: string[]) => {
     const storedId = (registrationId: string) => parcels.stored[registrationId.replace(/^reg-/, "")] ?? `SHP ${registrationId.replace(/^reg-/, "")}`;

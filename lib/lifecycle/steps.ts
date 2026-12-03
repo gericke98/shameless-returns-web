@@ -10,6 +10,8 @@ import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import {
   applyResolution,
   ensureEffect,
+  isRegistrationRef,
+  type EffectScope,
   resolutionsToApply,
   runEffect,
   type EffectRef,
@@ -23,6 +25,7 @@ import { amphoraApproveEffect } from "./providers/amphoraApprove";
 import { amphoraCreateEffect } from "./providers/amphoraCreate";
 import { correosLabelEffect } from "./providers/correosLabel";
 import { notifyEffect, type NotifyTemplate } from "./providers/notify";
+import { parcelNotifyEffect } from "./providers/parcelNotify";
 import { shopifyReturnEffect } from "./providers/shopifyReturn";
 import { wakeWaitingApprovals } from "./dispatch";
 
@@ -90,8 +93,17 @@ export async function runPlanned(
   return result;
 }
 
-/** The engine spec of one effect: its kind's provider, its ref, the run's scope. */
-export function specOf(scope: LifecycleScope, ref: EffectRef): EffectSpec<unknown> {
+/**
+ * The engine spec of one effect: its kind's provider, its ref, the run's
+ * scope. A parcel's email (a registration ref) runs under a RegistrationScope.
+ */
+export function specOf(scope: EffectScope, ref: EffectRef): EffectSpec<unknown> {
+  if (isRegistrationRef(ref)) {
+    if (scope.submissionId !== null) throw new Error(`parcel email ${ref.commandKey} given a submission scope`);
+    const provider = parcelNotifyEffect(scope, ref.registrationId, ref.commandKey) as Omit<EffectSpec<unknown>, "ref" | "scope">;
+    return { ...provider, ref, scope };
+  }
+  if (scope.submissionId === null) throw new Error(`shipment effect ${ref.kind} given no submission`);
   const provider = providerFor(scope, ref.shipmentId, ref) as Omit<EffectSpec<unknown>, "ref" | "scope">;
   return { ...provider, ref, scope };
 }

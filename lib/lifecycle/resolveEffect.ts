@@ -27,7 +27,7 @@ import { sql } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { SystemTarget } from "@/lib/server/identity";
 import { failedSubmission, isFailedSubmission } from "@/lib/submissionStates";
-import { effectLocks, refusalConsequence, SEND_FENCE_SECONDS, terminalWrite } from "./effects";
+import { refusalConsequence, SEND_FENCE_SECONDS, terminalWrite, withEffectOwnerLocks } from "./effects";
 
 /** R1-8: why no decision is taken on a failed submission's effects. */
 export const failedParent = (submissionId: string) =>
@@ -66,18 +66,23 @@ export async function resolveEffect(
 
   const [row] = rowsOf(
     await readQuery(sql`
-      SELECT e.id, e.kind, e.command_key, e.state, e.request, e.last_error, e.shipment_id, sh.submission_id, sh.order_id,
+      SELECT e.id, e.kind, e.command_key, e.state, e.request, e.last_error, e.shipment_id, e.registration_id,
+             sh.submission_id, COALESCE(sh.order_id, e.order_id) AS order_id,
              s.state AS submission_state,
              e.dispatched_at + ${fence} AS fence_until, e.dispatched_at + ${fence} > now() AS inside_fence
         FROM shipment_effects e
-        JOIN return_shipments sh ON sh.id = e.shipment_id
-        JOIN return_submissions s ON s.id = sh.submission_id AND s.order_id = sh.order_id
-       WHERE e.id = ${effectId}`)
+        LEFT JOIN return_shipments sh ON sh.id = e.shipment_id
+        LEFT JOIN return_submissions s ON s.id = sh.submission_id AND s.order_id = sh.order_id
+       WHERE e.id = ${effectId}
+         AND (s.id IS NOT NULL OR e.registration_id IS NOT NULL)`)
   );
   if (!row) return { ok: false, reason: `no effect ${effectId}` };
+  // F4-3 R8 / Q4: a parcel's email is decided like any other; it has no
+  // submission, so no submission consequence and no failed-parent rule.
+  const parcel = row.registration_id ? String(row.registration_id) : null;
   // R1-8: a failed submission takes no decision on its effects — not even a
   // redispatch, which would book a return for a submission that is over.
-  if (isFailedSubmission(String(row.submission_state))) {
+  if (!parcel && isFailedSubmission(String(row.submission_state))) {
     return { ok: false, reason: failedParent(String(row.submission_id)) };
   }
   if (row.state === "refused") {
@@ -99,14 +104,14 @@ export async function resolveEffect(
   });
   const summary = [
     `Effect ${effectId}: ${row.kind}${row.command_key ? ` (${row.command_key})` : ""}`,
-    `  order ${row.order_id}, submission ${row.submission_id}`,
+    parcel ? `  order ${row.order_id}, parcel ${parcel}` : `  order ${row.order_id}, submission ${row.submission_id}`,
     `  request: ${JSON.stringify(row.request)}`,
     `  decision: ${decision.verb}${decision.verb === "confirmed" ? ` ${decision.externalId}` : ""} by ${decision.by}`,
     `  evidence: ${decision.evidence}`,
   ].join("\n");
   if (!opts.write) return { ok: true, written: false, summary };
 
-  const parentNotFailed = sql`NOT EXISTS (
+  const parentNotFailed = parcel ? sql`true` : sql`NOT EXISTS (
           SELECT 1 FROM return_shipments sh JOIN return_submissions s ON s.id = sh.submission_id AND s.order_id = sh.order_id
            WHERE sh.id = shipment_effects.shipment_id AND ${failedSubmission(sql`s`)})`;
   const redispatchable = sql`(state = 'refused'
@@ -135,27 +140,24 @@ export async function resolveEffect(
            WHERE id = ${effectId} AND state = 'unknown' AND ${parentNotFailed}
           RETURNING id`;
   // R3-5 (Codex F6): an operator's decision takes the same locks as a claim.
-  const locks = effectLocks(
-    { submissionId: String(row.submission_id), orderId: String(row.order_id) },
-    String(row.shipment_id),
-    effectId
-  );
-  const written =
+  const owner = parcel
+    ? { registrationId: parcel }
+    : { submissionId: String(row.submission_id), orderId: String(row.order_id), shipmentId: String(row.shipment_id) };
+  const consequence =
+    decision.verb === "rejected" && !parcel
+      ? await refusalConsequence(row.kind, "operator-rejected", {
+          submissionId: String(row.submission_id),
+          orderId: String(row.order_id),
+          reason: `rejected by ${decision.by}: ${decision.evidence}`,
+        })
+      : null;
+  const locked = await withEffectOwnerLocks(owner, effectId, async (locks) =>
     decision.verb === "rejected"
-      ? (
-          await terminalWrite(
-            job,
-            locks,
-            statement,
-            null,
-            await refusalConsequence(row.kind, "operator-rejected", {
-              submissionId: String(row.submission_id),
-              orderId: String(row.order_id),
-              reason: `rejected by ${decision.by}: ${decision.evidence}`,
-            })
-          )
-        ).changed
-      : rowsOf((await writeDb(job).transact([...locks, statement])).at(-1)).length === 1;
+      ? (await terminalWrite(job, locks, statement, null, consequence)).changed
+      : rowsOf((await writeDb(job).transact([...locks, statement])).at(-1)).length === 1
+  );
+  if (!locked.ok) return { ok: false, reason: `parcel ${parcel} gained a member while deciding (${locked.refused}); run it again` };
+  const written = locked.value;
   if (!written) return { ok: false, reason: `effect ${effectId} changed while deciding (or its send fence still holds); read it again` };
   return { ok: true, written: true, summary };
 }

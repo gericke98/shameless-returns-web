@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { Budget } from "@/lib/budget";
 import { refreshRegistrations } from "@/lib/parcels/refresh";
+import { startParcelEffects } from "@/lib/lifecycle/dispatch";
 import { getOrdersWithUnsettledReturns, getReturnStatusesByIds } from "@/db/queries";
 import { decideAutoApprove, type GateLine } from "@/lib/autoApproveGate";
 import { openInvestigation, receiptCoverage, registrationsByIds, storedFactsByIds } from "@/lib/parcels/receipt";
@@ -107,6 +108,10 @@ export async function GET(req: Request) {
       console.error("[auto-approve] could not read Amphora returns:", (observed[0] as any).error);
       return NextResponse.json({ error: "Amphora unreachable" }, { status: 502 });
     }
+    await startParcelEffects(
+      (orderId) => systemTarget(orderId, "auto-approve"),
+      observed.flatMap((o) => (o.kind === "refreshed" ? [o] : []))
+    );
     for (const o of observed) {
       if (o.kind === "refreshed") {
         if (o.decision.conflict) factsDisputed.set(o.registrationId, "receipt:facts-disputed:terminal_conflict");

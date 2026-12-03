@@ -9,7 +9,8 @@ import { sql } from "drizzle-orm";
 import { readQuery } from "@/db/drizzle";
 import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
 import { getReturnStatusesByIds } from "@/db/queries";
-import type { SystemTarget } from "@/lib/server/identity";
+import type { SystemTarget, VerifiedOrderId } from "@/lib/server/identity";
+import { startParcelEffects } from "@/lib/lifecycle/dispatch";
 import {
   advanceShortfallStages,
   listOpenShortfalls,
@@ -89,6 +90,8 @@ const SWEEP_REFRESH_BUDGET_MS = 120_000;
  */
 export async function sweepReceiptShortfalls(
   job: SystemTarget,
+  /** The route's credential per order, to start the parcel emails a refresh recorded (F1: minted by the caller). */
+  mint: (orderId: string) => VerifiedOrderId,
   now: Date = new Date(),
   budget: Budget = Budget.of(SWEEP_REFRESH_BUDGET_MS)
 ): Promise<ShortfallSweepReport> {
@@ -102,9 +105,9 @@ export async function sweepReceiptShortfalls(
   );
   const parcels = await registrationsByIds(ids);
   // Each parcel's facts, refreshed by the one writer (F4-3 §7, R1), from its own record read by its stored id.
-  const refreshed = new Map(
-    (await refreshRegistrations(job, parcels.filter((p) => p.amphoraReturnId).map((p) => p.id), budget)).map((o) => [o.registrationId, o])
-  );
+  const outcomes = await refreshRegistrations(job, parcels.filter((p) => p.amphoraReturnId).map((p) => p.id), budget);
+  await startParcelEffects(mint, outcomes.flatMap((o) => (o.kind === "refreshed" ? [o] : [])));
+  const refreshed = new Map(outcomes.map((o) => [o.registrationId, o]));
   const linesOf = new Map<string, Awaited<ReturnType<typeof unreservedLines>>>();
   for (const parcel of parcels) linesOf.set(parcel.id, await unreservedLines(parcel.id));
   const shopifyStatus = await getReturnStatusesByIds(

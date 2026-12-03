@@ -3,7 +3,6 @@ import "server-only";
 // `customerAction` in actions/cancelReturn.ts: `ctx.orderId` is the session's
 // order, so the old in-function `hasOrderAccess` check (and its `forbidden`
 // refusal) is the factory's `no-session` / `order-mismatch` now.
-import axios from "axios";
 import { z } from "zod";
 import { cancelShopifyReturn, claimSubmissionForCancellation } from "@/lib/submissionCancellation";
 import { cancelEligibility, type CancelBlockedReason } from "@/lib/cancelEligibility";
@@ -14,10 +13,9 @@ import { cancelAmphoraReturn } from "@/lib/server/amphora";
 import { storedAmphoraReturns } from "@/lib/server/amphoraReturnOf";
 import { refundPayment } from "@/lib/server/refundPayment";
 import { alertOps } from "@/lib/server/opsAlert";
-import { postmarkEnv } from "@/lib/server/serviceEnv";
 import { finishCancellation, releaseCancellation, submissionOf } from "@/lib/server/submissionScope";
+import { startEffectDispatch } from "@/lib/lifecycle/run";
 import { liveReturnOf } from "@/lib/server/liveReturns";
-import { dictionaries, readLocale } from "@/lib/i18n";
 import { describeError } from "@/lib/describeError";
 
 /** R3: the customer names the submission they cancel; it is bound to the session's order. */
@@ -25,7 +23,6 @@ export const cancelReturnInput = z.strictObject({ expectedOrderId: z.string(), s
 
 export type CancelRefusal = CancelBlockedReason | "carrier-cancel-failed" | "needs-support";
 
-const POSTMARK_API_URL = "https://api.postmarkapp.com/email";
 
 /**
  * Cancel ONE of a customer's returns (a submission, R3) and give them their
@@ -138,11 +135,13 @@ export async function cancelReturnHandler(
     }
   }
 
-  // 4. One transaction: the submission, its shipment and parcel, its lines.
+  // 4. One transaction: the submission, its shipment and parcel, its lines,
+  //    and (F7) the customer's cancellation notice as a durable effect.
   //    Guarded: the customer's money has already moved, and a throw escaping
-  //    here would skip the email and the alert.
+  //    here would skip the alert.
+  let notices: string[] = [];
   try {
-    await finishCancellation(orderId, [sub]);
+    notices = await finishCancellation(orderId, [sub]);
   } catch (error: any) {
     await alertOps(
       `Submission NOT finished after cancelling ${(order as any)?.orderNumber}`,
@@ -150,48 +149,20 @@ export async function cancelReturnHandler(
         `finishCancellation threw:\n${describeError(error)}\n\n` +
         `Its lines may still carry confirmed = true and a return_id for a Shopify return that is already ` +
         `cancelled. The submission stays held by cancellation, so settlement will not pay it; the recovery ` +
-        `cron alerts on it after an hour. Finish it by hand.`
+        `cron alerts on it after an hour. Finish it by hand. The customer has NOT been emailed yet: the ` +
+        `cancellation notice is queued by the write that finishes it.`
     );
   }
 
-  // 5. Tell them, in the language they used.
-  if (order) await sendCancellationEmail(order as any);
+  // 5. Tell them — through the effect engine, after the commit (F7). A start
+  //    that fails, or a crash before it, is recovery's unplanned phase.
+  for (const effectId of notices) {
+    try {
+      await startEffectDispatch(orderId, effectId);
+    } catch (error) {
+      console.error(`Cancellation notice ${effectId} for ${orderId} not started (recovery owns it):`, describeError(error));
+    }
+  }
 
   return ok({});
-}
-
-/**
- * Best effort. The cancellation is already done and correct; failing to
- * announce it must not report failure to a customer whose return is gone.
- */
-async function sendCancellationEmail(order: {
-  email: string;
-  locale?: string | null;
-  orderNumber: string;
-}): Promise<void> {
-  const t = dictionaries[readLocale(order.locale)];
-  try {
-    // Inside the try: an environment with no Postmark is logged below like
-    // any other failed send, never skipped in silence.
-    const token = postmarkEnv().serverToken;
-    await axios.post(
-      POSTMARK_API_URL,
-      {
-        From: "hello@shamelesscollective.com",
-        To: order.email,
-        Subject: `${t.cancel.emailSubject} ${order.orderNumber}`,
-        TextBody: `${t.cancel.emailBody}\n\n${t.cancel.emailLabelWarning}`,
-        MessageStream: "outbound",
-      },
-      {
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-          "X-Postmark-Server-Token": token,
-        },
-      }
-    );
-  } catch (error: any) {
-    console.error(`Cancellation email failed for ${order.orderNumber}:`, describeError(error));
-  }
 }

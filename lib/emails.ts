@@ -6,7 +6,7 @@
 // Every email is SINGLE-language. The locale comes from `orders.locale`
 // (written when the return is created) via `readLocale`, so the fallback is
 // always "es".
-import type { Locale } from "@/lib/i18n";
+import { dictionaries, type Locale } from "@/lib/i18n";
 import type { TrackingKey } from "@/lib/trackingUpdate";
 
 const FROM = "hello@shamelesscollective.com";
@@ -635,3 +635,23 @@ export function selfInstructions(locale: Locale): { stepsTitle: string; steps: r
   const c = SELF_COPY[locale];
   return { stepsTitle: c.stepsTitle, steps: c.steps, addressTitle: c.addressTitle, address: WAREHOUSE_LINES };
 }
+
+/**
+ * F7: the customer's cancellation notice — the words the direct send used
+ * (lib/i18n `cancel.emailSubject/emailBody/emailLabelWarning`), now sent by
+ * the effect engine. The HTML part (Postmark's HtmlBody) carries the same
+ * text, escaped; no logo, as before.
+ */
+export function buildCancellationEmail(locale: Locale, orderNumber: string): EmailPayload {
+  const t = dictionaries[locale].cancel;
+  const text = `${t.emailBody}\n\n${t.emailLabelWarning}`;
+  const html = [t.emailBody, t.emailLabelWarning].map((para) => `<p>${escapeHtml(para)}</p>`).join("\n");
+  return {
+    From: FROM,
+    To: "",
+    Subject: `${t.emailSubject} ${orderNumber}`,
+    TextBody: text,
+    HtmlBody: html,
+  };
+}
+

@@ -8,6 +8,7 @@ import { cancelAmphoraReturn, getAmphoraReturnsByIds, getAmphoraReturnsByOrderNa
 import { settleCheckoutSession } from "@/lib/server/checkoutSettlement";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { finishCancellation, submissionOf } from "@/lib/server/submissionScope";
+import { startEffectDispatch } from "@/lib/lifecycle/run";
 import { shopifyGraphQL } from "@/lib/settlement/shopify";
 import { cancelShopifyReturn } from "@/lib/submissionCancellation";
 import { refundPayment } from "@/lib/server/refundPayment";
@@ -136,7 +137,16 @@ export function registrationCancelFinisher(mint: (orderId: string) => VerifiedOr
       if (!sub) throw new Error(`submission ${id} is not order ${orderId}'s`);
       subs.push(sub);
     }
-    await finishCancellation(order, subs, { id: commandId });
+    const notices = await finishCancellation(order, subs, { id: commandId });
+    // F7: the customers' cancellation notices, after the commit; recovery's
+    // unplanned phase owns any start that fails.
+    for (const effectId of notices) {
+      try {
+        await startEffectDispatch(order, effectId);
+      } catch (error) {
+        console.error(`Cancellation notice ${effectId} for ${orderId} not started (recovery owns it):`, describeError(error));
+      }
+    }
   };
 }
 

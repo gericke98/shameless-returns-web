@@ -49,6 +49,8 @@ const NOTIFY_READERS = {
   reminder: () => ({ postmark: postmarkEnv(), app: appEnv() }),
   "tracking-rejected": () => ({ postmark: postmarkEnv(), app: appEnv() }),
   "tracking-confirmed": () => ({ postmark: postmarkEnv() }),
+  // F7: the customer's cancellation notice.
+  cancelled: () => ({ postmark: postmarkEnv() }),
   // A parcel's milestone and incident emails (F4-3 Q4): Postmark only.
   "milestone:collection": () => ({ postmark: postmarkEnv() }),
   "milestone:in_transit": () => ({ postmark: postmarkEnv() }),

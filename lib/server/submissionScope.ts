@@ -677,6 +677,13 @@ function resetSubmissionLinesStatement(orderId: VerifiedOrderId, ids: SQL) {
  * it holds become `cancelled`, their shipments and their now-empty parcels are
  * cancelled (Codex F5), then the order's rows are reset. A crash before this
  * leaves the submissions held, which recovery alerts on.
+ *
+ * F7: in the same transaction, each submission it cancelled gets its
+ * customer's cancellation notice as an effect (`notify`,
+ * `cancelled:<submission id>`, on its shipment) — the intent to email is
+ * durable with the cancellation itself. Returns those effect ids; the caller
+ * starts effectDispatch for them AFTER this commit (recovery's unplanned
+ * phase covers a crash in between).
  */
 export async function finishCancellation(
   orderId: VerifiedOrderId,
@@ -689,11 +696,11 @@ export async function finishCancellation(
    * Absent: the customer's own cancel, which finishes only its own holds.
    */
   command: { id: string } | null = null
-): Promise<void> {
+): Promise<string[]> {
   const foreign = subs.find((s) => s.orderId !== orderId);
   if (foreign) throw new Error(`finishCancellation: submission ${foreign.id} is not order ${orderId}'s`);
   const ids = sql`(SELECT (jsonb_array_elements_text(${JSON.stringify(subs.map((s) => s.id))}::jsonb))::uuid)`;
-  await writeDb(orderId).transact([
+  const results = await writeDb(orderId).transact([
     // R3-5: the submissions ORDER BY id, their shipments, their parcels.
     sql`SELECT id FROM return_submissions WHERE id IN ${ids} AND order_id = ${orderId} ORDER BY id FOR UPDATE`,
     sql`SELECT id FROM return_shipments WHERE submission_id IN ${ids} AND order_id = ${orderId} ORDER BY id FOR UPDATE`,
@@ -733,7 +740,17 @@ export async function finishCancellation(
          AND NOT EXISTS (SELECT 1 FROM return_shipments other
                           WHERE other.registration_id = r.id AND other.cancelled_at IS NULL)`,
     resetSubmissionLinesStatement(orderId, ids),
+    // F7: the notice, keyed by the submission it is about; a rerun finds it.
+    sql`
+      INSERT INTO shipment_effects (shipment_id, kind, command_key)
+      SELECT sh.id, 'notify', 'cancelled:' || s.id::text
+        FROM return_shipments sh
+        JOIN return_submissions s ON s.id = sh.submission_id AND s.order_id = sh.order_id
+       WHERE sh.submission_id IN ${ids} AND sh.order_id = ${orderId} AND ${cancelledState(sql`s`)}
+      ON CONFLICT (shipment_id, kind, command_key) DO NOTHING
+      RETURNING id`,
   ]);
+  return rowsOf(results[results.length - 1]).map((r) => String(r.id));
 }
 
 

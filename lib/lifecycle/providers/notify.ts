@@ -16,6 +16,7 @@ import { readQuery } from "@/db/drizzle";
 import { getOrderByIdFresh } from "@/db/queries";
 import {
   buildAmphoraEmail,
+  buildCancellationEmail,
   buildCorreosEmail,
   buildSelfReturnInstructionsEmail,
   buildSelfReturnReminderEmail,
@@ -26,6 +27,7 @@ import {
 } from "@/lib/emails";
 import { exchangeFromProducts } from "@/lib/exchange";
 import { readLocale, type Locale } from "@/lib/i18n";
+import { isCancelled } from "@/lib/submissionStates";
 import type { DispatchOutcome, LifecycleScope } from "@/lib/lifecycle/effects";
 import { sendPostmark, type PostmarkAttachment } from "@/lib/server/postmark";
 import { parseShippingName } from "@/lib/server/shipping";
@@ -46,6 +48,8 @@ export type NotifyTemplate =
   | "reminder"
   | "tracking-rejected"
   | "tracking-confirmed"
+  /** F7: the customer's cancellation notice — key `cancelled:<submission id>` (lib/submissionStates.ts). */
+  | "cancelled"
   | ParcelTemplate;
 /**
  * A PARCEL's emails (F4-3 R8 / Q4), owned by its registration: one template
@@ -64,6 +68,7 @@ const ATTEMPT_TEMPLATES: readonly AttemptTemplate[] = ["tracking-rejected", "tra
 const LANE_TEMPLATES: readonly NotifyTemplate[] = ["label", "collection", "instructions", "reminder"];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const INCIDENT_KEY = /^incident:(0|[1-9][0-9]*)$/;
+const CANCELLED_KEY = /^cancelled:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 
 /** A notify command key, read as the effect's identity: its template and, for an attempt email, the attempt. */
 export function notifyKey(commandKey: string): { template: NotifyTemplate; attemptId: string | null } {
@@ -72,6 +77,7 @@ export function notifyKey(commandKey: string): { template: NotifyTemplate; attem
     return { template: commandKey as ParcelTemplate, attemptId: null };
   }
   if (INCIDENT_KEY.test(commandKey)) return { template: "incident", attemptId: null };
+  if (CANCELLED_KEY.test(commandKey)) return { template: "cancelled", attemptId: null };
   const sep = commandKey.indexOf(":");
   const template = commandKey.slice(0, sep) as AttemptTemplate;
   const attemptId = commandKey.slice(sep + 1);
@@ -87,7 +93,8 @@ type Vars =
   | { template: "collection"; name: string; exchange: ExchangeInfo | null; tracking: { number: string | null; url: string | null } }
   | { template: "instructions" | "reminder"; name: string; orderId: string; portalUrl: string }
   | { template: "tracking-rejected"; name: string; orderId: string; portalUrl: string; number: string }
-  | { template: "tracking-confirmed"; name: string; number: string; carrier: string };
+  | { template: "tracking-confirmed"; name: string; number: string; carrier: string }
+  | { template: "cancelled"; orderNumber: string };
 
 export type NotifyRequest = {
   template: NotifyTemplate;
@@ -117,6 +124,8 @@ export function render(request: Pick<NotifyRequest, "locale" | "vars">): EmailPa
       return buildSelfTrackingRejectedEmail(v.name, request.locale, v.orderId, v.portalUrl, v.number);
     case "tracking-confirmed":
       return buildSelfTrackingConfirmedEmail(v.name, request.locale, v.number, v.carrier);
+    case "cancelled":
+      return buildCancellationEmail(request.locale, v.orderNumber);
   }
 }
 
@@ -197,6 +206,20 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, commandK
           template === "tracking-rejected"
             ? { template, name: order.shippingName, orderId: order.id, portalUrl: notifyConfig(template).app.publicUrl, number: String(attempt.locator) }
             : { template, name: order.shippingName, number: String(attempt.locator), carrier: String(attempt.carrier) };
+      } else if (template === "cancelled") {
+        // F7: about THIS submission only, and only once it is cancelled.
+        if (commandKey !== `cancelled:${submissionId}`) {
+          throw new FatalError(`${commandKey} is not submission ${submissionId}'s cancellation notice`);
+        }
+        const [owner] = rowsOf(
+          await readQuery(sql`
+            SELECT s.state FROM return_shipments sh
+              JOIN return_submissions s ON s.id = sh.submission_id AND s.order_id = sh.order_id
+             WHERE ${shipmentScope}`)
+        );
+        if (!owner) throw new FatalError(`shipment ${shipmentId} is not submission ${submissionId}'s`);
+        if (!isCancelled(String(owner.state))) throw new FatalError(`submission ${submissionId} is ${owner.state}: no cancellation notice`);
+        vars = { template, orderNumber: String(order.orderNumber ?? order.id) };
       } else if (template === "instructions" || template === "reminder") {
         vars = { template, name: order.shippingName, orderId: order.id, portalUrl: notifyConfig(template).app.publicUrl };
       } else {
@@ -225,7 +248,7 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, commandK
         }
         if (!rows[0]) return { kind: "not-sent", reason: `label ${request.labelId} is not shipment ${shipmentId}'s` };
         attachments = [{ Name: "Return_label.pdf", Content: String(rows[0].pdf_base64), ContentType: "application/pdf" }, LOGO];
-      } else if (request.template !== "collection") {
+      } else if (request.template !== "collection" && request.template !== "cancelled") {
         attachments = [LOGO];
       }
 

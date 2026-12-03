@@ -43,7 +43,7 @@ import "server-only";
 import { sql, type SQL } from "drizzle-orm";
 import { FatalError, RetryableError } from "workflow";
 import { readQuery, writeDb } from "@/db/drizzle";
-import { lifecycleMayDispatch, mayBeConfirmed } from "@/lib/submissionStates";
+import { cancellationNotice, lifecycleMayDispatch, mayBeConfirmed } from "@/lib/submissionStates";
 import type { VerifiedOrderId, WriteCapability } from "@/lib/server/identity";
 import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
 import { ServiceNotConfigured } from "@/lib/server/serviceEnv";
@@ -518,7 +518,7 @@ function ownedBy(owner: Owner, effectId: string): { from: SQL; where: SQL } {
          AND sh.id = e.shipment_id AND sh.submission_id = ${scope.submissionId} AND sh.order_id = ${scope.orderId}
          AND s.id = sh.submission_id AND s.order_id = sh.order_id
          AND ${scope.generation === null ? sql`e.seq IS NULL` : sql`s.lifecycle_generation = ${scope.generation}`}
-         AND ${lifecycleMayDispatch(sql`s`)}`,
+         AND (${lifecycleMayDispatch(sql`s`)} OR ${cancellationNotice(sql`e`, sql`s`)})`,
   };
 }
 

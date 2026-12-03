@@ -29,6 +29,7 @@ const calls = {
   claim: [] as string[],
   release: [] as string[],
   customerEmail: [] as string[],
+  directPostmark: [] as string[],
   opsAlert: [] as string[],
   // Every mocked primitive pushes its name, so the ORDER of the chain is pinned.
   sequence: [] as string[],
@@ -40,6 +41,7 @@ type Live = {
   method: string;
   settling: boolean;
   registrationStatus: string | null;
+  registrationException?: string | null;
   attemptDispatched: boolean;
   locator: string | null;
   carrier: string | null;
@@ -75,6 +77,7 @@ const behaviour = {
   stored: { [SUB]: { kind: "stored", returnId: RET } } as Record<string, any>,
 };
 
+const NOTICE = "e0000000-0000-4000-8000-0000000000e1";
 const ORDER = { id: ORDER_ID, orderNumber: "#311148", email: "customer@example.com", locale: "es" };
 
 vi.mock("@/lib/orderAccess", () => ({ currentOrderId: async () => (behaviour.access ? ORDER_ID : null) }));
@@ -111,6 +114,8 @@ vi.mock("@/lib/server/submissionScope", () => ({
     calls.sequence.push("finish");
     if (behaviour.finishFails) throw new Error("neon: connection terminated");
     behaviour.live = null; // the submission is cancelled: it owns no lines any more
+    // F7: the cancellation notice, inserted with the cancellation.
+    return [NOTICE];
   },
 }));
 vi.mock("@/lib/server/shipping", () => ({
@@ -147,14 +152,20 @@ vi.mock("@/lib/server/opsAlert", () => ({
     calls.opsAlert.push(`${subject}::${body}`);
   },
 }));
+// F7: the customer email is the notice effect finishCancellation inserted,
+// started through the effect engine after the commit — never a direct send.
+vi.mock("@/lib/lifecycle/run", () => ({
+  startEffectDispatch: async (_orderId: string, effectId: string) => {
+    if (behaviour.emailFails) throw new Error("workflow start failed");
+    calls.customerEmail.push(effectId);
+    calls.sequence.push("email");
+    return { runId: "r" };
+  },
+}));
 vi.mock("axios", () => ({
   default: {
     post: async (url: string) => {
-      if (String(url).includes("postmarkapp.com")) {
-        if (behaviour.emailFails) throw new Error("postmark down");
-        calls.customerEmail.push(url);
-        calls.sequence.push("email");
-      }
+      if (String(url).includes("postmarkapp.com")) calls.directPostmark.push(url);
       return { status: 200 };
     },
   },
@@ -209,7 +220,8 @@ describe("cancelling an eligible return", () => {
     expect(calls.shopifyCancel).toEqual(["gid://shopify/Return/1"]);
     expect(calls.refund).toEqual([PAYMENT]);
     expect(calls.finish).toEqual([[SUB]]);
-    expect(calls.customerEmail).toHaveLength(1);
+    expect(calls.customerEmail).toEqual([NOTICE]);
+    expect(calls.directPostmark).toEqual([]);
   });
 
   it("runs the reversal chain in the exact documented order", async () => {
@@ -342,11 +354,12 @@ describe("when a step fails", () => {
     expect(alert).toContain(PAYMENT.paymentIntent);
   });
 
-  it("still emails the customer, and alerts a human, when the final write throws", async () => {
+  it("F7: when the final write throws, nothing is queued or sent, and the alert says the customer was not emailed", async () => {
     behaviour.finishFails = true;
     expect(await cancel()).toEqual({ ok: true, value: {} });
-    expect(calls.customerEmail).toHaveLength(1);
+    expect(calls.customerEmail).toHaveLength(0);
     expect(calls.opsAlert.join("\n")).toContain("NOT finished");
+    expect(calls.opsAlert.join("\n")).toContain("has NOT been emailed");
   });
 
   it("still reports success when the confirmation email fails", async () => {

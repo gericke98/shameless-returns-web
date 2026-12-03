@@ -144,6 +144,18 @@ export const cancellableAccepted = (s: SQL) => stateIn(s, CANCELLABLE);
 /** The submission was cancelled (its shipment and parcel go with it, F4-4a Codex F5). */
 export const cancelledState = (s: SQL) => stateIn(s, CANCELLED);
 
+/**
+ * F7 (Codex review 35f2719): the ONE effect a cancelled submission still
+ * dispatches — its own cancellation notice, `notify` keyed
+ * `cancelled:<that submission's id>` (explicit identity, inserted by
+ * finishCancellation in the transaction that cancels it). An explicit
+ * allow-list entry, not a bypass: any other effect of a cancelled submission
+ * stays undispatchable.
+ */
+export const cancellationNoticeKey = (submissionId: string) => `cancelled:${submissionId}`;
+export const cancellationNotice = (e: SQL, s: SQL) =>
+  sql`(${e}.seq IS NULL AND ${e}.kind = 'notify' AND ${e}.command_key = 'cancelled:' || ${s}.id::text AND ${cancelledState(s)})`;
+
 /** A cancellation holds it and has not finished it (stuck-cancellation
  *  recovery). Positive on purpose: a new state must never match by omission. */
 export const cancellationUnfinished = (s: SQL) => stateIn(s, CANCELLATION_UNFINISHED);

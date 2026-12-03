@@ -46,7 +46,7 @@ import { sql } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
-import { lifecycleMayDispatch } from "@/lib/submissionStates";
+import { cancellationNotice, lifecycleMayDispatch } from "@/lib/submissionStates";
 import { SEND_FENCE_SECONDS, type EffectKind } from "./effects";
 import { approvePrerequisite } from "./providers/amphoraApprove";
 import { stopsLifecycleSql } from "./lanes";
@@ -302,7 +302,7 @@ export async function unplannedEffectsToRecover(limit: number): Promise<Unplanne
          AND (
            (e.state = 'undispatched' AND e.created_at < now() - ${GRACE}::interval
              AND (CASE WHEN e.registration_id IS NOT NULL THEN r.state = 'live'
-                       ELSE ${lifecycleMayDispatch(sql`s`)}
+                       ELSE (${lifecycleMayDispatch(sql`s`)} OR ${cancellationNotice(sql`e`, sql`s`)})
                             AND (e.kind <> 'amphora_approve' OR ${approvePrerequisite(sql`sh`)}) END))
            OR (e.state = 'dispatched' AND e.dispatched_at < now() - make_interval(secs => ${SEND_FENCE_SECONDS}))
            OR (e.state = 'resolved' AND e.resolution = 'confirmed' AND e.applied_at IS NULL)

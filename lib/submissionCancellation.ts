@@ -11,17 +11,12 @@
 //
 // NOT "use server".
 import { sql } from "drizzle-orm";
-import db, { readQuery } from "@/db/drizzle";
-import { submissionForRow } from "@/lib/settlement/legacy";
+import { readQuery } from "@/db/drizzle";
+import type { OwnedPayment } from "@/lib/server/refundPayment";
 import { SHOPIFY_API_VERSION } from "@/lib/settlement/shopify";
 import { shopifyEnv } from "@/lib/server/serviceEnv";
-import type { VerifiedOrderId, VerifiedSubmission } from "@/lib/server/identity";
-import {
-  claimForCancellation,
-  releaseCancellation,
-  submissionOf,
-  type CancellationClaimOutcome,
-} from "@/lib/server/submissionScope";
+import type { VerifiedSubmission } from "@/lib/server/identity";
+import { claimForCancellation, type CancellationClaimOutcome } from "@/lib/server/submissionScope";
 import { describeErrorWithStack } from "@/lib/describeError";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -32,19 +27,12 @@ export type CancellationMember = {
   submission: VerifiedSubmission;
   /** The Shopify return this submission's lines are on — exactly one. */
   returnId: string;
-  /** What to refund in Stripe, and by which identity (key `cancel:<submissionId>`). */
-  payment:
-    | { kind: "none" }
-    /** The submission's own PaymentIntent, stored when its payment was verified. */
-    | { kind: "intent"; paymentIntent: string }
-    /** A legacy submission (recorded at this cancellation, D1) has no payment
-     *  of its own on record: the order's single portal payment is resolved
-     *  from the order — allowed only when it is the ONE submission cancelled. */
-    | { kind: "order-payment" };
+  /** R6/Q1: what to refund — the payment the submission owns, or nothing when it was free. */
+  payment: { kind: "none" } | { kind: "payment"; payment: OwnedPayment };
 };
 
 export type CancellationClaim =
-  | { ok: true; members: CancellationMember[] }
+  | { ok: true; member: CancellationMember }
   | { ok: false; reason: "already-settled" | "no-return" | "in-transit" }
   /** Membership or a payment could not be established: refused BEFORE any
    *  external effect, for a human (finding 3). */
@@ -63,6 +51,8 @@ const CLAIM_REFUSAL: Record<
   // F4-4a S3/R3-9: a shared legacy parcel is cancelled whole, by an operator
   // (`registration-ops cancel`); the customer cannot cancel part of it.
   "shared-parcel": "needs-support",
+  // Q1: one payment, several live submissions — refunding it is a human's call.
+  "shared-payment": "needs-support",
   settled: "already-settled",
   // An operator is deciding it (a settlement hold): to the customer, it is
   // already being processed.
@@ -70,143 +60,90 @@ const CLAIM_REFUSAL: Record<
   cancelled: "no-return",
 };
 
-type CancellableRow = {
-  id: number;
-  confirmed?: boolean | null;
-  refunded?: boolean | null;
-  return_line_item_id?: string | null;
-};
+type PaymentFacts = { id: string; paymentProvenance: string | null; paymentId: string | null; paymentIntent: string | null };
 
-/** Each submission's own return(s) and payment, from the database. */
-async function membersOf(submissions: readonly VerifiedSubmission[]): Promise<
-  Array<{ id: string; provenance: string; chargeCents: number; paymentIntent: string | null; returnIds: string[] }>
-> {
-  const rows = rowsOf(
+/** The submission's own return(s) and payment, from the database. */
+async function memberOf(sub: VerifiedSubmission): Promise<(PaymentFacts & { returnIds: string[] }) | null> {
+  const [r] = rowsOf(
     await readQuery(sql`
-      SELECT s.id, s.provenance, s.stripe_charge_cents, s.stripe_payment_intent,
+      SELECT s.id, s.payment_provenance, s.payment_id, pay.stripe_payment_intent,
              COALESCE(array_agg(DISTINCT p.return_id) FILTER (WHERE p.return_id IS NOT NULL), '{}') AS return_ids
         FROM return_submissions s
+        LEFT JOIN order_payments pay ON pay.id = s.payment_id AND pay.order_id = s.order_id
         LEFT JOIN submission_lines sl ON sl.submission_id = s.id
         LEFT JOIN productsorder p
           ON p.id = sl.productsorder_id AND p.return_line_item_id = sl.return_line_item_id
-       WHERE s.id IN (SELECT (jsonb_array_elements_text(${JSON.stringify(submissions.map((s) => s.id))}::jsonb))::uuid)
-         AND s.order_id = ${submissions[0]?.orderId ?? null}
-       GROUP BY s.id
+       WHERE s.id = ${sub.id} AND s.order_id = ${sub.orderId}
+       GROUP BY s.id, pay.stripe_payment_intent
     `)
   );
-  return rows.map((r) => ({
-    id: String(r.id),
-    provenance: String(r.provenance),
-    chargeCents: Number(r.stripe_charge_cents),
-    paymentIntent: r.stripe_payment_intent ? String(r.stripe_payment_intent) : null,
+  if (!r) return null;
+  return {
+    ...paymentFactsOf(r),
     returnIds: (Array.isArray(r.return_ids) ? r.return_ids : []).map(String),
-  }));
+  };
 }
 
+/** The payment columns as `cancellationPayment` reads them (both planners select the same three). */
+export const paymentFactsOf = (r: any): PaymentFacts => ({
+  id: String(r.id),
+  paymentProvenance: r.payment_provenance ? String(r.payment_provenance) : null,
+  paymentId: r.payment_id ? String(r.payment_id) : null,
+  paymentIntent: r.stripe_payment_intent ? String(r.stripe_payment_intent) : null,
+});
+
 /**
- * What a cancelled submission's fee refund is keyed to — ONE rule for the
- * customer's cancel and the registration command (F4-4a R3-9, Codex F4):
- * its own PaymentIntent when it paid; a legacy submission (no payment of its
- * own on record) the order's single portal payment, only when it is the ONE
- * submission cancelled; nothing when it was free.
+ * What a cancelled submission's refund is — ONE rule for the customer's
+ * cancel and the registration command (R6): the `order_payments` row it owns
+ * (`payment_id`, written by the paid acceptance or bound at cutover from
+ * evidence), or nothing when its provenance says it was free. Anything else —
+ * a legacy submission nobody has bound yet — is a human's, never resolved
+ * from the order.
  */
 export function cancellationPayment(
-  m: { id: string; provenance: string; chargeCents: number; paymentIntent: string | null },
-  cancelledTogether: number
+  m: PaymentFacts
 ): { ok: true; payment: CancellationMember["payment"] } | { ok: false; detail: string } {
-  if (m.provenance === "legacy") {
-    if (cancelledTogether !== 1) {
-      return { ok: false, detail: `legacy submission ${m.id} has no payment of its own and is cancelled with ${cancelledTogether - 1} other(s)` };
-    }
-    return { ok: true, payment: { kind: "order-payment" } };
+  if (m.paymentId) {
+    if (!m.paymentIntent) return { ok: false, detail: `submission ${m.id}: payment ${m.paymentId} is not this order's` };
+    return { ok: true, payment: { kind: "payment", payment: { id: m.paymentId, paymentIntent: m.paymentIntent } } };
   }
-  if (m.chargeCents > 0) {
-    if (!m.paymentIntent) return { ok: false, detail: `submission ${m.id} was paid but stores no PaymentIntent` };
-    return { ok: true, payment: { kind: "intent", paymentIntent: m.paymentIntent } };
-  }
-  return { ok: true, payment: { kind: "none" } };
+  if (m.paymentProvenance === "free") return { ok: true, payment: { kind: "none" } };
+  return { ok: false, detail: `submission ${m.id} has no payment binding (paid or free is not on record)` };
 }
 
 /**
- * Establish the COMPLETE set of submissions behind the return being cancelled,
- * with each one's own Shopify return and payment, then take them all. Every
- * confirmed, unsettled row must belong to a submission (a legacy one is
- * recorded first, D1); a row that cannot be mapped refuses the whole cancel
- * rather than being left out of it. All or nothing on the claim too: when
- * settlement holds any of them, the ones already taken are given back.
- * Nothing external has happened when this refuses.
+ * Take the ONE submission the customer named (R3) for cancellation, with its
+ * own Shopify return and payment. A submission whose parcel or payment is
+ * shared with another live submission is refused for a human (the claim
+ * decides both under its lock). Nothing external has happened when this
+ * refuses.
  */
-export async function claimOrderForCancellation(
-  orderId: VerifiedOrderId,
-  rows: ReadonlyArray<CancellableRow>
-): Promise<CancellationClaim> {
-  const current = rows.filter((r) => r.confirmed === true && r.refunded !== true);
-  if (current.length === 0) return { ok: false, reason: "no-return" };
-  const unmapped = current.filter((r) => !r.return_line_item_id);
-  if (unmapped.length > 0) {
+export async function claimSubmissionForCancellation(sub: VerifiedSubmission): Promise<CancellationClaim> {
+  const m = await memberOf(sub);
+  if (!m) return { ok: false, reason: "no-return" };
+  if (m.returnIds.length !== 1) {
+    return { ok: false, reason: "needs-support", detail: `submission ${m.id} is on ${m.returnIds.length} Shopify returns` };
+  }
+  const payment = cancellationPayment(m);
+  if (!payment.ok) return { ok: false, reason: "needs-support", detail: payment.detail };
+
+  const outcome = await claimForCancellation(sub);
+  if (outcome === "claimed") return { ok: true, member: { submission: sub, returnId: m.returnIds[0], payment: payment.payment } };
+  if (outcome === "shared-parcel") {
     return {
       ok: false,
       reason: "needs-support",
-      detail: `confirmed row(s) ${unmapped.map((r) => r.id).join(", ")} carry no Shopify return line item`,
+      detail: `submission ${sub.id} travels in a parcel with other live submissions: only the whole parcel is cancelled, by registration-ops cancel`,
     };
   }
-  const ids = new Set<string>();
-  for (const row of current) {
-    const found = await submissionForRow(orderId, row.id);
-    if (!found.ok) {
-      return { ok: false, reason: "needs-support", detail: `row ${row.id} belongs to no submission (${found.held})` };
-    }
-    ids.add(found.submissionId);
+  if (outcome === "shared-payment") {
+    return {
+      ok: false,
+      reason: "needs-support",
+      detail: `submission ${sub.id} shares its payment with another live submission: refund it by hand`,
+    };
   }
-  // Each one must be THIS order's (F1): a row's submission is only ever taken
-  // through the order the customer holds a session for.
-  const bound = new Map<string, VerifiedSubmission>();
-  for (const id of Array.from(ids)) {
-    const sub = await submissionOf(orderId, id);
-    if (!sub) {
-      return { ok: false, reason: "needs-support", detail: `submission ${id} does not belong to order ${orderId}` };
-    }
-    bound.set(id, sub);
-  }
-
-  const loaded = await membersOf(Array.from(bound.values()));
-  const members: CancellationMember[] = [];
-  for (const m of loaded) {
-    if (m.returnIds.length !== 1) {
-      return {
-        ok: false,
-        reason: "needs-support",
-        detail: `submission ${m.id} is on ${m.returnIds.length} Shopify returns`,
-      };
-    }
-    const payment = cancellationPayment(m, ids.size);
-    if (!payment.ok) return { ok: false, reason: "needs-support", detail: payment.detail };
-    members.push({ submission: bound.get(m.id)!, returnId: m.returnIds[0], payment: payment.payment });
-  }
-  if (members.length !== ids.size) {
-    return { ok: false, reason: "needs-support", detail: "a submission could not be loaded" };
-  }
-
-  const taken: VerifiedSubmission[] = [];
-  for (const m of members) {
-    const outcome = await claimForCancellation(m.submission);
-    if (outcome !== "claimed") {
-      for (const back of taken) await releaseCancellation(back);
-      if (outcome === "shared-parcel") {
-        return {
-          ok: false,
-          reason: "needs-support",
-          detail:
-            `submission ${m.submission.id} travels in a parcel with other live submissions: ` +
-            `only the whole parcel is cancelled, by registration-ops cancel`,
-        };
-      }
-      const reason = CLAIM_REFUSAL[outcome] as "already-settled" | "no-return" | "in-transit";
-      return { ok: false, reason };
-    }
-    taken.push(m.submission);
-  }
-  return { ok: true, members };
+  return { ok: false, reason: CLAIM_REFUSAL[outcome] as "already-settled" | "no-return" | "in-transit" };
 }
 
 const RETURN_CANCEL = `

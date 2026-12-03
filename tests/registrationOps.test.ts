@@ -130,7 +130,8 @@ describe("registration-ops cancel (R3-9)", () => {
       { state: "accepted", holder: "cancellation" },
     ]);
     // The fee is refunded like the customer's cancel: A paid, B was free.
-    expect(cancels.refunds).toEqual([`${a.id}:intent`]); // A paid; B was free
+    const [{ payment_id }] = await q(`SELECT payment_id FROM return_submissions WHERE id = $1`, [a.id]);
+    expect(cancels.refunds).toEqual([`payment-refund:${payment_id}:payment`]); // A's payment; B was free
     cancels.shopifyOk = true;
     expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/^cancelled parcel/);
     expect(cancels.amphora).toHaveLength(1);
@@ -153,24 +154,44 @@ describe("registration-ops cancel (R3-9)", () => {
 });
 
 describe("registration-ops cancel — Codex verification round", () => {
-  it("F4: a parcel of TWO legacy submissions is cancelled whole; the order's one portal payment is refunded once, for the parcel", async () => {
+  /** One payment that paid for every listed submission (R6: many submissions → one payment). */
+  async function sharePayment(ids: string[], intent = "pi_shared") {
+    await bindPaidSubmission(env.pg, ids[0], 500, intent);
+    const [{ payment_id }] = await q(`SELECT payment_id FROM return_submissions WHERE id = $1`, [ids[0]]);
+    for (const id of ids.slice(1)) {
+      await q(`UPDATE return_submissions SET replacement_value_cents = returned_value_cents + 500, net_cents = -500,
+                 stripe_charge_cents = 500, payment_id = $2, payment_provenance = 'paid' WHERE id = $1`, [id, payment_id]);
+    }
+    return String(payment_id);
+  }
+
+  it("R6: a parcel whose members share ONE payment refunds it once, keyed payment-refund:<payment id>", async () => {
     const { a, b, reg } = await sharedParcel();
-    await q(`UPDATE return_submissions SET provenance = 'legacy' WHERE id IN ($1, $2)`, [a.id, b.id]);
+    const pid = await sharePayment([a.id, b.id]);
     const o = await ops();
     expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/^cancelled parcel/);
-    const [{ id }] = await q(`SELECT id FROM registration_commands`);
-    expect(cancels.refunds).toEqual([`parcel-${id}:order-payment`]);
+    expect(cancels.refunds).toEqual([`payment-refund:${pid}:payment`]);
     expect(await q(`SELECT state FROM return_submissions WHERE id IN ($1, $2)`, [a.id, b.id])).toEqual([{ state: "cancelled" }, { state: "cancelled" }]);
   });
 
-  it("F4: a legacy submission of the order OUTSIDE the parcel shares its payment — refused before anything is sent, holds back", async () => {
+  it("R6: a payment that also paid for a live submission OUTSIDE the parcel — refused before anything is sent, holds back", async () => {
     const { a, b, reg } = await sharedParcel();
     const other = await seedSubmission(env.pg, { lines: [line(3)], parcel: false });
-    await q(`UPDATE return_submissions SET provenance = 'legacy' WHERE id IN ($1, $2, $3)`, [a.id, b.id, other.id]);
+    await sharePayment([a.id, b.id, other.id]);
     const o = await ops();
-    expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/shares the portal payment/);
+    expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/also paid for live submission/);
     expect(cancels.amphora).toEqual([]);
     expect(await q(`SELECT count(*)::int AS n FROM return_submissions WHERE holder IS NOT NULL`)).toEqual([{ n: 0 }]);
+  });
+
+  it("R6: a legacy member nobody bound to a payment is refused — never the order's payment", async () => {
+    const { a, b, reg } = await sharedParcel();
+    await q(`UPDATE return_submissions SET provenance = 'legacy', payment_provenance = NULL WHERE id IN ($1, $2)`, [a.id, b.id]);
+    await q(`UPDATE orders SET stripe_payment_intent = 'pi_order' WHERE id = '100'`);
+    const o = await ops();
+    expect(await o.cancelRegistration(sys as any, { registrationId: reg, by: "santi" }, providers, W)).toMatch(/no payment binding/);
+    expect(cancels.amphora).toEqual([]);
+    expect(cancels.refunds).toEqual([]);
   });
 
   it("New 1: a late rejection after an operator confirmed the unknown releases NOTHING — the holds stay, admission stays refused", async () => {
@@ -283,5 +304,51 @@ describe("registration-ops allocate / reissue / link / investigations", () => {
     expect(await q(`SELECT resolved_by, resolution_evidence FROM receipt_shortfalls WHERE id = $1`, [id])).toEqual([
       { resolved_by: "santi", resolution_evidence: { note: "customer kept one" } },
     ]);
+  });
+});
+
+describe("registration-ops release-failed (§6)", () => {
+  async function failed() {
+    const a = await seedSubmission(env.pg, { lines: [line(1)], parcel: { received: "none" } });
+    await q(`UPDATE return_submissions SET state = 'failed', failed_at = now(), failed_reason = 'test' WHERE id = $1`, [a.id]);
+    const [sh] = await q(`SELECT id FROM return_shipments WHERE submission_id = $1`, [a.id]);
+    return { a, shipmentId: sh.id as string };
+  }
+  const effect = (shipmentId: string, state: string) =>
+    q(`INSERT INTO shipment_effects (shipment_id, kind, seq, command_key, state, claim_token, generation, request, dispatched_at, outcome_at)
+       VALUES ($1, 'correos_label', 1, '', $2, gen_random_uuid(), 0, '{}'::jsonb, now(), CASE WHEN $2 = 'unknown' THEN now() END)`, [shipmentId, state]);
+
+  it("failed → cancelled with who and why; its shipment and parcel cancelled; its lines freed; nothing refunded", async () => {
+    const { a } = await failed();
+    const o = await ops();
+    expect(await o.releaseFailed(sys as any, { submissionId: a.id, by: "santi", evidence: "customer gave up, refunded by hand" }, W)).toMatch(/^released/);
+    expect(await q(`SELECT state, cancelled_by, cancel_evidence FROM return_submissions WHERE id = $1`, [a.id])).toEqual([
+      { state: "cancelled", cancelled_by: "santi", cancel_evidence: "customer gave up, refunded by hand" },
+    ]);
+    expect(await q(`SELECT cancelled_at IS NOT NULL AS c FROM return_shipments WHERE submission_id = $1`, [a.id])).toEqual([{ c: true }]);
+    expect(await q(`SELECT state FROM parcel_registrations WHERE id = $1`, [a.registrationId])).toEqual([{ state: "cancelled" }]);
+    expect(await q(`SELECT confirmed, return_id FROM productsorder WHERE id = 1`)).toEqual([{ confirmed: false, return_id: null }]);
+  });
+
+  it("refused while an effect may still land (dispatched or unknown), once settlement planned money, or when not failed", async () => {
+    const o = await ops();
+    for (const state of ["dispatched", "unknown"]) {
+      await env.reset();
+      const { a, shipmentId } = await failed();
+      await effect(shipmentId, state);
+      expect(await o.releaseFailed(sys as any, { submissionId: a.id, by: "santi", evidence: "x" }, W)).toMatch(/dispatched or unknown/);
+      expect(await q(`SELECT state FROM return_submissions WHERE id = $1`, [a.id])).toEqual([{ state: "failed" }]);
+    }
+    await env.reset();
+    const accepted = await seedSubmission(env.pg, { lines: [line(1)], parcel: { received: "none" } });
+    expect(await o.releaseFailed(sys as any, { submissionId: accepted.id, by: "santi", evidence: "x" }, W)).toMatch(/not failed/);
+  });
+
+  it("needs --by and --evidence; a dry run writes nothing", async () => {
+    const { a } = await failed();
+    const o = await ops();
+    await expect(o.releaseFailed(sys as any, { submissionId: a.id, by: "santi", evidence: "" }, W)).rejects.toThrow(/--evidence/);
+    expect(await o.releaseFailed(sys as any, { submissionId: a.id, by: "santi", evidence: "x" }, { write: false })).toMatch(/^would release/);
+    expect(await q(`SELECT state FROM return_submissions WHERE id = $1`, [a.id])).toEqual([{ state: "failed" }]);
   });
 });

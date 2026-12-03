@@ -23,9 +23,19 @@ import { randomUUID } from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { SystemTarget } from "@/lib/server/identity";
-import { cancellationPayment, type CancellationMember } from "@/lib/submissionCancellation";
+import { cancellationPayment, paymentFactsOf, type CancellationMember } from "@/lib/submissionCancellation";
+import { paymentRefundKey } from "@/lib/server/refundPayment";
 import { SEND_FENCE_SECONDS } from "@/lib/lifecycle/effects";
-import { cancellableAccepted, cancelledState, isAwaitingPayment, isReconciled } from "@/lib/submissionStates";
+import {
+  cancellableAccepted,
+  cancelledState,
+  failedSubmission,
+  isAwaitingPayment,
+  isFailedSubmission,
+  isReconciled,
+  ownsItsLines,
+} from "@/lib/submissionStates";
+import { rowNotHeldBySettlement } from "@/lib/server/submissionScope";
 import { recordLegacyParcel, recordParcelDecision, type ParcelDecisionPayload } from "./legacyParcel";
 import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, rowHolders, rowLocks, withFrozenMembers } from "./locks";
 
@@ -370,6 +380,75 @@ export async function awaitingRegistration(
   return rows.length ? `${input.registrationId} awaiting registration` : `refused or already marked: ${input.registrationId}`;
 }
 
+// ── release-failed (§6, T9 R1-8) ─────────────────────────────────────────────
+
+/**
+ * A `failed` submission an operator has decided to let go: `failed →
+ * cancelled` (audited by --by / --evidence), its shipment cancelled, its parcel
+ * too when no other live shipment travels in it, its lines freed. Refused
+ * while any of its effects may still be landing (`dispatched | unknown`) or
+ * once settlement planned an operation for it. Money stays a human decision:
+ * nothing is refunded here.
+ */
+export async function releaseFailed(
+  job: SystemTarget,
+  input: { submissionId: string; by: string; evidence: string },
+  opts: { write: boolean }
+): Promise<string> {
+  need(input.by, "--by");
+  need(input.evidence, "--evidence");
+  const id = input.submissionId;
+  const [sub] = rowsOf(
+    await readQuery(sql`
+      SELECT s.id, s.state, s.order_id,
+             (SELECT count(*) FROM shipment_effects e JOIN return_shipments sh ON sh.id = e.shipment_id
+               WHERE sh.submission_id = s.id AND e.state IN ('dispatched', 'unknown'))::int AS in_flight,
+             EXISTS (SELECT 1 FROM settlement_operations o WHERE o.submission_id = s.id) AS ledger
+        FROM return_submissions s WHERE s.id = ${id}`)
+  );
+  if (!sub) return `refused: no submission ${id}`;
+  if (!isFailedSubmission(String(sub.state))) return `refused: submission ${id} is ${sub.state}, not failed`;
+  if (Number(sub.in_flight) > 0) return `refused: ${sub.in_flight} effect(s) of ${id} are dispatched or unknown — resolve them first`;
+  if (sub.ledger === true) return `refused: settlement planned operations for ${id} — a human decides its money`;
+  if (!opts.write) return `would release failed submission ${id} (order ${sub.order_id}) as cancelled`;
+
+  const sh = sql`(SELECT sh.id FROM return_shipments sh WHERE sh.submission_id = ${id})`;
+  const results = await writeDb(job).transact([
+    // R3-5: submission, its shipment, its parcel.
+    sql`SELECT id FROM return_submissions WHERE id = ${id} FOR UPDATE`,
+    sql`SELECT id FROM return_shipments WHERE submission_id = ${id} FOR UPDATE`,
+    sql`SELECT r.id FROM parcel_registrations r
+         WHERE r.id IN (SELECT sh.registration_id FROM return_shipments sh WHERE sh.submission_id = ${id}) FOR UPDATE`,
+    // The decision, re-checked under the locks.
+    sql`
+      UPDATE return_submissions
+         SET state = 'cancelled', cancelled_by = ${input.by}, cancel_evidence = ${input.evidence}
+       WHERE id = ${id} AND ${failedSubmission(sql`return_submissions`)} AND holder IS NULL
+         AND NOT EXISTS (SELECT 1 FROM shipment_effects e WHERE e.shipment_id IN ${sh} AND e.state IN ('dispatched', 'unknown'))
+         AND NOT EXISTS (SELECT 1 FROM settlement_operations o WHERE o.submission_id = ${id})
+      RETURNING id`,
+    sql`
+      UPDATE return_shipments sh SET cancelled_at = now()
+       WHERE sh.submission_id = ${id} AND sh.cancelled_at IS NULL
+         AND EXISTS (SELECT 1 FROM return_submissions s WHERE s.id = ${id} AND ${cancelledState(sql`s`)})`,
+    sql`
+      UPDATE parcel_registrations r SET state = 'cancelled', cancelled_at = now()
+       WHERE r.state = 'live'
+         AND r.id IN (SELECT sh.registration_id FROM return_shipments sh WHERE sh.submission_id = ${id})
+         AND NOT EXISTS (SELECT 1 FROM return_shipments other WHERE other.registration_id = r.id AND other.cancelled_at IS NULL)`,
+    sql`
+      UPDATE productsorder p
+         SET confirmed = false, return_id = NULL, return_line_item_id = NULL, action = NULL,
+             reason = NULL, notes = NULL, new_variant_id = NULL, new_variant_title = NULL, changed = false
+       WHERE p.id IN (SELECT sl.productsorder_id FROM submission_lines sl WHERE sl.submission_id = ${id})
+         AND EXISTS (SELECT 1 FROM return_submissions s WHERE s.id = ${id} AND ${cancelledState(sql`s`)})
+         AND ${rowNotHeldBySettlement(sql`p`)}`,
+  ]);
+  return (results[3] ?? []).length === 1
+    ? `released ${id}: cancelled by ${input.by}; its lines are free`
+    : `refused: ${id} changed while it was being released — read it again`;
+}
+
 // ── release-stale (R3-3) ─────────────────────────────────────────────────────
 
 export type StaleSettler = (submissionId: string) => Promise<{ kind: "released" | "paid" | "unsettled"; detail?: string }>;
@@ -671,49 +750,45 @@ async function releaseWithTransition(
 
 async function planOf(reg: any, command: any): Promise<{ ok: true; plan: CancelPlan } | { ok: false; detail: string }> {
   const members = command.members as string[];
+  const ids = sql`${`{${members.join(",")}}`}::uuid[]`;
   const rows = rowsOf(
     await readQuery(sql`
-      SELECT s.id, s.provenance, s.stripe_charge_cents, s.stripe_payment_intent,
+      SELECT s.id, s.payment_provenance, s.payment_id, pay.stripe_payment_intent,
              COALESCE(k.shopify_return_id, s.shopify_return_id) AS return_gid
         FROM return_submissions s
+        LEFT JOIN order_payments pay ON pay.id = s.payment_id AND pay.order_id = s.order_id
         LEFT JOIN registration_links k ON k.registration_id = ${reg.id} AND k.submission_id = s.id
-       WHERE s.id = ANY (${`{${members.join(",")}}`}::uuid[]) AND s.order_id = ${reg.order_id}
+       WHERE s.id = ANY (${ids}) AND s.order_id = ${reg.order_id}
        ORDER BY s.id`)
   );
   if (rows.length !== members.length) return { ok: false, detail: "a frozen member is not of the parcel's order" };
   const plan: CancelPlan = { members, refunds: [], returns: [] };
-  const legacy = rows.filter((r) => String(r.provenance) === "legacy").map((r) => String(r.id));
   for (const r of rows) {
     if (!r.return_gid) return { ok: false, detail: `submission ${r.id} is on no Shopify return` };
     if (!plan.returns.includes(String(r.return_gid))) plan.returns.push(String(r.return_gid));
-    if (String(r.provenance) === "legacy") continue;
-    const paid = cancellationPayment(
-      { id: String(r.id), provenance: String(r.provenance), chargeCents: Number(r.stripe_charge_cents ?? 0),
-        paymentIntent: r.stripe_payment_intent ? String(r.stripe_payment_intent) : null },
-      1
-    );
+    // R6: the one rule the customer's cancel uses — the payment the member
+    // owns, or nothing when it was free; an unbound one is a human's.
+    const paid = cancellationPayment(paymentFactsOf(r));
     if (!paid.ok) return { ok: false, detail: paid.detail };
-    if (paid.payment.kind !== "none") plan.refunds.push({ key: String(r.id), payment: paid.payment });
+    if (paid.payment.kind === "none") continue;
+    // One refund per PAYMENT, keyed payment-refund:<payment id>: members that
+    // paid together are refunded once.
+    const key = paymentRefundKey(paid.payment.payment.id);
+    if (!plan.refunds.some((f) => f.key === key)) plan.refunds.push({ key, payment: paid.payment });
   }
-  if (legacy.length > 0) {
-    // Legacy submissions have no payment of their own: the order's ONE portal
-    // payment is theirs together (the customer rule's "the one submission
-    // cancelled", at parcel level). It is refunded once, for the parcel —
-    // only when every legacy submission of the order that is not already
-    // cancelled is in this cancel; otherwise part of it pays for a return
-    // that stays, and a human decides.
-    const [other] = rowsOf(
-      await readQuery(sql`
-        SELECT s.id FROM return_submissions s
-         WHERE s.order_id = ${reg.order_id} AND s.provenance = 'legacy'
-           AND NOT ${cancelledState(sql`s`)}
-           AND NOT (s.id = ANY (${`{${legacy.join(",")}}`}::uuid[]))
-         LIMIT 1`)
-    );
-    if (other) {
-      return { ok: false, detail: `legacy submission ${other.id} of order ${reg.order_id} shares the portal payment and is not in this parcel` };
-    }
-    plan.refunds.push({ key: `parcel-${command.id}`, payment: { kind: "order-payment" } });
+  // A payment that also paid for a live submission outside this parcel is not
+  // ours to refund whole: part of it pays for a return that stays.
+  const [other] = rowsOf(
+    await readQuery(sql`
+      SELECT o.id, o.payment_id FROM return_submissions o
+       WHERE o.order_id = ${reg.order_id}
+         AND o.payment_id IN (SELECT s.payment_id FROM return_submissions s WHERE s.id = ANY (${ids}) AND s.payment_id IS NOT NULL)
+         AND NOT (o.id = ANY (${ids}))
+         AND ${ownsItsLines(sql`o`)}
+       LIMIT 1`)
+  );
+  if (other) {
+    return { ok: false, detail: `payment ${other.payment_id} also paid for live submission ${other.id}, which is not in this parcel` };
   }
   return { ok: true, plan };
 }

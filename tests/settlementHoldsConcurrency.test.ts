@@ -40,7 +40,7 @@ const SHORT = [{ sku: V, need: 1, available: 0, earlier: 0 }];
 const exchangeLines = () => [line(1, { action: "CAMBIO", newVariantId: V, payCents: 0 }), line(2)];
 
 async function heldSubmission() {
-  const seeded = await seedSubmission(env.pool as any, { lines: exchangeLines() });
+  const seeded = await seedSubmission(env.pool as any, { lines: exchangeLines(), parcel: { received: "none" } });
   const { insertHold } = await ledger();
   const { holdId } = await insertHold(sys, { submissionId: seeded.id, seenSeq: 0, short: SHORT });
   return { seeded, holdId };

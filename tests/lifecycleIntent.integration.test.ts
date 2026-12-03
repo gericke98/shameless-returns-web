@@ -239,7 +239,9 @@ describe.each(LANES)("Stripe webhook — $name", (lane) => {
     expect((await deliver()).status).toBe(200);
     const [after] = await submissions();
     expect(after.stripe_payment_intent).toBe("pi_test_1");
-    expect((await q(`SELECT stripe_payment_intent FROM orders WHERE id = $1`, [ORDER]))[0].stripe_payment_intent).toBe("pi_test_1");
+    // Q1: the payment is the submission's (order_payments); the order row is not written.
+    expect((await q(`SELECT p.stripe_payment_intent FROM order_payments p WHERE p.id = $1`, [after.payment_id]))[0].stripe_payment_intent).toBe("pi_test_1");
+    expect((await q(`SELECT stripe_payment_intent FROM orders WHERE id = $1`, [ORDER]))[0].stripe_payment_intent).toBeNull();
     await expectIntent(sub.id, lane);
     const run = await expectOneRunOwn(sub.id, lane);
     const before = await intentOf(sub.id);

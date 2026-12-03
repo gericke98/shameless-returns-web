@@ -225,3 +225,5 @@ export const isCancelled = member(CANCELLED);
 export const isFailedSubmission = member(FAILED);
 /** F4-2 R5/Q2: the command behind this submission reached intent (replay → /success). */
 export const isSubmittedCommand = member(COMMAND_SUBMITTED);
+/** A customer cancellation may take it (the claim's `cancellableAccepted`). */
+export const isCancellableAccepted = member(CANCELLABLE);

@@ -138,13 +138,12 @@ beforeEach(() => {
 });
 
 describe("the Stripe webhook records intent and starts the lifecycle", () => {
-  it("accepts the session's own submission, stores the intent, then starts that submission's run", async () => {
+  it("accepts the session's own submission (which owns its payment, Q1), then starts that submission's run — no order write", async () => {
     const res: any = await post();
 
     expect(res.status).toBe(200);
     expect(calls).toEqual([
       "accept:sub-1:cs_test_1",
-      "store-intent:pi_3U0QOAJSZ88eqCu00q2IRbdy",
       `start:${ORDER_ID}:sub-1:g0`,
     ]);
     expect(alerts).toHaveLength(0);

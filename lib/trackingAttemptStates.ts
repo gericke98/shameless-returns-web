@@ -15,3 +15,12 @@ export const claimsNumber = (t: SQL) => sql`(${t}.state IN ('verified', 'superse
 
 /** The attempt was verified at some point (it is `verified`, or `superseded` since). */
 export const everVerified = (t: SQL) => sql`${t}.state IN ('verified', 'superseded')`;
+
+/**
+ * R4: the customer has told us the parcel is posted — an attempt was
+ * submitted, or verified at some point (a `superseded` one was verified
+ * first, so it counts too). Cancellation treats this as "dispatched", in the
+ * page's eligibility and in the locked claim alike.
+ */
+export const ATTEMPT_DISPATCHED_STATES = ["submitted", "verified", "superseded"] as const;
+export const attemptDispatched = (t: SQL) => sql`${t}.state IN ('submitted', 'verified', 'superseded')`;

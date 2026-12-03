@@ -47,8 +47,8 @@ export async function seedSubmission(
   await pg.query(
     `INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents,
        outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
-       stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at)
-     VALUES ($1, $2, 'accepted', $3, 'CORREOS', 0, 0, 0, $4, 0, $4, 0, 0, $4, $5, now())`,
+       stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at, payment_provenance)
+     VALUES ($1, $2, 'accepted', $3, 'CORREOS', 0, 0, 0, $4, 0, $4, 0, 0, $4, $5, now(), 'free')`,
     [id, orderId, opts.tender ?? "refund", owed, opts.residualCents ?? 0]
   );
   for (const l of lines) {

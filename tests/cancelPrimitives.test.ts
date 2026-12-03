@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
-import { vid } from "./support/verified";
+import { vid, vsub } from "./support/verified";
 
 // The cancellation primitives, moved out of the "use server" db/queries.ts into
 // lib/submissionCancellation.ts (S2 plan L2). The reset now runs as SQL inside
@@ -86,123 +86,64 @@ describe("cancelShopifyReturn", () => {
   });
 });
 
-const lib = () => import("@/lib/submissionCancellation");
+const row = async (id: number) => (await env.pg.query<any>("SELECT * FROM productsorder WHERE id = $1", [id])).rows[0];
 
-async function seed() {
-  await env.pg.exec(`
-    INSERT INTO orders (id, order_number, locator, carrier, carrier_url, return_status,
-      stripe_payment_intent, return_method, return_submitted_at, tracking_submitted_at,
-      tracking_nudge_stage)
-    VALUES ('1', '#1', 'PK1', 'UPS', 'https://t', 'APROVED', 'pi_1', 'SELF',
-            '2026-08-18T09:00:00Z', NULL, 1),
-           ('2', '#2', 'PK2', 'UPS', 'https://t2', 'APROVED', 'pi_2', 'SELF',
-            '2026-08-18T09:00:00Z', NULL, 1);
-    INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id,
-      price, quantity, changed, action, reason, notes, new_variant_title, new_variant_id,
-      confirmed, return_id, return_line_item_id, refunded)
-    VALUES (1, '1', 'li1', 'p', 't', 'M', 'v1', '50.00', 1, true, 'CAMBIO', 'size', 'n', 'L',
-            'gid://shopify/ProductVariant/9', true, 'gid://shopify/Return/1',
-            'gid://shopify/ReturnLineItem/1', NULL),
-           (2, '1', 'li2', 'p', 't', 'M', 'v2', '50.00', 1, false, 'DEVOLUCIÓN', 'fit', NULL, NULL,
-            NULL, true, 'gid://shopify/Return/1', 'gid://shopify/ReturnLineItem/2', true),
-           (3, '2', 'li3', 'p', 't', 'M', 'v1', '50.00', 1, true, 'CAMBIO', 'size', 'n', 'L',
-            'gid://shopify/ProductVariant/9', true, 'gid://shopify/Return/2',
-            'gid://shopify/ReturnLineItem/3', NULL);`);
-}
+// R3 / §5: the cancellation's final transaction frees ONLY the cancelled
+// submission's lines (those its submission_lines reference) and never writes
+// the order row, which is frozen at cutover.
+describe("finishCancellation frees the cancelled submission's lines", () => {
+  async function twoOnOneOrder() {
+    const { seedSubmission } = await import("./support/settlementSeed");
+    const { line } = await import("./support/planFixtures");
+    const a = await seedSubmission(env.pg, { lines: [line(1), line(2)], parcel: { received: "none" } });
+    const b = await seedSubmission(env.pg, { lines: [line(3)], parcel: { received: "none" } });
+    await env.pg.exec(`
+      UPDATE productsorder SET changed = true, reason = 'size', notes = 'n', new_variant_title = 'L',
+                               new_variant_id = 'gid://shopify/ProductVariant/9' WHERE id = 1;
+      UPDATE productsorder SET refunded = true WHERE id = 2;
+      UPDATE orders SET locator = 'PK1', carrier = 'UPS', return_method = 'SELF', stripe_payment_intent = 'pi_1' WHERE id = '100';`);
+    const { claimForCancellation } = await import("@/lib/server/submissionScope");
+    expect(await claimForCancellation(vsub("100", a.id))).toBe("claimed");
+    return { a, b };
+  }
+  const finish = async (id: string) =>
+    (await import("@/lib/server/submissionScope")).finishCancellation(vid("100"), [vsub("100", id)]);
 
-const order = async (id: string) =>
-  (await env.pg.query<any>("SELECT * FROM orders WHERE id = $1", [id])).rows[0];
-const row = async (id: number) =>
-  (await env.pg.query<any>("SELECT * FROM productsorder WHERE id = $1", [id])).rows[0];
-
-// `resetOrderReturn` is no longer a function of its own (F1): its statements
-// run only inside `finishCancellation`'s transaction. A cancellation holding
-// no submissions runs exactly those statements.
-const resetOrderReturn = async (id: string) =>
-  (await import("@/lib/server/submissionScope")).finishCancellation(vid(id), []);
-
-describe("resetOrderReturn", () => {
-  it("clears the tracking the cancelled return carried", async () => {
-    await seed();
-    await resetOrderReturn("1");
-
-    expect(await order("1")).toMatchObject({
-      locator: null, carrier: null, carrier_url: null, return_status: null,
-    });
-  });
-
-  it("clears the Stripe payment intent, so the NEXT return cannot reuse it", async () => {
-    // Leaving `pi_1` behind poisons the next cancellation: a FREE second
-    // return would be handed the old intent, and a paid one whose intent write
-    // failed would never reach the session-lookup fallback.
-    await seed();
-    await resetOrderReturn("1");
-
-    expect((await order("1")).stripe_payment_intent).toBeNull();
-  });
-
-  it("clears the self-booked columns, so the cancelled return is neither chased nor blocking", async () => {
-    // Cancel-before-posting is the PRIMARY self-booked cancel path. A
-    // surviving `return_submitted_at` swallows the next self-booked return
-    // (`if (order.returnSubmittedAt) return 200;`), and a surviving null
-    // `tracking_submitted_at` gets the customer nudged about a cancelled one.
-    await seed();
-    await resetOrderReturn("1");
-
-    const o = await order("1");
-    expect(o).toMatchObject({
-      return_method: null, return_submitted_at: null, tracking_submitted_at: null,
-      tracking_nudge_stage: 0,
-    });
-    // The sweep's own predicate, evaluated by Postgres on the reset row.
-    const chased = await env.pg.query<any>(
-      `SELECT 1 FROM orders WHERE id = '1' AND return_method = 'SELF'
-         AND return_submitted_at IS NOT NULL AND tracking_submitted_at IS NULL
-         AND tracking_nudge_stage < 2`
-    );
-    expect(chased.rows).toHaveLength(0);
-  });
-
-  it("touches only the one order, not the whole table", async () => {
-    await seed();
-    await resetOrderReturn("1");
-
-    expect((await order("2")).locator).toBe("PK2");
-    expect((await row(3)).confirmed).toBe(true);
-    expect((await row(3)).return_id).toBe("gid://shopify/Return/2");
-  });
-
-  it("clears the confirmation and the Shopify return ids from every line", async () => {
-    await seed();
-    await resetOrderReturn("1");
-
+  it("clears its lines' confirmation, Shopify return ids, selections and exchange flag; keeps `refunded`", async () => {
+    const { a } = await twoOnOneOrder();
+    await finish(a.id);
     for (const id of [1, 2]) {
-      expect(await row(id)).toMatchObject({ confirmed: false, return_id: null, return_line_item_id: null });
+      expect(await row(id)).toMatchObject({
+        confirmed: false, return_id: null, return_line_item_id: null, changed: false,
+        action: null, reason: null, notes: null, new_variant_id: null, new_variant_title: null,
+      });
     }
-  });
-
-  it("keeps `refunded` — the permanent record that a garment was settled", async () => {
-    await seed();
-    await resetOrderReturn("1");
-
+    // The permanent record that a garment was settled.
     expect((await row(2)).refunded).toBe(true);
   });
 
-  it("clears the exchange flag, not just the exchange data", async () => {
-    // `changed` alone left a cancelled line struck through next to nothing
-    // (#311258, cancelled 2026-08-13).
-    await seed();
-    await resetOrderReturn("1");
-
-    expect((await row(1)).changed).toBe(false);
+  it("leaves another live submission's lines on the same order untouched", async () => {
+    const { a } = await twoOnOneOrder();
+    await finish(a.id);
+    expect(await row(3)).toMatchObject({ confirmed: true, return_id: "gid://shopify/Return/1" });
   });
 
-  it("clears the customer's selections so they get a clean wizard", async () => {
-    await seed();
-    await resetOrderReturn("1");
+  it("R3: a confirmed row no submission references (not this cancel's) is untouched", async () => {
+    const { a } = await twoOnOneOrder();
+    await env.pg.exec(`
+      INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price, quantity,
+        changed, action, confirmed, return_id, return_line_item_id)
+      VALUES (9, '100', 'li-9', 'p', 't', 'M', 'v', '10.00', 1, false, 'DEVOLUCIÓN', true,
+              'gid://shopify/Return/9', 'gid://shopify/ReturnLineItem/9')`);
+    await finish(a.id);
+    expect(await row(9)).toMatchObject({ confirmed: true, return_id: "gid://shopify/Return/9", action: "DEVOLUCIÓN" });
+  });
 
-    expect(await row(1)).toMatchObject({
-      action: null, reason: null, notes: null, new_variant_id: null, new_variant_title: null,
+  it("never writes the order row", async () => {
+    const { a } = await twoOnOneOrder();
+    await finish(a.id);
+    expect((await env.pg.query<any>("SELECT locator, carrier, return_method, stripe_payment_intent FROM orders WHERE id = '100'")).rows[0]).toEqual({
+      locator: "PK1", carrier: "UPS", return_method: "SELF", stripe_payment_intent: "pi_1",
     });
   });
 });

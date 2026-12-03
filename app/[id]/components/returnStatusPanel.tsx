@@ -53,6 +53,8 @@ function isCancelBlockedReason(reason: string): reason is CancelBlockedReason {
 type Props = {
   decision: CancelDecision;
   orderId: string;
+  /** R3: the cancel names this return's submission. */
+  submissionId: string;
   locator: string | null;
   carrier: string | null;
 };
@@ -60,7 +62,7 @@ type Props = {
 type FailedKey = "blockedInTransit" | "blockedSettled" | "blockedUnreadable" | "failed";
 type FailedMessage = { cancel: FailedKey } | { action: "orderMismatch" | "notAdmin" | "invalidInput" | "failed" };
 
-export function ReturnStatusPanel({ decision, orderId, locator, carrier }: Props) {
+export function ReturnStatusPanel({ decision, orderId, submissionId, locator, carrier }: Props) {
   const t = useT();
   const [confirming, setConfirming] = useState(false);
   const [done, setDone] = useState(false);
@@ -76,7 +78,7 @@ export function ReturnStatusPanel({ decision, orderId, locator, carrier }: Props
       // unknown, so the page recomputes eligibility from the database and the
       // generic message points the customer at support with their order
       // number, the right next step whichever way it went.
-      const outcome = await callAction(cancelReturn, { expectedOrderId: orderId });
+      const outcome = await callAction(cancelReturn, { expectedOrderId: orderId, submissionId });
       setConfirming(false);
       if (outcome.kind === "unknown") {
         console.error(`Cancel request failed for order ${orderId}:`, outcome.error);

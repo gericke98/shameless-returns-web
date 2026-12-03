@@ -24,7 +24,7 @@ vi.mock("next/navigation", () => ({
   useRouter: () => ({ replace: () => {}, refresh: () => refreshed.push("refresh") }),
 }));
 vi.mock("@/actions/cancelReturn", () => ({
-  cancelReturn: (input: { expectedOrderId: string }) => cancelReturnFunction(input.expectedOrderId),
+  cancelReturn: (input: { expectedOrderId: string; submissionId: string }) => cancelReturnFunction(input.expectedOrderId, input.submissionId),
 }));
 
 import { ReturnStatusPanel } from "@/app/[id]/components/returnStatusPanel";
@@ -35,6 +35,7 @@ import type { CancelDecision } from "@/lib/cancelEligibility";
 
 const ORDER_ID = "13217168851270";
 const LOCATOR = "PQAZXT9800005420128110D";
+const SUBMISSION_ID = "5b0c3f0e-7f7e-4a51-9a51-0d1f2c3b4a5d";
 
 function renderPanel(
   decision: CancelDecision,
@@ -46,6 +47,7 @@ function renderPanel(
       <ReturnStatusPanel
         decision={decision}
         orderId={ORDER_ID}
+        submissionId={SUBMISSION_ID}
         locator={locator}
         carrier={null}
       />
@@ -92,6 +94,12 @@ describe("the return panel", () => {
     renderPanel(CANCELLABLE);
 
     expect(screen.getByRole("button", { name: es.cancel.button })).toBeTruthy();
+  });
+
+  it("F4-2 R3: the cancel names this panel's submission", async () => {
+    renderPanel(CANCELLABLE);
+    await cancelAndConfirm();
+    expect(cancelReturnFunction).toHaveBeenCalledWith(ORDER_ID, SUBMISSION_ID);
   });
 
   it("asks for confirmation before doing anything", async () => {

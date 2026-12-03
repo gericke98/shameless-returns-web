@@ -12,6 +12,8 @@
  *   allocate              --registration <id> --sku <sku> --rows <po,po>  (each row's whole quantity) --by --evidence
  *   awaiting-registration --registration <id> --by
  *   release-stale         --submission <id> --by
+ *   release-failed        --submission <id> --by --evidence   (failed → cancelled; money stays a human decision)
+ *   release-number        --order <id> --attempt <id> --by --evidence   (Q6: free a verified tracking number)
  *   resolve-shortfall     --shortfall <id> --by --evidence
  *   bind-shortfall        --shortfall <id> --registration <id> --by
  *   reissue               --registration <id> [--label <id>] [--locator <x> --carrier <x>] --by --evidence
@@ -39,6 +41,7 @@ async function main() {
       order: { type: "string" },
       registration: { type: "string" },
       submission: { type: "string" },
+      attempt: { type: "string" },
       return: { type: "string" },
       row: { type: "string" },
       kind: { type: "string" },
@@ -102,6 +105,22 @@ async function main() {
     case "release-stale": {
       const { staleSettler } = await import("@/lib/parcels/providers");
       result = await ops.releaseStale({ submissionId: need(v.submission, "submission"), by }, staleSettler((id) => systemTarget(id, "registration-ops")), write);
+      break;
+    }
+    case "release-failed":
+      result = await ops.releaseFailed(job, { submissionId: need(v.submission, "submission"), by, evidence }, write);
+      break;
+    case "release-number": {
+      if (!by || !evidence) throw new Error("release-number: --by and --evidence are required");
+      const order = need(v.order, "order");
+      const attempt = need(v.attempt, "attempt");
+      if (!write.write) {
+        result = `would release the number held by attempt ${attempt} of order ${order}`;
+        break;
+      }
+      const { releaseTrackingNumber } = await import("@/lib/selfTracking");
+      const released = await releaseTrackingNumber(systemTarget(order, "registration-ops"), attempt, by, evidence);
+      result = released ? `released the number of attempt ${attempt}` : `refused: attempt ${attempt} holds no number of order ${order}`;
       break;
     }
     case "resolve-shortfall":

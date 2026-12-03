@@ -1,121 +1,113 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { vid, vsub } from "./support/verified";
+import { vsub } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
 import { bindPaidSubmission, seedSubmission } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
-import { configureShopify } from "./support/serviceEnv";
 
-// Settlement refuses before the claim without Shopify keys (F2a).
-configureShopify();
+// F4-2 R3/R4/R6: the customer cancels ONE submission. The claim names its own
+// Shopify return and the payment it owns (`order_payments`, never the order
+// row), and refuses — claiming nothing — what a human must decide: a payment
+// shared with another live submission, a submission with no payment binding,
+// a parcel already dispatched. Real SQL in PGlite.
 
-// Finding 3: a cancellation first establishes its COMPLETE membership — every
-// confirmed, unsettled row mapped to a submission — and each submission's own
-// Shopify return and own payment, by submission identity. Anything it cannot
-// attribute refuses the cancel before a single external effect, and claims
-// nothing. Real SQL in PGlite; Shopify mocked at the transport (no answer).
-
-vi.mock("react", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("react")>();
-  return { ...actual, cache: (fn: unknown) => fn };
-});
+vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
 const env = settlementDatabase();
-vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).drizzleModule(await (() => ({ default: env.db, transact: (s: any) => env.transact(s), readQuery: (s: any) => env.readQuery(s) }))()));
-vi.mock("@/lib/settlement/shopify", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/settlement/shopify")>()),
-  shopifyGraphQL: async () => ({ kind: "no-answer", error: "timeout" }),
-}));
+vi.mock("@/db/drizzle", async () =>
+  (await import("./support/drizzleMock")).drizzleModule(
+    await (() => ({ default: env.db, transact: (s: any) => env.transact(s), readQuery: (s: any) => env.readQuery(s) }))()
+  )
+);
 
 const q = async (sql: string, params: any[] = []) => (await env.pg.query<any>(sql, params)).rows;
-const rowsOfOrder = async () =>
-  q("SELECT id, confirmed, refunded, return_line_item_id FROM productsorder WHERE order_id='100' ORDER BY id");
-const claim = async () => (await import("@/lib/submissionCancellation")).claimOrderForCancellation(vid("100"), await rowsOfOrder());
-/** A paid submission: the card covered `cents` the garments did not. */
-const paid = (id: string, cents: number, intent: string) => bindPaidSubmission(env.pg, id, cents, intent);
-const holders = async () => (await q("SELECT holder FROM return_submissions ORDER BY id")).map((r) => r.holder);
+const claim = async (id: string) => (await import("@/lib/submissionCancellation")).claimSubmissionForCancellation(vsub("100", id));
+const holders = async () => (await q("SELECT holder FROM return_submissions ORDER BY created_at, id")).map((r) => r.holder);
+/** Not yet collected: the parcel's registration has seen nothing move. */
+const seed = (lines = [line(1)]) => seedSubmission(env.pg, { lines, parcel: { received: "none" } });
+const paymentOf = async (id: string) => (await q("SELECT payment_id FROM return_submissions WHERE id = $1", [id]))[0].payment_id;
 
 beforeAll(() => env.ready);
 beforeEach(() => env.reset());
 
-describe("claimOrderForCancellation", () => {
-  it("names each submission's own Shopify return and own PaymentIntent", async () => {
-    const a = await seedSubmission(env.pg, { lines: [line(1)] });
-    const b = await seedSubmission(env.pg, { lines: [line(2)] });
-    await env.pg.query("UPDATE productsorder SET return_id='gid://shopify/Return/2' WHERE id=2");
-    await paid(a.id, 500, "pi_a");
-    await paid(b.id, 700, "pi_b");
-    const result = await claim();
-    expect(result.ok).toBe(true);
-    const members = (result as any).members.sort((x: any, y: any) => x.returnId.localeCompare(y.returnId));
-    expect(members).toEqual([
-      { submission: vsub("100", a.id), returnId: "gid://shopify/Return/1", payment: { kind: "intent", paymentIntent: "pi_a" } },
-      { submission: vsub("100", b.id), returnId: "gid://shopify/Return/2", payment: { kind: "intent", paymentIntent: "pi_b" } },
-    ]);
-    expect(await holders()).toEqual(["cancellation", "cancellation"]);
+describe("claimSubmissionForCancellation", () => {
+  it("names its own Shopify return and the payment it owns", async () => {
+    const a = await seed();
+    await bindPaidSubmission(env.pg, a.id, 500, "pi_a");
+    expect(await claim(a.id)).toEqual({
+      ok: true,
+      member: {
+        submission: vsub("100", a.id),
+        returnId: "gid://shopify/Return/1",
+        payment: { kind: "payment", payment: { id: await paymentOf(a.id), paymentIntent: "pi_a" } },
+      },
+    });
+    expect(await holders()).toEqual(["cancellation"]);
   });
 
   it("a free submission has no payment to reverse", async () => {
-    const a = await seedSubmission(env.pg);
-    expect(await claim()).toEqual({
-      ok: true,
-      members: [{ submission: vsub("100", a.id), returnId: "gid://shopify/Return/1", payment: { kind: "none" } }],
-    });
+    const a = await seed();
+    expect(await claim(a.id)).toMatchObject({ ok: true, member: { payment: { kind: "none" } } });
   });
 
-  it("refuses — claiming nothing — when a confirmed row carries no return line item", async () => {
-    await seedSubmission(env.pg, { lines: [line(1)] });
-    await env.pg.query(
-      `INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price,
-         quantity, changed, action, confirmed) VALUES (9, '100', 'li-9', 'p', 't', 'M', 'v', '10.00', 1, false, 'DEVOLUCIÓN', true)`
+  it("only the named submission is taken; another live submission of the order is untouched", async () => {
+    const a = await seed([line(1)]);
+    const b = await seed([line(2)]);
+    expect(await claim(b.id)).toMatchObject({ ok: true, member: { submission: vsub("100", b.id) } });
+    expect(await q("SELECT id, holder FROM return_submissions WHERE holder IS NOT NULL")).toEqual([{ id: b.id, holder: "cancellation" }]);
+    expect(a.id).not.toBe(b.id);
+  });
+
+  it("Q1: a payment that also paid for another live submission → needs-support, nothing taken", async () => {
+    const a = await seed([line(1)]);
+    const b = await seed([line(2)]);
+    await bindPaidSubmission(env.pg, a.id, 500, "pi_shared");
+    await q(
+      `UPDATE return_submissions SET replacement_value_cents = returned_value_cents + 500, net_cents = -500,
+         stripe_charge_cents = 500, payment_id = $2, payment_provenance = 'paid' WHERE id = $1`,
+      [b.id, await paymentOf(a.id)]
     );
-    expect(await claim()).toMatchObject({ ok: false, reason: "needs-support" });
-    expect(await holders()).toEqual([null]);
-  });
-
-  it("refuses — claiming nothing — when a confirmed row belongs to no submission it can record", async () => {
-    await seedSubmission(env.pg, { lines: [line(1)] });
-    // Row 2 is on a live return but in no submission; recording a legacy one
-    // needs Shopify, which does not answer.
-    await env.pg.query(
-      `INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price,
-         quantity, changed, action, confirmed, return_id, return_line_item_id)
-       VALUES (2, '100', 'li-2', 'p', 't', 'M', 'v', '10.00', 1, false, 'DEVOLUCIÓN', true,
-               'gid://shopify/Return/9', 'gid://shopify/ReturnLineItem/2')`
-    );
-    expect(await claim()).toMatchObject({ ok: false, reason: "needs-support" });
-    expect(await holders()).toEqual([null]);
-  });
-
-  it("a paid submission that stores no PaymentIntent of its own cannot exist (drizzle/0020)", async () => {
-    const a = await seedSubmission(env.pg);
-    await expect(
-      env.pg.query(
-        `UPDATE return_submissions SET replacement_value_cents = returned_value_cents + 500, net_cents = -500,
-           stripe_charge_cents = 500 WHERE id = $1`,
-        [a.id]
-      )
-    ).rejects.toThrow(/return_submissions_paid_has_payment_check/);
-  });
-
-  it("refuses a legacy submission cancelled together with another: its payment cannot be attributed", async () => {
-    const a = await seedSubmission(env.pg, { lines: [line(1)] });
-    await seedSubmission(env.pg, { lines: [line(2)] });
-    await env.pg.query("UPDATE return_submissions SET provenance='legacy' WHERE id=$1", [a.id]);
-    expect(await claim()).toMatchObject({ ok: false, reason: "needs-support" });
+    expect(await claim(a.id)).toMatchObject({ ok: false, reason: "needs-support", detail: expect.stringMatching(/shares its payment/) });
     expect(await holders()).toEqual([null, null]);
   });
 
-  it("a self-booked return whose tracking was claimed is refused as in transit, releasing what it took", async () => {
-    await seedSubmission(env.pg, { lines: [line(1)] });
-    await seedSubmission(env.pg, { lines: [line(2)] });
-    await env.pg.query("UPDATE productsorder SET return_id='gid://shopify/Return/2' WHERE id=2");
-    await env.pg.query("UPDATE orders SET return_method='SELF', locator='RR123456785ES' WHERE id='100'");
-    expect(await claim()).toEqual({ ok: false, reason: "in-transit" });
-    expect(await holders()).toEqual([null, null]);
+  it("…but once the other one is cancelled, the payment is this one's alone", async () => {
+    const a = await seed([line(1)]);
+    const b = await seed([line(2)]);
+    await bindPaidSubmission(env.pg, a.id, 500, "pi_shared");
+    await q(
+      `UPDATE return_submissions SET replacement_value_cents = returned_value_cents + 500, net_cents = -500,
+         stripe_charge_cents = 500, payment_id = $2, payment_provenance = 'paid', state = 'cancelled' WHERE id = $1`,
+      [b.id, await paymentOf(a.id)]
+    );
+    expect(await claim(a.id)).toMatchObject({ ok: true, member: { payment: { kind: "payment" } } });
   });
 
-  it("a lone legacy submission is refunded from the order's payment", async () => {
-    const a = await seedSubmission(env.pg);
-    await env.pg.query("UPDATE return_submissions SET provenance='legacy' WHERE id=$1", [a.id]);
-    expect(await claim()).toMatchObject({ ok: true, members: [{ submission: vsub("100", a.id), payment: { kind: "order-payment" } }] });
+  it("a legacy submission nobody bound to a payment (paid or free not on record) → needs-support, never the order's payment", async () => {
+    const a = await seed();
+    await q("UPDATE return_submissions SET provenance = 'legacy', payment_provenance = NULL WHERE id = $1", [a.id]);
+    await q("UPDATE orders SET stripe_payment_intent = 'pi_order' WHERE id = '100'");
+    expect(await claim(a.id)).toMatchObject({ ok: false, reason: "needs-support", detail: expect.stringMatching(/no payment binding/) });
+    expect(await holders()).toEqual([null]);
+  });
+
+  it("R4: an attempt submitted or verified → in-transit, nothing taken (the order row is not read)", async () => {
+    for (const state of ["submitted", "verified"]) {
+      await env.reset();
+      const a = await seed();
+      const [sh] = await q("SELECT id FROM return_shipments WHERE submission_id = $1", [a.id]);
+      await q(
+        `INSERT INTO tracking_attempts (shipment_id, locator, carrier, carrier_url, state, decided_by, decided_at)
+         VALUES ($1, 'RR123456785ES', 'CORREOS', 'https://c', $2, CASE WHEN $2 = 'submitted' THEN NULL ELSE 'ops' END,
+                 CASE WHEN $2 = 'submitted' THEN NULL ELSE now() END)`,
+        [sh.id, state]
+      );
+      expect(await claim(a.id)).toEqual({ ok: false, reason: "in-transit" });
+      expect(await holders()).toEqual([null]);
+    }
+  });
+
+  it("R4: the registration reports the parcel moved → in-transit", async () => {
+    const a = await seedSubmission(env.pg, { lines: [line(1)] }); // received: the registration says RECEIVED
+    expect(await claim(a.id)).toEqual({ ok: false, reason: "in-transit" });
+    expect(await holders()).toEqual([null]);
   });
 });

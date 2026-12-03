@@ -15,10 +15,9 @@ import "server-only";
 //               finds a `duplicate`; the lines stay held throughout
 //
 // Anything else (no status, a different session) releases nothing.
-import { eq, sql } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import type Stripe from "stripe";
 import { readQuery, writeDb } from "@/db/drizzle";
-import { orders } from "@/db/schema";
 import type { PaidOutcome } from "@/db/submissions";
 import type { Agreement } from "@/lib/agreement";
 import type { SubmissionLineInput } from "@/db/submissions";
@@ -141,16 +140,9 @@ export async function applyCheckoutPayment(
     return outcome;
   }
 
-  // The order's payment is the ACCEPTED one — stored only now, so paying an
-  // old checkout cannot overwrite it. A cancellation refunds this intent
-  // without a human searching Stripe by hand.
-  if (paymentIntentId) {
-    try {
-      await writeDb(orderId).update(orders).set({ stripePaymentIntent: paymentIntentId }).where(eq(orders.id, orderId));
-    } catch (error) {
-      console.error(`Could not store payment intent for order ${orderId}:`, describeErrorWithStack(error));
-    }
-  }
+  // Q1: the payment is owned by the acceptance itself — the same statement
+  // upserted `order_payments` and set `payment_id` (submissionScope.ts
+  // recordIntent). Nothing is written to the order row.
 
   // Intent is recorded (processing + shipment + the agreed lane's planned
   // effects, one statement). The lifecycle run does the rest.

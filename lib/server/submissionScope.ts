@@ -17,7 +17,9 @@ import "server-only";
 // transactions, and the row's state, not a prior read, decides who wins.
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import db, { readQuery, writeDb } from "@/db/drizzle";
-import { orders, returnSubmissions, submissionLines } from "@/db/schema";
+import { returnSubmissions, submissionLines } from "@/db/schema";
+import { registrationMoved } from "@/lib/cancelEligibility";
+import { attemptDispatched } from "@/lib/trackingAttemptStates";
 import type { Agreement } from "@/lib/agreement";
 import type { PaidOutcome, PaymentEvidence, SubmissionLineInput } from "@/db/submissions";
 import { domesticPreregisterFromEnv, lanePlanCte, shipmentAndEffects } from "@/lib/lifecycle/intent";
@@ -29,6 +31,7 @@ import {
   isCancelled,
   isDiscardedProposal,
   isPastPaymentFence,
+  ownsItsLines,
   takesTracking,
 } from "@/lib/submissionStates";
 import { boundSubmission, type VerifiedOrderId, type VerifiedSubmission } from "./identity";
@@ -507,7 +510,15 @@ export async function recordConfirmation(
  * - `settled`: settlement holds it, has planned operations for it, or it is
  *   no longer an accepted submission.
  */
-export type CancellationClaimOutcome = "claimed" | "in-transit" | "cancelled" | "held" | "settled" | "shared-parcel";
+export type CancellationClaimOutcome =
+  | "claimed"
+  | "in-transit"
+  | "cancelled"
+  | "held"
+  | "settled"
+  | "shared-parcel"
+  /** R6/Q1: its payment also paid for another live submission — refunding it is a human's decision. */
+  | "shared-payment";
 
 /** Take the submission for cancellation, or say exactly why not. */
 export async function claimForCancellation(sub: VerifiedSubmission): Promise<CancellationClaimOutcome> {
@@ -552,17 +563,16 @@ export async function claimForCancellation(sub: VerifiedSubmission): Promise<Can
          AND NOT EXISTS (SELECT 1 FROM settlement_holds h
                           WHERE h.submission_id = ${sub.id}
                             AND (h.resolved_at IS NULL OR h.resolution = 'manual'))
-         AND NOT EXISTS (SELECT 1 FROM orders o
-                          WHERE o.id = ${sub.orderId}
-                            AND o.return_method = 'SELF'
-                            AND o.locator IS NOT NULL)
+         AND NOT ${dispatched(sql`return_submissions.id`)}
          AND NOT ${sharedParcel(sql`return_submissions.id`)}
+         AND NOT ${sharedPayment(sql`return_submissions`)}
       RETURNING id`,
     sql`
       SELECT s.state, s.holder,
-             EXISTS (SELECT 1 FROM orders o
-                      WHERE o.id = s.order_id AND o.return_method = 'SELF'
-                        AND o.locator IS NOT NULL) AS in_transit,
+             ${cancellableAccepted(sql`s`)} AS cancellable,
+             EXISTS (SELECT 1 FROM settlement_operations o WHERE o.submission_id = s.id) AS operations,
+             ${dispatched(sql`s.id`)} AS in_transit,
+             ${sharedPayment(sql`s`)} AS shared_payment,
              EXISTS (SELECT 1 FROM settlement_holds h
                       WHERE h.submission_id = s.id
                         AND (h.resolved_at IS NULL OR h.resolution = 'manual')) AS held,
@@ -573,11 +583,38 @@ export async function claimForCancellation(sub: VerifiedSubmission): Promise<Can
   if ((claimed ?? []).length === 1) return "claimed";
   const row = (why ?? [])[0];
   if (!row) throw new Error(`submission ${sub.id} of order ${sub.orderId} vanished under its own lock`);
-  if (row.shared === true && isCancellableState(row)) return "shared-parcel";
-  if (row.in_transit === true) return "in-transit";
+  // The most final reason first, as lib/cancelEligibility.ts orders them:
+  // gone, then an operator's or settlement's, then movement.
   if (isCancelled(row.state) || row.holder === "cancellation") return "cancelled";
   if (row.held === true) return "held";
+  if (row.operations === true || row.cancellable !== true || row.holder !== null) return "settled";
+  if (row.in_transit === true) return "in-transit";
+  if (row.shared === true) return "shared-parcel";
+  if (row.shared_payment === true) return "shared-payment";
   return "settled";
+}
+
+/**
+ * R4, under the claim's lock: the parcel is dispatched — an attempt of the
+ * submission's shipment was submitted or verified, or its registration reports
+ * it moved (the same lists as lib/cancelEligibility.ts). Correos movement is
+ * read over HTTP before the claim, never inside it.
+ */
+function dispatched(submissionId: SQL): SQL {
+  return sql`(EXISTS (SELECT 1 FROM return_shipments sh
+                        JOIN tracking_attempts t ON t.shipment_id = sh.id
+                       WHERE sh.submission_id = ${submissionId} AND ${attemptDispatched(sql`t`)})
+           OR EXISTS (SELECT 1 FROM return_shipments sh
+                        JOIN parcel_registrations r ON r.id = sh.registration_id
+                       WHERE sh.submission_id = ${submissionId} AND ${registrationMoved(sql`r`)}))`;
+}
+
+/** Q1: another submission that still owns its lines was paid by the same payment. */
+function sharedPayment(s: SQL): SQL {
+  return sql`(${s}.payment_id IS NOT NULL AND EXISTS (
+                SELECT 1 FROM return_submissions other
+                 WHERE other.payment_id = ${s}.payment_id AND other.id <> ${s}.id
+                   AND ${ownsItsLines(sql`other`)}))`;
 }
 
 /** The submission's parcel has another LIVE shipment (a shared legacy parcel, F4-4a K6/S3). */
@@ -589,8 +626,6 @@ function sharedParcel(submissionId: SQL): SQL {
                       WHERE mine.submission_id = ${submissionId})`;
 }
 
-/** Not yet cancelled nor held by anyone: the shared-parcel refusal is the reason it was not taken. */
-const isCancellableState = (row: { state: string; holder: string | null }) => !isCancelled(row.state) && row.holder === null;
 
 /** Amphora refused, so nothing moved: give the submission back. */
 export async function releaseCancellation(sub: VerifiedSubmission): Promise<void> {
@@ -603,42 +638,27 @@ export async function releaseCancellation(sub: VerifiedSubmission): Promise<void
 }
 
 /**
- * Put an order back to the state it was in before the customer submitted —
- * as statements, so the cancellation can run them in its final transaction.
+ * Free the cancelled submissions' lines for a later return — as a statement,
+ * so the cancellation runs it in its final transaction (R3: ONLY the rows its
+ * `submission_lines` reference; another submission's lines are untouched).
  *
  * NOT `revertFinalOrder`, which refuses any row carrying a `return_id` (the
- * guard added after #310957). This is the deliberate counterpart: it runs
- * only after the Shopify return has actually been cancelled, so clearing the
- * id records reality rather than hiding it.
- *
- * `stripePaymentIntent` is cleared with the tracking: it belongs to the charge
- * for the return that no longer exists, and has just been refunded. The
- * self-booked lane's columns belong to that return as much as the tracking
- * (a surviving `returnSubmittedAt` swallows the next self-booked return; a
- * surviving null `trackingSubmittedAt` nudges a customer about a cancelled
- * one). `refunded` on the lines is deliberately kept: it is the permanent
- * record that we settled that garment. `changed` goes with the selection —
- * #311258 rendered a struck-through size next to nothing.
- *
- * Rows still held by a settlement (another accepted submission) are left
- * untouched.
+ * guard added after #310957): this runs only after the Shopify return has
+ * actually been cancelled, so clearing the id records reality. `refunded` is
+ * deliberately kept: it is the permanent record that we settled that garment.
+ * `changed` goes with the selection (#311258 rendered a struck-through size
+ * next to nothing). The `orders` row is not written: it is frozen at cutover
+ * (§5); the submission, its shipment and its registration carry the return.
  */
-function resetOrderReturnStatements(orderId: VerifiedOrderId) {
-  return [
-    sql`
-      UPDATE orders
-         SET locator = NULL, carrier = NULL, carrier_url = NULL, return_status = NULL,
-             stripe_payment_intent = NULL, return_method = NULL, return_submitted_at = NULL,
-             tracking_submitted_at = NULL, tracking_nudge_stage = 0
-       WHERE id = ${orderId}`,
-    sql`
-      UPDATE productsorder p
-         SET confirmed = false, return_id = NULL, return_line_item_id = NULL, action = NULL,
-             reason = NULL, notes = NULL, new_variant_id = NULL, new_variant_title = NULL,
-             changed = false
-       WHERE p.order_id = ${orderId}
-         AND ${rowNotHeldBySettlement(sql`p`)}`,
-  ];
+function resetSubmissionLinesStatement(orderId: VerifiedOrderId, ids: SQL) {
+  return sql`
+    UPDATE productsorder p
+       SET confirmed = false, return_id = NULL, return_line_item_id = NULL, action = NULL,
+           reason = NULL, notes = NULL, new_variant_id = NULL, new_variant_title = NULL,
+           changed = false
+     WHERE p.order_id = ${orderId}
+       AND p.id IN (SELECT sl.productsorder_id FROM submission_lines sl WHERE sl.submission_id IN ${ids})
+       AND ${rowNotHeldBySettlement(sql`p`)}`;
 }
 
 /**
@@ -701,7 +721,7 @@ export async function finishCancellation(
          AND r.id IN (SELECT sh.registration_id FROM return_shipments sh WHERE sh.submission_id IN ${ids})
          AND NOT EXISTS (SELECT 1 FROM return_shipments other
                           WHERE other.registration_id = r.id AND other.cancelled_at IS NULL)`,
-    ...resetOrderReturnStatements(orderId),
+    resetSubmissionLinesStatement(orderId, ids),
   ]);
 }
 

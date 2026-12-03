@@ -12,6 +12,7 @@ import { readCarrierMovement } from "@/lib/server/shipping";
 import { cancelEligibility } from "@/lib/cancelEligibility";
 import { ReturnStatusPanel } from "./components/returnStatusPanel";
 import { selfTrackingStates } from "@/lib/selfTracking";
+import { liveReturnsOf } from "@/lib/server/liveReturns";
 
 /**
  * The return submission runs as a server action on THIS segment, and it is a
@@ -82,29 +83,37 @@ export default async function OrderPage(props: OrderPageProps) {
 
   const locale = readLocale((await cookies()).get(LOCALE_COOKIE)?.value);
 
-  // Computed here for what to SHOW. `cancelReturnFunction` computes it again
-  // from its own fresh reads — what this page rendered is a hint, never the
-  // authority on what may happen.
-  // `carrier` decides which carrier may be asked. For an international return
-  // `locator` holds Amphora's carrier_number, not a Correos code — see
-  // `readCarrierMovement`.
-  const movement = await readCarrierMovement(orderData.locator, orderData.carrier);
-  const cancelDecision = cancelEligibility(orderData as any, movement);
-  const hasReturn = orderData.products.some((line: any) => line?.confirmed === true);
+  // F4-2 §4/R3: each live return is a submission, shown from its own data —
+  // its registration (status, locator, carrier) and its tracking attempts —
+  // with its own cancel. Computed here for what to SHOW: the cancel action
+  // reads and decides again under its own lock (R4).
+  const live = await liveReturnsOf(params.id);
+  const panels = await Promise.all(
+    live.map(async (ret) => ({
+      ret,
+      decision: cancelEligibility(ret, await readCarrierMovement(ret.locator, ret.carrier)),
+    }))
+  );
 
   // Handed to `ClientOrder` rather than rendered beside it. `ClientOrder` owns
   // the whole page shell — background, header, centred card — and the root
   // layout is a bare `<main>`, so a sibling renders full-bleed above the logo
-  // on the default background. Built here so eligibility stays a server
-  // decision; the panel itself is still a client component.
-  const statusPanel = hasReturn ? (
-    <ReturnStatusPanel
-      decision={cancelDecision}
-      orderId={params.id}
-      locator={orderData.locator ?? null}
-      carrier={orderData.carrier ?? null}
-    />
-  ) : null;
+  // on the default background. The panels are still client components.
+  const statusPanel =
+    panels.length > 0 ? (
+      <>
+        {panels.map(({ ret, decision }) => (
+          <ReturnStatusPanel
+            key={ret.submissionId}
+            decision={decision}
+            orderId={params.id}
+            submissionId={ret.submissionId}
+            locator={ret.locator}
+            carrier={ret.carrier}
+          />
+        ))}
+      </>
+    ) : null;
 
   return (
     <LocaleProvider locale={locale}>

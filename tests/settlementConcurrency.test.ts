@@ -89,7 +89,7 @@ describe.skipIf(!pg16Available)("settlement races on PostgreSQL 16", () => {
     const { claimForCancellation } = await import("@/lib/server/submissionScope");
     for (let i = 0; i < ROUNDS; i += 1) {
       await env.reset();
-      const seeded = await seedSubmission(env.pool as any);
+      const seeded = await seedSubmission(env.pool as any, { parcel: { received: "none" } }); // not collected: the customer may cancel (R4)
       const plan = planFor(seeded);
       const [admitted, cancelled] = await Promise.all([
         insertAdmission(sys, { submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] }),

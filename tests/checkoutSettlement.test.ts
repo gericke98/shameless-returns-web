@@ -205,7 +205,9 @@ describe("Stripe's evidence settles a proposal before it is replaced", () => {
     expect(await B()).toEqual({ ok: false, reason: "submission-in-progress" });
     expect(await stateOf(a.id)).toBe("processing");
     expect(started).toEqual([{ submissionId: a.id, generation: 0 }]);
-    expect(await q(`SELECT stripe_payment_intent FROM orders WHERE id = $1`, [ORDER])).toEqual([{ stripe_payment_intent: "pi_cs_A" }]);
+    // Q1: the acceptance owns the payment; the order row is not written.
+    expect(await q(`SELECT p.stripe_payment_intent FROM return_submissions s JOIN order_payments p ON p.id = s.payment_id WHERE s.id = $1`, [a.id])).toEqual([{ stripe_payment_intent: "pi_cs_A" }]);
+    expect(await q(`SELECT stripe_payment_intent FROM orders WHERE id = $1`, [ORDER])).toEqual([{ stripe_payment_intent: null }]);
     expect(await holdersOfX()).toEqual([{ submission_id: a.id, submission_state: "processing" }]);
     expect(await q(`SELECT count(*)::int AS n FROM return_submissions`)).toEqual([{ n: 1 }]);
   });
@@ -231,7 +233,9 @@ describe("the abandonment job settles on evidence; age only selects", () => {
 
     expect(await run()).toMatchObject({ released: [], paid: [a.id], unsettled: [], failed: [] });
     expect(await stateOf(a.id)).toBe("processing");
-    expect(await q(`SELECT stripe_payment_intent FROM orders WHERE id = $1`, [ORDER])).toEqual([{ stripe_payment_intent: "pi_cs_A" }]);
+    // Q1: the acceptance owns the payment; the order row is not written.
+    expect(await q(`SELECT p.stripe_payment_intent FROM return_submissions s JOIN order_payments p ON p.id = s.payment_id WHERE s.id = $1`, [a.id])).toEqual([{ stripe_payment_intent: "pi_cs_A" }]);
+    expect(await q(`SELECT stripe_payment_intent FROM orders WHERE id = $1`, [ORDER])).toEqual([{ stripe_payment_intent: null }]);
     expect(started).toEqual([{ submissionId: a.id, generation: 0 }]);
     expect(await holdersOfX()).toEqual([{ submission_id: a.id, submission_state: "processing" }]);
 

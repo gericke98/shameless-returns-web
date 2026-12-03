@@ -122,7 +122,7 @@ describe("admission — one statement", () => {
   });
 
   it("is refused while cancellation holds the submission", async () => {
-    const seeded = await seedSubmission(env.pg);
+    const seeded = await seedSubmission(env.pg, { parcel: { received: "none" } }) // not collected: cancellable (R4);
     const { claimForCancellation } = await import("@/lib/server/submissionScope");
     expect(await claimForCancellation(vsub(seeded.orderId, seeded.id))).toBe("claimed");
     const { insertAdmission } = await ledger();
@@ -578,7 +578,7 @@ describe("ownership of the rows (S2 plan L2)", () => {
   });
 
   it("a cancellation finishes in one transaction: cancelled, and the rows reset", async () => {
-    const seeded = await seedSubmission(env.pg);
+    const seeded = await seedSubmission(env.pg, { parcel: { received: "none" } }) // not collected: cancellable (R4);
     const c = await import("@/lib/server/submissionScope");
     expect(await c.claimForCancellation(vsub(seeded.orderId, seeded.id))).toBe("claimed");
     await c.finishCancellation(vid(seeded.orderId), [vsub(seeded.orderId, seeded.id)]);
@@ -598,7 +598,7 @@ describe("ownership of the rows (S2 plan L2)", () => {
   });
 
   it("a second cancellation of a held or finished submission answers cancelled, not settled", async () => {
-    const seeded = await seedSubmission(env.pg);
+    const seeded = await seedSubmission(env.pg, { parcel: { received: "none" } }) // not collected: cancellable (R4);
     const c = await import("@/lib/server/submissionScope");
     const sub = vsub(seeded.orderId, seeded.id);
     expect(await c.claimForCancellation(sub)).toBe("claimed");

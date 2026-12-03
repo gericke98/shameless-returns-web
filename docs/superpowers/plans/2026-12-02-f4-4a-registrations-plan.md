@@ -311,3 +311,19 @@ customer submit, admin confirm and reject write `tracking_attempts` under R3-5; 
 `amphora_approve` keyed by the attempt; legacy SELF shipments (no run) need an effect scope — designed in the F4-2
 plan. Option B (a second approve command beside the lifecycle) rejected. Until F4-2, pinSelfTracking keeps today's
 commit-then-dispatch check (PATCH, tracked; F4 does not deploy before F4-2).
+
+## Fix round 2 record (2026-12-03, coordinator) — supersedes the matching rev 3 text
+Codex verify 1: 13/16 closed; F4/F10/F12 open + 3 new. Fixed in 9331f23, bc76502, 19a0345:
+- **R3-9 cancel (amended):** member holds carry `return_submissions.holder_command` (FK registration_commands;
+  CHECK only with holder='cancellation'); the claim refuses a member held by any other holder, incl. a customer
+  cancel. Every release is ONE statement: the command's fenced transition + release of only its own holds.
+  New terminal state `finished`, written in the finish transaction; finished commands never resume. Legacy members
+  of one order share ONE refund of the order's portal payment, key `parcel-<commandId>`; refused before dispatch if
+  a non-cancelled legacy sibling of that order is outside the parcel. `refundFee` takes an obligation key.
+- **R3-5 locks (amended):** member sets are frozen once (`withFrozenMembers`, `registrationMembers`, `rowHolders`)
+  and locked in order; a member that joins meanwhile → `membership-changed`, the caller re-plans with the new set.
+- **R3-4 status sync (amended):** the parcel write is decided from the parcel's own stored state (status if it
+  differs; tracking only when the parcel has none), independent of the order-level decision.
+- **R3-6 investigations (amended):** completion counts every live line of the subject; an unowned line is complete
+  only when some submission settled its row or the customer never confirmed it.
+Gates (implementer): tsc 0, eslint clean, 182 files / 2092 passed, build OK. Codex verify 2 pending.

@@ -335,3 +335,12 @@ Gates (implementer): tsc 0, eslint clean, 182 files / 2092 passed, build OK. Cod
 - **holder_command:** composite FK (holder_command, order) → registration_commands(id, order); NULL-safe CHECK.
 - **R3-5:** no automatic retry on `membership-changed` (rule 1); the refusal is returned/persisted and the next
   invocation (command re-run, cron tick, webhook redelivery, operator) re-plans with the new set.
+
+## Fix round 3 record (b8c2100, f86e94d, 2425ccf)
+- Completion on evidence (settled row / historical reservation / disposition); `confirmed` ignored.
+- `registration_commands_id_order_key (id, order_id)`; composite `return_submissions_holder_command_fk`; NULL-safe CHECK.
+- `withFrozenMembers` returns `{ok:false, refused:'membership-changed'}`, no loop. Callers: ops CLI prints and the
+  claim rolls back (still claimable); `recordReceivedCount` → `recorded:false` (sweep/auto-approve retry next tick);
+  `applyReturnStatus` → refused, nothing written, no email; webhook answers 503 so Amphora redelivers; amphora-sync
+  cron logs and leaves it to the next tick; `recordLegacyParcel` → `held:'membership-changed'`.
+Implementer gates: tsc 0, eslint clean, 182 files / 2097 passed, build OK.

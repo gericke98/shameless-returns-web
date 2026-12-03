@@ -688,6 +688,7 @@ export const parcelInvestigations = pgTable("parcel_investigations", {
   subjectKey: text("subject_key").notNull(),
   registrationId: uuid("registration_id"),
   submissionId: uuid("submission_id"),
+  productsorderId: integer("productsorder_id"),
   orderId: text("order_id").notNull(),
   cause: text("cause").notNull(),
   detail: text("detail"),

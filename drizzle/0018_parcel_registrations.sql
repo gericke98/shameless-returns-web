@@ -289,10 +289,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS "receipt_shortfalls_registration_sku_uq"
 -- ── investigations (R3-6) ─────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS "parcel_investigations" (
   "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  -- reg:<id> or reg:<id>:sub:<id> — NULL-free, so the partial UNIQUE holds
+  -- reg:<id>, reg:<id>:sub:<id>, sub:<id>, or row:<productsorder id> when the
+  -- line is in no parcel and owned by no submission — always a real stable id
+  -- (Codex F11), NULL-free, so the partial UNIQUE holds
   "subject_key" text NOT NULL,
   "registration_id" uuid,
   "submission_id" uuid,
+  "productsorder_id" integer,
   "order_id" text NOT NULL,
   "cause" text NOT NULL CHECK ("cause" IN (
     'unreadable_count', 'closed_in_shopify_with_payable_lines', 'non_open_shopify_return',
@@ -311,13 +314,20 @@ CREATE TABLE IF NOT EXISTS "parcel_investigations" (
   "resolution_evidence" jsonb,
   CONSTRAINT "parcel_investigations_registration_fk"
     FOREIGN KEY ("registration_id", "order_id") REFERENCES "parcel_registrations" ("id", "order_id"),
-  -- The key IS the (registration, submission) pair, spelled NULL-free.
+  CONSTRAINT "parcel_investigations_row_fk"
+    FOREIGN KEY ("productsorder_id", "order_id") REFERENCES "productsorder" ("id", "order_id"),
+  -- The key IS the subject's ids, spelled NULL-free. A subjectless case (every
+  -- id NULL) makes the CASE NULL, which `IS NOT DISTINCT FROM` refuses — a
+  -- bare `=` would let NULL through (Codex F11).
   CONSTRAINT "parcel_investigations_subject_check" CHECK (
-    "subject_key" = CASE
+    ("productsorder_id" IS NULL OR ("registration_id" IS NULL AND "submission_id" IS NULL))
+    AND CASE
       WHEN "registration_id" IS NOT NULL AND "submission_id" IS NULL THEN 'reg:' || "registration_id"::text
       WHEN "registration_id" IS NOT NULL THEN 'reg:' || "registration_id"::text || ':sub:' || "submission_id"::text
       WHEN "submission_id" IS NOT NULL THEN 'sub:' || "submission_id"::text
-    END),
+      WHEN "productsorder_id" IS NOT NULL THEN 'row:' || "productsorder_id"::text
+    END IS NOT DISTINCT FROM "subject_key"
+    AND "subject_key" IS NOT NULL),
   CONSTRAINT "parcel_investigations_resolved_check" CHECK (
     ("resolved_at" IS NULL AND "resolution" IS NULL)
     OR ("resolved_at" IS NOT NULL AND "resolution" IS NOT NULL AND "resolved_by" IS NOT NULL

@@ -170,13 +170,15 @@ export async function GET(req: Request) {
           held.push({ order: label, reason: verdict.reason });
           // A hold a person must resolve is recorded, never silent (R3-6);
           // armed runs only — a dry run writes nothing.
+          // The subject is always a real id (Codex F11): the parcel, or — for
+          // rows in no parcel — each row itself, never a shared null.
           if (verdict.investigate && !dry) {
-            await openInvestigation(
-              systemTarget("auto-approve"),
-              { orderId: String(order.id), registrationId, submissionId: null },
-              verdict.investigate,
-              verdict.reason
-            );
+            const subjects = registrationId
+              ? [{ orderId: String(order.id), registrationId, submissionId: null }]
+              : lines.map((l) => ({ orderId: String(order.id), registrationId: null, submissionId: null, productsorderId: Number(l.id) }));
+            for (const subject of subjects) {
+              await openInvestigation(systemTarget("auto-approve"), subject, verdict.investigate, verdict.reason);
+            }
           }
         } else eligible.push(...verdict.lines);
       }

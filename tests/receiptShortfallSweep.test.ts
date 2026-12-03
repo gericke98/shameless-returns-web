@@ -233,16 +233,36 @@ describe("receipt sweep — what is not a count is an investigation, never a cas
     expect((await investigations()).map((i) => i.cause)).toContain("unreadable_shopify_read");
   });
 
-  it("one investigation per (subject, cause) while open; settlement closes it", async () => {
+  it("one investigation per (subject, cause) while open; only COMPLETED settlement closes it (Codex F12)", async () => {
     world.byId = [record({ "SKU-1": "0", "SKU-2": "0" }, { time_processed: null })];
     await sweep();
     await sweep();
     expect(await investigations()).toHaveLength(1);
+    // Reservations alone (an operator allocation, an admission in flight) are not settlement.
+    await q(`UPDATE parcel_registrations SET received_items = '{"SKU-1":1,"SKU-2":1}', received_observed_at = now() WHERE id = $1`, [reg]);
     await q(`INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source, decided_by)
-             VALUES (1, $1, '100', 'SKU-1', 1, 'historical', 'test'), (2, $1, '100', 'SKU-2', 1, 'historical', 'test')`, [reg]);
+             VALUES (1, $1, '100', 'SKU-1', 1, 'allocation', 'santi'), (2, $1, '100', 'SKU-2', 1, 'allocation', 'santi')`, [reg]);
+    await sweep();
+    expect((await investigations())[0].resolved_at).toBeNull();
+    // Settlement stamps settled_at once every operation is done: that closes it.
+    await q(`UPDATE submission_lines SET settled_at = now() WHERE productsorder_id IN (1, 2)`);
     await sweep();
     expect((await investigations())[0]).toMatchObject({ resolution: "settled" });
     expect((await investigations())[0].resolved_at).not.toBeNull();
+  });
+
+  it("Codex F11: an investigation always has a real subject — rows in no parcel never share one", async () => {
+    const { openInvestigation, subjectKey } = await import("@/lib/parcels/receipt");
+    expect(() => subjectKey({ orderId: "100", registrationId: null, submissionId: null } as any)).toThrow(/needs a subject/);
+    await q(`INSERT INTO orders (id) VALUES ('200') ON CONFLICT DO NOTHING`);
+    await q(`INSERT INTO productsorder (id, order_id, quantity) VALUES (900, '200', 1) ON CONFLICT DO NOTHING`).catch(() => undefined);
+    const one = await openInvestigation(sys, { orderId: "100", registrationId: null, submissionId: null, productsorderId: 1 }, "no_registration_record", "order 100");
+    const two = await openInvestigation(sys, { orderId: "100", registrationId: null, submissionId: null, productsorderId: 2 }, "no_registration_record", "other row");
+    expect(one).not.toBe(two);
+    // The SQL refuses a subjectless case even when the key text is forged.
+    await expect(
+      q(`INSERT INTO parcel_investigations (subject_key, order_id, cause, blocked_since) VALUES ('sub:null', '100', 'no_registration_record', now())`)
+    ).rejects.toThrow(/subject_check/);
   });
 
   it("reads only the parcel's stored id — a PENDING SHP shadow for the order is never consulted", async () => {

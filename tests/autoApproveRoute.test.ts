@@ -52,7 +52,9 @@ const parcels = vi.hoisted(() => ({
   stored: {} as Record<string, string>,
   idReads: [] as string[][],
   observed: [] as string[],
-  investigations: [] as Array<{ registrationId: string | null; cause: string; detail: string }>,
+  investigations: [] as Array<{ registrationId: string | null; cause: string; detail: string; subject?: any }>,
+  /** Orders whose rows travel in no parcel at all (no registration). */
+  unparcelled: new Set<string>(),
 }));
 vi.mock("@/lib/parcels/receipt", () => {
   const WAREHOUSE = new Set(["RECEIVED", "PROCESSING_WAREHOUSE", "FINISHED"]);
@@ -63,6 +65,7 @@ vi.mock("@/lib/parcels/receipt", () => {
         const orderId = rowOrder[id];
         const record = state.returns.find((r) => r.id === storedId(orderId));
         const sku = state.skus[rowVariant[id]];
+        if (parcels.unparcelled.has(orderId)) return { productsorderId: id, registrationId: null, sku: null, outcome: "no_registration_record" };
         const base = { productsorderId: id, registrationId: `reg-${orderId}`, sku };
         if (!record) return { ...base, outcome: "no_registration_record" };
         if (!WAREHOUSE.has(String(record.internal_status))) return { ...base, outcome: "not_in_warehouse" };
@@ -83,7 +86,7 @@ vi.mock("@/lib/parcels/receipt", () => {
       return { kind: "counted", items: {}, recorded: true };
     },
     openInvestigation: async (_job: unknown, subject: any, cause: string, detail: string) => {
-      parcels.investigations.push({ registrationId: subject.registrationId, cause, detail });
+      parcels.investigations.push({ registrationId: subject.registrationId, cause, detail, subject });
       return "inv-1";
     },
   };
@@ -189,6 +192,7 @@ beforeEach(() => {
   parcels.idReads.length = 0;
   parcels.observed.length = 0;
   parcels.investigations.length = 0;
+  parcels.unparcelled.clear();
   settleCalls.length = 0;
   settleCaps.length = 0;
   lookups.length = 0;
@@ -253,7 +257,7 @@ describe("auto-approve cron — settling", () => {
     });
     // Not a silent hold: an unreserved payable line on a CLOSED return is an
     // investigation a person resolves (F4-4a R3-6).
-    expect(parcels.investigations).toEqual([
+    expect(parcels.investigations).toMatchObject([
       { registrationId: "reg-1001", cause: "closed_in_shopify_with_payable_lines",
         detail: "closed_in_shopify_with_payable_lines:gid://shopify/Return/v1" },
     ]);
@@ -290,6 +294,20 @@ describe("auto-approve cron — settling", () => {
     expect(settled).toHaveLength(0);
     expect(body.held).toContainEqual({ order: "#1001", reason: "receipt:no_registration_record:10011" });
     expect(parcels.investigations.map((i) => i.cause)).toEqual(["no_registration_record"]);
+    // Codex F11: a real subject every time — the row when there is no parcel.
+    const { subjectKey } = await vi.importActual<typeof import("@/lib/parcels/receipt")>("@/lib/parcels/receipt");
+    expect(parcels.investigations.map((i) => subjectKey(i.subject))).toEqual(["reg:reg-1001"]);
+  });
+
+  it("Codex F11: rows of two orders in no parcel open one investigation EACH, keyed by the row", async () => {
+    threeEligibleOrders();
+    parcels.unparcelled.add("1001");
+    parcels.unparcelled.add("1002");
+    await call({ authorization: "Bearer s3cret" });
+    expect(settled.length).toBeLessThanOrEqual(1); // only 1003 is in a parcel
+    const { subjectKey } = await vi.importActual<typeof import("@/lib/parcels/receipt")>("@/lib/parcels/receipt");
+    const keys = parcels.investigations.map((i) => subjectKey(i.subject));
+    expect(keys).toEqual([`row:${state.orders[0].products[0].id}`, `row:${state.orders[1].products[0].id}`]);
   });
 });
 

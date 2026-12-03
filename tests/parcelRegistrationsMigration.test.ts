@@ -205,7 +205,7 @@ describe("drizzle/0018 parcel registrations", () => {
       await s.reserve(REG_1, 1);
       expect(await violated(q(`UPDATE receipt_reservations SET units = 1`))).toMatch(/write-once/);
       expect(await violated(q(`DELETE FROM receipt_reservations`))).toMatch(/write-once/);
-      expect(await violated(s.reserve(REG_1, 2, 2))).toMatch(/exceed its 1/);
+      expect(await violated(s.reserve(REG_1, 2, 2))).toMatch(/must be its whole 1/);
       expect(await violated(s.reserve(REG_1, 2, 1, "admission", "100", "SKU-Y"))).toMatch(/no SKU SKU-Y/);
     });
 

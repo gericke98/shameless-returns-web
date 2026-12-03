@@ -215,14 +215,23 @@ export const IMMEDIATE_CAUSES = new Set<InvestigationCause>([
 export const WAIT_ALERT_DAYS = 14;
 export const WAIT_ESCALATE_DAYS = 21;
 
-export type InvestigationSubject = { orderId: string; registrationId: string | null; submissionId: string | null };
+/**
+ * What an investigation is about — always a real, stable id (Codex F11): a
+ * parcel (optionally one submission in it), a submission, or — for a line in
+ * no parcel and owned by no submission — the productsorder row itself. There
+ * is no subjectless case; the table's CHECK refuses one too.
+ */
+export type InvestigationSubject =
+  | { orderId: string; registrationId: string; submissionId: string | null; productsorderId?: undefined }
+  | { orderId: string; registrationId: null; submissionId: string; productsorderId?: undefined }
+  | { orderId: string; registrationId: null; submissionId: null; productsorderId: number };
 
-export const subjectKey = (s: InvestigationSubject): string =>
-  s.registrationId
-    ? s.submissionId
-      ? `reg:${s.registrationId}:sub:${s.submissionId}`
-      : `reg:${s.registrationId}`
-    : `sub:${s.submissionId}`;
+export function subjectKey(s: InvestigationSubject): string {
+  if (s.registrationId) return s.submissionId ? `reg:${s.registrationId}:sub:${s.submissionId}` : `reg:${s.registrationId}`;
+  if (s.submissionId) return `sub:${s.submissionId}`;
+  if (Number.isInteger(s.productsorderId) && (s.productsorderId as number) > 0) return `row:${s.productsorderId}`;
+  throw new Error("an investigation needs a subject: a registration, a submission or a row");
+}
 
 /**
  * Open (or keep open) an investigation. `blocked_since` is set once, on the
@@ -238,8 +247,8 @@ export async function openInvestigation(
 ): Promise<string> {
   const rows = rowsOf(
     await writeDb(job).execute(sql`
-      INSERT INTO parcel_investigations (subject_key, registration_id, submission_id, order_id, cause, detail, blocked_since)
-      VALUES (${subjectKey(subject)}, ${subject.registrationId}, ${subject.submissionId}, ${subject.orderId},
+      INSERT INTO parcel_investigations (subject_key, registration_id, submission_id, productsorder_id, order_id, cause, detail, blocked_since)
+      VALUES (${subjectKey(subject)}, ${subject.registrationId}, ${subject.submissionId}, ${subject.productsorderId ?? null}, ${subject.orderId},
               ${cause}, ${detail}, COALESCE(${blockedSince ? blockedSince.toISOString() : null}::timestamptz, now()))
       ON CONFLICT (subject_key, cause) WHERE resolved_at IS NULL
         DO UPDATE SET detail = excluded.detail
@@ -249,23 +258,45 @@ export async function openInvestigation(
 }
 
 /**
- * Close every open investigation of a subject whose lines are all reserved
- * (settled or admitted): resolution `settled`. Nothing else closes one
- * automatically — a timeout never substitutes for receipt evidence.
+ * Close every open investigation whose subject's payable lines have all
+ * COMPLETED settlement (Codex F12): each one's submission line carries
+ * `settled_at`, which settlement stamps only once every operation it needs is
+ * done. A reservation alone — an operator allocation, an admission still in
+ * flight or rejected — is not settlement and closes nothing. A subject with no
+ * owned line has nothing to settle and stays open for a human (a disposition
+ * or a transfer, via `registration-ops resolve-investigation`). Nothing else
+ * closes one automatically — a timeout never substitutes for receipt evidence.
  */
 export async function resolveSettledInvestigations(job: SystemTarget): Promise<number> {
   const rows = rowsOf(
     await writeDb(job).execute(sql`
+      WITH subject_lines AS (
+        SELECT i.id, l.productsorder_id AS po, l.submission_id
+          FROM parcel_investigations i
+          JOIN parcel_lines l ON l.registration_id = i.registration_id AND l.registration_state = 'live'
+                             AND l.submission_id IS NOT NULL
+                             AND (i.submission_id IS NULL OR l.submission_id = i.submission_id)
+         WHERE i.resolved_at IS NULL AND i.registration_id IS NOT NULL
+        UNION ALL
+        SELECT i.id, sl.productsorder_id, sl.submission_id
+          FROM parcel_investigations i JOIN submission_lines sl ON sl.submission_id = i.submission_id
+         WHERE i.resolved_at IS NULL AND i.registration_id IS NULL AND i.submission_id IS NOT NULL
+        UNION ALL
+        SELECT i.id, i.productsorder_id, sl.submission_id
+          FROM parcel_investigations i
+          LEFT JOIN submission_lines sl ON sl.productsorder_id = i.productsorder_id AND sl.settled_at IS NOT NULL
+         WHERE i.resolved_at IS NULL AND i.productsorder_id IS NOT NULL
+      ),
+      done AS (
+        SELECT sj.id FROM subject_lines sj
+         GROUP BY sj.id
+        HAVING bool_and(EXISTS (SELECT 1 FROM submission_lines sl
+                                 WHERE sl.submission_id = sj.submission_id AND sl.productsorder_id = sj.po
+                                   AND sl.settled_at IS NOT NULL))
+      )
       UPDATE parcel_investigations i
          SET resolved_at = now(), resolution = 'settled', resolved_by = 'receipt-sweep'
-       WHERE i.resolved_at IS NULL
-         AND i.registration_id IS NOT NULL
-         AND NOT EXISTS (
-               SELECT 1 FROM parcel_lines l
-                WHERE l.registration_id = i.registration_id
-                  AND l.registration_state = 'live'
-                  AND (i.submission_id IS NULL OR l.submission_id = i.submission_id)
-                  AND NOT EXISTS (SELECT 1 FROM receipt_reservations r WHERE r.productsorder_id = l.productsorder_id))
+        FROM done WHERE i.id = done.id
       RETURNING i.id`)
   );
   return rows.length;

@@ -140,6 +140,28 @@ beforeEach(async () => {
   (await import("./support/amphoraStockMock")).resetStock(stock);
 });
 
+// F4-4a §4 (Codex: the old parcelReceipt test handed insertAdmission the
+// expanded rows itself). Through admit(): asking for the refund row alone
+// expands to the exchange it travels with, and that row's missing unit
+// refuses the WHOLE unit.
+describe("receipt over the expanded admission unit, through admit()", () => {
+  it("requested: the refund row (received); expanded: the exchange row (not received) → refused, nothing admitted", async () => {
+    const lines = [exchangeLine(1), line(2)];
+    const s = await seedSubmission(env.pg, { lines, parcel: { received: { 1: 0, 2: 1 } } });
+    await q(
+      `UPDATE orders SET shipping_name='Ana', shipping_address1='Calle 1', shipping_zip='28001', shipping_city='Madrid',
+         shipping_province='Madrid', shipping_country='Spain', shipping_phone='600000000', email='c@example.com'
+       WHERE id=$1`,
+      [s.orderId]
+    );
+    shopifyReturn(lines, s.orderId);
+    const out = await admit(s.id, [2]);
+    expect(out).toEqual({ ok: false, held: `receipt:short:${s.registrationId}:SKU-1:1` });
+    expect(await ops(s.id)).toEqual([]);
+    expect(await q(`SELECT count(*)::int AS n FROM receipt_reservations`)).toEqual([{ n: 0 }]);
+  });
+});
+
 describe("admission reads Amphora before planning the replacement (§#4 (d))", () => {
   it("covered → admitted; the exchange obeys policy and gates every other op", async () => {
     const s = await seeded();

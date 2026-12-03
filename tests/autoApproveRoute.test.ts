@@ -55,6 +55,12 @@ const parcels = vi.hoisted(() => ({
   investigations: [] as Array<{ registrationId: string | null; cause: string; detail: string; subject?: any }>,
   /** Orders whose rows travel in no parcel at all (no registration). */
   unparcelled: new Set<string>(),
+  /**
+   * When set, coverage is decided ONLY from the counts recordReceivedCount
+   * STORED (the production shape, lib/parcels/receipt.ts), never from the
+   * live Amphora record — so the order of observe-then-decide is visible.
+   */
+  storedCounts: null as null | Record<string, Record<string, number>>,
 }));
 vi.mock("@/lib/parcels/receipt", () => {
   const WAREHOUSE = new Set(["RECEIVED", "PROCESSING_WAREHOUSE", "FINISHED"]);
@@ -67,6 +73,11 @@ vi.mock("@/lib/parcels/receipt", () => {
         const sku = state.skus[rowVariant[id]];
         if (parcels.unparcelled.has(orderId)) return { productsorderId: id, registrationId: null, sku: null, outcome: "no_registration_record" };
         const base = { productsorderId: id, registrationId: `reg-${orderId}`, sku };
+        if (parcels.storedCounts) {
+          const counted = parcels.storedCounts[`reg-${orderId}`];
+          if (!counted) return { ...base, outcome: "not_counted" };
+          return { ...base, outcome: Number(counted[sku] ?? 0) >= 1 ? "covered" : "short" };
+        }
         if (!record) return { ...base, outcome: "no_registration_record" };
         if (!WAREHOUSE.has(String(record.internal_status))) return { ...base, outcome: "not_in_warehouse" };
         const item = (record.items ?? []).find((i: any) => i.sku === sku);
@@ -81,8 +92,13 @@ vi.mock("@/lib/parcels/receipt", () => {
       parcels.idReads.push([...ids]);
       return new Map(state.returns.filter((r) => ids.includes(r.id)).map((r) => [r.id, r]));
     },
-    recordReceivedCount: async (_cap: unknown, registrationId: string) => {
+    recordReceivedCount: async (_cap: unknown, registrationId: string, ret: any) => {
       parcels.observed.push(registrationId);
+      if (parcels.storedCounts) {
+        parcels.storedCounts[registrationId] = Object.fromEntries(
+          (ret?.items ?? []).map((i: any) => [i.sku, Number(i.quantity_received ?? 0)])
+        );
+      }
       return { kind: "counted", items: {}, recorded: true };
     },
     openInvestigation: async (_job: unknown, subject: any, cause: string, detail: string) => {
@@ -191,6 +207,7 @@ beforeEach(() => {
   parcels.stored = {};
   parcels.idReads.length = 0;
   parcels.observed.length = 0;
+  parcels.storedCounts = null;
   parcels.investigations.length = 0;
   parcels.unparcelled.clear();
   settleCalls.length = 0;
@@ -625,5 +642,16 @@ describe("auto-approve cron — which Amphora record the gate reads", () => {
   it("an armed run records each parcel's count (the observer write) before deciding", async () => {
     await call({ authorization: "Bearer s3cret" });
     expect(parcels.observed).toEqual(["reg-1001"]);
+  });
+
+  // Codex: the test above shows an observation happened, not that it came
+  // first. Here coverage reads ONLY the stored count, and nothing is stored
+  // before the run: a decision taken before the observation would see
+  // not_counted and settle nothing.
+  it("the decision reads the count this run just stored: observe-then-decide settles, nothing counted before", async () => {
+    parcels.storedCounts = {};
+    await call({ authorization: "Bearer s3cret" });
+    expect(parcels.storedCounts).toHaveProperty("reg-1001");
+    expect(settled).toEqual(["v1"]);
   });
 });

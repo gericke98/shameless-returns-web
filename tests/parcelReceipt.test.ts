@@ -123,7 +123,9 @@ describe("receipt per parcel (PGlite)", () => {
     expect(await admit(a)).toMatchObject({ admitted: false });
   });
 
-  it("the expanded unit: one short row of a submission refuses the whole admission", async () => {
+  // The CAS level (rows handed in); the expansion itself is tested through
+  // admit() in settlementHolds.test.ts "receipt over the expanded admission unit".
+  it("the CAS: one short row of the rows admitted together refuses all of them", async () => {
     const s = await seedSubmission(env.pg, { lines: [line(1), line(2)], parcel: { received: { 1: 1, 2: 0 } } });
     expect((await coverage([1, 2])).map((c) => c.outcome)).toEqual(["covered", "short"]);
     expect(await admit(s)).toMatchObject({ admitted: false });

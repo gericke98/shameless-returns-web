@@ -18,6 +18,11 @@ import { dashboardLinkForAlert, track17Configured } from "@/lib/server/serviceEn
 import { submissionOf } from "@/lib/server/submissionScope";
 import { submitTrackingAttempt } from "@/lib/selfTracking";
 import { startEffectDispatch, wakeLifecycle } from "@/lib/lifecycle/run";
+import { Budget } from "@/lib/budget";
+import { registerAttempts } from "@/lib/track17Check";
+
+/** One 17track register request after the commit; the cron retries anything left. */
+const REGISTER_BUDGET_MS = 10_000;
 
 // Transport bounds only, deliberately above the domain limits
 // (MAX_TRACKING_NUMBER_LENGTH 64, MAX_TRACKING_URL_LENGTH 512): an over-long
@@ -88,6 +93,7 @@ export async function submitTrackingHandler(
   // anything else is today's path exactly.
   const autoCheck = carrier.verify === "track17" && verdict === "unreadable" && track17Configured();
 
+  const dashboardLink = dashboardLinkForAlert();
   const outcome = await submitTrackingAttempt(submission, {
     carrier: carrier.code,
     carrierOption: carrier.id,
@@ -103,10 +109,42 @@ export async function submitTrackingHandler(
           : `${carrier.code} cannot be checked automatically`,
     orderNumber: order.orderNumber,
     email: order.email,
-    dashboardLink: dashboardLinkForAlert(),
+    dashboardLink,
   });
   if (outcome.kind === "refused") return refuse(outcome.reason);
-  if (outcome.kind === "submitted") return ok({ pending: true });
+  if (outcome.kind === "submitted") {
+    // 17track R4-4: committed and the cron's — register the number now (one
+    // request). A crash or a failure here leaves `registered_at` NULL and the
+    // cron registers it; a refusal hands the attempt to ops with its alert.
+    if (outcome.autoCheck) {
+      try {
+        await registerAttempts(
+          [
+            {
+              orderId: id,
+              submissionId: submission.id,
+              attemptId: outcome.attemptId,
+              orderNumber: order.orderNumber,
+              email: order.email,
+              carrier: carrier.code,
+              number,
+              carrierUrl,
+              dashboardLink,
+              carrierOption: carrier.id,
+              registeredAt: null,
+              autoUntil: null,
+              lastVerdict: null,
+            },
+          ],
+          () => id,
+          Budget.of(REGISTER_BUDGET_MS)
+        );
+      } catch (error) {
+        console.error(`[self-tracking] attempt ${outcome.attemptId}: 17track registration after commit failed; the cron owns it`, error);
+      }
+    }
+    return ok({ pending: true });
+  }
 
   // Committed: the approval is dispatched by its executor, and the SELF run
   // (waiting for deadlines) is woken to end. Either may fail here; lifecycle

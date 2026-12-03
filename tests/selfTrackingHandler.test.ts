@@ -40,6 +40,15 @@ vi.mock("@/lib/selfTracking", () => ({
       : { kind: "submitted", attemptId: "att-1" };
   },
 }));
+const registered: Array<{ attempt: string; option: string | null; number: string }> = [];
+let registerFails = false;
+vi.mock("@/lib/track17Check", () => ({
+  registerAttempts: async (attempts: any[]) => {
+    if (registerFails) throw new Error("17track unreachable");
+    registered.push(...attempts.map((a) => ({ attempt: a.attemptId, option: a.carrierOption, number: a.number })));
+    return { registered: [], failed: [], deferred: null };
+  },
+}));
 const dispatched: string[] = [];
 const woken: Array<{ submission: string; attempt: string }> = [];
 let dispatchFails = false;
@@ -75,6 +84,8 @@ beforeEach(() => {
   dispatched.length = 0;
   woken.length = 0;
   dispatchFails = false;
+  registered.length = 0;
+  registerFails = false;
 });
 
 describe("refused before anything is written", () => {
@@ -187,6 +198,22 @@ describe("the attempt", () => {
       expect(await submit("DHL_PARCEL_ES", "JJD00026866038333887001")).toEqual({ ok: true, value: { pending: true } });
       expect(lookedUp).toEqual([{ verifier: "track17", number: "JJD00026866038333887001" }]);
       expect(attempts[0]).toMatchObject({ carrier: "DHL", carrierOption: "DHL_PARCEL_ES", autoCheck: true, verifiedBy: null });
+    });
+
+    it("R4-4: the cron's attempt is registered after the commit; a failure there still answers the customer", async () => {
+      process.env.TRACK17_TOKEN = "t";
+      verdict = "unreadable";
+      writerAnswer = { kind: "submitted", attemptId: "att-9", autoCheck: true };
+      await submit("GLS_ES", "610003228800080017");
+      expect(registered).toEqual([{ attempt: "att-9", option: "GLS_ES", number: "610003228800080017" }]);
+      registerFails = true;
+      expect(await submit("GLS_ES", "610003228800080017")).toEqual({ ok: true, value: { pending: true } });
+      // Not the cron's: nothing to register.
+      registerFails = false;
+      registered.length = 0;
+      writerAnswer = { kind: "submitted", attemptId: "att-10", autoCheck: false };
+      await submit("GLS_ES", "610003228800080017");
+      expect(registered).toEqual([]);
     });
 
     it("no token: today's path exactly — not the cron's", async () => {

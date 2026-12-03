@@ -28,6 +28,20 @@ vi.mock("@/lib/lifecycle/run", async (importOriginal) => ({
   },
 }));
 
+// 17track itself is never called: its answers are the captured ones (tests/fixtures/track17).
+const t17 = vi.hoisted(() => ({ register: vi.fn(), trackInfo: vi.fn(), sent: [] as Array<{ path: string; items: any[] }> }));
+vi.mock("@/lib/carrierLookup", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/carrierLookup")>()),
+  track17Register: async (items: any[]) => {
+    t17.sent.push({ path: "register", items });
+    return t17.register(items);
+  },
+  track17TrackInfo: async (items: any[]) => {
+    t17.sent.push({ path: "gettrackinfo", items });
+    return t17.trackInfo(items);
+  },
+}));
+
 const target: { db: any; transact: (s: any) => Promise<any>; readQuery: (s: any) => Promise<any> } = {
   db: null,
   transact: async () => [],
@@ -81,6 +95,9 @@ describe.skipIf(!pg16Available)("17track: attempt writers (PostgreSQL 16)", () =
     await env.reset();
     run.dispatched.length = 0;
     run.woken.length = 0;
+    t17.register.mockReset();
+    t17.trackInfo.mockReset();
+    t17.sent.length = 0;
   });
 
   const attempt = (o: { number?: string; autoCheck?: boolean; orderNumber?: string; verifiedBy?: string | null } = {}) => ({
@@ -218,6 +235,66 @@ describe.skipIf(!pg16Available)("17track: attempt writers (PostgreSQL 16)", () =
       // No longer the cron's: no stamp, no registration, no automatic confirmation.
       expect(await st.stampAttemptCheck(systemTarget("900", "t"), attemptId, "unreadable")).toBe(false);
       expect(await st.markAttemptRegistered(systemTarget("900", "t"), attemptId)).toBe(false);
+    });
+  });
+
+  describe("registration (R4-4)", () => {
+    const owned = async (orderId: string, o: { option?: string; number?: string } = {}) => {
+      const st = await import("@/lib/selfTracking");
+      const { sub } = await processingSubmission(q, orderId, "SELF");
+      const number = o.number ?? UPS_NUMBER;
+      const out = (await st.submitTrackingAttempt(sub, { ...attempt({ number, orderNumber: `#${orderId}` }), carrierOption: o.option ?? "UPS" })) as any;
+      const { ownedAttempts } = await import("@/lib/track17Check");
+      const { sql } = await import("drizzle-orm");
+      const [a] = await ownedAttempts(sql`t.id = ${out.attemptId}`, sql`t.id`, 1, "https://dash");
+      return a;
+    };
+    const register = async (attempts: any[]) => {
+      const { registerAttempts } = await import("@/lib/track17Check");
+      const { systemTarget } = await import("@/lib/server/identity");
+      const { Budget } = await import("@/lib/budget");
+      return registerAttempts(attempts, (id) => systemTarget(id, "t"), Budget.of(60_000));
+    };
+
+    it("one request with each option's key (GLS Spain with the warehouse postcode); registered → registered_at", async () => {
+      const ups = await owned("900");
+      const gls = await owned("901", { option: "GLS_ES", number: "610003228800080017" });
+      t17.register.mockResolvedValue({ kind: "answered", outcomes: [{ registered: true }, { registered: true }] });
+      const report = await register([ups, gls]);
+      expect(t17.sent).toEqual([
+        { path: "register", items: [{ number: UPS_NUMBER, key: 100002 }, { number: "610003228800080017", key: 100189, postcode: "28110" }] },
+      ]);
+      expect(report).toEqual({ registered: [ups.attemptId, gls.attemptId], failed: [], deferred: null });
+      expect(await q(`SELECT count(*)::int AS n FROM tracking_attempts WHERE registered_at IS NOT NULL AND auto_check`)).toEqual([{ n: 2 }]);
+      expect(await alerts()).toEqual([]);
+    });
+
+    it.each([
+      ["a refusal (postcode required)", { kind: "answered", outcomes: [{ registered: false, failure: "postcode-required" }] }, "postcode-required"],
+      ["any other provider code (quota included: its code is kept as data)", { kind: "answered", outcomes: [{ registered: false, failure: "code:-18019999" }] }, "code:-18019999"],
+      ["a timeout", { kind: "failed", failure: "timeout" }, "timeout"],
+      ["401", { kind: "failed", failure: "http-401" }, "http-401"],
+      ["a body we do not recognise", { kind: "failed", failure: "malformed" }, "malformed"],
+    ])("%s → ops' (auto_check off, register-failed:<class>, to-confirm alert)", async (_l, answer, failure) => {
+      const a = await owned("900");
+      t17.register.mockResolvedValue(answer);
+      expect((await register([a])).failed).toEqual([{ attempt: a.attemptId, failure }]);
+      expect(await row(a.attemptId)).toMatchObject({ state: "submitted", auto_check: false, last_verdict: `register-failed:${failure}` });
+      expect(await alerts()).toEqual([`self-tracking-to-confirm:${a.attemptId}`]);
+    });
+
+    it.each(["rate-limited", "disabled"] as const)("%s decides nothing: still the cron's, unregistered, no alert", async (kind) => {
+      const a = await owned("900");
+      t17.register.mockResolvedValue({ kind });
+      expect(await register([a])).toEqual({ registered: [], failed: [], deferred: kind });
+      expect(await q(`SELECT auto_check, registered_at FROM tracking_attempts WHERE id = $1`, [a.attemptId])).toEqual([{ auto_check: true, registered_at: null }]);
+      expect(await alerts()).toEqual([]);
+    });
+
+    it("an attempt whose stored option has no proven key is ops', without asking 17track", async () => {
+      const a = await owned("900", { option: "DHL" });
+      expect((await register([a])).failed).toEqual([{ attempt: a.attemptId, failure: "no-proven-key" }]);
+      expect(t17.sent).toEqual([]);
     });
   });
 });

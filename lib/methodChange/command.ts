@@ -1,0 +1,85 @@
+import "server-only";
+// Change-method C6 + R3-8 item 4: a method-change command as its caller polls
+// it — the immutable request it was decided on, its state, whether anything
+// will still change it, and the state of each effect the command OWNS.
+//
+// An effect is the command's by `shipment_effects.method_change_id` (drizzle/
+// 0025, ownership as data — rule 4) and is named by its command key
+// (keys.ts), never by position or text:
+//
+//   approve         amphora_approve  collection:<id>   Amphora arranges the collection
+//   ticket          amphora_pickup   pickup:<id>       the date asked on the order's ticket
+//   payLinkEmail    notify           pay-link:<id>
+//   arrangingEmail  notify           collection-arranging:<id>
+//   bookedEmail     notify           collection-booked:<id>   (only after `confirm`)
+//
+// ids and money only: no customer email, name or address, and no provider
+// text (`last_error` stays for operators).
+//
+// NOT "use server". Read-only.
+import { sql } from "drizzle-orm";
+import { readQuery } from "@/db/drizzle";
+import type { EffectState } from "@/lib/lifecycle/effects";
+import { arrangingKey, bookedKey, collectionApproveKey, payLinkKey, pickupKey } from "./keys";
+import { readChange, viewOf, type MethodChangeView } from "./request";
+import { isChangeFailed } from "./states";
+
+const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
+
+export const CHANGE_EFFECTS = ["approve", "ticket", "payLinkEmail", "arrangingEmail", "bookedEmail"] as const;
+export type ChangeEffect = (typeof CHANGE_EFFECTS)[number];
+
+/** drizzle/0017 `shipment_effects.resolution`: an operator's resolve-effect verdict. */
+export const EFFECT_RESOLUTIONS = ["confirmed", "rejected", "redispatch"] as const;
+export type EffectResolution = (typeof EFFECT_RESOLUTIONS)[number];
+
+export type ChangeEffectView = { state: EffectState; resolution: EffectResolution | null } | null;
+
+export type CommandView = MethodChangeView & {
+  effects: Record<ChangeEffect, ChangeEffectView>;
+  /** An owned effect's outcome is unknown: an operator decides it (`resolve-effect`). */
+  effectUnknown: boolean;
+  /** A failed change: which of its effects said a definitive "no". */
+  error: { failedEffects: ChangeEffect[] } | null;
+};
+
+/** Each named effect's (kind, command key) for this change. */
+function owned(changeId: string): Record<ChangeEffect, { kind: string; key: string }> {
+  return {
+    approve: { kind: "amphora_approve", key: collectionApproveKey(changeId) },
+    ticket: { kind: "amphora_pickup", key: pickupKey(changeId) },
+    payLinkEmail: { kind: "notify", key: payLinkKey(changeId) },
+    arrangingEmail: { kind: "notify", key: arrangingKey(changeId) },
+    bookedEmail: { kind: "notify", key: bookedKey(changeId) },
+  };
+}
+
+const definitiveNo = (e: ChangeEffectView) =>
+  e !== null && (e.state === "rejected" || e.state === "refused" || (e.state === "resolved" && e.resolution === "rejected"));
+
+/** The command, or null when no command has that id. */
+export async function readCommand(changeId: string): Promise<CommandView | null> {
+  const row = await readChange(changeId);
+  if (!row) return null;
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT e.kind, e.command_key, e.state, e.resolution
+        FROM shipment_effects e
+       WHERE e.method_change_id = ${changeId}::uuid`)
+  );
+  const names = owned(String(row.id));
+  const effects = {} as Record<ChangeEffect, ChangeEffectView>;
+  for (const name of CHANGE_EFFECTS) {
+    const e = rows.find((r) => r.kind === names[name].kind && r.command_key === names[name].key);
+    effects[name] = e ? { state: String(e.state) as EffectState, resolution: (e.resolution ?? null) as EffectResolution | null } : null;
+  }
+  const view = viewOf(row);
+  const failed = isChangeFailed(view.state);
+  return {
+    ...view,
+    effects,
+    effectUnknown: CHANGE_EFFECTS.some((n) => effects[n]?.state === "unknown"),
+    // Only the approve and the ticket can fail a change (lib/methodChange/outcomes.ts changeFailure).
+    error: failed ? { failedEffects: (["approve", "ticket"] as const).filter((n) => definitiveNo(effects[n])) } : null,
+  };
+}

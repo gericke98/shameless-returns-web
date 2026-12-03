@@ -41,6 +41,8 @@ const TICKET_SENT: States = ["ticket_sent"];
 /** The collection is not dated yet: the approve or the ticket is still owed an answer. */
 const ARRANGING: States = ["committed", "approved", "ticket_sent"];
 const BOOKED: States = ["confirmed", "done"];
+/** The approve or the ticket got a definitive "no" after the commit. */
+const FAILED: States = ["failed"];
 
 const literals = (states: States) => sql.raw(states.map((s) => `'${s}'`).join(", "));
 const stateIn = (mc: SQL, states: States) => sql`${mc}.state IN (${literals(states)})`;
@@ -58,3 +60,4 @@ export const isChangeArranging = member(ARRANGING);
 export const isChangeBooked = member(BOOKED);
 export const isChangeAwaitingPayment = member(AWAITING);
 export const isChangeCommitted = member(COMMITTED_OR_LATER);
+export const isChangeFailed = member(FAILED);

@@ -221,3 +221,19 @@ Live check before arming (unchanged): approve-without-carrier on one controlled 
    `pickup-too-soon-for-pay-link`; Bearer `GATEWAY_SECRET` (gateway stores it as RETURNS_WEB_SECRET); NO customer
    email/address in any response (ids and money only).
 The gateway will not call POST until the live approve-without-carrier check has passed and is recorded.
+
+## B1 record (feat/change-method dbfd45b R2-1, 5a156c3 R3-1) + R3-7 revised (coordinator, binding)
+Accepted divergences: worker played through ledger phases (R2-1 test); `method_change_id` FK deferred to B2;
+`CancellationMember.payments[]` + `unbound-payment` refusal; postcondition (k) and the in-migration DO check;
+refund resolution as its own operator script; `confirmed` may close a `rejected` refund paid by hand ONLY via
+`resolve-payment-refund` with evidence.
+**R3-7 revised.** `holder` lives on `return_submissions`. C2 already requires the change's submission to be the SOLE
+member of its registration, so holding the submission is holding the parcel. New column
+`return_submissions.holder_method_change uuid → method_changes(id)`; CHECKs: `holder='cancellation'` ⇔
+`holder_command IS NOT NULL`, `holder='method_change'` ⇔ `holder_method_change IS NOT NULL`. Reissue gains a holder
+check; the customer claim maps `holder='method_change'` → refusal `held` (other holders unchanged). Release only from
+the recorded terminal outcomes of the change's approve and pickup effects, or `resolve-effect`. Moves to **B2** (it
+needs `method_changes`).
+R3-2 sender: `lib/server/refundPayment.ts` gains a classified sender `sendPaymentRefund → confirmed | rejected |
+not-sent | ambiguous` (Stripe error type + status; a refund already existing under our idempotency key = confirmed);
+`refundPayment` keeps its signature by delegating, so existing callers stay green.

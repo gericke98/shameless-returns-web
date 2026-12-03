@@ -48,6 +48,7 @@ export const MIGRATIONS = [
   "drizzle/0021_track17_auto_check.sql",
   "drizzle/0022_self_woken_attempt.sql",
   "drizzle/0023_submission_payments.sql",
+  "drizzle/0024_payment_refunds.sql",
 ];
 
 /**
@@ -98,6 +99,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
   const withPayments = migrations.includes("drizzle/0020_customer_paths_and_observation.sql");
   const withSelfWoken = migrations.includes("drizzle/0022_self_woken_attempt.sql");
   const withSubmissionPayments = migrations.includes("drizzle/0023_submission_payments.sql");
+  const withPaymentRefunds = migrations.includes("drizzle/0024_payment_refunds.sql");
   const pg = new PGlite();
   const ready = (async () => {
     await pg.exec(createTableFromSchema(schema.orders));
@@ -124,7 +126,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
       DELETE FROM tracking_attempts; DELETE FROM shipment_effects; DELETE FROM return_labels;
       DELETE FROM return_shipments; ${withParcels ? PARCEL_LINKS_RESET : ""} DELETE FROM submission_lines;
       ${withSubmissionPayments ? "DELETE FROM submission_payments;" : ""} DELETE FROM return_submissions;
-      ${withPayments ? "DELETE FROM order_payments;" : ""} DELETE FROM ops_alerts; DELETE FROM productsorder; DELETE FROM orders;`);
+      ${withPaymentRefunds ? "DELETE FROM payment_refunds;" : ""} ${withPayments ? "DELETE FROM order_payments;" : ""} DELETE FROM ops_alerts; DELETE FROM productsorder; DELETE FROM orders;`);
   }
 
   return { pg, db, transact, readQuery, reset, ready };

@@ -545,8 +545,9 @@ function resetOrderReturnStatements(orderId: VerifiedOrderId) {
 }
 
 /**
- * The cancellation's last write, ONE transaction: the submissions it holds
- * become `cancelled`, then the order's rows are reset. A crash before this
+ * The cancellation's last write, ONE transaction under R3-5: the submissions
+ * it holds become `cancelled`, their shipments and their now-empty parcels are
+ * cancelled (Codex F5), then the order's rows are reset. A crash before this
  * leaves the submissions held, which recovery alerts on.
  */
 export async function finishCancellation(
@@ -555,12 +556,35 @@ export async function finishCancellation(
 ): Promise<void> {
   const foreign = subs.find((s) => s.orderId !== orderId);
   if (foreign) throw new Error(`finishCancellation: submission ${foreign.id} is not order ${orderId}'s`);
+  const ids = sql`(SELECT (jsonb_array_elements_text(${JSON.stringify(subs.map((s) => s.id))}::jsonb))::uuid)`;
   await writeDb(orderId).transact([
+    // R3-5: the submissions ORDER BY id, their shipments, their parcels.
+    sql`SELECT id FROM return_submissions WHERE id IN ${ids} AND order_id = ${orderId} ORDER BY id FOR UPDATE`,
+    sql`SELECT id FROM return_shipments WHERE submission_id IN ${ids} AND order_id = ${orderId} ORDER BY id FOR UPDATE`,
+    sql`SELECT r.id FROM parcel_registrations r
+         WHERE r.id IN (SELECT sh.registration_id FROM return_shipments sh WHERE sh.submission_id IN ${ids})
+           AND r.order_id = ${orderId}
+         ORDER BY r.id FOR UPDATE`,
     sql`
       UPDATE return_submissions SET state = 'cancelled'
-       WHERE id IN (SELECT (jsonb_array_elements_text(${JSON.stringify(subs.map((s) => s.id))}::jsonb))::uuid)
+       WHERE id IN ${ids}
          AND order_id = ${orderId}
          AND holder = 'cancellation' AND ${cancellableAccepted(sql`return_submissions`)}`,
+    // Codex F5: the physical parcel goes with them — each cancelled
+    // submission's shipment, and every parcel left with no live shipment
+    // (a shared parcel never gets here: claimForCancellation refuses it). The
+    // parcel lines follow the registration's state (ON UPDATE CASCADE), so the
+    // rows are free for a later return.
+    sql`
+      UPDATE return_shipments sh SET cancelled_at = now()
+       WHERE sh.submission_id IN ${ids} AND sh.order_id = ${orderId} AND sh.cancelled_at IS NULL
+         AND EXISTS (SELECT 1 FROM return_submissions s WHERE s.id = sh.submission_id AND s.state = 'cancelled')`,
+    sql`
+      UPDATE parcel_registrations r SET state = 'cancelled', cancelled_at = now()
+       WHERE r.order_id = ${orderId} AND r.state = 'live'
+         AND r.id IN (SELECT sh.registration_id FROM return_shipments sh WHERE sh.submission_id IN ${ids})
+         AND NOT EXISTS (SELECT 1 FROM return_shipments other
+                          WHERE other.registration_id = r.id AND other.cancelled_at IS NULL)`,
     ...resetOrderReturnStatements(orderId),
   ]);
 }

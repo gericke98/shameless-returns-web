@@ -210,12 +210,16 @@ export type Consequence = { statement: SQL; alert: Alert };
  */
 export async function terminalWrite(
   cap: WriteCapability,
+  /** R3-5 (Codex F6): the lock prefix taken FIRST — `effectLocks` — so the
+   *  consequence's submission is locked before the effect row, as every claim does. */
+  locks: SQL[],
   change: SQL,
   effectAlert: Alert | null,
   consequence: Consequence | null = null
 ): Promise<{ changed: boolean; consequence: boolean }> {
   const changed = sql`EXISTS (SELECT 1 FROM changed)`;
-  const [rows] = await writeDb(cap).transact([
+  const results = await writeDb(cap).transact([
+    ...locks,
     sql`WITH changed AS (${change}),
              sub AS (${consequence ? consequence.statement : sql`SELECT NULL::uuid AS id WHERE false`}),
              q1 AS (${effectAlert ? opsAlertStatement(effectAlert, changed) : sql`SELECT NULL::uuid AS id WHERE false`}),
@@ -223,6 +227,7 @@ export async function terminalWrite(
         SELECT (SELECT count(*) FROM changed)::int AS changed, (SELECT count(*) FROM sub)::int AS sub,
                (SELECT count(*) FROM q1)::int AS q1, (SELECT count(*) FROM q2)::int AS q2`,
   ]);
+  const rows = results[results.length - 1];
   const result = rows?.[0] ?? { changed: 0, sub: 0, q1: 0, q2: 0 };
   if (effectAlert && Number(result.q1) > 0) noteQueued(effectAlert);
   if (consequence && Number(result.q2) > 0) noteQueued(consequence.alert);
@@ -230,8 +235,21 @@ export async function terminalWrite(
 }
 
 /** A state change and the alert that reports it, with no consequence (`terminalWrite`). True if it happened. */
-async function changeWithAlert(scope: LifecycleScope, change: SQL, alert: Alert): Promise<boolean> {
-  return (await terminalWrite(scope.job, change, alert)).changed;
+async function changeWithAlert(scope: LifecycleScope, locks: SQL[], change: SQL, alert: Alert): Promise<boolean> {
+  return (await terminalWrite(scope.job, locks, change, alert)).changed;
+}
+
+/**
+ * R3-5 for a write to ONE effect row (Codex F6): submission → shipment →
+ * registration (`lifecycleLockPrefix`) → the effect. Every terminal,
+ * refusal and operator writer of an effect takes it, so none of them holds the
+ * effect while waiting for the submission a claim already holds.
+ */
+export function effectLocks(scope: { submissionId: string; orderId: string }, shipmentId: string, effectId: string): SQL[] {
+  return [
+    ...lifecycleLockPrefix(scope, shipmentId),
+    sql`SELECT id FROM shipment_effects WHERE id = ${effectId} AND shipment_id = ${shipmentId} FOR UPDATE`,
+  ];
 }
 
 /** Whose definitive "no" it was. `unknown` is never one: it fails nothing. */
@@ -459,6 +477,7 @@ async function recordRejected(
   const consequence = await refusalConsequence(row.kind, "provider-rejected", { ...scope, reason });
   const written = await terminalWrite(
     scope.job,
+    effectLocks(scope, row.shipment_id, row.id),
     sql`
       UPDATE shipment_effects
          SET state = 'rejected', last_error = ${reason},
@@ -508,6 +527,7 @@ async function recordRefused(scope: LifecycleScope, row: EffectRow, reason: stri
   const consequence = await refusalConsequence(row.kind, "our-refused", { ...scope, reason });
   const written = await terminalWrite(
     scope.job,
+    effectLocks(scope, row.shipment_id, row.id),
     sql`
       UPDATE shipment_effects e
          SET state = 'refused', last_error = ${reason}, outcome_at = now()
@@ -548,13 +568,14 @@ async function recordRefused(scope: LifecycleScope, row: EffectRow, reason: stri
  */
 async function markUnknown(
   scope: LifecycleScope,
-  row: Pick<EffectRow, "id" | "kind" | "command_key">,
+  row: Pick<EffectRow, "id" | "kind" | "command_key" | "shipment_id">,
   token: string,
   reason: string,
   evidence?: unknown
 ): Promise<boolean> {
   return changeWithAlert(
     scope,
+    effectLocks(scope, row.shipment_id, row.id),
     sql`
       UPDATE shipment_effects
          SET state = 'unknown', last_error = ${reason},
@@ -588,6 +609,7 @@ async function markNotConfigured(scope: LifecycleScope, row: EffectRow, error: S
   const reason = `not-configured:${error.service}`;
   await changeWithAlert(
     scope,
+    effectLocks(scope, row.shipment_id, row.id),
     sql`UPDATE shipment_effects SET last_error = ${reason} WHERE id = ${row.id} AND state = 'undispatched' RETURNING id`,
     {
       dedupeKey: `effect-not-configured:${row.id}`,
@@ -845,6 +867,7 @@ async function adoptResolved<Req>(spec: EffectSpec<Req>, row: EffectRow): Promis
     const reason = `adoption refused: ${error.message}`;
     await changeWithAlert(
       spec.scope,
+      effectLocks(spec.scope, spec.ref.shipmentId, row.id),
       sql`
         UPDATE shipment_effects g SET state = 'unknown', last_error = ${reason}, outcome_at = now()
          WHERE ${unapplied}

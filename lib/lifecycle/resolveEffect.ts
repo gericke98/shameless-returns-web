@@ -27,7 +27,7 @@ import { sql } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { SystemTarget } from "@/lib/server/identity";
 import { failedSubmission, isFailedSubmission } from "@/lib/submissionStates";
-import { refusalConsequence, SEND_FENCE_SECONDS, terminalWrite } from "./effects";
+import { effectLocks, refusalConsequence, SEND_FENCE_SECONDS, terminalWrite } from "./effects";
 
 /** R1-8: why no decision is taken on a failed submission's effects. */
 export const failedParent = (submissionId: string) =>
@@ -66,7 +66,7 @@ export async function resolveEffect(
 
   const [row] = rowsOf(
     await readQuery(sql`
-      SELECT e.id, e.kind, e.command_key, e.state, e.request, e.last_error, sh.submission_id, sh.order_id,
+      SELECT e.id, e.kind, e.command_key, e.state, e.request, e.last_error, e.shipment_id, sh.submission_id, sh.order_id,
              s.state AS submission_state,
              e.dispatched_at + ${fence} AS fence_until, e.dispatched_at + ${fence} > now() AS inside_fence
         FROM shipment_effects e
@@ -134,11 +134,18 @@ export async function resolveEffect(
                                                'previous_resolution_id', resolution_id)
            WHERE id = ${effectId} AND state = 'unknown' AND ${parentNotFailed}
           RETURNING id`;
+  // R3-5 (Codex F6): an operator's decision takes the same locks as a claim.
+  const locks = effectLocks(
+    { submissionId: String(row.submission_id), orderId: String(row.order_id) },
+    String(row.shipment_id),
+    effectId
+  );
   const written =
     decision.verb === "rejected"
       ? (
           await terminalWrite(
             job,
+            locks,
             statement,
             null,
             await refusalConsequence(row.kind, "operator-rejected", {
@@ -148,7 +155,7 @@ export async function resolveEffect(
             })
           )
         ).changed
-      : rowsOf(await writeDb(job).execute(statement)).length === 1;
+      : rowsOf((await writeDb(job).transact([...locks, statement])).at(-1)).length === 1;
   if (!written) return { ok: false, reason: `effect ${effectId} changed while deciding (or its send fence still holds); read it again` };
   return { ok: true, written: true, summary };
 }

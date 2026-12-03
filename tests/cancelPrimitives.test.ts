@@ -206,3 +206,24 @@ describe("resetOrderReturn", () => {
     });
   });
 });
+
+describe("finishCancellation — the parcel goes with the submission (Codex F5)", () => {
+  it("a sole-parcel cancel cancels the shipment and the registration atomically, freeing the rows for a later return", async () => {
+    const { seedSubmission } = await import("./support/settlementSeed");
+    const { line } = await import("./support/planFixtures");
+    const { vsub } = await import("./support/verified");
+    const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
+    const s = await seedSubmission(env.pg as any, { lines: [line(1)] });
+    await q(`UPDATE return_submissions SET holder = 'cancellation', holder_since = now() WHERE id = $1`, [s.id]);
+    await (await import("@/lib/server/submissionScope")).finishCancellation(vid("100"), [vsub("100", s.id)]);
+    expect(await q(`SELECT state FROM return_submissions WHERE id = $1`, [s.id])).toEqual([{ state: "cancelled" }]);
+    expect((await q(`SELECT cancelled_at FROM return_shipments WHERE submission_id = $1`, [s.id]))[0].cancelled_at).not.toBeNull();
+    expect(await q(`SELECT state FROM parcel_registrations WHERE id = $1`, [s.registrationId])).toEqual([{ state: "cancelled" }]);
+    expect(await q(`SELECT registration_state FROM parcel_lines WHERE productsorder_id = 1`)).toEqual([{ registration_state: "cancelled" }]);
+    // A later return of the same row gets its own live parcel.
+    await q(`INSERT INTO parcel_registrations (id, order_id, origin) VALUES ('77777777-7777-4777-8777-777777777777', '100', 'lifecycle')`);
+    await q(`INSERT INTO parcel_lines (registration_id, registration_state, order_id, productsorder_id, submission_id,
+               shopify_return_line_item_id, sku, quantity, source)
+             VALUES ('77777777-7777-4777-8777-777777777777', 'live', '100', 1, NULL, 'rli-new', 'SKU-1', 1, 'checked_request')`);
+  });
+});

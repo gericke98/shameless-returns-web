@@ -27,7 +27,9 @@ import { describeBody, httpAnswerOf, PROVIDER_TIMEOUT_MS, rowsOf, type ProviderE
 export type AmphoraApproveRequest = {
   returnId: string;
   carrierData: AmphoraCarrierData;
-  registrationId?: string;
+  /** The parcel prepared for: the claim approves only while it is still this shipment's (Codex F9). */
+  registrationId: string;
+  /** SELF only: the verified tracking attempt the carrier data came from. */
   trackingAttemptId?: string;
 };
 
@@ -41,30 +43,39 @@ async function approvedWithOurs(request: AmphoraApproveRequest) {
 }
 
 /**
- * F4-4a R3-5 / K6: evaluated by the claim AFTER the submission, shipment and
- * registration locks (effects.ts `lifecycleLockPrefix`), over the claim's
- * `sh` (this shipment). An approval pins the PARCEL's carrier number
- * write-once, so it is sent only while
- *   - the parcel is live and this shipment is its ONLY live shipment (a shared
- *     legacy parcel's physical commands are an operator's, R3-9);
- *   - for SELF (keyed by a tracking attempt): that attempt is still `verified`
- *     and of a shipment of THIS parcel — an attempt superseded or rejected
- *     between prepare and claim withholds the send.
+ * F4-4a R3-5 / K6, bound to the FROZEN request (Codex F9): evaluated by the
+ * claim AFTER the submission, shipment and registration locks
+ * (`lifecycleLockPrefix`), over the claim's `sh` (this shipment). An approval
+ * pins the PARCEL's carrier number write-once, so it is sent only while
+ *   - this shipment is still in the parcel the request was prepared for (a
+ *     reissue moves it to a new parcel: the old request is withheld), that
+ *     parcel is live, still holds the Amphora record the request approves,
+ *     and this shipment is its ONLY live shipment (a shared legacy parcel's
+ *     physical commands are an operator's, R3-9);
+ *   - for SELF: the request's tracking attempt is the command's, still
+ *     `verified`, and of a shipment of THAT parcel.
  */
-export function approveClaimGuard(commandKey: string): { holds: SQL; reason: string } {
-  const attempt = UUID.test(commandKey)
-    ? sql`AND (sh.method <> 'SELF' OR EXISTS (
-            SELECT 1 FROM tracking_attempts t JOIN return_shipments ash ON ash.id = t.shipment_id
-             WHERE t.id = ${commandKey}::uuid AND t.state = 'verified' AND ash.registration_id = sh.registration_id))`
-    : sql`AND sh.method <> 'SELF'`;
+export function approveClaimGuard(commandKey: string, request: AmphoraApproveRequest): { holds: SQL; reason: string } {
+  const reason = "the parcel is not the prepared one, is not live, is shared, or the tracking attempt is no longer the verified one";
+  if (!request?.registrationId || !UUID.test(request.registrationId)) return { holds: sql`false`, reason };
+  const reg = request.registrationId;
+  const attemptId = request.trackingAttemptId;
+  const attempt =
+    attemptId && UUID.test(attemptId) && attemptId === commandKey
+      ? sql`AND (sh.method <> 'SELF' OR EXISTS (
+              SELECT 1 FROM tracking_attempts t JOIN return_shipments ash ON ash.id = t.shipment_id
+               WHERE t.id = ${attemptId}::uuid AND t.state = 'verified' AND ash.registration_id = ${reg}::uuid))`
+      : sql`AND sh.method <> 'SELF'`;
   return {
-    holds: sql`EXISTS (SELECT 1 FROM parcel_registrations r
-                        WHERE r.id = sh.registration_id AND r.order_id = sh.order_id AND r.state = 'live')
+    holds: sql`sh.registration_id = ${reg}::uuid
+               AND EXISTS (SELECT 1 FROM parcel_registrations r
+                            WHERE r.id = ${reg}::uuid AND r.order_id = sh.order_id AND r.state = 'live'
+                              AND r.amphora_return_id = ${request.returnId})
                AND sh.cancelled_at IS NULL
                AND NOT EXISTS (SELECT 1 FROM return_shipments o
-                                WHERE o.registration_id = sh.registration_id AND o.id <> sh.id AND o.cancelled_at IS NULL)
+                                WHERE o.registration_id = ${reg}::uuid AND o.id <> sh.id AND o.cancelled_at IS NULL)
                ${attempt}`,
-    reason: "the parcel is not live, is shared, or the tracking attempt is no longer the verified one",
+    reason,
   };
 }
 
@@ -75,7 +86,7 @@ export function amphoraApproveEffect(
 ): ProviderEffect<AmphoraApproveRequest> {
   const { submissionId, orderId } = scope;
   return {
-    claimGuard: approveClaimGuard(commandKey),
+    claimGuard: (request) => approveClaimGuard(commandKey, request),
     async prepare() {
       providerConfig("amphora_approve"); // D3: refuses before anything is claimed
       // F4-4a: the Amphora record and the locator are the PARCEL's.

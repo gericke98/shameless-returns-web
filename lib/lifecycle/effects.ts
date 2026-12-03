@@ -160,7 +160,7 @@ export type EffectSpec<Req> = {
    * it false takes the same shipment lock first (the producer contract in
    * lanes.ts), so the claim's commit is the send boundary.
    */
-  claimGuard?: { holds: SQL; reason: string };
+  claimGuard?: (request: Req) => { holds: SQL; reason: string };
   dispatch: (request: Req, effectId: string) => Promise<DispatchOutcome>;
   /** Only for providers with a correlation key (Amphora: external_id). */
   reconcile?: (row: EffectRow) => Promise<ReconcileOutcome>;
@@ -389,7 +389,9 @@ type ClaimResult = { kind: "claimed"; token: string } | { kind: "withheld"; reas
 async function claim<Req>(spec: EffectSpec<Req>, effectId: string, request: unknown): Promise<ClaimResult> {
   const { scope } = spec;
   const token = crypto.randomUUID();
-  const guard = spec.claimGuard;
+  // Codex F9: the guard binds to the FROZEN request this claim writes — the
+  // parcel and attempt it was prepared for — never to whatever is current.
+  const guard = spec.claimGuard?.(request as Req);
   const withheld = guard ? `withheld: ${guard.reason}` : null;
   const prefix = lifecycleLockPrefix(scope, spec.ref.shipmentId);
   const results = await writer(scope).transact([

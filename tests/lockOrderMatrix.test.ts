@@ -228,4 +228,25 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
       expect(results.filter((r) => r.status === "rejected")).toEqual([]);
     }
   });
+
+  it("observer vs the customer's final cancel, concurrently, both orders: both finish, no deadlock", async () => {
+    const { recordReceivedCount } = await import("@/lib/parcels/receipt");
+    const { finishCancellation } = await import("@/lib/server/submissionScope");
+    for (let round = 0; round < 6; round += 1) {
+      await pg16.reset();
+      const s = await seedSubmission(pg16.pool as any, { lines: [line(1)], parcel: { received: "none" } });
+      await pg16.pool.query(`UPDATE return_submissions SET holder = 'cancellation', holder_since = now() WHERE id = $1`, [s.id]);
+      const ret = {
+        id: `RET ${s.registrationId}`, internal_status: "RECEIVED", time_processed: "2026-10-17T09:05:00",
+        items: [{ sku: "SKU-1", quantity: "1", quantity_received: "1" }],
+      } as any;
+      const writers = [
+        () => recordReceivedCount(sys as any, s.registrationId!, ret),
+        () => finishCancellation(vid("100"), [vsub("100", s.id)]),
+      ];
+      const order = round % 2 === 0 ? writers : [...writers].reverse();
+      const results = await Promise.allSettled(order.map((w) => w()));
+      expect(results.filter((r) => r.status === "rejected")).toEqual([]);
+    }
+  });
 });

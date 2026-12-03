@@ -849,6 +849,7 @@ describe("amphora_create", () => {
 describe("amphora_approve", () => {
   const correosRequest = {
     returnId: "RET 3",
+    registrationId: "66666666-6666-4666-8666-666666666666",
     carrierData: { carrier: "CORREOS", carrier_number: "PQ1", carrier_url: "https://www.correos.es/es/es/herramientas/localizador/envios/detalle?tracking-number=PQ1" },
   };
 
@@ -881,8 +882,9 @@ describe("amphora_approve", () => {
     await q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state, decided_by, decided_at)
              VALUES ($1, $2, 'NX9', 'NACEX', 'https://nacex/NX9', 'verified', 'ops', now())`, [ATTEMPT, SHIP]);
     amphora.approve.mockResolvedValue({ id: "RET 4", internal_status: "APROVED" });
+    const prepared = await amphoraApproveEffect(scope, SHIP, ATTEMPT).prepare();
     const holds = async () => {
-      const g = approveClaimGuard(ATTEMPT);
+      const g = approveClaimGuard(ATTEMPT, prepared);
       const rows: any = await env.readQuery(sql`SELECT (${g.holds}) AS ok FROM return_shipments sh WHERE sh.id = ${SHIP}`);
       return (rows.rows ?? rows)[0].ok;
     };
@@ -892,6 +894,30 @@ describe("amphora_approve", () => {
     await q(`UPDATE tracking_attempts SET state = 'verified'`);
     await q(`UPDATE parcel_registrations SET state = 'cancelled', cancelled_at = now()`);
     expect(await holds()).toBe(false);
+  });
+
+  // Codex F9: a request prepared for the OLD parcel, then the shipment is
+  // reissued into a new live parcel. Checking the shipment's CURRENT parcel
+  // would pass and pin the old Amphora record's carrier number.
+  it("claim guard: a request prepared before a reissue is withheld — it binds to the frozen parcel, not the shipment's current one", async () => {
+    await seed("SELF");
+    await q(`UPDATE parcel_registrations SET amphora_return_id = 'RET 4' WHERE id = (SELECT registration_id FROM return_shipments WHERE id = $1)`, [SHIP]);
+    await q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state, decided_by, decided_at)
+             VALUES ($1, $2, 'NX9', 'NACEX', 'https://nacex/NX9', 'verified', 'ops', now())`, [ATTEMPT, SHIP]);
+    const prepared = await amphoraApproveEffect(scope, SHIP, ATTEMPT).prepare();
+    // A reissue (ops.reissue's effect on the shipment): a new live parcel, the
+    // shipment moved into it, the old one superseded.
+    await q(`INSERT INTO parcel_registrations (id, order_id, origin) VALUES ('77777777-7777-4777-8777-777777777777', $1, 'lifecycle')`,
+      [(await q(`SELECT order_id FROM return_shipments WHERE id = $1`, [SHIP]))[0].order_id]);
+    await q(`INSERT INTO registration_links (registration_id, order_id, submission_id, decided_by)
+             SELECT '77777777-7777-4777-8777-777777777777', order_id, submission_id, 'lifecycle' FROM return_shipments WHERE id = $1`, [SHIP]);
+    await q(`UPDATE return_shipments SET registration_id = '77777777-7777-4777-8777-777777777777' WHERE id = $1`, [SHIP]);
+    await q(`UPDATE parcel_registrations SET state = 'superseded', superseded_at = now(), superseded_by = '77777777-7777-4777-8777-777777777777' WHERE id = $1`, [prepared.registrationId]);
+    // The new parcel has its own Amphora record; the stale request still names RET 4.
+    await q(`UPDATE parcel_registrations SET amphora_return_id = 'RET 5' WHERE id = (SELECT registration_id FROM return_shipments WHERE id = $1)`, [SHIP]);
+    const g = approveClaimGuard(ATTEMPT, prepared);
+    const rows: any = await env.readQuery(sql`SELECT (${g.holds}) AS ok FROM return_shipments sh WHERE sh.id = ${SHIP}`);
+    expect((rows.rows ?? rows)[0].ok).toBe(false);
   });
 
   it("claim guard, end to end: a rejected SELF attempt is withheld at the claim — Amphora is never called", async () => {

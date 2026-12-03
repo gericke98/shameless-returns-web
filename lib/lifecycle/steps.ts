@@ -158,7 +158,7 @@ export async function selfNudge(
     // Its outcome is alerted by the engine with the state change (T9.4).
     await runEffect({
       ...(notifyEffect(scope, shipmentId, "reminder") as Omit<EffectSpec<unknown>, "ref" | "scope">),
-      claimGuard: reminderClaimGuard,
+      claimGuard: () => reminderClaimGuard,
       ref,
       scope,
     });

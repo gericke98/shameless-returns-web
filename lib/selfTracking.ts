@@ -29,18 +29,18 @@ import type { OpsAlert } from "@/db/opsAlertInsert";
 import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
 import { lifecycleMayDispatch } from "@/lib/submissionStates";
 import { claimsNumber, everVerified } from "@/lib/trackingAttemptStates";
-import { acceptTrackingNumber } from "@/lib/trackingNumber";
+import { acceptTrackingNumber, canonicalTrackingNumber } from "@/lib/trackingNumber";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
 /**
- * Another attempt holds this carrier number (Q6). `number` is CANONICAL
- * (lib/trackingNumber, R4-7), which is exactly what drizzle/0021's generated
- * `number_key` stores for it — one identity on both sides.
+ * Another attempt holds this carrier number (Q6). `number` is a LOCATOR
+ * (lib/trackingNumber, R4-9); it is compared by its canonical key, exactly
+ * what drizzle/0021's generated `number_key` stores — one identity on both sides.
  */
 const numberHeld = (carrier: string, number: string, except: SQL = sql`true`) => sql`EXISTS (
   SELECT 1 FROM tracking_attempts held
-   WHERE held.carrier = ${carrier} AND held.number_key = ${number}::text
+   WHERE held.carrier = ${carrier} AND held.number_key = ${canonicalTrackingNumber(number)}::text
      AND ${claimsNumber(sql`held`)}
      AND ${except})`;
 
@@ -129,7 +129,7 @@ export type SubmitAttempt = {
   carrier: string;
   /** The portal option the customer picked (lib/carriers `id`, 17track R4-1), stored as `carrier_option`. */
   carrierOption: string;
-  /** CANONICAL (lib/trackingNumber `acceptTrackingNumber`, R4-7): stored as the locator. */
+  /** The LOCATOR (lib/trackingNumber `acceptTrackingNumber`, R4-9): stored and pinned as is; its key is the identity. */
   number: string;
   carrierUrl: string;
   /** `carrier:<verifier>` when the carrier itself confirmed the number; null when it did not. */
@@ -161,7 +161,7 @@ export type SubmitOutcome =
  * attempt `submitted|verified`.
  */
 export async function submitTrackingAttempt(sub: VerifiedSubmission, a: SubmitAttempt): Promise<SubmitOutcome> {
-  // R4-7: the writer stores only the canonical number; anything else is the
+  // R4-9: the writer stores only a locator (acceptTrackingNumber's form); anything else is the
   // caller's bug, refused before a row exists.
   if (acceptTrackingNumber(a.number) !== a.number) return { kind: "refused", reason: "invalid-tracking" };
   const attemptId = crypto.randomUUID();

@@ -30,7 +30,7 @@ import { getAmphoraReturnsByIds, type AmphoraReturn } from "@/lib/server/amphora
 import type { WriteCapability } from "@/lib/server/identity";
 import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
 import { claimsNumber } from "@/lib/trackingAttemptStates";
-import { acceptTrackingNumber, sameTrackingNumber } from "@/lib/trackingNumber";
+import { acceptTrackingNumber, canonicalTrackingNumber, sameTrackingNumber } from "@/lib/trackingNumber";
 import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, withFrozenMembers } from "./locks";
 import { investigationStatement, observeCount, type CountObservation } from "./receipt";
 
@@ -253,7 +253,7 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
   //
   // R4-7: Amphora's number is input like a customer's — refused (nothing
   // written, an operator is told) when it holds a character a tracking number
-  // cannot; otherwise only its CANONICAL form is compared, claimed and stored.
+  // cannot; otherwise its LOCATOR is stored and its canonical key compared and claimed (R4-9).
   const amphoraRaw = String(record.carrier_number ?? "").trim();
   const amphoraNumber = amphoraRaw === "" ? "" : acceptTrackingNumber(amphoraRaw) ?? "";
   const refusedNumber = decision.countWritable && amphoraRaw !== "" && amphoraNumber === "" && s.verifiedAttempt !== null;
@@ -263,8 +263,8 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
   const overrideId = override ? crypto.randomUUID() : null;
   const overrideCarrier = String(record.carrier ?? "").trim() || UNKNOWN_CARRIER;
   const overrideUrl = String(record.carrier_url ?? "").trim();
-  // Canonical, so it IS its own number_key (drizzle/0021).
-  const keyB = sql`${amphoraNumber}::text`;
+  // The identity of Amphora's locator: the number_key drizzle/0021 generates for it (R4-9).
+  const keyB = sql`${canonicalTrackingNumber(amphoraNumber)}::text`;
   // Re-decided under the locks, bound to the attempt read before the call.
   const overrideHolds = override
     ? sql`(EXISTS (SELECT 1 FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id

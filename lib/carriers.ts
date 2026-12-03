@@ -70,14 +70,12 @@ const q = encodeURIComponent;
  * written "7280/13972666". Both halves are needed for its tracking page, so a
  * number that does not split into them cannot be a NACEX one we can link.
  *
- * Two spellings split: what a customer types ("7280/13972666", the separator
- * marking where the agency ends, so "72/13972666" is refused rather than
- * re-read as 7213/972666), and its CANONICAL form ("728013972666", R4-7 — what
- * is stored and what the verifier is handed), where the agency is the first 4
- * digits.
+ * The separator marks where the agency ends, so "72/13972666" is refused
+ * rather than re-read as 7213/972666. The locator keeps it (17track R4-9):
+ * NACEX's own form is what is stored, verified and pinned at Amphora.
  */
 export function nacexParts(n: string): { agency: string; note: string } | null {
-  const m = /^(\d{4})\s*[/-]\s*(\d{5,10})$/.exec(n.trim()) ?? /^(\d{4})(\d{5,10})$/.exec(n.trim());
+  const m = /^(\d{4})\s*[/-]\s*(\d{5,10})$/.exec(n.trim());
   return m ? { agency: m[1], note: m[2] } : null;
 }
 
@@ -277,14 +275,14 @@ export function checkTrackingNumber(
   // The order's own reference first: "#311595" is the more useful answer
   // (isOrderReference compares canonical forms, so the "#" does not hide it).
   if (isOrderReference(typed, order)) return { ok: false, reason: "order-number" };
-  // R4-7: one identity — refused when it holds a character a tracking number
-  // cannot; otherwise only its canonical form goes on.
+  // R4-7/R4-9: refused when it holds a character a tracking number cannot;
+  // otherwise its LOCATOR goes on (the carrier's form, separators kept —
+  // what is stored, linked and pinned); identity is its canonical key.
   const number = acceptTrackingNumber(typed);
   if (number === null) return { ok: false, reason: "invalid-tracking" };
   if (carrier.link.kind === "customer") return { ok: true, number, link: null };
-  // The shape is judged on what was typed (a separator can carry structure:
-  // NACEX's agency/note); the link is built from the canonical number.
-  if (carrier.link.build(typed) === null) return { ok: false, reason: "wrong-format" };
+  // Shape and link from the locator (a separator can carry structure:
+  // NACEX's agency/note).
   const link = carrier.link.build(number);
   return link === null ? { ok: false, reason: "wrong-format" } : { ok: true, number, link };
 }

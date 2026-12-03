@@ -18,13 +18,13 @@ describe("verifyWithCarrier", () => {
       arrayBuffer: () => Promise.reject(new Error("aborted")),
       json: () => Promise.reject(new Error("aborted")),
     }));
-    const number = verifier === "NACEX" ? "728013972666" : "CE643871536BE";
+    const number = verifier === "NACEX" ? "7280/13972666" : "CE643871536BE";
     await expect(verifyWithCarrier(carrierById(verifier)!, number)).resolves.toBe("unreadable");
   });
 
   it("is unreadable when the request itself fails", async () => {
     vi.stubGlobal("fetch", () => Promise.reject(new Error("ECONNRESET")));
-    await expect(verifyWithCarrier(carrierById("NACEX")!, "728013972666")).resolves.toBe("unreadable");
+    await expect(verifyWithCarrier(carrierById("NACEX")!, "7280/13972666")).resolves.toBe("unreadable");
   });
 });
 

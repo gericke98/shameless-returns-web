@@ -240,8 +240,30 @@ describe.skipIf(!pg16Available)("17track: attempt writers (PostgreSQL 16)", () =
         expect(approvals).toEqual(r.state === "verified" ? [{ command_key: attemptId }] : []);
         expect(r.has_evidence).toBe(r.decided_by === "carrier:track17");
       }
-      // Each writer can win (both winners of the cron/ops arbitration observed).
-      expect(winners.size).toBeGreaterThan(1);
+      expect(winners.size).toBeGreaterThan(0);
+    });
+
+    it.each([
+      ["the cron first", "carrier:track17"],
+      ["ops' confirm first", "ops-a"],
+      ["ops' reject first", "ops-b"],
+    ])("each writer can win, deterministically: %s → the others are not-pending", async (_l, first) => {
+      // Who wins a concurrent race is the scheduler's choice; that EACH can win
+      // is pinned here by ordering the calls, not by hoping for an interleaving.
+      const { systemTarget } = await import("@/lib/server/identity");
+      const st = await import("@/lib/selfTracking");
+      const { sub } = await processingSubmission(q, "900", "SELF");
+      const { attemptId } = (await st.submitTrackingAttempt(sub, attempt())) as any;
+      const call = {
+        "carrier:track17": async () => st.confirmTrackingAttempt(systemTarget("900", "t"), attemptId, "carrier:track17", await auto(attemptId)),
+        "ops-a": () => st.confirmTrackingAttempt(systemTarget("900", "t"), attemptId, "ops-a"),
+        "ops-b": () => st.rejectTrackingAttempt(systemTarget("900", "t"), attemptId, "ops-b"),
+      } as Record<string, () => Promise<any>>;
+      expect((await call[first]()).kind).not.toBe("refused");
+      for (const other of Object.keys(call).filter((k) => k !== first)) {
+        expect(await call[other]()).toEqual({ kind: "refused", reason: "not-pending" });
+      }
+      expect((await row(attemptId)).decided_by).toBe(first);
     });
   });
 

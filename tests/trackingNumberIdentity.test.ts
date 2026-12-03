@@ -4,11 +4,13 @@ import { processingSubmission } from "./support/lifecycleFixture";
 import { transactionsOver } from "@/db/transactions";
 import { acceptTrackingNumber } from "@/lib/trackingNumber";
 
-// 17track plan R4-7 on real PostgreSQL 16: ONE identity for a carrier number.
-// Spellings that differ only by NBSP, U+FEFF, U+200B, spaces or dashes are ONE
-// number to the customer submit, the admin confirm, the Amphora override and
-// the claim index (drizzle/0021's generated `number_key`) — so a number held
-// by one return can never be claimed again under another spelling.
+// 17track plan R4-7/R4-9 on real PostgreSQL 16: ONE identity for a carrier
+// number, and the carrier's own form kept. Spellings that differ only by NBSP,
+// U+FEFF, U+200B or spaces are one LOCATOR; spellings that differ by a
+// separator (`-./`) are different locators of ONE number. To the customer
+// submit, the admin confirm, the Amphora override and the claim index
+// (drizzle/0021's generated `number_key`) both are one claim — so a number
+// held by one return can never be claimed again under another spelling.
 
 process.env.AMPHORA_API_KEY = "amphora-key";
 process.env.AMPHORA_TENANT_ID = "Shameless";
@@ -41,8 +43,8 @@ vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).driz
   readQuery: (s: any) => target.readQuery(s),
 }))()));
 
-/** One number, five spellings. */
-const SPELLINGS = ["1Z ABC123", "1Z﻿ABC123", "1Z​ABC123", "1z abc 123", "1Z-ABC-123"];
+/** One number, five spellings: the first four are ONE locator; the dashed one is another locator of it. */
+const SPELLINGS = ["1Z\u00a0ABC123", "1Z\ufeffABC123", "1Z\u200bABC123", "1z abc 123", "1Z-ABC-123"];
 const KEY = "1ZABC123";
 
 describe.skipIf(!pg16Available)("one carrier-number identity (PostgreSQL 16)", () => {
@@ -111,7 +113,9 @@ describe.skipIf(!pg16Available)("one carrier-number identity (PostgreSQL 16)", (
     expect(empty?.constraint).toBe("tracking_attempts_number_key_check");
   });
 
-  it("customer submit: every spelling is the one canonical number, held by the first return", async () => {
+  it("customer submit: every spelling is one number (one claim), held by the first return", async () => {
+    // NBSP, U+FEFF, U+200B: one locator (R4-9).
+    expect(new Set(SPELLINGS.slice(0, 3).map(acceptTrackingNumber))).toEqual(new Set([KEY]));
     const st = await import("@/lib/selfTracking");
     const first = (await processingSubmission(q, "900", "SELF")).sub;
     expect((await st.submitTrackingAttempt(first, attempt(acceptTrackingNumber(SPELLINGS[0])!, "#900"))).kind).toBe("verified");
@@ -121,8 +125,11 @@ describe.skipIf(!pg16Available)("one carrier-number identity (PostgreSQL 16)", (
         kind: "refused",
         reason: "tracking-in-use",
       });
-      // The writer stores only canonical numbers: a raw spelling is refused, nothing written.
-      expect(await st.submitTrackingAttempt(other, attempt(spelling, `#91${i}`))).toEqual({ kind: "refused", reason: "invalid-tracking" });
+      // The writer stores only locators: a raw spelling that is not one (whitespace, format
+      // characters, lower case) is refused, nothing written.
+      if (acceptTrackingNumber(spelling) !== spelling) {
+        expect(await st.submitTrackingAttempt(other, attempt(spelling, `#91${i}`))).toEqual({ kind: "refused", reason: "invalid-tracking" });
+      }
     }
     expect(await claims()).toEqual([{ locator: KEY, state: "verified", source: "portal" }]);
   });
@@ -170,8 +177,35 @@ describe.skipIf(!pg16Available)("one carrier-number identity (PostgreSQL 16)", (
       } else {
         // Accepted as the canonical number, already held: the override attempt waits for a human.
         expect((out as any).superseded).toMatchObject({ attemptId: mine.attemptId, byState: "submitted" });
-        expect(await q(`SELECT locator, state FROM tracking_attempts WHERE source = 'amphora_override'`)).toEqual([{ locator: KEY, state: "submitted" }]);
+        // Stored in Amphora's own form (its locator), claimed under the one key.
+        expect(await q(`SELECT locator, number_key, state FROM tracking_attempts WHERE source = 'amphora_override'`)).toEqual([
+          { locator: acceptTrackingNumber(spelling), number_key: KEY, state: "submitted" },
+        ]);
       }
     }
+  });
+
+  it("R4-9: NACEX 7280/13972666 is stored with its slash, claims as 728013972666, and another spelling of it is in use", async () => {
+    const st = await import("@/lib/selfTracking");
+    const first = (await processingSubmission(q, "900", "SELF")).sub;
+    const slash = acceptTrackingNumber("7280/\u200b13972666 ")!;
+    expect(slash).toBe("7280/13972666");
+    expect((await st.submitTrackingAttempt(first, attempt(slash, "#900"))).kind).toBe("verified");
+    expect(await q(`SELECT locator, number_key FROM tracking_attempts WHERE number_key = '728013972666' AND state = 'verified'`)).toEqual([{ locator: "7280/13972666", number_key: "728013972666" }]);
+    for (const [i, other] of ["7280-13972666", "728013972666", "7280\u00a0/\ufeff13972666"].entries()) {
+      const sub = (await processingSubmission(q, `93${i}`, "SELF")).sub;
+      expect(await st.submitTrackingAttempt(sub, attempt(acceptTrackingNumber(other)!, `#93${i}`))).toEqual({ kind: "refused", reason: "tracking-in-use" });
+    }
+    // The held check compares KEYS, not locators: another spelling is kept for ops
+    // (submitted, in its own form), never verified and never the cron's.
+    const sub = (await processingSubmission(q, "940", "SELF")).sub;
+    expect(await st.submitTrackingAttempt(sub, { ...attempt("7280.13972666", "#940", null), autoCheck: true })).toEqual({
+      kind: "refused",
+      reason: "tracking-in-use",
+    });
+    expect(await q(`SELECT locator, state, auto_check FROM tracking_attempts WHERE locator = '7280.13972666'`)).toEqual([
+      { locator: "7280.13972666", state: "submitted", auto_check: false },
+    ]);
+    expect(await q(`SELECT locator FROM tracking_attempts WHERE number_key = '728013972666' AND state = 'verified'`)).toEqual([{ locator: "7280/13972666" }]);
   });
 });

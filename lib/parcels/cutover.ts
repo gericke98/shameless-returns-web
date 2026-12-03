@@ -202,8 +202,8 @@ export async function snapshotOrders(job: SystemTarget, orderIds: readonly strin
  * gets a minted id, with source `amphora_override`. Any other order with a
  * locator and no id is left for postcondition (g).
  *
- * R4-7: the locator is input like a customer's: stored in its CANONICAL form
- * (lib/trackingNumber), and an order whose locator holds a character a
+ * R4-7/R4-9: the locator is input like a customer's: stored in its LOCATOR form
+ * (lib/trackingNumber, separators kept), and an order whose locator holds a character a
  * tracking number cannot is NOT recorded — postcondition (g) lists it and the
  * census decides it by hand. Every attempt is `auto_check = false` (the
  * column's default, 17track R4-2): the cron re-checks only portal submits.

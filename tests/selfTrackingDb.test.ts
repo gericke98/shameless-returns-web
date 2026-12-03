@@ -54,7 +54,7 @@ const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(t
 const job = (order: string) => systemTarget(order, "test");
 const attempt = (over: Partial<SubmitAttempt> = {}): SubmitAttempt => ({
   carrier: "NACEX",
-  number: "728013972666", // canonical (17track R4-7): what the handler hands the writer
+  number: "7280/13972666", // the locator (17track R4-9): NACEX's own form, what the handler hands the writer
   carrierUrl: "https://nacex/7280",
   carrierOption: "NACEX",
   autoCheck: false,
@@ -83,8 +83,9 @@ describe("the customer's submit", () => {
     const { sub, shipmentId } = await processingSubmission(q, "800", "SELF");
     const out = await submitTrackingAttempt(sub, attempt());
     expect(out).toMatchObject({ kind: "verified" });
-    const [row] = await q(`SELECT state, decided_by, number_key, source FROM tracking_attempts WHERE shipment_id = $1`, [shipmentId]);
-    expect(row).toEqual({ state: "verified", decided_by: "carrier:nacex", number_key: "728013972666", source: "portal" });
+    const [row] = await q(`SELECT state, decided_by, locator, number_key, source FROM tracking_attempts WHERE shipment_id = $1`, [shipmentId]);
+    // R4-9: stored with NACEX's slash; claims under the separator-less key.
+    expect(row).toEqual({ state: "verified", decided_by: "carrier:nacex", locator: "7280/13972666", number_key: "728013972666", source: "portal" });
     expect(await effectsOf(shipmentId)).toEqual([
       { kind: "amphora_approve", command_key: (out as any).attemptId, state: "undispatched", seq: null },
     ]);
@@ -176,9 +177,11 @@ describe("A2: the approval's confirmation inserts the customer's 'tracking confi
     await q(`UPDATE shipment_effects SET state = 'confirmed', claim_token = gen_random_uuid(), generation = 0, request = '{}'::jsonb,
                dispatched_at = now(), outcome_at = now() WHERE shipment_id = $1 AND kind = 'amphora_create'`, [sh.id]);
     const out = (await submitTrackingAttempt(proposal, attempt())) as any;
-    amphora.approve.mockResolvedValue({ id: "RET 5", internal_status: "APPROVED", carrier_number: "728013972666" });
+    amphora.approve.mockResolvedValue({ id: "RET 5", internal_status: "APPROVED", carrier_number: "7280/13972666" });
 
     expect(await dispatchEffect(job("800"), { effectId: out.approveEffectId, orderId: "800" })).toMatchObject({ status: "confirmed" });
+    // R4-9: Amphora pins (write-once) NACEX's own form, slash included.
+    expect(amphora.approve.mock.calls.map((c: any[]) => c[1]?.carrier_number)).toEqual(["7280/13972666"]);
     const [email] = await q(`SELECT id, state FROM shipment_effects WHERE shipment_id = $1 AND kind = 'notify' AND command_key = $2`, [
       sh.id,
       `tracking-confirmed:${out.attemptId}`,

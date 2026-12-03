@@ -181,7 +181,7 @@ async function track17AtSubmit(option: CarrierOption, number: string): Promise<V
 const LOOKUPS: Record<Exclude<Verifier, "track17">, (number: string) => Promise<Verdict>> = { correos, nacex, bpost };
 
 /**
- * Ask the carrier the customer picked about a CANONICAL number (R4-7). Never
+ * Ask the carrier the customer picked about a LOCATOR (R4-9: the carrier's form). Never
  * throws: anything that goes wrong, including reading the body, is "unreadable".
  */
 export async function verifyWithCarrier(option: CarrierOption, number: string): Promise<Verdict> {

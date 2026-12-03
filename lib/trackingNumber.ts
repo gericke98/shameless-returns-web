@@ -1,8 +1,15 @@
-// Pure — ONE identity for a carrier tracking number (17track plan R4-7).
+// Pure — ONE identity for a carrier tracking number (17track plan R4-7,
+// corrected by R4-9). Two values, never confused:
 //
-// The number we compare, store, claim and send to a carrier is its CANONICAL
-// form: upper-case, every character outside ASCII [A-Za-z0-9] removed. The
-// database's generated `tracking_attempts.number_key` is the same function
+// - the LOCATOR is the carrier's own form: what was typed with Unicode
+//   whitespace and format characters removed, the separators `-` `.` `/`
+//   KEPT, upper-cased. It is what we store, show, send to carrier lookups and
+//   pin at Amphora (write-once: NACEX "7280/13972666" must arrive with its
+//   slash, R4-9);
+// - the KEY is its CANONICAL form: upper-case, every character outside ASCII
+//   [A-Za-z0-9] removed. It is the identity — the claim, every held-number
+//   check and every comparison. The database's generated
+//   `tracking_attempts.number_key` is the same function
 // (drizzle/0021: `upper(regexp_replace(locator, '[^A-Za-z0-9]', '', 'g'))`) —
 // identical by construction, because the class is ASCII-only — so the claim
 // index, every held-number check and every JS comparison agree on what "the
@@ -25,14 +32,17 @@ export function canonicalTrackingNumber(raw: string): string {
 }
 
 /**
- * The canonical number for what a person or a provider typed, or null when
- * it must be refused (a character outside the accepted set, or nothing left
- * once the separators are removed).
+ * The LOCATOR for what a person or a provider typed (whitespace and format
+ * characters removed, separators kept, upper-cased), or null when it must be
+ * refused (a character outside the accepted set, or no letter or digit at
+ * all). Idempotent: a locator is its own locator. Because the accepted set is
+ * ASCII plus what is removed here, a locator holds only ASCII alphanumerics
+ * and `-./`, so the SQL key of a stored locator equals the JS key.
  */
 export function acceptTrackingNumber(raw: string): string | null {
   if (!ACCEPTED.test(raw)) return null;
-  const canonical = canonicalTrackingNumber(raw);
-  return canonical === "" ? null : canonical;
+  const locator = raw.replace(/[\p{White_Space}\p{Cf}]/gu, "").toUpperCase();
+  return canonicalTrackingNumber(locator) === "" ? null : locator;
 }
 
 /** Two numbers are the same parcel number when their canonical forms are equal. */

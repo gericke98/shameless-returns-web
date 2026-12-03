@@ -344,3 +344,7 @@ Gates (implementer): tsc 0, eslint clean, 182 files / 2092 passed, build OK. Cod
   `applyReturnStatus` → refused, nothing written, no email; webhook answers 503 so Amphora redelivers; amphora-sync
   cron logs and leaves it to the next tick; `recordLegacyParcel` → `held:'membership-changed'`.
 Implementer gates: tsc 0, eslint clean, 182 files / 2097 passed, build OK.
+
+## Fix round 4 decision (Codex verify 3: 3/3 closed, 1 new P1)
+Settlement eligibility requires a receipt observation that SUCCEEDED in the same invocation; a refused observation
+(`membership-changed`) defers that registration with hold `receipt:observation-refused`; next tick re-observes.

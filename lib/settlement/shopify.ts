@@ -26,7 +26,9 @@ export type ShopifyAnswer =
 
 export async function shopifyGraphQL(
   query: string,
-  variables: Record<string, unknown>
+  variables: Record<string, unknown>,
+  /** F4-3 R2-9: the caller's Budget share for this call (`budget.call`), else 30 s. */
+  timeoutMs: number = TIMEOUT_MS
 ): Promise<ShopifyAnswer> {
   let shopify: ShopifyEnv;
   try {
@@ -42,7 +44,7 @@ export async function shopifyGraphQL(
       method: "POST",
       headers: { "X-Shopify-Access-Token": shopify.adminToken, "Content-Type": "application/json" },
       body: JSON.stringify({ query, variables }),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) return { kind: "no-answer", error: `HTTP ${response.status}` };
     const body = await response.json();

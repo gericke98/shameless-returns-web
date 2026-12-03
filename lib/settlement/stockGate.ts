@@ -16,10 +16,13 @@ import { readAvailable } from "@/lib/server/amphoraStock";
 import { variantGid } from "@/lib/shopifyIds";
 import { assess, type Assessment, type DemandLine } from "@/lib/stockCoverage";
 import { earlierExchangeDemand, openExchangeDemand } from "./ledger";
+import type { Budget } from "@/lib/budget";
 
 export async function exchangeCoverage(
   submissionId: string,
-  lines: readonly DemandLine[]
+  lines: readonly DemandLine[],
+  /** F4-3 R2-9: the caller's Budget for the stock read. */
+  budget?: Budget
 ): Promise<Assessment> {
   // D2 is decided in SQL against this submission's own stored accepted_at
   // (ledger.earlierExchangeDemand). drizzle/0014 makes it total; a missing one
@@ -28,7 +31,8 @@ export async function exchangeCoverage(
   if (!earlier) return { kind: "unreadable", reason: "no-accepted-at" };
   const read = await readAvailable(
     lines.map((l) => l.variantGid),
-    earlier.map((e) => e.variantGid)
+    earlier.map((e) => e.variantGid),
+    budget
   );
   return assess(read, lines, earlier.map(demandLine));
 }

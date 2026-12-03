@@ -36,6 +36,7 @@ import { exchangeCoverage } from "./stockGate";
 import { receiptCoverage, receiptRefusal, reservationOf } from "@/lib/parcels/receipt";
 import { planAdmission, type PayingOrder, type ReturnFacts } from "./plan";
 import type { WriteCapability } from "@/lib/server/identity";
+import { BudgetExhausted, type Budget } from "@/lib/budget";
 import { isSettlementEligible } from "@/lib/submissionStates";
 
 export type AdmitOutcome =
@@ -72,7 +73,35 @@ export function expandAdmission(
   return Array.from(set).sort((a, b) => a - b);
 }
 
-export async function admit(cap: WriteCapability, submissionId: string, requested: readonly number[]): Promise<AdmitOutcome> {
+/**
+ * F4-3 R2-9: one Budget from the caller's first line runs through admission —
+ * every Shopify read (`read` asks it first; its share is the call's timeout)
+ * and the stock read. Spent → `budget-exhausted`, nothing written (a wait:
+ * the next run admits it).
+ */
+export async function admit(
+  cap: WriteCapability,
+  submissionId: string,
+  requested: readonly number[],
+  budget?: Budget
+): Promise<AdmitOutcome> {
+  try {
+    return await admitWithin(cap, submissionId, requested, budget);
+  } catch (error) {
+    if (error instanceof BudgetExhausted) return { ok: false, held: BUDGET_EXHAUSTED };
+    throw error;
+  }
+}
+
+/** The admission hold of a spent budget: nothing was written. */
+export const BUDGET_EXHAUSTED = "budget-exhausted";
+
+async function admitWithin(
+  cap: WriteCapability,
+  submissionId: string,
+  requested: readonly number[],
+  budget: Budget | undefined
+): Promise<AdmitOutcome> {
   // One retry on a lost admission_seq race; a cancellation is final.
   for (let round = 0; round < 2; round += 1) {
     const loaded = await loadSubmission(submissionId);
@@ -118,7 +147,7 @@ export async function admit(cap: WriteCapability, submissionId: string, requeste
 
     const returns = new Map<string, ReturnFacts>();
     for (const returnId of Array.from(new Set(admitIds.map((id) => rows.get(id)?.returnId).filter(Boolean))) as string[]) {
-      const facts = await readReturnFacts(returnId);
+      const facts = await readReturnFacts(returnId, budget);
       if (!facts.ok) return { ok: false, held: `shopify-unreadable:${returnId}` };
       if (facts.value) returns.set(returnId, facts.value);
     }
@@ -170,7 +199,7 @@ export async function admit(cap: WriteCapability, submissionId: string, requeste
         if (parents.size !== 1) return { ok: false, held: `refund-parents:${parents.size}` };
         parent = Array.from(parents)[0];
       }
-      const read = await readPayingOrder(payingOrderId, parent);
+      const read = await readPayingOrder(payingOrderId, parent, budget);
       if (!read.ok) return { ok: false, held: `shopify-unreadable:order-${payingOrderId}` };
       paying = read.value;
     }
@@ -195,7 +224,8 @@ export async function admit(cap: WriteCapability, submissionId: string, requeste
     // cover exactly the lines it freezes, net of earlier-accepted promises.
     const exchange = plan.ops.find((o) => o.kind === "exchange_order");
     if (exchange && exchange.request.kind === "exchange_order") {
-      const coverage = await exchangeCoverage(submission.id, exchange.request.check.lines);
+      const coverage = await exchangeCoverage(submission.id, exchange.request.check.lines, budget);
+      if (coverage.kind === "unreadable" && coverage.reason === BUDGET_EXHAUSTED) return { ok: false, held: BUDGET_EXHAUSTED };
       if (coverage.kind === "unreadable") return { ok: false, held: `stock-unreadable:${coverage.reason}` };
       if (coverage.kind === "short") {
         const recorded = await insertHold(cap, {

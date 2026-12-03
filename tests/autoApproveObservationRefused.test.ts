@@ -9,10 +9,11 @@ import { line } from "./support/planFixtures";
 // the parcel after the member freeze: nothing written), the stored count is
 // the previous one, and this run's Amphora read may contradict it. Here, over
 // the real SQL: the real route, the real observer write and its frozen-member
-// lock assertion, the real receipt coverage, and the real `insertAdmission`
-// (its reservations and operations) — the plan from the seed fixture, as
-// settleSubmission would admit it. Mocked: the orders read, Shopify's return
-// statuses, Amphora's by-id read, and the ops alert.
+// lock assertion, the real candidate selection (per submission, F4-3 §8), the
+// real receipt coverage, and the real `insertAdmission` (its reservations and
+// operations) — the plan from the seed fixture, as settleSubmission would
+// admit it. Mocked: Shopify's return statuses, Amphora's by-id read, and the
+// ops alert.
 
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
 
@@ -44,14 +45,6 @@ vi.mock("@/lib/server/amphora", () => ({
   getAmphoraReturnsByIds: async (ids: string[]) => world.amphora.filter((r) => ids.includes(r.id)),
 }));
 vi.mock("@/db/queries", async () => ({
-  getOrdersWithUnsettledReturns: async () => {
-    const q = async (t: string) => (await env.pg.query<any>(t)).rows;
-    const orders = await q(`SELECT id, order_number FROM orders ORDER BY id`);
-    const products = await q(`SELECT id, order_id, confirmed, refunded, return_id FROM productsorder WHERE confirmed IS TRUE`);
-    return orders
-      .map((o: any) => ({ id: o.id, orderNumber: o.order_number, products: products.filter((p: any) => p.order_id === o.id) }))
-      .filter((o: any) => o.products.some((p: any) => !p.refunded));
-  },
   getReturnStatusesByIds: async () => ({ "gid://shopify/Return/1": "OPEN" }),
 }));
 vi.mock("@/lib/server/opsAlert", () => ({ alertOps: async () => {} }));
@@ -59,12 +52,6 @@ vi.mock("@/lib/server/opsAlert", () => ({ alertOps: async () => {} }));
 // Settlement: exactly the admission settleSubmission would write — the real
 // statement, with the seed's plan.
 const seeded = vi.hoisted(() => new Map<string, any>());
-vi.mock("@/lib/settlement/legacy", () => ({
-  submissionForRow: async (_orderId: string, id: number) => {
-    for (const s of Array.from(seeded.values())) if (s.lines.some((l: any) => l.productsorderId === id)) return { ok: true, submissionId: s.id };
-    return { ok: false, held: "no-such-line" };
-  },
-}));
 vi.mock("@/lib/settlement/settle", () => ({
   settleSubmission: async (_cap: unknown, submissionId: string, ids: number[]) => {
     const s = seeded.get(submissionId);
@@ -81,6 +68,10 @@ vi.mock("@/lib/settlement/settle", () => ({
 }));
 
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
+
+/** One submission's holds, as `{order, reason}`. */
+const heldOf = (body: any, submissionId: string) =>
+  body.held.filter((h: any) => h.submission === submissionId).map((h: any) => ({ order: h.order, reason: h.reason }));
 
 async function call() {
   const { GET } = await import("@/app/api/cron/auto-approve/route");
@@ -105,7 +96,6 @@ describe("auto-approve — a refused observation is no basis for settlement (Cod
     const reg = a.registrationId!;
     // C: another submission of the order that will join the parcel.
     const c = await seedSubmission(env.pg, { lines: [line(3)], parcel: false });
-    await q(`UPDATE productsorder SET confirmed = false WHERE id = 3`); // not in this run's selection
     // This run's Amphora read: counted, and NOTHING received.
     world.amphora = [{
       id: `RET ${reg}`, order_id: "SHP 100", external_id: "100", internal_status: "RECEIVED",
@@ -122,7 +112,7 @@ describe("auto-approve — a refused observation is no basis for settlement (Cod
     const first = await call();
     expect(first.status).toBe(200);
     expect(afterFreeze.run).toBeNull(); // the join happened inside the observation
-    expect(first.body.held).toEqual([{ order: "#100", reason: "receipt:observation-refused" }]);
+    expect(heldOf(first.body, a.id)).toEqual([{ order: "#100", reason: "receipt:observation-refused" }]);
     expect(await q(`SELECT count(*)::int AS n FROM receipt_reservations WHERE source <> 'historical'`)).toEqual([{ n: 0 }]);
     expect(await q(`SELECT count(*)::int AS n FROM settlement_operations`)).toEqual([{ n: 0 }]);
     // The stored count is still the old one: nothing was observed this run.
@@ -131,7 +121,7 @@ describe("auto-approve — a refused observation is no basis for settlement (Cod
     // The next tick observes with the new member set: the fresh zero is stored, the lines are short.
     const next = await call();
     expect(await q(`SELECT received_items FROM parcel_registrations WHERE id = $1`, [reg])).toEqual([{ received_items: { "SKU-1": 0, "SKU-2": 0 } }]);
-    expect(next.body.held[0].reason).toMatch(/^receipt:short:/);
+    expect(heldOf(next.body, a.id)[0].reason).toMatch(/^receipt:short:/);
     expect(await q(`SELECT count(*)::int AS n FROM settlement_operations`)).toEqual([{ n: 0 }]);
   });
 });
@@ -151,7 +141,7 @@ describe("auto-approve — D6: the gate decides from STORED facts; a refused rea
 
     const run = await call();
     expect(run.status).toBe(200);
-    expect(run.body.held).toEqual([{ order: "#100", reason: "receipt:facts-disputed:terminal_conflict" }]);
+    expect(heldOf(run.body, a.id)).toEqual([{ order: "#100", reason: "receipt:facts-disputed:terminal_conflict" }]);
     expect(await q(`SELECT count(*)::int AS n FROM receipt_reservations WHERE source <> 'historical'`)).toEqual([{ n: 0 }]);
     expect(await q(`SELECT count(*)::int AS n FROM settlement_operations`)).toEqual([{ n: 0 }]);
     expect((await q(`SELECT received_items, received_at, status FROM parcel_registrations WHERE id = $1`, [reg]))[0]).toEqual({
@@ -164,7 +154,7 @@ describe("auto-approve — D6: the gate decides from STORED facts; a refused rea
 
     // The next run's read agrees with nothing new: the open investigation still holds the parcel.
     const again = await call();
-    expect(again.body.held).toEqual([{ order: "#100", reason: "receipt:facts-disputed:terminal_conflict" }]);
+    expect(heldOf(again.body, a.id)).toEqual([{ order: "#100", reason: "receipt:facts-disputed:terminal_conflict" }]);
     expect(await q(`SELECT count(*)::int AS n FROM settlement_operations`)).toEqual([{ n: 0 }]);
   });
 
@@ -179,14 +169,15 @@ describe("auto-approve — D6: the gate decides from STORED facts; a refused rea
       items: [{ sku: "SKU-1", quantity: "1", quantity_received: "1" }],
     }];
     const run = await call();
-    expect(run.body.held).toEqual([{ order: "#100", reason: "receipt:facts-disputed:provider_status" }]);
+    expect(heldOf(run.body, a.id)).toEqual([{ order: "#100", reason: "receipt:facts-disputed:provider_status" }]);
     expect(await q(`SELECT count(*)::int AS n FROM settlement_operations`)).toEqual([{ n: 0 }]);
     expect((await q(`SELECT status, provider_status FROM parcel_registrations WHERE id = $1`, [reg]))[0]).toEqual({
       status: "RECEIVED",
       provider_status: "CANCELLED",
     });
     expect(await q(`SELECT cause FROM parcel_investigations WHERE registration_id = $1`, [reg])).toEqual([{ cause: "provider_status" }]);
-    expect((await q(`SELECT dedupe_key FROM ops_alerts`)).map((r) => r.dedupe_key)).toContain(`registration-provider-status:${reg}:CANCELLED`);
+    // D7: no statement alert of its own — the investigation's stage-1 alert is the one email.
+    expect((await q(`SELECT dedupe_key FROM ops_alerts`)).map((r) => r.dedupe_key)).not.toContain(`registration-provider-status:${reg}:CANCELLED`);
   });
 
   it("a consistent read settles from the stored facts it wrote (status, count, receipt time)", async () => {
@@ -200,7 +191,7 @@ describe("auto-approve — D6: the gate decides from STORED facts; a refused rea
     }];
     const run = await call();
     expect(run.body.held).toEqual([]);
-    expect(run.body.settled).toBe(1);
+    expect(run.body.admitted).toBe(1);
     expect((await q(`SELECT received_at FROM parcel_registrations WHERE id = $1`, [reg]))[0].received_at.toISOString()).toBe(
       "2026-08-17T12:56:05.000Z"
     );

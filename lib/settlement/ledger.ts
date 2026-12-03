@@ -1259,6 +1259,76 @@ export async function approvalsAwaitingAdmission(): Promise<Array<{ submissionId
   }));
 }
 
+/** One line of a settlement candidate, with what the gate needs about it. */
+export type CandidateLine = {
+  productsorderId: number;
+  /** The live parcel the line travels in (null: none). */
+  registrationId: string | null;
+  /** The Shopify return of THIS submission in THAT parcel (registration_links), never the row's own pointer. */
+  shopifyReturnId: string | null;
+  /** R10: an approved money-only obligation whose goods already hold a receipt reservation. */
+  approvedReserved: boolean;
+};
+export type SettlementCandidate = { submissionId: string; orderId: string; orderNumber: string | null; lines: CandidateLine[] };
+
+/**
+ * F4-3 §8 / R2-2: auto-approve's units — every accepted submission with an
+ * UNCOVERED admissible obligation: a line not settled, in no operation of its
+ * own submission (an existing operation is recovery's), not disposed by a
+ * human, and not held by a standing reconciliation record (paid before the
+ * ledger, or a human's to decide; a `swap` approval over a done exchange
+ * record is the one exception, as `standingReconciliations`). A partially
+ * admitted submission is a candidate for its remaining lines.
+ *
+ * Fair rotation: least recently checked first (`last_settle_check_at`, never
+ * checked first), so a held submission never starves later ones.
+ */
+export async function settlementCandidates(): Promise<SettlementCandidate[]> {
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT s.id, s.order_id, o.order_number,
+             json_agg(json_build_object(
+               'po', sl.productsorder_id,
+               'reg', pl.registration_id,
+               'ret', k.shopify_return_id,
+               'ar', (EXISTS (SELECT 1 FROM settlement_approvals a
+                               WHERE a.submission_id = s.id AND a.productsorder_id = sl.productsorder_id)
+                      AND EXISTS (SELECT 1 FROM receipt_reservations rv WHERE rv.productsorder_id = sl.productsorder_id))
+             ) ORDER BY sl.productsorder_id) AS lines
+        FROM return_submissions s
+        LEFT JOIN orders o ON o.id = s.order_id
+        JOIN submission_lines sl ON sl.submission_id = s.id
+        LEFT JOIN parcel_lines pl ON pl.productsorder_id = sl.productsorder_id AND pl.registration_state = 'live'
+        LEFT JOIN registration_links k ON k.registration_id = pl.registration_id AND k.submission_id = s.id
+       WHERE ${settlementEligible(sql`s`)}
+         AND s.holder IS DISTINCT FROM 'cancellation'
+         AND sl.settled_at IS NULL
+         AND NOT EXISTS (SELECT 1 FROM settlement_operations o
+                          WHERE o.submission_id = s.id AND sl.productsorder_id = ANY (o.members))
+         AND NOT EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = sl.productsorder_id)
+         AND NOT EXISTS (SELECT 1 FROM settlement_operations ro
+                           JOIN return_submissions rs ON rs.id = ro.submission_id AND ${isReconciled(sql`rs`)}
+                          WHERE ro.state <> 'rejected' AND sl.productsorder_id = ANY (ro.members)
+                            AND NOT (ro.state = 'done' AND ro.kind = 'exchange_order'
+                                     AND EXISTS (SELECT 1 FROM settlement_approvals sa
+                                                  WHERE sa.submission_id = s.id AND sa.productsorder_id = sl.productsorder_id
+                                                    AND sa.basis = 'swap')))
+       GROUP BY s.id, s.order_id, o.order_number, s.last_settle_check_at
+       ORDER BY s.last_settle_check_at ASC NULLS FIRST, s.id`)
+  );
+  return rows.map((r) => ({
+    submissionId: String(r.id),
+    orderId: String(r.order_id),
+    orderNumber: r.order_number ?? null,
+    lines: ((typeof r.lines === "string" ? JSON.parse(r.lines) : r.lines) as any[]).map((l) => ({
+      productsorderId: Number(l.po),
+      registrationId: l.reg ? String(l.reg) : null,
+      shopifyReturnId: l.ret ? String(l.ret) : null,
+      approvedReserved: l.ar === true,
+    })),
+  }));
+}
+
 /** Submissions with a done op and a line still unsettled. */
 export async function submissionsToFinalize(): Promise<string[]> {
   const rows = rowsOf(

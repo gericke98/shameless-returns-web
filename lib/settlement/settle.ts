@@ -15,6 +15,7 @@ import { loadSubmission, operationsOf } from "./ledger";
 import { run } from "./run";
 import type { LineStatus, Operation } from "./types";
 import type { WriteCapability } from "@/lib/server/identity";
+import { BudgetExhausted, type Budget } from "@/lib/budget";
 
 export type SettleReport = {
   submissionId: string;
@@ -58,10 +59,16 @@ export async function settleSubmission(
   cap: WriteCapability,
   submissionId: string,
   productsorderIds: readonly number[],
-  options: { deadline?: number; me?: string } = {}
+  /**
+   * `budget` (F4-3 R2-9): the caller's one Budget, through admission (Shopify
+   * and stock reads) and every operation dispatch; once spent nothing new
+   * starts — what was admitted and not run is recovery's.
+   */
+  options: { deadline?: number; me?: string; budget?: Budget } = {}
 ): Promise<SettleReport> {
   const me = options.me ?? randomUUID();
-  const admitted = await admit(cap, submissionId, productsorderIds);
+  const budget = options.budget;
+  const admitted = await admit(cap, submissionId, productsorderIds, budget);
   if (!admitted.ok) {
     return {
       submissionId,
@@ -72,14 +79,26 @@ export async function settleSubmission(
   // Dependencies first: an op whose `after` just finished becomes runnable on
   // the next pass. Bounded by the op count, so a refusal cannot loop.
   const tried = new Set<string>();
-  for (let pass = 0; pass < 4; pass += 1) {
+  let spent = false;
+  for (let pass = 0; pass < 4 && !spent; pass += 1) {
     const ops = await operationsOf(submissionId);
     const next = runnable(ops).filter((o) => !tried.has(o.id));
     if (next.length === 0) break;
     for (const op of next) {
       if (options.deadline && Date.now() >= options.deadline) break;
+      if (budget?.exhausted()) {
+        spent = true;
+        break;
+      }
       tried.add(op.id);
-      await run(cap, op.id, me);
+      try {
+        await run(cap, op.id, me, budget);
+      } catch (error) {
+        // Asked before the claim: this op was not claimed, nothing was sent.
+        if (!(error instanceof BudgetExhausted)) throw error;
+        spent = true;
+        break;
+      }
     }
   }
 

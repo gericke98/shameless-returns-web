@@ -21,6 +21,7 @@ import { readQuery, writeDb } from "@/db/drizzle";
 import { getAmphoraReturnsByIds, type AmphoraReturn } from "@/lib/server/amphora";
 import type { SystemTarget, WriteCapability } from "@/lib/server/identity";
 import { WAREHOUSE_STATUSES, parseAmphoraStamp } from "@/lib/autoApproveGate";
+import { everVerified } from "@/lib/trackingAttemptStates";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -182,7 +183,13 @@ export type InvestigationCause =
   /** D1: Amphora reported a non-exception status outside the rank (e.g. CANCELLED). */
   | "provider_status"
   /** D2: an AMPHORA collection booked (create confirmed) and no carrier assigned within 48 h. */
-  | "no_carrier_assigned";
+  | "no_carrier_assigned"
+  /** T9: the stored status carries an EXCEPTION* (the refresh already alerted the incident). */
+  | "status_exception"
+  /** T9: the warehouse rejected the return (stored FINISHED_REJECTED). */
+  | "rejected_by_warehouse"
+  /** T9: the warehouse has the goods and counted them, and no receipt time is stored to measure grace from. */
+  | "no_receipt_time";
 
 /** Alerted at once; the rest (waiting on the warehouse) at 14 days, escalated at 21. */
 export const IMMEDIATE_CAUSES = new Set<InvestigationCause>([
@@ -195,6 +202,14 @@ export const IMMEDIATE_CAUSES = new Set<InvestigationCause>([
   "admission_refused",
   "terminal_conflict",
   "provider_status",
+  "status_exception",
+  "rejected_by_warehouse",
+  "no_receipt_time",
+  // Opened only once their bound has passed (RECEIPT_BOUND_DAYS from the
+  // dispatch evidence; 48 h from the confirmed create): the wait is over, so
+  // the alert is owed at once.
+  "stalled_before_receipt",
+  "no_carrier_assigned",
 ]);
 export const WAIT_ALERT_DAYS = 14;
 export const WAIT_ESCALATE_DAYS = 21;
@@ -341,6 +356,19 @@ export type StoredParcelFacts = {
   statusException: string | null;
   receivedAt: Date | null;
   disputed: InvestigationCause | null;
+  /** The method of the parcel's live shipments (null: none, or mixed). */
+  lane: string | null;
+  /** The parcel's carrier number (null: no carrier assigned yet). */
+  locator: string | null;
+  /**
+   * T9 / §8: the parcel's dispatch evidence, earliest of — a label created
+   * for it, an approval confirmed, an attempt ever verified (the customer's
+   * posted SELF parcel; legacy ones have no approval effect), and for the
+   * AMPHORA lane its create confirmed (Amphora's own label/collection).
+   */
+  dispatchedAt: Date | null;
+  /** D2: when its amphora_create was confirmed (provider or applied operator resolution). */
+  createConfirmedAt: Date | null;
 };
 
 export const FACT_DISPUTE_CAUSES: readonly InvestigationCause[] = ["terminal_conflict", "provider_status"];
@@ -351,10 +379,24 @@ export async function storedFactsByIds(ids: readonly string[]): Promise<Map<stri
   const causes = sql`${`{${FACT_DISPUTE_CAUSES.join(",")}}`}::text[]`;
   const rows = rowsOf(
     await readQuery(sql`
-      SELECT r.id, r.status, r.status_exception, r.received_at,
+      WITH confirmed AS (
+        SELECT sh.registration_id, e.kind, min(e.outcome_at) AS at
+          FROM shipment_effects e JOIN return_shipments sh ON sh.id = e.shipment_id
+         WHERE sh.registration_id = ANY (${list}) AND e.kind IN ('amphora_create', 'amphora_approve')
+           AND (e.state = 'confirmed' OR (e.state = 'resolved' AND e.resolution = 'confirmed' AND e.applied_at IS NOT NULL))
+         GROUP BY sh.registration_id, e.kind
+      )
+      SELECT r.id, r.status, r.status_exception, r.received_at, r.locator,
              (SELECT i.cause FROM parcel_investigations i
                WHERE i.registration_id = r.id AND i.resolved_at IS NULL AND i.cause = ANY (${causes})
-               ORDER BY i.cause LIMIT 1) AS disputed
+               ORDER BY i.cause LIMIT 1) AS disputed,
+             (SELECT CASE WHEN count(DISTINCT sh.method) = 1 THEN min(sh.method) END FROM return_shipments sh
+               WHERE sh.registration_id = r.id AND sh.cancelled_at IS NULL) AS lane,
+             (SELECT at FROM confirmed c WHERE c.registration_id = r.id AND c.kind = 'amphora_create') AS create_at,
+             (SELECT at FROM confirmed c WHERE c.registration_id = r.id AND c.kind = 'amphora_approve') AS approve_at,
+             (SELECT min(l.created_at) FROM return_labels l WHERE l.registration_id = r.id) AS label_at,
+             (SELECT min(t.decided_at) FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id
+               WHERE sh.registration_id = r.id AND ${everVerified(sql`t`)}) AS verified_at
         FROM parcel_registrations r WHERE r.id = ANY (${list})`)
   );
   return new Map(
@@ -366,10 +408,19 @@ export async function storedFactsByIds(ids: readonly string[]): Promise<Map<stri
         statusException: r.status_exception ?? null,
         receivedAt: r.received_at ? new Date(r.received_at) : null,
         disputed: (r.disputed ?? null) as InvestigationCause | null,
+        lane: r.lane ?? null,
+        locator: r.locator ?? null,
+        dispatchedAt: earliest([r.label_at, r.approve_at, r.verified_at, r.lane === "AMPHORA" ? r.create_at : null]),
+        createConfirmedAt: r.create_at ? new Date(r.create_at) : null,
       },
     ])
   );
 }
+
+const earliest = (stamps: unknown[]): Date | null => {
+  const ms = stamps.filter((s) => s !== null && s !== undefined).map((s) => new Date(s as string).getTime()).filter(Number.isFinite);
+  return ms.length ? new Date(Math.min(...ms)) : null;
+};
 
 /** Amphora records by their ids, 50 per call (the API's limit). Absent = not returned (e.g. cancelled). */
 export async function amphoraReturnsByIds(ids: readonly string[]): Promise<Map<string, AmphoraReturn>> {

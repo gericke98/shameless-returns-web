@@ -194,7 +194,9 @@ ALTER TABLE "parcel_investigations" ADD CONSTRAINT "parcel_investigations_cause_
     'unreadable_count', 'closed_in_shopify_with_payable_lines', 'non_open_shopify_return',
     'no_registration_record', 'not_counted', 'not_in_warehouse', 'awaiting_registration',
     'unreadable_shopify_read', 'missing_return_identity', 'admission_refused',
-    'stalled_before_receipt', 'terminal_conflict', 'provider_status', 'no_carrier_assigned'));
+    'stalled_before_receipt', 'terminal_conflict', 'provider_status', 'no_carrier_assigned',
+    -- T9: the gate's remaining non-wait holds, each its own typed cause.
+    'status_exception', 'rejected_by_warehouse', 'no_receipt_time'));
 
 -- ── notification history: the human binding to a registration (R8, Q4) ───
 ALTER TABLE "notification_history" ADD COLUMN IF NOT EXISTS "bound_by" text;

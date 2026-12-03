@@ -28,6 +28,7 @@ import { variantGid } from "@/lib/shopifyIds";
 import type { StockRead, StockRow } from "@/lib/stockCoverage";
 import { amphoraEnv, ServiceNotConfigured, type AmphoraEnv } from "./serviceEnv";
 import { describeError } from "@/lib/describeError";
+import { BudgetExhausted, type Budget } from "@/lib/budget";
 
 /**
  * Decision 1 (Santi, 2026-11-26): the one Amphora warehouse that ships
@@ -38,7 +39,14 @@ export const SHOPIFY_WAREHOUSE_ID = "10";
 
 const numericOf = (gid: string) => gid.replace(/^gid:\/\/shopify\/ProductVariant\//, "");
 
-async function inventoryAtWarehouse(): Promise<{ ok: true; rows: any[] } | { ok: false; reason: string }> {
+async function inventoryAtWarehouse(budget?: Budget): Promise<{ ok: true; rows: any[] } | { ok: false; reason: string }> {
+  let timeout: number | undefined;
+  try {
+    timeout = budget?.call("an Amphora stock read");
+  } catch (error) {
+    if (error instanceof BudgetExhausted) return { ok: false, reason: "budget-exhausted" };
+    throw error;
+  }
   let cfg: AmphoraEnv;
   try {
     cfg = amphoraEnv();
@@ -51,6 +59,7 @@ async function inventoryAtWarehouse(): Promise<{ ok: true; rows: any[] } | { ok:
     const res = await axios.get(`${cfg.base}/inventory/${encodeURIComponent(cfg.tenant)}`, {
       params: { warehouses: SHOPIFY_WAREHOUSE_ID, shop_name: cfg.shopName },
       headers: { "x-api-key": cfg.apiKey, Accept: "application/json" },
+      ...(timeout !== undefined ? { timeout } : {}),
     });
     const levels = res.data?.inventory_levels;
     if (!Array.isArray(levels)) return { ok: false, reason: "amphora-body" };
@@ -70,7 +79,9 @@ async function inventoryAtWarehouse(): Promise<{ ok: true; rows: any[] } | { ok:
  */
 export async function readAvailable(
   need: readonly string[],
-  demand: readonly string[] = []
+  demand: readonly string[] = [],
+  /** F4-3 R2-9: the caller's Budget; spent → unreadable `budget-exhausted` (a wait, nothing decided). */
+  budget?: Budget
 ): Promise<StockRead> {
   const gids: string[] = [];
   for (const id of [...need, ...demand]) {
@@ -82,8 +93,9 @@ export async function readAvailable(
 
   let skus: Record<string, string>;
   try {
-    skus = unique.length ? await getVariantSkusByIds(unique) : {};
+    skus = unique.length ? await getVariantSkusByIds(unique, budget) : {};
   } catch (error: any) {
+    if (error instanceof BudgetExhausted) return { ok: false, reason: "budget-exhausted" };
     return { ok: false, reason: `shopify-skus:${describeError(error).slice(0, 200)}` };
   }
   const skuOf = new Map<string, string>();
@@ -96,7 +108,7 @@ export async function readAvailable(
   const needed = Array.from(new Set(need.map((id) => skuOf.get(variantGid(id)!)!)));
   if (needed.length === 0) return { ok: true, bySku: new Map(), skuOf };
 
-  const inventory = await inventoryAtWarehouse();
+  const inventory = await inventoryAtWarehouse(budget);
   if (!inventory.ok) return inventory;
 
   const bySku = new Map<string, StockRow>();

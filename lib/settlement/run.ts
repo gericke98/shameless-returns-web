@@ -3,6 +3,7 @@
 //
 // NOT "use server". Reached only from settleSubmission (dashboard,
 // auto-approve) and the recovery cron.
+import type { Budget } from "@/lib/budget";
 import { randomUUID } from "node:crypto";
 import { send } from "./effects";
 import {
@@ -73,8 +74,8 @@ function fenceOf(op: Operation): Fence {
 }
 
 /** Run one operation from the top. */
-export async function run(cap: WriteCapability, opId: string, me: string = randomUUID()): Promise<RunResult> {
-  return (await runOutcome(cap, opId, me)).result;
+export async function run(cap: WriteCapability, opId: string, me: string = randomUUID(), budget?: Budget): Promise<RunResult> {
+  return (await runOutcome(cap, opId, me, budget)).result;
 }
 
 /** A run's result, and why — for `wait`, the reason Amphora could not be read
@@ -100,16 +101,27 @@ function notConfigured(opId: string): RunOutcome | null {
 }
 
 /** `run`, keeping the reason a fresh exchange send waits (recovery reports and digests it). */
-export async function runOutcome(cap: WriteCapability, opId: string, me: string = randomUUID()): Promise<RunOutcome> {
+export async function runOutcome(
+  cap: WriteCapability,
+  opId: string,
+  me: string = randomUUID(),
+  /**
+   * F4-3 R2-9: asked BEFORE the claim (throws BudgetExhausted: nothing
+   * claimed, nothing sent); its share is the send's timeout. A send that
+   * outlives it is a no-answer: the op stays dispatched for recovery.
+   */
+  budget?: Budget
+): Promise<RunOutcome> {
   const refused = notConfigured(opId);
   if (refused) return refused;
+  const timeout = budget?.call("an operation dispatch");
   const claimed = await claim(cap, opId, me);
   if (!claimed) return { result: "not-claimed" };
   if (claimed.kind === "exchange_order") {
-    const authorized = await authorizeExchangeSend(cap, claimed, me);
+    const authorized = await authorizeExchangeSend(cap, claimed, me, budget);
     if (authorized.result !== "covered") return authorized as RunOutcome;
   }
-  return { result: await dispatchAndSend(cap, claimed, me) };
+  return { result: await dispatchAndSend(cap, claimed, me, timeout) };
 }
 
 /**
@@ -125,7 +137,8 @@ export async function runOutcome(cap: WriteCapability, opId: string, me: string 
 async function authorizeExchangeSend(
   cap: WriteCapability,
   op: Operation,
-  me: string
+  me: string,
+  budget?: Budget
 ): Promise<{ result: "covered" | "held" | "not-claimed" } | { result: "wait"; reason: string }> {
   const request = op.request;
   if (request.kind !== "exchange_order") return { result: "covered" };
@@ -133,7 +146,8 @@ async function authorizeExchangeSend(
   const coverage = loaded
     ? await exchangeCoverage(
         op.submissionId,
-        request.check.lines.map((l) => ({ variantGid: l.variantGid, quantity: l.quantity }))
+        request.check.lines.map((l) => ({ variantGid: l.variantGid, quantity: l.quantity })),
+        budget
       )
     : ({ kind: "unreadable", reason: "no-submission" } as const);
   if (coverage.kind === "covered") return { result: "covered" };
@@ -149,10 +163,10 @@ async function authorizeExchangeSend(
   return { result: held ? "held" : "not-claimed" };
 }
 
-async function dispatchAndSend(cap: WriteCapability, claimed: Operation, me: string): Promise<RunResult> {
+async function dispatchAndSend(cap: WriteCapability, claimed: Operation, me: string, timeoutMs?: number): Promise<RunResult> {
   const token = await dispatch(cap, claimed, me);
   if (!token) return "not-claimed";
-  const answer = await send(token, token);
+  const answer = await send(token, token, timeoutMs);
   if (answer.kind === "no-answer") return "in-flight";
   const verdict = await judgeAnswer(token, answer.body);
   return apply(cap, token, fenceOf(token), verdict);

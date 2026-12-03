@@ -227,19 +227,8 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
         sql`EXISTS (SELECT 1 FROM up)`
       )
     : null;
-  const providerAlert = decision.unranked
-    ? {
-        dedupeKey: `registration-provider-status:${s.id}:${decision.unranked}`,
-        subject: `[returns] UNKNOWN AMPHORA STATUS — parcel ${s.id}`,
-        body: [
-          `Amphora reports status ${decision.unranked} for parcel ${s.id} (order ${s.orderId}, Amphora ${s.amphoraReturnId}).`,
-          `It is outside the statuses the returns flow understands, so the parcel's status was NOT changed`,
-          `and settlement holds it while the investigation is open.`,
-          `Find out what Amphora means by it, then resolve the investigation:`,
-          `  registration-ops resolve-investigation (cause provider_status, parcel ${s.id})`,
-        ].join("\n"),
-      }
-    : null;
+  // D7: no statement alert of its own — `provider_status` is an immediate
+  // cause, so the investigation's stage-1 alert is the one email.
 
   // T8 (§8, F4-3 R2-7, Q6): Amphora holds a different carrier number than the
   // parcel's verified SELF attempt. Amphora's is the parcel's number now (it
@@ -363,7 +352,6 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
             inv AS (${conflict ? sql`${conflict}` : sql`SELECT NULL::uuid AS id WHERE false`}),
             pinv AS (${providerStatus ? sql`${providerStatus}` : sql`SELECT NULL::uuid AS id WHERE false`}),
             al AS (${incidentAlert ? opsAlertStatement(incidentAlert, sql`EXISTS (SELECT 1 FROM up)`) : sql`SELECT NULL::uuid AS id WHERE false`}),
-            pal AS (${providerAlert ? opsAlertStatement(providerAlert, sql`EXISTS (SELECT 1 FROM up)`) : sql`SELECT NULL::uuid AS id WHERE false`}),
             held_b AS (SELECT ${heldB} AS yes),
             sup AS (
               ${
@@ -402,8 +390,7 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
                    (SELECT count(*) FROM ual)::int AS in_use_alerted,
                    (SELECT count(*) FROM shal)::int AS shared_alerted,
                    COALESCE((SELECT json_agg(id) FROM ms), '[]'::json) AS effects,
-                   (SELECT count(*) FROM al)::int AS alerted,
-                   (SELECT count(*) FROM pal)::int AS provider_alerted`,
+                   (SELECT count(*) FROM al)::int AS alerted`,
         ])
     );
   } catch (error) {
@@ -415,7 +402,6 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
   const [row] = results.value[results.value.length - 1] ?? [];
   if (!row || Number(row.written) !== 1) return { kind: "stale-observation", registrationId: s.id, orderId: s.orderId };
   if (incidentAlert && Number(row.alerted) > 0) noteQueued(incidentAlert);
-  if (providerAlert && Number(row.provider_alerted) > 0) noteQueued(providerAlert);
   if (supersededAlert && Number(row.superseded_alerted) > 0) noteQueued(supersededAlert);
   if (overrideInUse && Number(row.in_use_alerted) > 0) noteQueued(overrideInUse);
   if (sharedAlert && Number(row.shared_alerted) > 0) noteQueued(sharedAlert);

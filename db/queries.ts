@@ -2,6 +2,7 @@
 // anyone can call with arguments of their choosing, and these are internal
 // reads (customer emails, orders, tracking). Only server code imports them.
 import "@shopify/shopify-api/adapters/node";
+import type { Budget } from "@/lib/budget";
 import { cache } from "react";
 import db, { writeDb } from "./drizzle";
 import { and, desc, eq, isNotNull, isNull, lt, ne, or } from "drizzle-orm";
@@ -639,7 +640,9 @@ export async function getVariantsByIds(variantIds: string[]): Promise<Record<str
  * so these are exactly what `createAmphoraReturn` needs.
  */
 export async function getVariantSkusByIds(
-  variantIds: string[]
+  variantIds: string[],
+  /** F4-3 R2-9: asked before every page (throws BudgetExhausted); its share is the page's timeout. */
+  budget?: Budget
 ): Promise<Record<string, string>> {
   const numericIds = Array.from(new Set(variantIds))
     .map((id) => String(id).replace(/^gid:\/\/shopify\/ProductVariant\//, ""))
@@ -667,6 +670,7 @@ export async function getVariantSkusByIds(
         method: "POST",
         headers: session.headers,
         body: JSON.stringify({ query, variables: { ids: gids.slice(i, i + 40) } }),
+        ...(budget ? { signal: AbortSignal.timeout(budget.call("a Shopify SKU read")) } : {}),
       });
       if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
       const { data, errors } = await response.json();
@@ -790,7 +794,9 @@ export async function latestRegistrationLabel(orderId: string, registrationId: s
  * `decideAutoApprove` treats absence as ineligible.
  */
 export async function getReturnStatusesByIds(
-  returnIds: string[]
+  returnIds: string[],
+  /** F4-3 R2-9: asked before every page (throws BudgetExhausted); its share is the page's timeout. */
+  budget?: Budget
 ): Promise<Record<string, string>> {
   const ids = Array.from(new Set(returnIds.filter(Boolean)));
   if (ids.length === 0) return {};
@@ -812,6 +818,7 @@ export async function getReturnStatusesByIds(
       method: "POST",
       headers: session.headers,
       body: JSON.stringify({ query, variables: { ids: ids.slice(i, i + 40) } }),
+      ...(budget ? { signal: AbortSignal.timeout(budget.call("a Shopify return-status read")) } : {}),
     });
     if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
     const { data, errors } = await response.json();

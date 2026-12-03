@@ -453,11 +453,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS "registration_commands_one_open"
 -- transition, never by another cancellation sharing the word 'cancellation'.
 ALTER TABLE "return_submissions" ADD COLUMN IF NOT EXISTS "holder_command" uuid;
 ALTER TABLE "return_submissions" DROP CONSTRAINT IF EXISTS "return_submissions_holder_command_fk";
+-- Bound to the submission's OWN order (Codex verify 2): a command of another
+-- order can never hold it. The CHECK is NULL-safe: a command with no holder
+-- word is refused, not passed by SQL NULL.
+ALTER TABLE "registration_commands" DROP CONSTRAINT IF EXISTS "registration_commands_id_order_key";
+ALTER TABLE "registration_commands" ADD CONSTRAINT "registration_commands_id_order_key" UNIQUE ("id", "order_id");
 ALTER TABLE "return_submissions" ADD CONSTRAINT "return_submissions_holder_command_fk"
-  FOREIGN KEY ("holder_command") REFERENCES "registration_commands" ("id");
+  FOREIGN KEY ("holder_command", "order_id") REFERENCES "registration_commands" ("id", "order_id");
 ALTER TABLE "return_submissions" DROP CONSTRAINT IF EXISTS "return_submissions_holder_command_check";
 ALTER TABLE "return_submissions" ADD CONSTRAINT "return_submissions_holder_command_check"
-  CHECK ("holder_command" IS NULL OR "holder" = 'cancellation');
+  CHECK ("holder_command" IS NULL OR "holder" IS NOT DISTINCT FROM 'cancellation');
 
 -- ── backfill: one registration per existing (lifecycle) shipment ──────────
 DO $$

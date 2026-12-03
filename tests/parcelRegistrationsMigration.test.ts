@@ -99,6 +99,7 @@ describe("drizzle/0018 parcel registrations", () => {
       ALTER TABLE order_return_snapshots DISABLE TRIGGER order_return_snapshots_immutable;
       DELETE FROM order_return_snapshots; ALTER TABLE order_return_snapshots ENABLE TRIGGER order_return_snapshots_immutable;`);
     await pg.exec(`
+      UPDATE return_submissions SET holder_command = NULL; DELETE FROM registration_commands;
       DELETE FROM cutover_evidence; DELETE FROM parcel_dispositions;
       DELETE FROM notification_history; DELETE FROM receipt_shortfalls; DELETE FROM parcel_lines;
       DELETE FROM return_shipments; DELETE FROM registration_links; DELETE FROM parcel_registrations;
@@ -114,6 +115,23 @@ describe("drizzle/0018 parcel registrations", () => {
 
   it("re-running the migration is harmless", async () => {
     await pg.exec(readFileSync(F44, "utf8"));
+  });
+
+  it("verify 2 #2: a cancellation hold names a command of the submission's OWN order, and only with the holder word", async () => {
+    const CMD = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const SUB_C = "33333333-3333-4333-8333-333333333333";
+    await s.registration(REG_1, "100");
+    await q(`INSERT INTO registration_commands (id, registration_id, order_id, kind, members, state, decided_by)
+             VALUES ($1, $2, '100', 'amphora_cancel', ARRAY[$3::uuid], 'undispatched', 'santi')`, [CMD, REG_1, SUB_A]);
+    // Codex probe 1: an order-200 submission referencing an order-100 command.
+    await s.submission(SUB_C, "200");
+    expect(await violated(q(`UPDATE return_submissions SET holder = 'cancellation', holder_since = now(), holder_command = $1 WHERE id = $2`, [CMD, SUB_C])))
+      .toMatch(/holder_command_fk/);
+    // Codex probe 2: a command with a NULL holder.
+    expect(await violated(q(`UPDATE return_submissions SET holder = NULL, holder_command = $1 WHERE id = $2`, [CMD, SUB_A])))
+      .toMatch(/holder_command_check/);
+    // The valid shape: same order, holder 'cancellation'.
+    await q(`UPDATE return_submissions SET holder = 'cancellation', holder_since = now(), holder_command = $1 WHERE id = $2`, [CMD, SUB_A]);
   });
 
   it("refuses a link or a parcel line across orders", async () => {

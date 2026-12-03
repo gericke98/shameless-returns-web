@@ -11,8 +11,13 @@ import "server-only";
 //   - outcome: written only while that claim holds (`claim_token` and
 //     `state IN ('dispatched','unknown')`): a slow sender's truth clears an
 //     `unknown`, an operator's decision (`resolved`) is never overwritten;
-//   - provably not sent (Stripe refused before accepting: rate limit,
-//     credentials) → back to `undispatched`, the next run sends it;
+//   - provably not sent (Stripe refused before executing: rate limit, a
+//     concurrent request under our key) → back to `undispatched`, the next
+//     run sends it;
+//   - blocked (refused before executing for a reason that will not heal: a
+//     bad key, a missing permission, no configuration) → back to
+//     `undispatched` with its error AND one alert per payment, in the same
+//     statement; sent once the configuration is fixed;
 //   - may have happened (no answer, a 5xx, a throw) → `unknown` with an alert,
 //     never sent again automatically; a dispatched row with no outcome past the
 //     send fence becomes `unknown` too. A human resolves it
@@ -160,6 +165,25 @@ function unknownAlert(row: Row, why: string) {
   };
 }
 
+function blockedAlert(row: Row, why: string) {
+  return {
+    dedupeKey: `payment-refund-blocked:${row.payment_id}`,
+    subject: `[returns] REFUND BLOCKED — payment ${row.payment_id} (order ${row.order_id})`,
+    body: [
+      `Stripe refused a refund we owe back BEFORE executing it, for a reason that will not fix itself`,
+      `(an invalid key, a missing permission, or no Stripe configuration). Nothing was refunded.`,
+      ``,
+      `Order:       ${row.order_id}`,
+      `Payment:     ${row.payment_id} (intent ${row.stripe_payment_intent})`,
+      `Owed for:    ${row.reason}`,
+      `Why:         ${why}`,
+      ``,
+      `Fix the Stripe configuration of this environment. The refund stays owed: settlement-recovery`,
+      `sends it on its next run (every 15 minutes), once. This alert is sent once per payment.`,
+    ].join("\n"),
+  };
+}
+
 function rejectedAlert(row: Row, why: string) {
   return {
     dedupeKey: `payment-refund-rejected:${row.payment_id}`,
@@ -255,6 +279,19 @@ export async function runPaymentRefund(
            SET state = 'undispatched', claim_token = NULL, dispatched_at = NULL, outcome_at = NULL,
                last_error = ${`not-sent: ${outcome.reason}`}
          WHERE ${mine} AND state IN (${CLAIMANT})`);
+      break;
+    case "blocked":
+      // Nothing executed: the claim is given back (sent once the configuration
+      // is fixed), and a human hears of it once per payment — same statement.
+      await changeWithAlert(
+        cap,
+        sql`UPDATE payment_refunds
+               SET state = 'undispatched', claim_token = NULL, dispatched_at = NULL, outcome_at = NULL,
+                   last_error = ${`blocked: ${outcome.reason}`}
+             WHERE ${mine} AND state IN (${CLAIMANT})
+            RETURNING payment_id`,
+        blockedAlert(row, outcome.reason)
+      );
       break;
     case "ambiguous":
       await changeWithAlert(

@@ -99,11 +99,9 @@ describe("sendPaymentRefund — the classified sender", () => {
     expect(await send()).toMatchObject({ kind: "rejected", reason: expect.stringMatching(/re_9.*failed.*expired_or_canceled_card/) });
   });
 
-  it("a refusal before execution is not-sent: rate limit, invalid key, missing permission, a concurrent request under our key", async () => {
+  it("a refusal before execution that heals by itself is not-sent: rate limit, a concurrent request under our key", async () => {
     for (const error of [
       new Stripe.errors.StripeRateLimitError({ message: "slow down", statusCode: 429, type: "rate_limit_error" }),
-      new Stripe.errors.StripeAuthenticationError({ message: "bad key", statusCode: 401, type: "authentication_error" }),
-      new Stripe.errors.StripePermissionError({ message: "no", statusCode: 403, type: "invalid_request_error" }),
       new Stripe.errors.StripeInvalidRequestError({ message: "in use", statusCode: 409, code: "idempotency_key_in_use", type: "invalid_request_error" }),
     ]) {
       state.create = raise(error);
@@ -111,9 +109,19 @@ describe("sendPaymentRefund — the classified sender", () => {
     }
   });
 
-  it("a client that cannot be built never sent anything: not-sent", async () => {
+  it("a refusal before execution that will NOT heal by itself is blocked: invalid key, missing permission", async () => {
+    for (const error of [
+      new Stripe.errors.StripeAuthenticationError({ message: "bad key", statusCode: 401, type: "authentication_error" }),
+      new Stripe.errors.StripePermissionError({ message: "no", statusCode: 403, type: "invalid_request_error" }),
+    ]) {
+      state.create = raise(error);
+      expect(await send()).toMatchObject({ kind: "blocked" });
+    }
+  });
+
+  it("a client that cannot be built never sent anything, and will not heal by itself: blocked", async () => {
     state.clientThrows = new Error("not-configured:stripe");
-    expect(await send()).toMatchObject({ kind: "not-sent", reason: expect.stringMatching(/not-configured/) });
+    expect(await send()).toMatchObject({ kind: "blocked", reason: expect.stringMatching(/not-configured/) });
     expect(refunds).toEqual([]);
   });
 

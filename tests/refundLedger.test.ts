@@ -145,6 +145,23 @@ describe("the executor", () => {
     expect(stripe.sent).toHaveLength(2);
   });
 
+  it("blocked (a key or permission problem): stays undispatched with its error and ONE alert however often it runs; once fixed, sent once", async () => {
+    const { paymentId } = await paid();
+    const { runPaymentRefund, recoverPaymentRefunds } = await ledger();
+    await request(paymentId);
+    const blocked = { kind: "blocked", reason: "StripeAuthenticationError (401): bad key" } as const;
+    stripe.answers.push(blocked, blocked);
+    const waiting = { paymentId, state: "undispatched", refunded: false, detail: "blocked: StripeAuthenticationError (401): bad key" };
+    expect(await runPaymentRefund(sys, paymentId, send)).toEqual(waiting);
+    expect((await recoverPaymentRefunds(sys, { deadline: FAR() }, send)).runs).toEqual([waiting]);
+    expect(await alerts()).toEqual([`payment-refund-blocked:${paymentId}`]);
+    // The key is fixed: the next sweep sends it, once.
+    expect((await recoverPaymentRefunds(sys, { deadline: FAR() }, send)).runs).toEqual([{ paymentId, state: "confirmed", refunded: true, detail: null }]);
+    expect((await recoverPaymentRefunds(sys, { deadline: FAR() }, send)).runs).toEqual([]);
+    expect(stripe.sent).toHaveLength(3); // two attempts Stripe refused before executing, one refund
+    expect(await alerts()).toEqual([`payment-refund-blocked:${paymentId}`]);
+  });
+
   it("Stripe's refusal is rejected with an alert, never re-sent; a refund made by hand is recorded confirmed", async () => {
     const { paymentId } = await paid();
     const { runPaymentRefund, recoverPaymentRefunds, resolvePaymentRefund } = await ledger();

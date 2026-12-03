@@ -27,7 +27,12 @@ export const paymentRefundKey = (paymentId: string) => `payment-refund:${payment
  *  - `confirmed`: Stripe holds a refund made under our key (`externalId`).
  *  - `rejected`: Stripe's definitive "no" for this request.
  *  - `not-sent`: refused before execution — Stripe saved nothing under the
- *    key, so nothing happened; safe to send again.
+ *    key, so nothing happened — and it heals by itself (429, a concurrent
+ *    request under our key); safe to send again.
+ *  - `blocked`: refused before execution (nothing happened) for a reason
+ *    that will NOT heal by itself — an invalid key (401), a missing
+ *    permission (403), a client that cannot be built. Safe to send again
+ *    once a human fixes the configuration; until then it must reach one.
  *  - `ambiguous`: it may have happened (no answer, a 5xx, an error we cannot
  *    place). Never sent again automatically.
  */
@@ -35,6 +40,7 @@ export type RefundDispatch =
   | { kind: "confirmed"; externalId: string; evidence: unknown }
   | { kind: "rejected"; reason: string; evidence?: unknown }
   | { kind: "not-sent"; reason: string }
+  | { kind: "blocked"; reason: string }
   | { kind: "ambiguous"; reason: string; evidence?: unknown };
 
 /** The key a refund carries in its metadata: how we find OUR refund again. */
@@ -75,9 +81,10 @@ async function classifyError(client: Stripe, payment: OwnedPayment, key: string,
     case "StripeConnectionError":
       return { kind: "ambiguous", reason: `no answer from Stripe: ${what}`, evidence };
     case "StripeRateLimitError":
+      return { kind: "not-sent", reason: `${error.type} (${status ?? "no status"}): ${error.message}` };
     case "StripeAuthenticationError":
     case "StripePermissionError":
-      return { kind: "not-sent", reason: `${error.type} (${status ?? "no status"}): ${error.message}` };
+      return { kind: "blocked", reason: `${error.type} (${status ?? "no status"}): ${error.message}` };
     case "StripeIdempotencyError": {
       // Our key already ran, with other parameters: whatever it did is the outcome.
       const found = await ourRefund(client, payment, key);
@@ -115,8 +122,8 @@ export async function sendPaymentRefund(payment: OwnedPayment): Promise<RefundDi
   try {
     client = stripeClient();
   } catch (error) {
-    // No request was built, let alone sent.
-    return { kind: "not-sent", reason: describeError(error) };
+    // No request was built, let alone sent; missing keys do not heal by themselves.
+    return { kind: "blocked", reason: describeError(error) };
   }
   try {
     const refund = await client.refunds.create(

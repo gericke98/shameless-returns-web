@@ -276,9 +276,41 @@ describe("receipt sweep — what is not a count is an investigation, never a cas
     await q(`UPDATE submission_lines SET settled_at = now() WHERE productsorder_id IN (1, 2)`);
     await sweep();
     expect((await investigations())[0].resolved_at).toBeNull();
-    // The customer withdraws it (not confirmed): nothing is owed for it, the case closes.
+    // The customer's current selection is not evidence: unconfirming it closes nothing.
     await q(`UPDATE productsorder SET confirmed = false WHERE id = 3`);
     await sweep();
+    expect((await investigations())[0].resolved_at).toBeNull();
+    // An operator's disposition is: the case closes.
+    await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by)
+             VALUES (3, '100', 'not-a-return', '{"note":"x"}', 'santi')`);
+    await sweep();
+    expect((await investigations())[0]).toMatchObject({ resolution: "settled" });
+  });
+
+  it("verify 2 #1: an all-unowned, unconfirmed manifest — no settlement, no disposition — stays open", async () => {
+    const { openInvestigation, resolveSettledInvestigations } = await import("@/lib/parcels/receipt");
+    await q(`DELETE FROM parcel_lines WHERE registration_id = $1`, [reg]);
+    await q(`INSERT INTO productsorder (id, order_id, quantity, confirmed) VALUES (3, '100', 1, false), (4, '100', 1, false)`);
+    await q(`INSERT INTO parcel_lines (registration_id, registration_state, order_id, productsorder_id, submission_id,
+               shopify_return_line_item_id, sku, quantity, source)
+             VALUES ($1, 'live', '100', 3, NULL, 'gid://shopify/ReturnLineItem/903', 'SKU-3', 1, 'shopify_return_manifest'),
+                    ($1, 'live', '100', 4, NULL, 'gid://shopify/ReturnLineItem/904', 'SKU-4', 1, 'shopify_return_manifest')`, [reg]);
+    await openInvestigation(sys, { orderId: "100", registrationId: reg, submissionId: null }, "unreadable_count", "unreadable");
+    expect(await resolveSettledInvestigations(sys)).toBe(0);
+    expect((await investigations())[0].resolved_at).toBeNull();
+  });
+
+  it("verify 2 #1: a settled owned line plus a refunded legacy sibling holding a historical reservation resolves", async () => {
+    const { openInvestigation, resolveSettledInvestigations } = await import("@/lib/parcels/receipt");
+    await q(`INSERT INTO productsorder (id, order_id, quantity, confirmed, refunded) VALUES (3, '100', 1, true, true)`);
+    await q(`INSERT INTO parcel_lines (registration_id, registration_state, order_id, productsorder_id, submission_id,
+               shopify_return_line_item_id, sku, quantity, source)
+             VALUES ($1, 'live', '100', 3, NULL, 'gid://shopify/ReturnLineItem/903', 'SKU-3', 1, 'shopify_return_manifest')`, [reg]);
+    await q(`INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source, decided_by)
+             VALUES (3, $1, '100', 'SKU-3', 1, 'historical', 'cutover')`, [reg]);
+    await q(`UPDATE submission_lines SET settled_at = now() WHERE productsorder_id IN (1, 2)`);
+    await openInvestigation(sys, { orderId: "100", registrationId: reg, submissionId: null }, "unreadable_count", "unreadable");
+    expect(await resolveSettledInvestigations(sys)).toBe(1);
     expect((await investigations())[0]).toMatchObject({ resolution: "settled" });
   });
 

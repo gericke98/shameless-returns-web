@@ -290,17 +290,24 @@ export async function resolveSettledInvestigations(job: SystemTarget): Promise<n
          WHERE i.resolved_at IS NULL AND i.productsorder_id IS NOT NULL
       ),
       done AS (
-        -- Complete: an owned line settled by its owner. An UNOWNED manifest
-        -- line settled by some submission, or one the customer never
-        -- confirmed (nothing is owed for it). A confirmed, unpaid, unowned
-        -- line keeps the investigation open.
+        -- Complete only on terminal EVIDENCE for every line of the subject
+        -- (Codex verify 2), never on current selection state:
+        --  (a) a settled submission line — the owner's for an owned line, any
+        --      settling submission's for an unowned one;
+        --  (b) a historical receipt reservation (a legacy sibling settled or
+        --      refunded before the ledger: its unit was spent, legacyParcel);
+        --  (c) an operator's line disposition.
+        -- Anything else (an unconfirmed unowned line included) keeps the case
+        -- open until an operator disposes of it.
         SELECT sj.id FROM subject_lines sj
          GROUP BY sj.id
         HAVING bool_and(
                  EXISTS (SELECT 1 FROM submission_lines sl
                           WHERE sl.productsorder_id = sj.po AND sl.settled_at IS NOT NULL
                             AND (sj.unowned OR sl.submission_id = sj.submission_id))
-                 OR (sj.unowned AND NOT EXISTS (SELECT 1 FROM productsorder p WHERE p.id = sj.po AND p.confirmed IS TRUE)))
+                 OR EXISTS (SELECT 1 FROM receipt_reservations rr
+                             WHERE rr.productsorder_id = sj.po AND rr.source = 'historical')
+                 OR EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = sj.po))
       )
       UPDATE parcel_investigations i
          SET resolved_at = now(), resolution = 'settled', resolved_by = 'receipt-sweep'

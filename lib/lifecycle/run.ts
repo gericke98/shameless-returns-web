@@ -14,7 +14,7 @@ import { getRun, resumeHook, start } from "workflow/api";
 import { HookConflictError, HookNotFoundError } from "workflow/errors";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { VerifiedOrderId } from "@/lib/server/identity";
-import { returnLifecycle } from "@/workflows/returnLifecycle";
+import { returnLifecycle, type LifecycleWake } from "@/workflows/returnLifecycle";
 import { effectDispatch } from "@/workflows/effectDispatch";
 import { effectToken, lifecycleToken } from "./lanes";
 
@@ -109,7 +109,7 @@ export async function wakeLifecycle(
   const generation = Number(row.lifecycle_generation);
   let woken: boolean;
   try {
-    await resumeHook(lifecycleToken(submissionId, generation), { attemptId });
+    await resumeHook(lifecycleToken(submissionId, generation), { kind: "tracking", attemptId } satisfies LifecycleWake);
     woken = true;
   } catch (error) {
     if (!HookNotFoundError.is(error)) throw error;
@@ -122,6 +122,45 @@ export async function wakeLifecycle(
        AND EXISTS (SELECT 1 FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id
                     WHERE t.id = ${attemptId}::uuid AND t.state = 'verified'
                       AND sh.submission_id = s.id AND sh.order_id = s.order_id)`);
+  return { woken, generation };
+}
+
+/**
+ * Change-method R3-4: deliver the wake a committed method change owes its
+ * submission's lifecycle (`lifecycle_wakes`, inserted by the commit). Same
+ * contract as `wakeLifecycle`: resume the current generation's start Hook
+ * with `{ kind: 'method-change', id }` — `HookNotFoundError` is success (no
+ * run waits) — and ONLY once Workflow has answered is `delivered_at` set. A
+ * wake that throws stays owed: lifecycle recovery delivers it, whatever the
+ * submission's stage.
+ */
+export async function wakeLifecycleForChange(
+  job: VerifiedOrderId,
+  changeId: string
+): Promise<{ woken: boolean; generation: number } | null> {
+  const [row] = rowsOf(
+    await readQuery(sql`
+      SELECT w.submission_id, s.lifecycle_generation, w.delivered_at
+        FROM lifecycle_wakes w
+        JOIN method_changes mc ON mc.id = w.method_change_id AND mc.submission_id = w.submission_id
+        JOIN return_submissions s ON s.id = w.submission_id AND s.order_id = mc.order_id
+       WHERE w.method_change_id = ${changeId}::uuid AND mc.order_id = ${job}`)
+  );
+  if (!row || row.delivered_at !== null) return null;
+  const submissionId = String(row.submission_id);
+  const generation = Number(row.lifecycle_generation);
+  let woken: boolean;
+  try {
+    await resumeHook(lifecycleToken(submissionId, generation), { kind: "method-change", id: changeId } satisfies LifecycleWake);
+    woken = true;
+  } catch (error) {
+    if (!HookNotFoundError.is(error)) throw error;
+    woken = false;
+  }
+  await writeDb(job).execute(sql`
+    UPDATE lifecycle_wakes w SET delivered_at = now()
+     WHERE w.method_change_id = ${changeId}::uuid AND w.delivered_at IS NULL
+       AND EXISTS (SELECT 1 FROM method_changes mc WHERE mc.id = w.method_change_id AND mc.order_id = ${job})`);
   return { woken, generation };
 }
 

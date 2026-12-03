@@ -162,9 +162,11 @@ async function hasTrackingAttempt(input: LifecycleInput, shipmentId: string): Pr
  * before the claim always withholds it.
  */
 export const reminderClaimGuard = {
-  holds: sql`NOT EXISTS (SELECT 1 FROM tracking_attempts t
-                          WHERE t.shipment_id = sh.id AND t.state IN ('submitted', 'verified'))`,
-  reason: "the customer has already given a tracking number",
+  // Change-method R3-4: and only while the return is still self-shipped (a
+  // committed change switched the lane under the same shipment lock).
+  holds: sql`(sh.method = 'SELF' AND NOT EXISTS (SELECT 1 FROM tracking_attempts t
+                          WHERE t.shipment_id = sh.id AND t.state IN ('submitted', 'verified')))`,
+  reason: "the customer has already given a tracking number, or the return is no longer self-shipped",
 };
 
 /**
@@ -189,6 +191,7 @@ export async function selfNudge(
     return;
   }
   if (await hasTrackingAttempt(input, shipmentId)) return;
+  if (!(await selfWaitState(job, input, shipmentId)).selfLane) return; // R3-4: no longer self-shipped
   await enqueueOpsAlert({
     dedupeKey: `self-no-tracking:${input.submissionId}`,
     subject: `SELF RETURN, NO TRACKING — order ${input.orderId}`,
@@ -210,6 +213,8 @@ export async function selfNudge(
 export type SelfWaitState = {
   /** A VERIFIED tracking attempt of this shipment, if one exists. */
   verifiedAttemptId: string | null;
+  /** Change-method R3-4: the return is still self-shipped (shipment AND submission lane). */
+  selfLane: boolean;
   /** processing_at + 3 days, epoch ms. */
   reminderAt: number;
   /** processing_at + 10 days, epoch ms. */
@@ -227,7 +232,8 @@ export async function selfWaitState(job: VerifiedOrderId, input: LifecycleInput,
                ORDER BY t.decided_at, t.id LIMIT 1) AS verified_attempt_id,
              s.processing_at + make_interval(days => ${SELF_REMINDER_AFTER_DAYS}) AS reminder_at,
              s.processing_at + make_interval(days => ${SELF_ALERT_AFTER_DAYS}) AS alert_at,
-             now() AS now
+             now() AS now,
+             (sh.method = 'SELF' AND s.return_method = 'SELF') AS self_lane
         FROM return_shipments sh
         JOIN return_submissions s ON s.id = sh.submission_id AND s.order_id = sh.order_id
        WHERE sh.id = ${shipmentId} AND sh.submission_id = ${input.submissionId} AND sh.order_id = ${input.orderId}`)
@@ -237,6 +243,7 @@ export async function selfWaitState(job: VerifiedOrderId, input: LifecycleInput,
   const ms = (v: unknown) => new Date(v as string | Date).getTime();
   return {
     verifiedAttemptId: row.verified_attempt_id ? String(row.verified_attempt_id) : null,
+    selfLane: row.self_lane === true || row.self_lane === "t",
     reminderAt: ms(row.reminder_at),
     alertAt: ms(row.alert_at),
     now: ms(row.now),

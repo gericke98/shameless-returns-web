@@ -178,7 +178,7 @@ describe.skipIf(!pg16Available)("lifecycle claims under two connections (Postgre
 
     await writer.commit();
     await nudge;
-    expect(await reminder()).toMatchObject({ state: "refused", last_error: "withheld: the customer has already given a tracking number" });
+    expect(await reminder()).toMatchObject({ state: "refused", last_error: "withheld: the customer has already given a tracking number, or the return is no longer self-shipped" });
     expect(sent).toEqual([]);
   });
 

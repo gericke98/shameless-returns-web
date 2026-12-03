@@ -370,7 +370,7 @@ describe("lifecycle recovery: what it does per run state", () => {
     await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key) VALUES ($1, 'amphora_approve', $2)`, [A.ship, ATTEMPT]);
     wf.resumeHook.mockResolvedValue({});
     expect((await recover()).woken).toEqual([{ submission: A.sub, attempt: ATTEMPT }]);
-    expect(wf.resumeHook).toHaveBeenCalledWith(lifecycleToken(A.sub, 1), { attemptId: ATTEMPT });
+    expect(wf.resumeHook).toHaveBeenCalledWith(lifecycleToken(A.sub, 1), { kind: "tracking", attemptId: ATTEMPT });
     // Looked at since the decision: not woken again.
     wf.resumeHook.mockClear();
     expect((await recover()).woken).toEqual([]);
@@ -444,7 +444,7 @@ describe("W2: a SELF wake owed is explicit data (self_woken_attempt_id), never a
     // (decided_at = its now()), commits after it — and its own wake is lost.
     await verified(A, new Date(new Date(lifecycle_checked_at).getTime() - 1).toISOString());
     expect((await recover()).woken).toEqual([{ submission: A.sub, attempt: ATTEMPT }]);
-    expect(wf.resumeHook).toHaveBeenLastCalledWith(lifecycleToken(A.sub, 1), { attemptId: ATTEMPT });
+    expect(wf.resumeHook).toHaveBeenLastCalledWith(lifecycleToken(A.sub, 1), { kind: "tracking", attemptId: ATTEMPT });
     expect(await woken(A)).toBe(ATTEMPT);
   });
 
@@ -504,7 +504,7 @@ describe("wakeLifecycle (T7 §4 producer contract)", () => {
     await q(`UPDATE return_submissions SET lifecycle_generation = 3`);
     wf.resumeHook.mockResolvedValueOnce({});
     expect(await wakeLifecycle(systemTarget(A.order, "x"), A.sub, ATTEMPT)).toEqual({ woken: true, generation: 3 });
-    expect(wf.resumeHook).toHaveBeenCalledWith(lifecycleToken(A.sub, 3), { attemptId: ATTEMPT });
+    expect(wf.resumeHook).toHaveBeenCalledWith(lifecycleToken(A.sub, 3), { kind: "tracking", attemptId: ATTEMPT });
     wf.resumeHook.mockRejectedValueOnce(new HookNotFoundError(lifecycleToken(A.sub, 3)));
     expect(await wakeLifecycle(systemTarget(A.order, "x"), A.sub, ATTEMPT)).toEqual({ woken: false, generation: 3 });
     wf.resumeHook.mockRejectedValueOnce(new Error("network"));

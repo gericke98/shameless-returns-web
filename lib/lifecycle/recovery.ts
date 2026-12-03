@@ -66,7 +66,7 @@ import { stopsLifecycleSql } from "./lanes";
 import { labelOnFile } from "./preconditions";
 import { everVerified } from "@/lib/trackingAttemptStates";
 import { effectConfigured } from "./providers/config";
-import { advanceGeneration, lifecycleRunState, startEffectDispatch, startLifecycle, wakeLifecycle } from "./run";
+import { advanceGeneration, lifecycleRunState, startEffectDispatch, startLifecycle, wakeLifecycle, wakeLifecycleForChange } from "./run";
 
 /** Leave a fresh submission to the request that is starting it. */
 const GRACE = "2 minutes";
@@ -76,6 +76,8 @@ export type LifecycleRecoveryReport = {
   running: number;
   woken: Array<{ submission: string; attempt: string }>;
   waitingForConfig: Array<{ submission: string; kind: EffectKind; commandKey: string }>;
+  /** Change-method R3-4: method-change wakes delivered (lifecycle_wakes). */
+  changeWakes: Array<{ submission: string; change: string }>;
   /** F4-2 R7: unplanned effects whose executor was (re)started. */
   dispatched: Array<{ effect: string; kind: EffectKind; commandKey: string }>;
   failedToStart: Array<{ submission: string; error: string }>;
@@ -193,6 +195,7 @@ export async function recoverLifecycles(
     started: [],
     running: 0,
     woken: [],
+    changeWakes: [],
     waitingForConfig: [],
     dispatched: [],
     failedToStart: [],
@@ -251,6 +254,21 @@ export async function recoverLifecycles(
     }
   }
 
+  // R3-4: every method-change wake still owed, whatever the submission's
+  // stage — delivered_at is set only once Workflow answered.
+  for (const wake of await owedChangeWakes(options.limit ?? 50)) {
+    if (Date.now() >= options.deadline) {
+      report.budgetExhausted = true;
+      break;
+    }
+    try {
+      await wakeLifecycleForChange(mint(wake.orderId), wake.changeId);
+      report.changeWakes.push({ submission: wake.submissionId, change: wake.changeId });
+    } catch (error) {
+      report.failedToStart.push({ submission: wake.submissionId, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
   // R7: the unplanned effects, independent of any booking lifecycle.
   for (const effect of await unplannedEffectsToRecover(options.limit ?? 50)) {
     if (Date.now() >= options.deadline) {
@@ -282,6 +300,19 @@ export async function recoverLifecycles(
     });
   }
   return report;
+}
+
+/** R3-4: every undelivered `lifecycle_wakes` row, oldest first — no stage, lane or generation filter. */
+export async function owedChangeWakes(limit: number): Promise<Array<{ changeId: string; submissionId: string; orderId: string }>> {
+  return rowsOf(
+    await readQuery(sql`
+      SELECT w.method_change_id, w.submission_id, mc.order_id
+        FROM lifecycle_wakes w
+        JOIN method_changes mc ON mc.id = w.method_change_id AND mc.submission_id = w.submission_id
+       WHERE w.delivered_at IS NULL
+       ORDER BY w.created_at, w.id
+       LIMIT ${limit}`)
+  ).map((r) => ({ changeId: String(r.method_change_id), submissionId: String(r.submission_id), orderId: String(r.order_id) }));
 }
 
 /** `owner`: the submission id, or `parcel:<registration id>` for a parcel's email (R8). */

@@ -4,9 +4,12 @@ import "server-only";
 //
 //   awaiting_payment   → create and attach the pay link (payment.ts), then
 //                        start its email;
-//   committed or later → start the executor of the change's approve (its
-//                        pickup and arranging email wait on it, and are
-//                        started by its confirmation, lib/lifecycle/dispatch.ts).
+//   committed or later → deliver the wake the commit owes the SELF lifecycle
+//                        (R3-4, lifecycle_wakes: its run stops waiting for
+//                        tracking), then start the executor of the change's
+//                        approve (its pickup and arranging email wait on it,
+//                        and are started by its confirmation,
+//                        lib/lifecycle/dispatch.ts).
 //
 // Every step is safe to repeat (a replayed request runs it again), and a
 // crash before or in it is recovery's: the unplanned-effect phase starts any
@@ -15,7 +18,8 @@ import "server-only";
 // NOT "use server".
 import { sql } from "drizzle-orm";
 import { readQuery } from "@/db/drizzle";
-import { startEffectDispatch } from "@/lib/lifecycle/run";
+import { startEffectDispatch, wakeLifecycleForChange } from "@/lib/lifecycle/run";
+import { describeError } from "@/lib/describeError";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { collectionApproveKey } from "./keys";
 import { isChangeAwaitingPayment, isChangeCommitted } from "./states";
@@ -30,7 +34,15 @@ export async function afterDecision(job: VerifiedOrderId, change: any): Promise<
     const { attachPayLink } = await import("./payment");
     await attachPayLink(job, change);
   }
-  if (isChangeCommitted(String(change.state))) await startApprove(job, change);
+  if (isChangeCommitted(String(change.state))) {
+    try {
+      await wakeLifecycleForChange(job, String(change.id));
+    } catch (error) {
+      // Still owed (delivered_at NULL): lifecycle recovery delivers it.
+      console.error(`[method-change] ${change.id}: lifecycle wake not delivered (recovery will):`, describeError(error));
+    }
+    await startApprove(job, change);
+  }
 }
 
 async function startApprove(job: VerifiedOrderId, change: any): Promise<void> {

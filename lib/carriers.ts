@@ -216,16 +216,20 @@ export function carrierById(id: string): CarrierOption | null {
 /**
  * Whether a "tracking number" is really the customer's own order reference.
  * Customers type the number they have to hand: #311595 (Oct) and #313127
- * (Nov) sent their order number, and Amphora pinned it as carrier_number,
- * write-once. Compared on letters and digits only, so "#313127", "313127" and
+ * (Nov) sent their order number. Compared on letters and digits only
+ * (lib/trackingNumber `canonicalTrackingNumber`), so "#313127", "313127" and
  * " 313-127" all match: punctuation and spacing do not make it a different
- * number. Compared against explicit data (the order's own references), never
- * against words a customer might type around it.
+ * number. Compared against explicit data (the order's own stored references),
+ * never against words a customer might type around it.
  *
- * STOPGAP, by decision (Santi, 2026-11-24): it refuses the two mistakes seen
- * so far, but cannot prove a number is a real shipment ("Order #313127" still
- * passes). The root fix is to verify the number with the carrier before it is
- * pinned (Correos first; other carriers confirmed by ops), planned next.
+ * INPUT VALIDATION, not the pin's guard (17track plan R4-11). It was a
+ * stopgap (Santi, 2026-11-24) while Amphora pinned whatever was typed; its
+ * root fix now exists: no number reaches Amphora's write-once carrier_number
+ * unless the carrier verified it (lib/trackingVerification: Correos, NACEX,
+ * bpost, 17track) or ops confirmed it (lib/selfTracking). What this check
+ * still gives is the customer an immediate, specific message ("that is your
+ * order number") instead of a number left waiting for a verification that
+ * will never come.
  */
 export function isOrderReference(
   trackingNumber: string,
@@ -248,7 +252,7 @@ export type TrackingNumberProblem = "empty-tracking" | "too-long" | "invalid-tra
 export type TrackingNumberCheck =
   | {
       ok: true;
-      /** The CANONICAL number (lib/trackingNumber, R4-7): what is stored, claimed and sent. */
+      /** The LOCATOR (lib/trackingNumber `acceptTrackingNumber`, R4-9): stored, linked and pinned; its canonical key is the claim. */
       number: string;
       /** The link we build for this carrier, or null where the customer gives it. */
       link: string | null;

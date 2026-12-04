@@ -279,3 +279,17 @@ Pre-existing, not a gate: `tsconfig.scripts.json` cannot resolve `workflow` (59 
 Customer copy PENDING SANTI: lib/emails.ts buildMethodChangePayLinkEmail / buildCollectionArrangingEmail /
 buildCollectionBookedEmail; i18n success.collectionArranging / success.collectionBookedFor.
 Next: B3 (C6 + R3-8 API) → coordinator gates → ONE Codex code review of ba0a053..HEAD.
+
+## B3 record (4ca6aef..887b0f1; doc docs/api/returns-gateway.md) + W-10 (coordinator, binding)
+Accepted divergences 2–9 (ids in error bodies, 503 unavailable without detail, full state list + effectUnknown,
+replay status, non-UUID handling, amphoraOrderId from the frozen change only, listing scope + strict query,
+behaviour-neutral domain additions, GATEWAY_SECRET read like CRON_SECRET).
+**W-10 — B2 divergence 10 was NOT implemented; build it.** `settlement ∈ deduct | pay-link | waived`
+(`CHANGE_SETTLEMENTS`, 0025 CHECK edited in place — unapplied — and request types). Rule, from the two agreements:
+top-up = `new.stripeChargeCents − old.stripeChargeCents`. top-up = 0 and no waiver change → `deduct`; top-up ≥
+`STRIPE_MINIMUM_CENTS` → `pay-link` for exactly that; 0 < top-up < minimum → `waived`: the rewritten agreement keeps
+`stripe_charge_cents` = old and adds the top-up to `waived_cents`, `amountCents` = the waived amount, no Stripe call.
+A change whose new agreement waives more than the old (`new.waivedCents > old.waivedCents`) is also `waived`, with
+`amountCents` = the increase. Preview, POST `expected` and GET report it; the doc regenerates from the list.
+Tests: rise of 30 cents on a paid exchange → waived, no pay link, admission pays the new pay_cents; owed 480 / leg
+500 → waived 20; ≥ minimum → pay-link; revert proofs.

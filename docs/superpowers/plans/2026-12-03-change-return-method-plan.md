@@ -327,3 +327,14 @@ Tests: rise of 30 cents on a paid exchange → waived, no pay link, admission pa
   `unknown` + alert for operator resolution (`resolve-method-change`).
 - **K8 Public request echo [P2].** GET echoes only closed fields (submissionId, method, pickupDate, expected);
   `reason` is stored privately and never returned. Privacy test seeds customer data inside `reason`.
+
+## K record, part 1 (fa3f29b K2, 050c56b K8, 4200111 K6, 44b6d40 K7, c1efaa1 K5) — 232 files / 2441 green ×2
+Accepted divergences: K2 `requires_action` → ambiguous; K6 set = instructions, reminder, tracking-rejected,
+tracking-confirmed ("tracking-in-use-to-customer" does not exist — tracking-in-use is ops-only); K8 also withholds
+expectedState/requestedBy; K7 24 h window from the key's first use, `blocked` state + one alert, `unknown` is
+non-terminal and holds the slot, a session paid while `unknown` applies only after the operator attaches it
+(`scripts/resolve-method-change.ts`); K5 a ticket listed twice → `ticket-not-on-order`. 0025 edited in place (unapplied).
+**K4 scope decided:** applies to committed | approved | ticket_sent | confirmed (failure `target-replaced` /
+`cancelled`); `awaiting_payment` stays with the payment step's existing recheck (refuse after payment + refund) —
+failing it would strand a payment.
+Remaining: K4, K3 (migration 0026), K1 (`conditional`/`void` ledger states in 0026, not 0024).

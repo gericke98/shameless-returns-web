@@ -62,6 +62,7 @@ import { cancellationNotice, lifecycleMayDispatch } from "@/lib/submissionStates
 import { SEND_FENCE_SECONDS, type EffectKind } from "./effects";
 import { approvePrerequisite } from "./providers/amphoraApprove";
 import { changeEffectRunnable } from "@/lib/methodChange/outcomes";
+import { askReady } from "@/lib/collection/outcomes";
 import { stopsLifecycleSql } from "./lanes";
 import { labelOnFile } from "./preconditions";
 import { everVerified } from "@/lib/trackingAttemptStates";
@@ -76,8 +77,8 @@ export type LifecycleRecoveryReport = {
   running: number;
   woken: Array<{ submission: string; attempt: string }>;
   waitingForConfig: Array<{ submission: string; kind: EffectKind; commandKey: string }>;
-  /** Change-method R2-5 / C7: changes alerted `method-change-unconfirmed:<id>` this scan. */
-  unconfirmedChanges: string[];
+  /** cm-plan N1: parcels alerted `collection-unconfirmed:<registration id>` this scan. */
+  unconfirmedCollections: string[];
   /** Change-method R3-4: method-change wakes delivered (lifecycle_wakes). */
   changeWakes: Array<{ submission: string; change: string }>;
   /** F4-2 R7: unplanned effects whose executor was (re)started. */
@@ -198,7 +199,7 @@ export async function recoverLifecycles(
     running: 0,
     woken: [],
     changeWakes: [],
-    unconfirmedChanges: [],
+    unconfirmedCollections: [],
     waitingForConfig: [],
     dispatched: [],
     failedToStart: [],
@@ -292,8 +293,8 @@ export async function recoverLifecycles(
 
   // R2-5 / C7: a sent pickup ticket whose date nobody confirmed in 3 days.
   if (Date.now() < options.deadline) {
-    const { alertUnconfirmedChanges } = await import("@/lib/methodChange/unconfirmed");
-    report.unconfirmedChanges = await alertUnconfirmedChanges(options.limit ?? 50);
+    const { alertUnconfirmedCollections } = await import("@/lib/collection/unconfirmed");
+    report.unconfirmedCollections = await alertUnconfirmedCollections(options.limit ?? 50);
   }
 
   if (report.failedToStart.length > 0) {
@@ -356,6 +357,7 @@ export async function unplannedEffectsToRecover(limit: number): Promise<Unplanne
          AND (
            (e.state = 'undispatched' AND e.created_at < now() - ${GRACE}::interval
              AND (CASE WHEN e.registration_id IS NOT NULL THEN r.state = 'live'
+                            AND (e.kind <> 'amphora_pickup' OR ${askReady(sql`e`)})
                        ELSE (${lifecycleMayDispatch(sql`s`)} OR ${cancellationNotice(sql`e`, sql`s`)})
                             AND (e.kind <> 'amphora_approve' OR ${approvePrerequisite(sql`sh`)})
                             AND ${changeEffectRunnable(sql`e`)} END))

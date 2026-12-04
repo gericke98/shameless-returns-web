@@ -45,7 +45,7 @@ vi.mock("@/lib/server/amphora", async (importOriginal) => ({
       amphora.release = () => (go?.(), r());
     });
     amphora.release = null;
-    return { ticket_id: "order SHP 700", order_id: "SHP 700" };
+    return { ticket_id: "order SHP 700 API", order_id: "SHP 700" };
   },
 }));
 
@@ -196,7 +196,17 @@ describe.skipIf(!pg16Available)("method change races under two connections (Post
     const { dispatchEffect } = await import("@/lib/lifecycle/dispatch");
     const { systemTarget } = await import("@/lib/server/identity");
     const job = systemTarget(ORDER, "test");
-    const id = async (kind: string) => String((await q(`SELECT id FROM shipment_effects WHERE method_change_id = $1 AND kind = $2`, [C1, kind]))[0].id);
+    // cm-plan N1: the change's ask is its collection request's (the parcel's effect).
+    const id = async (kind: string) =>
+      String(
+        (
+          await q(
+            `SELECT e.id FROM shipment_effects e LEFT JOIN collection_requests c ON c.id = e.collection_request_id
+              WHERE (e.method_change_id = $1 OR c.method_change_id = $1) AND e.kind = $2`,
+            [C1, kind]
+          )
+        )[0].id
+      );
     expect(((await dispatchEffect(job, { effectId: await id("amphora_approve"), orderId: ORDER })) as any).status).toBe("confirmed");
 
     let release!: () => void;
@@ -249,5 +259,57 @@ describe.skipIf(!pg16Available)("method change races under two connections (Post
     expect(await q(`SELECT count(*)::int AS n FROM settlement_operations`)).toEqual([{ n: 0 }]);
     expect(await q(`SELECT holder FROM return_submissions WHERE id = $1`, [submissionId])).toEqual([{ holder: "method_change" }]);
     expect(await admit(systemTarget("test"), submissionId, rows)).toEqual({ ok: false, held: "method-change" });
+  });
+
+  // cm-plan N1 R2-2: the parcel's UNIQUE is the one-ask guard — it holds even
+  // between two planners that took no shared lock at all.
+  const PLANS = (s: Statement) => s.sql.includes("INSERT INTO collection_requests");
+  const collectibleParcel = async (registrationId: string) =>
+    q(`UPDATE parcel_registrations SET status = 'APROVED', amphora_order_id = 'SHP 700' WHERE id = $1`, [registrationId]);
+  const planned = async () => ({
+    requests: await q(`SELECT owner FROM collection_requests`),
+    asks: (await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE kind = 'amphora_pickup'`))[0].n,
+    notices: (await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE command_key = 'milestone:collection'`))[0].n,
+  });
+
+  it("concurrent planners: two normal planners of one parcel — one request, one ask, one notice; the loser plans nothing and does not fail", async () => {
+    const { registrationId } = await changeableSelf(q, ORDER);
+    await collectibleParcel(registrationId);
+    const { sql } = await import("drizzle-orm");
+    const { planCollectionStatement } = await import("@/lib/collection/plan");
+    const plan = () => planCollectionStatement({ owner: "normal", registration: sql`${registrationId}::uuid`, orderId: ORDER });
+    const held = gate(PLANS);
+    const first = target.transact([plan()]);
+    await held.reached;
+    let secondDone = false;
+    const second = target.transact([plan()]).then((r: any) => ((secondDone = true), r));
+    await new Promise((r) => setTimeout(r, 200));
+    expect(secondDone).toBe(false); // waiting on the first's uncommitted request row
+    held.release();
+    const [[a], [b]] = await Promise.all([first, second]);
+    const outs = [a[0], b[0]];
+    expect(outs.filter((o: any) => o.request_id !== null)).toHaveLength(1);
+    expect(outs.find((o: any) => o.request_id === null)).toEqual({ request_id: null, ask_id: null, notice_id: null });
+    expect(await planned()).toEqual({ requests: [{ owner: "normal" }], asks: 1, notices: 1 });
+  });
+
+  it("concurrent planners: a change's commit holding its new request vs a normal planner — the change's request is the one", async () => {
+    const { submissionId, registrationId } = await changeableSelf(q, ORDER);
+    const { sql } = await import("drizzle-orm");
+    const { planCollectionStatement } = await import("@/lib/collection/plan");
+    await collectibleParcel(registrationId); // a parcel the normal planner would plan for
+    const held = gate(PLANS);
+    const change = request(C1, submissionId, "deduct");
+    await held.reached;
+    let normalDone = false;
+    const normal = target
+      .transact([planCollectionStatement({ owner: "normal", registration: sql`${registrationId}::uuid`, orderId: ORDER })])
+      .then((r: any) => ((normalDone = true), r));
+    await new Promise((r) => setTimeout(r, 200));
+    expect(normalDone).toBe(false);
+    held.release();
+    expect((await change).change.state).toBe("committed");
+    expect((await normal)[0][0]).toEqual({ request_id: null, ask_id: null, notice_id: null });
+    expect(await planned()).toEqual({ requests: [{ owner: "method_change" }], asks: 1, notices: 1 });
   });
 });

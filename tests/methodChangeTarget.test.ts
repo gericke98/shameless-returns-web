@@ -82,6 +82,11 @@ beforeEach(async () => {
 const effect = async (kind: string, key: string) =>
   (await q(`SELECT * FROM shipment_effects WHERE method_change_id = $1 AND kind = $2 AND command_key = $3`, [CHANGE, kind, key]))[0];
 const run = async (kind: string, key: string) => dispatchEffect(job, { effectId: String((await effect(kind, key)).id), orderId: ORDER });
+/** cm-plan N1: the change's collection ask is its request's (the parcel's effect), not the change's. */
+const askEffect = async () =>
+  (await q(`SELECT e.* FROM shipment_effects e JOIN collection_requests c ON c.id = e.collection_request_id
+             WHERE c.method_change_id = $1 AND e.kind = 'amphora_pickup'`, [CHANGE]))[0];
+const runAsk = async () => dispatchEffect(job, { effectId: String((await askEffect()).id), orderId: ORDER });
 const change = async () => (await q(`SELECT state, failure, to_char(confirmed_date, 'YYYY-MM-DD') AS confirmed_date FROM method_changes WHERE id = $1`, [CHANGE]))[0];
 const alerts = async () => (await q(`SELECT dedupe_key FROM ops_alerts ORDER BY dedupe_key`)).map((a) => a.dedupe_key);
 const changeEffects = async () =>
@@ -133,7 +138,7 @@ async function ticketSent() {
   expect(((await run("amphora_approve", `collection:${CHANGE}`)) as any).status).toBe("confirmed");
   amphora.tickets.mockResolvedValue([{ gap: TICKET, scope: "order", entity_id: AMPHORA_ORDER(ORDER), is_closed: false }]);
   amphora.say.mockResolvedValue(undefined);
-  expect(((await run("amphora_pickup", `pickup:${CHANGE}`)) as any).status).toBe("confirmed");
+  expect(((await runAsk()) as any).status).toBe("confirmed");
   expect((await change()).state).toBe("ticket_sent");
   expect(await q(`SELECT holder FROM return_submissions WHERE id = $1`, [fixture.submissionId])).toEqual([{ holder: null }]);
   return fixture;
@@ -368,7 +373,9 @@ describe("K3: booking is an explicit parcel fact, never a carrier assignment", (
     amphora.byIds.mockResolvedValue([pendingRecord(ORDER, { internal_status: "APROVED", carrier: "UPS", carrier_number: "1Z999", carrier_url: null })]);
     await refreshRegistration(sys as any, registrationId, Budget.of(60_000));
     expect(await q(`SELECT locator, carrier FROM parcel_registrations WHERE id = $1`, [registrationId])).toEqual([{ locator: "1Z999", carrier: "UPS" }]);
-    expect(await collectionEffects(registrationId)).toEqual([]);
+    // cm-plan N1: the parcel's ONE notice was planned with the change's request at commit; the refresh adds none and sends nothing.
+    const notices = await collectionEffects(registrationId);
+    expect(notices.map((n: any) => n.state)).toEqual(["undispatched"]);
     expect((await change()).state).toBe("ticket_sent");
     expect(sent.messages).toEqual([]);
   });
@@ -376,10 +383,8 @@ describe("K3: booking is an explicit parcel fact, never a carrier assignment", (
   it("a collection email already queued on an unconfirmed parcel is withheld at its claim; once confirmed, it may go", async () => {
     const { registrationId } = await ticketSent();
     await q(`UPDATE parcel_registrations SET locator = '1Z999', carrier = 'UPS' WHERE id = $1`, [registrationId]);
-    const [{ id }] = await q(
-      `INSERT INTO shipment_effects (registration_id, order_id, kind, command_key) VALUES ($1, $2, 'notify', 'milestone:collection') RETURNING id`,
-      [registrationId, ORDER]
-    );
+    // cm-plan N1: the one logical notice exists from the commit (a second key is refused by the registration's unique key).
+    const [{ id }] = await collectionEffects(registrationId);
     const out: any = await dispatchEffect(job, { effectId: String(id), orderId: ORDER });
     expect(out.status).toBe("withheld");
     expect(sent.messages).toEqual([]);

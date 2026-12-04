@@ -51,10 +51,17 @@ import { neverSendsAgain } from "./effectStates";
 import { registrationLocks, registrationMembers, withFrozenMembers, MEMBERSHIP_CHANGED } from "@/lib/parcels/locks";
 import { REFUSAL_CONTINUES } from "./lanes";
 import { changeFailure } from "@/lib/methodChange/outcomes";
+import { askFailure } from "@/lib/collection/outcomes";
 
-/** The change an effect row belongs to, for its consequence (drizzle/0025 `method_change_id`). */
-const changeOf = (row: Pick<EffectRow, "method_change_id" | "command_key">) => ({
+/**
+ * The owner an effect row names for its consequence: its method change
+ * (drizzle/0025 `method_change_id`) or its collection request (drizzle/0027
+ * `collection_request_id`, with the parcel it is on).
+ */
+const changeOf = (row: Pick<EffectRow, "method_change_id" | "command_key" | "collection_request_id" | "registration_id">) => ({
   methodChangeId: row.method_change_id ?? null,
+  collectionRequestId: row.collection_request_id ?? null,
+  registrationId: row.registration_id ?? null,
   commandKey: row.command_key,
 });
 
@@ -65,10 +72,11 @@ export type ShipmentEffectRef = { shipmentId: string; kind: EffectKind; commandK
 /**
  * F4-3 R8 / Q4: an effect owned by a PARCEL (registration), not by one
  * submission's shipment — a milestone or incident email, one per parcel
- * (UNIQUE (registration_id, command_key)). Only `notify`, never planned
- * (drizzle/0020 one-owner CHECK).
+ * (UNIQUE (registration_id, command_key)) — and (cm-plan N1, drizzle/0027)
+ * the parcel's collection ask, `amphora_pickup`, owned by its request. Never
+ * planned (one-owner CHECK).
  */
-export type RegistrationEffectRef = { registrationId: string; kind: "notify"; commandKey: string };
+export type RegistrationEffectRef = { registrationId: string; kind: "notify" | "amphora_pickup"; commandKey: string };
 export type EffectRef = ShipmentEffectRef | RegistrationEffectRef;
 export const isRegistrationRef = (ref: EffectRef): ref is RegistrationEffectRef => "registrationId" in ref;
 
@@ -161,6 +169,8 @@ export type EffectRow = {
   applied_at: Date | string | null;
   /** Change-method (drizzle/0025): the method change that owns this effect, if one does. */
   method_change_id?: string | null;
+  /** cm-plan N1 (drizzle/0027): the collection request that owns this ask or notice, if one does. */
+  collection_request_id?: string | null;
 };
 
 /**
@@ -364,14 +374,41 @@ export const FAILED_SUBMISSION_CONTRACT =
 export async function refusalConsequence(
   kind: EffectKind,
   outcome: RefusalOutcome,
-  ctx: { submissionId: string; orderId: string; reason: string; methodChangeId?: string | null; commandKey?: string }
-): Promise<Consequence | null> {
-  // Change-method C7: a change's approve or pickup that will never happen
-  // fails the change (its own row names it, rule 4) — lib/methodChange/outcomes.ts.
-  if (ctx.methodChangeId && (kind === "amphora_approve" || kind === "amphora_pickup")) {
-    return changeFailure(ctx.methodChangeId, { ...ctx, kind, commandKey: ctx.commandKey ?? "" });
+  ctx: {
+    submissionId: string | null;
+    orderId: string;
+    reason: string;
+    methodChangeId?: string | null;
+    collectionRequestId?: string | null;
+    registrationId?: string | null;
+    commandKey?: string;
   }
-  if (kind !== "shopify_return") return null;
+): Promise<Consequence | null> {
+  // cm-plan N1: a collection request's ask that will never happen fails the
+  // request (and its change owner) — lib/collection/outcomes.ts. The row names
+  // the request (rule 4); the request names its change.
+  if (kind === "amphora_pickup" && ctx.collectionRequestId) {
+    const [owner] = rowsOf(
+      await readQuery(sql`
+        SELECT c.method_change_id, mc.submission_id FROM collection_requests c
+          LEFT JOIN method_changes mc ON mc.id = c.method_change_id
+         WHERE c.id = ${ctx.collectionRequestId}::uuid AND c.order_id = ${ctx.orderId}`)
+    );
+    if (!owner) return null;
+    return askFailure(ctx.collectionRequestId, owner.method_change_id ? String(owner.method_change_id) : null, {
+      orderId: ctx.orderId,
+      registrationId: ctx.registrationId ?? "",
+      submissionId: owner.submission_id ? String(owner.submission_id) : ctx.submissionId,
+      commandKey: ctx.commandKey ?? "",
+      reason: ctx.reason,
+    });
+  }
+  // Change-method C7: a change's approve that will never happen fails the
+  // change (its own row names it, rule 4) — lib/methodChange/outcomes.ts.
+  if (ctx.methodChangeId && kind === "amphora_approve" && ctx.submissionId) {
+    return changeFailure(ctx.methodChangeId, { ...ctx, submissionId: ctx.submissionId, kind, commandKey: ctx.commandKey ?? "" });
+  }
+  if (kind !== "shopify_return" || !ctx.submissionId) return null;
   const [paid] = rowsOf(
     await readQuery(sql`
       SELECT stripe_charge_cents, stripe_payment_intent FROM return_submissions
@@ -613,10 +650,9 @@ async function claim<Req>(spec: EffectSpec<Req>, row: EffectRow, request: unknow
   // A withheld effect is OUR definitive "no": its consequence (a method
   // change's approve or pickup fails the change, C7) lands in the same
   // statement as the refusal (T9.4).
-  const consequence =
-    guard && owner.kind === "shipment"
-      ? await refusalConsequence(row.kind, "our-refused", { ...owner.scope, reason: withheld!, ...changeOf(row) })
-      : null;
+  const consequence = guard
+    ? await refusalConsequence(row.kind, "our-refused", { submissionId: owner.scope.submissionId, orderId: owner.scope.orderId, reason: withheld!, ...changeOf(row) })
+    : null;
   // Q3: the prerequisite, re-checked under the same locks; a guard refusal is
   // written only when it holds (an effect that waits is not refused).
   const ready = spec.prerequisite ? sql`AND (${spec.prerequisite.holds})` : sql``;
@@ -730,10 +766,12 @@ async function recordRejected(
   evidence: unknown
 ): Promise<boolean> {
   const scope = owner.scope;
-  const consequence =
-    owner.kind === "shipment"
-      ? await refusalConsequence(row.kind, "provider-rejected", { ...owner.scope, reason, ...changeOf(row) })
-      : null;
+  const consequence = await refusalConsequence(row.kind, "provider-rejected", {
+    submissionId: owner.scope.submissionId,
+    orderId: owner.scope.orderId,
+    reason,
+    ...changeOf(row),
+  });
   const written = await terminalWrite(
     scope.job,
     outcomeLocks(owner, row.id),
@@ -755,7 +793,9 @@ async function recordRejected(
         `Reason:      ${reason}`,
         ``,
         owner.kind === "registration"
-          ? `A parcel's email: nothing else depends on it. Tell the customer by hand if they need it.`
+          ? row.kind === "amphora_pickup"
+            ? `The parcel's collection ask: its request failed. Ask Amphora for the collection date by hand.`
+            : `A parcel's email: nothing else depends on it. Tell the customer by hand if they need it.`
           : afterRefusal(row.kind, consequence),
       ].join("\n"),
     },
@@ -786,8 +826,12 @@ async function release(scope: EffectScope, effectId: string, token: string, reas
  */
 async function recordRefused(owner: Owner, row: EffectRow, reason: string): Promise<boolean | typeof MEMBERSHIP_CHANGED> {
   const scope = owner.scope;
-  const consequence =
-    owner.kind === "shipment" ? await refusalConsequence(row.kind, "our-refused", { ...owner.scope, reason, ...changeOf(row) }) : null;
+  const consequence = await refusalConsequence(row.kind, "our-refused", {
+    submissionId: owner.scope.submissionId,
+    orderId: owner.scope.orderId,
+    reason,
+    ...changeOf(row),
+  });
   const { from, where } = ownedBy(owner, row.id);
   const written = await withOwnerLocks(owner, row.id, (locks) => terminalWrite(
     scope.job,

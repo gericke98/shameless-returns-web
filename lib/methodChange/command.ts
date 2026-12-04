@@ -4,14 +4,15 @@ import "server-only";
 // will still change it, and the state of each effect the command OWNS.
 //
 // An effect is the command's by `shipment_effects.method_change_id` (drizzle/
-// 0025, ownership as data — rule 4) and is named by its command key
-// (keys.ts), never by position or text:
+// 0025), or its collection request's by `collection_request_id` (drizzle/0027,
+// cm-plan N1: the request names the change) — ownership as data, rule 4 — and
+// is named by its kind and command key, never by position or text:
 //
-//   approve          amphora_approve  collection:<id>   Amphora arranges the collection
-//   ticket           amphora_pickup   pickup:<id>       the date asked on the order's ticket
-//   payLinkNotify    notify           pay-link:<id>     the customer's emails ...
+//   approve          amphora_approve  collection:<id>          Amphora arranges the collection
+//   ticket           amphora_pickup   collection-ask:<request>  the date asked on the order's ticket
+//   payLinkNotify    notify           pay-link:<id>            the customer's emails ...
 //   arrangingNotify  notify           collection-arranging:<id>
-//   bookedNotify     notify           collection-booked:<id>   (only after `confirm`)
+//   bookedNotify     notify           milestone:collection     the parcel's one booked notice (after `confirm`)
 //
 // ids and money only: no customer email, name or address, and no provider
 // text (`last_error` stays for operators).
@@ -20,7 +21,8 @@ import "server-only";
 import { sql } from "drizzle-orm";
 import { readQuery } from "@/db/drizzle";
 import type { EffectState } from "@/lib/lifecycle/effects";
-import { arrangingKey, bookedKey, collectionApproveKey, payLinkKey, pickupKey } from "./keys";
+import { COLLECTION_NOTICE_KEY } from "@/lib/collection/keys";
+import { arrangingKey, collectionApproveKey, payLinkKey } from "./keys";
 import { readChange, viewOf, type MethodChangeView } from "./request";
 import { isChangeFailed } from "./states";
 
@@ -29,13 +31,13 @@ const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 export const CHANGE_EFFECTS = [
   /** amphora_approve `collection:<id>`: approve the PENDING Amphora return without carrier data, so Amphora arranges the collection. */
   "approve",
-  /** amphora_pickup `pickup:<id>`: ask the pickup date on the Amphora order's ticket (after the approve). */
+  /** amphora_pickup `collection-ask:<request id>`: the change's collection request asks the pickup date on the Amphora order's ticket (after the approve). */
   "ticket",
   /** notify `pay-link:<id>`: email the customer the pay link. */
   "payLinkNotify",
   /** notify `collection-arranging:<id>`: email the customer "we're arranging your collection" (after the approve). */
   "arrangingNotify",
-  /** notify `collection-booked:<id>`: email the customer "your collection is booked for <date>" (only after `confirm`). */
+  /** notify `milestone:collection` of the change's collection request: the parcel's one "your collection is booked for <date>" email (sent only after `confirm`). */
   "bookedNotify",
 ] as const;
 export type ChangeEffect = (typeof CHANGE_EFFECTS)[number];
@@ -62,13 +64,13 @@ export type CommandView = MethodChangeView & {
 };
 
 /** Each named effect's (kind, command key) for this change. */
-function owned(changeId: string): Record<ChangeEffect, { kind: string; key: string }> {
+function owned(changeId: string): Record<ChangeEffect, { kind: string; key: string | null; via: "change" | "request" }> {
   return {
-    approve: { kind: "amphora_approve", key: collectionApproveKey(changeId) },
-    ticket: { kind: "amphora_pickup", key: pickupKey(changeId) },
-    payLinkNotify: { kind: "notify", key: payLinkKey(changeId) },
-    arrangingNotify: { kind: "notify", key: arrangingKey(changeId) },
-    bookedNotify: { kind: "notify", key: bookedKey(changeId) },
+    approve: { kind: "amphora_approve", key: collectionApproveKey(changeId), via: "change" },
+    ticket: { kind: "amphora_pickup", key: null, via: "request" },
+    payLinkNotify: { kind: "notify", key: payLinkKey(changeId), via: "change" },
+    arrangingNotify: { kind: "notify", key: arrangingKey(changeId), via: "change" },
+    bookedNotify: { kind: "notify", key: COLLECTION_NOTICE_KEY, via: "request" },
   };
 }
 
@@ -81,14 +83,19 @@ export async function readCommand(changeId: string): Promise<CommandView | null>
   if (!row) return null;
   const rows = rowsOf(
     await readQuery(sql`
-      SELECT e.kind, e.command_key, e.state, e.resolution
+      SELECT e.kind, e.command_key, e.state, e.resolution, 'change' AS via
         FROM shipment_effects e
-       WHERE e.method_change_id = ${changeId}::uuid`)
+       WHERE e.method_change_id = ${changeId}::uuid
+      UNION ALL
+      SELECT e.kind, e.command_key, e.state, e.resolution, 'request' AS via
+        FROM collection_requests c JOIN shipment_effects e ON e.collection_request_id = c.id
+       WHERE c.method_change_id = ${changeId}::uuid`)
   );
   const names = owned(String(row.id));
   const effects = {} as Record<ChangeEffect, ChangeEffectView>;
   for (const name of CHANGE_EFFECTS) {
-    const e = rows.find((r) => r.kind === names[name].kind && r.command_key === names[name].key);
+    const n = names[name];
+    const e = rows.find((r) => r.via === n.via && r.kind === n.kind && (n.key === null || r.command_key === n.key));
     effects[name] = e ? { state: String(e.state) as EffectState, resolution: (e.resolution ?? null) as EffectResolution | null } : null;
   }
   const view = viewOf(row);

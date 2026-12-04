@@ -20,17 +20,24 @@ import "server-only";
 //      selfNotices.ts: instructions, reminder, tracking-rejected,
 //      tracking-confirmed) → superseded (R2-9; a dispatched one made the
 //      decision refuse);
-//   5. the change's effects (method_change_id): approve `collection:<id>`,
-//      pickup `pickup:<id>` and the arranging email — the latter two wait on
-//      the approve (their prerequisites, lib/lifecycle/providers);
-//   6. the wake it owes the SELF lifecycle (R3-4, lifecycle_wakes).
+//   5. the parcel's collection request (cm-plan N1 R2-1, lib/collection/plan.ts),
+//      owner `method_change`, with the change's frozen ids and date: its ask
+//      (`collection-ask:<request id>`, the parcel's effect) and the parcel's one
+//      logical `milestone:collection` notice. The deciding statement refused
+//      `collection-already-requested` when the parcel had one (R2-2), so it is
+//      asserted here;
+//   6. the change's effects (method_change_id): approve `collection:<id>` and
+//      the arranging email — the email and the ask wait on the approve (their
+//      prerequisites, lib/lifecycle/providers, lib/collection/outcomes.ts);
+//   7. the wake it owes the SELF lifecycle (R3-4, lifecycle_wakes).
 //
 // NOT "use server".
 import { sql, type SQL } from "drizzle-orm";
 import type { Agreement } from "@/lib/agreement";
 import { selfOnlyNotice } from "@/lib/lifecycle/selfNotices";
 import { rewriteAgreementStatement } from "@/lib/settlement/agreementVersion";
-import { arrangingKey, collectionApproveKey, payLinkKey, pickupKey } from "./keys";
+import { planCollectionStatement } from "@/lib/collection/plan";
+import { arrangingKey, collectionApproveKey, payLinkKey } from "./keys";
 import { changeJustCommitted } from "./states";
 
 export const METHOD_CHANGE_COMMIT_REFUSED = "method-change-commit-refused";
@@ -61,6 +68,10 @@ export function commitStatements(t: CommitTarget): SQL[] {
   const refused = `${METHOD_CHANGE_COMMIT_REFUSED}:${t.changeId}`;
   return [
     rewriteAgreementStatement({ id: t.submissionId, orderId: t.orderId }, t.agreement, onlyIf),
+    planCollectionStatement({ owner: "method_change", orderId: t.orderId, methodChangeId: t.changeId }, onlyIf),
+    sql`SELECT assert_true(NOT ${onlyIf}
+                           OR EXISTS (SELECT 1 FROM collection_requests c WHERE c.method_change_id = ${t.changeId}::uuid),
+                           ${refused}) AS ok`,
     sql`
       WITH go AS (SELECT ${onlyIf} AS yes),
       s AS (
@@ -98,7 +109,6 @@ export function commitStatements(t: CommitTarget): SQL[] {
         INSERT INTO shipment_effects (shipment_id, kind, command_key, method_change_id)
         SELECT sh.id, k.kind, k.command_key, ${t.changeId}::uuid
           FROM sh, (VALUES ('amphora_approve', ${collectionApproveKey(t.changeId)}),
-                           ('amphora_pickup', ${pickupKey(t.changeId)}),
                            ('notify', ${arrangingKey(t.changeId)})) AS k(kind, command_key)
         RETURNING id, kind
       ),
@@ -109,7 +119,7 @@ export function commitStatements(t: CommitTarget): SQL[] {
       )
       SELECT assert_true(NOT (SELECT yes FROM go)
                          OR ((SELECT count(*) FROM s) = 1 AND (SELECT count(*) FROM sh) = 1
-                             AND (SELECT count(*) FROM eff) = 3 AND (SELECT count(*) FROM wake) = 1),
+                             AND (SELECT count(*) FROM eff) = 2 AND (SELECT count(*) FROM wake) = 1),
                          ${refused}) AS ok,
              (SELECT coalesce(json_agg(json_build_object('id', eff.id, 'kind', eff.kind)), '[]'::json) FROM eff) AS effects,
              (SELECT count(*) FROM sup)::int AS superseded`,

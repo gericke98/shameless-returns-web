@@ -51,7 +51,16 @@ export const MIGRATIONS = [
   "drizzle/0024_payment_refunds.sql",
   "drizzle/0025_method_changes.sql",
   "drizzle/0026_cancel_commands_and_collection.sql",
+  "drizzle/0027_collection_requests.sql",
 ];
+
+/**
+ * drizzle/0027 (N1): the collection requests, their confirmations and
+ * observations — circular by FK (a request names its confirmation), so emptied
+ * by TRUNCATE … CASCADE, which also empties shipment_effects (nothing
+ * references that). Run before the shipments and registrations they reference.
+ */
+export const COLLECTION_RESET = `TRUNCATE collection_confirmations, collection_observations, collection_requests CASCADE;`;
 
 /** drizzle/0026 (K1): obligations conditional on a cancel command, emptied before the commands. */
 export const CANCEL_COMMANDS_RESET = `DELETE FROM payment_refunds WHERE command_id IS NOT NULL;`;
@@ -115,6 +124,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
   const withPaymentRefunds = migrations.includes("drizzle/0024_payment_refunds.sql");
   const withMethodChanges = migrations.includes("drizzle/0025_method_changes.sql");
   const withCancelCommands = migrations.includes("drizzle/0026_cancel_commands_and_collection.sql");
+  const withCollection = migrations.includes("drizzle/0027_collection_requests.sql");
   const pg = new PGlite();
   const ready = (async () => {
     await pg.exec(createTableFromSchema(schema.orders));
@@ -138,6 +148,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
       DELETE FROM hold_draft_releases; DELETE FROM settlement_holds; DELETE FROM replacement_lines; DELETE FROM settlement_operations;
       ${withMethodChanges ? METHOD_CHANGES_RESET_HEAD : ""}
       ${withCancelCommands ? CANCEL_COMMANDS_RESET : ""}
+      ${withCollection ? COLLECTION_RESET : ""}
       ${withParcels ? PARCEL_TABLES_RESET : ""}
       ${withSelfWoken ? "UPDATE return_submissions SET self_woken_attempt_id = NULL WHERE self_woken_attempt_id IS NOT NULL;" : ""}
       DELETE FROM tracking_attempts; DELETE FROM shipment_effects; DELETE FROM return_labels;

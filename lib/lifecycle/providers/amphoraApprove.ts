@@ -260,9 +260,20 @@ export function amphoraApproveEffect(
     // the confirmation (or an operator's adoption of it). The executor that ran
     // this approval starts it after the commit (lib/lifecycle/dispatch.ts);
     // recovery covers a crash in between.
-    onConfirmed: (_outcome, guard, request) =>
+    onConfirmed: (outcome, guard, request) =>
       request?.methodChangeId
-        ? [approveConfirmedStatement(request.methodChangeId, guard)]
+        ? [
+            approveConfirmedStatement(request.methodChangeId, guard),
+            // cm-plan N1 R3-c: the approve's read-back is the parcel's recorded
+            // Amphora status (first ranked step only: the refresh owns it after),
+            // which the change's collection ask reads (`collectible`).
+            sql`UPDATE parcel_registrations r
+                   SET status = 'APROVED', fact_version = r.fact_version + 1
+                 WHERE r.id = ${request.registrationId}::uuid AND r.amphora_return_id = ${request.returnId}
+                   AND (r.status IS NULL OR r.status = 'PENDING')
+                   AND ${String((outcome.evidence as any)?.status ?? "").toUpperCase() === "APROVED"}::boolean
+                   AND ${guard}`,
+          ]
         : request?.trackingAttemptId
         ? [
             sql`INSERT INTO shipment_effects (shipment_id, kind, command_key)

@@ -156,6 +156,21 @@ describe("applyMethodChangePayment — the first application decides (R3-6)", ()
     expect(await q(`SELECT count(*)::int AS n FROM payment_refunds`)).toEqual([{ n: 0 }]);
   });
 
+  it("paid, then the parcel got a collection request: refused_after_payment collection-already-requested, refunded; no second request (cm-plan N1 R2-2, at commit)", async () => {
+    const { registrationId, shipmentId } = await payLinkChange();
+    await q(
+      `INSERT INTO collection_requests (id, registration_id, order_id, owner, amphora_return_id, amphora_order_id, members)
+       VALUES (gen_random_uuid(), $1, $2, 'normal', 'RET 1', 'SHP 1', ARRAY[$3::uuid])`,
+      [registrationId, ORDER, shipmentId]
+    );
+    expect(await apply(paid())).toMatchObject({ kind: "applied", disposition: "refused_after_payment" });
+    expect(await q(`SELECT state, refusal FROM method_changes WHERE id = $1`, [CHANGE])).toEqual([
+      { state: "refused_after_payment", refusal: "collection-already-requested" },
+    ]);
+    expect(await q(`SELECT owner FROM collection_requests`)).toEqual([{ owner: "normal" }]);
+    expect(refunds).toHaveLength(1);
+  });
+
   it("paid, then ineligible: the payment is bound AND its refund owed, one alert; nothing changed (R2-3, R3-2)", async () => {
     const { submissionId, shipmentId } = await payLinkChange();
     await q(`INSERT INTO tracking_attempts (shipment_id, locator, carrier, carrier_url, state) VALUES ($1, 'NX1', 'NACEX', 'u', 'submitted')`, [shipmentId]);

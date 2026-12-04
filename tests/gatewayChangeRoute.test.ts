@@ -140,7 +140,11 @@ describe("POST /api/returns/{id}/change-method — accepted (202)", () => {
     expect(await changes()).toHaveLength(1);
     expect(amphora.calls).toBe(1);
     expect(await q(`SELECT admission_seq FROM return_submissions WHERE id = $1`, [submissionId])).toEqual([{ admission_seq: 1 }]);
-    expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE method_change_id = $1`, [KEY])).toEqual([{ n: 3 }]);
+    // The change's own two effects, and its collection request's ask and notice (cm-plan N1) — each once.
+    expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE method_change_id = $1`, [KEY])).toEqual([{ n: 2 }]);
+    expect(
+      await q(`SELECT count(*)::int AS n FROM shipment_effects e JOIN collection_requests c ON c.id = e.collection_request_id WHERE c.method_change_id = $1`, [KEY])
+    ).toEqual([{ n: 2 }]);
   });
 
   it("a pay link replayed: the same link, Stripe asked once", async () => {

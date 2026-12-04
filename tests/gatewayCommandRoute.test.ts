@@ -90,7 +90,8 @@ describe("GET /api/returns/commands/{id}", () => {
         payUrl: null,
         payExpiresAt: null,
         confirmedDate: null,
-        effects: { approve: undispatched, ticket: undispatched, payLinkNotify: null, arrangingNotify: undispatched, bookedNotify: null },
+        // cm-plan N1: the booked notice is the parcel's one milestone:collection, planned with the request (waiting for `confirm`).
+        effects: { approve: undispatched, ticket: undispatched, payLinkNotify: null, arrangingNotify: undispatched, bookedNotify: undispatched },
         effectUnknown: false,
       },
     });
@@ -148,8 +149,8 @@ describe("GET /api/returns/commands/{id}", () => {
     await q(
       `UPDATE shipment_effects SET state = 'resolved', resolution = 'rejected', resolved_by = 'santi', resolved_at = now(), claim_token = gen_random_uuid(),
               dispatched_at = now(), request = '{}'::jsonb, generation = 0, outcome_at = now()
-        WHERE method_change_id = $1 AND command_key = $2`,
-      [KEY, `pickup:${KEY}`]
+        WHERE collection_request_id = (SELECT id FROM collection_requests WHERE method_change_id = $1) AND kind = $2`,
+      [KEY, "amphora_pickup"]
     );
     await q(`UPDATE method_changes SET state = 'failed', failure = 'effect-refused' WHERE id = $1`, [KEY]);
     expect((await get(KEY)).body).toMatchObject({ error: { failedEffects: ["ticket"] }, effects: { approve: { state: "confirmed" }, ticket: { state: "resolved", resolution: "rejected" } } });

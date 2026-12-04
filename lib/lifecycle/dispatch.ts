@@ -30,6 +30,7 @@ import { startEffectDispatch } from "./run";
 import { specOf } from "./steps";
 import { attemptNotifyKey } from "./providers/notify";
 import { changeApproveConfirmed } from "@/lib/methodChange/outcomes";
+import { askReady } from "@/lib/collection/outcomes";
 
 /** What effectDispatch is started with. Serializable: Workflow stores it. */
 export type DispatchInput = { effectId: string; orderId: string };
@@ -62,7 +63,11 @@ export async function dispatchEffect(job: VerifiedOrderId, input: DispatchInput)
   if (row.registration_id) {
     // A parcel's email: no submission, no consequence, no follow-ups.
     const scope: RegistrationScope = { submissionId: null, orderId: input.orderId, generation: null, job };
-    const spec = specOf(scope, { registrationId: String(row.registration_id), kind: "notify", commandKey: String(row.command_key) });
+    const spec = specOf(scope, {
+      registrationId: String(row.registration_id),
+      kind: row.kind === "amphora_pickup" ? "amphora_pickup" : "notify",
+      commandKey: String(row.command_key),
+    });
     if (await applyResolution(spec)) return { status: "applied" };
     return runEffect(spec);
   }
@@ -121,7 +126,10 @@ export async function startParcelEffects(
  * (A2, inserted by the approval's `onConfirmed`).
  */
 async function startFollowUps(job: VerifiedOrderId, kind: EffectKind, shipmentId: string, commandKey: string) {
-  if (kind === "amphora_create") await wakeWaitingApprovals(job, shipmentId);
+  if (kind === "amphora_create") {
+    await wakeWaitingApprovals(job, shipmentId);
+    await wakeCollectionAsks(job, shipmentId);
+  }
   // Change-method C4: a change's collection approve confirmed — its pickup
   // ticket and its "arranging" email were waiting on it (their prerequisite).
   if (kind === "amphora_approve") await wakeChangeFollowUps(job, shipmentId, commandKey);
@@ -149,13 +157,21 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export async function wakeChangeFollowUps(job: VerifiedOrderId, shipmentId: string, approveKey: string): Promise<string[]> {
   const rows = rowsOf(
     await readQuery(sql`
-      SELECT e.id FROM shipment_effects a
+      SELECT e.id, e.created_at FROM shipment_effects a
         JOIN return_shipments sh ON sh.id = a.shipment_id
         JOIN shipment_effects e ON e.method_change_id = a.method_change_id AND e.shipment_id = a.shipment_id
        WHERE a.shipment_id = ${shipmentId} AND sh.order_id = ${job} AND a.kind = 'amphora_approve'
          AND a.command_key = ${approveKey} AND a.method_change_id IS NOT NULL
          AND e.id <> a.id AND e.state = 'undispatched' AND e.seq IS NULL AND ${changeApproveConfirmed(sql`e`)}
-       ORDER BY e.created_at, e.id`)
+      UNION ALL
+      -- cm-plan N1: the change's collection ask is its request's (the parcel's effect).
+      SELECT k.id, k.created_at FROM shipment_effects a
+        JOIN return_shipments sh ON sh.id = a.shipment_id
+        JOIN collection_requests c ON c.method_change_id = a.method_change_id
+        JOIN shipment_effects k ON k.collection_request_id = c.id AND k.kind = 'amphora_pickup'
+       WHERE a.shipment_id = ${shipmentId} AND sh.order_id = ${job} AND a.kind = 'amphora_approve'
+         AND a.command_key = ${approveKey} AND k.state = 'undispatched' AND ${askReady(sql`k`)}
+       ORDER BY 2, 1`)
   );
   const ids = rows.map((r) => String(r.id));
   for (const id of ids) await startEffectDispatch(job, id);
@@ -177,6 +193,25 @@ export async function wakeWaitingApprovals(job: VerifiedOrderId, shipmentId: str
        WHERE sh.id = ${shipmentId} AND sh.order_id = ${job}
          AND e.kind = 'amphora_approve' AND e.seq IS NULL AND e.state = 'undispatched'
        ORDER BY e.created_at, e.id`)
+  );
+  const ids = rows.map((r) => String(r.id));
+  for (const id of ids) await startEffectDispatch(job, id);
+  return ids;
+}
+
+/**
+ * cm-plan N1: the parcel of `shipmentId` now holds its Amphora record, and its
+ * create's confirmation planned the collection request (normal AMPHORA lane):
+ * start its ask. Called AFTER that commit; a crash before it is recovery's.
+ */
+export async function wakeCollectionAsks(job: VerifiedOrderId, shipmentId: string): Promise<string[]> {
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT k.id FROM return_shipments sh
+        JOIN shipment_effects k ON k.registration_id = sh.registration_id AND k.order_id = sh.order_id
+       WHERE sh.id = ${shipmentId} AND sh.order_id = ${job}
+         AND k.kind = 'amphora_pickup' AND k.state = 'undispatched' AND ${askReady(sql`k`)}
+       ORDER BY k.created_at, k.id`)
   );
   const ids = rows.map((r) => String(r.id));
   for (const id of ids) await startEffectDispatch(job, id);

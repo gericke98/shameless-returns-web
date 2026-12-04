@@ -88,8 +88,22 @@ describe("a deduction commits C4 in the deciding transaction", () => {
     expect(await q(`SELECT method FROM return_shipments WHERE id = $1`, [shipmentId])).toEqual([{ method: "AMPHORA" }]);
     expect(await q(`SELECT kind, command_key, state FROM shipment_effects WHERE method_change_id = $1 ORDER BY kind`, [CHANGE])).toEqual([
       { kind: "amphora_approve", command_key: `collection:${CHANGE}`, state: "undispatched" },
-      { kind: "amphora_pickup", command_key: `pickup:${CHANGE}`, state: "undispatched" },
       { kind: "notify", command_key: `collection-arranging:${CHANGE}`, state: "undispatched" },
+    ]);
+    // cm-plan N1: the parcel's collection request, owned by the change (frozen ids and date), with its
+    // ask and the parcel's one booked notice — the parcel's effects, not the change's.
+    const [req] = await q(
+      `SELECT id, registration_id, owner, state, amphora_return_id, amphora_order_id, members, to_char(requested_date, 'YYYY-MM-DD') AS requested_date
+         FROM collection_requests WHERE method_change_id = $1`,
+      [CHANGE]
+    );
+    expect(req).toMatchObject({
+      registration_id: registrationId, owner: "method_change", state: "planned",
+      amphora_return_id: AMPHORA_RETURN(ORDER), amphora_order_id: AMPHORA_ORDER(ORDER), members: [shipmentId], requested_date: weekdayIn(6),
+    });
+    expect(await q(`SELECT kind, command_key, state, registration_id FROM shipment_effects WHERE collection_request_id = $1 ORDER BY kind`, [req.id])).toEqual([
+      { kind: "amphora_pickup", command_key: `collection-ask:${req.id}`, state: "undispatched", registration_id: registrationId },
+      { kind: "notify", command_key: "milestone:collection", state: "undispatched", registration_id: registrationId },
     ]);
     expect(await q(`SELECT submission_id, delivered_at FROM lifecycle_wakes WHERE method_change_id = $1`, [CHANGE])).toEqual([{ submission_id: submissionId, delivered_at: null }]);
     const [c] = await q(`SELECT shipment_id, registration_id, amphora_return_id, amphora_order_id, agreement_version, request FROM method_changes WHERE id = $1`, [CHANGE]);
@@ -113,7 +127,9 @@ describe("replay and conflict under one id (R3-8 items 3/4)", () => {
     await request(submissionId);
     const again: any = await request(submissionId);
     expect(again).toMatchObject({ kind: "answered", replayed: true, change: { state: "committed" } });
-    expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE method_change_id = $1`, [CHANGE])).toEqual([{ n: 3 }]);
+    expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE method_change_id = $1`, [CHANGE])).toEqual([{ n: 2 }]);
+    expect(await q(`SELECT count(*)::int AS n FROM collection_requests WHERE method_change_id = $1`, [CHANGE])).toEqual([{ n: 1 }]);
+    expect(await q(`SELECT count(*)::int AS n FROM shipment_effects e JOIN collection_requests c ON c.id = e.collection_request_id WHERE c.method_change_id = $1`, [CHANGE])).toEqual([{ n: 2 }]);
     expect(await q(`SELECT admission_seq FROM return_submissions WHERE id = $1`, [submissionId])).toEqual([{ admission_seq: 1 }]);
   });
 
@@ -197,6 +213,14 @@ describe("every refusal is persisted with the request, nothing else written (C2,
         return [pendingRecord(ORDER)];
       },
     })));
+  it("collection-already-requested: the parcel already has a collection request, terminal or not (cm-plan N1 R2-2)", () =>
+    refuses("collection-already-requested", async ({ registrationId, shipmentId }) => {
+      await q(
+        `INSERT INTO collection_requests (id, registration_id, order_id, owner, amphora_return_id, amphora_order_id, members, state, failure)
+         VALUES (gen_random_uuid(), $1, $2, 'normal', 'RET 1', 'SHP 1', ARRAY[$3::uuid], 'failed', 'ask-refused')`,
+        [registrationId, ORDER, shipmentId]
+      );
+    }));
   it("parcel-moving: a tracking number under review (R2-6)", () => refuses("parcel-moving", async ({ shipmentId }) => {
     await q(`INSERT INTO tracking_attempts (shipment_id, locator, carrier, carrier_url, state) VALUES ($1, 'NX1', 'NACEX', 'u', 'submitted')`, [shipmentId]);
   }));
@@ -251,4 +275,34 @@ describe("the refusal enum (R3-8 item 3)", () => {
     for (const code of sqlCodes) expect(METHOD_CHANGE_REFUSALS).toContain(code);
     expect([...new Set(sqlCodes)].sort()).toEqual([...METHOD_CHANGE_REFUSALS].sort());
   });
+});
+
+describe("one ask per parcel, ever (cm-plan N1 R2-2)", () => {
+  // A live earlier change answers change-in-progress first; a finished one leaves the parcel's request as the guard.
+  const expected: Record<string, string> = {
+    approved: "change-in-progress", ticket_sent: "change-in-progress", failed: "collection-already-requested", done: "collection-already-requested",
+  };
+  for (const state of Object.keys(expected)) {
+    it(`an earlier change in ${state}: a second change is refused ${expected[state]} and plans no second request or ask`, async () => {
+      const { submissionId } = await changeableSelf(q, ORDER);
+      expect(((await request(submissionId, body(), { id: OTHER })) as any).change.state).toBe("committed");
+      await q(
+        `UPDATE method_changes SET state = $2,
+                ticket_id = CASE WHEN $2 IN ('ticket_sent', 'done') THEN 't' END,
+                failure = CASE WHEN $2 = 'failed' THEN 'effect-refused' END,
+                confirmed_date = CASE WHEN $2 = 'done' THEN current_date + 7 END, confirmed_by = CASE WHEN $2 = 'done' THEN 's' END,
+                confirmation_evidence = CASE WHEN $2 = 'done' THEN '{}'::jsonb END, ticket_message_id = CASE WHEN $2 = 'done' THEN 'm' END,
+                confirmed_at = CASE WHEN $2 = 'done' THEN now() END
+          WHERE id = $1`,
+        [OTHER, state]
+      );
+      // Whatever an operator did to the lane and the hold since, the parcel's request is the guard.
+      await q(`UPDATE return_submissions SET return_method = 'SELF', holder = NULL, holder_method_change = NULL, holder_since = NULL WHERE id = $1`, [submissionId]);
+      const out: any = await request(submissionId, body({}, { agreementVersion: 1 }));
+      expect(refusalOf(out)).toBe(expected[state]);
+      expect(await q(`SELECT count(*)::int AS n FROM collection_requests`)).toEqual([{ n: 1 }]);
+      expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE kind = 'amphora_pickup'`)).toEqual([{ n: 1 }]);
+      expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE command_key = 'milestone:collection'`)).toEqual([{ n: 1 }]);
+    });
+  }
 });

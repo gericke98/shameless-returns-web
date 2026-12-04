@@ -191,6 +191,7 @@ Generated from `MethodChangeRefusal` (`lib/methodChange/refusals.ts`) by tests/g
 | `not-registered` | Amphora does not hold a registered return for it yet (create not confirmed). |
 | `shared-parcel` | Its parcel carries another return too: changing one would move both. |
 | `membership-changed` | The parcel, or the Amphora return it holds, changed since the request was read. |
+| `collection-already-requested` | cm-plan N1 R2-2: the parcel already has its one collection request (asked, confirmed, failed or invalidated): never a second ask. |
 | `parcel-moving` | The customer already gave a tracking number: the parcel may be moving. |
 | `self-notice-in-flight` | R2-9: a self-ship instructions or reminder email is being sent right now. |
 | `amphora-not-pending` | Amphora's return is not PENDING (approved, cancelled or unknown to Amphora). |
@@ -263,10 +264,10 @@ Generated from `ChangeEffect` (`lib/methodChange/command.ts`) by tests/gatewayDo
 | value | meaning |
 | --- | --- |
 | `approve` | amphora_approve `collection:<id>`: approve the PENDING Amphora return without carrier data, so Amphora arranges the collection. |
-| `ticket` | amphora_pickup `pickup:<id>`: ask the pickup date on the Amphora order's ticket (after the approve). |
+| `ticket` | amphora_pickup `collection-ask:<request id>`: the change's collection request asks the pickup date on the Amphora order's ticket (after the approve). |
 | `payLinkNotify` | notify `pay-link:<id>`: email the customer the pay link. |
 | `arrangingNotify` | notify `collection-arranging:<id>`: email the customer "we're arranging your collection" (after the approve). |
-| `bookedNotify` | notify `collection-booked:<id>`: email the customer "your collection is booked for <date>" (only after `confirm`). |
+| `bookedNotify` | notify `milestone:collection` of the change's collection request: the parcel's one "your collection is booked for <date>" email (sent only after `confirm`). |
 <!-- /enum:effect -->
 
 <!-- enum:effect-state -->

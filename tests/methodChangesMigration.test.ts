@@ -134,7 +134,7 @@ describe("drizzle/0025 — the method-change command", () => {
     await q(`UPDATE return_submissions SET holder = 'method_change', holder_method_change = $2 WHERE id = $1`, [SUB, CHANGE]);
   });
 
-  it("the pickup effect kind exists only as a change's effect", async () => {
+  it("the pickup effect kind exists, and never as a shipment's or a change's own effect (0027 makes it a collection request's)", async () => {
     await seed();
     await change(CHANGE);
     expect(await violated(q(`INSERT INTO shipment_effects (shipment_id, kind, command_key) VALUES ($1, 'amphora_pickup', 'x')`, [SHIP]))).toBe(
@@ -143,7 +143,9 @@ describe("drizzle/0025 — the method-change command", () => {
     expect(await violated(q(`INSERT INTO shipment_effects (shipment_id, kind, command_key) VALUES ($1, 'amphora_teleport', 'x')`, [SHIP]))).toBe(
       "shipment_effects_kind_check"
     );
-    await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key, method_change_id) VALUES ($1, 'amphora_pickup', $2, $3)`, [SHIP, CHANGE, CHANGE]);
+    expect(
+      await violated(q(`INSERT INTO shipment_effects (shipment_id, kind, command_key, method_change_id) VALUES ($1, 'amphora_pickup', $2, $3)`, [SHIP, CHANGE, CHANGE]))
+    ).toBe("shipment_effects_pickup_owner_check");
   });
 
   it("a wake is owed once per change; a method-change payment names a real change", async () => {

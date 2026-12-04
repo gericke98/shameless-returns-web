@@ -44,6 +44,8 @@ import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, rowHolders,
 import { heldByMethodChange } from "@/lib/methodChange/holder";
 import { cancellationHeld } from "@/lib/cancellation/held";
 import { targetLostAlerts, targetLostStatement } from "@/lib/methodChange/target";
+import { collectionAskInFlight } from "@/lib/collection/predicates";
+import { requestInvalidationStatement } from "@/lib/collection/outcomes";
 import { noteQueued } from "@/lib/server/opsAlertOutbox";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -652,6 +654,8 @@ export async function reissue(
     SELECT s.holder_method_change FROM return_shipments sh JOIN return_submissions s ON s.id = sh.submission_id
      WHERE sh.registration_id = ${input.registrationId} AND sh.cancelled_at IS NULL AND ${heldByMethodChange(sql`s`)}`));
   if (held) return `refused: held — method change ${held.holder_method_change} holds this parcel; resolve it first`;
+  const [asking] = rowsOf(await readQuery(sql`SELECT ${collectionAskInFlight(sql`${input.registrationId}::uuid`)} AS yes`));
+  if (asking?.yes === true) return `refused: held — this parcel's collection ask is being sent (or its send is unknown); resolve it first`;
   if (!opts.write) return `would supersede ${input.registrationId} with a new parcel`;
   const next = randomUUID();
   const decisionId = randomUUID();
@@ -664,6 +668,9 @@ export async function reissue(
                                           WHERE sh.registration_id = ${input.registrationId} AND sh.cancelled_at IS NULL
                                             AND ${heldByMethodChange(sql`s`)}),
                           ${`held — a method change holds this parcel; resolve it first`})`,
+      // cm-plan N1 R3-a: nor is its collection ask in flight (or unknown).
+      sql`SELECT assert_true(NOT ${collectionAskInFlight(sql`${input.registrationId}::uuid`)},
+                          ${`held — this parcel's collection ask is being sent (or its send is unknown); resolve it first`})`,
       sql`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
           VALUES (${decisionId}, ${reg.order_id},
                   ${JSON.stringify({ kind: "reissue", from: input.registrationId, to: next, labelId: input.labelId })}::jsonb,
@@ -688,6 +695,9 @@ export async function reissue(
       input.labelId !== null
         ? sql`UPDATE return_labels SET registration_id = ${next} WHERE id = ${input.labelId} AND order_id = ${reg.order_id}`
         : sql`SELECT 1`,
+      // cm-plan N1 R3-a: the OLD parcel's collection request no longer names
+      // the live parcel — invalidated here (its confirmation evidence kept).
+      requestInvalidationStatement(sql`c.registration_id = ${input.registrationId}::uuid`, "target-replaced"),
       // K4: a method change bound to the OLD parcel no longer has it — failed
       // (`target-replaced`), its unsent emails superseded, ops alerted, here.
       targetLostStatement(sql`mc.registration_id = ${input.registrationId}::uuid`, "target-replaced",
@@ -869,6 +879,9 @@ async function claimRegistrationCancel(job: SystemTarget, reg: any, by: string):
             reason: sql`${`registration-cancel:${commandId}`}::text`,
             requestedBy: by,
           }),
+          // N1 REV 3 R3-a: the parcel's collection request is invalidated in
+          // the claim (only if the claim took every hold: the asserts above).
+          requestInvalidationStatement(sql`c.registration_id = ${reg.id}::uuid`, "cancelled"),
           // N1 REV 3 R3-a (K1): from the claim on, the parcel is being
           // cancelled — a member's method change still bound to it fails
           // (`cancelled`) HERE, with its unsent notices, never at the

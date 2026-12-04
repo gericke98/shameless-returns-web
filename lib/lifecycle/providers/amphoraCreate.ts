@@ -22,6 +22,9 @@ import {
   type AmphoraReturn,
 } from "@/lib/server/amphora";
 import { ServiceNotConfigured } from "@/lib/server/serviceEnv";
+import { planCollectionStatement } from "@/lib/collection/plan";
+import { collectible } from "@/lib/collection/predicates";
+import { opsAlertRowsInsert } from "@/db/opsAlertInsert";
 import { providerConfig } from "./config";
 import { classifyTransportError, describeBody, httpAnswerOf, PROVIDER_TIMEOUT_MS, rowsOf, type ProviderEffect } from "./common";
 
@@ -39,6 +42,8 @@ export type AmphoraReturnEvidence = {
   carrier_number: string | null;
   carrier_url: string | null;
   status: string | null;
+  /** cm-plan N1 R2-1: the return's own explicit order id ("SHP <n>"), when the read-back carries one. */
+  order_id?: string | null;
 };
 
 export const amphoraEvidence = (ret: AmphoraReturn): AmphoraReturnEvidence => ({
@@ -46,6 +51,7 @@ export const amphoraEvidence = (ret: AmphoraReturn): AmphoraReturnEvidence => ({
   carrier_number: ret.carrier_number ?? null,
   carrier_url: ret.carrier_url ?? null,
   status: ret.internal_status ?? null,
+  order_id: ret.order_id ?? null,
 });
 
 /**
@@ -147,10 +153,24 @@ export function amphoraCreateEffect(scope: LifecycleScope, shipmentId: string): 
       // shipment travels in (a lifecycle shipment is its parcel's only member).
       const parcel = sql`r.id = sh.registration_id AND r.order_id = sh.order_id
                          AND sh.id = ${shipmentId} AND sh.submission_id = ${submissionId} AND sh.order_id = ${orderId}`;
+      const orderRef = evidence?.order_id ? String(evidence.order_id) : null;
+      const status = evidence?.status ? String(evidence.status).toUpperCase() : null;
+      const registration = sql`(SELECT sh.registration_id FROM return_shipments sh
+                                  WHERE sh.id = ${shipmentId} AND sh.submission_id = ${submissionId} AND sh.order_id = ${orderId})`;
+      const amphoraLane = sql`EXISTS (SELECT 1 FROM return_shipments sh
+                                       WHERE sh.id = ${shipmentId} AND sh.submission_id = ${submissionId}
+                                         AND sh.order_id = ${orderId} AND sh.method = 'AMPHORA')`;
       return [
+        // cm-plan N1 R2-1: the read-back's explicit order id and status are
+        // recorded with the return id (the status only as the parcel's first
+        // one: the refresh owns it after; fact_version moves so a refresh that
+        // read before this write loses its CAS).
         sql`
           UPDATE parcel_registrations r
-             SET amphora_return_id = ${outcome.externalId}, amphora_external_id = ${submissionId}
+             SET amphora_return_id = ${outcome.externalId}, amphora_external_id = ${submissionId},
+                 amphora_order_id = COALESCE(${orderRef}::text, r.amphora_order_id),
+                 status = COALESCE(r.status, ${status}::text),
+                 fact_version = r.fact_version + CASE WHEN r.status IS NULL AND ${status}::text IS NOT NULL THEN 1 ELSE 0 END
             FROM return_shipments sh
            WHERE ${parcel} AND ${guard}`,
         // Amphora owns the carrier data of an AMPHORA shipment (plan §D); a
@@ -163,6 +183,38 @@ export function amphoraCreateEffect(scope: LifecycleScope, shipmentId: string): 
                        carrier_url = ${evidence.carrier_url}
                   FROM return_shipments sh
                  WHERE ${parcel} AND sh.method = 'AMPHORA' AND ${guard}`,
+            ]
+          : []),
+        // cm-plan N1 R2-1 + R3-c: the AMPHORA lane was approved in the create
+        // (auto_approve): its collection request — the ask and the parcel's one
+        // booked notice — is planned in the same transaction, only while the
+        // parcel is collectible (status exactly APROVED, no movement: a delayed
+        // reconcile or adoption of a parcel already moving plans nothing).
+        // CORREOS and SELF are PENDING here and never plan one.
+        planCollectionStatement({ owner: "normal", registration, orderId }, sql`(${amphoraLane} AND ${guard})`),
+        // No explicit order id in the read-back: no request (never derived
+        // from an order name, the return id or a member shipment) — ops ask by hand.
+        ...(orderRef === null
+          ? [
+              opsAlertRowsInsert(sql`
+                SELECT 'collection-order-unknown:' || sh.registration_id::text,
+                       '[returns] COLLECTION NOT ASKED — Amphora named no order (order ' || sh.order_id || ')',
+                       concat_ws(E'\n',
+                         'Amphora approved an international return collection, but its answer did not',
+                         'name the Amphora order the return belongs to, so the portal cannot ask Amphora',
+                         'for the collection date on the order''s ticket. The customer has not been told one.',
+                         '',
+                         'Order:          ' || sh.order_id,
+                         'Parcel:         ' || sh.registration_id::text || ' (registration)',
+                         'Submission:     ' || sh.submission_id::text,
+                         'Amphora return: ' || ${outcome.externalId ?? "(none)"}::text,
+                         '',
+                         'Ask Amphora for the collection date by hand, on the order''s ticket.')
+                  FROM return_shipments sh
+                 WHERE sh.id = ${shipmentId} AND sh.submission_id = ${submissionId} AND sh.order_id = ${orderId}
+                   AND sh.method = 'AMPHORA' AND ${guard}
+                   AND EXISTS (SELECT 1 FROM parcel_registrations r
+                                WHERE r.id = sh.registration_id AND r.order_id = sh.order_id AND ${collectible(sql`r`)})`),
             ]
           : []),
       ];

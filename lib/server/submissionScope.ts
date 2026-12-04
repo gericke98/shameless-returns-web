@@ -38,6 +38,7 @@ import {
 } from "@/lib/submissionStates";
 import { boundSubmission, type VerifiedOrderId, type VerifiedSubmission } from "./identity";
 import { targetLostAlerts, targetLostStatement } from "@/lib/methodChange/target";
+import { requestInvalidationStatement } from "@/lib/collection/outcomes";
 import { conditionalRefundsStatement } from "@/lib/payments/refundLedger";
 import { noteQueued } from "./opsAlertOutbox";
 
@@ -605,7 +606,7 @@ export async function claimForCancellationWithPayments(
   // payment `conditional` on it — owed only once Amphora confirms the cancel
   // (lib/cancellation/commands.ts). A submission with no parcel is not taken.
   const commandId = randomUUID();
-  const [, , , claimed, lost, why, paid] = await writeDb(sub).transact([
+  const [, , , claimed, , lost, why, paid] = await writeDb(sub).transact([
     sql`
       SELECT id FROM return_submissions
        WHERE id = ${sub.id} AND order_id = ${sub.orderId}
@@ -651,6 +652,15 @@ export async function claimForCancellationWithPayments(
         requestedBy: "customer",
       })})
       SELECT took.id FROM took`,
+    // N1 REV 3 R3-a: the return's parcel's collection request is invalidated
+    // in the claim — only if this claim took the hold.
+    requestInvalidationStatement(
+      sql`c.registration_id = (SELECT sh.registration_id FROM return_shipments sh
+                                 JOIN return_submissions cs ON cs.id = sh.submission_id AND cs.order_id = sh.order_id
+                                WHERE sh.submission_id = ${sub.id} AND sh.order_id = ${sub.orderId}
+                                  AND cs.holder_command = ${commandId}::uuid)`,
+      "cancelled"
+    ),
     // N1 REV 3 R3-a (K1): from the claim on, the return is being cancelled —
     // its method change still bound to the parcel fails (`cancelled`) HERE,
     // with its unsent notices, never at the confirmation (a confirm or a

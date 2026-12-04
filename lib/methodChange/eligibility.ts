@@ -61,6 +61,8 @@ export function refusalQuery(i: EligibilityInput): SQL {
       WHEN EXISTS (SELECT 1 FROM return_shipments o2 WHERE o2.registration_id = r.id AND o2.id <> sh.id) THEN 'shared-parcel'
       WHEN sh.id IS DISTINCT FROM ${i.shipmentId}::uuid OR r.id IS DISTINCT FROM ${i.registrationId}::uuid
         OR r.amphora_return_id IS DISTINCT FROM ${i.amphoraReturnId}::text THEN 'membership-changed'
+      -- cm-plan N1 R2-2: one collection request per parcel, ever (whatever its state).
+      WHEN EXISTS (SELECT 1 FROM collection_requests cr WHERE cr.registration_id = r.id) THEN 'collection-already-requested'
       WHEN EXISTS (SELECT 1 FROM tracking_attempts t WHERE t.shipment_id = sh.id AND ${attemptDispatched(sql`t`)}) THEN 'parcel-moving'
       WHEN ${selfNoticeInFlight(sql`sh`)} THEN 'self-notice-in-flight'
       WHEN ${i.amphoraNotPending}::boolean THEN 'amphora-not-pending'

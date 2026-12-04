@@ -66,7 +66,7 @@ export async function resolveEffect(
 
   const [row] = rowsOf(
     await readQuery(sql`
-      SELECT e.id, e.kind, e.command_key, e.state, e.request, e.last_error, e.shipment_id, e.registration_id, e.method_change_id,
+      SELECT e.id, e.kind, e.command_key, e.state, e.request, e.last_error, e.shipment_id, e.registration_id, e.method_change_id, e.collection_request_id,
              sh.submission_id, COALESCE(sh.order_id, e.order_id) AS order_id,
              s.state AS submission_state,
              e.dispatched_at + ${fence} AS fence_until, e.dispatched_at + ${fence} > now() AS inside_fence
@@ -144,13 +144,16 @@ export async function resolveEffect(
     ? { registrationId: parcel }
     : { submissionId: String(row.submission_id), orderId: String(row.order_id), shipmentId: String(row.shipment_id) };
   const consequence =
-    decision.verb === "rejected" && !parcel
+    decision.verb === "rejected"
       ? await refusalConsequence(row.kind, "operator-rejected", {
-          submissionId: String(row.submission_id),
+          submissionId: parcel ? null : String(row.submission_id),
           orderId: String(row.order_id),
           reason: `rejected by ${decision.by}: ${decision.evidence}`,
-          // Change-method R3-7: rejecting a change's approve or pickup fails the change and releases its hold.
+          // Change-method R3-7: rejecting a change's approve fails the change and releases its hold;
+          // cm-plan N1: rejecting a collection ask fails its request (and its change owner).
           methodChangeId: row.method_change_id ? String(row.method_change_id) : null,
+          collectionRequestId: row.collection_request_id ? String(row.collection_request_id) : null,
+          registrationId: parcel,
           commandKey: String(row.command_key),
         })
       : null;

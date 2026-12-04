@@ -74,9 +74,23 @@ type Alert = { dedupeKey: string; subject: string; body: string };
  */
 export function changeFailure(
   changeId: string,
-  ctx: { submissionId: string; orderId: string; kind: string; commandKey: string; reason: string }
+  ctx: { submissionId: string; orderId: string; kind: string; commandKey: string; reason: string },
+  /** cm-plan N1: also fail the change's collection request and supersede its unsent ask and notice
+   *  (false when the consequence is the request's own — lib/collection/outcomes.ts askFailure). */
+  opts: { request: boolean } = { request: true }
 ): { statement: SQL; follow: SQL[]; alert: Alert } {
   const inSub = sql`EXISTS (SELECT 1 FROM sub)`;
+  const request = opts.request
+    ? [
+        sql`UPDATE collection_requests c SET state = 'failed', failure = 'change-failed', updated_at = now()
+             WHERE c.method_change_id = ${changeId}::uuid AND c.state = 'planned' AND ${inSub}
+            RETURNING c.id`,
+        sql`UPDATE shipment_effects x SET state = 'superseded', outcome_at = now(), last_error = ${`method change ${changeId} failed`}
+             WHERE x.collection_request_id IN (SELECT c.id FROM collection_requests c WHERE c.method_change_id = ${changeId}::uuid)
+               AND x.state = 'undispatched' AND x.id NOT IN (SELECT id FROM changed) AND ${inSub}
+            RETURNING x.id`,
+      ]
+    : [];
   return {
     statement: sql`
       UPDATE method_changes mc SET state = 'failed', failure = 'effect-refused', last_error = ${ctx.reason}, updated_at = now()
@@ -88,6 +102,7 @@ export function changeFailure(
              AND x.id NOT IN (SELECT id FROM changed) AND ${inSub}
           RETURNING x.id`,
       holderReleaseStatement(changeId, inSub, "RETURNING id"),
+      ...request,
     ],
     alert: {
       dedupeKey: `method-change-failed:${changeId}`,

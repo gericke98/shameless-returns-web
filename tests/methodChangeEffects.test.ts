@@ -89,6 +89,11 @@ async function committed() {
 const effect = async (kind: string, key: string) =>
   (await q(`SELECT * FROM shipment_effects WHERE method_change_id = $1 AND kind = $2 AND command_key = $3`, [CHANGE, kind, key]))[0];
 const run = async (kind: string, key: string) => dispatchEffect(job, { effectId: String((await effect(kind, key)).id), orderId: ORDER });
+/** cm-plan N1: the change's collection ask is its request's (the parcel's effect), not the change's. */
+const askEffect = async () =>
+  (await q(`SELECT e.* FROM shipment_effects e JOIN collection_requests c ON c.id = e.collection_request_id
+             WHERE c.method_change_id = $1 AND e.kind = 'amphora_pickup'`, [CHANGE]))[0];
+const runAsk = async () => dispatchEffect(job, { effectId: String((await askEffect()).id), orderId: ORDER });
 const change = async () => (await q(`SELECT * FROM method_changes WHERE id = $1`, [CHANGE]))[0];
 const holderOf = async (sub: string) => (await q(`SELECT holder, holder_method_change FROM return_submissions WHERE id = $1`, [sub]))[0];
 const alerts = async () => (await q(`SELECT dedupe_key FROM ops_alerts ORDER BY dedupe_key`)).map((a) => a.dedupe_key);
@@ -110,7 +115,10 @@ describe("the collection approve `collection:<id>` (C4, R2-8)", () => {
     });
     expect((await change()).state).toBe("approved");
     // Its pickup and arranging email were waiting on it: started now.
-    const waiting = await q(`SELECT id FROM shipment_effects WHERE method_change_id = $1 AND kind IN ('amphora_pickup', 'notify')`, [CHANGE]);
+    const waiting = [
+      ...(await q(`SELECT id FROM shipment_effects WHERE method_change_id = $1 AND kind = 'notify'`, [CHANGE])),
+      await askEffect(),
+    ];
     expect(started.effects.sort()).toEqual(waiting.map((r) => String(r.id)).sort());
   });
 
@@ -123,6 +131,16 @@ describe("the collection approve `collection:<id>` (C4, R2-8)", () => {
     expect(out).toMatchObject({ status: "rejected", state: "rejected" });
     expect((await change()).state).toBe("failed");
     expect(await q(`SELECT kind, state FROM shipment_effects WHERE method_change_id = $1 AND kind <> 'amphora_approve' ORDER BY kind`, [CHANGE])).toEqual([
+      { kind: "notify", state: "superseded" },
+    ]);
+    // cm-plan N1: its collection request fails with it; its ask and notice are never sent.
+    expect(await q(`SELECT c.state, c.failure FROM collection_requests c WHERE c.method_change_id = $1`, [CHANGE])).toEqual([
+      { state: "failed", failure: "change-failed" },
+    ]);
+    expect(
+      await q(`SELECT e.kind, e.state FROM shipment_effects e JOIN collection_requests c ON c.id = e.collection_request_id
+                WHERE c.method_change_id = $1 ORDER BY e.kind`, [CHANGE])
+    ).toEqual([
       { kind: "amphora_pickup", state: "superseded" },
       { kind: "notify", state: "superseded" },
     ]);
@@ -182,18 +200,19 @@ describe("the pickup ticket `pickup:<id>` (C4, R3-5)", () => {
 
   it("waits while the approve is not confirmed; nothing is read or written", async () => {
     await committed();
-    const out: any = await run("amphora_pickup", `pickup:${CHANGE}`);
+    const out: any = await runAsk();
     expect(out.status).toBe("waiting");
     expect(amphora.tickets).not.toHaveBeenCalled();
   });
 
-  it("no open ticket: creates one on the FROZEN ORDER id (a RET return's SHP order), keeps the id Amphora lists; ticket_sent, hold released", async () => {
+  it("no open ticket: creates one on the FROZEN ORDER id (a RET return's SHP order), keeps the id the create answer names once read back on that order; ticket_sent, hold released", async () => {
     const { submissionId } = await approvedChange();
     amphora.tickets
       .mockResolvedValueOnce([{ gap: "order SHP 1 API", scope: "order", entity_id: "SHP 1", is_closed: false }])
       .mockResolvedValueOnce([{ gap: TICKET, scope: "order", entity_id: AMPHORA_ORDER(ORDER), is_closed: false }]);
-    amphora.create.mockResolvedValue({ ticket_id: `order ${AMPHORA_ORDER(ORDER)}`, order_id: AMPHORA_ORDER(ORDER) });
-    const out: any = await run("amphora_pickup", `pickup:${CHANGE}`);
+    // cm-plan N1 R2-1: the documented create answer names the ticket; it is verified by reading it back on the order.
+    amphora.create.mockResolvedValue({ ticket_id: TICKET, order_id: AMPHORA_ORDER(ORDER) });
+    const out: any = await runAsk();
     expect(out).toMatchObject({ status: "confirmed", externalId: TICKET });
     expect(amphora.tickets.mock.calls.every((c) => c[0] === AMPHORA_ORDER(ORDER))).toBe(true);
     expect(amphora.create.mock.calls[0][0]).toMatchObject({ orderId: AMPHORA_ORDER(ORDER), subcategory: "order chn_ret" });
@@ -208,7 +227,7 @@ describe("the pickup ticket `pickup:<id>` (C4, R3-5)", () => {
     await approvedChange();
     amphora.tickets.mockResolvedValue([{ gap: TICKET, scope: "order", entity_id: AMPHORA_ORDER(ORDER), is_closed: false }]);
     amphora.say.mockResolvedValue(undefined);
-    const out: any = await run("amphora_pickup", `pickup:${CHANGE}`);
+    const out: any = await runAsk();
     expect(out).toMatchObject({ status: "confirmed", externalId: TICKET });
     expect(amphora.say.mock.calls[0][0]).toBe(TICKET);
     expect(amphora.create).not.toHaveBeenCalled();
@@ -218,8 +237,8 @@ describe("the pickup ticket `pickup:<id>` (C4, R3-5)", () => {
   it("a failed read before any write is not-sent: the claim is released for a retry", async () => {
     await approvedChange();
     amphora.tickets.mockRejectedValue(Object.assign(new Error("reset"), { code: "ECONNRESET" }));
-    await expect(run("amphora_pickup", `pickup:${CHANGE}`)).rejects.toThrow(/not sent/);
-    expect((await effect("amphora_pickup", `pickup:${CHANGE}`)).state).toBe("undispatched");
+    await expect(runAsk()).rejects.toThrow(/not sent/);
+    expect((await askEffect()).state).toBe("undispatched");
     expect(amphora.create).not.toHaveBeenCalled();
   });
 
@@ -227,7 +246,7 @@ describe("the pickup ticket `pickup:<id>` (C4, R3-5)", () => {
     const { submissionId } = await approvedChange();
     amphora.tickets.mockResolvedValue([]);
     amphora.create.mockRejectedValue(Object.assign(new Error("422"), { isAxiosError: true, response: { status: 422, data: "order not found" } }));
-    const out: any = await run("amphora_pickup", `pickup:${CHANGE}`);
+    const out: any = await runAsk();
     expect(out).toMatchObject({ status: "rejected", state: "rejected" });
     expect((await change()).state).toBe("failed");
     expect(await holderOf(submissionId)).toEqual({ holder: null, holder_method_change: null });
@@ -238,10 +257,10 @@ describe("the pickup ticket `pickup:<id>` (C4, R3-5)", () => {
     const { submissionId } = await approvedChange();
     amphora.tickets.mockResolvedValue([]);
     amphora.create.mockRejectedValue(Object.assign(new Error("timeout"), { code: "ECONNABORTED" }));
-    expect(((await run("amphora_pickup", `pickup:${CHANGE}`)) as any).status).toBe("unknown");
+    expect(((await runAsk()) as any).status).toBe("unknown");
     expect(await holderOf(submissionId)).toEqual({ holder: "method_change", holder_method_change: CHANGE });
     const { resolveEffect } = await import("@/lib/lifecycle/resolveEffect");
-    const id = String((await effect("amphora_pickup", `pickup:${CHANGE}`)).id);
+    const id = String((await askEffect()).id);
     const out = await resolveEffect(systemTarget("ops"), id, { verb: "rejected", by: "santi", evidence: "no ticket in Amphora" } as any, { write: true });
     expect(out).toMatchObject({ ok: true, written: true });
     expect((await change()).state).toBe("failed");

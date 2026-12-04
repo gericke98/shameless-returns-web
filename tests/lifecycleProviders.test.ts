@@ -756,7 +756,7 @@ describe("amphora_create", () => {
       return amphoraCreateEffect(scope, SHIP).dispatch({ method: "AMPHORA", orderName: "#100", body: {} as any }, "e");
     };
     expect(await dispatch({ id: "RET 1", internal_status: "APROVED", carrier: "UPS", carrier_number: "1Z", carrier_url: "u" })).toEqual({
-      kind: "confirmed", externalId: "RET 1", evidence: { carrier: "UPS", carrier_number: "1Z", carrier_url: "u", status: "APROVED" },
+      kind: "confirmed", externalId: "RET 1", evidence: { carrier: "UPS", carrier_number: "1Z", carrier_url: "u", status: "APROVED", order_id: null },
     });
     expect(await dispatch(axiosError(422, { message: "Invalid properties: {'x'}" }))).toMatchObject({ kind: "rejected" });
     expect(await dispatch(axiosError(429, {}))).toMatchObject({ kind: "not-sent" });
@@ -841,6 +841,103 @@ describe("amphora_create", () => {
     await env.transact(amphoraCreateEffect(scope, SHIP).onConfirmed!({ externalId: "RET 2", evidence }, sql`true`, AMPHORA_REQ));
     expect((await q(`SELECT r.amphora_return_id, r.locator, r.carrier FROM parcel_registrations r JOIN return_shipments sh ON sh.registration_id = r.id WHERE sh.id = $1`, [SHIP]))[0])
       .toEqual({ amphora_return_id: "RET 2", locator: null, carrier: null });
+  });
+});
+
+// ── cm-plan N1 R2-1 + R3-c: the AMPHORA create plans the parcel's collection request ──
+
+describe("amphora_create plans the parcel's collection request (N1 R2-1, R3-c)", () => {
+  const registrationOf = async () =>
+    String((await q(`SELECT registration_id FROM return_shipments WHERE id = $1`, [SHIP]))[0].registration_id);
+  const requests = () =>
+    q(`SELECT owner, state, method_change_id, amphora_return_id, amphora_order_id, members::text[] AS members, requested_date FROM collection_requests`);
+  const requestEffects = () =>
+    q(`SELECT e.kind, e.command_key = 'collection-ask:' || c.id::text AS ask_key, e.command_key, e.state, e.registration_id IS NOT NULL AS parcel_owned
+         FROM shipment_effects e JOIN collection_requests c ON c.id = e.collection_request_id ORDER BY e.kind`);
+  const create = (answer: Record<string, unknown>) => {
+    amphora.post.mockResolvedValueOnce({ id: "RET 1", external_id: SUB, ...answer });
+    return run("amphora_create", "", amphoraCreateEffect(scope, SHIP));
+  };
+
+  it("an APROVED read-back with its order id records both and plans ONE normal request: its ask and the parcel's one notice", async () => {
+    await seed("AMPHORA");
+    await frozen();
+    expect(await create({ internal_status: "APROVED", order_id: "SHP 100" })).toMatchObject({ status: "confirmed" });
+    const reg = await registrationOf();
+    expect(await q(`SELECT amphora_return_id, amphora_order_id, status FROM parcel_registrations WHERE id = $1`, [reg])).toEqual([
+      { amphora_return_id: "RET 1", amphora_order_id: "SHP 100", status: "APROVED" },
+    ]);
+    expect(await requests()).toEqual([
+      { owner: "normal", state: "planned", method_change_id: null, amphora_return_id: "RET 1", amphora_order_id: "SHP 100", members: [SHIP], requested_date: null },
+    ]);
+    expect(await requestEffects()).toEqual([
+      { kind: "amphora_pickup", ask_key: true, command_key: expect.stringMatching(/^collection-ask:/), state: "undispatched", parcel_owned: true },
+      { kind: "notify", ask_key: false, command_key: "milestone:collection", state: "undispatched", parcel_owned: true },
+    ]);
+    expect(await q(`SELECT dedupe_key FROM ops_alerts`)).toEqual([]);
+  });
+
+  it("a PENDING read-back plans nothing (not collectible)", async () => {
+    await seed("AMPHORA");
+    await frozen();
+    await create({ internal_status: "PENDING", order_id: "SHP 100" });
+    expect(await requests()).toEqual([]);
+  });
+
+  it("no explicit order id in the read-back: no request, one `collection-order-unknown` alert — never derived", async () => {
+    await seed("AMPHORA");
+    await frozen();
+    await create({ internal_status: "APROVED" });
+    const reg = await registrationOf();
+    expect(await requests()).toEqual([]);
+    expect(await q(`SELECT amphora_order_id FROM parcel_registrations WHERE id = $1`, [reg])).toEqual([{ amphora_order_id: null }]);
+    expect((await q(`SELECT dedupe_key FROM ops_alerts`)).map((r: any) => r.dedupe_key)).toEqual([`collection-order-unknown:${reg}`]);
+  });
+
+  it("R3-c: a delayed create recovery after movement (in-transit milestone) or receipt plans no ask", async () => {
+    await seed("AMPHORA");
+    await frozen();
+    const reg = await registrationOf();
+    await q(`INSERT INTO shipment_effects (registration_id, order_id, kind, command_key) VALUES ($1, '100', 'notify', 'milestone:in_transit')`, [reg]);
+    await create({ internal_status: "APROVED", order_id: "SHP 100" });
+    expect(await requests()).toEqual([]);
+    expect(await q(`SELECT dedupe_key FROM ops_alerts`)).toEqual([]);
+
+    await env.reset();
+    await seed("AMPHORA");
+    await frozen();
+    await q(`UPDATE parcel_registrations SET received_observed_at = now(), received_items = '[]'::jsonb WHERE id = $1`, [await registrationOf()]);
+    await create({ internal_status: "APROVED", order_id: "SHP 100" });
+    expect(await requests()).toEqual([]);
+  });
+
+  it("an already-recorded later status wins over the read-back: a parcel Amphora already reported TRAVELLING plans no ask", async () => {
+    await seed("AMPHORA");
+    await frozen();
+    await q(`UPDATE parcel_registrations SET status = 'TRAVELLING' WHERE id = $1`, [await registrationOf()]);
+    await create({ internal_status: "APROVED", order_id: "SHP 100" });
+    expect(await requests()).toEqual([]);
+  });
+
+  it("CORREOS and SELF creates never plan a request, whatever Amphora answers", async () => {
+    for (const method of ["CORREOS", "SELF"]) {
+      await env.reset();
+      await seed(method);
+      await frozen();
+      await create({ internal_status: "APROVED", order_id: "SHP 100" });
+      expect(await requests()).toEqual([]);
+      expect(await q(`SELECT dedupe_key FROM ops_alerts`)).toEqual([]);
+    }
+  });
+
+  it("a replayed confirmation (the same statements again) plans nothing twice", async () => {
+    await seed("AMPHORA");
+    await frozen();
+    await create({ internal_status: "APROVED", order_id: "SHP 100" });
+    const outcome = { externalId: "RET 1", evidence: { status: "APROVED", order_id: "SHP 100", carrier: null, carrier_number: null, carrier_url: null } };
+    await env.transact(amphoraCreateEffect(scope, SHIP).onConfirmed!(outcome as any, sql`true`, {} as any));
+    expect(await requests()).toHaveLength(1);
+    expect(await requestEffects()).toHaveLength(2);
   });
 });
 

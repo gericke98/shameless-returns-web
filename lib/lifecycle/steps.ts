@@ -29,7 +29,7 @@ import { correosLabelEffect } from "./providers/correosLabel";
 import { notifyEffect, type NotifyTemplate } from "./providers/notify";
 import { parcelNotifyEffect } from "./providers/parcelNotify";
 import { shopifyReturnEffect } from "./providers/shopifyReturn";
-import { wakeWaitingApprovals } from "./dispatch";
+import { wakeCollectionAsks, wakeWaitingApprovals } from "./dispatch";
 
 /** What the run is started with. Serializable: Workflow stores it. */
 export type LifecycleInput = { submissionId: string; orderId: string; generation: number };
@@ -71,7 +71,8 @@ function providerFor(scope: LifecycleScope, shipmentId: string, effect: PlannedE
     case "amphora_approve":
       return amphoraApproveEffect(scope, shipmentId, effect.commandKey);
     case "amphora_pickup":
-      return amphoraPickupEffect(scope, shipmentId, effect.commandKey);
+      // cm-plan N1: an ask is its parcel's effect (a registration ref), never a shipment's.
+      throw new Error(`amphora_pickup ${effect.commandKey} is a parcel's collection ask, not a shipment effect`);
     case "notify":
       // The reminder is claim-guarded (§1d) wherever it runs: the SELF run or
       // the unplanned-effect executor (F4-2 §1).
@@ -93,7 +94,10 @@ export async function runPlanned(
   // Q3 wakers: the confirmation stored the parcel's Amphora record; approvals
   // waiting on it are started now (lib/lifecycle/dispatch.ts). A crash here is
   // covered by recovery's unplanned phase.
-  if (effect.kind === "amphora_create" && result.status === "confirmed") await wakeWaitingApprovals(job, shipmentId);
+  if (effect.kind === "amphora_create" && result.status === "confirmed") {
+    await wakeWaitingApprovals(job, shipmentId);
+    await wakeCollectionAsks(job, shipmentId);
+  }
   return result;
 }
 
@@ -103,8 +107,12 @@ export async function runPlanned(
  */
 export function specOf(scope: EffectScope, ref: EffectRef): EffectSpec<unknown> {
   if (isRegistrationRef(ref)) {
-    if (scope.submissionId !== null) throw new Error(`parcel email ${ref.commandKey} given a submission scope`);
-    const provider = parcelNotifyEffect(scope, ref.registrationId, ref.commandKey) as Omit<EffectSpec<unknown>, "ref" | "scope">;
+    if (scope.submissionId !== null) throw new Error(`parcel effect ${ref.commandKey} given a submission scope`);
+    const provider = (
+      ref.kind === "amphora_pickup"
+        ? amphoraPickupEffect(scope, ref.registrationId, ref.commandKey)
+        : parcelNotifyEffect(scope, ref.registrationId, ref.commandKey)
+    ) as Omit<EffectSpec<unknown>, "ref" | "scope">;
     return { ...provider, ref, scope };
   }
   if (scope.submissionId === null) throw new Error(`shipment effect ${ref.kind} given no submission`);
@@ -124,7 +132,10 @@ export async function applyResolutions(job: VerifiedOrderId, input: LifecycleInp
   for (const ref of await resolutionsToApply(scope, shipmentId)) {
     if (await applyResolution(specOf(scope, ref))) {
       applied += 1;
-      if (ref.kind === "amphora_create") await wakeWaitingApprovals(job, shipmentId);
+      if (ref.kind === "amphora_create") {
+        await wakeWaitingApprovals(job, shipmentId);
+        await wakeCollectionAsks(job, shipmentId);
+      }
     }
   }
   return applied;

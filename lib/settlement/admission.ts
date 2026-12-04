@@ -40,6 +40,9 @@ import { planAdmission, type PayingOrder, type ReturnFacts } from "./plan";
 import type { WriteCapability } from "@/lib/server/identity";
 import { BudgetExhausted, type Budget } from "@/lib/budget";
 import { isSettlementEligible } from "@/lib/submissionStates";
+import { sql } from "drizzle-orm";
+import { readQuery } from "@/db/drizzle";
+import { collectionAskInFlight } from "@/lib/collection/predicates";
 
 export type AdmitOutcome =
   | { ok: true; admitted: number[] }
@@ -100,6 +103,17 @@ export async function admit(
 /** Change-method R3-7: the submission is held by a method change (`holder = 'method_change'`). */
 export const METHOD_CHANGE_HELD = "method-change";
 
+/** cm-plan N1 R2-3: the submission's parcel's collection ask is being sent (or its send is unknown). */
+export const COLLECTION_ASK_HELD = "collection-ask";
+
+async function collectionAskHolds(submissionId: string): Promise<boolean> {
+  const result: any = await readQuery(sql`
+    SELECT 1 FROM return_shipments sh
+     WHERE sh.submission_id = ${submissionId} AND sh.registration_id IS NOT NULL
+       AND ${collectionAskInFlight(sql`sh.registration_id`)}`);
+  return (result?.rows ?? result ?? []).length > 0;
+}
+
 /** The admission hold of a spent budget: nothing was written. */
 export const BUDGET_EXHAUSTED = "budget-exhausted";
 
@@ -119,6 +133,8 @@ async function admitWithin(
     if (submission.holder === "cancellation") return { ok: false, held: "cancelling" };
     // Change-method R3-7: a method change's sends are in flight — no money moves until they are final.
     if (submission.holder === "method_change") return { ok: false, held: METHOD_CHANGE_HELD };
+    // cm-plan N1 R2-3: nor while its parcel's collection ask is in flight (the parcel-level holder).
+    if (await collectionAskHolds(submissionId)) return { ok: false, held: COLLECTION_ASK_HELD };
     // FX §#7 / A2: a hold blocks everything of the submission; one settled by
     // hand blocks it forever.
     const hold = await holdOf(submissionId);

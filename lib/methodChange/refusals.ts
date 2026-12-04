@@ -29,6 +29,8 @@ export const METHOD_CHANGE_REFUSALS = [
   "shared-parcel",
   /** The parcel, or the Amphora return it holds, changed since the request was read. */
   "membership-changed",
+  /** cm-plan N1 R2-2: the parcel already has its one collection request (asked, confirmed, failed or invalidated): never a second ask. */
+  "collection-already-requested",
   /** The customer already gave a tracking number: the parcel may be moving. */
   "parcel-moving",
   /** R2-9: a self-ship instructions or reminder email is being sent right now. */

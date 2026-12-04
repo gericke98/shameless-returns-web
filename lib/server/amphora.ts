@@ -1,8 +1,10 @@
 import "server-only";
 import axios from "axios";
+import { z } from "zod";
 // Base, tenant, key and shop: refuses with `ServiceNotConfigured` when this
 // environment holds no Amphora keys.
-import { amphoraEnv } from "./serviceEnv";
+import { amphoraEnv, type AmphoraEnv } from "./serviceEnv";
+import { describeError } from "@/lib/describeError";
 
 /**
  * Amphora Logistics Company API client (international returns/exchanges).
@@ -24,7 +26,16 @@ async function amphoraRequest<T = any>(
   opts: { query?: Record<string, string>; body?: unknown } = {},
 ): Promise<T> {
   const cfg = amphoraEnv();
-  const url = `${cfg.base}/${encodeURIComponent(cfg.tenant)}${path}`;
+  return amphoraCall<T>(cfg, method, `${cfg.base}/${encodeURIComponent(cfg.tenant)}${path}`, opts);
+}
+
+/** One request to an absolute Company API URL (a path above, or a `next_url`). */
+async function amphoraCall<T = any>(
+  cfg: AmphoraEnv,
+  method: "GET" | "POST" | "PATCH",
+  url: string,
+  opts: { query?: Record<string, string>; body?: unknown } = {},
+): Promise<T> {
   const res = await axios.request<T>({
     method,
     url,
@@ -38,6 +49,132 @@ async function amphoraRequest<T = any>(
     // Let callers decide on non-2xx via thrown error (axios throws by default).
   });
   return res.data;
+}
+
+/**
+ * Where the next page of a listing is, or null at the end.
+ *
+ * Company API pagination (company-api.yaml, tag "Pagination"): a listing
+ * returns `next_url` while results remain and `null` at the end; the client
+ * requests the URL it was given. The spec's example is a path under the API
+ * base (`/{company_id}/orders?created_after=…`); live responses are followed as
+ * absolute URLs (shameless-agent/tools/amph_scan.py). Both are accepted, and
+ * nothing else: an absolute URL on another origin would carry our API key
+ * there, and any other shape is refused rather than guessed at.
+ *
+ * (Verbatim from F4, feat/change-method lib/server/amphora.ts.)
+ */
+export function nextAmphoraPage(base: string, next: unknown): string | null {
+  if (next === null || next === undefined || next === "") return null;
+  if (typeof next !== "string") throw new Error(`Amphora next_url is not a string: ${JSON.stringify(next)}`);
+  const origin = new URL(base).origin;
+  let url: URL;
+  if (/^https?:\/\//i.test(next)) url = new URL(next);
+  else if (next.startsWith("/")) url = new URL(`${base.replace(/\/+$/, "")}${next}`);
+  else throw new Error(`Amphora next_url has an unknown shape: ${next}`);
+  if (url.origin !== origin) throw new Error(`Amphora next_url ${next} leaves ${origin}`);
+  return url.toString();
+}
+
+// ── The authoritative listing (cancel-stray plan REV 3) ──────────────────────
+
+/**
+ * One record of `GET /returns`, as far as absence needs it. Every field is
+ * REQUIRED to be there in this type (company-api.yaml `Return`; live records
+ * all carry `order_id`, memory "Amphora RET ids + SHP shadows"): a record
+ * that lacks one cannot be bound to an order or ruled out, so its page is
+ * unreadable rather than partly read. Other fields pass through unchecked.
+ */
+const ListedReturn = z.object({
+  id: z.string().min(1),
+  /** Amphora's order reference, "SHP <shopify order id>" for a Shopify order. */
+  order_id: z.string().min(1),
+  /** Ours: the Shopify order id, set by every return this app creates. Null on Amphora's own. */
+  external_id: z.string().nullable(),
+  internal_status: z.string(),
+});
+export type ListedAmphoraReturn = z.infer<typeof ListedReturn>;
+
+const ReturnsPage = z.object({
+  return_orders: z.array(ListedReturn),
+  next_url: z.unknown().optional(),
+});
+
+export type AmphoraReturnsListing =
+  | { ok: true; records: ListedAmphoraReturn[]; pages: number; createdAfter: string }
+  | { ok: false; reason: string };
+
+/** `created_after` in the spec's format (YYYY-MM-DDTHH:mm:ss), UTC. */
+const amphoraStamp = (at: Date) => at.toISOString().slice(0, 19);
+
+/**
+ * EVERY return Amphora lists as created at or after `since`, every page, each
+ * record validated. The only answer that can prove a return is absent: the
+ * caller looks for records bound to an order (`amphoraReturnsBoundTo`) in a
+ * complete read.
+ *
+ * Not `getAmphoraReturnsByOrderName`: an order NAME is not an id, the
+ * `order_names` filter lags behind writes (#313313: it showed a stale PENDING
+ * after an approve that `?ids=` already showed), and that helper turns a body
+ * it does not recognise into []. The Company API has no filter by `order_id`
+ * or `external_id`, so the read is the whole listing from a lower bound the
+ * caller derives from data (the order's creation time).
+ *
+ * Never throws and never guesses: an HTTP error, missing keys, a body or a
+ * record of an unknown shape, or pagination that cannot be completed (a
+ * cursor that repeats, leaves Amphora's origin, or has an unknown shape) is
+ * `ok: false` with the reason.
+ */
+export async function readAmphoraReturnsSince(since: Date): Promise<AmphoraReturnsListing> {
+  const createdAfter = amphoraStamp(since);
+  let cfg: AmphoraEnv;
+  try {
+    cfg = amphoraEnv();
+  } catch (error) {
+    return { ok: false, reason: describeError(error) };
+  }
+  const records: ListedAmphoraReturn[] = [];
+  const seen = new Set<string>();
+  let pages = 0;
+  let url: string | null = `${cfg.base}/${encodeURIComponent(cfg.tenant)}/returns`;
+  let query: Record<string, string> | undefined = { created_after: createdAfter };
+  while (url) {
+    pages += 1;
+    let body: unknown;
+    try {
+      body = await amphoraCall<unknown>(cfg, "GET", url, query ? { query } : {});
+    } catch (error) {
+      return { ok: false, reason: `GET /returns page ${pages}: ${describeError(error)}` };
+    }
+    const page = ReturnsPage.safeParse(body);
+    if (!page.success) {
+      return { ok: false, reason: `GET /returns page ${pages}: unknown shape (${page.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; ")})` };
+    }
+    records.push(...page.data.return_orders);
+    let next: string | null;
+    try {
+      next = nextAmphoraPage(cfg.base, page.data.next_url);
+    } catch (error) {
+      return { ok: false, reason: `GET /returns page ${pages}: ${describeError(error)}` };
+    }
+    // A cursor that repeats would loop forever: a provider fault, said out loud.
+    if (next && seen.has(next)) return { ok: false, reason: `GET /returns page ${pages}: Amphora next_url repeated: ${next}` };
+    if (next) seen.add(next);
+    url = next;
+    query = undefined;
+  }
+  return { ok: true, records, pages, createdAfter };
+}
+
+/**
+ * The records of a complete listing that are bound to one Shopify order, by
+ * stable ids only: Amphora's `order_id` ("SHP <id>"), our own `external_id`
+ * (the order id, written by every return this app creates), or a record
+ * whose own id is "SHP <id>". Never the name.
+ */
+export function amphoraReturnsBoundTo(records: readonly ListedAmphoraReturn[], shopifyOrderId: string): ListedAmphoraReturn[] {
+  const shp = amphoraOrderIdFromShopifyId(shopifyOrderId);
+  return records.filter((r) => r.order_id === shp || r.external_id === shopifyOrderId || r.id === shp);
 }
 
 // ── Types (subset of the fields we use) ──────────────────────────────────────

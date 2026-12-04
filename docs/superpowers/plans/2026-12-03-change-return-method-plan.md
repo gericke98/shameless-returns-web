@@ -432,3 +432,15 @@ only), `state` ∈ planned | asked | confirmed | failed | invalidated, `ticket_i
   movement/receipt plans no ask.
 Build order: finish K4 → K1 → K3 (change-owned part), then N1 (REV 2 + REV 3) as one build; then ONE Codex code
 review of the whole branch.
+
+## K record, part 2 (e4d505b K4, 9ac362d K1, 19c581f K3 change-owned) — 236 files / 2482 green ×2, build 0
+Accepted divergences: K4 refusal named `target-not-current`; K1 recovery refuses a never-sent customer-cancel after
+the fence, leaves an operator's never-sent amphora_cancel to re-run; one open command per registration across both
+kinds; a second finishCancellation throws; R3-a applied (change failed `cancelled` in BOTH claim statements, reciprocal
+holders incl. unknown sends). Migration 0026_cancel_commands_and_collection.sql refuses to run over any unfinished
+registration command (finish/resolve them on the old code first). K3 one predicate lib/parcels/collectionFact.ts
+(booking recorded OR CORREOS-only), read by refresh, the Correos producer and the claim guard; only writer today =
+confirmMethodChange.
+**Branch state at 19c581f: normal AMPHORA lane sends NO "collection scheduled" email** (no writer yet) — intended
+interim, closed by N1 (REV 2 + REV 3). NOT shippable until N1 is built. Also open until N1 R3-b: a change-owned
+parcel can get both the booked email and milestone:collection.

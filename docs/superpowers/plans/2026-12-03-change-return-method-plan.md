@@ -477,3 +477,11 @@ Next: ONE Codex code review of 283822e..e22ccaf (K1–K8 + N1) → then gateway 
 - **Deploy premise (Codex):** 0025–0027 were edited in place → cutover checklist step: verify with information_schema
   that `method_changes`, `collection_requests` and `registration_commands.payments` do NOT exist on ShamelessReturns
   (and no preview branch applied them) before applying 0025 → 0026 → 0027.
+
+## Q record (6636256 Q1, 6075918 Q2, 1fc70b6 Q3, 136dd93 Q4) — 242 files / 2575 green ×2, build 0
+Accepted divergences: Q1 429 / never-sent / unconfigured → rejected (nothing happened at Amphora); Q2 reissue also
+refuses open/manual settlement holds (one shared predicate); Q3 `checkout_attempt` uuid fences outcomes, past the key
+window an ambiguous attempt goes to `unknown` without calling Stripe; Q4 census carries `fact_version`, `unread`
+disposition, every refresh records the read-back order id. 0025 edited in place (checkout_attempt columns + CHECK).
+Codex code review for this round is spent; findings closed by failing-first tests. Branch is feature-complete for
+the cutover pending Santi's copy approval, gateway hand-off and the cutover gates.

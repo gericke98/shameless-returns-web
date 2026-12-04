@@ -25,6 +25,7 @@ const ENUMS = [
   { block: "error", file: "lib/server/gateway.ts", type: "GatewayError", list: "GATEWAY_ERRORS" },
   { block: "settlement", file: "lib/methodChange/terms.ts", type: "ChangeSettlement", list: "CHANGE_SETTLEMENTS" },
   { block: "command-state", file: "lib/methodChange/states.ts", type: "MethodChangeState", list: "METHOD_CHANGE_STATES" },
+  { block: "failure", file: "lib/methodChange/states.ts", type: "ChangeFailure", list: "CHANGE_FAILURES" },
   { block: "effect", file: "lib/methodChange/command.ts", type: "ChangeEffect", list: "CHANGE_EFFECTS" },
   { block: "effect-state", file: "lib/lifecycle/effects.ts", type: "EffectState", list: "EFFECT_STATES" },
   { block: "effect-resolution", file: "lib/methodChange/command.ts", type: "EffectResolution", list: "EFFECT_RESOLUTIONS" },

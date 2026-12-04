@@ -79,7 +79,7 @@ export function changeFailure(
   const inSub = sql`EXISTS (SELECT 1 FROM sub)`;
   return {
     statement: sql`
-      UPDATE method_changes mc SET state = 'failed', last_error = ${ctx.reason}, updated_at = now()
+      UPDATE method_changes mc SET state = 'failed', failure = 'effect-refused', last_error = ${ctx.reason}, updated_at = now()
        WHERE mc.id = ${changeId}::uuid AND mc.state IN ('committed', 'approved') AND EXISTS (SELECT 1 FROM changed)
       RETURNING mc.id`,
     follow: [

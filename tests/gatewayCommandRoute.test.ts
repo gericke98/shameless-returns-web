@@ -83,6 +83,7 @@ describe("GET /api/returns/commands/{id}", () => {
         state: "committed",
         terminal: false,
         refusal: null,
+        failure: null,
         error: null,
         settlement: "deduct",
         amountCents: 0,
@@ -133,9 +134,9 @@ describe("GET /api/returns/commands/{id}", () => {
     const { submissionId } = await changeableSelf(q, ORDER);
     await decide(submissionId);
     await settle("rejected", `collection:${KEY}`);
-    await q(`UPDATE method_changes SET state = 'failed', last_error = 'Amphora 422: Ana Ruiz Garcia, Calle Mayor 12' WHERE id = $1`, [KEY]);
+    await q(`UPDATE method_changes SET state = 'failed', failure = 'effect-refused', last_error = 'Amphora 422: Ana Ruiz Garcia, Calle Mayor 12' WHERE id = $1`, [KEY]);
     const out = await get(KEY);
-    expect(out.body).toMatchObject({ state: "failed", terminal: true, error: { failedEffects: ["approve"] }, effects: { approve: { state: "rejected", resolution: null } } });
+    expect(out.body).toMatchObject({ state: "failed", failure: "effect-refused", terminal: true, error: { failedEffects: ["approve"] }, effects: { approve: { state: "rejected", resolution: null } } });
     expect(JSON.stringify(out.body)).not.toContain("Amphora 422");
   });
 
@@ -150,7 +151,7 @@ describe("GET /api/returns/commands/{id}", () => {
         WHERE method_change_id = $1 AND command_key = $2`,
       [KEY, `pickup:${KEY}`]
     );
-    await q(`UPDATE method_changes SET state = 'failed' WHERE id = $1`, [KEY]);
+    await q(`UPDATE method_changes SET state = 'failed', failure = 'effect-refused' WHERE id = $1`, [KEY]);
     expect((await get(KEY)).body).toMatchObject({ error: { failedEffects: ["ticket"] }, effects: { approve: { state: "confirmed" }, ticket: { state: "resolved", resolution: "rejected" } } });
   });
 

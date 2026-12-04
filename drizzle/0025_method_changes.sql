@@ -10,7 +10,9 @@
 --     awaiting_payment ─paid─▶ committed ─approve─▶ approved ─ticket─▶ ticket_sent
 --        │        │                                                     │ confirm
 --        │        └─paid, ineligible─▶ refused_after_payment             ▼
---        └─expired─▶ expired                     confirmed ─booked email─▶ done
+--        ├─expired─▶ expired                     confirmed ─booked email─▶ done
+--        ├─pay link definitively not created─▶ failed (pay-link-not-created)
+--        └─creation unknown past the key's 24 h─▶ unknown ─operator─▶ awaiting_payment | failed
 --     (any refusal at request: refused; approve or ticket refused: failed)
 --   method_change_confirmations  every `method-change confirm` attempt, its own
 --                                idempotent row (R3-8 item 6).
@@ -66,6 +68,20 @@ CREATE TABLE IF NOT EXISTS "method_changes" (
   "session_expires_at" timestamp with time zone,
   "payment_id" uuid,
   "payment_applied_at" timestamp with time zone,
+  -- K7 (Codex 283822e): the Checkout creation, as data. `checkout_intent` is
+  -- the COMPLETE create request (its expires_at computed at the first attempt,
+  -- now + 24 h), persisted before Stripe is called and sent unchanged on every
+  -- retry under the idempotency key `method-change:<id>`; `checkout_requested_at`
+  -- is that first use of the key (Stripe keeps a key's result 24 h);
+  -- `checkout_ambiguous_at` the first attempt that may have created a session.
+  "checkout_intent" jsonb,
+  "checkout_requested_at" timestamp with time zone,
+  "checkout_ambiguous_at" timestamp with time zone,
+  "checkout_last_error" text,
+  -- Why a change failed (closed, lib/methodChange/states.ts CHANGE_FAILURES).
+  "failure" text,
+  -- An operator's resolution of an `unknown` pay link (resolve-method-change).
+  "resolution" jsonb,
   -- R3-3: the refresh records carrier assignment only; a date is confirmed
   -- only by `method-change confirm`, from Amphora's ticket reply.
   "carrier_assigned_at" timestamp with time zone,
@@ -89,8 +105,23 @@ CREATE TABLE IF NOT EXISTS "method_changes" (
     FOREIGN KEY ("payment_id", "order_id") REFERENCES "order_payments" ("id", "order_id"),
   CONSTRAINT "method_changes_session_uq" UNIQUE ("stripe_session_id"),
   CONSTRAINT "method_changes_state_check"
-    CHECK ("state" IN ('awaiting_payment', 'committed', 'approved', 'ticket_sent', 'confirmed', 'done',
+    CHECK ("state" IN ('awaiting_payment', 'unknown', 'committed', 'approved', 'ticket_sent', 'confirmed', 'done',
                        'refused', 'refused_after_payment', 'expired', 'failed')),
+  -- K7: a failed change says why, from a closed set; nothing else carries one.
+  CONSTRAINT "method_changes_failure_check"
+    CHECK (("state" = 'failed') = ("failure" IS NOT NULL)
+           AND ("failure" IS NULL OR "failure" IN ('effect-refused', 'pay-link-not-created'))),
+  -- K7: the creation intent is persisted with its first use, only for a pay link.
+  CONSTRAINT "method_changes_checkout_intent_check"
+    CHECK (("checkout_intent" IS NULL) = ("checkout_requested_at" IS NULL)
+           AND ("checkout_intent" IS NULL OR "settlement" = 'pay-link')
+           AND ("checkout_ambiguous_at" IS NULL OR "checkout_requested_at" IS NOT NULL)),
+  -- K7: `unknown` = a pay link whose creation may have happened, past the key's
+  -- 24 h: no session known, no payment; an operator resolves it.
+  CONSTRAINT "method_changes_unknown_check"
+    CHECK ("state" <> 'unknown'
+           OR ("settlement" = 'pay-link' AND "payment_id" IS NULL AND "stripe_session_id" IS NULL
+               AND "checkout_ambiguous_at" IS NOT NULL)),
   -- A refusal carries its code; nothing else does.
   CONSTRAINT "method_changes_refusal_check"
     CHECK (("state" IN ('refused', 'refused_after_payment')) = ("refusal" IS NOT NULL)),
@@ -116,8 +147,10 @@ CREATE TABLE IF NOT EXISTS "method_changes" (
   CONSTRAINT "method_changes_committed_paid_check"
     CHECK ("state" NOT IN ('committed', 'approved', 'ticket_sent', 'confirmed', 'done')
            OR "settlement" <> 'pay-link' OR "payment_id" IS NOT NULL),
+  -- A change failed before its commit (its pay link never created, K7) has no commit time.
   CONSTRAINT "method_changes_committed_at_check"
-    CHECK (("state" IN ('committed', 'approved', 'ticket_sent', 'confirmed', 'done', 'failed'))
+    CHECK (("state" IN ('committed', 'approved', 'ticket_sent', 'confirmed', 'done')
+            OR ("state" = 'failed' AND "failure" IS DISTINCT FROM 'pay-link-not-created'))
            = ("committed_at" IS NOT NULL)),
   -- R3-3: a confirmed date exists only with who confirmed it and from what.
   CONSTRAINT "method_changes_confirmed_check"
@@ -127,9 +160,10 @@ CREATE TABLE IF NOT EXISTS "method_changes" (
                     AND "ticket_message_id" IS NOT NULL AND "confirmed_at" IS NOT NULL)))
 );
 -- C1: one live change per return.
+-- K7: `unknown` keeps the slot (a session, and a payment, may exist).
 CREATE UNIQUE INDEX IF NOT EXISTS "method_changes_one_live"
   ON "method_changes" ("submission_id")
-  WHERE "state" IN ('awaiting_payment', 'committed', 'approved', 'ticket_sent', 'confirmed');
+  WHERE "state" IN ('awaiting_payment', 'unknown', 'committed', 'approved', 'ticket_sent', 'confirmed');
 -- The reconcile (amphora-sync) and the unconfirmed alert read open changes.
 CREATE INDEX IF NOT EXISTS "method_changes_open_idx"
   ON "method_changes" ("created_at") WHERE "state" IN ('awaiting_payment', 'ticket_sent');

@@ -42,12 +42,13 @@ import { StripeBudgetExhausted, paymentIntentOf, withinBudget } from "@/lib/serv
 import type { VerifiedOrderId, WriteCapability } from "@/lib/server/identity";
 import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
 import { appEnv } from "@/lib/server/serviceEnv";
+import { classifyStripeError, type StripeErrorClass } from "@/lib/server/stripeErrors";
 import { stripeClient } from "@/lib/stripe";
 import { afterDecision } from "./afterCommit";
 import { commitStatements } from "./commit";
 import { refusalQuery } from "./eligibility";
 import { payLinkKey } from "./keys";
-import { changeAwaitingPayment, isChangeAwaitingPayment } from "./states";
+import { changeAwaitingPayment, changeFailed, changeUnknown, isChangeAwaitingPayment, isChangeUnknown } from "./states";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -56,48 +57,243 @@ export const PAY_LINK_LIFETIME_SECONDS = 24 * 60 * 60;
 
 export const payLinkIdempotencyKey = (changeId: string) => `method-change:${changeId}`;
 
-/** Create (or find, by idempotency key) the change's session and attach it by compare-and-set. */
-export async function attachPayLink(job: VerifiedOrderId, change: any): Promise<{ attached: boolean; url: string | null }> {
-  if (!isChangeAwaitingPayment(String(change.state))) return { attached: false, url: null };
-  if (change.stripe_session_id) return { attached: true, url: change.pay_url ?? null };
+/**
+ * K7 (Codex 283822e): the complete create request, persisted with its FIRST
+ * use of the key and sent unchanged on every retry (Stripe replays a key's
+ * saved result only for the same parameters). Its expiry is computed then —
+ * now + 24 h — never from the change's `created_at`. Null when the change is
+ * no longer awaiting payment.
+ */
+async function creationIntent(job: VerifiedOrderId, change: any): Promise<any | null> {
+  if (change.checkout_intent) return change.checkout_intent;
   const order = await getOrderByIdFresh(String(change.order_id));
   if (!order) throw new Error(`pay link: order ${change.order_id} is gone`);
   const t = dictionaries[readLocale(order.locale)];
-  const session = await stripeClient().checkout.sessions.create(
-    {
-      mode: "payment",
-      payment_method_types: ["card"],
-      customer_email: order.email,
-      line_items: [
-        {
-          quantity: 1,
-          price_data: {
-            currency: "EUR",
-            product_data: { name: t.summary.returnShipping, description: "Shameless Collective" },
-            unit_amount: Number(change.amount_cents),
-          },
+  const params = {
+    mode: "payment",
+    payment_method_types: ["card"],
+    customer_email: order.email,
+    line_items: [
+      {
+        quantity: 1,
+        price_data: {
+          currency: "EUR",
+          product_data: { name: t.summary.returnShipping, description: "Shameless Collective" },
+          unit_amount: Number(change.amount_cents),
         },
-      ],
-      client_reference_id: String(change.id),
-      metadata: { id: String(change.order_id), method_change_id: String(change.id) },
-      expires_at: Math.floor(new Date(change.created_at).getTime() / 1000) + PAY_LINK_LIFETIME_SECONDS,
-      success_url: `${appEnv().publicUrl}/success?submission=${change.submission_id}`,
-      cancel_url: `${appEnv().publicUrl}/`,
-    },
-    { idempotencyKey: payLinkIdempotencyKey(String(change.id)) }
+      },
+    ],
+    client_reference_id: String(change.id),
+    metadata: { id: String(change.order_id), method_change_id: String(change.id) },
+    expires_at: Math.floor(Date.now() / 1000) + PAY_LINK_LIFETIME_SECONDS,
+    success_url: `${appEnv().publicUrl}/success?submission=${change.submission_id}`,
+    cancel_url: `${appEnv().publicUrl}/`,
+  };
+  await writeDb(job).execute(sql`
+    UPDATE method_changes mc SET checkout_intent = ${JSON.stringify(params)}::jsonb, checkout_requested_at = now(), updated_at = now()
+     WHERE mc.id = ${change.id}::uuid AND ${changeAwaitingPayment(sql`mc`)} AND mc.checkout_intent IS NULL`);
+  // Ours, or a concurrent attempt's: the stored one is THE intent.
+  const [row] = rowsOf(
+    await readQuery(sql`SELECT checkout_intent FROM method_changes mc WHERE mc.id = ${change.id}::uuid AND ${changeAwaitingPayment(sql`mc`)}`)
   );
+  return row?.checkout_intent ?? null;
+}
+
+export type PayLinkAttach = { attached: boolean; url: string | null; outcome?: StripeErrorClass["kind"] };
+
+/** Create (or find, by idempotency key) the change's session from its persisted intent, and attach it by compare-and-set. */
+export async function attachPayLink(job: VerifiedOrderId, change: any): Promise<PayLinkAttach> {
+  if (!isChangeAwaitingPayment(String(change.state))) return { attached: false, url: null };
+  if (change.stripe_session_id) return { attached: true, url: change.pay_url ?? null };
+  const intent = await creationIntent(job, change);
+  if (!intent) return { attached: false, url: null };
+  let client: Stripe;
+  try {
+    client = stripeClient();
+  } catch (error) {
+    // No request was built, let alone sent; missing keys do not heal by themselves.
+    await recordCreationFailure(job, change, { kind: "blocked", reason: describeError(error) });
+    return { attached: false, url: null, outcome: "blocked" };
+  }
+  let session: Stripe.Checkout.Session;
+  try {
+    session = await client.checkout.sessions.create(intent, { idempotencyKey: payLinkIdempotencyKey(String(change.id)) });
+  } catch (error) {
+    const outcome = classifyStripeError(error);
+    await recordCreationFailure(job, change, outcome);
+    return { attached: false, url: null, outcome: outcome.kind };
+  }
+  return attachSession(job, String(change.id), session);
+}
+
+/** The session, attached by compare-and-set to a change awaiting payment with none; its email started. */
+async function attachSession(job: VerifiedOrderId, changeId: string, session: Stripe.Checkout.Session): Promise<PayLinkAttach> {
   const expiresAt = session.expires_at ? new Date(session.expires_at * 1000).toISOString() : null;
   const [row] = rowsOf(
     await writeDb(job).execute(sql`
       UPDATE method_changes mc
          SET stripe_session_id = ${session.id}, pay_url = ${session.url ?? null}, session_expires_at = ${expiresAt}::timestamptz,
-             updated_at = now()
-       WHERE mc.id = ${change.id}::uuid AND ${changeAwaitingPayment(sql`mc`)} AND mc.stripe_session_id IS NULL
+             checkout_last_error = NULL, updated_at = now()
+       WHERE mc.id = ${changeId}::uuid AND ${changeAwaitingPayment(sql`mc`)} AND mc.stripe_session_id IS NULL
       RETURNING mc.id`)
   );
   if (!row) return { attached: false, url: null };
-  await startPayLinkEmail(job, String(change.id));
+  await startPayLinkEmail(job, changeId);
   return { attached: true, url: session.url ?? null };
+}
+
+/**
+ * K7: what a failed create means for the change, decided in ONE statement
+ * from the persisted creation facts (never from the change's age):
+ *   not-sent   nothing happened; the next reconcile retries the same intent.
+ *   blocked    nothing happened and it will not heal: one alert, retried.
+ *   ambiguous  a session may exist: within the key's 24 h the same intent
+ *              is retried (Stripe replays it); past them → `unknown` + alert
+ *              (an operator resolves it: resolve-method-change).
+ *   rejected   Stripe's definitive "no" to this request. Definitive for the
+ *              change when no earlier attempt may have created a session, or
+ *              while the key still holds the earlier result → `failed`
+ *              (`pay-link-not-created`), the slot released, its email
+ *              superseded, one alert. Otherwise → `unknown` + alert.
+ */
+async function recordCreationFailure(job: VerifiedOrderId, change: any, outcome: StripeErrorClass) {
+  const changeId = String(change.id);
+  const lines = (title: string, tail: string[]) => [
+    title,
+    ``,
+    `Order:       ${change.order_id}`,
+    `Submission:  ${change.submission_id}`,
+    `Change:      ${changeId}`,
+    `Stripe:      ${outcome.reason}`,
+    ``,
+    ...tail,
+  ].join("\n");
+  const failedAlert = {
+    dedupeKey: `method-change-failed:${changeId}`,
+    subject: `[returns] METHOD CHANGE FAILED — pay link not created, order ${change.order_id}`,
+    body: lines(`Stripe definitively refused to create the pay link of a method change (SELF → Amphora collection).`, [
+      `Nothing was changed: the return is still self-shipped and nothing was charged. A NEW change`,
+      `request may be made.`,
+    ]),
+  };
+  const unknownAlert = {
+    dedupeKey: `method-change-unknown:${changeId}`,
+    subject: `[returns] METHOD CHANGE PAY LINK UNKNOWN — order ${change.order_id}`,
+    body: lines(`A method change's pay link may have been created at Stripe, and Stripe can no longer say (its idempotency key is past 24 h).`, [
+      `Look in Stripe for a Checkout session with metadata method_change_id = ${changeId}, then:`,
+      `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-method-change.ts --change ${changeId} --session <cs_…> --by <you> --evidence "<what you saw>" --write`,
+      `or, if none exists:`,
+      `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-method-change.ts --change ${changeId} --not-created --by <you> --evidence "<what you saw>" --write`,
+    ]),
+  };
+  const blockedAlert = {
+    dedupeKey: `method-change-pay-link-blocked:${changeId}`,
+    subject: `[returns] METHOD CHANGE PAY LINK BLOCKED — Stripe configuration, order ${change.order_id}`,
+    body: lines(`Stripe refused to create a method change's pay link before doing anything, for a reason that will not heal by itself (key or permission).`, [
+      `Fix the Stripe configuration; the next amphora-sync reconcile creates it.`,
+    ]),
+  };
+  const kind = outcome.kind;
+  const pastKey = sql`now() >= mc.checkout_requested_at + interval '24 hours'`;
+  const [row] = rowsOf(
+    await writeDb(job).execute(sql`
+      WITH mc AS (
+        SELECT * FROM method_changes x
+         WHERE x.id = ${changeId}::uuid AND ${changeAwaitingPayment(sql`x`)} AND x.stripe_session_id IS NULL AND x.checkout_intent IS NOT NULL
+      ),
+      d AS (
+        SELECT CASE
+          WHEN ${kind} = 'ambiguous' AND ${pastKey} THEN 'unknown'
+          WHEN ${kind} = 'rejected' AND (mc.checkout_ambiguous_at IS NULL OR NOT ${pastKey}) THEN 'failed'
+          WHEN ${kind} = 'rejected' THEN 'unknown'
+          ELSE 'awaiting_payment' END AS next
+          FROM mc
+      ),
+      up AS (
+        UPDATE method_changes x
+           SET state = d.next,
+               failure = CASE WHEN d.next = 'failed' THEN 'pay-link-not-created' END,
+               checkout_ambiguous_at = CASE WHEN ${kind} = 'ambiguous' THEN COALESCE(x.checkout_ambiguous_at, now()) ELSE x.checkout_ambiguous_at END,
+               checkout_last_error = ${`${kind}: ${outcome.reason}`}, updated_at = now()
+          FROM d
+         WHERE x.id = ${changeId}::uuid AND ${changeAwaitingPayment(sql`x`)} AND x.stripe_session_id IS NULL
+        RETURNING x.state
+      ),
+      sup AS (
+        UPDATE shipment_effects e SET state = 'superseded', outcome_at = now(), last_error = 'pay link not created'
+         WHERE e.method_change_id = ${changeId}::uuid AND e.kind = 'notify' AND e.command_key = ${payLinkKey(changeId)}
+           AND e.state = 'undispatched' AND EXISTS (SELECT 1 FROM up WHERE ${changeFailed(sql`up`)})
+        RETURNING e.id
+      ),
+      a1 AS (${opsAlertStatement(failedAlert, sql`EXISTS (SELECT 1 FROM up WHERE ${changeFailed(sql`up`)})`)}),
+      a2 AS (${opsAlertStatement(unknownAlert, sql`EXISTS (SELECT 1 FROM up WHERE ${changeUnknown(sql`up`)})`)}),
+      a3 AS (${opsAlertStatement(blockedAlert, sql`${kind} = 'blocked' AND EXISTS (SELECT 1 FROM up)`)})
+      SELECT (SELECT state FROM up) AS state`)
+  );
+  const next = row?.state ?? null;
+  if (next === "failed") noteQueued(failedAlert);
+  if (next === "unknown") noteQueued(unknownAlert);
+  if (kind === "blocked" && next) noteQueued(blockedAlert);
+  console.error(`[method-change] ${changeId}: pay link not created (${kind}) → ${next ?? "unchanged"}: ${outcome.reason}`);
+}
+
+/**
+ * K7: an operator's resolution of an `unknown` pay link, with who and what
+ * was seen. `session`: the Checkout session found in Stripe — read back, it
+ * must be THIS change's (metadata + client_reference_id, EUR, the amount),
+ * then attached by the same compare-and-set (the change waits for payment
+ * again; the reconcile applies a paid one). `not-created`: none exists →
+ * `failed` (`pay-link-not-created`), the slot released.
+ */
+export async function resolveMethodChange(
+  mint: (orderId: string) => VerifiedOrderId,
+  input: { changeId: string; verdict: { kind: "session"; sessionId: string } | { kind: "not-created" }; by: string; evidence: string },
+  options: { write: boolean }
+): Promise<string> {
+  if (!input.by?.trim() || !input.evidence?.trim()) return "refused: --by and --evidence are required";
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.changeId)) return "refused: --change must be a uuid";
+  const [change] = rowsOf(await readQuery(sql`SELECT * FROM method_changes WHERE id = ${input.changeId}::uuid`));
+  if (!change) return `refused: no change ${input.changeId}`;
+  // The entry point's credential for the change's own order (F1 rule 4).
+  const job = mint(String(change.order_id));
+  if (!isChangeUnknown(String(change.state))) return `refused: change ${input.changeId} is ${change.state}, not unknown`;
+  const resolution = { by: input.by, evidence: input.evidence, verdict: input.verdict, at: new Date().toISOString() };
+  if (input.verdict.kind === "session") {
+    const session = await stripeClient().checkout.sessions.retrieve(input.verdict.sessionId);
+    const mismatch =
+      session.metadata?.method_change_id !== input.changeId || session.client_reference_id !== input.changeId
+        ? `session ${session.id} is not this change's`
+        : String(session.currency ?? "").toLowerCase() !== "eur" || session.amount_total !== Number(change.amount_cents)
+          ? `session ${session.id} is not ${change.amount_cents} EUR cents`
+          : null;
+    if (mismatch) return `refused: ${mismatch}`;
+    if (!options.write) return `dry run: would attach ${session.id} (${session.status}, ${session.payment_status}) to ${input.changeId}`;
+    const [row] = rowsOf(
+      await writeDb(job).execute(sql`
+        UPDATE method_changes mc SET state = 'awaiting_payment', resolution = ${JSON.stringify(resolution)}::jsonb, updated_at = now()
+         WHERE mc.id = ${input.changeId}::uuid AND ${changeUnknown(sql`mc`)}
+        RETURNING mc.id`)
+    );
+    if (!row) return `refused: change ${input.changeId} changed meanwhile`;
+    const attached = await attachSession(job, input.changeId, session);
+    return attached.attached ? `recorded: ${session.id} attached; the reconcile applies its payment` : `refused: the session could not be attached`;
+  }
+  if (!options.write) return `dry run: would record ${input.changeId} failed (pay-link-not-created)`;
+  const [row] = rowsOf(
+    await writeDb(job).execute(sql`
+      WITH up AS (
+        UPDATE method_changes mc SET state = 'failed', failure = 'pay-link-not-created', resolution = ${JSON.stringify(resolution)}::jsonb, updated_at = now()
+         WHERE mc.id = ${input.changeId}::uuid AND ${changeUnknown(sql`mc`)}
+        RETURNING mc.id
+      ),
+      sup AS (
+        UPDATE shipment_effects e SET state = 'superseded', outcome_at = now(), last_error = 'pay link not created'
+          FROM up WHERE e.method_change_id = up.id AND e.kind = 'notify' AND e.command_key = ${payLinkKey(input.changeId)} AND e.state = 'undispatched'
+        RETURNING e.id
+      )
+      SELECT (SELECT count(*) FROM up)::int AS n`)
+  );
+  return Number(row?.n) === 1 ? `recorded: ${input.changeId} failed (pay-link-not-created)` : `refused: change ${input.changeId} changed meanwhile`;
 }
 
 async function startPayLinkEmail(job: VerifiedOrderId, changeId: string) {

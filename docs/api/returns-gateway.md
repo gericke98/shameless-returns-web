@@ -216,8 +216,9 @@ The command as stored. Read-only.
 | `submissionId` | uuid | The return. |
 | `request` | object | The request it was decided on, closed fields only: `submissionId`, `method`, `pickupDate`, `expected`. The POST's `reason` (free text) is stored with the command and never returned by any route. |
 | `state` | `command-state` enum | Where it is. |
-| `terminal` | boolean | True when nothing will change it any more (`done`, `refused`, `refused_after_payment`, `expired`, `failed`). |
+| `terminal` | boolean | True when nothing will change it any more (`done`, `refused`, `refused_after_payment`, `expired`, `failed`). `unknown` is not terminal: an operator resolves it. |
 | `refusal` | `refusal` enum \| null | Set for `refused` and `refused_after_payment`. |
+| `failure` | `failure` enum \| null | Set for `failed`: why it failed. |
 | `error` | `{failedEffects: effect[]}` \| null | Set for `failed`: which of `approve` / `ticket` got a definitive "no" (the provider refused, our guard withheld it, or an operator rejected it). Ops are alerted; the collection is arranged by hand. |
 | `settlement` | `settlement` enum \| null | Null only for a refusal decided before the money was frozen. |
 | `amountCents` | int \| null | `pay-link`: what the link charges; `waived`: what is waived on top of the old waiver; `0` for `deduct`. |
@@ -227,12 +228,22 @@ The command as stored. Read-only.
 | `effects` | object | For each `effect` name, `{state, resolution}` or null when the command has no such effect (yet). |
 | `effectUnknown` | boolean | An effect's outcome is `unknown`: an operator decides it (`resolve-effect`). |
 
+<!-- enum:failure -->
+Generated from `ChangeFailure` (`lib/methodChange/states.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
+
+| value | meaning |
+| --- | --- |
+| `effect-refused` | The approve or the ticket got a definitive "no" after the commit; the collection is arranged by hand. |
+| `pay-link-not-created` | The pay link was definitively not created (Stripe refused it); nothing changed and the return may be changed again. |
+<!-- /enum:failure -->
+
 <!-- enum:command-state -->
 Generated from `MethodChangeState` (`lib/methodChange/states.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
 
 | value | meaning |
 | --- | --- |
 | `awaiting_payment` | Accepted; waiting for the customer to pay the pay link (24 h). Nothing has changed yet. |
+| `unknown` | The pay link's creation may have happened and Stripe can no longer say (its key is past 24 h); an operator resolves it. Nothing has changed yet. |
 | `committed` | The return is now an Amphora collection, with its new money; the approve is under way. |
 | `approved` | Amphora approved the return for collection; the pickup date is being asked on its ticket. |
 | `ticket_sent` | The date was asked on the Amphora ticket; waiting for Amphora to confirm one (`confirm`). |
@@ -241,7 +252,7 @@ Generated from `MethodChangeState` (`lib/methodChange/states.ts`) by tests/gatew
 | `refused` | Refused at request (`refusal` says why). Nothing changed. |
 | `refused_after_payment` | Paid, but no longer eligible when the payment arrived (`refusal`): the payment is refunded. Nothing changed. |
 | `expired` | The pay link expired unpaid. Nothing changed. |
-| `failed` | The approve or the ticket got a definitive "no" after the commit; ops are alerted and arrange it by hand. |
+| `failed` | It did not go through (`failure` says why); ops are alerted. |
 <!-- /enum:command-state -->
 
 <!-- enum:effect -->

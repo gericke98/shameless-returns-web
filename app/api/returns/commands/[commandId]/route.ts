@@ -25,6 +25,7 @@ function body(c: CommandView) {
     state: c.state,
     terminal: c.terminal,
     refusal: c.refusal,
+    failure: c.failure,
     error: c.error,
     settlement: c.settlement,
     amountCents: c.amountCents,

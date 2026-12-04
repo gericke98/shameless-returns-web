@@ -12,6 +12,7 @@ import "server-only";
 import Stripe from "stripe";
 import { stripeClient } from "@/lib/stripe";
 import { describeError, describeErrorWithStack } from "@/lib/describeError";
+import { classifyStripeError } from "@/lib/server/stripeErrors";
 
 export type RefundOutcome = { refunded: true } | { refunded: false; reason: "error" };
 
@@ -91,47 +92,27 @@ async function ourRefund(client: Stripe, payment: OwnedPayment, key: string): Pr
 }
 
 /**
- * Classify a thrown error by Stripe's documented semantics
- * (docs.stripe.com/error-low-level, /api/idempotent_requests): a result is
- * saved under the idempotency key once the endpoint BEGINS executing (500s
- * included); errors raised before execution — invalid parameters, an invalid
- * key, rate limiting, a concurrent request under the same key — save nothing.
+ * Classify a thrown error (lib/server/stripeErrors.ts, Stripe's documented
+ * semantics), then look our refund up where Stripe's answer says one may
+ * already exist under our key: an idempotency error (our key ran with other
+ * parameters) or charge_already_refunded (ours, after the key's 24 h, or
+ * someone else's by hand). A refund found is classified by its status.
  */
 async function classifyError(client: Stripe, payment: OwnedPayment, key: string, error: unknown): Promise<RefundDispatch> {
-  const what = describeError(error);
-  if (!(error instanceof Stripe.errors.StripeError)) return { kind: "ambiguous", reason: `not a Stripe answer: ${what}` };
-  const status = error.statusCode;
-  const evidence = { type: error.type, status: status ?? null, code: error.code ?? null, requestId: error.requestId ?? null };
-  // A request under our key still executing (409): nothing was saved for this one.
-  if (status === 409) return { kind: "not-sent", reason: `concurrent request under ${key} (409 ${error.code ?? ""})` };
-  switch (error.type) {
-    case "StripeConnectionError":
-      return { kind: "ambiguous", reason: `no answer from Stripe: ${what}`, evidence };
-    case "StripeRateLimitError":
-      return { kind: "not-sent", reason: `${error.type} (${status ?? "no status"}): ${error.message}` };
-    case "StripeAuthenticationError":
-    case "StripePermissionError":
-      return { kind: "blocked", reason: `${error.type} (${status ?? "no status"}): ${error.message}` };
-    case "StripeIdempotencyError": {
-      // Our key already ran, with other parameters: whatever it did is the outcome.
+  const base = classifyStripeError(error);
+  if (error instanceof Stripe.errors.StripeError && error.statusCode !== 409) {
+    if (error.type === "StripeIdempotencyError") {
       const found = await ourRefund(client, payment, key);
       if (found) return classifyRefund(found, foundBy);
-      return { kind: "ambiguous", reason: `${key} was used with other parameters and no refund under it is found: ${error.message}`, evidence };
+      return { kind: "ambiguous", reason: `${key} was used with other parameters and no refund under it is found: ${error.message}`, evidence: (base as any).evidence };
     }
-    case "StripeInvalidRequestError":
-    case "StripeCardError": {
-      if (error.code === "charge_already_refunded") {
-        // Ours (the key's 24 h replay window passed) or someone else's (by hand).
-        const found = await ourRefund(client, payment, key);
-        if (found === undefined) return { kind: "ambiguous", reason: `already refunded, and our refund could not be looked up`, evidence };
-        if (found) return classifyRefund(found, foundBy);
-      }
-      return { kind: "rejected", reason: `${error.code ?? error.type} (${status ?? "no status"}): ${error.message}`, evidence };
+    if ((error.type === "StripeInvalidRequestError" || error.type === "StripeCardError") && error.code === "charge_already_refunded") {
+      const found = await ourRefund(client, payment, key);
+      if (found === undefined) return { kind: "ambiguous", reason: `already refunded, and our refund could not be looked up`, evidence: (base as any).evidence };
+      if (found) return classifyRefund(found, foundBy);
     }
-    default:
-      // StripeAPIError (5xx) and anything else: it may have happened.
-      return { kind: "ambiguous", reason: `${error.type} (${status ?? "no status"}): ${error.message}`, evidence };
   }
+  return base;
 }
 
 /**

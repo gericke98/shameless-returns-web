@@ -7,7 +7,9 @@
 //   awaiting_payment ─paid─▶ committed ─approve─▶ approved ─ticket─▶ ticket_sent
 //      │        │                                                     │ confirm
 //      │        └─paid, ineligible─▶ refused_after_payment             ▼
-//      └─expired─▶ expired                     confirmed ─booked email─▶ done
+//      ├─expired─▶ expired                     confirmed ─booked email─▶ done
+//      ├─pay link definitively not created─▶ failed (pay-link-not-created)
+//      └─creation unknown past the key's 24 h─▶ unknown ─operator─▶ awaiting_payment | failed
 //   refused (at request) · failed (approve or ticket refused)
 //
 // NOT "use server".
@@ -16,6 +18,8 @@ import { sql, type SQL } from "drizzle-orm";
 export const METHOD_CHANGE_STATES = [
   /** Accepted; waiting for the customer to pay the pay link (24 h). Nothing has changed yet. */
   "awaiting_payment",
+  /** The pay link's creation may have happened and Stripe can no longer say (its key is past 24 h); an operator resolves it. Nothing has changed yet. */
+  "unknown",
   /** The return is now an Amphora collection, with its new money; the approve is under way. */
   "committed",
   /** Amphora approved the return for collection; the pickup date is being asked on its ticket. */
@@ -32,14 +36,23 @@ export const METHOD_CHANGE_STATES = [
   "refused_after_payment",
   /** The pay link expired unpaid. Nothing changed. */
   "expired",
-  /** The approve or the ticket got a definitive "no" after the commit; ops are alerted and arrange it by hand. */
+  /** It did not go through (`failure` says why); ops are alerted. */
   "failed",
 ] as const;
 export type MethodChangeState = (typeof METHOD_CHANGE_STATES)[number];
 
+/** drizzle/0025 `method_changes.failure`: why a change is `failed`. */
+export const CHANGE_FAILURES = [
+  /** The approve or the ticket got a definitive "no" after the commit; the collection is arranged by hand. */
+  "effect-refused",
+  /** The pay link was definitively not created (Stripe refused it); nothing changed and the return may be changed again. */
+  "pay-link-not-created",
+] as const;
+export type ChangeFailure = (typeof CHANGE_FAILURES)[number];
+
 type States = readonly MethodChangeState[];
 /** drizzle/0025 `method_changes_one_live`: at most one per submission. */
-const LIVE: States = ["awaiting_payment", "committed", "approved", "ticket_sent", "confirmed"];
+const LIVE: States = ["awaiting_payment", "unknown", "committed", "approved", "ticket_sent", "confirmed"];
 /** The lane switched: the commit landed (C4). */
 const COMMITTED_OR_LATER: States = ["committed", "approved", "ticket_sent", "confirmed", "done", "failed"];
 /** R3-8 item 4: nothing will change it any more. */
@@ -63,6 +76,9 @@ export const changeAwaitingPayment = (mc: SQL) => stateIn(mc, AWAITING);
 export const changeJustCommitted = (mc: SQL) => stateIn(mc, JUST_COMMITTED);
 export const changeTicketSent = (mc: SQL) => stateIn(mc, TICKET_SENT);
 export const changeArranging = (mc: SQL) => stateIn(mc, ARRANGING);
+const UNKNOWN: States = ["unknown"];
+export const changeUnknown = (mc: SQL) => stateIn(mc, UNKNOWN);
+export const changeFailed = (mc: SQL) => stateIn(mc, FAILED);
 
 const member = (states: States) => (state: string) => (states as readonly string[]).includes(state);
 export const isChangeTerminal = member(TERMINAL);
@@ -71,3 +87,4 @@ export const isChangeBooked = member(BOOKED);
 export const isChangeAwaitingPayment = member(AWAITING);
 export const isChangeCommitted = member(COMMITTED_OR_LATER);
 export const isChangeFailed = member(FAILED);
+export const isChangeUnknown = member(UNKNOWN);

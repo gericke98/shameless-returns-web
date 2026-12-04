@@ -31,7 +31,7 @@ import { commitStatements } from "./commit";
 import { refusalQuery } from "./eligibility";
 import { payLinkKey } from "./keys";
 import type { MethodChangeRefusal } from "./refusals";
-import { changeAwaitingPayment, isChangeTerminal, type MethodChangeState } from "./states";
+import { changeAwaitingPayment, isChangeTerminal, type ChangeFailure, type MethodChangeState } from "./states";
 import { CHANGE_SETTLEMENTS, changeTerms, type ChangeSettlement, type ChangeTerms } from "./terms";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -75,6 +75,8 @@ export type MethodChangeView = {
   submissionId: string;
   state: MethodChangeState;
   refusal: MethodChangeRefusal | null;
+  /** K7: why a `failed` change failed (closed). */
+  failure: ChangeFailure | null;
   terminal: boolean;
   request: PublicMethodChangeRequest;
   settlement: ChangeSettlement | null;
@@ -177,6 +179,7 @@ export function viewOf(row: any): MethodChangeView {
     submissionId: String(row.submission_id),
     state,
     refusal: row.refusal ? (String(row.refusal) as MethodChangeRefusal) : null,
+    failure: row.failure ? (String(row.failure) as ChangeFailure) : null,
     terminal: isChangeTerminal(state),
     request: publicRequest(row),
     settlement: row.settlement ?? null,

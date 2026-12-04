@@ -55,7 +55,7 @@ describe("readAmphoraReturnsSince", () => {
     http.request
       .mockResolvedValueOnce(page([rec("SHP 1"), rec("RET 2", { order_id: "SHP 1", external_id: "1" })], `${BASE}/Shameless/returns?cursor=2`))
       .mockResolvedValueOnce(page([rec("RET 3", { order_id: `SHP ${ORDER}`, external_id: ORDER })], "/Shameless/returns?cursor=3"))
-      .mockResolvedValueOnce(page([rec("CHN 4", { order_id: "SHP 7", external_id: "manual-7" })]));
+      .mockResolvedValueOnce(page([rec("CHN 4", { order_id: "SHP 7", external_id: "manual-7" })], null));
     const read = await readAmphoraReturnsSince(SINCE);
     expect(read.ok).toBe(true);
     if (!read.ok) return;
@@ -89,6 +89,18 @@ describe("readAmphoraReturnsSince", () => {
       .mockResolvedValueOnce(page([rec("SHP 1")], `${BASE}/Shameless/returns?cursor=2`))
       .mockRejectedValueOnce(new Error("socket hang up"));
     expect(await readAmphoraReturnsSince(SINCE)).toMatchObject({ ok: false, reason: expect.stringMatching(/page 2.*socket hang up/) });
+  });
+
+  it("completion is ONLY an explicit next_url: null — a missing or empty next_url is unreadable, on any page", async () => {
+    for (const last of [{ return_orders: [] }, { return_orders: [], next_url: "" }]) {
+      http.request.mockReset();
+      http.request.mockResolvedValueOnce({ data: last });
+      expect(await readAmphoraReturnsSince(SINCE)).toMatchObject({ ok: false, reason: expect.stringMatching(/next_url/) });
+
+      http.request.mockReset();
+      http.request.mockResolvedValueOnce(page([rec("SHP 1")], `${BASE}/Shameless/returns?cursor=2`)).mockResolvedValueOnce({ data: last });
+      expect(await readAmphoraReturnsSince(SINCE)).toMatchObject({ ok: false, reason: expect.stringMatching(/page 2.*next_url/) });
+    }
   });
 
   it("an unknown shape is unreadable: no return_orders, a record without order_id, a non-string next_url", async () => {

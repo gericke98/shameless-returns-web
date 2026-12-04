@@ -21,6 +21,13 @@ vi.mock("@/db/drizzle", async () =>
   )
 );
 
+// The REAL Amphora reader runs in one test below, over a faked HTTP layer.
+const http = vi.hoisted(() => ({ request: vi.fn() }));
+vi.mock("axios", async (importOriginal) => {
+  const actual = (await importOriginal<any>()).default;
+  return { default: { ...actual, request: http.request } };
+});
+
 const q = async (sql: string, params: any[] = []) => (await env.pg.query<any>(sql, params)).rows;
 const lib = () => import("@/lib/operator/strayCancellation");
 
@@ -426,6 +433,29 @@ describe("cancel-stray: every refusal, named", () => {
       world.amphora = okAmphora([record, { id: "RET 2", order_id: "SHP 1", external_id: "1", internal_status: "FINISHED" }]);
     });
     expect(r).toEqual([`amphora-record-present:${record.id} PENDING external_id=${record.external_id ?? "null"}`]);
+  });
+
+  it.each([
+    ["no next_url at all", { return_orders: [] }],
+    ["an empty next_url", { return_orders: [], next_url: "" }],
+  ])("Codex P1: an Amphora listing with %s never cancels (the real reader)", async (_, body) => {
+    process.env.AMPHORA_API_KEY = "amphora-key";
+    process.env.AMPHORA_TENANT_ID = "Shameless";
+    process.env.AMPHORA_COMPANY_API_URL = "https://api.amphora.test/prod-integrations-api";
+    http.request.mockReset();
+    http.request.mockResolvedValue({ data: body });
+    const { readAmphoraReturnsSince } = await import("@/lib/server/amphora");
+    const original = providers.amphoraReturnsSince;
+    providers.amphoraReturnsSince = async (since) => readAmphoraReturnsSince(since);
+    try {
+      const r = await refusalOf(async () => {
+        await base();
+        await seedStray();
+      });
+      expect(r).toEqual([expect.stringMatching(/^amphora-unreadable:GET \/returns page 1: .*next_url/), "amphora-record-present:not read"]);
+    } finally {
+      providers.amphoraReturnsSince = original;
+    }
   });
 
   it("blank --by, --evidence, and --barrier on --write are refused before any read", async () => {

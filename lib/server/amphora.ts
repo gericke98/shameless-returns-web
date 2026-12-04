@@ -95,9 +95,16 @@ const ListedReturn = z.object({
 });
 export type ListedAmphoraReturn = z.infer<typeof ListedReturn>;
 
+/**
+ * `next_url` is REQUIRED here, and only an explicit `null` ends the listing
+ * (company-api.yaml, tag "Pagination": "When `next_url` is `null`, you've
+ * reached the end"). A page without the field, or with an empty one, says
+ * nothing about completeness, so it is unreadable — never "no more records"
+ * (Codex code review P1: either shape used to cancel a stray).
+ */
 const ReturnsPage = z.object({
   return_orders: z.array(ListedReturn),
-  next_url: z.unknown().optional(),
+  next_url: z.union([z.string().min(1), z.null()]),
 });
 
 export type AmphoraReturnsListing =
@@ -121,9 +128,9 @@ const amphoraStamp = (at: Date) => at.toISOString().slice(0, 19);
  * caller derives from data (the order's creation time).
  *
  * Never throws and never guesses: an HTTP error, missing keys, a body or a
- * record of an unknown shape, or pagination that cannot be completed (a
- * cursor that repeats, leaves Amphora's origin, or has an unknown shape) is
- * `ok: false` with the reason.
+ * record of an unknown shape, a page whose `next_url` is missing or empty, or
+ * pagination that cannot be completed (a cursor that repeats, leaves
+ * Amphora's origin, or has an unknown shape) is `ok: false` with the reason.
  */
 export async function readAmphoraReturnsSince(since: Date): Promise<AmphoraReturnsListing> {
   const createdAfter = amphoraStamp(since);
@@ -151,9 +158,10 @@ export async function readAmphoraReturnsSince(since: Date): Promise<AmphoraRetur
       return { ok: false, reason: `GET /returns page ${pages}: unknown shape (${page.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; ")})` };
     }
     records.push(...page.data.return_orders);
-    let next: string | null;
+    let next: string | null = null;
     try {
-      next = nextAmphoraPage(cfg.base, page.data.next_url);
+      // A non-empty string: where the next page is, or why it cannot be followed.
+      if (page.data.next_url !== null) next = nextAmphoraPage(cfg.base, page.data.next_url);
     } catch (error) {
       return { ok: false, reason: `GET /returns page ${pages}: ${describeError(error)}` };
     }

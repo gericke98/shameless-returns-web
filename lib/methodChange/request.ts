@@ -14,7 +14,7 @@ import "server-only";
 //      expression (eligibility.ts) decides, and the SAME statement persists
 //      the answer with the immutable request — `refused` with its code,
 //      `awaiting_payment` (a pay link; its email effect inserted with it), or
-//      `committed` (a deduction) followed by C4's statements (commit.ts) in
+//      `committed` (a deduction or a waiver, W-10) followed by C4's statements (commit.ts) in
 //      the same transaction.
 //   4. After the commit: a pay link is created and attached by
 //      compare-and-set (payLink.ts); a commit's effects are started and its
@@ -32,7 +32,7 @@ import { refusalQuery } from "./eligibility";
 import { payLinkKey } from "./keys";
 import type { MethodChangeRefusal } from "./refusals";
 import { changeAwaitingPayment, isChangeTerminal, type MethodChangeState } from "./states";
-import { changeTerms, type ChangeTerms } from "./terms";
+import { CHANGE_SETTLEMENTS, changeTerms, type ChangeSettlement, type ChangeTerms } from "./terms";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -48,7 +48,7 @@ export type MethodChangeRequest = {
     agreementVersion: number;
     oldChargedFeeCents: number;
     newChargedFeeCents: number;
-    settlement: "deduct" | "pay-link";
+    settlement: ChangeSettlement;
     amountCents: number;
   };
 };
@@ -61,7 +61,7 @@ export type MethodChangeView = {
   refusal: MethodChangeRefusal | null;
   terminal: boolean;
   request: unknown;
-  settlement: "deduct" | "pay-link" | null;
+  settlement: ChangeSettlement | null;
   amountCents: number | null;
   payUrl: string | null;
   payExpiresAt: string | null;
@@ -83,7 +83,7 @@ export type PreviewOutcome =
       agreementVersion: number;
       oldChargedFeeCents: number;
       newChargedFeeCents: number;
-      settlement: "deduct" | "pay-link";
+      settlement: ChangeSettlement;
       amountCents: number;
       currency: "EUR";
     }
@@ -114,7 +114,7 @@ export function invalidRequest(r: any): string | null {
   if (!e || !int(e.agreementVersion) || !int(e.oldChargedFeeCents) || !int(e.newChargedFeeCents) || !int(e.amountCents)) {
     return "expected {agreementVersion, oldChargedFeeCents, newChargedFeeCents, settlement, amountCents} is required";
   }
-  if (e.settlement !== "deduct" && e.settlement !== "pay-link") return "expected.settlement must be deduct or pay-link";
+  if (!(CHANGE_SETTLEMENTS as readonly unknown[]).includes(e.settlement)) return `expected.settlement must be one of ${CHANGE_SETTLEMENTS.join(", ")}`;
   return null;
 }
 
@@ -176,7 +176,7 @@ async function readSnapshot(submissionId: string): Promise<Snapshot | null> {
   const [s] = rowsOf(
     await readQuery(sql`
       SELECT s.id, s.order_id, s.return_method, s.admission_seq, s.tender, s.return_leg_cents, s.outbound_leg_cents,
-             s.charged_fee_cents, s.stripe_charge_cents, sh.id AS shipment_id, sh.registration_id, r.amphora_return_id
+             s.charged_fee_cents, s.stripe_charge_cents, s.waived_cents, sh.id AS shipment_id, sh.registration_id, r.amphora_return_id
         FROM return_submissions s
         LEFT JOIN return_shipments sh ON sh.submission_id = s.id AND sh.order_id = s.order_id
         LEFT JOIN parcel_registrations r ON r.id = sh.registration_id AND r.order_id = s.order_id
@@ -194,6 +194,7 @@ async function readSnapshot(submissionId: string): Promise<Snapshot | null> {
     outboundLegCents: Number(s.outbound_leg_cents),
     chargedFeeCents: Number(s.charged_fee_cents),
     stripeChargeCents: Number(s.stripe_charge_cents),
+    waivedCents: Number(s.waived_cents),
     lines: lines.map((l) => ({
       id: Number(l.productsorder_id),
       action: String(l.action),
@@ -367,7 +368,7 @@ export async function requestMethodChange(
              d.refusal, ${snap.shipmentId}::uuid, ${snap.registrationId}::uuid, ${snap.amphoraReturnId}::text, ${facts.orderId}::text,
              ${snap.agreementVersion}::int, ${t.oldChargedFeeCents}::int, ${t.newChargedFeeCents}::int, ${t.settlement}, ${t.amountCents}::int,
              ${JSON.stringify(t.agreement)}::jsonb,
-             CASE WHEN d.refusal IS NULL AND ${t.settlement} = 'deduct' THEN now() END
+             CASE WHEN d.refusal IS NULL AND ${t.settlement} <> 'pay-link' THEN now() END
         FROM d
       ON CONFLICT (id) DO NOTHING
       RETURNING id, state
@@ -380,7 +381,8 @@ export async function requestMethodChange(
     SELECT (SELECT count(*) FROM ins)::int AS inserted`;
 
   const statements = [...locks, decide];
-  if (snap.shipmentId && t.settlement === "deduct") {
+  // Nothing to pay (deducted or waived): C4 commits in this transaction.
+  if (snap.shipmentId && t.settlement !== "pay-link") {
     statements.push(
       ...commitStatements({
         changeId: input.changeId,

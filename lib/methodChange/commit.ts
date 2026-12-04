@@ -2,7 +2,7 @@ import "server-only";
 // Change-method C4: the commit, as statements the caller appends to its OWN
 // transaction after the R3-5 lifecycle locks (submission → shipment →
 // registration) and after the statement that decided the change is
-// `committed` (the request's deduct, or the first payment application).
+// `committed` (the request's deduct or waiver, or the first payment application).
 //
 // `onlyIf` is that decision, re-read by every statement: the change row is
 // `committed` and owes no wake yet (the last statement inserts it). So a

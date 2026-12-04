@@ -206,7 +206,7 @@ describe("answers that decide nothing write nothing", () => {
     ["method CORREOS", body({ method: "CORREOS" })],
     ["an impossible date", body({ pickupDate: "2027-02-30" })],
     ["a blank reason", body({ reason: "   " })],
-    ["settlement waived", body({}, { settlement: "waived" })],
+    ["a settlement outside the enum", body({}, { settlement: "refund" })],
     ["negative cents", body({}, { amountCents: -1 })],
     ["fractional cents", body({}, { amountCents: 1.5 })],
     ["no expected", (({ expected, ...rest }) => (void expected, rest))(body())],

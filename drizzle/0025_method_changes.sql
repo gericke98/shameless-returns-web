@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS "method_changes" (
   "agreement_version" integer,
   "old_charged_fee_cents" integer,
   "new_charged_fee_cents" integer,
-  "settlement" text CHECK ("settlement" IN ('deduct', 'pay-link')),
+  "settlement" text CHECK ("settlement" IN ('deduct', 'pay-link', 'waived')),
   "amount_cents" integer CHECK ("amount_cents" >= 0),
   "new_agreement" jsonb,
   -- R2-3: the pay link. The session is attached by compare-and-set after the
@@ -100,9 +100,9 @@ CREATE TABLE IF NOT EXISTS "method_changes" (
            OR ("shipment_id" IS NOT NULL AND "registration_id" IS NOT NULL AND "amphora_return_id" IS NOT NULL
                AND "amphora_order_id" IS NOT NULL AND "agreement_version" IS NOT NULL
                AND "settlement" IS NOT NULL AND "amount_cents" IS NOT NULL AND "new_agreement" IS NOT NULL)),
-  -- A pay link is owed money; a deduction takes none.
+  -- A pay link is owed money and a waiver waives some (W-10); a deduction takes none.
   CONSTRAINT "method_changes_money_check"
-    CHECK ("settlement" IS NULL OR ("settlement" = 'pay-link') = ("amount_cents" > 0)),
+    CHECK ("settlement" IS NULL OR ("settlement" = 'deduct') = ("amount_cents" = 0)),
   -- Waiting for money means a pay-link change; a paid refusal names its payment.
   CONSTRAINT "method_changes_awaiting_check"
     CHECK ("state" <> 'awaiting_payment' OR ("settlement" = 'pay-link' AND "payment_id" IS NULL)),
@@ -115,7 +115,7 @@ CREATE TABLE IF NOT EXISTS "method_changes" (
   -- Committed or past it, a pay-link change has its payment.
   CONSTRAINT "method_changes_committed_paid_check"
     CHECK ("state" NOT IN ('committed', 'approved', 'ticket_sent', 'confirmed', 'done')
-           OR "settlement" = 'deduct' OR "payment_id" IS NOT NULL),
+           OR "settlement" <> 'pay-link' OR "payment_id" IS NOT NULL),
   CONSTRAINT "method_changes_committed_at_check"
     CHECK (("state" IN ('committed', 'approved', 'ticket_sent', 'confirmed', 'done', 'failed'))
            = ("committed_at" IS NOT NULL)),

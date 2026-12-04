@@ -117,7 +117,7 @@ Query: `method` = `AMPHORA`; `pickupDate` = `YYYY-MM-DD`. Nothing else, nothing 
 | `oldChargedFeeCents` | int | The fee the customer's agreement charges today (self-shipped: the outbound leg only). |
 | `newChargedFeeCents` | int | The fee with a collection (both legs), from the SAME frozen agreement inputs — never re-priced. |
 | `settlement` | `settlement` enum | How the difference is settled. |
-| `amountCents` | int | What the pay link charges; `0` for `deduct`. |
+| `amountCents` | int | `pay-link`: what the link charges; `waived`: what is waived on top of the old waiver; `0` for `deduct`. |
 | `agreementVersion` | int | The agreement's version (`admission_seq`). The POST must send it back. |
 | `currency` | `"EUR"` | Always EUR. |
 
@@ -126,8 +126,9 @@ Generated from `ChangeSettlement` (`lib/methodChange/terms.ts`) by tests/gateway
 
 | value | meaning |
 | --- | --- |
-| `deduct` | The Stripe charge is unchanged: what we owe the customer shrinks by the new fee, in its own tender units. |
-| `pay-link` | The Stripe charge rises: the customer pays the difference by a Stripe Checkout link before anything changes. |
+| `deduct` | The Stripe charge and the waiver are unchanged: what we owe the customer shrinks by the new fee, in its own tender units. |
+| `pay-link` | The Stripe charge rises by at least Stripe's minimum (50 cents): the customer pays exactly that by a Checkout link before anything changes. |
+| `waived` | The rise is under Stripe's minimum, or the new agreement waives more than the old: that amount is waived, never charged. |
 <!-- /enum:settlement -->
 
 ## POST /api/returns/{submissionId}/change-method
@@ -162,7 +163,7 @@ newer agreement version) is refused `price-changed`. `expectedState` must be
 
 | status | body |
 | --- | --- |
-| 202 | `{commandId, state, payUrl?, payExpiresAt?}` — accepted. `state` is `committed` for a deduction, `awaiting_payment` for a pay link. `payUrl` / `payExpiresAt` are present once the Stripe link is attached (the customer is also emailed it); poll the command if absent. A replay answers the command's current `state`. |
+| 202 | `{commandId, state, payUrl?, payExpiresAt?}` — accepted. `state` is `committed` for a deduction or a waiver (no Stripe call), `awaiting_payment` for a pay link. `payUrl` / `payExpiresAt` are present once the Stripe link is attached (the customer is also emailed it); poll the command if absent. A replay answers the command's current `state`. |
 | 409 | `{"error":"refused","refusal","commandId"}` — refused at request (stored; a replay answers the same) |
 | 422 | `{"error":"idempotency-conflict","commandId"}` — the key was used with another body or another return |
 | 400 | `invalid` (malformed JSON, a missing / extra / ill-typed field, a key that is not a UUID) |
@@ -219,7 +220,7 @@ The command as stored. Read-only.
 | `refusal` | `refusal` enum \| null | Set for `refused` and `refused_after_payment`. |
 | `error` | `{failedEffects: effect[]}` \| null | Set for `failed`: which of `approve` / `ticket` got a definitive "no" (the provider refused, our guard withheld it, or an operator rejected it). Ops are alerted; the collection is arranged by hand. |
 | `settlement` | `settlement` enum \| null | Null only for a refusal decided before the money was frozen. |
-| `amountCents` | int \| null | What the pay link charges; `0` for `deduct`. |
+| `amountCents` | int \| null | `pay-link`: what the link charges; `waived`: what is waived on top of the old waiver; `0` for `deduct`. |
 | `payUrl` | string \| null | The Stripe Checkout link, once attached. |
 | `payExpiresAt` | string \| null | When it expires. |
 | `confirmedDate` | date \| null | The collection date Amphora confirmed (set only by `confirm`). |

@@ -485,3 +485,13 @@ window an ambiguous attempt goes to `unknown` without calling Stripe; Q4 census 
 disposition, every refresh records the read-back order id. 0025 edited in place (checkout_attempt columns + CHECK).
 Codex code review for this round is spent; findings closed by failing-first tests. Branch is feature-complete for
 the cutover pending Santi's copy approval, gateway hand-off and the cutover gates.
+
+## Gateway contract update (15d05f6) — supersedes R3-8 item 1, R3-8 item 6 and the C-3 field list
+- Listing entry: `{submissionId, method, state, amphoraReturnId, amphoraOrderId, collection}` where `collection` =
+  null | `{requestId, state, askTicketId, amphoraOrderId, confirmedDate, owner}`, bound submission → live shipment →
+  live registration → request (stable ids; one shipment per submission, one request per registration — schema UNIQUEs).
+  The top-level `amphoraOrderId` stays change-only; gateways use `collection.amphoraOrderId`.
+- Command GET adds `askTicketId` (request's ticket_id, null until asked).
+- Confirm: `POST /api/returns/collection-requests/{id}/confirm`, `messageStamp` (exact raw Amphora `date`),
+  `idempotencyKey` RFC 9562 UUID (zod v4), `by` non-blank free text. `ticketMessageId` and `/commands/{id}/confirm` are
+  SUPERSEDED.

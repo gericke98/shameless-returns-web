@@ -4,7 +4,9 @@ import "server-only";
 // nothing here is called by the app.
 import { sql } from "drizzle-orm";
 import { readQuery } from "@/db/drizzle";
-import { cancelAmphoraReturn, getAmphoraReturnsByIds, getAmphoraReturnsByOrderNames } from "@/lib/server/amphora";
+import { getAmphoraReturnsByIds, getAmphoraReturnsByOrderNames } from "@/lib/server/amphora";
+import { amphoraCancelClassified } from "@/lib/cancellation/customer";
+import type { CancelRecoveryDeps } from "@/lib/cancellation/recovery";
 import { settleCheckoutSession } from "@/lib/server/checkoutSettlement";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { finishCancellation, submissionOf } from "@/lib/server/submissionScope";
@@ -99,21 +101,8 @@ export const cutoverProviders: CutoverProviders = {
 };
 
 export const cancelProviders: Omit<CancelProviders, "finish"> = {
-  amphoraCancel: async (returnId) => {
-    // The customer cancel's semantics (handlers/customer/cancelReturn.ts): a
-    // 2xx IS the cancellation. An HTTP answer that refuses (axios sets
-    // `response`) is a rejection — nothing moved; no answer at all (timeout,
-    // network) may or may not have landed: unknown, never retried blindly.
-    try {
-      await cancelAmphoraReturn(returnId);
-      return { kind: "confirmed" };
-    } catch (error: any) {
-      const status = error?.response?.status;
-      return typeof status === "number"
-        ? { kind: "rejected", detail: `HTTP ${status}: ${describeError(error)}` }
-        : { kind: "unknown", detail: describeError(error) };
-    }
-  },
+  // THE classification both cancel paths use (lib/cancellation/customer.ts).
+  amphoraCancel: (returnId) => amphoraCancelClassified(returnId),
   shopifyCancel: async (gid) => {
     const r = await cancelShopifyReturn(gid);
     return { ok: r.success, detail: r.success ? undefined : JSON.stringify(r.errors ?? null) };
@@ -143,6 +132,19 @@ export function registrationCancelFinisher(mint: (orderId: string) => VerifiedOr
         console.error(`Cancellation notice ${effectId} for ${orderId} not started (recovery owns it):`, describeError(error));
       }
     }
+  };
+}
+
+/** K1: what settlement-recovery needs to resume a cancel command of either kind (lib/cancellation/recovery.ts). */
+export function cancelRecoveryDeps(mint: (orderId: string) => VerifiedOrderId): CancelRecoveryDeps {
+  return {
+    mintOrder: mint,
+    registration: { ...cancelProviders, finish: registrationCancelFinisher(mint) },
+    customer: {
+      shopifyCancel: cancelProviders.shopifyCancel,
+      refundSender: stripeRefundSender,
+      startNotice: (order, effectId) => startEffectDispatch(order, effectId),
+    },
   };
 }
 

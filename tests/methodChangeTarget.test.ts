@@ -55,6 +55,7 @@ import { successInputOf } from "@/lib/server/successRead";
 import * as ops from "@/lib/parcels/ops";
 import { systemTarget } from "@/lib/server/identity";
 import { vid, vsub } from "./support/verified";
+import { confirmClaimedCancel } from "./support/cancelCommand";
 
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
 const ORDER = "500";
@@ -99,8 +100,8 @@ const confirm = (n: number) =>
     { readTickets: async () => ticketList(), start: async () => undefined }
   );
 
-/** Codex's set-up: the change committed, then the REAL approve and pickup effects — the pickup releases the hold. */
-async function ticketSent() {
+/** The change requested and committed: it HOLDS its submission while its sends are in flight. */
+async function committed() {
   const fixture = await changeableSelf(q, ORDER);
   const { requestMethodChange } = await import("@/lib/methodChange/request");
   const out: any = await requestMethodChange(
@@ -120,6 +121,12 @@ async function ticketSent() {
     { readAmphora: async () => [pendingRecord(ORDER)], after: async () => {} }
   );
   expect(out.change.state).toBe("committed");
+  return fixture;
+}
+
+/** Codex's set-up: the change committed, then the REAL approve and pickup effects — the pickup releases the hold. */
+async function ticketSent() {
+  const fixture = await committed();
   amphora.approve.mockResolvedValue({ ...pendingRecord(ORDER), internal_status: "APROVED" });
   expect(((await run("amphora_approve", `collection:${CHANGE}`)) as any).status).toBe("confirmed");
   amphora.tickets.mockResolvedValue([{ gap: TICKET, scope: "order", entity_id: AMPHORA_ORDER(ORDER), is_closed: false }]);
@@ -221,14 +228,111 @@ describe("K4: both cancellation paths fail a bound change (`cancelled`)", () => 
     expect(await confirm(1)).toMatchObject({ state: "refused", refusal: "not-awaiting-confirmation" });
   });
 
-  it("the customer's cancel (its claim, then its finishing transaction)", async () => {
+  it("the customer's cancel (its claim; the finishing transaction finds it already failed)", async () => {
     const { submissionId } = await ticketSent();
     const sub = vsub(ORDER, submissionId);
     expect(await claimForCancellation(sub)).toBe("claimed");
-    await finishCancellation(vid(ORDER), [sub]);
+    await finishCancellation(vid(ORDER), [sub], await confirmClaimedCancel(env.pg, submissionId));
     expect(await change()).toMatchObject({ state: "failed", failure: "cancelled" });
     expect(await changeEffects()).toContainEqual({ kind: "notify", command_key: `collection-arranging:${CHANGE}`, state: "superseded" });
     expect(await alerts()).toContain(`method-change-failed:${CHANGE}`);
+  });
+});
+
+describe("N1 REV 3 R3-a: the cancel CLAIM fails the change — never later", () => {
+  const holderOf = async (id: string) => (await q(`SELECT holder, holder_command FROM return_submissions WHERE id = $1`, [id]))[0];
+
+  it("the customer's claim alone: the change is failed and its notice superseded before any Amphora answer; confirm refuses", async () => {
+    const { submissionId } = await ticketSent();
+    expect(await claimForCancellation(vsub(ORDER, submissionId))).toBe("claimed");
+    // No confirmation yet: the command is undispatched.
+    expect(await q(`SELECT state FROM registration_commands WHERE $1 = ANY (members)`, [submissionId])).toEqual([{ state: "undispatched" }]);
+    expect(await change()).toMatchObject({ state: "failed", failure: "cancelled" });
+    expect(await changeEffects()).toContainEqual({ kind: "notify", command_key: `collection-arranging:${CHANGE}`, state: "superseded" });
+    expect(await alerts()).toContain(`method-change-failed:${CHANGE}`);
+    expect(await confirm(1)).toMatchObject({ state: "refused", refusal: "not-awaiting-confirmation" });
+    expect(await effect("notify", `collection-booked:${CHANGE}`)).toBeUndefined();
+  });
+
+  it("a confirmed change whose booked email is unsent: the claim withdraws the email; nothing is sent", async () => {
+    const { submissionId } = await ticketSent();
+    expect(await confirm(1)).toMatchObject({ state: "confirmed" });
+    expect(await claimForCancellation(vsub(ORDER, submissionId))).toBe("claimed");
+    expect(await change()).toMatchObject({ state: "failed", failure: "cancelled", confirmed_date: weekdayIn(7) });
+    expect((await effect("notify", `collection-booked:${CHANGE}`)).state).toBe("superseded");
+    expect(sent.messages).toEqual([]);
+  });
+
+  it("the cancel is then rejected by Amphora: the hold is released, the change STAYS failed (the customer may ask again)", async () => {
+    const { submissionId } = await ticketSent();
+    const { claimForCancellationWithPayments } = await import("@/lib/server/submissionScope");
+    const { dispatchCustomerCancel, loadCommand } = await import("@/lib/cancellation/customer");
+    const claim = await claimForCancellationWithPayments(vsub(ORDER, submissionId));
+    expect(claim.outcome).toBe("claimed");
+    const out = await dispatchCustomerCancel(vid(ORDER), (await loadCommand(claim.commandId!))!, { shopifyReturnId: "gid://shopify/Return/1" }, { returnId: "RET 1" },
+      async () => ({ kind: "rejected", detail: "HTTP 409" }));
+    expect(out.kind).toBe("rejected");
+    expect(await holderOf(submissionId)).toEqual({ holder: null, holder_command: null });
+    expect(await change()).toMatchObject({ state: "failed", failure: "cancelled" });
+  });
+
+  it("the registration cancel's claim fails it too, even when Amphora's answer is unknown", async () => {
+    const { registrationId } = await ticketSent();
+    const providers = {
+      amphoraCancel: async () => ({ kind: "unknown", detail: "socket hang up" }) as const,
+      shopifyCancel: async () => ({ ok: true }),
+      refundSender: async () => {
+        throw new Error("nothing is owed while the cancel is unknown");
+      },
+      finish: async () => {
+        throw new Error("nothing finishes while the cancel is unknown");
+      },
+    };
+    expect(await ops.cancelRegistration(sys as any, { registrationId, by: "santi" }, providers as any, W)).toMatch(/unknown/);
+    expect(await change()).toMatchObject({ state: "failed", failure: "cancelled" });
+  });
+});
+
+describe("N1 REV 3 R3-a: holders are reciprocal", () => {
+  it("while a method change holds (its sends in flight), BOTH cancel claims refuse `held` and nothing is written", async () => {
+    const { submissionId, registrationId } = await committed();
+    expect(await q(`SELECT holder FROM return_submissions WHERE id = $1`, [submissionId])).toEqual([{ holder: "method_change" }]);
+    expect(await claimForCancellation(vsub(ORDER, submissionId))).toBe("held");
+    expect(await ops.cancelRegistration(sys as any, { registrationId, by: "santi" }, {} as any, W)).toMatch(/^refused: cancel-refused:held/);
+    expect(await q(`SELECT id FROM registration_commands`)).toEqual([]);
+    expect(await q(`SELECT payment_id FROM payment_refunds`)).toEqual([]);
+    expect((await change()).state).toBe("committed");
+  });
+
+  it("an `unknown` send keeps the change's hold: the cancel claims still refuse `held`", async () => {
+    const { submissionId } = await committed();
+    amphora.approve.mockRejectedValue(new Error("socket hang up"));
+    expect(((await run("amphora_approve", `collection:${CHANGE}`)) as any).status).toBe("unknown");
+    expect(await q(`SELECT holder FROM return_submissions WHERE id = $1`, [submissionId])).toEqual([{ holder: "method_change" }]);
+    expect(await claimForCancellation(vsub(ORDER, submissionId))).toBe("held");
+  });
+
+  it("while a cancellation holds, a new method change is refused `held`", async () => {
+    const fixture = await changeableSelf(q, ORDER);
+    expect(await claimForCancellation(vsub(ORDER, fixture.submissionId))).toBe("claimed");
+    const { requestMethodChange } = await import("@/lib/methodChange/request");
+    const out: any = await requestMethodChange(
+      vid,
+      {
+        changeId: CHANGE,
+        submissionId: fixture.submissionId,
+        requestedBy: "gateway:a1",
+        request: {
+          method: "AMPHORA",
+          pickupDate: weekdayIn(6),
+          reason: "cannot reach a drop-off",
+          expectedState: { method: "SELF", state: "accepted" },
+          expected: { agreementVersion: 0, oldChargedFeeCents: 0, newChargedFeeCents: 500, settlement: "deduct", amountCents: 0 },
+        },
+      },
+      { readAmphora: async () => [pendingRecord(ORDER)], after: async () => {} }
+    );
+    expect(out.change).toMatchObject({ state: "refused", refusal: "held" });
   });
 });
 

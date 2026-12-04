@@ -2,6 +2,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
 import { vid, sys } from "./support/verified";
 import { configureShopify } from "./support/serviceEnv";
+import { cancelRecoveryForTests } from "./support/cancelRecovery";
 
 // Settlement refuses before the claim without Shopify keys (F2a).
 configureShopify();
@@ -707,10 +708,10 @@ describe("approvals are resumable (Codex #6)", () => {
     expect(await approvalsAwaitingAdmission()).toEqual([{ submissionId: (sub as any).submissionId, lines: [42] }]);
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
     // limit 0: admit only — running the admitted refund is the ledger's usual path.
-    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000, limit: 0 });
+    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000, limit: 0, cancellation: cancelRecoveryForTests() });
     expect(report.admittedApprovals).toEqual([{ submission: (sub as any).submissionId, lines: [42], outcome: "admitted" }]);
     expect(await approvalsAwaitingAdmission()).toEqual([]);
-    await recoverSettlements(sys, { deadline: Date.now() + 60_000, limit: 0 });
+    await recoverSettlements(sys, { deadline: Date.now() + 60_000, limit: 0, cancellation: cancelRecoveryForTests() });
     expect(await q(`SELECT kind, amount_cents FROM settlement_operations`)).toEqual([{ kind: "root_refund", amount_cents: 2500 }]);
   });
 
@@ -721,7 +722,7 @@ describe("approvals are resumable (Codex #6)", () => {
     const sub = await recordApprovedLegacySubmission(sys, [approval(43, { amountCents: 2500 })]);
     delete answers.SettlementAdmissionReturn; // Shopify stops answering
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000, limit: 0 });
+    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000, limit: 0, cancellation: cancelRecoveryForTests() });
     expect(report.admittedApprovals[0]).toMatchObject({ submission: (sub as any).submissionId, outcome: expect.stringMatching(/^held:/) });
     const { approvalsAwaitingAdmission } = await import("@/lib/settlement/ledger");
     expect(await approvalsAwaitingAdmission()).toHaveLength(1);

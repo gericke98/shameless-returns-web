@@ -39,7 +39,8 @@ export type CancellationMember = {
 export type RefundTarget = { kind: "none" } | { kind: "payment"; payment: OwnedPayment };
 
 export type CancellationClaim =
-  | { ok: true; member: CancellationMember }
+  /** K1: `commandId` — the durable `customer-cancel` command that owns the hold and the conditional refunds. */
+  | { ok: true; member: CancellationMember; commandId: string }
   | { ok: false; reason: "already-settled" | "no-return" | "in-transit" }
   /** Membership or a payment could not be established: refused BEFORE any
    *  external effect, for a human (finding 3). */
@@ -108,8 +109,11 @@ export async function claimSubmissionForCancellation(sub: VerifiedSubmission): P
   if (m.returnIds.length !== 1) {
     return { ok: false, reason: "needs-support", detail: `submission ${m.id} is on ${m.returnIds.length} Shopify returns` };
   }
-  const { outcome, payments } = await claimForCancellationWithPayments(sub);
-  if (outcome === "claimed") return { ok: true, member: { submission: sub, returnId: m.returnIds[0], payments } };
+  const { outcome, payments, commandId } = await claimForCancellationWithPayments(sub);
+  if (outcome === "claimed") {
+    if (!commandId) throw new Error(`submission ${sub.id} claimed without its cancel command`);
+    return { ok: true, member: { submission: sub, returnId: m.returnIds[0], payments }, commandId };
+  }
   const detail = NEEDS_SUPPORT_DETAIL[outcome];
   if (detail) return { ok: false, reason: "needs-support", detail: detail(sub.id) };
   return { ok: false, reason: CLAIM_REFUSAL[outcome] as "already-settled" | "no-return" | "in-transit" };

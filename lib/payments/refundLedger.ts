@@ -38,7 +38,12 @@ import { SEND_FENCE_SECONDS } from "@/lib/lifecycle/effects";
 import { describeError } from "@/lib/describeError";
 import { paymentRefundKey, sendPaymentRefund, type OwnedPayment, type RefundDispatch } from "@/lib/server/refundPayment";
 
-export type RefundState = "undispatched" | "dispatched" | "confirmed" | "rejected" | "unknown" | "resolved";
+/**
+ * K1 (drizzle/0026): `conditional` — owed only if the cancellation command
+ * that recorded it (`command_id`) cancels at Amphora; never dispatchable.
+ * `void` — that command was rejected or refused: never owed, kept as audit.
+ */
+export type RefundState = "conditional" | "void" | "undispatched" | "dispatched" | "confirmed" | "rejected" | "unknown" | "resolved";
 
 /** Sends ONE refund and classifies the answer (production: Stripe, refundPayment.ts `sendPaymentRefund`). */
 export type RefundSender = (payment: OwnedPayment, key: string) => Promise<RefundDispatch>;
@@ -88,6 +93,52 @@ export function refundObligationsStatement(input: {
     SELECT assert_true(NOT (${onlyIf}) OR (SELECT count(*) FROM p) = cardinality(${ids}),
                        ${`${REFUND_OBLIGATION_REFUSED}:a payment is not order ${input.orderId}'s`}) AS ok,
            (SELECT count(*) FROM ins)::int AS inserted`;
+}
+
+/**
+ * K1: a cancellation command's claim statement records, for every payment in
+ * `payments` (a uuid[] SQL expression over the claim's own CTEs) of `orderId`,
+ * an obligation `conditional` on THAT command (`command_id`). One payment is
+ * still one row: an obligation that exists is kept as it is, except a `void`
+ * one (an earlier command that did not cancel), which is re-armed for this
+ * command — its history stays in `outcome.voided`.
+ */
+export function conditionalRefundsStatement(input: {
+  commandId: SQL;
+  orderId: string;
+  payments: SQL;
+  reason: SQL;
+  requestedBy: string;
+}): SQL {
+  return sql`
+    INSERT INTO payment_refunds (payment_id, order_id, reason, requested_by, state, command_id)
+    SELECT p.id, p.order_id, ${input.reason}, ${input.requestedBy}, 'conditional', ${input.commandId}
+      FROM order_payments p
+     -- An array EXPRESSION (a bare scalar subquery inside ANY would be ANY's subquery form).
+     WHERE p.id = ANY (COALESCE((${input.payments}), '{}'::uuid[])) AND p.order_id = ${input.orderId}
+    ON CONFLICT (payment_id) DO UPDATE
+       SET state = 'conditional', command_id = EXCLUDED.command_id, reason = EXCLUDED.reason,
+           requested_by = EXCLUDED.requested_by, outcome_at = NULL, last_error = NULL
+     WHERE payment_refunds.state = 'void'
+    RETURNING payment_id`;
+}
+
+/** K1, inside the statement that records the command's Amphora cancel confirmed: its conditional obligations become owed. */
+export function activateConditionalRefunds(commandId: string, onlyIf: SQL): SQL {
+  return sql`UPDATE payment_refunds SET state = 'undispatched'
+              WHERE command_id = ${commandId}::uuid AND state = 'conditional' AND (${onlyIf})
+             RETURNING payment_id`;
+}
+
+/** K1, inside the statement that records the command rejected or refused: its conditional obligations are void, kept. */
+export function voidConditionalRefunds(commandId: string, why: string, onlyIf: SQL): SQL {
+  return sql`UPDATE payment_refunds
+                SET state = 'void', outcome_at = now(),
+                    outcome = COALESCE(outcome, '{}'::jsonb)
+                              || jsonb_build_object('voided', COALESCE(outcome -> 'voided', '[]'::jsonb)
+                                   || jsonb_build_array(jsonb_build_object('command', ${commandId}::text, 'why', ${why}::text, 'at', now())))
+              WHERE command_id = ${commandId}::uuid AND state = 'conditional' AND (${onlyIf})
+             RETURNING payment_id`;
 }
 
 /** Record the obligations on their own (a planner with no transaction of its own to put them in). */

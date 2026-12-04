@@ -18,7 +18,8 @@ import {
   takenHoldsNotDone,
 } from "./ledger";
 import { recoverDispatchedOutcome, runOutcome, type RunResult } from "./run";
-import type { WriteCapability } from "@/lib/server/identity";
+import type { SystemTarget } from "@/lib/server/identity";
+import { recoverCancelCommands, type CancelRecoveryDeps, type CancelRecoveryRun } from "@/lib/cancellation/recovery";
 import { recoverPaymentRefunds, type RefundRun } from "@/lib/payments/refundLedger";
 
 export type RecoveryReport = {
@@ -35,10 +36,15 @@ export type RecoveryReport = {
    * owned by its payment, run whatever became of the submission that asked.
    */
   paymentRefunds: RefundRun[];
+  /** K1: every cancel command nobody is moving (lib/cancellation/recovery.ts). */
+  cancelCommands: CancelRecoveryRun[];
   budgetExhausted: boolean;
 };
 
-export async function recoverSettlements(cap: WriteCapability, options: { deadline: number; limit?: number }): Promise<RecoveryReport> {
+export async function recoverSettlements(
+  cap: SystemTarget,
+  options: { deadline: number; limit?: number; cancellation: CancelRecoveryDeps }
+): Promise<RecoveryReport> {
   const me = randomUUID();
   const report: RecoveryReport = {
     ran: [],
@@ -47,6 +53,7 @@ export async function recoverSettlements(cap: WriteCapability, options: { deadli
     stuckCancellations: 0,
     takenHoldsNotDone: 0,
     paymentRefunds: [],
+    cancelCommands: [],
     budgetExhausted: false,
   };
 
@@ -88,6 +95,14 @@ export async function recoverSettlements(cap: WriteCapability, options: { deadli
       ? await recoverDispatchedOutcome(cap, op, me)
       : await runOutcome(cap, op.id, me);
     report.ran.push({ op: op.id, kind: op.kind, from: op.state, ...outcome });
+  }
+
+  // K1: cancel commands first — a confirmed one's refunds are owed already,
+  // and its follow-up dispatches them; the ledger sweep below runs the rest.
+  if (!report.budgetExhausted) {
+    const cancels = await recoverCancelCommands(cap, options.cancellation, { deadline: options.deadline });
+    report.cancelCommands = cancels.runs;
+    if (cancels.budgetExhausted) report.budgetExhausted = true;
   }
 
   // cm R3-2: the refund ledger's open obligations — a crash between a

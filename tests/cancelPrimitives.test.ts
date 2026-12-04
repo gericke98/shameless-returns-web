@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
 import { vid, vsub } from "./support/verified";
+import { confirmClaimedCancel, heldByConfirmedCancel } from "./support/cancelCommand";
 
 // The cancellation primitives, moved out of the "use server" db/queries.ts into
 // lib/submissionCancellation.ts (S2 plan L2). The reset now runs as SQL inside
@@ -107,7 +108,7 @@ describe("finishCancellation frees the cancelled submission's lines", () => {
     return { a, b };
   }
   const finish = async (id: string) =>
-    (await import("@/lib/server/submissionScope")).finishCancellation(vid("100"), [vsub("100", id)]);
+    (await import("@/lib/server/submissionScope")).finishCancellation(vid("100"), [vsub("100", id)], await confirmClaimedCancel(env.pg as any, id));
 
   it("clears its lines' confirmation, Shopify return ids, selections and exchange flag; keeps `refunded`", async () => {
     const { a } = await twoOnOneOrder();
@@ -155,8 +156,8 @@ describe("finishCancellation — the parcel goes with the submission (Codex F5)"
     const { vsub } = await import("./support/verified");
     const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
     const s = await seedSubmission(env.pg as any, { lines: [line(1)] });
-    await q(`UPDATE return_submissions SET holder = 'cancellation', holder_since = now() WHERE id = $1`, [s.id]);
-    await (await import("@/lib/server/submissionScope")).finishCancellation(vid("100"), [vsub("100", s.id)]);
+    const command = await heldByConfirmedCancel(env.pg as any, s.id);
+    await (await import("@/lib/server/submissionScope")).finishCancellation(vid("100"), [vsub("100", s.id)], command);
     expect(await q(`SELECT state FROM return_submissions WHERE id = $1`, [s.id])).toEqual([{ state: "cancelled" }]);
     expect((await q(`SELECT cancelled_at FROM return_shipments WHERE submission_id = $1`, [s.id]))[0].cancelled_at).not.toBeNull();
     expect(await q(`SELECT state FROM parcel_registrations WHERE id = $1`, [s.registrationId])).toEqual([{ state: "cancelled" }]);

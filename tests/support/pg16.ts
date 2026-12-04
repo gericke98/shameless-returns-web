@@ -18,6 +18,7 @@ import {
   MIGRATIONS,
   PARCEL_LINKS_RESET,
   PARCEL_TABLES_RESET,
+  CANCEL_COMMANDS_RESET,
 } from "./settlementDb";
 
 const BIN = process.env.PG16_BIN ?? "/opt/homebrew/opt/postgresql@16/bin";
@@ -84,6 +85,7 @@ export async function startPg16() {
       DELETE FROM hold_draft_releases; DELETE FROM settlement_holds;
       DELETE FROM replacement_lines; DELETE FROM settlement_operations;
       ${METHOD_CHANGES_RESET_HEAD}
+      ${CANCEL_COMMANDS_RESET}
       ${PARCEL_TABLES_RESET}
       UPDATE return_submissions SET self_woken_attempt_id = NULL WHERE self_woken_attempt_id IS NOT NULL;
       DELETE FROM tracking_attempts; DELETE FROM shipment_effects; DELETE FROM return_labels;

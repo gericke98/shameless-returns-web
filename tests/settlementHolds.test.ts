@@ -6,6 +6,7 @@ import { line } from "./support/planFixtures";
 import { giftCardObject, orderObject, returnObject } from "./support/shopifyEvidence";
 import type { SubmissionLineRow } from "@/lib/settlement/ledger";
 import { configureShopify } from "./support/serviceEnv";
+import { cancelRecoveryForTests } from "./support/cancelRecovery";
 
 // Settlement refuses before the claim without Shopify keys (F2a).
 configureShopify();
@@ -333,7 +334,7 @@ describe("A1: Amphora authorizes every fresh orderCreate", () => {
     stock.available[V] = 0;
     answers.SettlementOrderCreate = () => ({ data: { orderCreate: { order: orderObject(exchange.request.check), userErrors: [] } } });
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
+    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() });
     expect(report.ran).toEqual([{ op: exchange.id, kind: "exchange_order", from: "rejected", result: "held" }]);
     expect(sends("SettlementOrderCreate")).toHaveLength(1);
     const all = await holds(s.id);
@@ -362,7 +363,7 @@ describe("A1 unreadable reaches an operator through the recovery digest (review 
     const exchange = (await admittedDirectly(s)).find((o) => o.kind === "exchange_order");
     stock.reason = "not-at-amphora:gid://shopify/ProductVariant/11";
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    const first = await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
+    const first = await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() });
     expect(first.ran).toEqual([
       { op: exchange.id, kind: "exchange_order", from: "pending", result: "wait", reason: "not-at-amphora:gid://shopify/ProductVariant/11" },
     ]);
@@ -372,7 +373,7 @@ describe("A1 unreadable reaches an operator through the recovery digest (review 
     expect(digest.find((d) => d.dedupeKey.startsWith("exchange-stock-unreadable:"))!.body).toContain("not-at-amphora");
 
     // Repeated on the next run: the SAME daily key (the outbox's dedupe sends it once).
-    await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
+    await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() });
     expect(new Set(keys())).toEqual(new Set([`exchange-stock-unreadable:${exchange.id}:${day}`]));
     expect(await holds(s.id)).toEqual([]);
     expect(await alerts()).toEqual([]);
@@ -456,7 +457,7 @@ describe("recovery never replays what claim would refuse (review #1)", () => {
     expect((await alerts()).find((a) => a.dedupe_key.startsWith("settlement-unresolved:"))!.body).toContain("resolve-operation");
     // Nothing touches an unresolved op: no re-send on a later run either.
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
+    await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() });
     expect(sends("SettlementReturnProcess")).toHaveLength(0);
 
     // (2)–(3) the trap is gone: --take refuses only while the op is in flight; resolve-operation now takes it.
@@ -621,7 +622,7 @@ describe("A2: take first, then act", () => {
     await resolve(hold.id, "take", { by: "santi" });
     await q(`UPDATE settlement_holds SET taken_at = now() - interval '25 hours'`);
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
+    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() });
     expect(report.takenHoldsNotDone).toBe(1);
     const day = new Date().toISOString().slice(0, 10);
     expect(digest.map((d) => d.dedupeKey)).toContain(`hold-taken-not-done:${hold.id}:${day}`);

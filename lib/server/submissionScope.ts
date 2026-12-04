@@ -15,6 +15,8 @@ import "server-only";
 // Every transition is ONE conditional statement (`UPDATE … WHERE state = …
 // RETURNING`), so it is atomic on neon-http, which has no interactive
 // transactions, and the row's state, not a prior read, decides who wins.
+import { randomUUID } from "node:crypto";
+import { cancellationHeld } from "@/lib/cancellation/held";
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import { returnSubmissions, submissionLines } from "@/db/schema";
@@ -36,6 +38,7 @@ import {
 } from "@/lib/submissionStates";
 import { boundSubmission, type VerifiedOrderId, type VerifiedSubmission } from "./identity";
 import { targetLostAlerts, targetLostStatement } from "@/lib/methodChange/target";
+import { conditionalRefundsStatement } from "@/lib/payments/refundLedger";
 import { noteQueued } from "./opsAlertOutbox";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -579,7 +582,7 @@ export async function claimForCancellation(sub: VerifiedSubmission): Promise<Can
  */
 export async function claimForCancellationWithPayments(
   sub: VerifiedSubmission
-): Promise<{ outcome: CancellationClaimOutcome; payments: ClaimedPayment[] }> {
+): Promise<{ outcome: CancellationClaimOutcome; payments: ClaimedPayment[]; commandId: string | null }> {
   // ONE transaction (F1 spec §10). (1) takes the submission's row lock, the
   // same lock `claimTracking` takes. (2) runs on a fresh READ COMMITTED
   // snapshot taken after that lock, so it sees a tracking claim that committed
@@ -596,7 +599,13 @@ export async function claimForCancellationWithPayments(
   // A submission whose parcel has another live shipment is a SHARED legacy
   // parcel: the customer cannot cancel part of it (S3, R3-9) — refused as
   // `shared-parcel` (needs support; an operator runs `registration-ops cancel`).
-  const [, , , claimed, why, paid] = await writeDb(sub).transact([
+  // K1 (Codex 283822e): the hold is OWNED by a durable command
+  // (`registration_commands`, kind `customer-cancel`), inserted by the same
+  // statement with the frozen payment set, and one refund obligation per
+  // payment `conditional` on it — owed only once Amphora confirms the cancel
+  // (lib/cancellation/commands.ts). A submission with no parcel is not taken.
+  const commandId = randomUUID();
+  const [, , , claimed, lost, why, paid] = await writeDb(sub).transact([
     sql`
       SELECT id FROM return_submissions
        WHERE id = ${sub.id} AND order_id = ${sub.orderId}
@@ -611,21 +620,48 @@ export async function claimForCancellationWithPayments(
                       WHERE sh.submission_id = ${sub.id} AND sh.order_id = ${sub.orderId})
        FOR UPDATE`,
     sql`
+      WITH took AS (
       UPDATE return_submissions
-         SET holder = 'cancellation', holder_since = now()
+         SET holder = 'cancellation', holder_since = now(), holder_command = ${commandId}::uuid
        WHERE id = ${sub.id}
          AND order_id = ${sub.orderId}
+         AND EXISTS (SELECT 1 FROM return_shipments psh
+                      WHERE psh.submission_id = ${sub.id} AND psh.order_id = ${sub.orderId} AND psh.registration_id IS NOT NULL)
          AND ${cancellableAccepted(sql`return_submissions`)}
          AND holder IS NULL
          AND NOT EXISTS (SELECT 1 FROM settlement_operations o WHERE o.submission_id = ${sub.id})
-         AND NOT EXISTS (SELECT 1 FROM settlement_holds h
-                          WHERE h.submission_id = ${sub.id}
-                            AND (h.resolved_at IS NULL OR h.resolution = 'manual'))
+         AND NOT ${cancellationHeld(sql`return_submissions`)}
          AND NOT ${dispatched(sql`return_submissions.id`)}
          AND NOT ${sharedParcel(sql`return_submissions.id`)}
          AND NOT ${sharedPayment(sql`return_submissions`)}
          AND ${paymentBound(sql`return_submissions`)}
-      RETURNING id`,
+      RETURNING id),
+      cmd AS (
+        INSERT INTO registration_commands (id, registration_id, order_id, kind, members, state, decided_by, payments)
+        SELECT ${commandId}::uuid, sh.registration_id, sh.order_id, 'customer-cancel', ARRAY[took.id], 'undispatched', 'customer',
+               COALESCE((SELECT array_agg(sp.payment_id ORDER BY sp.payment_id) FROM submission_payments sp
+                          WHERE sp.submission_id = took.id AND sp.order_id = ${sub.orderId}), '{}'::uuid[])
+          FROM took JOIN return_shipments sh ON sh.submission_id = took.id AND sh.order_id = ${sub.orderId}
+        RETURNING id, payments),
+      obl AS (${conditionalRefundsStatement({
+        commandId: sql`${commandId}::uuid`,
+        orderId: sub.orderId,
+        payments: sql`COALESCE((SELECT payments FROM cmd), '{}'::uuid[])`,
+        reason: sql`${`cancellation:${sub.id}`}::text`,
+        requestedBy: "customer",
+      })})
+      SELECT took.id FROM took`,
+    // N1 REV 3 R3-a (K1): from the claim on, the return is being cancelled —
+    // its method change still bound to the parcel fails (`cancelled`) HERE,
+    // with its unsent notices, never at the confirmation (a confirm or a
+    // booked email could slip between). A rejected cancel leaves it failed;
+    // the customer may ask again. Only if this claim took the hold.
+    targetLostStatement(
+      sql`mc.submission_id = ${sub.id} AND mc.order_id = ${sub.orderId}
+          AND EXISTS (SELECT 1 FROM return_submissions cs WHERE cs.id = mc.submission_id AND cs.holder_command = ${commandId}::uuid)`,
+      "cancelled",
+      `the customer's cancellation was claimed (cancel command ${commandId})`
+    ),
     sql`
       SELECT s.state, s.holder,
              ${cancellableAccepted(sql`s`)} AS cancellable,
@@ -633,9 +669,7 @@ export async function claimForCancellationWithPayments(
              ${dispatched(sql`s.id`)} AS in_transit,
              ${sharedPayment(sql`s`)} AS shared_payment,
              ${paymentBound(sql`s`)} AS payment_bound,
-             EXISTS (SELECT 1 FROM settlement_holds h
-                      WHERE h.submission_id = s.id
-                        AND (h.resolved_at IS NULL OR h.resolution = 'manual')) AS held,
+             ${cancellationHeld(sql`s`)} AS held,
              ${sharedParcel(sql`s.id`)} AS shared
         FROM return_submissions s
        WHERE s.id = ${sub.id} AND s.order_id = ${sub.orderId}`,
@@ -647,14 +681,17 @@ export async function claimForCancellationWithPayments(
        ORDER BY sp.created_at, p.id`,
   ]);
   const payments = (paid ?? []).map((p: any) => ({ id: String(p.id), paymentIntent: String(p.stripe_payment_intent) }));
-  if ((claimed ?? []).length === 1) return { outcome: "claimed", payments };
+  if ((claimed ?? []).length === 1) {
+    for (const a of targetLostAlerts((lost ?? [])[0])) noteQueued(a);
+    return { outcome: "claimed", payments, commandId };
+  }
   const row = (why ?? [])[0];
   if (!row) throw new Error(`submission ${sub.id} of order ${sub.orderId} vanished under its own lock`);
-  const refused = (outcome: CancellationClaimOutcome) => ({ outcome, payments: [] });
+  const refused = (outcome: CancellationClaimOutcome) => ({ outcome, payments: [], commandId: null });
   // The most final reason first, as lib/cancelEligibility.ts orders them:
   // gone, then an operator's or settlement's, then movement.
   if (isCancelled(row.state) || row.holder === "cancellation") return refused("cancelled");
-  if (row.held === true || row.holder === "method_change") return refused("held");
+  if (row.held === true) return refused("held");
   if (row.operations === true || row.cancellable !== true || row.holder !== null) return refused("settled");
   if (row.in_transit === true) return refused("in-transit");
   if (row.shared === true) return refused("shared-parcel");
@@ -713,16 +750,6 @@ function sharedParcel(submissionId: SQL): SQL {
 }
 
 
-/** Amphora refused, so nothing moved: give the submission back. */
-export async function releaseCancellation(sub: VerifiedSubmission): Promise<void> {
-  await writeDb(sub).execute(sql`
-    UPDATE return_submissions SET holder = NULL, holder_since = NULL
-     WHERE id = ${sub.id} AND order_id = ${sub.orderId}
-       AND holder = 'cancellation' AND holder_command IS NULL
-       AND ${cancellableAccepted(sql`return_submissions`)}
-  `);
-}
-
 /**
  * Free the cancelled submissions' lines for a later return — as a statement,
  * so the cancellation runs it in its final transaction (R3: ONLY the rows its
@@ -764,13 +791,13 @@ export async function finishCancellation(
   orderId: VerifiedOrderId,
   subs: readonly VerifiedSubmission[],
   /**
-   * F4-4a (Codex verify New 1+2): the registration command whose holds these
-   * are. Its `confirmed → finished` transition is written FIRST in this same
+   * F4-4a (Codex verify New 1+2), K1: the cancellation command whose holds
+   * these are — the registration cancel's or the customer's own. Its
+   * `confirmed → finished` transition is written FIRST in this same
    * transaction and must match (else nothing is written: a finished command
    * never finishes twice), and only holds that command owns are finished.
-   * Absent: the customer's own cancel, which finishes only its own holds.
    */
-  command: { id: string } | null = null
+  command: { id: string }
 ): Promise<string[]> {
   const foreign = subs.find((s) => s.orderId !== orderId);
   if (foreign) throw new Error(`finishCancellation: submission ${foreign.id} is not order ${orderId}'s`);
@@ -783,21 +810,17 @@ export async function finishCancellation(
          WHERE r.id IN (SELECT sh.registration_id FROM return_shipments sh WHERE sh.submission_id IN ${ids})
            AND r.order_id = ${orderId}
          ORDER BY r.id FOR UPDATE`,
-    ...(command
-      ? [
-          sql`
-            WITH f AS (
-              UPDATE registration_commands SET state = 'finished', outcome_at = now()
-               WHERE id = ${command.id} AND state = 'confirmed'
-              RETURNING id)
-            SELECT assert_true(EXISTS (SELECT 1 FROM f), ${`cancel-command-not-confirmed:${command.id}`})`,
-        ]
-      : []),
+    sql`
+      WITH f AS (
+        UPDATE registration_commands SET state = 'finished', outcome_at = now()
+         WHERE id = ${command.id} AND state = 'confirmed'
+        RETURNING id)
+      SELECT assert_true(EXISTS (SELECT 1 FROM f), ${`cancel-command-not-confirmed:${command.id}`})`,
     sql`
       UPDATE return_submissions SET state = 'cancelled'
        WHERE id IN ${ids}
          AND order_id = ${orderId}
-         AND holder = 'cancellation' AND holder_command IS NOT DISTINCT FROM ${command?.id ?? null}::uuid
+         AND holder = 'cancellation' AND holder_command = ${command.id}::uuid
          AND ${cancellableAccepted(sql`return_submissions`)}`,
     // Codex F5: the physical parcel goes with them — each cancelled
     // submission's shipment, and every parcel left with no live shipment
@@ -815,15 +838,6 @@ export async function finishCancellation(
          AND NOT EXISTS (SELECT 1 FROM return_shipments other
                           WHERE other.registration_id = r.id AND other.cancelled_at IS NULL)`,
     resetSubmissionLinesStatement(orderId, ids),
-    // K4: a method change of a submission cancelled here no longer has a
-    // parcel to collect — failed (`cancelled`), its unsent emails
-    // superseded, ops alerted, in this same transaction.
-    targetLostStatement(
-      sql`mc.submission_id IN ${ids} AND mc.order_id = ${orderId}
-          AND EXISTS (SELECT 1 FROM return_submissions cs WHERE cs.id = mc.submission_id AND ${cancelledState(sql`cs`)})`,
-      "cancelled",
-      command ? `the parcel was cancelled by registration command ${command.id}` : "the customer cancelled the return"
-    ),
     // F7: the notice, keyed by the submission it is about; a rerun finds it.
     sql`
       INSERT INTO shipment_effects (shipment_id, kind, command_key)
@@ -834,7 +848,6 @@ export async function finishCancellation(
       ON CONFLICT (shipment_id, kind, command_key) DO NOTHING
       RETURNING id`,
   ]);
-  for (const a of targetLostAlerts(rowsOf(results[results.length - 2])[0])) noteQueued(a);
   return rowsOf(results[results.length - 1]).map((r) => String(r.id));
 }
 

@@ -50,7 +50,11 @@ export const MIGRATIONS = [
   "drizzle/0023_submission_payments.sql",
   "drizzle/0024_payment_refunds.sql",
   "drizzle/0025_method_changes.sql",
+  "drizzle/0026_cancel_commands_and_collection.sql",
 ];
+
+/** drizzle/0026 (K1): obligations conditional on a cancel command, emptied before the commands. */
+export const CANCEL_COMMANDS_RESET = `DELETE FROM payment_refunds WHERE command_id IS NOT NULL;`;
 
 /** drizzle/0025's rows, emptied before the shipments, payments and submissions they reference. */
 export const METHOD_CHANGES_RESET_HEAD = `
@@ -110,6 +114,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
   const withSubmissionPayments = migrations.includes("drizzle/0023_submission_payments.sql");
   const withPaymentRefunds = migrations.includes("drizzle/0024_payment_refunds.sql");
   const withMethodChanges = migrations.includes("drizzle/0025_method_changes.sql");
+  const withCancelCommands = migrations.includes("drizzle/0026_cancel_commands_and_collection.sql");
   const pg = new PGlite();
   const ready = (async () => {
     await pg.exec(createTableFromSchema(schema.orders));
@@ -132,6 +137,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
       DELETE FROM legacy_replacement_census; DELETE FROM replacement_funding_decisions; DELETE FROM reconciliation_voids;
       DELETE FROM hold_draft_releases; DELETE FROM settlement_holds; DELETE FROM replacement_lines; DELETE FROM settlement_operations;
       ${withMethodChanges ? METHOD_CHANGES_RESET_HEAD : ""}
+      ${withCancelCommands ? CANCEL_COMMANDS_RESET : ""}
       ${withParcels ? PARCEL_TABLES_RESET : ""}
       ${withSelfWoken ? "UPDATE return_submissions SET self_woken_attempt_id = NULL WHERE self_woken_attempt_id IS NOT NULL;" : ""}
       DELETE FROM tracking_attempts; DELETE FROM shipment_effects; DELETE FROM return_labels;

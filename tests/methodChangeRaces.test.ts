@@ -220,7 +220,7 @@ describe.skipIf(!pg16Available)("method change races under two connections (Post
     ]);
     expect(reissue).toMatch(/^refused: held/);
     expect(cancel).toBe("held");
-    expect(registration).toMatch(/held — a method change holds a member/);
+    expect(registration).toMatch(/held — a method change or a settlement hold holds a member/);
     expect(await q(`SELECT holder, holder_method_change FROM return_submissions WHERE id = $1`, [submissionId])).toEqual([
       { holder: "method_change", holder_method_change: C1 },
     ]);

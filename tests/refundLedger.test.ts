@@ -6,6 +6,7 @@ import { bindPaidSubmission, seedSubmission } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import { sys } from "./support/verified";
 import type { RefundDispatch } from "@/lib/server/refundPayment";
+import { cancelRecoveryForTests } from "./support/cancelRecovery";
 
 // Change-method B1, R3-2 (plan rev 3): the refund ledger (drizzle/0024
 // `payment_refunds`) is owned by the PAYMENT. Planners insert; the executor
@@ -293,9 +294,9 @@ describe("R3-2: owned by the payment, recovered whatever became of the submissio
     const { paymentId } = await paid();
     await request(paymentId);
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    const report = await recoverSettlements(sys, { deadline: FAR() });
+    const report = await recoverSettlements(sys, { deadline: FAR(), cancellation: cancelRecoveryForTests() });
     expect(report.paymentRefunds).toEqual([{ paymentId, state: "confirmed", refunded: true, detail: null }]);
-    expect((await recoverSettlements(sys, { deadline: FAR() })).paymentRefunds).toEqual([]);
+    expect((await recoverSettlements(sys, { deadline: FAR(), cancellation: cancelRecoveryForTests() })).paymentRefunds).toEqual([]);
     expect(stripe.sent).toEqual([`payment-refund:${paymentId}|pi_1`]);
   });
 

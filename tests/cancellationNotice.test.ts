@@ -3,6 +3,7 @@ import { settlementDatabase } from "./support/settlementDb";
 import { seedSubmission } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import { vid, vsub } from "./support/verified";
+import { heldByConfirmedCancel } from "./support/cancelCommand";
 
 // Codex whole-branch review (35f2719) finding 7 / fix F7: the customer's
 // cancellation email was a direct Postmark send AFTER the cancellation
@@ -45,11 +46,16 @@ const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(t
 /** An accepted CORREOS submission (with its shipment), held by its customer's cancellation. */
 async function heldForCancellation() {
   const s = await seedSubmission(env.pg, { lines: [line(1)], parcel: { received: "none" } });
-  await q(`UPDATE return_submissions SET holder = 'cancellation', holder_since = now() WHERE id = $1`, [s.id]);
+  await heldByConfirmedCancel(env.pg, s.id);
   return s;
 }
 const finish = async (orderId: string, id: string) =>
-  (await import("@/lib/server/submissionScope")).finishCancellation(vid(orderId), [vsub(orderId, id)]);
+  (await import("@/lib/server/submissionScope")).finishCancellation(vid(orderId), [vsub(orderId, id)], await commandOf(id));
+/** The cancel command holding `submissionId` (K1: finishCancellation finishes it). */
+const commandOf = async (submissionId: string) => {
+  const [row] = await q(`SELECT holder_command AS id FROM return_submissions WHERE id = $1`, [submissionId]);
+  return { id: String(row?.id) };
+};
 const noticesOf = (submissionId: string) =>
   q(`SELECT e.id, e.kind, e.command_key, e.state FROM shipment_effects e JOIN return_shipments sh ON sh.id = e.shipment_id
       WHERE sh.submission_id = $1 AND e.seq IS NULL ORDER BY e.created_at`, [submissionId]);
@@ -137,7 +143,8 @@ describe("F7 — the cancellation notice is durable with the cancellation", () =
   it("finishing again (a rerun) queues no second notice", async () => {
     const s = await heldForCancellation();
     await finish("100", s.id);
-    expect(await finish("100", s.id)).toEqual([]);
+    // K1: the command is finished with the first write; a rerun is refused whole.
+    await expect(finish("100", s.id)).rejects.toThrow(/cancel-command-not-confirmed/);
     expect(await noticesOf(s.id)).toHaveLength(1);
   });
 });

@@ -6,6 +6,8 @@ import { insertFrozenReleaseHold, planFor, seedSubmission } from "./support/sett
 import { line } from "./support/planFixtures";
 import { giftCardObject, orderObject, refundObject, returnObject } from "./support/shopifyEvidence";
 import { configureShopify } from "./support/serviceEnv";
+import { confirmClaimedCancel } from "./support/cancelCommand";
+import { cancelRecoveryForTests } from "./support/cancelRecovery";
 
 // Settlement refuses before the claim without Shopify keys (F2a).
 configureShopify();
@@ -221,7 +223,7 @@ describe("ownership changes never touch the financial attempt (finding 1)", () =
     const { op } = await takeoverDiedBeforeResend();
     answers.SettlementOrderRefunds = () => ({ data: { order: { refunds: [refundObject(op.request.check)] } } });
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
+    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() });
     expect(report.ran).toContainEqual({ op: op.id, kind: "root_refund", from: "claimed", result: "done" });
     expect(refundKeys()).toEqual([`${op.id}:1`]);
   });
@@ -230,7 +232,7 @@ describe("ownership changes never touch the financial attempt (finding 1)", () =
     const { op, firstDispatch } = await takeoverDiedBeforeResend();
     answers.SettlementOrderRefunds = () => ({ data: { order: { refunds: [] } } });
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
+    await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() });
     expect(refundKeys()).toEqual([`${op.id}:1`, `${op.id}:1`]);
     const row = await opState(op.id);
     expect(row.attempt).toBe(1);
@@ -507,7 +509,7 @@ describe("the exchange order", () => {
     await env.pg.query("UPDATE settlement_operations SET updated_at = now() - interval '1 hour'");
     answers.SettlementExchangeOrderEvidence = () => ({ data: { orders: { nodes: [] } } });
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
+    await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() });
     expect(sent.filter((s) => s.name === "SettlementOrderCreate")).toHaveLength(1);
     expect((await opState(op.id)).state).toBe("unresolved");
   });
@@ -522,7 +524,7 @@ describe("recovery", () => {
     await env.pg.query("UPDATE settlement_operations SET updated_at = now() - interval '1 hour'");
     answers.SettlementReturnEvidence = () => ({ data: { return: returnObject(op.request.check) } });
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
+    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() });
     expect(report.ran).toEqual([{ op: op.id, kind: "process_refund", from: "dispatched", result: "done" }]);
     expect((await q("SELECT refunded FROM productsorder WHERE id=1"))[0].refunded).toBe(true);
     // Recovery judged from evidence; it did not send the mutation again.
@@ -545,14 +547,14 @@ describe("recovery", () => {
     expect(await run(sys, goods.id)).toBe("done"); // the return is now CLOSED in Shopify
     expect(await run(sys, card.id)).toBe("rejected");
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    await recoverSettlements(sys, { deadline: Date.now() + 60_000 }); // refused again
+    await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() }); // refused again
     expect((await q("SELECT dedupe_key FROM ops_alerts")).map((a) => a.dedupe_key)).toEqual([
       `settlement-rejected:${card.id}`,
     ]);
     answers.SettlementGiftCardCreate = () => ({
       data: { giftCardCreate: { giftCard: giftCardObject(card.request.check), userErrors: [] } },
     });
-    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
+    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() });
     expect(report.ran).toContainEqual({ op: card.id, kind: "gift_card", from: "rejected", result: "done" });
     expect((await q("SELECT settled_at FROM submission_lines WHERE submission_id=$1", [seeded.id]))[0].settled_at).not.toBeNull();
   });
@@ -561,7 +563,7 @@ describe("recovery", () => {
     const { seeded, plan } = await admitted();
     await env.pg.query("UPDATE settlement_operations SET state='done' WHERE id=$1", [plan.ops[0].id]);
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
+    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() });
     expect(report.finalized).toEqual([{ submission: seeded.id, lines: [1] }]);
   });
 });
@@ -581,7 +583,7 @@ describe("ownership of the rows (S2 plan L2)", () => {
     const seeded = await seedSubmission(env.pg, { parcel: { received: "none" } }) // not collected: cancellable (R4);
     const c = await import("@/lib/server/submissionScope");
     expect(await c.claimForCancellation(vsub(seeded.orderId, seeded.id))).toBe("claimed");
-    await c.finishCancellation(vid(seeded.orderId), [vsub(seeded.orderId, seeded.id)]);
+    await c.finishCancellation(vid(seeded.orderId), [vsub(seeded.orderId, seeded.id)], await confirmClaimedCancel(env.pg, seeded.id));
     expect((await q("SELECT state FROM return_submissions WHERE id=$1", [seeded.id]))[0].state).toBe("cancelled");
     expect((await q("SELECT confirmed, return_line_item_id FROM productsorder WHERE id=1"))[0]).toEqual({
       confirmed: false,
@@ -589,11 +591,13 @@ describe("ownership of the rows (S2 plan L2)", () => {
     });
   });
 
-  it("releasing a cancellation gives settlement the submission back", async () => {
-    const seeded = await seedSubmission(env.pg);
-    const c = await import("@/lib/server/submissionScope");
-    await c.claimForCancellation(vsub(seeded.orderId, seeded.id));
-    await c.releaseCancellation(vsub(seeded.orderId, seeded.id));
+  it("a cancel that ends without cancelling (K1: its command refused) gives settlement the submission back", async () => {
+    const seeded = await seedSubmission(env.pg, { parcel: { received: "none" } }); // not collected: cancellable (R4)
+    const { claimSubmissionForCancellation } = await import("@/lib/submissionCancellation");
+    const claim = await claimSubmissionForCancellation(vsub(seeded.orderId, seeded.id));
+    if (!claim.ok) throw new Error(`not claimed: ${claim.reason}`);
+    const { loadCommand, refuseCustomerCancel } = await import("@/lib/cancellation/customer");
+    expect(await refuseCustomerCancel(vid(seeded.orderId), (await loadCommand(claim.commandId))!, "test")).toBe(true);
     expect((await q("SELECT holder FROM return_submissions WHERE id=$1", [seeded.id]))[0].holder).toBeNull();
   });
 
@@ -603,7 +607,7 @@ describe("ownership of the rows (S2 plan L2)", () => {
     const sub = vsub(seeded.orderId, seeded.id);
     expect(await c.claimForCancellation(sub)).toBe("claimed");
     expect(await c.claimForCancellation(sub)).toBe("cancelled");
-    await c.finishCancellation(vid(seeded.orderId), [sub]);
+    await c.finishCancellation(vid(seeded.orderId), [sub], await confirmClaimedCancel(env.pg, seeded.id));
     expect(await c.claimForCancellation(sub)).toBe("cancelled");
   });
 });
@@ -658,7 +662,7 @@ describe("F2a: an environment without Shopify keys runs nothing", () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       const { recoverSettlements } = await import("@/lib/settlement/recovery");
-      const report = await withoutShopify(() => recoverSettlements(sys, { deadline: Date.now() + 60_000 }));
+      const report = await withoutShopify(() => recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() }));
 
       expect(report.ran).toEqual([
         expect.objectContaining({ op: op.id, result: "not-configured", reason: expect.stringContaining("Shopify not configured") }),

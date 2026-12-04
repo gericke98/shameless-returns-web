@@ -4,6 +4,7 @@ import { pg16Available, startPg16 } from "./support/pg16";
 import { seedSubmission, planFor } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import { sys, vid, vsub } from "./support/verified";
+import { heldByConfirmedCancel } from "./support/cancelCommand";
 
 // F4-4a R3-5 on two (and three) real connections: every writer takes the one
 // lock order — submission → shipment(s) → registration → effect / command →
@@ -172,9 +173,9 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
     const { finishCancellation } = await import("@/lib/server/submissionScope");
     await pg16.reset();
     const s = await seedSubmission(pg16.pool as any, { lines: [line(1)] });
-    await pg16.pool.query(`UPDATE return_submissions SET holder = 'cancellation', holder_since = now() WHERE id = $1`, [s.id]);
+    const command = await heldByConfirmedCancel(pg16.pool as any, s.id);
     const [{ id: shipmentId }] = (await pg16.pool.query(`SELECT id FROM return_shipments WHERE submission_id = $1`, [s.id])).rows;
-    const out = await whileHeld("return_submissions", s.id, () => finishCancellation(vid("100"), [vsub("100", s.id)]), [
+    const out = await whileHeld("return_submissions", s.id, () => finishCancellation(vid("100"), [vsub("100", s.id)], command), [
       ["return_shipments", shipmentId],
       ["parcel_registrations", s.registrationId!],
     ]);
@@ -314,14 +315,14 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
     for (let round = 0; round < 6; round += 1) {
       await pg16.reset();
       const s = await seedSubmission(pg16.pool as any, { lines: [line(1)], parcel: { received: "none" } });
-      await pg16.pool.query(`UPDATE return_submissions SET holder = 'cancellation', holder_since = now() WHERE id = $1`, [s.id]);
+      const command = await heldByConfirmedCancel(pg16.pool as any, s.id);
       const ret = {
         id: `RET ${s.registrationId}`, internal_status: "RECEIVED", time_processed: "2026-10-17T09:05:00",
         items: [{ sku: "SKU-1", quantity: "1", quantity_received: "1" }],
       } as any;
       const writers = [
         () => observe(s.registrationId!, ret),
-        () => finishCancellation(vid("100"), [vsub("100", s.id)]),
+        () => finishCancellation(vid("100"), [vsub("100", s.id)], command),
       ];
       const order = round % 2 === 0 ? writers : [...writers].reverse();
       const results = await Promise.allSettled(order.map((w) => w()));

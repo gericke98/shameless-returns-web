@@ -39,6 +39,8 @@ describe("claimSubmissionForCancellation", () => {
         returnId: "gid://shopify/Return/1",
         payments: [{ id: await paymentOf(a.id), paymentIntent: "pi_a" }],
       },
+      // K1: the command that holds it, and owns its conditional refunds.
+      commandId: expect.any(String),
     });
     expect(await holders()).toEqual(["cancellation"]);
   });

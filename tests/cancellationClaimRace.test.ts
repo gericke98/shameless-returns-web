@@ -4,6 +4,7 @@ import { pg16Available, startPg16 } from "./support/pg16";
 import { processingSubmission } from "./support/lifecycleFixture";
 import { vid } from "./support/verified";
 import { transactionsOver, type Statement } from "@/db/transactions";
+import { confirmClaimedCancel } from "./support/cancelCommand";
 
 // Gap a (F4-1 fix round, G2): no effect may be claimed while a customer
 // cancellation holds the submission. The cancellation decides from our data
@@ -133,7 +134,7 @@ describe.skipIf(!pg16Available)("a cancellation hold and a lifecycle claim under
 
     // The cancellation's read is the truth, and it finishes.
     expect((await storedAmphoraReturns(vid(ORDER), [sub.id])).get(sub.id)).toMatchObject({ kind: "none" });
-    await finishCancellation(vid(ORDER), [sub]);
+    await finishCancellation(vid(ORDER), [sub], await confirmClaimedCancel(env.pool as any, sub.id));
     expect(await q(`SELECT state, holder FROM return_submissions WHERE id = $1`, [sub.id])).toEqual([{ state: "cancelled", holder: "cancellation" }]);
     // Cancelled: still nothing may be claimed.
     await expect(runCreate()).rejects.toSatisfy((e: unknown) => FatalError.is(e));

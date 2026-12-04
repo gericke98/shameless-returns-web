@@ -71,6 +71,28 @@ describe("readOrderReturns", () => {
     expect(await readOrderReturns(ORDER, vi.fn().mockResolvedValueOnce(reply))).toMatchObject({ ok: false });
   });
 
+  it("Codex P2: a cursor that repeats is unreadable, and no further page is asked for", async () => {
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(answer([], "same"))
+      .mockResolvedValueOnce(answer([], "same"))
+      .mockResolvedValueOnce(answer([]));
+    expect(await readOrderReturns(ORDER, transport)).toEqual({ ok: false, reason: expect.stringMatching(/page 2.*cursor "same" repeated/) });
+    expect(transport.mock.calls.map(([, v]) => v.after)).toEqual([null, "same"]);
+  });
+
+  it("Codex P2: a cycle over several cursors is unreadable, and no further page is asked for", async () => {
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(answer([], "a"))
+      .mockResolvedValueOnce(answer([], "b"))
+      .mockResolvedValueOnce(answer([], "c"))
+      .mockResolvedValueOnce(answer([], "a"))
+      .mockResolvedValueOnce(answer([]));
+    expect(await readOrderReturns(ORDER, transport)).toEqual({ ok: false, reason: expect.stringMatching(/page 4.*cursor "a" repeated/) });
+    expect(transport.mock.calls.map(([, v]) => v.after)).toEqual([null, "a", "b", "c"]);
+  });
+
   it("a failure on page two is unreadable — what page one said is not kept", async () => {
     const transport = vi
       .fn()

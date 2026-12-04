@@ -9,7 +9,8 @@
 // through the settlement transport (one pinned API version).
 //
 // Complete or nothing: no answer, top-level errors, no order, a body of an
-// unknown shape, a page that claims more without a cursor, or a return with
+// unknown shape, a page that claims more without a cursor or with a cursor
+// already seen (a repeat or a cycle), or a return with
 // more line items than one page returns is `ok: false`. Whatever earlier pages
 // said is dropped with it.
 //
@@ -73,6 +74,10 @@ export async function readOrderReturns(
   const returns: ShopifyOrderReturn[] = [];
   let orderCreatedAt: Date | null = null;
   let after: string | null = null;
+  // Every cursor Shopify handed us. One seen again means the pages loop (a
+  // repeat or a cycle): the read cannot be completed, so it is unreadable —
+  // refused before another request, never cut off at an arbitrary page count.
+  const seen = new Set<string>();
   for (let page = 1; ; page += 1) {
     const reply = await transport(ORDER_RETURNS, { id, after });
     const where = `order ${shopifyOrderId} returns page ${page}`;
@@ -101,6 +106,8 @@ export async function readOrderReturns(
     const { hasNextPage, endCursor } = parsed.data.returns.pageInfo;
     if (!hasNextPage) return { ok: true, orderCreatedAt, returns };
     if (!endCursor) return { ok: false, reason: `${where}: more returns, but no cursor to read them` };
+    if (seen.has(endCursor)) return { ok: false, reason: `${where}: cursor ${JSON.stringify(endCursor)} repeated — the pages loop` };
+    seen.add(endCursor);
     after = endCursor;
   }
 }

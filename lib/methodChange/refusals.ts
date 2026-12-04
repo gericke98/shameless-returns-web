@@ -65,6 +65,8 @@ export const PICKUP_MIN_DAYS_PAY_LINK = 4;
 export const METHOD_CHANGE_CONFIRM_REFUSALS = [
   /** The change is not waiting for a date (its ticket was not sent, or it is already confirmed, done or failed). */
   "not-awaiting-confirmation",
+  /** The change's frozen parcel is no longer this return's live parcel (re-issued or cancelled): a booking on it is not the return's (K4). */
+  "target-not-current",
   /** The ticket named is not the one the change's pickup wrote on. */
   "ticket-mismatch",
   /** Amphora does not list that ticket on the change's frozen Amphora order. */

@@ -235,6 +235,8 @@ Generated from `ChangeFailure` (`lib/methodChange/states.ts`) by tests/gatewayDo
 | --- | --- |
 | `effect-refused` | The approve or the ticket got a definitive "no" after the commit; the collection is arranged by hand. |
 | `pay-link-not-created` | The pay link was definitively not created (Stripe refused it); nothing changed and the return may be changed again. |
+| `target-replaced` | The parcel the change was arranging a collection for was re-issued as a new parcel; the old booking no longer applies (K4). |
+| `cancelled` | The return was cancelled (by the customer or an operator) while its collection was being arranged or after it was booked (K4). |
 <!-- /enum:failure -->
 
 <!-- enum:command-state -->
@@ -334,6 +336,7 @@ Generated from `MethodChangeConfirmRefusal` (`lib/methodChange/refusals.ts`) by 
 | value | meaning |
 | --- | --- |
 | `not-awaiting-confirmation` | The change is not waiting for a date (its ticket was not sent, or it is already confirmed, done or failed). |
+| `target-not-current` | The change's frozen parcel is no longer this return's live parcel (re-issued or cancelled): a booking on it is not the return's (K4). |
 | `ticket-mismatch` | The ticket named is not the one the change's pickup wrote on. |
 | `ticket-not-on-order` | Amphora does not list that ticket on the change's frozen Amphora order. |
 | `message-not-found` | Amphora lists no message of its own with that stamp on that ticket. |

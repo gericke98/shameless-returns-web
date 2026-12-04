@@ -22,3 +22,15 @@ export function opsAlertInsert(alert: OpsAlert, onlyIf?: SQL): SQL {
     ON CONFLICT (dedupe_key) DO NOTHING
     RETURNING id`;
 }
+
+/**
+ * The same insert for a SET of alerts a statement decides (one per row its
+ * data-modifying CTE changed): `rows` is a SELECT of exactly
+ * (dedupe_key, subject, body). Rows: `[{ dedupe_key, subject }]` of those queued.
+ */
+export function opsAlertRowsInsert(rows: SQL): SQL {
+  return sql`INSERT INTO ops_alerts (dedupe_key, subject, body)
+    SELECT a.dedupe_key::text, a.subject::text, a.body::text FROM (${rows}) AS a (dedupe_key, subject, body)
+    ON CONFLICT (dedupe_key) DO NOTHING
+    RETURNING dedupe_key, subject`;
+}

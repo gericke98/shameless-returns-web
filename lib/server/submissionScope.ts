@@ -35,6 +35,8 @@ import {
   takesTracking,
 } from "@/lib/submissionStates";
 import { boundSubmission, type VerifiedOrderId, type VerifiedSubmission } from "./identity";
+import { targetLostAlerts, targetLostStatement } from "@/lib/methodChange/target";
+import { noteQueued } from "./opsAlertOutbox";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -813,6 +815,15 @@ export async function finishCancellation(
          AND NOT EXISTS (SELECT 1 FROM return_shipments other
                           WHERE other.registration_id = r.id AND other.cancelled_at IS NULL)`,
     resetSubmissionLinesStatement(orderId, ids),
+    // K4: a method change of a submission cancelled here no longer has a
+    // parcel to collect — failed (`cancelled`), its unsent emails
+    // superseded, ops alerted, in this same transaction.
+    targetLostStatement(
+      sql`mc.submission_id IN ${ids} AND mc.order_id = ${orderId}
+          AND EXISTS (SELECT 1 FROM return_submissions cs WHERE cs.id = mc.submission_id AND ${cancelledState(sql`cs`)})`,
+      "cancelled",
+      command ? `the parcel was cancelled by registration command ${command.id}` : "the customer cancelled the return"
+    ),
     // F7: the notice, keyed by the submission it is about; a rerun finds it.
     sql`
       INSERT INTO shipment_effects (shipment_id, kind, command_key)
@@ -823,6 +834,7 @@ export async function finishCancellation(
       ON CONFLICT (shipment_id, kind, command_key) DO NOTHING
       RETURNING id`,
   ]);
+  for (const a of targetLostAlerts(rowsOf(results[results.length - 2])[0])) noteQueued(a);
   return rowsOf(results[results.length - 1]).map((r) => String(r.id));
 }
 

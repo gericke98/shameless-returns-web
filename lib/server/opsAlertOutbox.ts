@@ -43,7 +43,7 @@ export function opsAlertStatement(alert: OpsAlert, onlyIf?: SQL): SQL {
 }
 
 /** The log line every queued alert gets. */
-export function noteQueued(alert: OpsAlert): void {
+export function noteQueued(alert: Pick<OpsAlert, "dedupeKey" | "subject">): void {
   console.error(`[ops] queued ${alert.dedupeKey}: ${alert.subject}`);
 }
 

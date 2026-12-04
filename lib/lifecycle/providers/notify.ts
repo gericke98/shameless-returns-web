@@ -40,6 +40,7 @@ import { CHANGE_NOTIFY_TEMPLATES, changeKey, type ChangeNotifyTemplate } from "@
 import { bookedSentStatement, changeEffectRunnable } from "@/lib/methodChange/outcomes";
 import { isChangeArranging, isChangeAwaitingPayment, isChangeBooked } from "@/lib/methodChange/states";
 import { isSelfOnlyNotice, selfNoticeClaimGuard } from "@/lib/lifecycle/selfNotices";
+import { changeTargetCurrent, TARGET_NOT_CURRENT_REASON } from "@/lib/methodChange/target";
 import { notifyConfig } from "./config";
 
 /**
@@ -153,6 +154,13 @@ export function render(request: Pick<NotifyRequest, "locale" | "vars">): EmailPa
   }
 }
 
+/** Over the claim's `e` and `sh`: the booked email's change still owns this shipment and its frozen target is current. */
+const bookedClaimGuard = {
+  holds: sql`EXISTS (SELECT 1 FROM method_changes bmc
+                      WHERE bmc.id = e.method_change_id AND bmc.shipment_id = sh.id AND ${changeTargetCurrent(sql`bmc`)})`,
+  reason: TARGET_NOT_CURRENT_REASON,
+};
+
 const isChangeTemplate = (t: NotifyTemplate): t is ChangeNotifyTemplate => (CHANGE_NOTIFY_TEMPLATES as readonly string[]).includes(t);
 
 export function notifyEffect(scope: LifecycleScope, shipmentId: string, commandKey: string): ProviderEffect<NotifyRequest> {
@@ -183,6 +191,10 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, commandK
     // K6: a SELF-only notice is sent only while the return is self-shipped
     // (lib/lifecycle/selfNotices.ts — the same set the change supersedes).
     ...(isSelfOnlyNotice(template) ? { claimGuard: () => selfNoticeClaimGuard } : {}),
+    // K4: "booked for <date>" goes only while the change's frozen parcel is
+    // still the return's live parcel (lib/methodChange/target.ts) — the same
+    // predicate confirm decided on, re-read under the claim's locks.
+    ...(template === "collection-booked" ? { claimGuard: () => bookedClaimGuard } : {}),
     // "Booked for <date>" sent: the change is done (lib/methodChange/outcomes.ts).
     onConfirmed: (_outcome, guard, request) =>
       request?.template === "collection-booked" && request.methodChangeId ? [bookedSentStatement(request.methodChangeId, guard)] : [],

@@ -110,9 +110,10 @@ CREATE TABLE IF NOT EXISTS "method_changes" (
     CHECK ("state" IN ('awaiting_payment', 'unknown', 'committed', 'approved', 'ticket_sent', 'confirmed', 'done',
                        'refused', 'refused_after_payment', 'expired', 'failed')),
   -- K7: a failed change says why, from a closed set; nothing else carries one.
+  -- K4: its parcel re-issued (`target-replaced`) or the return cancelled (`cancelled`).
   CONSTRAINT "method_changes_failure_check"
     CHECK (("state" = 'failed') = ("failure" IS NOT NULL)
-           AND ("failure" IS NULL OR "failure" IN ('effect-refused', 'pay-link-not-created'))),
+           AND ("failure" IS NULL OR "failure" IN ('effect-refused', 'pay-link-not-created', 'target-replaced', 'cancelled'))),
   -- K7: the creation intent is persisted with its first use, only for a pay link.
   CONSTRAINT "method_changes_checkout_intent_check"
     CHECK (("checkout_intent" IS NULL) = ("checkout_requested_at" IS NULL)
@@ -155,8 +156,13 @@ CREATE TABLE IF NOT EXISTS "method_changes" (
             OR ("state" = 'failed' AND "failure" IS DISTINCT FROM 'pay-link-not-created'))
            = ("committed_at" IS NOT NULL)),
   -- R3-3: a confirmed date exists only with who confirmed it and from what.
+  -- K4: a confirmed change whose parcel was then re-issued or cancelled is
+  -- `failed` and keeps the date it had (history, never shown: /success reads
+  -- only a change whose target is current).
   CONSTRAINT "method_changes_confirmed_check"
-    CHECK (("state" IN ('confirmed', 'done')) = ("confirmed_date" IS NOT NULL)
+    CHECK (("state" NOT IN ('confirmed', 'done') OR "confirmed_date" IS NOT NULL)
+           AND ("confirmed_date" IS NULL OR "state" IN ('confirmed', 'done')
+                OR ("state" = 'failed' AND "failure" IN ('target-replaced', 'cancelled')))
            AND ("confirmed_date" IS NULL
                 OR ("confirmed_by" IS NOT NULL AND "confirmation_evidence" IS NOT NULL
                     AND "ticket_message_id" IS NOT NULL AND "confirmed_at" IS NOT NULL)))

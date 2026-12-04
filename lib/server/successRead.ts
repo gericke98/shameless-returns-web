@@ -3,10 +3,12 @@ import "server-only";
 // read for ONE submission of the portal session's order: the pair
 // (session order, submission id) must match, as in `submissionOf`. A read
 // only — no capability is minted (lib/server/identity.ts allows `fromSession`
-// to customerAction alone), and nothing here writes.
+// to customerAction alone), and nothing here writes. K4: a method change is
+// read only while its frozen parcel is still the return's live parcel.
 import { sql } from "drizzle-orm";
 import { readQuery } from "@/db/drizzle";
 import type { SuccessInput } from "@/lib/successPresentation";
+import { changeTargetCurrent } from "@/lib/methodChange/target";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -22,6 +24,7 @@ export async function successInputOf(sessionOrderId: string, submissionId: strin
                                        'confirmedDate', to_char(mc.confirmed_date, 'YYYY-MM-DD'))
                 FROM method_changes mc
                WHERE mc.submission_id = s.id AND mc.order_id = s.order_id AND mc.committed_at IS NOT NULL
+                 AND ${changeTargetCurrent(sql`mc`)}
                ORDER BY mc.committed_at DESC, mc.id LIMIT 1) AS change,
              COALESCE((SELECT json_agg(json_build_object('kind', e.kind, 'seq', e.seq, 'state', e.state,
                                                          'resolution', e.resolution))

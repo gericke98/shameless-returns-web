@@ -41,6 +41,8 @@ import { recordLegacyParcel, recordParcelDecision, type ParcelDecisionPayload } 
 import { bindLegacyPayment, bindNotificationHistory } from "./cutover";
 import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, rowHolders, rowLocks, withFrozenMembers } from "./locks";
 import { heldByMethodChange } from "@/lib/methodChange/holder";
+import { targetLostAlerts, targetLostStatement } from "@/lib/methodChange/target";
+import { noteQueued } from "@/lib/server/opsAlertOutbox";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 const need = (value: string | undefined | null, what: string): string => {
@@ -684,6 +686,10 @@ export async function reissue(
       input.labelId !== null
         ? sql`UPDATE return_labels SET registration_id = ${next} WHERE id = ${input.labelId} AND order_id = ${reg.order_id}`
         : sql`SELECT 1`,
+      // K4: a method change bound to the OLD parcel no longer has it — failed
+      // (`target-replaced`), its unsent emails superseded, ops alerted, here.
+      targetLostStatement(sql`mc.registration_id = ${input.registrationId}::uuid`, "target-replaced",
+        `parcel ${input.registrationId} was re-issued as ${next}`),
     ]));
   } catch (error) {
     const refused = refusalOf(error);
@@ -691,7 +697,10 @@ export async function reissue(
     throw error;
   }
   if (!reissued.ok) return REFUSED_MEMBERSHIP;
-  return `superseded ${input.registrationId} by ${next}`;
+  const [lost] = rowsOf(reissued.value[reissued.value.length - 1]);
+  for (const a of targetLostAlerts(lost)) noteQueued(a);
+  const failed = (typeof lost?.failed === "string" ? JSON.parse(lost.failed) : lost?.failed ?? []) as string[];
+  return `superseded ${input.registrationId} by ${next}` + (failed.length ? `; method change(s) failed (target-replaced): ${failed.join(", ")}` : "");
 }
 
 // ── cancel: the registration command (R3-9) ─────────────────────────────────

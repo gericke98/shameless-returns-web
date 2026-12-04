@@ -104,6 +104,21 @@ describe("drizzle/0025 — the method-change command", () => {
     );
   });
 
+  it("K4: a lost target fails a change with a closed failure; a confirmed one keeps its date, no other failure does", async () => {
+    await seed();
+    await change(CHANGE);
+    expect(await violated(q(`UPDATE method_changes SET state = 'failed', failure = 'target-lost' WHERE id = $1`, [CHANGE]))).toBe(
+      "method_changes_failure_check"
+    );
+    await q(`UPDATE method_changes SET state = 'confirmed', confirmed_date = '2026-12-20', confirmed_by = 'ops',
+               confirmation_evidence = '{}', ticket_message_id = 'm1', confirmed_at = now() WHERE id = $1`, [CHANGE]);
+    expect(await violated(q(`UPDATE method_changes SET state = 'failed', failure = 'effect-refused' WHERE id = $1`, [CHANGE]))).toBe(
+      "method_changes_confirmed_check"
+    );
+    await q(`UPDATE method_changes SET state = 'failed', failure = 'target-replaced' WHERE id = $1`, [CHANGE]);
+    await q(`UPDATE method_changes SET failure = 'cancelled' WHERE id = $1`, [CHANGE]);
+  });
+
   it("holder 'method_change' names its change, and only it does", async () => {
     await seed();
     await change(CHANGE);

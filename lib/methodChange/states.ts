@@ -11,6 +11,7 @@
 //      ├─pay link definitively not created─▶ failed (pay-link-not-created)
 //      └─creation unknown past the key's 24 h─▶ unknown ─operator─▶ awaiting_payment | failed
 //   refused (at request) · failed (approve or ticket refused)
+//   committed | approved | ticket_sent | confirmed ─parcel reissued / return cancelled─▶ failed (K4)
 //
 // NOT "use server".
 import { sql, type SQL } from "drizzle-orm";
@@ -47,6 +48,10 @@ export const CHANGE_FAILURES = [
   "effect-refused",
   /** The pay link was definitively not created (Stripe refused it); nothing changed and the return may be changed again. */
   "pay-link-not-created",
+  /** The parcel the change was arranging a collection for was re-issued as a new parcel; the old booking no longer applies (K4). */
+  "target-replaced",
+  /** The return was cancelled (by the customer or an operator) while its collection was being arranged or after it was booked (K4). */
+  "cancelled",
 ] as const;
 export type ChangeFailure = (typeof CHANGE_FAILURES)[number];
 
@@ -64,6 +69,8 @@ const TICKET_SENT: States = ["ticket_sent"];
 /** The collection is not dated yet: the approve or the ticket is still owed an answer. */
 const ARRANGING: States = ["committed", "approved", "ticket_sent"];
 const BOOKED: States = ["confirmed", "done"];
+/** K4: bound to its frozen target — a reissue or a cancellation of that parcel fails it (cm-plan K record). */
+const TARGET_BOUND: States = ["committed", "approved", "ticket_sent", "confirmed"];
 /** The approve or the ticket got a definitive "no" after the commit. */
 const FAILED: States = ["failed"];
 
@@ -79,6 +86,7 @@ export const changeArranging = (mc: SQL) => stateIn(mc, ARRANGING);
 const UNKNOWN: States = ["unknown"];
 export const changeUnknown = (mc: SQL) => stateIn(mc, UNKNOWN);
 export const changeFailed = (mc: SQL) => stateIn(mc, FAILED);
+export const changeTargetBound = (mc: SQL) => stateIn(mc, TARGET_BOUND);
 
 const member = (states: States) => (state: string) => (states as readonly string[]).includes(state);
 export const isChangeTerminal = member(TERMINAL);

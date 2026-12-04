@@ -19,7 +19,8 @@ import "server-only";
 //      `message-ambiguous` — never a pick. The evidence is the matched body.
 //      A failed read writes nothing (`unavailable`).
 //   3. ONE transaction, under the lifecycle locks then the change row: the
-//      refusal expression decides; the attempt row is written with the
+//      refusal expression decides — K4: the change's frozen parcel must still
+//      be the return's live parcel (`target-not-current` otherwise); the attempt row is written with the
 //      answer; a confirmation also writes the change (`confirmed`, the date,
 //      who, the evidence) and inserts the "booked for <date>" email — the
 //      only place that email is ever inserted.
@@ -38,6 +39,7 @@ import { madridToday } from "./eligibility";
 import { bookedKey } from "./keys";
 import type { MethodChangeConfirmRefusal } from "./refusals";
 import { changeTicketSent } from "./states";
+import { changeTargetCurrent } from "./target";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -182,6 +184,7 @@ export async function confirmMethodChange(
       d AS (
         SELECT CASE
           WHEN NOT ${changeTicketSent(sql`mc`)} THEN 'not-awaiting-confirmation'
+          WHEN NOT ${changeTargetCurrent(sql`mc`)} THEN 'target-not-current'
           WHEN mc.ticket_id IS DISTINCT FROM ${input.request.ticketId} THEN 'ticket-mismatch'
           WHEN NOT ${seen.ticketOnOrder}::boolean THEN 'ticket-not-on-order'
           WHEN ${seen.matches}::int > 1 THEN 'message-ambiguous'
@@ -207,6 +210,7 @@ export async function confirmMethodChange(
                ticket_message_id = ${input.request.ticketMessageId}, confirmed_at = now(), updated_at = now()
           FROM ins
          WHERE mc.id = ${input.changeId}::uuid AND ins.state = 'confirmed' AND ${changeTicketSent(sql`mc`)}
+           AND ${changeTargetCurrent(sql`mc`)}
         RETURNING mc.id, mc.shipment_id
       ),
       booked AS (

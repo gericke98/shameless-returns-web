@@ -107,8 +107,9 @@ export async function cancelReturnHandler(
   if (!command) throw new Error(`cancel command ${commandId} vanished after its claim`);
 
   // 1. The submission's OWN Amphora return, by the id Amphora gave us and we
-  //    stored — never derived from the order (#313313).
-  const found = (await storedAmphoraReturns(orderId, [sub.id])).get(sub.id);
+  //    stored — never derived from the order (#313313) — in the parcel the
+  //    command froze at its claim (cm-plan Q2), never a later one.
+  const found = (await storedAmphoraReturns(orderId, [sub.id], { registrationId: command.registration_id })).get(sub.id);
   if (found?.kind !== "stored" && found?.kind !== "none") {
     const why = `the Amphora return to cancel is not known from our data (${found?.kind === "missing" ? found.why : "not read"})`;
     await refuseCustomerCancel(orderId, command, why);

@@ -117,7 +117,7 @@ describe("a submission held by a method change is refused `held` (R3-7)", () => 
       return out;
     });
     try {
-      expect(await ops.reissue(sys, input, { write: true })).toMatch(/^refused: held — a method change holds this parcel/);
+      expect(await ops.reissue(sys, input, { write: true })).toMatch(/^refused: held — a cancellation, a method change, a settlement hold or the collection ask holds this parcel/);
     } finally {
       spy.mockRestore();
     }
@@ -126,7 +126,7 @@ describe("a submission held by a method change is refused `held` (R3-7)", () => 
 
   it("a registration cancel: refused held by name, no command left open, no provider called", async () => {
     const { registrationId, submissionId } = await held();
-    expect(await ops.cancelRegistration(sys, { registrationId, by: "santi" }, providers, { write: true })).toMatch(/held — a method change or a settlement hold holds a member/);
+    expect(await ops.cancelRegistration(sys, { registrationId, by: "santi" }, providers, { write: true })).toMatch(/held — a cancellation, a method change, a settlement hold or the collection ask holds a member/);
     expect(await q(`SELECT count(*)::int AS n FROM registration_commands`)).toEqual([{ n: 0 }]);
     expect(await holderOf(submissionId)).toEqual({ holder: "method_change", holder_method_change: CHANGE });
   });

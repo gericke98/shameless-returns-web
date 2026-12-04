@@ -29,10 +29,16 @@ const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 /** amphora_create states that prove nothing was created at Amphora. */
 const NEVER_CREATED = new Set(["undispatched", "refused", "rejected"]);
 
-/** The stored Amphora return of each of `submissionIds` (all of order `orderId`), by submission id. */
+/**
+ * The stored Amphora return of each of `submissionIds` (all of order
+ * `orderId`), by submission id. cm-plan Q2: `within` binds the read to ONE
+ * parcel — a cancel command's frozen registration — so a member whose
+ * shipment travels in any other parcel reads `missing`, never that parcel's id.
+ */
 export async function storedAmphoraReturns(
   orderId: VerifiedOrderId,
-  submissionIds: readonly string[]
+  submissionIds: readonly string[],
+  within?: { registrationId: string }
 ): Promise<Map<string, StoredAmphoraReturn>> {
   const rows = rowsOf(
     await readQuery(sql`
@@ -62,6 +68,8 @@ export async function storedAmphoraReturns(
     const [r] = found;
     if (r.shipment_id === null) {
       out.set(id, { kind: "missing", why: `submission ${id} has no shipment recorded (submitted before the lifecycle)` });
+    } else if (within && String(r.registration_id) !== within.registrationId) {
+      out.set(id, { kind: "missing", why: `submission ${id} no longer travels in parcel ${within.registrationId} (the cancel command's)` });
     } else if (r.amphora_return_id) {
       out.set(id, { kind: "stored", returnId: String(r.amphora_return_id) });
     } else if (

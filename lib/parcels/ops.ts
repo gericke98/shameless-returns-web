@@ -41,7 +41,6 @@ import { rowNotHeldBySettlement } from "@/lib/server/submissionScope";
 import { recordLegacyParcel, recordParcelDecision, type ParcelDecisionPayload } from "./legacyParcel";
 import { bindLegacyPayment, bindNotificationHistory } from "./cutover";
 import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, rowHolders, rowLocks, withFrozenMembers } from "./locks";
-import { heldByMethodChange } from "@/lib/methodChange/holder";
 import { cancellationHeld } from "@/lib/cancellation/held";
 import { targetLostAlerts, targetLostStatement } from "@/lib/methodChange/target";
 import { collectionAskInFlight } from "@/lib/collection/predicates";
@@ -633,6 +632,14 @@ export async function bindShortfall(
 
 // ── reissue (R3-8) ───────────────────────────────────────────────────────────
 
+/** Who holds a parcel's member, as reissue's refusal names it (the row read by cancellationHeld). */
+function heldBy(row: any): string {
+  if (row.holder === "cancellation") return `cancel command ${row.holder_command ?? "(unrecorded)"}`;
+  if (row.holder === "method_change") return `method change ${row.holder_method_change}`;
+  if (row.asking === true) return "this parcel's collection ask (being sent, or its send is unknown)";
+  return `a settlement hold on submission ${row.id}`;
+}
+
 /**
  * A re-issued label is a NEW parcel: one transaction under the parcel locks —
  * the old registration becomes `superseded` (its lines follow by the cascading
@@ -650,12 +657,17 @@ export async function reissue(
   need(input.evidence, "--evidence");
   const [reg] = rowsOf(await readQuery(sql`SELECT * FROM parcel_registrations WHERE id = ${input.registrationId}`));
   if (!reg || reg.state !== "live") return `refused: ${input.registrationId} is not live`;
+  // cm-plan Q2: the SAME held predicate as both cancel claims
+  // (lib/cancellation/held.ts) — an open cancellation, a method change, a
+  // settlement hold or the parcel's collection ask in flight. Read here to
+  // name the holder; decided again under the locks below.
   const [held] = rowsOf(await readQuery(sql`
-    SELECT s.holder_method_change FROM return_shipments sh JOIN return_submissions s ON s.id = sh.submission_id
-     WHERE sh.registration_id = ${input.registrationId} AND sh.cancelled_at IS NULL AND ${heldByMethodChange(sql`s`)}`));
-  if (held) return `refused: held — method change ${held.holder_method_change} holds this parcel; resolve it first`;
-  const [asking] = rowsOf(await readQuery(sql`SELECT ${collectionAskInFlight(sql`${input.registrationId}::uuid`)} AS yes`));
-  if (asking?.yes === true) return `refused: held — this parcel's collection ask is being sent (or its send is unknown); resolve it first`;
+    SELECT s.id, s.holder, s.holder_method_change, s.holder_command,
+           ${collectionAskInFlight(sql`${input.registrationId}::uuid`)} AS asking
+      FROM return_shipments sh JOIN return_submissions s ON s.id = sh.submission_id
+     WHERE sh.registration_id = ${input.registrationId} AND sh.cancelled_at IS NULL AND ${cancellationHeld(sql`s`)}
+     ORDER BY s.id LIMIT 1`));
+  if (held) return `refused: held — ${heldBy(held)} holds this parcel; resolve it first`;
   if (!opts.write) return `would supersede ${input.registrationId} with a new parcel`;
   const next = randomUUID();
   const decisionId = randomUUID();
@@ -663,14 +675,12 @@ export async function reissue(
   try {
     reissued = await withFrozenMembers(() => registrationMembers(input.registrationId), (members) => writeDb(job).transact([
       ...registrationLocks(input.registrationId, members),
-      // Change-method R3-7: under the locks, no live member is held by a method change.
+      // cm-plan Q2 (with R3-7 and N1 R3-a): under the locks, no live member
+      // is held — the one predicate both cancel claims read.
       sql`SELECT assert_true(NOT EXISTS (SELECT 1 FROM return_shipments sh JOIN return_submissions s ON s.id = sh.submission_id
                                           WHERE sh.registration_id = ${input.registrationId} AND sh.cancelled_at IS NULL
-                                            AND ${heldByMethodChange(sql`s`)}),
-                          ${`held — a method change holds this parcel; resolve it first`})`,
-      // cm-plan N1 R3-a: nor is its collection ask in flight (or unknown).
-      sql`SELECT assert_true(NOT ${collectionAskInFlight(sql`${input.registrationId}::uuid`)},
-                          ${`held — this parcel's collection ask is being sent (or its send is unknown); resolve it first`})`,
+                                            AND ${cancellationHeld(sql`s`)}),
+                          ${`held — a cancellation, a method change, a settlement hold or the collection ask holds this parcel; resolve it first`})`,
       sql`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
           VALUES (${decisionId}, ${reg.order_id},
                   ${JSON.stringify({ kind: "reissue", from: input.registrationId, to: next, labelId: input.labelId })}::jsonb,
@@ -858,7 +868,7 @@ async function claimRegistrationCancel(job: SystemTarget, reg: any, by: string):
           // settlement hold) refuses the parcel, by name.
           sql`SELECT assert_true(
                 NOT EXISTS (SELECT 1 FROM return_submissions s WHERE s.id IN ${live} AND ${cancellationHeld(sql`s`)}),
-                ${`cancel-refused:held — a method change or a settlement hold holds a member; resolve it first`})`,
+                ${`cancel-refused:held — a cancellation, a method change, a settlement hold or the collection ask holds a member; resolve it first`})`,
           sql`
             UPDATE return_submissions
                SET holder = 'cancellation', holder_since = now(), holder_command = ${commandId}

@@ -812,20 +812,32 @@ export async function finishCancellation(
   const foreign = subs.find((s) => s.orderId !== orderId);
   if (foreign) throw new Error(`finishCancellation: submission ${foreign.id} is not order ${orderId}'s`);
   const ids = sql`(SELECT (jsonb_array_elements_text(${JSON.stringify(subs.map((s) => s.id))}::jsonb))::uuid)`;
+  // cm-plan Q2: the command acts ONLY on the registration it froze at its
+  // claim (registration_commands.registration_id) and its frozen members —
+  // never on whatever registration a member's shipment points at now.
+  const frozen = sql`(SELECT c.registration_id FROM registration_commands c WHERE c.id = ${command.id}::uuid AND c.order_id = ${orderId})`;
   const results = await writeDb(orderId).transact([
-    // R3-5: the submissions ORDER BY id, their shipments, their parcels.
+    // R3-5: the submissions ORDER BY id, their shipments, their parcel.
     sql`SELECT id FROM return_submissions WHERE id IN ${ids} AND order_id = ${orderId} ORDER BY id FOR UPDATE`,
     sql`SELECT id FROM return_shipments WHERE submission_id IN ${ids} AND order_id = ${orderId} ORDER BY id FOR UPDATE`,
-    sql`SELECT r.id FROM parcel_registrations r
-         WHERE r.id IN (SELECT sh.registration_id FROM return_shipments sh WHERE sh.submission_id IN ${ids})
-           AND r.order_id = ${orderId}
-         ORDER BY r.id FOR UPDATE`,
+    sql`SELECT r.id FROM parcel_registrations r WHERE r.id = ${frozen} AND r.order_id = ${orderId} FOR UPDATE`,
     sql`
       WITH f AS (
         UPDATE registration_commands SET state = 'finished', outcome_at = now()
          WHERE id = ${command.id} AND state = 'confirmed'
         RETURNING id)
       SELECT assert_true(EXISTS (SELECT 1 FROM f), ${`cancel-command-not-confirmed:${command.id}`})`,
+    // The finished members are the command's frozen ones, and each still
+    // travels in the frozen parcel: otherwise nothing is finished (a writer
+    // that moved a member is refused here, never followed).
+    sql`SELECT assert_true(
+          NOT EXISTS (SELECT 1 FROM ${ids} AS m(id)
+                       WHERE NOT EXISTS (SELECT 1 FROM registration_commands c
+                                          WHERE c.id = ${command.id}::uuid AND m.id = ANY (c.members)))
+          AND NOT EXISTS (SELECT 1 FROM return_shipments sh
+                           WHERE sh.submission_id IN ${ids} AND sh.order_id = ${orderId} AND sh.cancelled_at IS NULL
+                             AND sh.registration_id IS DISTINCT FROM ${frozen}),
+          ${`cancel-target-moved:command ${command.id} — a member is not its frozen member, or no longer travels in its frozen parcel`})`,
     sql`
       UPDATE return_submissions SET state = 'cancelled'
        WHERE id IN ${ids}
@@ -840,11 +852,12 @@ export async function finishCancellation(
     sql`
       UPDATE return_shipments sh SET cancelled_at = now()
        WHERE sh.submission_id IN ${ids} AND sh.order_id = ${orderId} AND sh.cancelled_at IS NULL
+         AND sh.registration_id = ${frozen}
          AND EXISTS (SELECT 1 FROM return_submissions s WHERE s.id = sh.submission_id AND ${cancelledState(sql`s`)})`,
     sql`
       UPDATE parcel_registrations r SET state = 'cancelled', cancelled_at = now()
        WHERE r.order_id = ${orderId} AND r.state = 'live'
-         AND r.id IN (SELECT sh.registration_id FROM return_shipments sh WHERE sh.submission_id IN ${ids})
+         AND r.id = ${frozen}
          AND NOT EXISTS (SELECT 1 FROM return_shipments other
                           WHERE other.registration_id = r.id AND other.cancelled_at IS NULL)`,
     resetSubmissionLinesStatement(orderId, ids),

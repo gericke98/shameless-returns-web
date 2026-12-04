@@ -101,7 +101,7 @@ async function cutover(verb: "census" | "apply", values: Record<string, string |
     const census = await collectionCensus((ids) => getAmphoraReturnsByIds(ids));
     writeFileSync(values.out, JSON.stringify(census, null, 2));
     for (const e of census) {
-      console.log(`${e.disposition.padEnd(4)} order ${e.orderId} parcel ${e.registrationId} ${e.amphoraReturnId} / ${e.amphoraOrderId ?? "?"}` +
+      console.log(`${e.disposition.padEnd(4)} order ${e.orderId} parcel ${e.registrationId} ${e.amphoraReturnId} / ${e.amphoraOrderId ?? "?"} (Amphora: ${e.amphoraStatus ?? "no read-back"})` +
         `${e.reason ? ` — ${e.reason}` : ""}\n      notice: ${noticeDisposition(e.notice)}${e.noticeWarning ? `\n      WARNING: ${e.noticeWarning}` : ""}`);
     }
     console.log(`${census.length} parcel(s); ${census.filter((e) => e.disposition === "plan").length} to plan. Written to ${values.out}. Review it, then apply.`);

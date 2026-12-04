@@ -181,6 +181,31 @@ export async function refreshRegistrations(
   return ids.map((id) => out.get(id)!);
 }
 
+/**
+ * cm-plan Q4: an Amphora read made EARLIER (the collection cutover's census),
+ * written through the same CAS as any refresh: `observed.factVersion` is the
+ * version read BEFORE that Amphora call, so a refresh that committed since
+ * (it fetched later) wins — `stale-observation`, nothing written. The
+ * observation must be of the return the parcel still stores.
+ */
+export async function writeObservedFacts(
+  job: WriteCapability,
+  registrationId: string,
+  observed: { factVersion: number; record: AmphoraReturn }
+): Promise<RefreshOutcome> {
+  const s = (await storedFacts([registrationId])).get(registrationId);
+  if (!s) return { kind: "not-refreshable", registrationId, reason: "missing", why: "no such registration" };
+  if (s.state !== "live") return { kind: "not-refreshable", registrationId, reason: "not-live", why: `registration is ${s.state}` };
+  if (!s.amphoraReturnId) return { kind: "not-refreshable", registrationId, reason: "no-amphora-id", why: "no Amphora return stored" };
+  if (s.amphoraReturnId !== String(observed.record.id ?? "") || s.factVersion !== observed.factVersion) {
+    return { kind: "stale-observation", registrationId, orderId: s.orderId };
+  }
+  return writeFacts(job, s, observed.record);
+}
+
+/** The read-back's explicit order id ("SHP <n>"), trimmed; null when it names none. */
+const orderIdOf = (record: AmphoraReturn): string | null => String(record.order_id ?? "").trim() || null;
+
 /** One registration (the webhook's trigger). */
 export async function refreshRegistration(job: WriteCapability, id: string, budget: Budget): Promise<RefreshOutcome> {
   const [outcome] = await refreshRegistrations(job, [id], budget);
@@ -390,6 +415,9 @@ async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn
                                         WHEN r.locator IS NULL AND ${t?.locator ?? null}::text IS NOT NULL THEN ${t?.carrierUrl ?? null}::text ELSE r.carrier_url END,
                      received_items = COALESCE(${items}::jsonb, r.received_items),
                      received_observed_at = CASE WHEN ${items}::jsonb IS NULL THEN r.received_observed_at ELSE now() END,
+                     -- cm-plan N1 R2-1 / Q4: the return's explicit Amphora ORDER id, as the read-back names it —
+                     -- recorded where none is (never derived, never overwritten).
+                     amphora_order_id = COALESCE(r.amphora_order_id, ${orderIdOf(record)}::text),
                      fact_version = r.fact_version + 1,
                      refreshed_at = now()
                WHERE r.id = ${s.id} AND r.order_id = ${s.orderId} AND r.state = 'live'

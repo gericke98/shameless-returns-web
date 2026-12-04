@@ -228,3 +228,58 @@ describe("apply the approved census (R2-4, R3-b)", () => {
     expect(await requests()).toEqual([]);
   });
 });
+
+describe("Q4: the census's Amphora read-back is a fact, written through the one registration-fact writer before planning", () => {
+  it("Codex's reproduction: stored APROVED, the census read RECEIVED → apply writes RECEIVED (milestone planned by the writer), plans no request, sends no ask", async () => {
+    const { registrationId } = await preN1Parcel();
+    const census = await collectionCensus(amphora({ internal_status: "RECEIVED" }));
+    expect(census[0]).toMatchObject({ registrationId, amphoraStatus: "RECEIVED", amphoraOrderId: SHP });
+    const out = await apply(census);
+    expect(out).toEqual([{ registrationId, outcome: "refused", reason: "not-collectible" }]);
+    expect(await q(`SELECT status, amphora_order_id FROM parcel_registrations WHERE id = $1`, [registrationId])).toEqual([
+      { status: "RECEIVED", amphora_order_id: SHP },
+    ]);
+    expect(await requests()).toEqual([]);
+    expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE kind = 'amphora_pickup'`)).toEqual([{ n: 0 }]);
+    expect(await q(`SELECT command_key FROM shipment_effects WHERE registration_id = $1 AND kind = 'notify'`, [registrationId])).toEqual([
+      { command_key: "milestone:received" },
+    ]);
+    expect(started).toEqual([]);
+  });
+
+  it("a TRAVELLING read-back plans nothing either", async () => {
+    const { registrationId } = await preN1Parcel();
+    expect(await apply(await collectionCensus(amphora({ internal_status: "TRAVELLING" })))).toEqual([
+      { registrationId, outcome: "refused", reason: "not-collectible" },
+    ]);
+    expect(await requests()).toEqual([]);
+  });
+
+  it("every censused parcel is read back (a recorded order id too), and the entry carries the fact version it was read at", async () => {
+    const { registrationId } = await preN1Parcel();
+    await q(`UPDATE parcel_registrations SET amphora_order_id = $2 WHERE id = $1`, [registrationId, SHP]);
+    const [{ fact_version }] = await q(`SELECT fact_version FROM parcel_registrations WHERE id = $1`, [registrationId]);
+    const census = await collectionCensus(amphora());
+    expect(reads).toEqual([[`RET ${ORDER}1`]]);
+    expect(census[0]).toMatchObject({ amphoraStatus: "APROVED", factVersion: Number(fact_version), disposition: "plan" });
+  });
+
+  it("no read-back for a return: skipped (nothing observed, nothing planned)", async () => {
+    const { registrationId } = await preN1Parcel();
+    const census = await collectionCensus(async () => []);
+    expect(census).toEqual([expect.objectContaining({ registrationId, disposition: "skip", reason: expect.stringMatching(/^unread/) })]);
+    expect(await apply(census)).toEqual([{ registrationId, outcome: "skipped", reason: expect.stringMatching(/^unread/) }]);
+  });
+
+  it("a newer refresh between census and apply wins (the writer's CAS): the census's older read is not written; collectible reads the newer facts", async () => {
+    const { registrationId } = await preN1Parcel();
+    const census = await collectionCensus(amphora({ internal_status: "APROVED" }));
+    // amphora-sync refreshed meanwhile and saw it moving.
+    await q(`UPDATE parcel_registrations SET status = 'TRAVELLING', fact_version = fact_version + 1, amphora_order_id = $2 WHERE id = $1`, [
+      registrationId,
+      SHP,
+    ]);
+    expect(await apply(census)).toEqual([{ registrationId, outcome: "refused", reason: "not-collectible" }]);
+    expect((await q(`SELECT status FROM parcel_registrations WHERE id = $1`, [registrationId]))[0].status).toBe("TRAVELLING");
+  });
+});

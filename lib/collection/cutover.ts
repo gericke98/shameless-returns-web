@@ -7,20 +7,27 @@ import "server-only";
 //
 //   1. census (read-only; scripts/collection.ts census): every live AMPHORA
 //      parcel past Amphora's approve and not received, with no request yet.
-//      The Amphora ORDER id of a parcel that has none recorded is read back
-//      from Amphora (its explicit `order_id`, by the exact return id — never
-//      derived, R2-1). Each entry carries the frozen target it was censused
-//      with (return id, order id, live members), its existing
-//      `milestone:collection` notice and a disposition: `plan`, or `skip`
-//      with the reason. Ops review and approve the list.
+//      EVERY such parcel's return is read back from Amphora by its exact id
+//      (cm-plan Q4): the entry carries that observation — Amphora's status
+//      and its explicit `order_id` (never derived, R2-1) — and the parcel's
+//      `fact_version` read BEFORE the call. Each entry also carries the
+//      frozen target it was censused with (return id, live members), its
+//      existing `milestone:collection` notice and a disposition: `plan`, or
+//      `skip` with the reason (no read-back = `unread`). Ops review and
+//      approve the list.
 //   2. apply (scripts/collection.ts apply --census <file> --approved-by):
-//      per approved `plan` entry, ONE transaction under the parcel's
-//      frozen-member locks: record the read-back order id (only where none
-//      is recorded), then the ONE planner (lib/collection/plan.ts) — only if
-//      the census target is still current (collectionTargetCurrent, R3-a:
-//      live, same Amphora return, same members, no cancellation past claim)
-//      and the parcel is still `collectible` (R3-c, inside the planner). The
-//      planner's `ON CONFLICT (registration_id)` makes a rerun idempotent.
+//      per approved `plan` entry, first the census's observation is written
+//      through THE registration-fact writer (lib/parcels/refresh.ts
+//      writeObservedFacts: under the parcel's locks, its fact_version CAS —
+//      a refresh that committed since wins — status, order id, the milestone
+//      a movement first reaches). Then ONE transaction under the parcel's
+//      frozen-member locks runs the ONE planner (lib/collection/plan.ts) —
+//      only if the census target is still current (collectionTargetCurrent,
+//      R3-a: live, same Amphora return, same members, no cancellation past
+//      claim), the recorded order id is the census's, and the parcel is
+//      `collectible` on the resulting facts (R3-c, inside the planner): a
+//      RECEIVED / TRAVELLING read-back plans nothing. The planner's
+//      `ON CONFLICT (registration_id)` makes a rerun idempotent.
 //
 // The parcel's existing notice keeps its identity (R3-b; the 0020 key is never
 // reused): the planner binds it to the request.
@@ -41,6 +48,8 @@ import { readQuery, writeDb } from "@/db/drizzle";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { registrationLocks, registrationMembers, withFrozenMembers } from "@/lib/parcels/locks";
 import { STATUS_RANK } from "@/lib/registrationFacts";
+import { writeObservedFacts } from "@/lib/parcels/refresh";
+import type { AmphoraReturn } from "@/lib/server/amphora";
 import { collectible, collectionTargetCurrent, liveMembers } from "./predicates";
 import { planCollectionStatement } from "./plan";
 
@@ -59,9 +68,11 @@ export type CensusEntry = {
   amphoraReturnId: string;
   amphoraOrderId: string | null;
   members: string[];
-  /** Our recorded Amphora status (what `collectible` reads), and what the census's read-back said. */
+  /** Our recorded Amphora status, and what the census's read-back said (written by apply before planning). */
   recordedStatus: string | null;
   amphoraStatus: string | null;
+  /** cm-plan Q4: the parcel's fact_version read BEFORE the census's Amphora call (the writer's CAS). */
+  factVersion: number;
   notice: CensusNotice | null;
   disposition: "plan" | "skip";
   reason: string | null;
@@ -105,7 +116,7 @@ export async function collectionCensus(readAmphora: AmphoraReturnReader): Promis
   const statuses = sql`${`{${PAST_APPROVE.join(",")}}`}::text[]`;
   const rows = rowsOf(
     await readQuery(sql`
-      SELECT r.id, r.order_id, r.amphora_return_id, r.amphora_order_id, r.status,
+      SELECT r.id, r.order_id, r.amphora_return_id, r.amphora_order_id, r.status, r.fact_version,
              ${liveMembers(sql`r.id`, sql`r.order_id`)} AS members,
              ${collectible(sql`r`)} AS collectible,
              (SELECT json_build_object('id', n.id, 'state', n.state, 'resolution', n.resolution)
@@ -121,11 +132,12 @@ export async function collectionCensus(readAmphora: AmphoraReturnReader): Promis
        ORDER BY r.created_at, r.id`)
   );
 
-  // The explicit order id of each return, read back by its exact id (R2-1).
-  const unknownOrder = rows.filter((r) => !r.amphora_order_id).map((r) => String(r.amphora_return_id));
+  // cm-plan Q4: every return read back by its exact id — its status and its
+  // explicit order id (R2-1) — AFTER the facts' version was read above.
+  const returnIds = rows.map((r) => String(r.amphora_return_id));
   const read = new Map<string, AmphoraReturnRead>();
-  for (let i = 0; i < unknownOrder.length; i += 50) {
-    for (const record of await readAmphora(unknownOrder.slice(i, i + 50))) {
+  for (let i = 0; i < returnIds.length; i += 50) {
+    for (const record of await readAmphora(returnIds.slice(i, i + 50))) {
       if (record?.id) read.set(String(record.id), record);
     }
   }
@@ -136,7 +148,9 @@ export async function collectionCensus(readAmphora: AmphoraReturnReader): Promis
     const orderOfReturn = r.amphora_order_id ? String(r.amphora_order_id) : back?.order_id ? String(back.order_id).trim() || null : null;
     const notice = typeof r.notice === "string" ? JSON.parse(r.notice) : r.notice ?? null;
     const members = (Array.isArray(r.members) ? r.members : []).map(String);
-    const reason = !(r.collectible === true || r.collectible === "t")
+    const reason = !back
+      ? "unread: Amphora's read-back has no record of this return"
+      : !(r.collectible === true || r.collectible === "t")
       ? `not-collectible: Amphora status ${r.status} or a movement fact`
       : !orderOfReturn
         ? "order-unknown: Amphora's read-back names no order for this return"
@@ -151,6 +165,7 @@ export async function collectionCensus(readAmphora: AmphoraReturnReader): Promis
       members,
       recordedStatus: r.status ?? null,
       amphoraStatus: back?.internal_status ?? null,
+      factVersion: Number(r.fact_version),
       notice: notice ? { id: String(notice.id), state: String(notice.state), resolution: notice.resolution ?? null } : null,
       disposition: reason ? "skip" : "plan",
       reason,
@@ -177,6 +192,21 @@ export async function applyCollectionCutover(
       continue;
     }
     const job = mint(entry.orderId);
+    // cm-plan Q4: the census's observation is a fact before anything is
+    // planned from it — through the one writer, its CAS deciding against any
+    // newer refresh. A census without its observation is not applied.
+    if (!entry.amphoraStatus || !Number.isInteger(entry.factVersion)) {
+      out.push({ registrationId: entry.registrationId, outcome: "refused", reason: "no-observation: re-run the census" });
+      continue;
+    }
+    const observed = await writeObservedFacts(job, entry.registrationId, {
+      factVersion: entry.factVersion,
+      record: { id: entry.amphoraReturnId, internal_status: entry.amphoraStatus, order_id: entry.amphoraOrderId } as AmphoraReturn,
+    });
+    if (observed.kind !== "refreshed" && observed.kind !== "stale-observation") {
+      out.push({ registrationId: entry.registrationId, outcome: "refused", reason: `observation-not-written: ${observed.kind}` });
+      continue;
+    }
     const members = `{${entry.members.join(",")}}`;
     // R3-a, on the census's frozen target: the same predicate a request reads.
     const censused = sql`(SELECT ${entry.registrationId}::uuid AS registration_id, ${entry.orderId}::text AS order_id,
@@ -188,9 +218,6 @@ export async function applyCollectionCutover(
       (locked) =>
         writeDb(job).transact([
           ...registrationLocks(entry.registrationId, locked),
-          sql`UPDATE parcel_registrations r SET amphora_order_id = ${entry.amphoraOrderId}
-               WHERE r.id = ${entry.registrationId} AND r.order_id = ${entry.orderId}
-                 AND r.amphora_order_id IS NULL AND r.amphora_return_id = ${entry.amphoraReturnId}`,
           planCollectionStatement({ owner: "normal", registration: sql`${entry.registrationId}::uuid`, orderId: entry.orderId }, stillCurrent),
           sql`SELECT r.state, ${collectible(sql`r`)} AS collectible,
                      EXISTS (SELECT 1 FROM ${censused} t WHERE ${collectionTargetCurrent(sql`t`)}) AS current,

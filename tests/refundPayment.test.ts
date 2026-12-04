@@ -168,6 +168,36 @@ describe("sendPaymentRefund — the classified sender", () => {
     expect(await send()).toMatchObject({ kind: "confirmed", externalId: "re_ours" });
   });
 
+  // Codex code review 283822e finding 2 / K2: a matching key proves the refund
+  // is OURS; only its status says whether it worked. A created refund and a
+  // recovered one go through the same classifier.
+  it("K2: a recovered refund under our key that failed or was cancelled is rejected, not confirmed", async () => {
+    for (const error of [
+      new Stripe.errors.StripeIdempotencyError({ message: "same key, other parameters", statusCode: 400, type: "idempotency_error" }),
+      new Stripe.errors.StripeInvalidRequestError({ message: "already refunded", statusCode: 400, code: "charge_already_refunded", type: "invalid_request_error" }),
+    ]) {
+      for (const status of ["failed", "canceled"]) {
+        state.create = raise(error);
+        state.list = [{ id: "re_failed", status, failure_reason: "lost_or_stolen_card", amount: 500, currency: "eur", metadata: { payment_refund_key: KEY1 } }];
+        const out = await send();
+        expect(out).toMatchObject({ kind: "rejected", reason: expect.stringMatching(new RegExp(`re_failed.*${status}`)) });
+        expect(out).toMatchObject({ evidence: { refund: "re_failed", status, foundBy: "metadata.payment_refund_key" } });
+      }
+    }
+  });
+
+  it("K2: created and recovered refunds share one classifier — pending is confirmed and recorded as pending; a status we cannot place is ambiguous", async () => {
+    state.create = () => ({ id: "re_p", status: "pending", amount: 500, currency: "eur" });
+    expect(await send()).toEqual({ kind: "confirmed", externalId: "re_p", evidence: { refund: "re_p", status: "pending", amount: 500, currency: "eur" } });
+    for (const status of ["requires_action", null, "something_new"]) {
+      state.create = () => ({ id: "re_x", status, amount: 500, currency: "eur" });
+      expect(await send()).toMatchObject({ kind: "ambiguous", reason: expect.stringMatching(/re_x/) });
+      state.create = raise(new Stripe.errors.StripeIdempotencyError({ message: "same key", statusCode: 400, type: "idempotency_error" }));
+      state.list = [{ id: "re_x", status, metadata: { payment_refund_key: KEY1 } }];
+      expect(await send()).toMatchObject({ kind: "ambiguous", reason: expect.stringMatching(/re_x/) });
+    }
+  });
+
   it("a lookup that fails is ambiguous, never a guess", async () => {
     state.create = raise(
       new Stripe.errors.StripeInvalidRequestError({ message: "already refunded", statusCode: 400, code: "charge_already_refunded", type: "invalid_request_error" })

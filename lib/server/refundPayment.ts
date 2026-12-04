@@ -49,6 +49,33 @@ const KEY_FIELD = "payment_refund_key";
 const refundEvidence = (r: Stripe.Refund) => ({ refund: r.id, status: r.status, amount: r.amount, currency: r.currency });
 
 /**
+ * THE classifier of a refund object Stripe holds (Codex 283822e K2): the one
+ * the create answered with and the one recovered under our key go through it
+ * alike. Identity (our key) only proves the refund is OURS; its status alone
+ * says whether it worked:
+ *  - `succeeded` / `pending` → confirmed (the status is kept as evidence, so
+ *    a pending refund is recorded as pending);
+ *  - `failed` / `canceled` → rejected (the debt stays; the ledger alerts);
+ *  - anything else (`requires_action`, no status, a status Stripe adds later)
+ *    → ambiguous: never guessed, never re-sent; an operator resolves it.
+ */
+export function classifyRefund(r: Stripe.Refund, extra: Record<string, unknown> = {}): RefundDispatch {
+  const evidence = { ...refundEvidence(r), ...extra };
+  switch (r.status) {
+    case "succeeded":
+    case "pending":
+      return { kind: "confirmed", externalId: r.id, evidence };
+    case "failed":
+    case "canceled":
+      return { kind: "rejected", reason: `refund ${r.id} is ${r.status}: ${r.failure_reason ?? "no reason given"}`, evidence };
+    default:
+      return { kind: "ambiguous", reason: `refund ${r.id} has status ${r.status ?? "none"}, which says neither done nor failed`, evidence };
+  }
+}
+
+const foundBy = { foundBy: `metadata.${KEY_FIELD}` };
+
+/**
  * The refund Stripe holds under our key, if any: the payment's refunds,
  * matched on the key we stamped in metadata — an explicit id, never an
  * amount or a date. `undefined` when the read itself failed.
@@ -88,7 +115,7 @@ async function classifyError(client: Stripe, payment: OwnedPayment, key: string,
     case "StripeIdempotencyError": {
       // Our key already ran, with other parameters: whatever it did is the outcome.
       const found = await ourRefund(client, payment, key);
-      if (found) return { kind: "confirmed", externalId: found.id, evidence: { ...refundEvidence(found), foundBy: `metadata.${KEY_FIELD}` } };
+      if (found) return classifyRefund(found, foundBy);
       return { kind: "ambiguous", reason: `${key} was used with other parameters and no refund under it is found: ${error.message}`, evidence };
     }
     case "StripeInvalidRequestError":
@@ -97,7 +124,7 @@ async function classifyError(client: Stripe, payment: OwnedPayment, key: string,
         // Ours (the key's 24 h replay window passed) or someone else's (by hand).
         const found = await ourRefund(client, payment, key);
         if (found === undefined) return { kind: "ambiguous", reason: `already refunded, and our refund could not be looked up`, evidence };
-        if (found) return { kind: "confirmed", externalId: found.id, evidence: { ...refundEvidence(found), foundBy: `metadata.${KEY_FIELD}` } };
+        if (found) return classifyRefund(found, foundBy);
       }
       return { kind: "rejected", reason: `${error.code ?? error.type} (${status ?? "no status"}): ${error.message}`, evidence };
     }
@@ -130,10 +157,7 @@ export async function sendPaymentRefund(payment: OwnedPayment): Promise<RefundDi
       { payment_intent: payment.paymentIntent, metadata: { [KEY_FIELD]: key, payment_id: payment.id } },
       { idempotencyKey: key }
     );
-    if (refund.status === "failed" || refund.status === "canceled") {
-      return { kind: "rejected", reason: `refund ${refund.id} is ${refund.status}: ${refund.failure_reason ?? "no reason given"}`, evidence: refundEvidence(refund) };
-    }
-    return { kind: "confirmed", externalId: refund.id, evidence: refundEvidence(refund) };
+    return classifyRefund(refund);
   } catch (error) {
     const out = await classifyError(client, payment, key, error);
     if (out.kind !== "confirmed") console.error(`Refund ${out.kind} for payment ${payment.id}:`, describeErrorWithStack(error));

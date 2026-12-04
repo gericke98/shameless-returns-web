@@ -338,3 +338,97 @@ non-terminal and holds the slot, a session paid while `unknown` applies only aft
 `cancelled`); `awaiting_payment` stays with the payment step's existing recheck (refuse after payment + refund) —
 failing it would strand a payment.
 Remaining: K4, K3 (migration 0026), K1 (`conditional`/`void` ledger states in 0026, not 0024).
+
+## N1 — normal-lane collections are confirmed before "scheduled" (Santi 2026-12-04, supersedes K3's normal-lane writer)
+Santi chose "Ticket + confirm". Amphora's API exposes no collection date/booked field for a return (company-api.yaml:
+only SHIPPED_PUDO), and the portal never asks the customer for a date, so the only evidence is Amphora's ticket reply.
+- **Booking is a registration fact, not a change fact.** `parcel_registrations.collection_confirmed_at/_by/_evidence`
+  + `collection_confirmed_date` (0026). ONE domain writer `confirmCollection(registrationId, observationId,
+  messageStamp, date, by, key)`; `confirmMethodChange` becomes a caller of it (change state moves in the same
+  transaction). Observation + ambiguity rules of K5 apply unchanged (observation table keyed by registration).
+- **Ask:** every AMPHORA-lane registration whose approve is confirmed plans one `amphora_pickup` effect
+  (`collection-ask:<registration id>`) on the frozen Amphora ORDER id, asking Amphora for the booked collection date
+  (no requested date). Change-owned registrations keep their own pickup effect (requested date) — never two asks.
+- **Tell:** `milestone:collection` for AMPHORA is planned ONLY by `confirmCollection`, and its copy names the date
+  ("booked for <date>"). Carrier assignment never plans it (refresh writes `carrier_assigned_at` only, for every
+  lane). The change-method `collection-booked` email and the normal-lane milestone become ONE notice
+  (`milestone:collection`), so a change never gets two booked emails. Copy PENDING SANTI.
+- **Chase:** `collection-unconfirmed:<registration id>` 3 days after the ask's recorded outcome (replaces the
+  change-only alert; one alert per registration).
+- **Who confirms:** shameless-agent via `POST /api/returns/registrations/{id}/confirm-collection` (gateway auth,
+  same contract as the change confirm) or ops via `scripts/collection.ts confirm`.
+- **Cutover:** AMPHORA registrations already past approve and not yet RECEIVED get the ask at cutover (census list
+  for ops review first, like A3); none gets an automatic "scheduled" email.
+- CORREOS and SELF lanes unchanged.
+
+## N1 REV 2 (Codex round 1: REVISE, 4 P1 + 3 P2 — scratchpad/codex-n1-r1.md). Supersedes N1 where they differ.
+**One owner: `collection_requests`** (0026). Columns: `id`, `registration_id` UNIQUE (one request per parcel, ever,
+terminal states included), `order_id`, `owner` ∈ normal | method_change, `method_change_id` (NOT NULL iff owner =
+method_change), `amphora_return_id` + `amphora_order_id` (both frozen, NOT NULL), `requested_date` (method change
+only), `state` ∈ planned | asked | confirmed | failed | invalidated, `ticket_id`, `confirmed_date`,
+`confirmation_id`, `failure`, timestamps. Ownership never changes after insert; terminal states keep it.
+- **R2-1 Prerequisite + ids (P1-1).** Normal AMPHORA registrations are auto-approved inside `amphora_create`. Its
+  confirmation already reads the Amphora return back; it now also records the read-back's explicit `order_id`
+  ("SHP <n>") and status, and in the SAME statement inserts the `planned` request (owner normal) when the status is
+  APROVED or later. No read-back order id → no request + alert `collection-order-unknown:<registration>`; never
+  derived from order name, return id or a member shipment. A method change inserts its request at commit (owner
+  method_change, ids from the change's frozen read). The pickup effect is owned by `collection_request_id`
+  (0026 replaces `method_change_id` on pickup effects; approve effects keep `method_change_id`). Ticket id: the
+  documented create response's id, verified by reading the ticket back and checking its order.
+- **R2-2 One ask (P1-2).** The registration UNIQUE is the guard: both planners `INSERT … ON CONFLICT
+  (registration_id) DO NOTHING` under the shared locks, and a method change whose registration already has a
+  request REFUSES `collection-already-requested` at request time (eligibility) and at commit. Tests: concurrent
+  planners; change in approved / ticket_sent / failed / done.
+- **R2-3 Exclusion + invalidation (P1-3).** Physical-operation exclusion moves to the registration:
+  `parcel_registrations.holder_kind` ∈ collection_request | registration_command, `holder_id`. The pickup sender
+  claims it; reissue, both cancel paths (K1) and settlement admission refuse `held` while set; released only by the
+  ask's recorded outcome or resolve-effect. The method-change submission holder (R3-7) stays for the change's own
+  approve/commit window. K4 invalidation targets the request: reissue/cancel move a non-terminal request to
+  `invalidated` (and its change per K4), supersede its unsent notices. Booking failure never creates a refund;
+  only a confirmed cancel activates K1 obligations; paid-after-cancellation refund path unchanged.
+- **R2-4 Notices + cutover (P1-4).** Every AMPHORA `milestone:collection` claim requires the registration's request
+  `confirmed` and freezes `confirmation_id` into the notice; anything else is withheld. Cutover dispositions for
+  existing AMPHORA `milestone:collection`: unsent/queued → superseded (reason `awaiting-confirmation`); dispatched or
+  unknown → left to ops resolve, request marked `notice_unresolved`; sent / historical → kept, request flagged
+  `already_notified` so confirmation records the fact but plans no second email. Census: AMPHORA registrations past
+  approve, not RECEIVED; ops approves the list; apply re-checks eligibility under locks (live, not cancelled/
+  superseded, not moving/received) and inserts with ON CONFLICT — idempotent on rerun. Tests: queued unconfirmed
+  milestone, historical notice, unknown send, cancel between census and apply.
+- **R2-5 Confirm contract (P2-5).** Keep the single-call read-and-persist contract: `confirmCollection(requestId,
+  ticketId, messageStamp, date, by, key)` reads Amphora, writes the immutable observation (now keyed by request),
+  then the attempt row (own id, caller key; replay = stored answer; same key/different body = conflict). Binding:
+  ticket's order = request's frozen `amphora_order_id`. One `confirmed` per request (partial unique). The stamp
+  selects within the observation; ambiguity refuses. `confirmMethodChange` is removed; the gateway confirm route
+  takes the request id (`POST /api/returns/collection-requests/{id}/confirm`); doc regenerated.
+- **R2-6 Change completion (P2-6).** The milestone notice carries `collection_request_id`. Its outcome writer, in the
+  same statement, moves an owning change: sent → `done`; suppressed by a later milestone → `done`
+  (`superseded-by-journey`); `already_notified` at confirmation → `done`; rejected/unknown → change stays
+  `confirmed` + effect alert. Recovery and the GET command doc list these.
+- **R2-7 Consumers (P2-7).** `/success` for AMPHORA reads the request: arranging (planned/asked) / booked for
+  <date> (confirmed). The dated booked email renders without a tracking number and adds it when present.
+  CORREOS and SELF unchanged; tests pin that.
+
+## N1 REV 3 — coordinator decisions after the 2-round cap (Codex r2: scratchpad/codex-n1-r2.md; 5 CLOSED, 2 OPEN, 1 NEW)
+- **R3-a Current target (OPEN P1-3).** ONE predicate `collectionTargetCurrent(request)`, evaluated under the
+  frozen-member locks by the pickup claim, `confirmCollection` and the milestone notice claim: registration live
+  and not superseded; `request.amphora_return_id` = the registration's current Amphora return id; membership
+  unchanged since the request froze it; no cancellation command on the registration past claim. Non-terminal =
+  planned | asked | confirmed-while-its-notice-is-unsent. Reissue and BOTH cancel paths invalidate any non-terminal
+  request in their own statement (K1: in the cancel-claim statement, not at confirmation), keeping
+  `confirmation_id` + evidence. Holders are reciprocal: a pickup claim refuses while a registration_command holds;
+  a cancel/reissue claim refuses while a collection request holds; an `unknown` send keeps the holder until
+  resolve-effect. Existing exact-ticket + awaiting-confirmation checks stay.
+- **R3-b One logical notice (OPEN P1-4).** The AMPHORA `milestone:collection` effect row is INSERTED with the
+  request, in state `planned` with prerequisite `collection-confirmed:<request id>` (unclaimable until then);
+  confirmation writes `confirmation_id` onto that SAME row. No supersede-then-reinsert; the 0020 key is never
+  reused. Cutover: an existing unsent AMPHORA `milestone:collection` row is re-bound to its request's prerequisite
+  (same identity); dispatched/unknown rows resolve through the existing resolve-effect outcomes (sent → request
+  `notice_effect_id` set, completion per R2-6; proven not-sent → back to planned-with-prerequisite); sent/historical
+  rows → `notice_effect_id` set, confirmation plans nothing. The `notice_unresolved`/`already_notified` flags of
+  REV 2 are DROPPED — the effect's own state is the truth.
+- **R3-c Collectible (NEW P2).** ONE predicate `collectible(registration)`: Amphora status exactly APROVED (from the
+  read-back being recorded) AND no movement fact (TRAVELLING/RECEIVED/FINISHED, carrier movement) on the
+  registration. Used by normal planning, cutover apply and the pickup claim. Test: delayed create recovery after
+  movement/receipt plans no ask.
+Build order: finish K4 → K1 → K3 (change-owned part), then N1 (REV 2 + REV 3) as one build; then ONE Codex code
+review of the whole branch.

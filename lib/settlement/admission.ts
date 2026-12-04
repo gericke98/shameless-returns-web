@@ -133,7 +133,8 @@ async function admitWithin(
     if (submission.holder === "cancellation") return { ok: false, held: "cancelling" };
     // Change-method R3-7: a method change's sends are in flight — no money moves until they are final.
     if (submission.holder === "method_change") return { ok: false, held: METHOD_CHANGE_HELD };
-    // cm-plan N1 R2-3: nor while its parcel's collection ask is in flight (the parcel-level holder).
+    // cm-plan N1 R2-3: nor while its parcel's collection ask is in flight (the
+    // parcel-level holder). An early read only; insertAdmission's CAS decides.
     if (await collectionAskHolds(submissionId)) return { ok: false, held: COLLECTION_ASK_HELD };
     // FX §#7 / A2: a hold blocks everything of the submission; one settled by
     // hand blocks it forever.
@@ -276,6 +277,8 @@ async function admitWithin(
     if (written.admitted) return { ok: true, admitted: admitIds };
     // F1: the facts the gate approved are not the facts under the lock — no retry.
     if (written.observationChanged) return { ok: false, held: OBSERVATION_CHANGED };
+    // cm-plan N1 R2-3: an ask claimed after the early read below — the CAS refused it under the locks.
+    if (written.collectionAskHeld) return { ok: false, held: COLLECTION_ASK_HELD };
   }
   const after = await loadSubmission(submissionId);
   if (after?.submission.holder === "cancellation") return { ok: false, held: "cancelling" };

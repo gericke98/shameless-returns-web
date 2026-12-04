@@ -60,6 +60,7 @@ const SPANISH_DATE = new Intl.DateTimeFormat("es-ES", { timeZone: "UTC", weekday
  * A normal ask (no requested date): the return was auto-approved, Amphora
  * books the collection — tell us the date. A change's: the customer's date.
  */
+// PENDING SANTI: copy not approved (both Spanish ask texts below).
 export function pickupMessage(r: { returnId: string; ticketOrderId: string; requestedDate: string | null }): string {
   if (r.requestedDate === null) {
     return (

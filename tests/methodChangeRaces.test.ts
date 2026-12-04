@@ -272,6 +272,39 @@ describe.skipIf(!pg16Available)("method change races under two connections (Post
     notices: (await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE command_key = 'milestone:collection'`))[0].n,
   });
 
+  it("a normal ask's sender paused after its claim while admission runs: the admission CAS (under the locks) refuses `collection-ask` and writes nothing; the ask's outcome lets it through", async () => {
+    const { submissionId, registrationId } = await changeableSelf(q, ORDER);
+    await collectibleParcel(registrationId);
+    const { sql } = await import("drizzle-orm");
+    const { planCollectionStatement } = await import("@/lib/collection/plan");
+    const [[plannedRow]] = await target.transact([planCollectionStatement({ owner: "normal", registration: sql`${registrationId}::uuid`, orderId: ORDER })]);
+    const { loadSubmission, insertAdmission } = await import("@/lib/settlement/ledger");
+    const { dispatchEffect } = await import("@/lib/lifecycle/dispatch");
+    const { systemTarget } = await import("@/lib/server/identity");
+    // The worker read the submission (and passed admission's early read) BEFORE the claim.
+    const before = (await loadSubmission(submissionId))!;
+    expect(before.submission.holder).toBeNull();
+
+    const entered = new Promise<void>((r) => (amphora.entered = r));
+    amphora.release = () => undefined;
+    const sender = dispatchEffect(systemTarget(ORDER, "test"), { effectId: String(plannedRow.ask_id), orderId: ORDER });
+    await entered; // claimed (dispatched, committed) and inside Amphora
+    const release = amphora.release!;
+
+    const cas = await insertAdmission(systemTarget("test"), { submissionId, seenSeq: before.submission.admissionSeq, rows: [], ops: [], reverseFulfillment: [] });
+    expect(cas).toMatchObject({ admitted: false, collectionAskHeld: true });
+    expect(await q(`SELECT holder, admission_seq FROM return_submissions WHERE id = $1`, [submissionId])).toEqual([
+      { holder: null, admission_seq: before.submission.admissionSeq },
+    ]);
+
+    release();
+    expect(((await sender) as any).status).toBe("confirmed");
+    expect(await q(`SELECT state FROM collection_requests`)).toEqual([{ state: "asked" }]);
+    // Control: the same CAS, after the ask's recorded outcome, admits.
+    const after = await insertAdmission(systemTarget("test"), { submissionId, seenSeq: before.submission.admissionSeq, rows: [], ops: [], reverseFulfillment: [] });
+    expect(after).toMatchObject({ admitted: true, collectionAskHeld: false });
+  });
+
   it("concurrent planners: two normal planners of one parcel — one request, one ask, one notice; the loser plans nothing and does not fail", async () => {
     const { registrationId } = await changeableSelf(q, ORDER);
     await collectibleParcel(registrationId);

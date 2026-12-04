@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
 import { admissionLocks } from "@/lib/parcels/locks";
 import { coverageSql } from "@/lib/parcels/receipt";
+import { collectionAskInFlight } from "@/lib/collection/predicates";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
 import {
@@ -393,13 +394,22 @@ export async function insertAdmission(cap: WriteCapability, input: {
   reverseFulfillment: Array<{ productsorder_id: number; rfo: string }>;
   /** F1: an automatic admission's observation authority; absent for manual paths. */
   authority?: ObservationAuthority;
-}): Promise<{ admitted: boolean; inserted: number; observationChanged: boolean }> {
+}): Promise<{ admitted: boolean; inserted: number; observationChanged: boolean; collectionAskHeld: boolean }> {
   const ids = sql`${`{${input.rows.map((p) => Number(p)).join(",")}}`}::int[]`;
   const results = await writeDb(cap).transact([
     ...admissionLocks(input.submissionId, [...input.rows, ...(input.reservedOnly ?? [])]),
     sql`
     WITH observed AS (
       SELECT ${observationStillHolds([...input.rows, ...(input.reservedOnly ?? [])], input.authority)} AS ok
+    ),
+    -- cm-plan N1 R2-3: a parcel of this submission has its collection ask in
+    -- flight (dispatched, or unknown until resolve-effect). Read here, under
+    -- the submission → shipments → parcels prefix the ask's claim also takes,
+    -- so no claim can land between this check and the write.
+    asking AS (
+      SELECT EXISTS (SELECT 1 FROM return_shipments ash
+                      WHERE ash.submission_id = ${input.submissionId} AND ash.registration_id IS NOT NULL
+                        AND ${collectionAskInFlight(sql`ash.registration_id`)}) AS held
     ),
     s AS (
       UPDATE return_submissions
@@ -411,6 +421,7 @@ export async function insertAdmission(cap: WriteCapability, input: {
          AND ${settlementEligible(sql`return_submissions`)}
          AND (holder IS NULL OR holder = 'settlement')
          AND (SELECT ok FROM observed)
+         AND NOT (SELECT held FROM asking)
          AND NOT ${blockingHold(sql`return_submissions.id`)}
          AND NOT EXISTS (SELECT 1 FROM (${coverageSql(input.rows)}) c WHERE c.outcome <> 'covered')
          -- Codex F2: a disposed row is terminal — never admitted (disposeRow takes the same locks)
@@ -452,7 +463,8 @@ export async function insertAdmission(cap: WriteCapability, input: {
            (SELECT count(*) FROM ins)::int AS inserted,
            (SELECT count(*) FROM rfo)::int AS frozen,
            (SELECT count(*) FROM resv)::int AS reserved,
-           (SELECT ok FROM observed) AS observed
+           (SELECT ok FROM observed) AS observed,
+           (SELECT held FROM asking) AS asking
   `,
   ]);
   const row = (results[results.length - 1] ?? [])[0] ?? {};
@@ -460,6 +472,7 @@ export async function insertAdmission(cap: WriteCapability, input: {
     admitted: Number(row.admitted) === 1,
     inserted: Number(row.inserted ?? 0),
     observationChanged: row.observed === false,
+    collectionAskHeld: row.asking === true,
   };
 }
 

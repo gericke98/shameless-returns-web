@@ -337,5 +337,6 @@ Generated from `MethodChangeConfirmRefusal` (`lib/methodChange/refusals.ts`) by 
 | `ticket-mismatch` | The ticket named is not the one the change's pickup wrote on. |
 | `ticket-not-on-order` | Amphora does not list that ticket on the change's frozen Amphora order. |
 | `message-not-found` | Amphora lists no message of its own with that stamp on that ticket. |
+| `message-ambiguous` | Amphora lists MORE than one message of its own with that stamp on that ticket: the stamp names none of them (K5). |
 | `date-past` | The date is before today (Europe/Madrid). |
 <!-- /enum:confirm-refusal -->

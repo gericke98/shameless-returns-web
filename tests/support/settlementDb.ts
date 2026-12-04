@@ -56,7 +56,7 @@ export const MIGRATIONS = [
 export const METHOD_CHANGES_RESET_HEAD = `
   UPDATE return_submissions SET holder = NULL, holder_since = NULL, holder_method_change = NULL
    WHERE holder_method_change IS NOT NULL;
-  DELETE FROM lifecycle_wakes; DELETE FROM method_change_confirmations;`;
+  DELETE FROM lifecycle_wakes; DELETE FROM method_change_confirmations; DELETE FROM method_change_observations;`;
 export const METHOD_CHANGES_RESET_TAIL = `
   DELETE FROM submission_payments WHERE method_change_id IS NOT NULL; DELETE FROM method_changes;`;
 

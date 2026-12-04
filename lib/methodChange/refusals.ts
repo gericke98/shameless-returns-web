@@ -71,6 +71,8 @@ export const METHOD_CHANGE_CONFIRM_REFUSALS = [
   "ticket-not-on-order",
   /** Amphora lists no message of its own with that stamp on that ticket. */
   "message-not-found",
+  /** Amphora lists MORE than one message of its own with that stamp on that ticket: the stamp names none of them (K5). */
+  "message-ambiguous",
   /** The date is before today (Europe/Madrid). */
   "date-past",
 ] as const;

@@ -147,10 +147,15 @@ describe("drizzle/0025 — the method-change command", () => {
   it("one confirmation that took per change; a refused attempt carries its code", async () => {
     await seed();
     await change(CHANGE);
-    const confirm = (id: string, state: string, refusal: string | null) =>
-      q(`INSERT INTO method_change_confirmations (id, method_change_id, request, state, refusal) VALUES ($1, $2, '{}', $3, $4)`, [id, CHANGE, state, refusal]);
+    // K5: what was read is an immutable observation; a confirmation names one.
+    const [{ id: obs }] = await q(`INSERT INTO method_change_observations (method_change_id, amphora_order_id, ticket_id, messages) VALUES ($1, 'o', 't', '[]') RETURNING id`, [CHANGE]);
+    expect(await violated(q(`INSERT INTO method_change_observations (method_change_id, amphora_order_id, ticket_id, messages) VALUES ($1, 'o', 't', '{}')`, [CHANGE]))).toMatch(/messages_check/);
+    await expect(q(`UPDATE method_change_observations SET ticket_id = 'x'`)).rejects.toThrow(/immutable/);
+    const confirm = (id: string, state: string, refusal: string | null, observation: string | null = obs) =>
+      q(`INSERT INTO method_change_confirmations (id, method_change_id, request, state, refusal, observation_id) VALUES ($1, $2, '{}', $3, $4, $5)`, [id, CHANGE, state, refusal, observation]);
     expect(await violated(confirm(OTHER, "refused", null))).toBe("method_change_confirmations_refusal_check");
-    await confirm(OTHER, "refused", "ticket-not-found");
+    expect(await violated(confirm(OTHER, "confirmed", null, null))).toBe("method_change_confirmations_observation_check");
+    await confirm(OTHER, "refused", "ticket-not-found", null);
     await confirm(SUB, "confirmed", null);
     expect(await violated(confirm(SHIP, "confirmed", null))).toBe("method_change_confirmations_one_confirmed");
   });

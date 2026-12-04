@@ -15,7 +15,9 @@
 --        └─creation unknown past the key's 24 h─▶ unknown ─operator─▶ awaiting_payment | failed
 --     (any refusal at request: refused; approve or ticket refused: failed)
 --   method_change_confirmations  every `method-change confirm` attempt, its own
---                                idempotent row (R3-8 item 6).
+--                                idempotent row (R3-8 item 6), naming the
+--   method_change_observations   immutable snapshot of Amphora's messages it
+--                                was decided on (K5).
 --   lifecycle_wakes              the wake a committed change owes the SELF
 --                                lifecycle, delivered or not (R3-4).
 --   return_submissions.holder    gains 'method_change' + holder_method_change
@@ -168,6 +170,30 @@ CREATE UNIQUE INDEX IF NOT EXISTS "method_changes_one_live"
 CREATE INDEX IF NOT EXISTS "method_changes_open_idx"
   ON "method_changes" ("created_at") WHERE "state" IN ('awaiting_payment', 'ticket_sent');
 
+-- K5 (Codex 283822e): what confirm READ from Amphora, kept as an immutable,
+-- locally identified record — our id, the ticket on the change's frozen
+-- order, its Amphora-side messages with their full bodies, the read time.
+-- Amphora gives a message no id; a confirmation names THIS record and the
+-- message's stamp within it, and two Amphora messages with that stamp in it
+-- refuse (`message-ambiguous`): the observation never picks one.
+CREATE TABLE IF NOT EXISTS "method_change_observations" (
+  "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  "method_change_id" uuid NOT NULL REFERENCES "method_changes" ("id"),
+  "amphora_order_id" text NOT NULL,
+  "ticket_id" text NOT NULL,
+  -- The ticket as listed on that order (null: not on it), and its Amphora-side messages.
+  "ticket" jsonb,
+  "messages" jsonb NOT NULL CHECK (jsonb_typeof("messages") = 'array'),
+  "read_at" timestamp with time zone NOT NULL DEFAULT now()
+);
+CREATE OR REPLACE FUNCTION "method_change_observations_immutable"() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'method_change_observations are immutable (%)', OLD.id;
+END $$;
+DROP TRIGGER IF EXISTS "method_change_observations_no_update" ON "method_change_observations";
+CREATE TRIGGER "method_change_observations_no_update"
+  BEFORE UPDATE ON "method_change_observations" FOR EACH ROW EXECUTE FUNCTION "method_change_observations_immutable"();
+
 -- R3-8 item 6: every confirm attempt is its own idempotent row.
 CREATE TABLE IF NOT EXISTS "method_change_confirmations" (
   "id" uuid PRIMARY KEY,
@@ -176,8 +202,11 @@ CREATE TABLE IF NOT EXISTS "method_change_confirmations" (
   "state" text NOT NULL CHECK ("state" IN ('confirmed', 'refused')),
   "refusal" text,
   "evidence" jsonb,
+  -- K5: the observation this attempt was decided on (null only when nothing was read).
+  "observation_id" uuid REFERENCES "method_change_observations" ("id"),
   "created_at" timestamp with time zone NOT NULL DEFAULT now(),
-  CONSTRAINT "method_change_confirmations_refusal_check" CHECK (("state" = 'refused') = ("refusal" IS NOT NULL))
+  CONSTRAINT "method_change_confirmations_refusal_check" CHECK (("state" = 'refused') = ("refusal" IS NOT NULL)),
+  CONSTRAINT "method_change_confirmations_observation_check" CHECK ("state" <> 'confirmed' OR "observation_id" IS NOT NULL)
 );
 -- One confirmation that took per change.
 CREATE UNIQUE INDEX IF NOT EXISTS "method_change_confirmations_one_confirmed"

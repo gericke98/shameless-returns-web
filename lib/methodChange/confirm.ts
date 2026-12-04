@@ -9,9 +9,15 @@ import "server-only";
 //      stored row; with another request it is `idempotency-conflict`.
 //   2. READ Amphora (`tickets/get` on the change's FROZEN Amphora ORDER id,
 //      R3-5): the ticket must be bound to exactly that order, and the message
-//      must be on it, written by Amphora. A message carries no id of its own:
-//      its identity is Amphora's stamp `date`, matched exactly
-//      (lib/server/amphora.ts). A failed read writes nothing (`unavailable`).
+//      must be on it, written by Amphora. A message carries no id of its own,
+//      and its stamp `date` is not guaranteed unique (Codex 283822e K5): what
+//      was read is kept as an immutable, locally identified OBSERVATION
+//      (method_change_observations: our id, the ticket, its Amphora-side
+//      messages with full bodies, the read time), written in the same
+//      transaction as the attempt, which names it. The stamp must match
+//      exactly ONE Amphora message in it; two or more refuse
+//      `message-ambiguous` — never a pick. The evidence is the matched body.
+//      A failed read writes nothing (`unavailable`).
 //   3. ONE transaction, under the lifecycle locks then the change row: the
 //      refusal expression decides; the attempt row is written with the
 //      answer; a confirmation also writes the change (`confirmed`, the date,
@@ -78,17 +84,29 @@ const canonical = (changeId: string, r: ConfirmRequest) => ({ changeId, date: r.
 const sameRequest = (a: any, b: any) =>
   JSON.stringify(Object.keys(a ?? {}).sort().map((k) => [k, a[k]])) === JSON.stringify(Object.keys(b ?? {}).sort().map((k) => [k, b[k]]));
 
-/** What Amphora's own listing says: the ticket bound to the frozen order, and Amphora's message on it. */
+const body = (m: AmphoraTicketMessage) => ({ date: m.date ?? null, side: m.side ?? null, user: m.user ?? null, message: m.message ?? null });
+
+/**
+ * What Amphora's own listing says: the ticket bound to the frozen order, its
+ * Amphora-side messages (the observation), and those carrying the stamp. The
+ * ticket is found by Amphora's own ids for it (`gap`, `legacy_gap`) on the
+ * frozen order; a ticket listed twice there is itself ambiguous (not on order).
+ */
 export function ticketEvidence(tickets: readonly AmphoraTicket[], orderId: string, ticketId: string, messageId: string) {
-  const ticket = tickets.find((t) => (t.gap === ticketId || t.legacy_gap === ticketId) && t.entity_id === orderId) ?? null;
-  const message: AmphoraTicketMessage | null =
-    ticket?.messages?.find((m) => m.date === messageId && m.side === "amphora") ?? null;
+  const onOrder = tickets.filter((t) => (t.gap === ticketId || t.legacy_gap === ticketId) && t.entity_id === orderId);
+  const ticket = onOrder.length === 1 ? onOrder[0] : null;
+  const observed = (ticket?.messages ?? []).filter((m) => m.side === "amphora").map(body);
+  const matches = observed.filter((m) => m.date === messageId);
   return {
     ticketOnOrder: ticket !== null,
-    messageFound: message !== null,
+    matches: matches.length,
+    observation: {
+      ticket: ticket ? { id: ticketId, entity_id: ticket.entity_id ?? null, subcategory: ticket.subcategory ?? null, is_closed: ticket.is_closed ?? null } : null,
+      messages: observed,
+    },
     evidence: {
       ticket: ticket ? { id: ticketId, entity_id: ticket.entity_id ?? null, subcategory: ticket.subcategory ?? null, is_closed: ticket.is_closed ?? null } : null,
-      message: message ? { date: message.date ?? null, side: message.side ?? null, user: message.user ?? null, message: message.message ?? null } : null,
+      message: matches.length === 1 ? matches[0] : null,
     },
   };
 }
@@ -143,6 +161,8 @@ export async function confirmMethodChange(
   }
   const seen = ticketEvidence(tickets, String(change.amphora_order_id ?? ""), input.request.ticketId, input.request.ticketMessageId);
   const evidence = { ...seen.evidence, readAt: new Date().toISOString() };
+  // Nothing is observed when nothing was read (a change refused at request froze no order).
+  const observed = change.amphora_order_id !== null && change.amphora_order_id !== undefined;
   const scope = { submissionId: String(change.submission_id), orderId: String(change.order_id) };
   const locks = change.shipment_id
     ? lifecycleLockPrefix(scope, String(change.shipment_id))
@@ -152,20 +172,29 @@ export async function confirmMethodChange(
     ...locks,
     sql`SELECT mc.id FROM method_changes mc WHERE mc.id = ${input.changeId}::uuid FOR UPDATE`,
     sql`
-      WITH d AS (
+      WITH obs AS (
+        INSERT INTO method_change_observations (method_change_id, amphora_order_id, ticket_id, ticket, messages)
+        SELECT ${input.changeId}::uuid, ${String(change.amphora_order_id ?? "")}, ${input.request.ticketId},
+               ${JSON.stringify(seen.observation.ticket)}::jsonb, ${JSON.stringify(seen.observation.messages)}::jsonb
+         WHERE ${observed}::boolean
+        RETURNING id
+      ),
+      d AS (
         SELECT CASE
           WHEN NOT ${changeTicketSent(sql`mc`)} THEN 'not-awaiting-confirmation'
           WHEN mc.ticket_id IS DISTINCT FROM ${input.request.ticketId} THEN 'ticket-mismatch'
           WHEN NOT ${seen.ticketOnOrder}::boolean THEN 'ticket-not-on-order'
-          WHEN NOT ${seen.messageFound}::boolean THEN 'message-not-found'
+          WHEN ${seen.matches}::int > 1 THEN 'message-ambiguous'
+          WHEN ${seen.matches}::int = 0 THEN 'message-not-found'
           WHEN ${input.request.date}::date < ${madridToday} THEN 'date-past'
         END AS refusal
           FROM method_changes mc WHERE mc.id = ${input.changeId}::uuid
       ),
       ins AS (
-        INSERT INTO method_change_confirmations (id, method_change_id, request, state, refusal, evidence)
+        INSERT INTO method_change_confirmations (id, method_change_id, request, state, refusal, evidence, observation_id)
         SELECT ${input.confirmationId}::uuid, ${input.changeId}::uuid, ${JSON.stringify(request)}::jsonb,
-               CASE WHEN d.refusal IS NULL THEN 'confirmed' ELSE 'refused' END, d.refusal, ${JSON.stringify(evidence)}::jsonb
+               CASE WHEN d.refusal IS NULL THEN 'confirmed' ELSE 'refused' END, d.refusal, ${JSON.stringify(evidence)}::jsonb,
+               (SELECT id FROM obs)
           FROM d
         ON CONFLICT (id) DO NOTHING
         RETURNING id, state
@@ -173,7 +202,8 @@ export async function confirmMethodChange(
       up AS (
         UPDATE method_changes mc
            SET state = 'confirmed', confirmed_date = ${input.request.date}::date, confirmed_by = ${input.request.by},
-               confirmation_evidence = ${JSON.stringify({ confirmation: input.confirmationId, ...evidence })}::jsonb,
+               confirmation_evidence = ${JSON.stringify({ confirmation: input.confirmationId, ...evidence })}::jsonb
+                                       || jsonb_build_object('observation', (SELECT id FROM obs)),
                ticket_message_id = ${input.request.ticketMessageId}, confirmed_at = now(), updated_at = now()
           FROM ins
          WHERE mc.id = ${input.changeId}::uuid AND ins.state = 'confirmed' AND ${changeTicketSent(sql`mc`)}

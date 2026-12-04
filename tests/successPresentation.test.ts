@@ -64,14 +64,47 @@ describe.each<Lane>(["CORREOS", "AMPHORA", "SELF"])("%s", (lane) => {
     ).toBe("needs-attention");
   });
 
+  // cm-plan N1 R2-7: an AMPHORA collection is "booked" only once its request
+  // is confirmed — the request, not the create, decides (below).
+  const BOOKED_REQUEST = { state: "confirmed", confirmedDate: "2027-01-12" };
+  const done = lane === "AMPHORA" ? { kind: "collection-booked", date: "2027-01-12", tracking: TRACK } : { kind: "booked", lane, tracking: TRACK };
+
   it("confirmed through the booking effect (an operator's confirmation counts) → booked with the registration's tracking", () => {
     const effects = confirmedThroughBooking(lane).map((e) => (e.kind === "shopify_return" ? { ...e, state: "resolved", resolution: "confirmed" } : e));
-    expect(successView(input({ method: lane, effects, labelStored: true, tracking: TRACK }))).toEqual({ kind: "booked", lane, tracking: TRACK });
+    expect(successView(input({ method: lane, effects, labelStored: true, tracking: TRACK, collection: BOOKED_REQUEST }))).toEqual(done);
   });
 
   it("notify outcomes never change the page", () => {
     const effects = confirmedThroughBooking(lane).map((e) => (e.kind === "notify" ? { ...e, state: "refused" } : e));
-    expect(successView(input({ method: lane, effects, labelStored: true })).kind).toBe("booked");
+    expect(successView(input({ method: lane, effects, labelStored: true, tracking: TRACK, collection: BOOKED_REQUEST })).kind).toBe(done.kind);
+  });
+});
+
+describe("AMPHORA reads its collection request (cm-plan N1 R2-7)", () => {
+  const created = confirmedThroughBooking("AMPHORA");
+  const amphora = (collection: SuccessInput["collection"], over: Partial<SuccessInput> = {}) =>
+    successView(input({ method: "AMPHORA", effects: created, tracking: null, collection, ...over }));
+
+  it("planned or asked → arranging (no date: Amphora has not confirmed one)", () => {
+    for (const state of ["planned", "asked"]) expect(amphora({ state, confirmedDate: null })).toEqual({ kind: "collection-requested" });
+  });
+  it("confirmed → booked for the CONFIRMED date, with the tracking when the parcel has one", () => {
+    expect(amphora({ state: "confirmed", confirmedDate: "2027-01-12" })).toEqual({ kind: "collection-booked", date: "2027-01-12", tracking: null });
+    expect(amphora({ state: "confirmed", confirmedDate: "2027-01-12" }, { tracking: TRACK })).toEqual({ kind: "collection-booked", date: "2027-01-12", tracking: TRACK });
+  });
+  it("no request, a failed ask, or one whose target is no longer current (read as none) → needs attention; never 'booked' from the create alone", () => {
+    expect(amphora(null)).toEqual({ kind: "needs-attention" });
+    expect(amphora(undefined)).toEqual({ kind: "needs-attention" });
+    expect(amphora({ state: "failed", confirmedDate: null })).toEqual({ kind: "needs-attention" });
+    expect(amphora({ state: "invalidated", confirmedDate: "2027-01-12" })).toEqual({ kind: "needs-attention" });
+  });
+  it("pinned unchanged: CORREOS and SELF never read a request — the same view with or without one", () => {
+    for (const lane of ["CORREOS", "SELF"] as const) {
+      const effects = confirmedThroughBooking(lane);
+      const without = successView(input({ method: lane, effects, labelStored: true, tracking: TRACK }));
+      expect(without).toEqual({ kind: "booked", lane, tracking: TRACK });
+      expect(successView(input({ method: lane, effects, labelStored: true, tracking: TRACK, collection: { state: "asked", confirmedDate: null } }))).toEqual(without);
+    }
   });
 });
 

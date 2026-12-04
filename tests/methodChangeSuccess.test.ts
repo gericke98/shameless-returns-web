@@ -123,7 +123,7 @@ describe("the page, read from the database", () => {
     let html = await render(submissionId);
     expect(html).toContain(longDate("en", requested));
     expect(html).toContain("arranging");
-    expect(html).not.toContain(t.success.collectionBooked);
+    expect(html).not.toContain(t.success.collectionBookedFor.split("{date}")[0]);
 
     const confirmed = weekdayIn(8);
     // cm-plan N1: the date is the change's collection request's (confirmCollection).

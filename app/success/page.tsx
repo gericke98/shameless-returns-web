@@ -80,32 +80,44 @@ function SuccessBody({ view, t, locale }: { view: SuccessView; t: Dict; locale: 
       return line(t.success.needsAttention);
     case "collection-arranging":
       return line(t.success.collectionArranging.replace("{date}", longDate(locale, view.requestedDate)));
+    case "collection-requested":
+      return line(t.success.collectionRequested);
     case "collection-booked":
-      return line(t.success.collectionBookedFor.replace("{date}", longDate(locale, view.date)));
+      return (
+        <>
+          {line(t.success.collectionBookedFor.replace("{date}", longDate(locale, view.date)))}
+          <Tracking tracking={view.tracking ?? null} t={t} />
+        </>
+      );
     case "booked":
       return (
         <>
-          {view.lane === "SELF" ? <SelfInstructions locale={locale} /> : line(view.lane === "CORREOS" ? t.success.labelByEmail : t.success.collectionBooked)}
-          {view.tracking && (
-            <div className="mt-5 mb-2 w-full text-center text-sm">
-              {view.tracking.carrier && (
-                <p>
-                  {t.success.carrierLabel}: {view.tracking.carrier}
-                </p>
-              )}
-              <p className="font-semibold break-all">
-                {t.success.trackingLabel}: {view.tracking.locator}
-              </p>
-              {view.tracking.carrierUrl && (
-                <a href={view.tracking.carrierUrl} className="underline break-all" target="_blank" rel="noopener noreferrer">
-                  {view.tracking.carrierUrl}
-                </a>
-              )}
-            </div>
-          )}
+          {view.lane === "SELF" ? <SelfInstructions locale={locale} /> : line(t.success.labelByEmail)}
+          <Tracking tracking={view.tracking} t={t} />
         </>
       );
   }
+}
+
+function Tracking({ tracking, t }: { tracking: { locator: string; carrier: string | null; carrierUrl: string | null } | null; t: Dict }) {
+  if (!tracking) return null;
+  return (
+    <div className="mt-5 mb-2 w-full text-center text-sm">
+      {tracking.carrier && (
+        <p>
+          {t.success.carrierLabel}: {tracking.carrier}
+        </p>
+      )}
+      <p className="font-semibold break-all">
+        {t.success.trackingLabel}: {tracking.locator}
+      </p>
+      {tracking.carrierUrl && (
+        <a href={tracking.carrierUrl} className="underline break-all" target="_blank" rel="noopener noreferrer">
+          {tracking.carrierUrl}
+        </a>
+      )}
+    </div>
+  );
 }
 
 /** Q5: a booked self-booked return shows the instructions (the email's own copy). */

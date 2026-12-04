@@ -16,6 +16,19 @@
  * the message within what confirm reads (a message has no other id). `--key`
  * makes a retry the same attempt; without it a new one is minted and printed.
  * Without --write it only reads and says what it would do.
+ *
+ * The cutover (cm-plan N1 R2-4 / R3-b, lib/collection/cutover.ts): AMPHORA
+ * parcels registered before collection requests get their one request (and
+ * its ask); none is emailed "scheduled".
+ *
+ *   … scripts/collection.ts census --out <file.json>
+ *       read-only: lists every live AMPHORA parcel past approve and not
+ *       received with no request, its order id read back from Amphora, its
+ *       existing collection notice and a disposition (plan | skip + reason).
+ *       Review it; delete any entry ops do not approve.
+ *   … scripts/collection.ts apply --census <file.json> --approved-by <name> [--write]
+ *       plans each approved `plan` entry under the parcel's locks, re-checking
+ *       its target and that it is still collectible; a rerun changes nothing.
  */
 import "dotenv/config";
 import { randomUUID } from "node:crypto";
@@ -32,9 +45,13 @@ async function main() {
       "ticket-message": { type: "string" },
       by: { type: "string" },
       key: { type: "string" },
+      out: { type: "string" },
+      census: { type: "string" },
+      "approved-by": { type: "string" },
       write: { type: "boolean", default: false },
     },
   });
+  if (positionals[0] === "census" || positionals[0] === "apply") return cutover(positionals[0], values);
   if (positionals[0] !== "confirm") {
     throw new Error("usage: collection.ts confirm --request <id> --date YYYY-MM-DD --ticket <id> --ticket-message <stamp> --by <name> [--write]");
   }
@@ -73,6 +90,39 @@ async function main() {
   });
   console.log(JSON.stringify({ key: confirmationId, ...out }, null, 2));
   if (out.kind !== "answered" || out.state !== "confirmed") process.exitCode = 1;
+}
+
+async function cutover(verb: "census" | "apply", values: Record<string, string | boolean | undefined>) {
+  const { readFileSync, writeFileSync } = await import("node:fs");
+  const { collectionCensus, applyCollectionCutover, noticeDisposition } = await import("@/lib/collection/cutover");
+  if (verb === "census") {
+    if (typeof values.out !== "string") throw new Error("census --out <file.json> is required");
+    const { getAmphoraReturnsByIds } = await import("@/lib/server/amphora");
+    const census = await collectionCensus((ids) => getAmphoraReturnsByIds(ids));
+    writeFileSync(values.out, JSON.stringify(census, null, 2));
+    for (const e of census) {
+      console.log(`${e.disposition.padEnd(4)} order ${e.orderId} parcel ${e.registrationId} ${e.amphoraReturnId} / ${e.amphoraOrderId ?? "?"}` +
+        `${e.reason ? ` — ${e.reason}` : ""}\n      notice: ${noticeDisposition(e.notice)}${e.noticeWarning ? `\n      WARNING: ${e.noticeWarning}` : ""}`);
+    }
+    console.log(`${census.length} parcel(s); ${census.filter((e) => e.disposition === "plan").length} to plan. Written to ${values.out}. Review it, then apply.`);
+    return;
+  }
+  if (typeof values.census !== "string") throw new Error("apply --census <file.json> is required");
+  if (typeof values["approved-by"] !== "string" || !values["approved-by"].trim()) throw new Error("apply --approved-by <name> is required: who approved the census");
+  const approved = JSON.parse(readFileSync(values.census, "utf8"));
+  if (!Array.isArray(approved)) throw new Error(`${values.census} is not a census (an array of entries)`);
+  if (!values.write) {
+    for (const e of approved) console.log(`${e.disposition === "plan" ? "would plan" : "would skip"} parcel ${e.registrationId} (order ${e.orderId})`);
+    console.log("DRY: nothing written. Pass --write.");
+    return;
+  }
+  // Its write capability, minted here (F1 spec §11): the operator applying the approved census, per order.
+  const { systemTarget } = await import("@/lib/server/identity");
+  const { startEffectDispatch } = await import("@/lib/lifecycle/run");
+  const actor = `collection-cutover:${values["approved-by"]}`;
+  const out = await applyCollectionCutover((orderId) => systemTarget(orderId, actor), approved, startEffectDispatch);
+  console.log(JSON.stringify(out, null, 2));
+  if (out.some((o) => o.outcome === "refused")) process.exitCode = 1;
 }
 
 main()

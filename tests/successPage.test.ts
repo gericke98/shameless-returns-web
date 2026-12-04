@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
+import { longDate } from "@/lib/emails";
 import { dictionaries } from "@/lib/i18n";
 import type { SuccessInput } from "@/lib/successPresentation";
 
@@ -52,14 +53,24 @@ describe("the success page", () => {
     expect(successInputOf).toHaveBeenCalledWith(ORDER, SUB);
   });
 
-  it("a booked collection shows the registration's tracking", async () => {
+  it("cm-plan N1: a collection whose request is confirmed shows the confirmed date and the registration's tracking", async () => {
     successInputOf.mockResolvedValue(
-      input({ tracking: { locator: "JJD00026866036667489001", carrier: "DHP", carrierUrl: "https://clientesparcel.dhl.es/x" } })
+      input({
+        tracking: { locator: "JJD00026866036667489001", carrier: "DHP", carrierUrl: "https://clientesparcel.dhl.es/x" },
+        collection: { state: "confirmed", confirmedDate: "2027-01-12" },
+      })
     );
     const html = await render();
-    expect(html).toContain(esc(t.success.collectionBooked));
+    expect(html).toContain(esc(t.success.collectionBookedFor.replace("{date}", longDate("en", "2027-01-12"))));
     expect(html).toContain("JJD00026866036667489001");
     expect(html).toContain("https://clientesparcel.dhl.es/x");
+  });
+
+  it("cm-plan N1: a collection whose date is not confirmed yet says it is being arranged — never 'booked'", async () => {
+    successInputOf.mockResolvedValue(input({ collection: { state: "asked", confirmedDate: null } }));
+    const html = await render();
+    expect(html).toContain(esc(t.success.collectionRequested));
+    expect(html).not.toContain(esc(t.success.collectionBookedFor.split("{date}")[0]));
   });
 
   it("a booking in progress shows the A1 processing copy", async () => {

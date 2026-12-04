@@ -29,6 +29,12 @@ export type SuccessInput = {
    * most one: a commit leaves the SELF lane). Dates are Madrid calendar dates.
    */
   change?: { state: string; requestedDate: string; confirmedDate: string | null } | null;
+  /**
+   * cm-plan N1 R2-7: the parcel's collection request, read only while its
+   * target is current (lib/collection/predicates.ts collectionTargetCurrent).
+   * An AMPHORA collection is booked only when it is `confirmed`.
+   */
+  collection?: { state: string; confirmedDate: string | null } | null;
 };
 
 export type SuccessView =
@@ -43,11 +49,14 @@ export type SuccessView =
   | { kind: "label-pending" }
   /** Q5: refused/rejected, or the submission failed — "we will email you". */
   | { kind: "needs-attention" }
-  | { kind: "booked"; lane: "CORREOS" | "AMPHORA" | "SELF"; tracking: SuccessTracking | null }
+  /** CORREOS: the label; SELF: the instructions. An AMPHORA collection is never "booked" from its create alone (N1). */
+  | { kind: "booked"; lane: "CORREOS" | "SELF"; tracking: SuccessTracking | null }
+  /** cm-plan N1: an AMPHORA collection asked of Amphora, its date not confirmed yet — "we're arranging it; we'll email you the date". */
+  | { kind: "collection-requested" }
   /** B2 §9: a committed change to a collection, its date not confirmed yet — "we're arranging it for <requested date>". */
   | { kind: "collection-arranging"; requestedDate: string }
-  /** B2 §9: Amphora confirmed the date (R3-3) — "booked for <date>". Never from the requested date. */
-  | { kind: "collection-booked"; date: string };
+  /** Amphora confirmed the date on the collection request (N1 R2-5) — "booked for <date>". Never from the requested date. */
+  | { kind: "collection-booked"; date: string; tracking?: SuccessTracking | null };
 
 /** Q5: the effect that books the parcel, per lane. */
 const BOOKING: Record<string, string> = {
@@ -104,5 +113,16 @@ export function successView(input: SuccessInput | null): SuccessView {
   if (outcomes.includes("slow")) return { kind: "taking-longer" };
   if (outcomes.some((o) => o !== "done")) return { kind: "processing" };
   if (input.method === "CORREOS" && !input.labelStored) return { kind: "label-pending" };
-  return { kind: "booked", lane: input.method as "CORREOS" | "AMPHORA" | "SELF", tracking: input.tracking };
+  // cm-plan N1 R2-7: an AMPHORA collection is the request's — booked only for
+  // a date Amphora confirmed; arranging while asked; anything else (no
+  // request, a failed ask, a target no longer current) is ops' to arrange.
+  if (input.method === "AMPHORA") {
+    const collection = input.collection ?? null;
+    if (collection?.state === "confirmed" && collection.confirmedDate) {
+      return { kind: "collection-booked", date: collection.confirmedDate, tracking: input.tracking };
+    }
+    if (collection?.state === "planned" || collection?.state === "asked") return { kind: "collection-requested" };
+    return { kind: "needs-attention" };
+  }
+  return { kind: "booked", lane: input.method as "CORREOS" | "SELF", tracking: input.tracking };
 }

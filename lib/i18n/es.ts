@@ -197,7 +197,9 @@ export const es = {
     labelPending: "Estamos preparando tu etiqueta. Te la enviaremos por email en cuanto esté lista.",
     needsAttention: "Necesitamos revisar tu devolución. Te escribiremos por email con los próximos pasos.",
     labelByEmail: "Te hemos enviado la etiqueta por email.",
-    collectionBooked: "Hemos programado la recogida de tu paquete.",
+    // cm-plan N1 — PENDING SANTI: copy not approved. An Amphora collection asked, its date not confirmed yet.
+    collectionRequested:
+      "Estamos organizando la recogida de tu paquete con el almacén. Te escribiremos con la fecha en cuanto nos la confirmen.",
     // Change-method B2 §9 — PENDING SANTI: copy not approved. {date} is written out.
     collectionArranging:
       "Hemos cambiado tu devolución a recogida a domicilio y estamos organizándola para el {date}. Te escribiremos en cuanto el almacén confirme el día. No envíes el paquete por tu cuenta.",

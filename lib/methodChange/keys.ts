@@ -15,13 +15,14 @@ export const pickupKey = (changeId: string) => `pickup:${changeId}`;
 export const payLinkKey = (changeId: string) => `pay-link:${changeId}`;
 /** notify: "we're arranging your collection" — after the approve, before a date exists. */
 export const arrangingKey = (changeId: string) => `collection-arranging:${changeId}`;
-/** notify: "your collection is booked for <date>" — inserted only by `method-change confirm` (R3-3). */
-export const bookedKey = (changeId: string) => `collection-booked:${changeId}`;
+// "Your collection is booked for <date>" is the PARCEL's one notice,
+// `milestone:collection`, owned by the change's collection request (cm-plan N1
+// R3-b) — never a change key.
 
-export type ChangeNotifyTemplate = "pay-link" | "collection-arranging" | "collection-booked";
-export const CHANGE_NOTIFY_TEMPLATES: readonly ChangeNotifyTemplate[] = ["pay-link", "collection-arranging", "collection-booked"];
+export type ChangeNotifyTemplate = "pay-link" | "collection-arranging";
+export const CHANGE_NOTIFY_TEMPLATES: readonly ChangeNotifyTemplate[] = ["pay-link", "collection-arranging"];
 
-const CHANGE_KEY = new RegExp(`^(pay-link|collection-arranging|collection-booked|collection|pickup):(${UUID})$`, "i");
+const CHANGE_KEY = new RegExp(`^(pay-link|collection-arranging|collection|pickup):(${UUID})$`, "i");
 
 /** A change effect's key, read back as (what, which change); null when it is not one. */
 export function changeKey(commandKey: string): { what: ChangeNotifyTemplate | "collection" | "pickup"; changeId: string } | null {

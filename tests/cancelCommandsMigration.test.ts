@@ -84,18 +84,10 @@ describe("drizzle/0026 — cancel commands own conditional refunds", () => {
     await q(`UPDATE payment_refunds SET state = 'undispatched', outcome_at = NULL`);
   });
 
-  it("K3: the booking fact is all three columns or none, with who and an evidence object", async () => {
-    await seed();
-    const set = (cols: string) => q(`UPDATE parcel_registrations SET ${cols} WHERE id = $1`, [REG]);
-    expect(await violated(set(`collection_confirmed_at = now()`))).toBe("parcel_registrations_collection_check");
-    expect(await violated(set(`collection_confirmed_at = now(), collection_confirmed_by = ' ', collection_evidence = '{}'`))).toBe(
-      "parcel_registrations_collection_check"
-    );
-    expect(await violated(set(`collection_confirmed_at = now(), collection_confirmed_by = 'ops', collection_evidence = '[]'`))).toBe(
-      "parcel_registrations_collection_check"
-    );
-    await set(`collection_confirmed_at = now(), collection_confirmed_by = 'ops', collection_evidence = '{"source":"test"}'`);
-    expect(await q(`SELECT collection_confirmed_by FROM parcel_registrations`)).toEqual([{ collection_confirmed_by: "ops" }]);
+  it("K3's booking columns are not here (cm-plan N1: a booking is the parcel's collection request's, 0027)", async () => {
+    const columns = (await q(`SELECT column_name FROM information_schema.columns WHERE table_name = 'parcel_registrations'`)).map((r) => r.column_name);
+    for (const gone of ["collection_confirmed_at", "collection_confirmed_by", "collection_evidence"]) expect(columns).not.toContain(gone);
+    expect(await q(`SELECT count(*)::int AS n FROM pg_constraint WHERE conname = 'parcel_registrations_collection_check'`)).toEqual([{ n: 0 }]);
   });
 
   it("is in the chain right after 0025, and applying it again changes nothing", async () => {

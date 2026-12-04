@@ -96,6 +96,19 @@ describe("the templates (ES and EN, copy PENDING SANTI)", () => {
     expect(booked.HtmlBody).toContain(longDate(locale, "2026-12-11"));
     expect(arranging.Subject).not.toBe(booked.Subject);
   });
+
+  it.each(["es", "en"] as const)("booked (%s, cm-plan N1 R2-7): renders without a tracking number, adds it (and its link) when present, names the exchange", (locale) => {
+    const bare = buildCollectionBookedEmail("Ana", locale, "2026-12-11");
+    expect(bare.HtmlBody).not.toContain("1Z999");
+    expect(bare.TextBody).toContain(longDate(locale, "2026-12-11").replace(/<[^>]+>/g, ""));
+    const tracked = buildCollectionBookedEmail("Ana", locale, "2026-12-11", { number: "1Z999", url: "https://ups.example/1Z999" });
+    expect(tracked.HtmlBody).toContain('<a href="https://ups.example/1Z999">1Z999</a>');
+    expect(tracked.TextBody).toContain("1Z999");
+    const plainNumber = buildCollectionBookedEmail("Ana", locale, "2026-12-11", { number: "1Z999", url: null });
+    expect(plainNumber.HtmlBody).toContain("<strong>1Z999</strong>");
+    const exchange = buildCollectionBookedEmail("Ana", locale, "2026-12-11", null, { replacements: ["Jeans — M"] } as any);
+    expect(exchange.HtmlBody).toContain("Jeans — M");
+  });
 });
 
 async function committedChange(opts: { paid?: boolean } = {}) {
@@ -146,17 +159,18 @@ describe("the notify effects of a change", () => {
     expect(sent.messages[0].htmlBody).toContain("https://checkout.example/cs_1");
   });
 
-  it("a booked email of a change with no confirmed date is refused, never sent", async () => {
+  it("the old change-owned booked key is no template any more (cm-plan N1: the parcel's milestone:collection is): refused, never sent", async () => {
     const { shipmentId } = await committedChange();
     await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key, method_change_id) VALUES ($1, 'notify', $2, $3)`, [shipmentId, `collection-booked:${CHANGE}`, CHANGE]);
-    expect(((await run(`collection-booked:${CHANGE}`)) as any)).toMatchObject({ status: "rejected", state: "refused" });
+    await expect(run(`collection-booked:${CHANGE}`)).rejects.toThrow(/no notify template/);
     expect(sent.messages).toHaveLength(0);
   });
 
   it("a change key on an effect no change owns is refused (ownership is the column, not the key)", async () => {
     const { shipmentId } = await committedChange();
-    await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key) VALUES ($1, 'notify', $2)`, [shipmentId, `collection-booked:${CHANGE}x`.slice(0, -1).replace(/1$/, "9")]);
-    const [row] = await q(`SELECT id FROM shipment_effects WHERE shipment_id = $1 AND method_change_id IS NULL AND command_key LIKE 'collection-booked:%'`, [shipmentId]);
+    const other = CHANGE.replace(/1$/, "9");
+    await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key) VALUES ($1, 'notify', $2)`, [shipmentId, `collection-arranging:${other}`]);
+    const [row] = await q(`SELECT id FROM shipment_effects WHERE shipment_id = $1 AND method_change_id IS NULL AND command_key = $2`, [shipmentId, `collection-arranging:${other}`]);
     expect(((await dispatchEffect(job, { effectId: String(row.id), orderId: ORDER })) as any)).toMatchObject({ status: "rejected", state: "refused" });
     expect(sent.messages).toHaveLength(0);
   });

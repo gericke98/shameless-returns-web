@@ -21,11 +21,12 @@ const DOC = join(ROOT, "docs/api/returns-gateway.md");
 /** Each enum: the union type, and the const list it is built from (declaration order + descriptions). */
 const ENUMS = [
   { block: "refusal", file: "lib/methodChange/refusals.ts", type: "MethodChangeRefusal", list: "METHOD_CHANGE_REFUSALS" },
-  { block: "confirm-refusal", file: "lib/methodChange/refusals.ts", type: "MethodChangeConfirmRefusal", list: "METHOD_CHANGE_CONFIRM_REFUSALS" },
+  { block: "confirm-refusal", file: "lib/collection/refusals.ts", type: "CollectionConfirmRefusal", list: "COLLECTION_CONFIRM_REFUSALS" },
   { block: "error", file: "lib/server/gateway.ts", type: "GatewayError", list: "GATEWAY_ERRORS" },
   { block: "settlement", file: "lib/methodChange/terms.ts", type: "ChangeSettlement", list: "CHANGE_SETTLEMENTS" },
   { block: "command-state", file: "lib/methodChange/states.ts", type: "MethodChangeState", list: "METHOD_CHANGE_STATES" },
   { block: "failure", file: "lib/methodChange/states.ts", type: "ChangeFailure", list: "CHANGE_FAILURES" },
+  { block: "completion", file: "lib/methodChange/states.ts", type: "ChangeCompletion", list: "CHANGE_COMPLETIONS" },
   { block: "effect", file: "lib/methodChange/command.ts", type: "ChangeEffect", list: "CHANGE_EFFECTS" },
   { block: "effect-state", file: "lib/lifecycle/effects.ts", type: "EffectState", list: "EFFECT_STATES" },
   { block: "effect-resolution", file: "lib/methodChange/command.ts", type: "EffectResolution", list: "EFFECT_RESOLUTIONS" },

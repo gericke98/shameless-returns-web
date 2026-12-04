@@ -31,7 +31,7 @@ import { commitStatements } from "./commit";
 import { refusalQuery } from "./eligibility";
 import { payLinkKey } from "./keys";
 import type { MethodChangeRefusal } from "./refusals";
-import { changeAwaitingPayment, isChangeTerminal, type ChangeFailure, type MethodChangeState } from "./states";
+import { changeAwaitingPayment, isChangeTerminal, type ChangeCompletion, type ChangeFailure, type MethodChangeState } from "./states";
 import { CHANGE_SETTLEMENTS, changeTerms, type ChangeSettlement, type ChangeTerms } from "./terms";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -83,7 +83,12 @@ export type MethodChangeView = {
   amountCents: number | null;
   payUrl: string | null;
   payExpiresAt: string | null;
+  /** cm-plan N1: the change's collection request (the id the confirm route takes), once committed. */
+  collectionRequestId: string | null;
+  /** The date confirmed on that request (confirmCollection), while it stands. */
   confirmedDate: string | null;
+  /** R2-6: how a `done` change was completed (closed). */
+  completion: ChangeCompletion | null;
 };
 
 export type RequestOutcome =
@@ -186,13 +191,23 @@ export function viewOf(row: any): MethodChangeView {
     amountCents: row.amount_cents === null || row.amount_cents === undefined ? null : Number(row.amount_cents),
     payUrl: row.pay_url ?? null,
     payExpiresAt: row.session_expires_at ? new Date(row.session_expires_at).toISOString() : null,
-    confirmedDate: row.confirmed_date ? String(row.confirmed_date instanceof Date ? row.confirmed_date.toISOString().slice(0, 10) : row.confirmed_date).slice(0, 10) : null,
+    collectionRequestId: row.collection_request_id ? String(row.collection_request_id) : null,
+    confirmedDate: row.request_confirmed_date ? String(row.request_confirmed_date) : null,
+    completion: row.completion ? (String(row.completion) as ChangeCompletion) : null,
   };
 }
 
 export async function readChange(changeId: string): Promise<any | null> {
   if (!UUID.test(changeId)) return null;
-  const [row] = rowsOf(await readQuery(sql`SELECT * FROM method_changes WHERE id = ${changeId}::uuid`));
+  // The booking is the change's collection request's (cm-plan N1 R2-5): its
+  // id, and its date while it is confirmed.
+  const [row] = rowsOf(
+    await readQuery(sql`
+      SELECT mc.*, c.id AS collection_request_id,
+             CASE WHEN c.state = 'confirmed' THEN to_char(c.confirmed_date, 'YYYY-MM-DD') END AS request_confirmed_date
+        FROM method_changes mc LEFT JOIN collection_requests c ON c.method_change_id = mc.id
+       WHERE mc.id = ${changeId}::uuid`)
+  );
   return row ?? null;
 }
 

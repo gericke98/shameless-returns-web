@@ -140,8 +140,12 @@ describe("the Amphora refresh records carrier assignment only (R3-3)", () => {
     amphora.byIds.mockResolvedValue([{ ...pendingRecord(ORDER), internal_status: "APROVED", carrier: "UPS", carrier_number: "1Z999", carrier_url: "https://ups/1Z999" }]);
     const out = await refreshRegistration(systemTarget("test"), String(registrationId), Budget.of(60_000));
     expect(out.kind).toBe("refreshed");
-    const [c] = await q(`SELECT state, confirmed_date, carrier_assigned_at IS NOT NULL AS assigned, carrier_evidence FROM method_changes WHERE id = $1`, [CHANGE]);
-    expect(c).toMatchObject({ state: "ticket_sent", confirmed_date: null, assigned: true });
+    const [c] = await q(
+      `SELECT mc.state, r.state AS request_state, r.confirmed_date, mc.carrier_assigned_at IS NOT NULL AS assigned, mc.carrier_evidence
+         FROM method_changes mc JOIN collection_requests r ON r.method_change_id = mc.id WHERE mc.id = $1`,
+      [CHANGE]
+    );
+    expect(c).toMatchObject({ state: "ticket_sent", request_state: "asked", confirmed_date: null, assigned: true });
     expect(c.carrier_evidence).toMatchObject({ carrier: "UPS", carrierNumber: "1Z999", status: "APROVED" });
     expect(
       await q(`SELECT e.state FROM shipment_effects e JOIN collection_requests c ON c.id = e.collection_request_id

@@ -3,9 +3,10 @@
 // for as long as that target is the return's live parcel — and no longer.
 //
 //   - `changeTargetCurrent`: the one predicate that says the frozen target is
-//     still current. `confirmMethodChange` and the booked email's claim read
-//     it under the shared lifecycle locks; `/success` reads a change only
-//     while it holds.
+//     still current. The change's own stages read it under the shared
+//     lifecycle locks; `/success` reads a change only while it holds. (The
+//     booking itself is its collection request's, checked by
+//     lib/collection/predicates.ts collectionTargetCurrent.)
 //   - `targetLostStatement`: what a writer that replaces or cancels the
 //     parcel (reissue, both cancellation paths) does to a change still bound
 //     to it, in ITS OWN statement: the change becomes `failed` with a closed
@@ -29,7 +30,6 @@ export const changeTargetCurrent = (mc: SQL) => sql`EXISTS (
      AND tsh.cancelled_at IS NULL AND tsh.registration_id = ${mc}.registration_id
      AND tr.state = 'live' AND tr.amphora_return_id IS NOT DISTINCT FROM ${mc}.amphora_return_id)`;
 
-export const TARGET_NOT_CURRENT_REASON = "the method change's frozen parcel is no longer this return's live parcel";
 
 /** Why a target was lost: `drizzle/0025` `method_changes.failure`. */
 export type TargetLoss = "target-replaced" | "cancelled";

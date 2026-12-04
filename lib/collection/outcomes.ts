@@ -153,3 +153,57 @@ export function requestInvalidationStatement(which: SQL, reason: InvalidationRea
     )
     SELECT COALESCE((SELECT json_agg(inv.id) FROM inv), '[]'::json) AS invalidated, (SELECT count(*) FROM sup)::int AS superseded`;
 }
+
+// ── the request's notice (R3-b, R2-6) ────────────────────────────────────────
+
+/**
+ * Q3 for the parcel's `milestone:collection` notice (alias `e`): a notice its
+ * request owns may be prepared only once that request is `confirmed` and the
+ * confirmation it tells is the one written on this row (confirmCollection,
+ * R3-b). A notice no request owns (a CORREOS parcel's): true. Recovery and
+ * the claim read it.
+ */
+export const noticeReady = (e: SQL) =>
+  sql`(${e}.collection_request_id IS NULL
+       OR EXISTS (SELECT 1 FROM collection_requests nc
+                   WHERE nc.id = ${e}.collection_request_id AND nc.state = 'confirmed'
+                     AND nc.confirmation_id IS NOT DISTINCT FROM ${e}.collection_confirmation_id))`;
+
+export const NOTICE_PREREQUISITE_REASON = "the parcel's collection request has no confirmed date yet";
+
+/** The milestone keys at or after `collection` on a parcel's journey — what suppresses its notice. */
+const TOLD = sql`(o.state IN ('confirmed', 'historical') OR (o.state = 'resolved' AND o.resolution = 'confirmed'))`;
+
+/**
+ * R2-6: the notice was sent (by its sender, or an operator's confirmation,
+ * applied): the request's change owner, `confirmed`, is `done` (notice-sent).
+ * `guard`: the claim still holds.
+ */
+export function noticeSentStatement(requestId: string, guard: SQL): SQL {
+  return sql`UPDATE method_changes mc SET state = 'done', completion = 'notice-sent', updated_at = now()
+               FROM collection_requests c
+              WHERE c.id = ${requestId}::uuid AND mc.id = c.method_change_id AND mc.state = 'confirmed' AND ${guard}`;
+}
+
+/**
+ * R2-6: the notice was withheld because the customer was already told of a
+ * later milestone of the same parcel (Q4 suppression) — the change owner is
+ * `done` (superseded-by-journey). Any other refusal (a target no longer
+ * current, an unconfirmed request) changes nothing here: the invalidation
+ * already failed the change, or the notice was not ready. Engine
+ * `Consequence` shape (over `changed`); no alert: nothing is wrong.
+ */
+export function noticeSuppressedConsequence(requestId: string): { statement: SQL; alert: null } {
+  return {
+    statement: sql`
+      UPDATE method_changes mc SET state = 'done', completion = 'superseded-by-journey', updated_at = now()
+        FROM collection_requests c
+       WHERE c.id = ${requestId}::uuid AND mc.id = c.method_change_id AND mc.state = 'confirmed'
+         AND EXISTS (SELECT 1 FROM changed)
+         AND EXISTS (SELECT 1 FROM shipment_effects o
+                      WHERE o.registration_id = c.registration_id AND o.order_id = c.order_id
+                        AND o.command_key IN ('milestone:in_transit', 'milestone:received') AND ${TOLD})
+      RETURNING mc.id`,
+    alert: null,
+  };
+}

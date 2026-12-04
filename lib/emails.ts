@@ -63,17 +63,20 @@ const EXCHANGE_COPY = {
 } as const;
 
 /** The exchange paragraph, or "" for a plain return. */
+/** The exchange sentence alone, or null when the return exchanges nothing. */
+function exchangeSentence(locale: Locale, exchange: ExchangeInfo | null | undefined): string | null {
+  if (!exchange) return null;
+  const x = EXCHANGE_COPY[locale];
+  return exchange.replacements.length ? x.replacements(exchange.replacements) : x.replacementsUnknown;
+}
+
 function exchangeLine(
   locale: Locale,
   exchange: ExchangeInfo | null | undefined,
   style: string
 ): string {
-  if (!exchange) return "";
-  const x = EXCHANGE_COPY[locale];
-  const body = exchange.replacements.length
-    ? x.replacements(exchange.replacements)
-    : x.replacementsUnknown;
-  return `<p ${style}>${body}</p>`;
+  const body = exchangeSentence(locale, exchange);
+  return body === null ? "" : `<p ${style}>${body}</p>`;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -244,71 +247,21 @@ export function buildAmphoraEmail(
 /* has; these describe what changed since.                                     */
 /* -------------------------------------------------------------------------- */
 
-const SCHEDULED_COPY = {
+/** The tracking sentence of a collection email (approved copy, from the former "collection scheduled" email). */
+const COLLECTION_TRACKING_COPY = {
   es: {
-    subject: "Tu recogida está programada",
-    text: "Tu recogida está programada.",
-    greeting: (name: string) => `Hola <strong>${name}</strong>,`,
-    intro:
-      "Ya hemos programado la recogida de tu devolución. El mensajero pasará por tu dirección — no necesitas imprimir nada.",
     tracking: (number: string, url: string) =>
       `Puedes seguir la recogida aquí: <a href="${url}">${number}</a>.`,
     trackingPlain: (number: string) =>
       `Número de seguimiento: <strong>${number}</strong>.`,
-    contact: `Si tienes alguna pregunta, escríbenos a ${MAILTO}.`,
-    signoff: "Saludos,<br/><strong>El equipo de Shameless Collective</strong>",
   },
   en: {
-    subject: "Your collection is scheduled",
-    text: "Your collection is scheduled.",
-    greeting: (name: string) => `Hello <strong>${name}</strong>,`,
-    intro:
-      "Your return collection is now scheduled. The courier will come to your address — you don't need to print anything.",
     tracking: (number: string, url: string) =>
       `You can track the collection here: <a href="${url}">${number}</a>.`,
     trackingPlain: (number: string) =>
       `Tracking number: <strong>${number}</strong>.`,
-    contact: `If you have any questions, contact us at ${MAILTO}.`,
-    signoff: "Best regards,<br/><strong>The Shameless Collective Team</strong>",
   },
 } as const;
-
-export function buildCollectionScheduledEmail(
-  name: string,
-  locale: Locale,
-  tracking: { number?: string | null; url?: string | null },
-  exchange?: ExchangeInfo | null
-): EmailPayload {
-  const c = SCHEDULED_COPY[locale];
-  const p = 'style="font-size:16px;color:#555;"';
-  // Amphora can assign a number without a customer-facing URL; show what we
-  // have rather than dropping the tracking entirely.
-  const trackingLine = tracking.number
-    ? `<p ${p}>${
-        tracking.url
-          ? c.tracking(tracking.number, tracking.url)
-          : c.trackingPlain(tracking.number)
-      }</p>`
-    : "";
-
-  return {
-    From: FROM,
-    To: "",
-    Subject: c.subject,
-    TextBody: c.text,
-    HtmlBody: `
-      <div style="font-family: Arial, sans-serif; line-height:1.6; color:#333; background:#f9f9f9; padding:20px; border:1px solid #ddd; border-radius:8px; max-width:600px; margin:20px auto;">
-        <div>
-          <p ${p}>${c.greeting(name)}</p>
-          <p ${p}>${c.intro}</p>
-          ${trackingLine}
-          ${exchangeLine(locale, exchange, p)}
-          <p ${p}>${c.contact}</p>
-          <p ${p}>${c.signoff}</p>
-        </div>
-      </div>`,
-  };
-}
 
 /**
  * Where the customer's return has got to.
@@ -773,15 +726,32 @@ export function buildCollectionArrangingEmail(name: string, locale: Locale, requ
   };
 }
 
-/** "Your collection is booked for <date>": only from a confirmed date (R3-3). PENDING SANTI: copy not approved. */
-export function buildCollectionBookedEmail(name: string, locale: Locale, confirmedDate: string): EmailPayload {
+/**
+ * "Your collection is booked for <date>" — the parcel's ONE collection notice
+ * on the AMPHORA lane, normal or changed (cm-plan N1 R2-7, R3-b): only from a
+ * date confirmed on its collection request. Renders without a tracking number
+ * (the date is confirmed before Amphora assigns one) and adds the number when
+ * the parcel has it; names the exchange the parcel carries, as the scheduled
+ * email did. PENDING SANTI: copy not approved.
+ */
+export function buildCollectionBookedEmail(
+  name: string,
+  locale: Locale,
+  confirmedDate: string,
+  tracking: { number: string; url: string | null } | null = null,
+  exchange: ExchangeInfo | null = null
+): EmailPayload {
   const c = METHOD_CHANGE_COPY[locale];
+  const t = COLLECTION_TRACKING_COPY[locale];
   const intro = c.bookedIntro(longDate(locale, confirmedDate));
+  const trackingLine = tracking ? (tracking.url ? t.tracking(tracking.number, tracking.url) : t.trackingPlain(tracking.number)) : null;
+  const exchangeLine = exchangeSentence(locale, exchange);
+  const paragraphs = [intro, ...(trackingLine ? [trackingLine] : []), ...(exchangeLine ? [exchangeLine] : []), c.ready];
   return {
     From: FROM,
     To: "",
     Subject: c.bookedSubject,
-    TextBody: `${plain(intro)}\n\n${c.ready}`,
-    HtmlBody: methodChangeShell(locale, name, [intro, c.ready]),
+    TextBody: paragraphs.map(plain).join("\n\n"),
+    HtmlBody: methodChangeShell(locale, name, paragraphs),
   };
 }

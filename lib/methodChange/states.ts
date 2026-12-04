@@ -27,9 +27,9 @@ export const METHOD_CHANGE_STATES = [
   "approved",
   /** The date was asked on the Amphora ticket; waiting for Amphora to confirm one (`confirm`). */
   "ticket_sent",
-  /** A collection date is confirmed; the customer's "booked" email is being sent. */
+  /** A collection date is confirmed on the change's collection request; the parcel's "booked for <date>" email is being sent. */
   "confirmed",
-  /** Confirmed, and the customer told the date. */
+  /** Confirmed, and the customer told (`completion` says how). */
   "done",
   /** Refused at request (`refusal` says why). Nothing changed. */
   "refused",
@@ -54,6 +54,17 @@ export const CHANGE_FAILURES = [
   "cancelled",
 ] as const;
 export type ChangeFailure = (typeof CHANGE_FAILURES)[number];
+
+/** drizzle/0025 `method_changes.completion` (cm-plan N1 R2-6): how a `done` change was completed. */
+export const CHANGE_COMPLETIONS = [
+  /** The parcel's "your collection is booked for <date>" email was sent (or an operator recorded that it was). */
+  "notice-sent",
+  /** That email was not sent because the customer had already been told of a later step of the parcel's journey. */
+  "superseded-by-journey",
+  /** The parcel's collection email had already gone out before the date was confirmed (sent before this release): no second email. */
+  "already-notified",
+] as const;
+export type ChangeCompletion = (typeof CHANGE_COMPLETIONS)[number];
 
 type States = readonly MethodChangeState[];
 /** drizzle/0025 `method_changes_one_live`: at most one per submission. */

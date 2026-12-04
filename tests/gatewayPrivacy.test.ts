@@ -121,7 +121,7 @@ describe("no customer data in any gateway answer", () => {
     const preview = (await import("@/app/api/returns/[submissionId]/change-method/preview/route")).GET;
     const change = (await import("@/app/api/returns/[submissionId]/change-method/route")).POST;
     const command = (await import("@/app/api/returns/commands/[commandId]/route")).GET;
-    const confirm = (await import("@/app/api/returns/commands/[commandId]/confirm/route")).POST;
+    const confirm = (await import("@/app/api/returns/collection-requests/[requestId]/confirm/route")).POST;
 
     const sub = (submissionId: string) => ({ params: Promise.resolve({ submissionId }) });
     const cmd = (commandId: string) => ({ params: Promise.resolve({ commandId }) });
@@ -153,9 +153,15 @@ describe("no customer data in any gateway answer", () => {
     // The deduction's pickup ticket sent: confirm it (and a refusal), then poll everything.
     await q(`UPDATE method_changes SET state = 'approved' WHERE id = $1`, [KEY(2)]);
     await q(`UPDATE method_changes SET state = 'ticket_sent', ticket_id = $2 WHERE id = $1`, [KEY(2), TICKET]);
-    await call("confirm refused", () => confirm(post(`https://x.test/api/returns/commands/${KEY(2)}/confirm`, { date: weekdayIn(7), amphoraTicketId: TICKET, ticketMessageId: "nope", by: "agent", idempotencyKey: KEY(6) }), cmd(KEY(2))));
-    await call("confirm", () => confirm(post(`https://x.test/api/returns/commands/${KEY(2)}/confirm`, { date: weekdayIn(7), amphoraTicketId: TICKET, ticketMessageId: STAMP, by: "agent", idempotencyKey: KEY(7) }), cmd(KEY(2))));
-    await call("confirm conflict", () => confirm(post(`https://x.test/api/returns/commands/${KEY(2)}/confirm`, { date: weekdayIn(8), amphoraTicketId: TICKET, ticketMessageId: STAMP, by: "agent", idempotencyKey: KEY(7) }), cmd(KEY(2))));
+    const [{ id: requestId }] = await q(`SELECT id FROM collection_requests WHERE method_change_id = $1`, [KEY(2)]);
+    await q(`UPDATE shipment_effects SET state = 'confirmed', claim_token = gen_random_uuid(), dispatched_at = now(), request = '{}'::jsonb, outcome_at = now()
+              WHERE collection_request_id = $1 AND kind = 'amphora_pickup'`, [requestId]);
+    await q(`UPDATE collection_requests SET state = 'asked', ticket_id = $2, asked_at = now() WHERE id = $1`, [requestId, TICKET]);
+    const req = (id: string) => ({ params: Promise.resolve({ requestId: id }) });
+    const at = `https://x.test/api/returns/collection-requests/${requestId}/confirm`;
+    await call("confirm refused", () => confirm(post(at, { date: weekdayIn(7), amphoraTicketId: TICKET, messageStamp: "nope", by: "agent", idempotencyKey: KEY(6) }), req(requestId)));
+    await call("confirm", () => confirm(post(at, { date: weekdayIn(7), amphoraTicketId: TICKET, messageStamp: STAMP, by: "agent", idempotencyKey: KEY(7) }), req(requestId)));
+    await call("confirm conflict", () => confirm(post(at, { date: weekdayIn(8), amphoraTicketId: TICKET, messageStamp: STAMP, by: "agent", idempotencyKey: KEY(7) }), req(requestId)));
     for (const id of [KEY(1), KEY(2), KEY(3), KEY(9)]) await call("command", () => command(get(`https://x.test/api/returns/commands/${id}`), cmd(id)));
     for (const id of ["500", "600"]) {
       await call("list after", () => list(get(`https://x.test/api/returns?shopifyOrderId=${encodeURIComponent(`gid://shopify/Order/${id}`)}`)));

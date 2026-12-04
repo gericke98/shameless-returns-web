@@ -42,13 +42,13 @@ export const ChangeMethodBody = z.strictObject({
   }),
 });
 
-/** POST /api/returns/commands/{id}/confirm */
+/** POST /api/returns/collection-requests/{id}/confirm (cm-plan N1 R2-5) */
 export const ConfirmBody = z.strictObject({
   /** The collection date Amphora confirmed, Europe/Madrid calendar date. */
   date: z.iso.date(),
   amphoraTicketId: text,
-  /** Amphora's message on that ticket: its `date` stamp exactly as tickets/get returns it. */
-  ticketMessageId: text,
+  /** Amphora's message on that ticket: its `date` stamp exactly as tickets/get returns it (selects within what is read). */
+  messageStamp: text,
   by: text,
   idempotencyKey: z.uuid(),
 });

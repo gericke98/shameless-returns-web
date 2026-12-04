@@ -18,7 +18,6 @@ import {
   buildAmphoraEmail,
   buildCancellationEmail,
   buildCollectionArrangingEmail,
-  buildCollectionBookedEmail,
   buildMethodChangePayLinkEmail,
   buildCorreosEmail,
   buildSelfReturnInstructionsEmail,
@@ -37,10 +36,9 @@ import { parseShippingName } from "@/lib/server/shipping";
 import { ACTIONS, base64img } from "@/placeholder";
 import { rowsOf, type ProviderEffect } from "./common";
 import { CHANGE_NOTIFY_TEMPLATES, changeKey, type ChangeNotifyTemplate } from "@/lib/methodChange/keys";
-import { bookedSentStatement, changeEffectRunnable } from "@/lib/methodChange/outcomes";
-import { isChangeArranging, isChangeAwaitingPayment, isChangeBooked } from "@/lib/methodChange/states";
+import { changeEffectRunnable } from "@/lib/methodChange/outcomes";
+import { isChangeArranging, isChangeAwaitingPayment } from "@/lib/methodChange/states";
 import { isSelfOnlyNotice, selfNoticeClaimGuard } from "@/lib/lifecycle/selfNotices";
-import { changeTargetCurrent, TARGET_NOT_CURRENT_REASON } from "@/lib/methodChange/target";
 import { notifyConfig } from "./config";
 
 /**
@@ -110,8 +108,7 @@ type Vars =
   | { template: "tracking-confirmed"; name: string; number: string; carrier: string }
   | { template: "cancelled"; orderNumber: string }
   | { template: "pay-link"; name: string; amountCents: number; payUrl: string; pickupDate: string }
-  | { template: "collection-arranging"; name: string; requestedDate: string }
-  | { template: "collection-booked"; name: string; confirmedDate: string };
+  | { template: "collection-arranging"; name: string; requestedDate: string };
 
 export type NotifyRequest = {
   template: NotifyTemplate;
@@ -125,7 +122,7 @@ export type NotifyRequest = {
 };
 
 /** The inline logo every template but the Amphora one embeds (as today). */
-const LOGO: PostmarkAttachment = { Name: "mail.jpg", Content: base64img, ContentType: "image/jpeg", ContentID: "embedded-image" };
+export const LOGO: PostmarkAttachment = { Name: "mail.jpg", Content: base64img, ContentType: "image/jpeg", ContentID: "embedded-image" };
 
 /** The email as today's builder makes it. Pure: same request, same email. */
 export function render(request: Pick<NotifyRequest, "locale" | "vars">): EmailPayload {
@@ -149,17 +146,8 @@ export function render(request: Pick<NotifyRequest, "locale" | "vars">): EmailPa
       return buildMethodChangePayLinkEmail(v.name, request.locale, v.amountCents, v.payUrl, v.pickupDate);
     case "collection-arranging":
       return buildCollectionArrangingEmail(v.name, request.locale, v.requestedDate);
-    case "collection-booked":
-      return buildCollectionBookedEmail(v.name, request.locale, v.confirmedDate);
   }
 }
-
-/** Over the claim's `e` and `sh`: the booked email's change still owns this shipment and its frozen target is current. */
-const bookedClaimGuard = {
-  holds: sql`EXISTS (SELECT 1 FROM method_changes bmc
-                      WHERE bmc.id = e.method_change_id AND bmc.shipment_id = sh.id AND ${changeTargetCurrent(sql`bmc`)})`,
-  reason: TARGET_NOT_CURRENT_REASON,
-};
 
 const isChangeTemplate = (t: NotifyTemplate): t is ChangeNotifyTemplate => (CHANGE_NOTIFY_TEMPLATES as readonly string[]).includes(t);
 
@@ -191,13 +179,6 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, commandK
     // K6: a SELF-only notice is sent only while the return is self-shipped
     // (lib/lifecycle/selfNotices.ts — the same set the change supersedes).
     ...(isSelfOnlyNotice(template) ? { claimGuard: () => selfNoticeClaimGuard } : {}),
-    // K4: "booked for <date>" goes only while the change's frozen parcel is
-    // still the return's live parcel (lib/methodChange/target.ts) — the same
-    // predicate confirm decided on, re-read under the claim's locks.
-    ...(template === "collection-booked" ? { claimGuard: () => bookedClaimGuard } : {}),
-    // "Booked for <date>" sent: the change is done (lib/methodChange/outcomes.ts).
-    onConfirmed: (_outcome, guard, request) =>
-      request?.template === "collection-booked" && request.methodChangeId ? [bookedSentStatement(request.methodChangeId, guard)] : [],
 
     async prepare() {
       notifyConfig(template); // D3: refuses before anything is claimed — what THIS template needs
@@ -290,8 +271,7 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, commandK
         // and the key must be that change's key for this template.
         const [change] = rowsOf(
           await readQuery(sql`
-            SELECT mc.id, mc.state, mc.amount_cents, mc.pay_url, to_char(mc.requested_date, 'YYYY-MM-DD') AS requested_date,
-                   to_char(mc.confirmed_date, 'YYYY-MM-DD') AS confirmed_date
+            SELECT mc.id, mc.state, mc.amount_cents, mc.pay_url, to_char(mc.requested_date, 'YYYY-MM-DD') AS requested_date
               FROM shipment_effects e
               JOIN return_shipments sh ON sh.id = e.shipment_id
               JOIN method_changes mc ON mc.id = e.method_change_id AND mc.submission_id = sh.submission_id
@@ -304,12 +284,9 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, commandK
         if (template === "pay-link") {
           if (!isChangeAwaitingPayment(state) || !change.pay_url) throw new FatalError(`method change ${change.id} is ${state}: no pay link to send`);
           vars = { template, name, amountCents: Number(change.amount_cents), payUrl: String(change.pay_url), pickupDate: String(change.requested_date) };
-        } else if (template === "collection-arranging") {
+        } else {
           if (!isChangeArranging(state)) throw new FatalError(`method change ${change.id} is ${state}: not arranging a collection`);
           vars = { template, name, requestedDate: String(change.requested_date) };
-        } else {
-          if (!isChangeBooked(state) || !change.confirmed_date) throw new FatalError(`method change ${change.id} is ${state}: no confirmed date`);
-          vars = { template, name, confirmedDate: String(change.confirmed_date) };
         }
       } else if (template === "instructions" || template === "reminder") {
         vars = { template, name: order.shippingName, orderId: order.id, portalUrl: notifyConfig(template).app.publicUrl };

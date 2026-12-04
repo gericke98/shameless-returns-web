@@ -9,7 +9,8 @@
 //   approve or pickup definitively "no"   → failed, its effects that can no
 //     (provider, ours, a claim guard, an    longer run superseded, one alert
 //      operator's resolve-effect)           `method-change-failed:<id>`
-//   `collection-booked:<id>` confirmed    confirmed → done
+//   the parcel's `milestone:collection`   confirmed → done (lib/collection/outcomes.ts,
+//     notice of the change's request       cm-plan N1 R2-6)
 //
 // NOT "use server". Imports nothing from the engine at runtime (no cycle).
 import { sql, type SQL } from "drizzle-orm";
@@ -34,7 +35,6 @@ export const changeApproveConfirmed = (e: SQL) =>
 export const changeEffectRunnable = (e: SQL) =>
   sql`(${e}.method_change_id IS NULL
        OR (${e}.kind = 'amphora_approve')
-       OR (${e}.kind = 'notify' AND ${e}.command_key = 'collection-booked:' || ${e}.method_change_id::text)
        OR ((${e}.kind = 'amphora_pickup' OR (${e}.kind = 'notify' AND ${e}.command_key = 'collection-arranging:' || ${e}.method_change_id::text))
            AND ${changeApproveConfirmed(e)})
        OR (${e}.kind = 'notify' AND ${e}.command_key = 'pay-link:' || ${e}.method_change_id::text
@@ -53,12 +53,6 @@ export function pickupConfirmedStatements(changeId: string, ticketId: string | n
          WHERE id = ${changeId}::uuid AND state = 'approved' AND ${guard}`,
     holderReleaseStatement(changeId, guard),
   ];
-}
-
-/** `collection-booked:<id>` sent: the change is done. */
-export function bookedSentStatement(changeId: string, guard: SQL): SQL {
-  return sql`UPDATE method_changes SET state = 'done', updated_at = now()
-              WHERE id = ${changeId}::uuid AND state = 'confirmed' AND ${guard}`;
 }
 
 type Alert = { dedupeKey: string; subject: string; body: string };

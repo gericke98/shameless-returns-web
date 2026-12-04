@@ -62,7 +62,7 @@ import { cancellationNotice, lifecycleMayDispatch } from "@/lib/submissionStates
 import { SEND_FENCE_SECONDS, type EffectKind } from "./effects";
 import { approvePrerequisite } from "./providers/amphoraApprove";
 import { changeEffectRunnable } from "@/lib/methodChange/outcomes";
-import { askReady } from "@/lib/collection/outcomes";
+import { askReady, noticeReady } from "@/lib/collection/outcomes";
 import { stopsLifecycleSql } from "./lanes";
 import { labelOnFile } from "./preconditions";
 import { everVerified } from "@/lib/trackingAttemptStates";
@@ -336,7 +336,9 @@ type UnplannedEffect = { effectId: string; orderId: string; submissionId: string
  *     and its owner may still send it: a shipment's submission may still
  *     dispatch and it is not waiting on a prerequisite (Q3: an approval whose
  *     parcel has no confirmed Amphora record is woken by the writer of that
- *     record, not polled); a parcel's email (R8) while the parcel is `live`;
+ *     record, not polled); a parcel's email (R8) while the parcel is `live`
+ *     and — a collection request's notice — once its request is confirmed
+ *     (cm-plan N1 R3-b, the notice's own prerequisite);
  *   - `dispatched` past the send fence: the executor re-enters it — never a
  *     re-send — and records `unknown` with its alert;
  *   - an operator's confirmation not applied yet: the executor applies it.
@@ -358,6 +360,7 @@ export async function unplannedEffectsToRecover(limit: number): Promise<Unplanne
            (e.state = 'undispatched' AND e.created_at < now() - ${GRACE}::interval
              AND (CASE WHEN e.registration_id IS NOT NULL THEN r.state = 'live'
                             AND (e.kind <> 'amphora_pickup' OR ${askReady(sql`e`)})
+                            AND (e.kind <> 'notify' OR ${noticeReady(sql`e`)})
                        ELSE (${lifecycleMayDispatch(sql`s`)} OR ${cancellationNotice(sql`e`, sql`s`)})
                             AND (e.kind <> 'amphora_approve' OR ${approvePrerequisite(sql`sh`)})
                             AND ${changeEffectRunnable(sql`e`)} END))

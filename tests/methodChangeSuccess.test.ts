@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { settlementDatabase } from "./support/settlementDb";
+import { confirmRequest } from "./support/collectionFixture";
 import { changeableSelf, pendingRecord, weekdayIn } from "./support/methodChangeFixture";
 
 // Change-method B2 section 9: once a change committed, /success is the
@@ -125,11 +126,10 @@ describe("the page, read from the database", () => {
     expect(html).not.toContain(t.success.collectionBooked);
 
     const confirmed = weekdayIn(8);
-    await q(
-      `UPDATE method_changes SET state = 'confirmed', ticket_id = 't', confirmed_date = $2, confirmed_by = 'santi',
-              confirmation_evidence = '{}'::jsonb, ticket_message_id = 'm', confirmed_at = now() WHERE id = $1`,
-      [CHANGE, confirmed]
-    );
+    // cm-plan N1: the date is the change's collection request's (confirmCollection).
+    await q(`UPDATE method_changes SET state = 'confirmed', ticket_id = 't' WHERE id = $1`, [CHANGE]);
+    const [{ id: requestId }] = await q(`SELECT id FROM collection_requests WHERE method_change_id = $1`, [CHANGE]);
+    await confirmRequest(q, String(requestId), confirmed);
     html = await render(submissionId);
     expect(html).toContain(longDate("en", confirmed));
     expect(html).toContain("confirmed for");

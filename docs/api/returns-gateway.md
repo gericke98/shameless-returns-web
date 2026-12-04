@@ -44,6 +44,7 @@ Generated from `GatewayError` (`lib/server/gateway.ts`) by tests/gatewayDoc.test
 | `invalid` | The query or body does not have the documented shape. |
 | `submission-not-found` | No submission has that id. |
 | `command-not-found` | No method-change command has that id. |
+| `collection-request-not-found` | No collection request has that id. |
 | `refused` | The command was decided and refused; `refusal` says why (closed enum). |
 | `idempotency-conflict` | The idempotency key was already used with a different request. |
 | `unavailable` | Amphora could not be read: nothing was decided or written; ask again with the same key. |
@@ -225,7 +226,9 @@ The command as stored. Read-only.
 | `amountCents` | int \| null | `pay-link`: what the link charges; `waived`: what is waived on top of the old waiver; `0` for `deduct`. |
 | `payUrl` | string \| null | The Stripe Checkout link, once attached. |
 | `payExpiresAt` | string \| null | When it expires. |
-| `confirmedDate` | date \| null | The collection date Amphora confirmed (set only by `confirm`). |
+| `collectionRequestId` | uuid \| null | The change's collection request, once committed: the id `POST /api/returns/collection-requests/{requestId}/confirm` takes. |
+| `confirmedDate` | date \| null | The collection date Amphora confirmed on that request (set only by its `confirm`), while it stands. |
+| `completion` | `completion` enum \| null | Set for `done`: how the customer was told. |
 | `effects` | object | For each `effect` name, `{state, resolution}` or null when the command has no such effect (yet). |
 | `effectUnknown` | boolean | An effect's outcome is `unknown`: an operator decides it (`resolve-effect`). |
 
@@ -240,6 +243,16 @@ Generated from `ChangeFailure` (`lib/methodChange/states.ts`) by tests/gatewayDo
 | `cancelled` | The return was cancelled (by the customer or an operator) while its collection was being arranged or after it was booked (K4). |
 <!-- /enum:failure -->
 
+<!-- enum:completion -->
+Generated from `ChangeCompletion` (`lib/methodChange/states.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
+
+| value | meaning |
+| --- | --- |
+| `notice-sent` | The parcel's "your collection is booked for <date>" email was sent (or an operator recorded that it was). |
+| `superseded-by-journey` | That email was not sent because the customer had already been told of a later step of the parcel's journey. |
+| `already-notified` | The parcel's collection email had already gone out before the date was confirmed (sent before this release): no second email. |
+<!-- /enum:completion -->
+
 <!-- enum:command-state -->
 Generated from `MethodChangeState` (`lib/methodChange/states.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
 
@@ -250,8 +263,8 @@ Generated from `MethodChangeState` (`lib/methodChange/states.ts`) by tests/gatew
 | `committed` | The return is now an Amphora collection, with its new money; the approve is under way. |
 | `approved` | Amphora approved the return for collection; the pickup date is being asked on its ticket. |
 | `ticket_sent` | The date was asked on the Amphora ticket; waiting for Amphora to confirm one (`confirm`). |
-| `confirmed` | A collection date is confirmed; the customer's "booked" email is being sent. |
-| `done` | Confirmed, and the customer told the date. |
+| `confirmed` | A collection date is confirmed on the change's collection request; the parcel's "booked for <date>" email is being sent. |
+| `done` | Confirmed, and the customer told (`completion` says how). |
 | `refused` | Refused at request (`refusal` says why). Nothing changed. |
 | `refused_after_payment` | Paid, but no longer eligible when the payment arrived (`refusal`): the payment is refunded. Nothing changed. |
 | `expired` | The pay link expired unpaid. Nothing changed. |
@@ -298,48 +311,53 @@ Generated from `EffectResolution` (`lib/methodChange/command.ts`) by tests/gatew
 | `redispatch` | An operator sent it to be tried again. |
 <!-- /enum:effect-resolution -->
 
-## POST /api/returns/commands/{commandId}/confirm
+## POST /api/returns/collection-requests/{requestId}/confirm
 
-Record the collection date Amphora confirmed on the command's ticket — the same
-function the operator CLI runs (`scripts/method-change.ts confirm`). It reads
-Amphora first: the ticket must be listed on the command's frozen Amphora order
-and the message must be Amphora's own, on that ticket. Then it writes the date
-and emails the customer "your collection is booked for <date>". The command must
-be `ticket_sent`.
+Record the collection date Amphora confirmed on a collection request's ticket
+(cm-plan N1 R2-5) — a normal Amphora-collection return's request or a method
+change's (`collectionRequestId` of the command) alike. The same function the
+operator CLI runs (`scripts/collection.ts confirm`). It reads Amphora first: the
+ticket must be listed on the request's frozen Amphora order and the message must
+be Amphora's own, on that ticket; `messageStamp` selects that message within
+what was read (two of Amphora's messages with that stamp refuse
+`message-ambiguous`). Then it confirms the request and releases the parcel's one
+"your collection is booked for <date>" email; a change moves to `confirmed` (and
+to `done` once that email is sent). The request must be waiting for a date (its
+ask sent).
 
 Body (every field required, no other field):
 
 ```json
 {
   "date": "YYYY-MM-DD",
-  "amphoraTicketId": "<the ticket id the command kept>",
-  "ticketMessageId": "<Amphora's message `date` stamp, exactly as tickets/get returns it>",
+  "amphoraTicketId": "<the ticket id the request's ask wrote on>",
+  "messageStamp": "<Amphora's message `date` stamp, exactly as tickets/get returns it>",
   "by": "<who read the reply>",
   "idempotencyKey": "<uuid>"
 }
 ```
 
 Each attempt is its own stored row keyed by `idempotencyKey` (same replay and
-conflict rules as the command).
+conflict rules as the command; the same key for another request is a conflict).
 
 | status | body |
 | --- | --- |
-| 200 | `{confirmationId, commandId, state: "confirmed"}` |
-| 409 | `{"error":"refused","refusal","confirmationId","commandId"}` — `refusal` from `confirm-refusal` (stored) |
+| 200 | `{confirmationId, requestId, state: "confirmed"}` |
+| 409 | `{"error":"refused","refusal","confirmationId","requestId"}` — `refusal` from `confirm-refusal` (stored) |
 | 422 | `{"error":"idempotency-conflict","confirmationId"}` |
-| 400 | `invalid` (including a `commandId` that is not a UUID) |
-| 404 | `command-not-found` |
-| 503 | `unavailable` (Amphora's tickets could not be read; nothing stored) |
+| 400 | `invalid` (including a `requestId` that is not a UUID) |
+| 404 | `collection-request-not-found` |
+| 503 | `unavailable` (Amphora's tickets could not be read, or the parcel changed while confirming; nothing stored — ask again with the same key) |
 
 <!-- enum:confirm-refusal -->
-Generated from `MethodChangeConfirmRefusal` (`lib/methodChange/refusals.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
+Generated from `CollectionConfirmRefusal` (`lib/collection/refusals.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
 
 | value | meaning |
 | --- | --- |
-| `not-awaiting-confirmation` | The change is not waiting for a date (its ticket was not sent, or it is already confirmed, done or failed). |
-| `target-not-current` | The change's frozen parcel is no longer this return's live parcel (re-issued or cancelled): a booking on it is not the return's (K4). |
-| `ticket-mismatch` | The ticket named is not the one the change's pickup wrote on. |
-| `ticket-not-on-order` | Amphora does not list that ticket on the change's frozen Amphora order. |
+| `not-awaiting-confirmation` | The collection request is not waiting for a date (its ask was not sent, or it is already confirmed, failed or invalidated). |
+| `target-not-current` | The request's frozen parcel is no longer the live parcel (re-issued, cancelled, or its members changed): a booking on it is not the return's (R3-a). |
+| `ticket-mismatch` | The ticket named is not the one the request's ask wrote on. |
+| `ticket-not-on-order` | Amphora does not list that ticket on the request's frozen Amphora order. |
 | `message-not-found` | Amphora lists no message of its own with that stamp on that ticket. |
 | `message-ambiguous` | Amphora lists MORE than one message of its own with that stamp on that ticket: the stamp names none of them (K5). |
 | `date-past` | The date is before today (Europe/Madrid). |

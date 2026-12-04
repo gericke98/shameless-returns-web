@@ -10,14 +10,13 @@
 --     awaiting_payment ─paid─▶ committed ─approve─▶ approved ─ticket─▶ ticket_sent
 --        │        │                                                     │ confirm
 --        │        └─paid, ineligible─▶ refused_after_payment             ▼
---        ├─expired─▶ expired                     confirmed ─booked email─▶ done
+--        ├─expired─▶ expired          confirmed ─the parcel's booked notice─▶ done
 --        ├─pay link definitively not created─▶ failed (pay-link-not-created)
 --        └─creation unknown past the key's 24 h─▶ unknown ─operator─▶ awaiting_payment | failed
 --     (any refusal at request: refused; approve or ticket refused: failed)
---   method_change_confirmations  every `method-change confirm` attempt, its own
---                                idempotent row (R3-8 item 6), naming the
---   method_change_observations   immutable snapshot of Amphora's messages it
---                                was decided on (K5).
+--     The booking itself — its date, who confirmed it, from what — is the
+--     change's COLLECTION REQUEST's (drizzle/0027, cm-plan N1 R2-5): one
+--     writer, confirmCollection; the change only moves state with it.
 --   lifecycle_wakes              the wake a committed change owes the SELF
 --                                lifecycle, delivered or not (R3-4).
 --   return_submissions.holder    gains 'method_change' + holder_method_change
@@ -85,15 +84,14 @@ CREATE TABLE IF NOT EXISTS "method_changes" (
   -- An operator's resolution of an `unknown` pay link (resolve-method-change).
   "resolution" jsonb,
   -- R3-3: the refresh records carrier assignment only; a date is confirmed
-  -- only by `method-change confirm`, from Amphora's ticket reply.
+  -- only on the change's collection request (confirmCollection, drizzle/0027).
   "carrier_assigned_at" timestamp with time zone,
   "carrier_evidence" jsonb,
   "ticket_id" text,
-  "ticket_message_id" text,
-  "confirmed_date" date,
-  "confirmed_by" text,
-  "confirmation_evidence" jsonb,
-  "confirmed_at" timestamp with time zone,
+  -- cm-plan N1 R2-6: how a `done` change was completed (closed,
+  -- lib/methodChange/states.ts CHANGE_COMPLETIONS), written by the outcome of
+  -- its collection request's notice in the same statement.
+  "completion" text,
   "last_error" text,
   "created_at" timestamp with time zone NOT NULL DEFAULT now(),
   "updated_at" timestamp with time zone NOT NULL DEFAULT now(),
@@ -155,17 +153,10 @@ CREATE TABLE IF NOT EXISTS "method_changes" (
     CHECK (("state" IN ('committed', 'approved', 'ticket_sent', 'confirmed', 'done')
             OR ("state" = 'failed' AND "failure" IS DISTINCT FROM 'pay-link-not-created'))
            = ("committed_at" IS NOT NULL)),
-  -- R3-3: a confirmed date exists only with who confirmed it and from what.
-  -- K4: a confirmed change whose parcel was then re-issued or cancelled is
-  -- `failed` and keeps the date it had (history, never shown: /success reads
-  -- only a change whose target is current).
-  CONSTRAINT "method_changes_confirmed_check"
-    CHECK (("state" NOT IN ('confirmed', 'done') OR "confirmed_date" IS NOT NULL)
-           AND ("confirmed_date" IS NULL OR "state" IN ('confirmed', 'done')
-                OR ("state" = 'failed' AND "failure" IN ('target-replaced', 'cancelled')))
-           AND ("confirmed_date" IS NULL
-                OR ("confirmed_by" IS NOT NULL AND "confirmation_evidence" IS NOT NULL
-                    AND "ticket_message_id" IS NOT NULL AND "confirmed_at" IS NOT NULL)))
+  -- cm-plan N1 R2-6: a done change says how it was completed; nothing else does.
+  CONSTRAINT "method_changes_completion_check"
+    CHECK (("state" = 'done') = ("completion" IS NOT NULL)
+           AND ("completion" IS NULL OR "completion" IN ('notice-sent', 'superseded-by-journey', 'already-notified')))
 );
 -- C1: one live change per return.
 -- K7: `unknown` keeps the slot (a session, and a payment, may exist).
@@ -175,48 +166,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS "method_changes_one_live"
 -- The reconcile (amphora-sync) and the unconfirmed alert read open changes.
 CREATE INDEX IF NOT EXISTS "method_changes_open_idx"
   ON "method_changes" ("created_at") WHERE "state" IN ('awaiting_payment', 'ticket_sent');
-
--- K5 (Codex 283822e): what confirm READ from Amphora, kept as an immutable,
--- locally identified record — our id, the ticket on the change's frozen
--- order, its Amphora-side messages with their full bodies, the read time.
--- Amphora gives a message no id; a confirmation names THIS record and the
--- message's stamp within it, and two Amphora messages with that stamp in it
--- refuse (`message-ambiguous`): the observation never picks one.
-CREATE TABLE IF NOT EXISTS "method_change_observations" (
-  "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  "method_change_id" uuid NOT NULL REFERENCES "method_changes" ("id"),
-  "amphora_order_id" text NOT NULL,
-  "ticket_id" text NOT NULL,
-  -- The ticket as listed on that order (null: not on it), and its Amphora-side messages.
-  "ticket" jsonb,
-  "messages" jsonb NOT NULL CHECK (jsonb_typeof("messages") = 'array'),
-  "read_at" timestamp with time zone NOT NULL DEFAULT now()
-);
-CREATE OR REPLACE FUNCTION "method_change_observations_immutable"() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-  RAISE EXCEPTION 'method_change_observations are immutable (%)', OLD.id;
-END $$;
-DROP TRIGGER IF EXISTS "method_change_observations_no_update" ON "method_change_observations";
-CREATE TRIGGER "method_change_observations_no_update"
-  BEFORE UPDATE ON "method_change_observations" FOR EACH ROW EXECUTE FUNCTION "method_change_observations_immutable"();
-
--- R3-8 item 6: every confirm attempt is its own idempotent row.
-CREATE TABLE IF NOT EXISTS "method_change_confirmations" (
-  "id" uuid PRIMARY KEY,
-  "method_change_id" uuid NOT NULL REFERENCES "method_changes" ("id"),
-  "request" jsonb NOT NULL,
-  "state" text NOT NULL CHECK ("state" IN ('confirmed', 'refused')),
-  "refusal" text,
-  "evidence" jsonb,
-  -- K5: the observation this attempt was decided on (null only when nothing was read).
-  "observation_id" uuid REFERENCES "method_change_observations" ("id"),
-  "created_at" timestamp with time zone NOT NULL DEFAULT now(),
-  CONSTRAINT "method_change_confirmations_refusal_check" CHECK (("state" = 'refused') = ("refusal" IS NOT NULL)),
-  CONSTRAINT "method_change_confirmations_observation_check" CHECK ("state" <> 'confirmed' OR "observation_id" IS NOT NULL)
-);
--- One confirmation that took per change.
-CREATE UNIQUE INDEX IF NOT EXISTS "method_change_confirmations_one_confirmed"
-  ON "method_change_confirmations" ("method_change_id") WHERE "state" = 'confirmed';
 
 -- R3-4: the wake a committed change owes the submission's lifecycle,
 -- inserted by the commit statement; `delivered_at` set only after

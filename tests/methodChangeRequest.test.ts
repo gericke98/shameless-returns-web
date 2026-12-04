@@ -290,9 +290,7 @@ describe("one ask per parcel, ever (cm-plan N1 R2-2)", () => {
         `UPDATE method_changes SET state = $2,
                 ticket_id = CASE WHEN $2 IN ('ticket_sent', 'done') THEN 't' END,
                 failure = CASE WHEN $2 = 'failed' THEN 'effect-refused' END,
-                confirmed_date = CASE WHEN $2 = 'done' THEN current_date + 7 END, confirmed_by = CASE WHEN $2 = 'done' THEN 's' END,
-                confirmation_evidence = CASE WHEN $2 = 'done' THEN '{}'::jsonb END, ticket_message_id = CASE WHEN $2 = 'done' THEN 'm' END,
-                confirmed_at = CASE WHEN $2 = 'done' THEN now() END
+                completion = CASE WHEN $2 = 'done' THEN 'notice-sent' END
           WHERE id = $1`,
         [OTHER, state]
       );

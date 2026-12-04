@@ -6,8 +6,9 @@ import { AMPHORA_ORDER, changeableSelf, pendingRecord, weekdayIn } from "./suppo
 // booking belongs to its FROZEN parcel only while that parcel is the return's
 // live parcel. Reissue and both cancellation paths fail a bound change in
 // their own statement (`target-replaced` / `cancelled`), supersede its unsent
-// emails and alert; confirm and the booked email's claim re-check the target
-// under the shared locks; /success reads a change only while it holds.
+// emails and alert; confirmCollection and the parcel notice's claim re-check
+// the request's target under the shared locks (cm-plan N1 R3-a); /success
+// reads a change only while it holds.
 
 process.env.AMPHORA_API_KEY = "amphora-key";
 process.env.AMPHORA_TENANT_ID = "Shameless";
@@ -49,7 +50,7 @@ vi.mock("@/lib/lifecycle/run", async (importOriginal) => ({
 }));
 
 import { dispatchEffect } from "@/lib/lifecycle/dispatch";
-import { confirmMethodChange } from "@/lib/methodChange/confirm";
+import { confirmCollection } from "@/lib/collection/confirm";
 import { claimForCancellation, finishCancellation } from "@/lib/server/submissionScope";
 import { successInputOf } from "@/lib/server/successRead";
 import * as ops from "@/lib/parcels/ops";
@@ -87,7 +88,21 @@ const askEffect = async () =>
   (await q(`SELECT e.* FROM shipment_effects e JOIN collection_requests c ON c.id = e.collection_request_id
              WHERE c.method_change_id = $1 AND e.kind = 'amphora_pickup'`, [CHANGE]))[0];
 const runAsk = async () => dispatchEffect(job, { effectId: String((await askEffect()).id), orderId: ORDER });
-const change = async () => (await q(`SELECT state, failure, to_char(confirmed_date, 'YYYY-MM-DD') AS confirmed_date FROM method_changes WHERE id = $1`, [CHANGE]))[0];
+// cm-plan N1: the date is the change's collection request's (kept through its invalidation).
+const change = async () =>
+  (
+    await q(
+      `SELECT mc.state, mc.failure, to_char(c.confirmed_date, 'YYYY-MM-DD') AS confirmed_date
+         FROM method_changes mc LEFT JOIN collection_requests c ON c.method_change_id = mc.id WHERE mc.id = $1`,
+      [CHANGE]
+    )
+  )[0];
+const requestOf = async () => String((await q(`SELECT id FROM collection_requests WHERE method_change_id = $1`, [CHANGE]))[0].id);
+/** The parcel's ONE "booked for <date>" notice: the change's request's milestone:collection (R3-b). */
+const notice = async () =>
+  (await q(`SELECT e.* FROM shipment_effects e JOIN collection_requests c ON c.id = e.collection_request_id
+             WHERE c.method_change_id = $1 AND e.kind = 'notify'`, [CHANGE]))[0];
+const runNotice = async () => dispatchEffect(job, { effectId: String((await notice()).id), orderId: ORDER });
 const alerts = async () => (await q(`SELECT dedupe_key FROM ops_alerts ORDER BY dedupe_key`)).map((a) => a.dedupe_key);
 const changeEffects = async () =>
   q(`SELECT kind, command_key, state FROM shipment_effects WHERE method_change_id = $1 ORDER BY kind, command_key`, [CHANGE]);
@@ -100,10 +115,10 @@ const ticketList = () => [
     messages: [{ date: STAMP, side: "amphora", user: "ops", message: "Recogida el 10/12" }],
   },
 ];
-const confirm = (n: number) =>
-  confirmMethodChange(
+const confirm = async (n: number) =>
+  confirmCollection(
     mint,
-    { confirmationId: KEY(n), changeId: CHANGE, request: { date: weekdayIn(7), ticketId: TICKET, ticketMessageId: STAMP, by: "santi" } },
+    { confirmationId: KEY(n), requestId: await requestOf(), request: { date: weekdayIn(7), ticketId: TICKET, messageStamp: STAMP, by: "santi" } },
     { readTickets: async () => ticketList(), start: async () => undefined }
   );
 
@@ -159,7 +174,7 @@ describe("K4: reissue fails a change bound to the old parcel, in its own stateme
 
     const answer = await confirm(1);
     expect(answer).toMatchObject({ kind: "answered", state: "refused", refusal: "not-awaiting-confirmation" });
-    expect(await effect("notify", `collection-booked:${CHANGE}`)).toBeUndefined();
+    expect((await notice()).state).toBe("superseded");
     expect(sent.messages).toEqual([]);
     expect((await change()).state).toBe("failed");
   });
@@ -169,14 +184,14 @@ describe("K4: reissue fails a change bound to the old parcel, in its own stateme
     expect(await confirm(1)).toMatchObject({ state: "confirmed" });
     await reissue(registrationId);
     expect(await change()).toMatchObject({ state: "failed", failure: "target-replaced", confirmed_date: weekdayIn(7) });
-    expect((await effect("notify", `collection-booked:${CHANGE}`)).state).toBe("superseded");
+    expect((await notice()).state).toBe("superseded");
     expect(sent.messages).toEqual([]);
   });
 
   it("a change already terminal (done) is left as it is", async () => {
     const { registrationId } = await ticketSent();
     await confirm(1);
-    expect(((await run("notify", `collection-booked:${CHANGE}`)) as any).status).toBe("confirmed");
+    expect(((await runNotice()) as any).status).toBe("confirmed");
     expect((await change()).state).toBe("done");
     expect(await reissue(registrationId)).not.toMatch(/method change/);
     expect((await change()).state).toBe("done");
@@ -195,23 +210,23 @@ describe("K4: confirm and the booked email re-check the target under the locks",
     await targetMovedBehindTheChange(registrationId, shipmentId);
     expect(await confirm(1)).toMatchObject({ kind: "answered", state: "refused", refusal: "target-not-current" });
     expect((await change()).state).toBe("ticket_sent");
-    expect(await effect("notify", `collection-booked:${CHANGE}`)).toBeUndefined();
+    expect((await notice()).collection_confirmation_id).toBeNull();
   });
 
   it("the booked email's claim is withheld once the target is no longer current: nothing sent", async () => {
     const { registrationId, shipmentId } = await ticketSent();
     expect(await confirm(1)).toMatchObject({ state: "confirmed" });
     await targetMovedBehindTheChange(registrationId, shipmentId);
-    const out: any = await run("notify", `collection-booked:${CHANGE}`);
+    const out: any = await runNotice();
     expect(out.status).toBe("withheld");
-    expect((await effect("notify", `collection-booked:${CHANGE}`)).state).toBe("refused");
+    expect((await notice()).state).toBe("refused");
     expect(sent.messages).toEqual([]);
   });
 
   it("control: with the target current the booked email is sent and the change is done", async () => {
     await ticketSent();
     await confirm(1);
-    expect(((await run("notify", `collection-booked:${CHANGE}`)) as any).status).toBe("confirmed");
+    expect(((await runNotice()) as any).status).toBe("confirmed");
     expect(sent.messages).toHaveLength(1);
   });
 });
@@ -258,7 +273,7 @@ describe("N1 REV 3 R3-a: the cancel CLAIM fails the change — never later", () 
     expect(await changeEffects()).toContainEqual({ kind: "notify", command_key: `collection-arranging:${CHANGE}`, state: "superseded" });
     expect(await alerts()).toContain(`method-change-failed:${CHANGE}`);
     expect(await confirm(1)).toMatchObject({ state: "refused", refusal: "not-awaiting-confirmation" });
-    expect(await effect("notify", `collection-booked:${CHANGE}`)).toBeUndefined();
+    expect((await notice()).state).toBe("superseded");
   });
 
   it("a confirmed change whose booked email is unsent: the claim withdraws the email; nothing is sent", async () => {
@@ -266,7 +281,7 @@ describe("N1 REV 3 R3-a: the cancel CLAIM fails the change — never later", () 
     expect(await confirm(1)).toMatchObject({ state: "confirmed" });
     expect(await claimForCancellation(vsub(ORDER, submissionId))).toBe("claimed");
     expect(await change()).toMatchObject({ state: "failed", failure: "cancelled", confirmed_date: weekdayIn(7) });
-    expect((await effect("notify", `collection-booked:${CHANGE}`)).state).toBe("superseded");
+    expect((await notice()).state).toBe("superseded");
     expect(sent.messages).toEqual([]);
   });
 
@@ -354,67 +369,56 @@ describe("K4: /success reads a change only while its target is current", () => {
   it("a done change whose parcel was later re-issued is not shown as booked", async () => {
     const { submissionId, registrationId } = await ticketSent();
     await confirm(1);
-    await run("notify", `collection-booked:${CHANGE}`);
+    await runNotice();
     expect((await successInputOf(ORDER, submissionId))?.change).toMatchObject({ state: "done" });
     await reissue(registrationId);
     expect((await successInputOf(ORDER, submissionId))?.change).toBeNull();
   });
 });
 
-describe("K3: booking is an explicit parcel fact, never a carrier assignment", () => {
+describe("cm-plan N1: the booking is the change's collection request's, never a carrier assignment", () => {
   const collectionEffects = (registrationId: string) =>
     q(`SELECT id, state FROM shipment_effects WHERE registration_id = $1 AND command_key = 'milestone:collection'`, [registrationId]);
-  const fact = async (registrationId: string) =>
-    (await q(`SELECT collection_confirmed_at IS NOT NULL AS booked, collection_confirmed_by AS by, collection_evidence AS evidence
-                FROM parcel_registrations WHERE id = $1`, [registrationId]))[0];
+  const requestRow = async () =>
+    (await q(`SELECT state, to_char(confirmed_date, 'YYYY-MM-DD') AS confirmed_date, confirmation_id FROM collection_requests WHERE method_change_id = $1`, [CHANGE]))[0];
 
   it("Codex's reproduction: APROVED + UPS + a tracking number on an unconfirmed change plans NO collection email", async () => {
     const { registrationId } = await ticketSent();
     amphora.byIds.mockResolvedValue([pendingRecord(ORDER, { internal_status: "APROVED", carrier: "UPS", carrier_number: "1Z999", carrier_url: null })]);
     await refreshRegistration(sys as any, registrationId, Budget.of(60_000));
     expect(await q(`SELECT locator, carrier FROM parcel_registrations WHERE id = $1`, [registrationId])).toEqual([{ locator: "1Z999", carrier: "UPS" }]);
-    // cm-plan N1: the parcel's ONE notice was planned with the change's request at commit; the refresh adds none and sends nothing.
+    // The parcel's ONE notice was planned with the change's request at commit; the refresh adds none and sends nothing.
     const notices = await collectionEffects(registrationId);
     expect(notices.map((n: any) => n.state)).toEqual(["undispatched"]);
     expect((await change()).state).toBe("ticket_sent");
     expect(sent.messages).toEqual([]);
   });
 
-  it("a collection email already queued on an unconfirmed parcel is withheld at its claim; once confirmed, it may go", async () => {
+  it("the notice waits (its prerequisite) on an unconfirmed request, even with a tracking number; once confirmed, it goes", async () => {
     const { registrationId } = await ticketSent();
     await q(`UPDATE parcel_registrations SET locator = '1Z999', carrier = 'UPS' WHERE id = $1`, [registrationId]);
-    // cm-plan N1: the one logical notice exists from the commit (a second key is refused by the registration's unique key).
     const [{ id }] = await collectionEffects(registrationId);
-    const out: any = await dispatchEffect(job, { effectId: String(id), orderId: ORDER });
-    expect(out.status).toBe("withheld");
+    expect(((await dispatchEffect(job, { effectId: String(id), orderId: ORDER })) as any).status).toBe("waiting");
     expect(sent.messages).toEqual([]);
-
-    // Control: the same row, put back to undispatched (by hand), claims once the fact is recorded.
-    const again = String(id);
-    await q(`UPDATE shipment_effects SET state = 'undispatched', outcome_at = NULL, last_error = NULL, claim_token = NULL, dispatched_at = NULL WHERE id = $1`, [again]);
     expect(await confirm(1)).toMatchObject({ state: "confirmed" });
-    expect(((await dispatchEffect(job, { effectId: String(again), orderId: ORDER })) as any).status).toBe("confirmed");
+    expect(((await dispatchEffect(job, { effectId: String(id), orderId: ORDER })) as any).status).toBe("confirmed");
+    expect(sent.messages[0].htmlBody).toContain("1Z999");
   });
 
-  it("confirmMethodChange is the change-owned parcel's writer: the fact names who, the confirmation, the observation and the date", async () => {
-    const { registrationId } = await ticketSent();
-    expect(await fact(registrationId)).toEqual({ booked: false, by: null, evidence: null });
+  it("confirmCollection is the writer: the request names its confirmation, which names who, the stamp and the observation", async () => {
+    await ticketSent();
+    expect(await requestRow()).toMatchObject({ state: "asked", confirmation_id: null });
     expect(await confirm(1)).toMatchObject({ state: "confirmed" });
-    const [{ observation }] = await q(`SELECT observation_id AS observation FROM method_change_confirmations WHERE id = $1`, [KEY(1)]);
-    expect(await fact(registrationId)).toEqual({
-      booked: true,
-      by: "santi",
-      evidence: {
-        source: "method-change", methodChange: CHANGE, confirmation: KEY(1), observation,
-        ticketId: TICKET, ticketMessageId: STAMP, date: weekdayIn(7),
-      },
-    });
+    expect(await requestRow()).toEqual({ state: "confirmed", confirmed_date: weekdayIn(7), confirmation_id: KEY(1) });
+    const [c] = await q(`SELECT request, observation_id FROM collection_confirmations WHERE id = $1`, [KEY(1)]);
+    expect(c.request).toMatchObject({ by: "santi", messageStamp: STAMP, ticketId: TICKET, date: weekdayIn(7) });
+    expect(c.observation_id).not.toBeNull();
   });
 
-  it("a refused confirmation records nothing", async () => {
+  it("a refused confirmation records nothing on the request", async () => {
     const { registrationId } = await ticketSent();
     await q(`UPDATE parcel_registrations SET amphora_return_id = 'RET 777' WHERE id = $1`, [registrationId]);
     expect(await confirm(1)).toMatchObject({ state: "refused", refusal: "target-not-current" });
-    expect((await fact(registrationId)).booked).toBe(false);
+    expect(await requestRow()).toMatchObject({ state: "asked", confirmation_id: null });
   });
 });

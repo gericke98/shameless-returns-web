@@ -29,7 +29,7 @@ describe("gateway routes (app/api/returns/**/route.ts)", () => {
     expect(files.map((f) => relative(ROOT, f)).sort()).toEqual([
       "app/api/returns/[submissionId]/change-method/preview/route.ts",
       "app/api/returns/[submissionId]/change-method/route.ts",
-      "app/api/returns/commands/[commandId]/confirm/route.ts",
+      "app/api/returns/collection-requests/[requestId]/confirm/route.ts",
       "app/api/returns/commands/[commandId]/route.ts",
       "app/api/returns/route.ts",
     ]);

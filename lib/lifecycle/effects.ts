@@ -51,7 +51,7 @@ import { neverSendsAgain } from "./effectStates";
 import { registrationLocks, registrationMembers, withFrozenMembers, MEMBERSHIP_CHANGED } from "@/lib/parcels/locks";
 import { REFUSAL_CONTINUES } from "./lanes";
 import { changeFailure } from "@/lib/methodChange/outcomes";
-import { askFailure } from "@/lib/collection/outcomes";
+import { askFailure, noticeSuppressedConsequence } from "@/lib/collection/outcomes";
 
 /**
  * The owner an effect row names for its consequence: its method change
@@ -282,7 +282,8 @@ type Alert = { dedupeKey: string; subject: string; body: string };
  */
 export type Consequence = {
   statement: SQL;
-  alert: Alert;
+  /** Null: a consequence ops need not hear of (e.g. a change completed, cm-plan N1 R2-6). */
+  alert: Alert | null;
   /**
    * More of the same consequence, each a data-modifying CTE over `sub` (it
    * must change nothing unless `sub` has a row) and never touching the row
@@ -296,7 +297,7 @@ function consequenceCtes(consequence: Consequence | null): SQL {
   const none = sql`SELECT NULL::uuid AS id WHERE false`;
   const follow = (consequence?.follow ?? []).map((f, i) => sql`, ${sql.raw(`f${i}`)} AS (${f})`);
   return sql`sub AS (${consequence ? consequence.statement : none})${sql.join(follow, sql``)},
-             q2 AS (${consequence ? opsAlertStatement(consequence.alert, sql`EXISTS (SELECT 1 FROM sub)`) : none})`;
+             q2 AS (${consequence?.alert ? opsAlertStatement(consequence.alert, sql`EXISTS (SELECT 1 FROM sub)`) : none})`;
 }
 
 /**
@@ -333,7 +334,7 @@ export async function terminalWrite(
   const rows = results[results.length - 1];
   const result = rows?.[0] ?? { changed: 0, sub: 0, q1: 0, q2: 0 };
   if (effectAlert && Number(result.q1) > 0) noteQueued(effectAlert);
-  if (consequence && Number(result.q2) > 0) noteQueued(consequence.alert);
+  if (consequence?.alert && Number(result.q2) > 0) noteQueued(consequence.alert);
   return { changed: Number(result.changed) > 0, consequence: Number(result.sub) > 0 };
 }
 
@@ -402,6 +403,12 @@ export async function refusalConsequence(
       commandKey: ctx.commandKey ?? "",
       reason: ctx.reason,
     });
+  }
+  // cm-plan N1 R2-6: the request's "booked for <date>" notice withheld because
+  // the customer already heard of a later milestone completes its change
+  // owner (`superseded-by-journey`); the statement itself checks that cause.
+  if (kind === "notify" && ctx.collectionRequestId && outcome === "our-refused") {
+    return noticeSuppressedConsequence(ctx.collectionRequestId);
   }
   // Change-method C7: a change's approve that will never happen fails the
   // change (its own row names it, rule 4) — lib/methodChange/outcomes.ts.
@@ -708,7 +715,7 @@ async function claim<Req>(spec: EffectSpec<Req>, row: EffectRow, request: unknow
   const claimed = results[prefix] ?? [];
   if (claimed.length === 1) return { kind: "claimed", token: String(claimed[0].claim_token) };
   if (guard && (results[prefix + 1] ?? []).length === 1) {
-    if (consequence && Number(results[prefix + 1][0].alerted) > 0) noteQueued(consequence.alert);
+    if (consequence?.alert && Number(results[prefix + 1][0].alerted) > 0) noteQueued(consequence.alert);
     return { kind: "withheld", reason: guard.reason };
   }
   if (spec.prerequisite && (results[results.length - 1] ?? []).length === 1) {

@@ -28,6 +28,8 @@ export const GATEWAY_ERRORS = [
   "submission-not-found",
   /** No method-change command has that id. */
   "command-not-found",
+  /** No collection request has that id. */
+  "collection-request-not-found",
   /** The command was decided and refused; `refusal` says why (closed enum). */
   "refused",
   /** The idempotency key was already used with a different request. */

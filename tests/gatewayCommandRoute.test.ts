@@ -89,7 +89,10 @@ describe("GET /api/returns/commands/{id}", () => {
         amountCents: 0,
         payUrl: null,
         payExpiresAt: null,
+        // cm-plan N1: the change's collection request — the id the confirm route takes.
+        collectionRequestId: (await q(`SELECT id FROM collection_requests WHERE method_change_id = $1`, [KEY]))[0].id,
         confirmedDate: null,
+        completion: null,
         // cm-plan N1: the booked notice is the parcel's one milestone:collection, planned with the request (waiting for `confirm`).
         effects: { approve: undispatched, ticket: undispatched, payLinkNotify: null, arrangingNotify: undispatched, bookedNotify: undispatched },
         effectUnknown: false,
@@ -156,16 +159,19 @@ describe("GET /api/returns/commands/{id}", () => {
     expect((await get(KEY)).body).toMatchObject({ error: { failedEffects: ["ticket"] }, effects: { approve: { state: "confirmed" }, ticket: { state: "resolved", resolution: "rejected" } } });
   });
 
-  it("a confirmed change: the confirmed date", async () => {
+  it("a confirmed change: the date confirmed on its collection request; done: how it completed", async () => {
     const { submissionId } = await changeableSelf(q, ORDER);
     await decide(submissionId);
-    await q(
-      `UPDATE method_changes SET state = 'confirmed', ticket_id = 't', confirmed_date = '2027-01-12', confirmed_by = 'santi',
-              confirmation_evidence = '{}'::jsonb, ticket_message_id = 'm', confirmed_at = now()
-        WHERE id = $1`,
-      [KEY]
-    );
-    expect((await get(KEY)).body).toMatchObject({ state: "confirmed", terminal: false, confirmedDate: "2027-01-12" });
+    await q(`UPDATE method_changes SET state = 'confirmed', ticket_id = 't' WHERE id = $1`, [KEY]);
+    expect((await get(KEY)).body).toMatchObject({ state: "confirmed", confirmedDate: null });
+    // The request owns the booking: brought to confirmed as confirmCollection leaves it.
+    const [{ id: requestId }] = await q(`SELECT id FROM collection_requests WHERE method_change_id = $1`, [KEY]);
+    const [{ id: obs }] = await q(`INSERT INTO collection_observations (collection_request_id, amphora_order_id, ticket_id, messages) SELECT id, amphora_order_id, 't', '[]' FROM collection_requests WHERE id = $1 RETURNING id`, [requestId]);
+    const [{ id: conf }] = await q(`INSERT INTO collection_confirmations (id, collection_request_id, request, state, observation_id) VALUES (gen_random_uuid(), $1, '{}', 'confirmed', $2) RETURNING id`, [requestId, obs]);
+    await q(`UPDATE collection_requests SET state = 'confirmed', ticket_id = 't', asked_at = now(), confirmed_date = '2027-01-12', confirmation_id = $2, confirmed_at = now() WHERE id = $1`, [requestId, conf]);
+    expect((await get(KEY)).body).toMatchObject({ state: "confirmed", terminal: false, collectionRequestId: requestId, confirmedDate: "2027-01-12", completion: null });
+    await q(`UPDATE method_changes SET state = 'done', completion = 'notice-sent' WHERE id = $1`, [KEY]);
+    expect((await get(KEY)).body).toMatchObject({ state: "done", terminal: true, confirmedDate: "2027-01-12", completion: "notice-sent" });
   });
 
   it("an unknown id is 404 command-not-found", async () => {

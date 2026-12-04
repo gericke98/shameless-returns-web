@@ -21,7 +21,8 @@ export async function successInputOf(sessionOrderId: string, submissionId: strin
              EXISTS (SELECT 1 FROM return_labels l WHERE l.registration_id = r.id) AS label_stored,
              (SELECT json_build_object('state', mc.state,
                                        'requestedDate', to_char(mc.requested_date, 'YYYY-MM-DD'),
-                                       'confirmedDate', to_char(mc.confirmed_date, 'YYYY-MM-DD'))
+                                       'confirmedDate', (SELECT to_char(cc.confirmed_date, 'YYYY-MM-DD') FROM collection_requests cc
+                                                          WHERE cc.method_change_id = mc.id AND cc.state = 'confirmed'))
                 FROM method_changes mc
                WHERE mc.submission_id = s.id AND mc.order_id = s.order_id AND mc.committed_at IS NOT NULL
                  AND ${changeTargetCurrent(sql`mc`)}

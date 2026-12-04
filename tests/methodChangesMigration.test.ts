@@ -79,8 +79,7 @@ describe("drizzle/0025 — the method-change command", () => {
     await seed();
     await change(CHANGE);
     expect(await violated(change(OTHER))).toBe("method_changes_one_live");
-    await q(`UPDATE method_changes SET state = 'done', confirmed_date = '2026-12-20', confirmed_by = 'ops',
-               confirmation_evidence = '{}', ticket_message_id = 'm1', confirmed_at = now(), committed_at = now() WHERE id = $1`, [CHANGE]);
+    await q(`UPDATE method_changes SET state = 'done', completion = 'notice-sent', committed_at = now() WHERE id = $1`, [CHANGE]);
     await change(OTHER);
   });
 
@@ -93,28 +92,29 @@ describe("drizzle/0025 — the method-change command", () => {
     await change(CHANGE, "awaiting_payment", { settlement: "pay-link", amount_cents: 300 });
   });
 
-  it("a date is confirmed only with who confirmed it and from which ticket message", async () => {
+  it("cm-plan N1: the change carries no booking of its own (its collection request does); a done change says how it completed, nothing else does", async () => {
     await seed();
     await change(CHANGE);
-    expect(await violated(q(`UPDATE method_changes SET state = 'confirmed', confirmed_date = '2026-12-20' WHERE id = $1`, [CHANGE]))).toBe(
-      "method_changes_confirmed_check"
+    const columns = (await q(`SELECT column_name FROM information_schema.columns WHERE table_name = 'method_changes'`)).map((r) => r.column_name);
+    for (const gone of ["confirmed_date", "confirmed_by", "confirmation_evidence", "ticket_message_id", "confirmed_at"]) expect(columns).not.toContain(gone);
+    expect(await q(`SELECT to_regclass('method_change_confirmations') AS a, to_regclass('method_change_observations') AS b`)).toEqual([{ a: null, b: null }]);
+    expect(await violated(q(`UPDATE method_changes SET state = 'done', committed_at = now() WHERE id = $1`, [CHANGE]))).toBe("method_changes_completion_check");
+    expect(await violated(q(`UPDATE method_changes SET completion = 'notice-sent' WHERE id = $1`, [CHANGE]))).toBe("method_changes_completion_check");
+    expect(await violated(q(`UPDATE method_changes SET state = 'done', completion = 'emailed', committed_at = now() WHERE id = $1`, [CHANGE]))).toBe(
+      "method_changes_completion_check"
     );
-    expect(await violated(q(`UPDATE method_changes SET confirmed_date = '2026-12-20' WHERE id = $1`, [CHANGE]))).toBe(
-      "method_changes_confirmed_check"
-    );
+    for (const completion of ["notice-sent", "superseded-by-journey", "already-notified"]) {
+      await q(`UPDATE method_changes SET state = 'done', completion = $2, committed_at = now() WHERE id = $1`, [CHANGE, completion]);
+    }
   });
 
-  it("K4: a lost target fails a change with a closed failure; a confirmed one keeps its date, no other failure does", async () => {
+  it("K4: a lost target fails a change with a closed failure", async () => {
     await seed();
     await change(CHANGE);
     expect(await violated(q(`UPDATE method_changes SET state = 'failed', failure = 'target-lost' WHERE id = $1`, [CHANGE]))).toBe(
       "method_changes_failure_check"
     );
-    await q(`UPDATE method_changes SET state = 'confirmed', confirmed_date = '2026-12-20', confirmed_by = 'ops',
-               confirmation_evidence = '{}', ticket_message_id = 'm1', confirmed_at = now() WHERE id = $1`, [CHANGE]);
-    expect(await violated(q(`UPDATE method_changes SET state = 'failed', failure = 'effect-refused' WHERE id = $1`, [CHANGE]))).toBe(
-      "method_changes_confirmed_check"
-    );
+    await q(`UPDATE method_changes SET state = 'confirmed' WHERE id = $1`, [CHANGE]);
     await q(`UPDATE method_changes SET state = 'failed', failure = 'target-replaced' WHERE id = $1`, [CHANGE]);
     await q(`UPDATE method_changes SET failure = 'cancelled' WHERE id = $1`, [CHANGE]);
   });
@@ -159,22 +159,6 @@ describe("drizzle/0025 — the method-change command", () => {
     expect(
       await violated(q(`INSERT INTO submission_payments (submission_id, payment_id, order_id, role, method_change_id) VALUES ($1, $2, $3, 'method_change', $4)`, [SUB, pay, ORDER, OTHER]))
     ).toBe("submission_payments_method_change_fk");
-  });
-
-  it("one confirmation that took per change; a refused attempt carries its code", async () => {
-    await seed();
-    await change(CHANGE);
-    // K5: what was read is an immutable observation; a confirmation names one.
-    const [{ id: obs }] = await q(`INSERT INTO method_change_observations (method_change_id, amphora_order_id, ticket_id, messages) VALUES ($1, 'o', 't', '[]') RETURNING id`, [CHANGE]);
-    expect(await violated(q(`INSERT INTO method_change_observations (method_change_id, amphora_order_id, ticket_id, messages) VALUES ($1, 'o', 't', '{}')`, [CHANGE]))).toMatch(/messages_check/);
-    await expect(q(`UPDATE method_change_observations SET ticket_id = 'x'`)).rejects.toThrow(/immutable/);
-    const confirm = (id: string, state: string, refusal: string | null, observation: string | null = obs) =>
-      q(`INSERT INTO method_change_confirmations (id, method_change_id, request, state, refusal, observation_id) VALUES ($1, $2, '{}', $3, $4, $5)`, [id, CHANGE, state, refusal, observation]);
-    expect(await violated(confirm(OTHER, "refused", null))).toBe("method_change_confirmations_refusal_check");
-    expect(await violated(confirm(OTHER, "confirmed", null, null))).toBe("method_change_confirmations_observation_check");
-    await confirm(OTHER, "refused", "ticket-not-found", null);
-    await confirm(SUB, "confirmed", null);
-    expect(await violated(confirm(SHIP, "confirmed", null))).toBe("method_change_confirmations_one_confirmed");
   });
 
   it("is in the chain right after 0024, and applying it again changes nothing", async () => {

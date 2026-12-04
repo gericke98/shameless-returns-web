@@ -1,5 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
+import { bookedRequest } from "./support/collectionFixture";
 import { seedSubmission } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import { Budget } from "@/lib/budget";
@@ -68,13 +69,14 @@ describe("refreshRegistration", () => {
     expect(await reg(s.registrationId!)).toMatchObject({ fact_version: 2 });
   });
 
-  it("K3: with the parcel's booking recorded, the first carrier number plans milestone:collection", async () => {
+  it("cm-plan N1: with the parcel's request confirmed, the first carrier number plans nothing new — the request's notice is the parcel's one milestone:collection", async () => {
     const s = await seedSubmission(env.pg, { lines: [line(1)], parcel: { received: "none", method: "AMPHORA" } });
-    await q(`UPDATE parcel_registrations SET collection_confirmed_at = now(), collection_confirmed_by = 'ops',
-               collection_evidence = '{"source":"test"}' WHERE id = $1`, [s.registrationId]);
+    const { noticeId } = await bookedRequest(q, s.registrationId!);
     record(s.registrationId!, { internal_status: "APROVED", carrier: "UPS", carrier_number: "1Z9", carrier_url: "https://ups/1Z9" });
-    expect(await refresh(s.registrationId!)).toMatchObject({ kind: "refreshed", effects: [expect.any(String)] });
-    expect(await effects(s.registrationId!)).toEqual([{ command_key: "milestone:collection", state: "undispatched", kind: "notify", shipment_id: null }]);
+    expect(await refresh(s.registrationId!)).toMatchObject({ kind: "refreshed", effects: [] });
+    expect(await q(`SELECT id, command_key FROM shipment_effects WHERE registration_id = $1`, [s.registrationId])).toEqual([
+      { id: noticeId, command_key: "milestone:collection" },
+    ]);
   });
 
   it("one email per milestone per parcel: TRAVELLING → EXCEPTION → TRAVELLING → RECEIVED", async () => {

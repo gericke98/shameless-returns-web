@@ -16,8 +16,10 @@ import "server-only";
 //      old money loses its CAS;
 //   2. the submission: lane AMPHORA, held by this change (R3-7 revised);
 //   3. the shipment: lane AMPHORA;
-//   4. the shipment's unclaimed SELF notices (instructions, reminder) →
-//      superseded (R2-9; a dispatched one made the decision refuse);
+//   4. the shipment's unclaimed SELF-only notices (K6, lib/lifecycle/
+//      selfNotices.ts: instructions, reminder, tracking-rejected,
+//      tracking-confirmed) → superseded (R2-9; a dispatched one made the
+//      decision refuse);
 //   5. the change's effects (method_change_id): approve `collection:<id>`,
 //      pickup `pickup:<id>` and the arranging email — the latter two wait on
 //      the approve (their prerequisites, lib/lifecycle/providers);
@@ -26,6 +28,7 @@ import "server-only";
 // NOT "use server".
 import { sql, type SQL } from "drizzle-orm";
 import type { Agreement } from "@/lib/agreement";
+import { selfOnlyNotice } from "@/lib/lifecycle/selfNotices";
 import { rewriteAgreementStatement } from "@/lib/settlement/agreementVersion";
 import { arrangingKey, collectionApproveKey, payLinkKey, pickupKey } from "./keys";
 import { changeJustCommitted } from "./states";
@@ -46,13 +49,12 @@ export function commitPending(changeId: string): SQL {
               AND NOT EXISTS (SELECT 1 FROM lifecycle_wakes w WHERE w.method_change_id = ${changeId}::uuid))`;
 }
 
-/** The SELF lane's own notices a collection makes wrong (R2-9). */
-export const SELF_NOTICE_KEYS = ["instructions", "reminder"] as const;
-const selfNoticeKeys = sql.raw(SELF_NOTICE_KEYS.map((k) => `'${k}'`).join(", "));
-/** A SELF notice of this shipment being sent right now: C4 refuses `self-notice-in-flight`. */
+/**
+ * A SELF-only notice of this shipment being sent right now (K6: the one set,
+ * lib/lifecycle/selfNotices.ts): C4 refuses `self-notice-in-flight`.
+ */
 export const selfNoticeInFlight = (sh: SQL) =>
-  sql`EXISTS (SELECT 1 FROM shipment_effects e WHERE e.shipment_id = ${sh}.id AND e.kind = 'notify'
-                AND e.command_key IN (${selfNoticeKeys}) AND e.state = 'dispatched')`;
+  sql`EXISTS (SELECT 1 FROM shipment_effects e WHERE e.shipment_id = ${sh}.id AND ${selfOnlyNotice(sql`e`)} AND e.state = 'dispatched')`;
 
 export function commitStatements(t: CommitTarget): SQL[] {
   const onlyIf = commitPending(t.changeId);
@@ -79,7 +81,7 @@ export function commitStatements(t: CommitTarget): SQL[] {
         UPDATE shipment_effects e
            SET state = 'superseded', outcome_at = now(), last_error = ${`method change ${t.changeId}`}
           FROM sh
-         WHERE e.shipment_id = sh.id AND e.kind = 'notify' AND e.command_key IN (${selfNoticeKeys})
+         WHERE e.shipment_id = sh.id AND ${selfOnlyNotice(sql`e`)}
            AND e.state = 'undispatched'
         RETURNING e.id
       ),

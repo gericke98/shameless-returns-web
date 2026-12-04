@@ -39,6 +39,7 @@ import { rowsOf, type ProviderEffect } from "./common";
 import { CHANGE_NOTIFY_TEMPLATES, changeKey, type ChangeNotifyTemplate } from "@/lib/methodChange/keys";
 import { bookedSentStatement, changeEffectRunnable } from "@/lib/methodChange/outcomes";
 import { isChangeArranging, isChangeAwaitingPayment, isChangeBooked } from "@/lib/methodChange/states";
+import { isSelfOnlyNotice, selfNoticeClaimGuard } from "@/lib/lifecycle/selfNotices";
 import { notifyConfig } from "./config";
 
 /**
@@ -179,6 +180,9 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, commandK
           },
         }
       : {}),
+    // K6: a SELF-only notice is sent only while the return is self-shipped
+    // (lib/lifecycle/selfNotices.ts — the same set the change supersedes).
+    ...(isSelfOnlyNotice(template) ? { claimGuard: () => selfNoticeClaimGuard } : {}),
     // "Booked for <date>" sent: the change is done (lib/methodChange/outcomes.ts).
     onConfirmed: (_outcome, guard, request) =>
       request?.template === "collection-booked" && request.methodChangeId ? [bookedSentStatement(request.methodChangeId, guard)] : [],

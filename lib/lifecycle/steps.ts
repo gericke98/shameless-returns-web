@@ -3,6 +3,7 @@ import "server-only";
 // only the orchestration). Every function takes the run's write capability —
 // minted by the step wrapper — and the run's input; every statement is scoped
 // to that submission AND its order.
+import { SELF_LANE_REASON, selfLaneHolds } from "@/lib/lifecycle/selfNotices";
 import { sql } from "drizzle-orm";
 import { readQuery } from "@/db/drizzle";
 import type { VerifiedOrderId } from "@/lib/server/identity";
@@ -164,9 +165,10 @@ async function hasTrackingAttempt(input: LifecycleInput, shipmentId: string): Pr
 export const reminderClaimGuard = {
   // Change-method R3-4: and only while the return is still self-shipped (a
   // committed change switched the lane under the same shipment lock).
-  holds: sql`(sh.method = 'SELF' AND NOT EXISTS (SELECT 1 FROM tracking_attempts t
+  // K6: the SELF-lane half is the one every SELF-only notice carries (selfNotices.ts).
+  holds: sql`(${selfLaneHolds} AND NOT EXISTS (SELECT 1 FROM tracking_attempts t
                           WHERE t.shipment_id = sh.id AND t.state IN ('submitted', 'verified')))`,
-  reason: "the customer has already given a tracking number, or the return is no longer self-shipped",
+  reason: `the customer has already given a tracking number, or ${SELF_LANE_REASON}`,
 };
 
 /**

@@ -56,6 +56,8 @@ import * as ops from "@/lib/parcels/ops";
 import { systemTarget } from "@/lib/server/identity";
 import { vid, vsub } from "./support/verified";
 import { confirmClaimedCancel } from "./support/cancelCommand";
+import { refreshRegistration } from "@/lib/parcels/refresh";
+import { Budget } from "@/lib/budget";
 
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
 const ORDER = "500";
@@ -351,5 +353,63 @@ describe("K4: /success reads a change only while its target is current", () => {
     expect((await successInputOf(ORDER, submissionId))?.change).toMatchObject({ state: "done" });
     await reissue(registrationId);
     expect((await successInputOf(ORDER, submissionId))?.change).toBeNull();
+  });
+});
+
+describe("K3: booking is an explicit parcel fact, never a carrier assignment", () => {
+  const collectionEffects = (registrationId: string) =>
+    q(`SELECT id, state FROM shipment_effects WHERE registration_id = $1 AND command_key = 'milestone:collection'`, [registrationId]);
+  const fact = async (registrationId: string) =>
+    (await q(`SELECT collection_confirmed_at IS NOT NULL AS booked, collection_confirmed_by AS by, collection_evidence AS evidence
+                FROM parcel_registrations WHERE id = $1`, [registrationId]))[0];
+
+  it("Codex's reproduction: APROVED + UPS + a tracking number on an unconfirmed change plans NO collection email", async () => {
+    const { registrationId } = await ticketSent();
+    amphora.byIds.mockResolvedValue([pendingRecord(ORDER, { internal_status: "APROVED", carrier: "UPS", carrier_number: "1Z999", carrier_url: null })]);
+    await refreshRegistration(sys as any, registrationId, Budget.of(60_000));
+    expect(await q(`SELECT locator, carrier FROM parcel_registrations WHERE id = $1`, [registrationId])).toEqual([{ locator: "1Z999", carrier: "UPS" }]);
+    expect(await collectionEffects(registrationId)).toEqual([]);
+    expect((await change()).state).toBe("ticket_sent");
+    expect(sent.messages).toEqual([]);
+  });
+
+  it("a collection email already queued on an unconfirmed parcel is withheld at its claim; once confirmed, it may go", async () => {
+    const { registrationId } = await ticketSent();
+    await q(`UPDATE parcel_registrations SET locator = '1Z999', carrier = 'UPS' WHERE id = $1`, [registrationId]);
+    const [{ id }] = await q(
+      `INSERT INTO shipment_effects (registration_id, order_id, kind, command_key) VALUES ($1, $2, 'notify', 'milestone:collection') RETURNING id`,
+      [registrationId, ORDER]
+    );
+    const out: any = await dispatchEffect(job, { effectId: String(id), orderId: ORDER });
+    expect(out.status).toBe("withheld");
+    expect(sent.messages).toEqual([]);
+
+    // Control: the same row, put back to undispatched (by hand), claims once the fact is recorded.
+    const again = String(id);
+    await q(`UPDATE shipment_effects SET state = 'undispatched', outcome_at = NULL, last_error = NULL, claim_token = NULL, dispatched_at = NULL WHERE id = $1`, [again]);
+    expect(await confirm(1)).toMatchObject({ state: "confirmed" });
+    expect(((await dispatchEffect(job, { effectId: String(again), orderId: ORDER })) as any).status).toBe("confirmed");
+  });
+
+  it("confirmMethodChange is the change-owned parcel's writer: the fact names who, the confirmation, the observation and the date", async () => {
+    const { registrationId } = await ticketSent();
+    expect(await fact(registrationId)).toEqual({ booked: false, by: null, evidence: null });
+    expect(await confirm(1)).toMatchObject({ state: "confirmed" });
+    const [{ observation }] = await q(`SELECT observation_id AS observation FROM method_change_confirmations WHERE id = $1`, [KEY(1)]);
+    expect(await fact(registrationId)).toEqual({
+      booked: true,
+      by: "santi",
+      evidence: {
+        source: "method-change", methodChange: CHANGE, confirmation: KEY(1), observation,
+        ticketId: TICKET, ticketMessageId: STAMP, date: weekdayIn(7),
+      },
+    });
+  });
+
+  it("a refused confirmation records nothing", async () => {
+    const { registrationId } = await ticketSent();
+    await q(`UPDATE parcel_registrations SET amphora_return_id = 'RET 777' WHERE id = $1`, [registrationId]);
+    expect(await confirm(1)).toMatchObject({ state: "refused", refusal: "target-not-current" });
+    expect((await fact(registrationId)).booked).toBe(false);
   });
 });

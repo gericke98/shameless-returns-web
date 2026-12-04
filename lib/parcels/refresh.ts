@@ -26,6 +26,7 @@ import { Budget } from "@/lib/budget";
 import { describeError } from "@/lib/describeError";
 import { parseAmphoraStamp } from "@/lib/autoApproveGate";
 import { decideFacts, UNKNOWN_CARRIER, type FactDecision } from "@/lib/registrationFacts";
+import { collectionClaimable } from "@/lib/parcels/collectionFact";
 import { getAmphoraReturnsByIds, type AmphoraReturn } from "@/lib/server/amphora";
 import type { WriteCapability } from "@/lib/server/identity";
 import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
@@ -77,6 +78,8 @@ type Stored = {
   statusException: string | null;
   providerStatus: string | null;
   locator: string | null;
+  /** K3: lib/parcels/collectionFact.ts, read with the facts. */
+  collectionClaimable: boolean;
   /**
    * T8: the verified tracking attempt of the parcel's live SELF shipment, as
    * read before the provider call. The supersession is decided again under
@@ -93,7 +96,7 @@ async function storedFacts(ids: readonly string[]): Promise<Map<string, Stored>>
   const rows = rowsOf(
     await readQuery(sql`
       SELECT r.id, r.order_id, r.amphora_return_id, r.state, r.fact_version, r.status, r.status_exception, r.provider_status,
-             r.locator, va.id AS attempt_id, va.locator AS attempt_locator, va.carrier AS attempt_carrier,
+             r.locator, ${collectionClaimable(sql`r`)} AS collection_claimable, va.id AS attempt_id, va.locator AS attempt_locator, va.carrier AS attempt_carrier,
              (SELECT count(*) FROM return_shipments x
                WHERE x.registration_id = r.id AND x.order_id = r.order_id AND x.cancelled_at IS NULL)::int AS live_shipments
         FROM parcel_registrations r
@@ -119,6 +122,7 @@ async function storedFacts(ids: readonly string[]): Promise<Map<string, Stored>>
         statusException: r.status_exception ?? null,
         providerStatus: r.provider_status ?? null,
         locator: r.locator ?? null,
+        collectionClaimable: r.collection_claimable === true,
         verifiedAttempt: r.attempt_id
           ? { id: String(r.attempt_id), locator: String(r.attempt_locator), carrier: String(r.attempt_carrier) }
           : null,
@@ -186,7 +190,14 @@ export async function refreshRegistration(job: WriteCapability, id: string, budg
 /** The CAS write of one read (step 3). */
 async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn): Promise<RefreshOutcome> {
   const decision = decideFacts(
-    { status: s.status, statusException: s.statusException, providerStatus: s.providerStatus, locator: s.locator, factVersion: s.factVersion },
+    {
+      status: s.status,
+      statusException: s.statusException,
+      providerStatus: s.providerStatus,
+      locator: s.locator,
+      factVersion: s.factVersion,
+      collectionClaimable: s.collectionClaimable,
+    },
     { status: record.internal_status, carrier: record.carrier, carrierNumber: record.carrier_number, carrierUrl: record.carrier_url }
   );
   const observation = observeCount(record);

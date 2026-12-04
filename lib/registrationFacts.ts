@@ -58,6 +58,12 @@ export type StoredFacts = {
   locator: string | null;
   /** The version the facts were read at; the incident key names v + 1. */
   factVersion: number;
+  /**
+   * K3: the parcel may be told its collection is booked
+   * (lib/parcels/collectionFact.ts collectionClaimable, read with these
+   * facts) — never inferred from a carrier number appearing.
+   */
+  collectionClaimable: boolean;
 };
 
 export type ObservedFacts = {
@@ -112,7 +118,7 @@ export function decideFacts(stored: StoredFacts, observed: ObservedFacts): FactD
       carrier: String(observed.carrier ?? "").trim() || UNKNOWN_CARRIER,
       carrierUrl: String(observed.carrierUrl ?? "").trim() || null,
     };
-    decision.notify.push(milestoneKey("collection"));
+    if (stored.collectionClaimable) decision.notify.push(milestoneKey("collection"));
   }
   const locator = stored.locator ?? decision.tracking?.locator ?? null;
 

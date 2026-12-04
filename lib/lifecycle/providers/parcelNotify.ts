@@ -36,6 +36,7 @@ import { ACTIONS } from "@/placeholder";
 import { rowsOf, type ProviderEffect } from "./common";
 import { notifyConfig } from "./config";
 import { notifyKey, type ParcelTemplate } from "./notify";
+import { collectionClaimable } from "@/lib/parcels/collectionFact";
 
 type ParcelVars =
   | { copy: "tracking"; key: TrackingKey; name: string }
@@ -80,6 +81,19 @@ export function suppressionGuard(milestone: JourneyMilestone): { holds: SQL; rea
   };
 }
 
+/**
+ * K3: `milestone:collection` — not suppressed by a later milestone, AND the
+ * parcel may be told (lib/parcels/collectionFact.ts): a booking claim needs
+ * the recorded fact, never a carrier assignment. Re-checked under the claim.
+ */
+function collectionGuard(): { holds: SQL; reason: string } {
+  const suppressed = suppressionGuard("collection");
+  return {
+    holds: sql`(${suppressed.holds} AND ${collectionClaimable(sql`r`)})`,
+    reason: `${suppressed.reason}, or its collection is not recorded as booked`,
+  };
+}
+
 export function parcelNotifyEffect(
   scope: RegistrationScope,
   registrationId: string,
@@ -94,7 +108,7 @@ export function parcelNotifyEffect(
   const milestone = journeyOf(commandKey);
 
   return {
-    ...(milestone ? { claimGuard: () => suppressionGuard(milestone) } : {}),
+    ...(milestone ? { claimGuard: () => (milestone === "collection" ? collectionGuard() : suppressionGuard(milestone)) } : {}),
 
     async prepare() {
       notifyConfig(parcelTemplate); // D3: refuses before anything is claimed

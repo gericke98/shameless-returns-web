@@ -49,20 +49,32 @@ beforeEach(async () => {
 });
 
 describe("refreshRegistration", () => {
-  it("writes the read's facts at v+1 and inserts the milestone it first reaches; orders.* is untouched", async () => {
+  it("writes the read's facts at v+1; a carrier number alone plans NO collection email (K3); orders.* is untouched", async () => {
     const s = await seedSubmission(env.pg, { lines: [line(1)], parcel: { received: "none", method: "AMPHORA" } });
     const before = (await q(`SELECT * FROM orders WHERE id = '100'`))[0];
     record(s.registrationId!, { internal_status: "APROVED", carrier: "UPS", carrier_number: "1Z9", carrier_url: "https://ups/1Z9" });
 
     const out = await refresh(s.registrationId!);
-    expect(out).toMatchObject({ kind: "refreshed", effects: [expect.any(String)] });
+    // K3: the booking is not recorded for this AMPHORA parcel: Amphora
+    // assigning a carrier is not a booked collection (cm-plan N1 builds the
+    // normal lane's confirmation).
+    expect(out).toMatchObject({ kind: "refreshed", effects: [] });
     expect(await reg(s.registrationId!)).toMatchObject({ status: "APROVED", locator: "1Z9", carrier: "UPS", carrier_url: "https://ups/1Z9", fact_version: 1, refreshed: true });
-    expect(await effects(s.registrationId!)).toEqual([{ command_key: "milestone:collection", state: "undispatched", kind: "notify", shipment_id: null }]);
+    expect(await effects(s.registrationId!)).toEqual([]);
     expect((await q(`SELECT * FROM orders WHERE id = '100'`))[0]).toEqual(before);
 
     // The same read again: a new version, nothing new to say.
     expect(await refresh(s.registrationId!)).toMatchObject({ kind: "refreshed", effects: [] });
     expect(await reg(s.registrationId!)).toMatchObject({ fact_version: 2 });
+  });
+
+  it("K3: with the parcel's booking recorded, the first carrier number plans milestone:collection", async () => {
+    const s = await seedSubmission(env.pg, { lines: [line(1)], parcel: { received: "none", method: "AMPHORA" } });
+    await q(`UPDATE parcel_registrations SET collection_confirmed_at = now(), collection_confirmed_by = 'ops',
+               collection_evidence = '{"source":"test"}' WHERE id = $1`, [s.registrationId]);
+    record(s.registrationId!, { internal_status: "APROVED", carrier: "UPS", carrier_number: "1Z9", carrier_url: "https://ups/1Z9" });
+    expect(await refresh(s.registrationId!)).toMatchObject({ kind: "refreshed", effects: [expect.any(String)] });
+    expect(await effects(s.registrationId!)).toEqual([{ command_key: "milestone:collection", state: "undispatched", kind: "notify", shipment_id: null }]);
   });
 
   it("one email per milestone per parcel: TRAVELLING → EXCEPTION → TRAVELLING → RECEIVED", async () => {

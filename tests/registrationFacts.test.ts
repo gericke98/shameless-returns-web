@@ -9,6 +9,8 @@ const stored = (over: Partial<Parameters<typeof decideFacts>[0]> = {}) => ({
   providerStatus: null as string | null,
   locator: null as string | null,
   factVersion: 4,
+  // K3: the booking recorded (or a CORREOS parcel); the unrecorded case is pinned below.
+  collectionClaimable: true,
   ...over,
 });
 
@@ -70,5 +72,14 @@ describe("decideFacts", () => {
       providerStatus: null,
     });
     expect(decideFacts(stored({ status: "APROVED" }), { status: "TRAVELLING" }).countWritable).toBe(true);
+  });
+
+  it("K3: a carrier number on a parcel whose booking is NOT recorded plans no collection email; a later milestone still goes", () => {
+    const d = decideFacts(stored({ status: "APROVED", collectionClaimable: false }), { status: "APROVED", carrier: "UPS", carrierNumber: "1Z9" });
+    expect(d.tracking).toMatchObject({ locator: "1Z9", carrier: "UPS" });
+    expect(d.notify).toEqual([]);
+    // The number and the move in one read: the in-transit email is not swallowed by a collection email never planned.
+    const moving = decideFacts(stored({ status: "APROVED", collectionClaimable: false }), { status: "TRAVELLING", carrier: "UPS", carrierNumber: "1Z9" });
+    expect(moving.notify).toEqual([milestoneKey("in_transit")]);
   });
 });

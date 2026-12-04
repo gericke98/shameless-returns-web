@@ -84,6 +84,20 @@ describe("drizzle/0026 — cancel commands own conditional refunds", () => {
     await q(`UPDATE payment_refunds SET state = 'undispatched', outcome_at = NULL`);
   });
 
+  it("K3: the booking fact is all three columns or none, with who and an evidence object", async () => {
+    await seed();
+    const set = (cols: string) => q(`UPDATE parcel_registrations SET ${cols} WHERE id = $1`, [REG]);
+    expect(await violated(set(`collection_confirmed_at = now()`))).toBe("parcel_registrations_collection_check");
+    expect(await violated(set(`collection_confirmed_at = now(), collection_confirmed_by = ' ', collection_evidence = '{}'`))).toBe(
+      "parcel_registrations_collection_check"
+    );
+    expect(await violated(set(`collection_confirmed_at = now(), collection_confirmed_by = 'ops', collection_evidence = '[]'`))).toBe(
+      "parcel_registrations_collection_check"
+    );
+    await set(`collection_confirmed_at = now(), collection_confirmed_by = 'ops', collection_evidence = '{"source":"test"}'`);
+    expect(await q(`SELECT collection_confirmed_by FROM parcel_registrations`)).toEqual([{ collection_confirmed_by: "ops" }]);
+  });
+
   it("is in the chain right after 0025, and applying it again changes nothing", async () => {
     const at = MIGRATIONS.indexOf(MIGRATION);
     expect(MIGRATIONS[at - 1]).toBe("drizzle/0025_method_changes.sql");

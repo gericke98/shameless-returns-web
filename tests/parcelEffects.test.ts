@@ -109,12 +109,23 @@ describe("a parcel's email through the executor", () => {
     expect(sent.calls).toHaveLength(0);
   });
 
-  it("an Amphora collection gets the collection-scheduled copy with the tracking number", async () => {
+  it("an Amphora collection whose booking is recorded (K3) gets the collection-scheduled copy with the tracking number", async () => {
     const { registrationId } = await parcel("AMPHORA");
+    await q(`UPDATE parcel_registrations SET collection_confirmed_at = now(), collection_confirmed_by = 'ops',
+               collection_evidence = '{"source":"test"}' WHERE id = $1`, [registrationId]);
     const id = await insertEffect(registrationId, "milestone:collection");
     expect(await dispatchEffect(job(), { effectId: id, orderId: ORDER })).toMatchObject({ status: "confirmed" });
     expect(sent.calls[0].htmlBody).toContain("PQ1");
     expect(sent.calls[0].subject).toBe("Tu recogida está programada");
+  });
+});
+
+describe("K3: a booking claim needs the recorded fact", () => {
+  it("an Amphora collection whose booking is NOT recorded is withheld at its claim; nothing is sent", async () => {
+    const { registrationId } = await parcel("AMPHORA");
+    const id = await insertEffect(registrationId, "milestone:collection");
+    expect((await dispatchEffect(job(), { effectId: id, orderId: ORDER })).status).toBe("withheld");
+    expect(sent.calls).toHaveLength(0);
   });
 });
 
@@ -194,6 +205,24 @@ describe("Correos tracking-sync records the parcel's keys", () => {
     expect((await recordCorreosMilestone(job(), p, "in_transit")).kind).toBe("exists");
     const rows = await q(`SELECT id FROM shipment_effects WHERE registration_id = $1 AND command_key = 'milestone:in_transit'`, [registrationId]);
     expect(rows).toHaveLength(1);
+  });
+
+  it("K3: Correos 'accepted' on a CORREOS parcel plans its collection milestone; on an AMPHORA parcel only once the booking is recorded", async () => {
+    const correos = await parcel();
+    expect((await recordCorreosMilestone(job(), { registrationId: correos.registrationId, orderId: ORDER, locator: "PQ1", carrier: "Correos" }, "accepted")).kind).toBe(
+      "inserted"
+    );
+    await env.reset();
+    const amphora = await parcel("AMPHORA");
+    const p = { registrationId: amphora.registrationId, orderId: ORDER, locator: "PQ1", carrier: "Correos" };
+    expect((await recordCorreosMilestone(job(), p, "accepted")).kind).toBe("booking-not-recorded");
+    expect(await q(`SELECT id FROM shipment_effects WHERE registration_id = $1`, [amphora.registrationId])).toHaveLength(0);
+    // A later milestone of the same parcel is not a booking claim.
+    expect((await recordCorreosMilestone(job(), p, "in_transit")).kind).toBe("inserted");
+    await q(`UPDATE parcel_registrations SET collection_confirmed_at = now(), collection_confirmed_by = 'ops', collection_evidence = '{"source":"test"}' WHERE id = $1`, [
+      amphora.registrationId,
+    ]);
+    expect((await recordCorreosMilestone(job(), p, "accepted")).kind).toBe("inserted");
   });
 
   it("records a problem as the parcel's incident at its fact version", async () => {

@@ -1,5 +1,5 @@
 -- Codex code review 283822e — K1 (cancellation owns its refunds) and K3
--- (booking is an explicit parcel fact).
+-- (booking is an explicit parcel fact; columns at the end).
 --
 -- K1: BOTH cancellation paths run on ONE durable command
 -- (`registration_commands`): the registration cancel (`amphora_cancel`, as
@@ -69,3 +69,20 @@ ALTER TABLE "payment_refunds" DROP CONSTRAINT IF EXISTS "payment_refunds_conditi
 ALTER TABLE "payment_refunds" ADD CONSTRAINT "payment_refunds_conditional_check"
   CHECK ("state" NOT IN ('conditional', 'void') OR ("command_id" IS NOT NULL AND "claim_token" IS NULL AND "dispatched_at" IS NULL));
 CREATE INDEX IF NOT EXISTS "payment_refunds_command_idx" ON "payment_refunds" ("command_id") WHERE "command_id" IS NOT NULL;
+
+-- ── K3: booking is an explicit parcel fact ────────────────────────────────
+-- "Collection booked" is recorded, never inferred from Amphora assigning a
+-- carrier. Every `milestone:collection` booking claim (a non-CORREOS parcel)
+-- requires it (lib/parcels/collectionFact.ts). Written for a change-owned
+-- parcel by confirmMethodChange (the ticket reply, by observation); the
+-- normal AMPHORA lane's writer is pending (cm-plan N1). All three together,
+-- or none.
+ALTER TABLE "parcel_registrations" ADD COLUMN IF NOT EXISTS "collection_confirmed_at" timestamp with time zone;
+ALTER TABLE "parcel_registrations" ADD COLUMN IF NOT EXISTS "collection_confirmed_by" text;
+ALTER TABLE "parcel_registrations" ADD COLUMN IF NOT EXISTS "collection_evidence" jsonb;
+ALTER TABLE "parcel_registrations" DROP CONSTRAINT IF EXISTS "parcel_registrations_collection_check";
+ALTER TABLE "parcel_registrations" ADD CONSTRAINT "parcel_registrations_collection_check"
+  CHECK (("collection_confirmed_at" IS NULL AND "collection_confirmed_by" IS NULL AND "collection_evidence" IS NULL)
+      OR ("collection_confirmed_at" IS NOT NULL
+          AND "collection_confirmed_by" IS NOT NULL AND btrim("collection_confirmed_by") <> ''
+          AND "collection_evidence" IS NOT NULL AND jsonb_typeof("collection_evidence") = 'object'));

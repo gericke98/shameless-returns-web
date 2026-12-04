@@ -15,6 +15,7 @@ import { sql } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import { effectNotSuperseded } from "@/lib/lifecycle/effectStates";
 import { milestoneKey } from "@/lib/registrationFacts";
+import { collectionClaimable } from "./collectionFact";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import type { TrackingKey } from "@/lib/trackingUpdate";
 import { tracksWithCorreos } from "@/lib/trackingStatus";
@@ -63,6 +64,8 @@ export type CorreosRecord =
   | { kind: "inserted"; effectId: string; commandKey: string }
   | { kind: "exists"; commandKey: string }
   | { kind: "not-live" }
+  /** K3: a non-CORREOS parcel's collection email claims a booking; it is not recorded, so nothing is planned. */
+  | { kind: "booking-not-recorded" }
   | { kind: typeof MEMBERSHIP_CHANGED };
 
 /**
@@ -82,7 +85,7 @@ export async function recordCorreosMilestone(job: VerifiedOrderId, parcel: Corre
         ...registrationLocks(parcel.registrationId, members),
         sql`
           WITH live AS (
-            SELECT r.id, r.order_id, ${commandKey} AS command_key
+            SELECT r.id, r.order_id, ${commandKey} AS command_key, ${collectionClaimable(sql`r`)} AS claimable
               FROM parcel_registrations r
              WHERE r.id = ${parcel.registrationId} AND r.order_id = ${parcel.orderId}
                AND r.state = 'live' AND r.locator = ${parcel.locator}
@@ -90,16 +93,19 @@ export async function recordCorreosMilestone(job: VerifiedOrderId, parcel: Corre
           ins AS (
             INSERT INTO shipment_effects (registration_id, order_id, kind, command_key)
             SELECT id, order_id, 'notify', command_key FROM live
+             -- K3: the collection email of a non-CORREOS parcel claims a booking (lib/parcels/collectionFact.ts).
+             WHERE live.command_key <> ${milestoneKey("collection")} OR live.claimable
             ON CONFLICT (registration_id, command_key) WHERE registration_id IS NOT NULL DO NOTHING
             RETURNING id, command_key
           )
           SELECT (SELECT count(*) FROM live)::int AS live, (SELECT command_key FROM live) AS command_key,
-                 (SELECT id FROM ins) AS inserted`,
+                 (SELECT claimable FROM live) AS claimable, (SELECT id FROM ins) AS inserted`,
       ])
   );
   if (!result.ok) return { kind: MEMBERSHIP_CHANGED };
   const [row] = result.value[result.value.length - 1] ?? [];
   if (!row || Number(row.live) === 0) return { kind: "not-live" };
   if (row.inserted) return { kind: "inserted", effectId: String(row.inserted), commandKey: String(row.command_key) };
+  if (String(row.command_key) === milestoneKey("collection") && row.claimable !== true) return { kind: "booking-not-recorded" };
   return { kind: "exists", commandKey: String(row.command_key) };
 }

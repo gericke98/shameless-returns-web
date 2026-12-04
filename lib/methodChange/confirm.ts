@@ -211,7 +211,20 @@ export async function confirmMethodChange(
           FROM ins
          WHERE mc.id = ${input.changeId}::uuid AND ins.state = 'confirmed' AND ${changeTicketSent(sql`mc`)}
            AND ${changeTargetCurrent(sql`mc`)}
-        RETURNING mc.id, mc.shipment_id
+        RETURNING mc.id, mc.shipment_id, mc.registration_id
+      ),
+      -- K3: the booking is a PARCEL fact, recorded here (the only writer for a
+      -- change-owned parcel) with what proves it; written once.
+      fact AS (
+        UPDATE parcel_registrations r
+           SET collection_confirmed_at = now(), collection_confirmed_by = ${input.request.by},
+               collection_evidence = jsonb_build_object(
+                 'source', 'method-change', 'methodChange', up.id, 'confirmation', ${input.confirmationId}::text,
+                 'observation', (SELECT id FROM obs), 'ticketId', ${input.request.ticketId}::text,
+                 'ticketMessageId', ${input.request.ticketMessageId}::text, 'date', ${input.request.date}::text)
+          FROM up
+         WHERE r.id = up.registration_id AND r.collection_confirmed_at IS NULL
+        RETURNING r.id
       ),
       booked AS (
         INSERT INTO shipment_effects (shipment_id, kind, command_key, method_change_id)

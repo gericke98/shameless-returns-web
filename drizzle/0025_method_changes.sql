@@ -75,9 +75,16 @@ CREATE TABLE IF NOT EXISTS "method_changes" (
   -- retry under the idempotency key `method-change:<id>`; `checkout_requested_at`
   -- is that first use of the key (Stripe keeps a key's result 24 h);
   -- `checkout_ambiguous_at` the first attempt that may have created a session.
+  -- cm-plan Q3: `checkout_attempt` + `checkout_attempted_at` = the attempt in
+  -- flight, recorded in its own committed statement BEFORE Stripe is called
+  -- and cleared only by that attempt's recorded outcome. An attempt still
+  -- recorded when the next one starts had no outcome: it may have created a
+  -- session, and is folded into `checkout_ambiguous_at`.
   "checkout_intent" jsonb,
   "checkout_requested_at" timestamp with time zone,
   "checkout_ambiguous_at" timestamp with time zone,
+  "checkout_attempt" uuid,
+  "checkout_attempted_at" timestamp with time zone,
   "checkout_last_error" text,
   -- Why a change failed (closed, lib/methodChange/states.ts CHANGE_FAILURES).
   "failure" text,
@@ -117,6 +124,10 @@ CREATE TABLE IF NOT EXISTS "method_changes" (
     CHECK (("checkout_intent" IS NULL) = ("checkout_requested_at" IS NULL)
            AND ("checkout_intent" IS NULL OR "settlement" = 'pay-link')
            AND ("checkout_ambiguous_at" IS NULL OR "checkout_requested_at" IS NOT NULL)),
+  -- cm-plan Q3: an attempt is its id and its time together, only for a persisted intent.
+  CONSTRAINT "method_changes_checkout_attempt_check"
+    CHECK (("checkout_attempt" IS NULL) = ("checkout_attempted_at" IS NULL)
+           AND ("checkout_attempt" IS NULL OR "checkout_intent" IS NOT NULL)),
   -- K7: `unknown` = a pay link whose creation may have happened, past the key's
   -- 24 h: no session known, no payment; an operator resolves it.
   CONSTRAINT "method_changes_unknown_check"

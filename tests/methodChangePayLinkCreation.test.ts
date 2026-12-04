@@ -28,6 +28,8 @@ const stripe = vi.hoisted(() => ({
   /** Executed and saved, but the answer is lost (a connection error). */
   loseAnswer: 0,
   clientThrows: null as Error | null,
+  /** Runs once when a create arrives, before Stripe answers it (another run racing this one). */
+  during: null as null | (() => Promise<void>),
 }));
 vi.mock("@/lib/stripe", async () => {
   const S = (await import("stripe")).default;
@@ -41,6 +43,9 @@ vi.mock("@/lib/stripe", async () => {
           sessions: {
             create: async (params: any, options?: { idempotencyKey?: string }) => {
               stripe.calls.push({ params, key: options?.idempotencyKey });
+              const during = stripe.during;
+              stripe.during = null;
+              if (during) await during();
               const err = stripe.before.shift();
               if (err) throw err;
               const key = options?.idempotencyKey ?? "";
@@ -72,10 +77,22 @@ vi.mock("@/lib/stripe", async () => {
   };
 });
 const env = settlementDatabase();
+// Q2/Q3: a process that dies right after Stripe created the session — the
+// attaching write never lands (nothing recorded, no error classified).
+const dies = vi.hoisted(() => ({ onAttach: false }));
 vi.mock("@/db/drizzle", async () =>
   (await import("./support/drizzleMock")).drizzleModule({
     get default() {
-      return env.db;
+      if (!dies.onAttach) return env.db;
+      return new Proxy(env.db, {
+        get: (db: any, key) =>
+          key === "execute"
+            ? async (statement: any) => {
+                if (db.dialect.sqlToQuery(statement).sql.includes("SET stripe_session_id")) throw new Error("process terminated");
+                return db.execute(statement);
+              }
+            : Reflect.get(db, key),
+      });
     },
     transact: (s: any[]) => env.transact(s),
     readQuery: (s: any) => env.readQuery(s),
@@ -99,6 +116,8 @@ beforeEach(async () => {
   stripe.before.length = 0;
   stripe.loseAnswer = 0;
   stripe.clientThrows = null;
+  dies.onAttach = false;
+  stripe.during = null;
 });
 
 /** A 500 pay link requested on `submissionId`; `attach` false = the follow-up never ran (a crash, an outage). */
@@ -130,6 +149,7 @@ const resolve = async (verdict: any, write = true) =>
 const ageCreation = (hours: number) =>
   q(`UPDATE method_changes SET checkout_requested_at = checkout_requested_at - make_interval(hours => $1),
             checkout_ambiguous_at = checkout_ambiguous_at - make_interval(hours => $1),
+            checkout_attempted_at = checkout_attempted_at - make_interval(hours => $1),
             checkout_intent = jsonb_set(checkout_intent, '{expires_at}', to_jsonb((checkout_intent->>'expires_at')::bigint - $1 * 3600))`, [hours]);
 
 describe("K7: the pay link's creation", () => {
@@ -188,7 +208,9 @@ describe("K7: the pay link's creation", () => {
     expect(await alerts()).toEqual([`method-change-unknown:${CHANGE}`]);
     expect(stripe.sessions.size).toBe(1); // the first attempt's session, never a second
     await reconcile();
-    expect(stripe.calls).toHaveLength(2); // unknown is not retried
+    // cm-plan Q3: past the key with an ambiguous attempt, Stripe is not called at all (it could only refuse the stale
+    // intent, or make a second session); unknown is not retried either.
+    expect(stripe.calls).toHaveLength(1);
     expect(await requestPayLink(submissionId, NEXT)).toMatchObject({ kind: "answered", change: { state: "refused", refusal: "change-in-progress" } });
 
     expect(await resolve({ kind: "not-created" }, false)).toMatch(/^dry run/);
@@ -249,6 +271,103 @@ describe("K7: the pay link's creation", () => {
     await expect(q(`UPDATE method_changes SET state = 'awaiting_payment', refusal = NULL, shipment_id = (SELECT shipment_id FROM method_changes WHERE id = $2),
                       registration_id = (SELECT registration_id FROM method_changes WHERE id = $2), amphora_return_id = 'x', amphora_order_id = 'x',
                       agreement_version = 0, settlement = 'pay-link', amount_cents = 500, new_agreement = '{}'::jsonb WHERE id = $1`, [NEXT, CHANGE])).rejects.toThrow(/method_changes_one_live/);
+  });
+});
+
+describe("Q3: a creation attempt is recorded BEFORE Stripe is called", () => {
+  it("Codex's reproduction: Stripe created the session, the process died before attaching it; 25 h later (key pruned) → unknown + alert, never failed, Stripe not called again", async () => {
+    const { submissionId } = await changeableableSelfPaid();
+    await requestPayLink(submissionId, CHANGE, false);
+    dies.onAttach = true;
+    await reconcile().catch(() => undefined);
+    dies.onAttach = false;
+    expect(stripe.sessions.size).toBe(1); // created at Stripe
+    const open = await change();
+    expect(open).toMatchObject({ state: "awaiting_payment", stripe_session_id: null, checkout_ambiguous_at: null });
+    expect(open.checkout_attempt).not.toBeNull(); // the attempt, recorded before the call, has no outcome
+    expect(open.checkout_attempted_at).not.toBeNull();
+
+    await ageCreation(25);
+    stripe.keys.clear(); // Stripe pruned the key: a retry would be judged on the stale intent
+    await reconcile();
+    const c = await change();
+    expect(c).toMatchObject({ state: "unknown", failure: null, stripe_session_id: null, checkout_attempt: null });
+    expect(c.checkout_ambiguous_at).not.toBeNull();
+    expect(await alerts()).toEqual([`method-change-unknown:${CHANGE}`]);
+    expect(stripe.calls).toHaveLength(1); // never sent again
+    // The slot is kept; the operator finds the session and attaches it.
+    expect(await requestPayLink(submissionId, NEXT)).toMatchObject({ kind: "answered", change: { state: "refused", refusal: "change-in-progress" } });
+    expect(await resolve({ kind: "session", sessionId: "cs_1" })).toMatch(/^recorded/);
+    expect(await change()).toMatchObject({ state: "awaiting_payment", stripe_session_id: "cs_1" });
+  });
+
+  it("an unrecorded attempt inside the key's 24 h is retried: Stripe replays the session it made — attached, one session", async () => {
+    const { submissionId } = await changeableableSelfPaid();
+    await requestPayLink(submissionId, CHANGE, false);
+    dies.onAttach = true;
+    await reconcile().catch(() => undefined);
+    dies.onAttach = false;
+    expect(await reconcile()).toMatchObject({ attached: [CHANGE] });
+    expect(await change()).toMatchObject({ state: "awaiting_payment", stripe_session_id: "cs_1", checkout_attempt: null });
+    expect(stripe.sessions.size).toBe(1);
+    expect(await alerts()).toEqual([]);
+  });
+
+  it("an earlier unrecorded attempt is folded in: inside the key's 24 h the new attempt's 400 is still definitive → failed", async () => {
+    const { submissionId } = await changeableableSelfPaid();
+    await requestPayLink(submissionId, CHANGE, false);
+    const { attachPayLink } = await import("@/lib/methodChange/payment");
+    // A run died after recording its attempt (before Stripe answered): nothing else was written.
+    await q(
+      `UPDATE method_changes SET checkout_intent = '{"persisted":"before the call"}'::jsonb, checkout_requested_at = now(),
+              checkout_attempt = gen_random_uuid(), checkout_attempted_at = now() WHERE id = $1`,
+      [CHANGE]
+    );
+    stripe.before.push(new Stripe.errors.StripeInvalidRequestError({ message: "bad", statusCode: 400, type: "invalid_request_error" }));
+    await attachPayLink(vid(ORDER) as any, await change());
+    const c = await change();
+    expect(c.checkout_ambiguous_at).not.toBeNull(); // the unrecorded attempt may have created a session
+    expect(c).toMatchObject({ state: "failed", failure: "pay-link-not-created", checkout_attempt: null });
+  });
+
+  it("a late outcome of a superseded attempt writes nothing: only the attempt it belongs to is decided by it", async () => {
+    const { submissionId } = await changeableableSelfPaid();
+    await requestPayLink(submissionId, CHANGE, false);
+    const { attachPayLink } = await import("@/lib/methodChange/payment");
+    // While attempt A's call is in flight, attempt B starts and ends not-sent (nothing happened).
+    stripe.during = async () => {
+      stripe.before.unshift(new Stripe.errors.StripeRateLimitError({ message: "slow down", statusCode: 429, type: "invalid_request_error" }));
+      await attachPayLink(vid(ORDER) as any, await change());
+      // A's own answer: a definitive 400.
+      stripe.before.unshift(new Stripe.errors.StripeInvalidRequestError({ message: "bad", statusCode: 400, type: "invalid_request_error" }));
+    };
+    await attachPayLink(vid(ORDER) as any, await change());
+    const c = await change();
+    // A was superseded by B (folded in as may-have-created); A's 400 does not fail the change.
+    expect(c).toMatchObject({ state: "awaiting_payment", failure: null, stripe_session_id: null });
+    expect(c.checkout_last_error).toMatch(/^not-sent/);
+    expect(await alerts()).toEqual([]);
+  });
+
+  it("drizzle/0025: an attempt is an id and a time together, only with a persisted intent", async () => {
+    const { submissionId } = await changeableableSelfPaid();
+    await requestPayLink(submissionId, CHANGE, false);
+    const violated = async (sql: string) => {
+      try {
+        await q(sql);
+        return null;
+      } catch (e: any) {
+        return /violates check constraint "([^"]+)"/.exec(e.message)?.[1] ?? e.message;
+      }
+    };
+    expect(await violated(`UPDATE method_changes SET checkout_attempt = gen_random_uuid()`)).toBe("method_changes_checkout_attempt_check");
+    expect(await violated(`UPDATE method_changes SET checkout_attempted_at = now()`)).toBe("method_changes_checkout_attempt_check");
+    expect(await violated(`UPDATE method_changes SET checkout_attempt = gen_random_uuid(), checkout_attempted_at = now()`)).toBe(
+      "method_changes_checkout_attempt_check"
+    );
+    expect(
+      await violated(`UPDATE method_changes SET checkout_intent = '{}'::jsonb, checkout_requested_at = now(), checkout_attempt = gen_random_uuid(), checkout_attempted_at = now()`)
+    ).toBeNull();
   });
 });
 

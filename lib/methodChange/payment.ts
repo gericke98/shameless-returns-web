@@ -107,12 +107,27 @@ export async function attachPayLink(job: VerifiedOrderId, change: any): Promise<
   if (change.stripe_session_id) return { attached: true, url: change.pay_url ?? null };
   const intent = await creationIntent(job, change);
   if (!intent) return { attached: false, url: null };
+  // cm-plan Q3: the attempt is recorded BEFORE Stripe is called, in its own
+  // committed statement. One still recorded from an earlier run had no
+  // outcome (the process died after Stripe may have executed it): it is
+  // folded into checkout_ambiguous_at — absence of a caught error never
+  // proves that nothing was created.
+  const attempt = await beginAttempt(job, String(change.id));
+  if (!attempt) return { attached: false, url: null };
+  if (attempt.pastKey && attempt.ambiguous) {
+    // An earlier attempt may have created a session and Stripe no longer
+    // keeps the key: a retry could only be refused on the stale intent, or
+    // create a second session. Not sent; an operator resolves it.
+    const outcome: StripeErrorClass = { kind: "ambiguous", reason: "an earlier creation attempt has no recorded outcome, and the idempotency key is past 24 h" };
+    await recordCreationFailure(job, change, outcome, attempt.id);
+    return { attached: false, url: null, outcome: outcome.kind };
+  }
   let client: Stripe;
   try {
     client = stripeClient();
   } catch (error) {
     // No request was built, let alone sent; missing keys do not heal by themselves.
-    await recordCreationFailure(job, change, { kind: "blocked", reason: describeError(error) });
+    await recordCreationFailure(job, change, { kind: "blocked", reason: describeError(error) }, attempt.id);
     return { attached: false, url: null, outcome: "blocked" };
   }
   let session: Stripe.Checkout.Session;
@@ -120,10 +135,35 @@ export async function attachPayLink(job: VerifiedOrderId, change: any): Promise<
     session = await client.checkout.sessions.create(intent, { idempotencyKey: payLinkIdempotencyKey(String(change.id)) });
   } catch (error) {
     const outcome = classifyStripeError(error);
-    await recordCreationFailure(job, change, outcome);
+    await recordCreationFailure(job, change, outcome, attempt.id);
     return { attached: false, url: null, outcome: outcome.kind };
   }
   return attachSession(job, String(change.id), session);
+}
+
+/**
+ * cm-plan Q3: record this creation attempt (its own id and time) before the
+ * call — one committed statement on a change awaiting payment with no
+ * session and a persisted intent. An attempt still recorded is one whose
+ * outcome was never written: from here on it is "may have created a
+ * session" (checkout_ambiguous_at, from its own time). Answers whether any
+ * earlier attempt may have created one and whether the key's 24 h are over.
+ */
+async function beginAttempt(job: VerifiedOrderId, changeId: string): Promise<{ id: string; ambiguous: boolean; pastKey: boolean } | null> {
+  const id = randomUUID();
+  const [row] = rowsOf(
+    await writeDb(job).execute(sql`
+      UPDATE method_changes mc
+         SET checkout_ambiguous_at = CASE WHEN mc.checkout_attempt IS NOT NULL
+                                          THEN COALESCE(mc.checkout_ambiguous_at, mc.checkout_attempted_at)
+                                          ELSE mc.checkout_ambiguous_at END,
+             checkout_attempt = ${id}::uuid, checkout_attempted_at = clock_timestamp(), updated_at = now()
+       WHERE mc.id = ${changeId}::uuid AND ${changeAwaitingPayment(sql`mc`)} AND mc.stripe_session_id IS NULL
+         AND mc.checkout_intent IS NOT NULL
+      RETURNING mc.checkout_ambiguous_at IS NOT NULL AS ambiguous,
+                now() >= mc.checkout_requested_at + interval '24 hours' AS past_key`)
+  );
+  return row ? { id, ambiguous: row.ambiguous === true, pastKey: row.past_key === true } : null;
 }
 
 /** The session, attached by compare-and-set to a change awaiting payment with none; its email started. */
@@ -133,7 +173,7 @@ async function attachSession(job: VerifiedOrderId, changeId: string, session: St
     await writeDb(job).execute(sql`
       UPDATE method_changes mc
          SET stripe_session_id = ${session.id}, pay_url = ${session.url ?? null}, session_expires_at = ${expiresAt}::timestamptz,
-             checkout_last_error = NULL, updated_at = now()
+             checkout_last_error = NULL, checkout_attempt = NULL, checkout_attempted_at = NULL, updated_at = now()
        WHERE mc.id = ${changeId}::uuid AND ${changeAwaitingPayment(sql`mc`)} AND mc.stripe_session_id IS NULL
       RETURNING mc.id`)
   );
@@ -149,14 +189,19 @@ async function attachSession(job: VerifiedOrderId, changeId: string, session: St
  *   blocked    nothing happened and it will not heal: one alert, retried.
  *   ambiguous  a session may exist: within the key's 24 h the same intent
  *              is retried (Stripe replays it); past them → `unknown` + alert
- *              (an operator resolves it: resolve-method-change).
+ *              (an operator resolves it: resolve-method-change). cm-plan Q3:
+ *              an attempt recorded with no outcome (the run died) is ambiguous
+ *              too (beginAttempt folds it in), and past the key's 24 h such a
+ *              change goes `unknown` without calling Stripe again.
  *   rejected   Stripe's definitive "no" to this request. Definitive for the
  *              change when no earlier attempt may have created a session, or
  *              while the key still holds the earlier result → `failed`
  *              (`pay-link-not-created`), the slot released, its email
  *              superseded, one alert. Otherwise → `unknown` + alert.
+ * Each outcome is THIS attempt's (`attemptId`, recorded before the call) and
+ * closes it; a superseded attempt's late outcome matches nothing.
  */
-async function recordCreationFailure(job: VerifiedOrderId, change: any, outcome: StripeErrorClass) {
+async function recordCreationFailure(job: VerifiedOrderId, change: any, outcome: StripeErrorClass, attemptId: string) {
   const changeId = String(change.id);
   const lines = (title: string, tail: string[]) => [
     title,
@@ -200,6 +245,8 @@ async function recordCreationFailure(job: VerifiedOrderId, change: any, outcome:
       WITH mc AS (
         SELECT * FROM method_changes x
          WHERE x.id = ${changeId}::uuid AND ${changeAwaitingPayment(sql`x`)} AND x.stripe_session_id IS NULL AND x.checkout_intent IS NOT NULL
+           -- cm-plan Q3: the outcome of THIS attempt only; a later attempt's own outcome decides that one.
+           AND x.checkout_attempt = ${attemptId}::uuid
       ),
       d AS (
         SELECT CASE
@@ -213,10 +260,12 @@ async function recordCreationFailure(job: VerifiedOrderId, change: any, outcome:
         UPDATE method_changes x
            SET state = d.next,
                failure = CASE WHEN d.next = 'failed' THEN 'pay-link-not-created' END,
-               checkout_ambiguous_at = CASE WHEN ${kind} = 'ambiguous' THEN COALESCE(x.checkout_ambiguous_at, now()) ELSE x.checkout_ambiguous_at END,
+               checkout_ambiguous_at = CASE WHEN ${kind} = 'ambiguous' THEN COALESCE(x.checkout_ambiguous_at, x.checkout_attempted_at) ELSE x.checkout_ambiguous_at END,
+               checkout_attempt = NULL, checkout_attempted_at = NULL,
                checkout_last_error = ${`${kind}: ${outcome.reason}`}, updated_at = now()
           FROM d
          WHERE x.id = ${changeId}::uuid AND ${changeAwaitingPayment(sql`x`)} AND x.stripe_session_id IS NULL
+           AND x.checkout_attempt = ${attemptId}::uuid
         RETURNING x.state
       ),
       sup AS (

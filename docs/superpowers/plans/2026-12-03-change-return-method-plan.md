@@ -458,3 +458,22 @@ collection-requested; D-2 census reads Amphora for pre-N1 order ids; D-4 already
 **D-3 decided:** a pre-cutover notice that is refused/rejected/superseded on a collectible parcel gets census
 disposition `notify-by-hand` (explicit, listed for ops); its key is never reused. Low volume; recorded, not patched.
 Next: ONE Codex code review of 283822e..e22ccaf (K1–K8 + N1) → then gateway hand-off.
+
+## Codex code review 2 (283822e..e22ccaf): NOT SHIP, 2 P1 + 2 P2 — fix decisions (coordinator, binding)
+- **Q1 [P1] cancel outcome.** One Amphora cancel classifier, same semantics as the engine's: only evidence that the
+  cancel did NOT happen (a definitive 4xx refusal, or a read-back showing the return not cancelled) → rejected/void;
+  5xx, network, timeout, unknown shape after send → `unknown` (holds + conditional refunds kept, alert, resolve-effect).
+- **Q2 [P1] reissue vs cancellation.** Reissue uses the SAME shared held predicate as the cancel claims
+  (lib/cancellation/held.ts), so an open cancellation command refuses reissue under the common locks. The cancel
+  command freezes its `registration_id` + members at claim; finishing acts ONLY on that frozen registration — never
+  the shipments' current registration.
+- **Q3 [P2] Checkout attempt.** Persist `checkout_attempted_at` (attempt marker) BEFORE the Stripe call in its own
+  committed statement. A recorded attempt with no recorded outcome past the key window → `unknown` + alert (operator
+  resolves via resolve-method-change), never `failed`. `failed / pay-link-not-created` only from a classified
+  definitive rejection of THAT attempt.
+- **Q4 [P2] cutover observation.** Census carries the Amphora read-back (status + order id) in the file; apply writes
+  it through the shared registration-fact writer under the parcel locks BEFORE planning, and `collectible` reads the
+  resulting facts. A RECEIVED/TRAVELLING read-back plans nothing.
+- **Deploy premise (Codex):** 0025–0027 were edited in place → cutover checklist step: verify with information_schema
+  that `method_changes`, `collection_requests` and `registration_commands.payments` do NOT exist on ShamelessReturns
+  (and no preview branch applied them) before applying 0025 → 0026 → 0027.

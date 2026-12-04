@@ -11,6 +11,7 @@ import { sql } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { cancelAmphoraReturn } from "@/lib/server/amphora";
+import { classifyAmphoraError } from "@/lib/lifecycle/providers/amphoraCreate";
 import { describeError } from "@/lib/describeError";
 import { finishCancellation, submissionOf } from "@/lib/server/submissionScope";
 import { dispatchPaymentRefunds, stripeRefundSender, type RefundReport, type RefundSender } from "@/lib/payments/refundLedger";
@@ -19,19 +20,34 @@ import { recordCancelConfirmed, recordCancelEnded, recordCancelUnknown, type Can
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
-/** Amphora's answer to a cancel, classified: a 2xx is the cancel; an HTTP refusal moved nothing; no answer may have landed. */
+/**
+ * Amphora's answer to a cancel, classified: a 2xx is the cancel; `rejected`
+ * only on evidence that nothing was cancelled; `unknown` when it may have been.
+ */
 export type AmphoraCancelOutcome = { kind: "confirmed"; detail?: string } | { kind: "rejected"; detail: string } | { kind: "unknown"; detail: string };
 
-/** THE classification of `cancelAmphoraReturn` (both paths; lib/parcels/providers.ts uses it too). */
+/**
+ * THE classification of `cancelAmphoraReturn` (both paths; lib/parcels/
+ * providers.ts uses it too). cm-plan Q1: the engine's own semantics
+ * (classifyAmphoraError, every other Amphora effect's), mapped onto the
+ * command's outcomes:
+ *   engine `rejected` (a definitive 4xx)               → rejected
+ *   engine `not-sent` (429, never left, unconfigured)  → rejected: nothing happened
+ *   engine `ambiguous` (5xx, timeout, reset, unreadable answer after the send)
+ *                                                      → unknown: holds and
+ *     conditional refunds stay until a human resolves it (resolve-cancel).
+ */
 export async function amphoraCancelClassified(returnId: string): Promise<AmphoraCancelOutcome> {
   try {
     await cancelAmphoraReturn(returnId);
     return { kind: "confirmed" };
-  } catch (error: any) {
-    const status = error?.response?.status;
-    return typeof status === "number"
-      ? { kind: "rejected", detail: `HTTP ${status}: ${describeError(error)}` }
-      : { kind: "unknown", detail: describeError(error) };
+  } catch (error) {
+    const outcome = classifyAmphoraError(error);
+    if (outcome.kind === "rejected") return { kind: "rejected", detail: outcome.reason };
+    if (outcome.kind === "not-sent") return { kind: "rejected", detail: `not sent: ${outcome.reason}` };
+    if (outcome.kind === "ambiguous") return { kind: "unknown", detail: outcome.reason };
+    // classifyAmphoraError never answers `confirmed` for a throw.
+    return { kind: "unknown", detail: describeError(error) };
   }
 }
 

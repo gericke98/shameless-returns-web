@@ -293,3 +293,37 @@ A change whose new agreement waives more than the old (`new.waivedCents > old.wa
 `amountCents` = the increase. Preview, POST `expected` and GET report it; the doc regenerates from the list.
 Tests: rise of 30 cents on a paid exchange → waived, no pay link, admission pays the new pay_cents; owed 480 / leg
 500 → waived 20; ≥ minimum → pay-link; revert proofs.
+
+## Codex code review (283822e): NOT SHIP, 4 P1 + 4 P2 — fix decisions (coordinator, binding)
+- **K1 Cancellation owns its refunds [P1].** Both cancel paths run on ONE durable command: the customer cancel also
+  creates a `registration_commands` row (kind `customer-cancel`) at claim, with the frozen payment set in the claim
+  statement. Refund obligations are inserted at claim in a new ledger state `conditional` (never dispatchable); the
+  statement that records the Amphora cancel `confirmed` flips them to `undispatched`; a `rejected` cancel marks
+  them `void` (kept, audited). `settlement-recovery` resumes unfinished commands (dispatched past
+  fence → unknown + alert; confirmed but not finished → finish + activate). B1 divergence 5 is REVOKED.
+- **K2 One refund-object classifier [P1].** Created and recovered refund objects go through the same
+  `classifyRefund(status)`: succeeded/pending → confirmed (pending recorded as such), failed/canceled → rejected with
+  the rejected-refund alert, even when the identity key matches.
+- **K3 Booking is an explicit parcel fact [P1].** `parcel_registrations.collection_confirmed_at`,
+  `collection_confirmed_by`, `collection_evidence`. Every `milestone:collection` producer (refresh, parcelNotify) reads
+  it, never carrier assignment. Writers: (a) a change-owned registration — ONLY `confirmMethodChange`; (b) a normal
+  AMPHORA-lane registration — refresh on carrier assignment with evidence `amphora:carrier-assigned` (TODAY's
+  behaviour, preserved, named explicitly). **Open for Santi:** should normal-lane collections also wait for ticket
+  confirmation before "collection scheduled" (Eleanor #310741 says carrier assignment ≠ collection)?
+- **K4 Booking belongs to the live target [P1].** `confirmMethodChange` and the booked-notice claim re-check under
+  the shared locks that the change's frozen `registration_id` is still the shipment's registration and live; reissue
+  and both cancels, in their own statements, move a non-terminal change to `failed` (`target-replaced` /
+  `cancelled`), supersede its unsent notices and alert. `/success` reads only a change whose target is current.
+- **K5 Confirmation evidence [P2].** Confirm snapshots the ticket's Amphora-side messages into an immutable
+  `method_change_observations` row (our id, full bodies, read time). The operator/agent attests collection + date
+  naming the observation id and the message `date`; if more than one Amphora-side message in that observation has
+  that `date`, confirm REFUSES `message-ambiguous` (never picks). The stored evidence is the matched message body.
+- **K6 SELF-only notices are a typed set [P2].** `SELF_ONLY_NOTICES` = instructions, reminder, tracking-rejected,
+  tracking-in-use-to-customer (every SELF-purpose notify); one definition used by in-flight refusal, atomic
+  supersession and the claim guard (lane must be SELF).
+- **K7 Pay-link creation outcome [P2].** The session expiry is computed at creation time (now + 24 h), never from
+  `created_at`. Creation outcome classified: definitive not-sent → change `failed` (`pay-link-not-created`), slot
+  released, alert; uncertain → reconcile by idempotency key `method-change:<id>` within Stripe's 24 h key window, then
+  `unknown` + alert for operator resolution (`resolve-method-change`).
+- **K8 Public request echo [P2].** GET echoes only closed fields (submissionId, method, pickupDate, expected);
+  `reason` is stored privately and never returned. Privacy test seeds customer data inside `reason`.

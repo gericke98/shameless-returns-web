@@ -444,3 +444,17 @@ confirmMethodChange.
 **Branch state at 19c581f: normal AMPHORA lane sends NO "collection scheduled" email** (no writer yet) — intended
 interim, closed by N1 (REV 2 + REV 3). NOT shippable until N1 is built. Also open until N1 R3-b: a change-owned
 parcel can get both the booked email and milestone:collection.
+
+## N1 build record (aceb9c4 A+B, c477c08 div-6 fix, d706a81 C, e22ccaf D) — 239 files / 2537 green ×2, tsc 0, eslint 0, build 0
+Accepted: A+B 1–5,7,8; div 6 fixed (ask hold inside insertAdmission's CAS, pg16 race test). C-1 booking lives only on
+the request, change gains `completion`; C-2 gateway: `POST /api/returns/collection-requests/{id}/confirm`,
+`messageStamp`, `requestId`, 404 `collection-request-not-found`, old `/commands/{id}/confirm` removed → shameless-gateway
+must move (tell it after the code review); C-3 GET command adds collectionRequestId + completion; C-4 CLI
+scripts/collection.ts; C-5 unowned non-CORREOS notice = definitive no + alert; C-6 nullable consequence alert;
+C-7 normal AMPHORA lane now sends the PENDING-SANTI booked copy (approved "programada" copy retired) — copy approval
+is a cutover gate; C-8 membership change during confirm → 503, nothing stored; D-1 `/success` view
+collection-requested; D-2 census reads Amphora for pre-N1 order ids; D-4 already-notified parcels still get the ask
+(confirmation emails nothing); D-5 approval = reviewed file + --approved-by actor; D-6 census status range.
+**D-3 decided:** a pre-cutover notice that is refused/rejected/superseded on a collectible parcel gets census
+disposition `notify-by-hand` (explicit, listed for ops); its key is never reused. Low volume; recorded, not patched.
+Next: ONE Codex code review of 283822e..e22ccaf (K1–K8 + N1) → then gateway hand-off.

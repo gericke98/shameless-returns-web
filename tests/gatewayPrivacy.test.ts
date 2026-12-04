@@ -184,6 +184,23 @@ describe("no customer data in any gateway answer", () => {
       "preview unavailable 503",
     ]);
     expect(answers.find((a) => a.route === "change pay link")!.body).toHaveProperty("payUrl");
+    // The booking fields are populated (so the search below covers their values):
+    // the command's askTicketId, and the order's collection on its return.
+    expect(answers.find((a) => a.route === "command" && (a.body as any).commandId === KEY(2))!.body).toMatchObject({
+      collectionRequestId: requestId,
+      askTicketId: TICKET,
+      confirmedDate: weekdayIn(7),
+    });
+    const after = answers.filter((a) => a.route === "list after").map((a) => a.body as any[]);
+    expect(after[0]).toEqual([
+      expect.objectContaining({
+        submissionId: free.submissionId,
+        collection: { requestId, state: "confirmed", askTicketId: TICKET, amphoraOrderId: AMPHORA_ORDER("500"), confirmedDate: weekdayIn(7), owner: "method_change" },
+      }),
+    ]);
+    expect(after[1]).toEqual([expect.objectContaining({ submissionId: paid.submissionId, collection: null })]);
+    // A collection's keys are exactly these, built one by one (nothing else rides along).
+    expect(Object.keys(after[0][0].collection).sort()).toEqual(["amphoraOrderId", "askTicketId", "confirmedDate", "owner", "requestId", "state"]);
 
     const leaks: string[] = [];
     for (const a of answers) {

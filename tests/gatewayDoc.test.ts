@@ -22,6 +22,8 @@ const DOC = join(ROOT, "docs/api/returns-gateway.md");
 const ENUMS = [
   { block: "refusal", file: "lib/methodChange/refusals.ts", type: "MethodChangeRefusal", list: "METHOD_CHANGE_REFUSALS" },
   { block: "confirm-refusal", file: "lib/collection/refusals.ts", type: "CollectionConfirmRefusal", list: "COLLECTION_CONFIRM_REFUSALS" },
+  { block: "collection-state", file: "lib/collection/states.ts", type: "CollectionRequestState", list: "COLLECTION_REQUEST_STATES" },
+  { block: "collection-owner", file: "lib/collection/states.ts", type: "CollectionRequestOwner", list: "COLLECTION_REQUEST_OWNERS" },
   { block: "error", file: "lib/server/gateway.ts", type: "GatewayError", list: "GATEWAY_ERRORS" },
   { block: "settlement", file: "lib/methodChange/terms.ts", type: "ChangeSettlement", list: "CHANGE_SETTLEMENTS" },
   { block: "command-state", file: "lib/methodChange/states.ts", type: "MethodChangeState", list: "METHOD_CHANGE_STATES" },

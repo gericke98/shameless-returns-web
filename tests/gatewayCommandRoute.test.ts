@@ -91,6 +91,8 @@ describe("GET /api/returns/commands/{id}", () => {
         payExpiresAt: null,
         // cm-plan N1: the change's collection request — the id the confirm route takes.
         collectionRequestId: (await q(`SELECT id FROM collection_requests WHERE method_change_id = $1`, [KEY]))[0].id,
+        // The ticket the request's ask wrote on: none until the ask is confirmed.
+        askTicketId: null,
         confirmedDate: null,
         completion: null,
         // cm-plan N1: the booked notice is the parcel's one milestone:collection, planned with the request (waiting for `confirm`).
@@ -98,6 +100,18 @@ describe("GET /api/returns/commands/{id}", () => {
         effectUnknown: false,
       },
     });
+  });
+
+  it("askTicketId: the ticket the collection request's ask wrote on (collection_requests.ticket_id), never the change's own column", async () => {
+    const { submissionId } = await changeableSelf(q, ORDER);
+    await decide(submissionId);
+    const [{ id: requestId }] = await q(`SELECT id FROM collection_requests WHERE method_change_id = $1`, [KEY]);
+    // The change's legacy ticket column says something else: it is not the answer.
+    await q(`UPDATE method_changes SET state = 'ticket_sent', ticket_id = 'change column' WHERE id = $1`, [KEY]);
+    expect((await get(KEY)).body).toMatchObject({ collectionRequestId: requestId, askTicketId: null });
+    // The ask confirmed: the request is asked on its ticket.
+    await q(`UPDATE collection_requests SET state = 'asked', ticket_id = 'order SHP 500 API', asked_at = now() WHERE id = $1`, [requestId]);
+    expect((await get(KEY)).body).toMatchObject({ collectionRequestId: requestId, askTicketId: "order SHP 500 API", confirmedDate: null });
   });
 
   it("a refusal: terminal, its code, no effects", async () => {

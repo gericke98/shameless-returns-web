@@ -13,10 +13,26 @@ import "server-only";
 //                    method change of this submission froze it from Amphora's
 //                    own record of THAT return id; null when no change ever
 //                    read it. Never derived from the order id.
+//   collection       cm-plan N1: the collection request of the submission's
+//                    LIVE parcel, or null. Bound by stable ids only:
+//                    submission → its shipment (while it travels: not
+//                    cancelled) → that shipment's registration (while live) →
+//                    the request on that registration. Never by order name or
+//                    order id. At most one, by the schema, so nothing is
+//                    picked: return_shipments.submission_id is UNIQUE, the
+//                    shipment names ONE registration (registration_id NOT
+//                    NULL), and collection_requests.registration_id is UNIQUE
+//                    (one request per parcel, ever). Submissions sharing a
+//                    parcel share its one request.
+//                    {requestId, state, askTicketId (the ticket its ask wrote
+//                    on; null until the ask is confirmed), amphoraOrderId (the
+//                    request's frozen Amphora order), confirmedDate (only
+//                    while `confirmed`), owner}.
 //
 // NOT "use server".
 import { sql } from "drizzle-orm";
 import { readQuery } from "@/db/drizzle";
+import type { CollectionRequestOwner, CollectionRequestState } from "@/lib/collection/states";
 import type { LaneMethod } from "@/lib/lifecycle/lanes";
 import { dashboardMember, type SubmissionState } from "@/lib/submissionStates";
 
@@ -28,6 +44,16 @@ export type OrderReturn = {
   state: SubmissionState;
   amphoraReturnId: string | null;
   amphoraOrderId: string | null;
+  collection: OrderReturnCollection | null;
+};
+
+export type OrderReturnCollection = {
+  requestId: string;
+  state: CollectionRequestState;
+  askTicketId: string | null;
+  amphoraOrderId: string;
+  confirmedDate: string | null;
+  owner: CollectionRequestOwner;
 };
 
 /** `orderId`: the bare Shopify order id our rows store (lib/shopifyIds.ts orderIdOfGid). */
@@ -40,10 +66,15 @@ export async function returnsOfOrder(orderId: string): Promise<OrderReturn[]> {
       SELECT s.id, s.return_method, s.state, r.amphora_return_id,
              (SELECT DISTINCT mc.amphora_order_id FROM method_changes mc
                WHERE mc.submission_id = s.id AND mc.order_id = s.order_id
-                 AND mc.amphora_return_id = r.amphora_return_id AND mc.amphora_order_id IS NOT NULL) AS amphora_order_id
+                 AND mc.amphora_return_id = r.amphora_return_id AND mc.amphora_order_id IS NOT NULL) AS amphora_order_id,
+             c.id AS collection_request_id, c.state AS collection_state, c.ticket_id AS collection_ticket_id,
+             c.amphora_order_id AS collection_amphora_order_id, c.owner AS collection_owner,
+             CASE WHEN c.state = 'confirmed' THEN to_char(c.confirmed_date, 'YYYY-MM-DD') END AS collection_confirmed_date
         FROM return_submissions s
         LEFT JOIN return_shipments sh ON sh.submission_id = s.id AND sh.order_id = s.order_id
         LEFT JOIN parcel_registrations r ON r.id = sh.registration_id AND r.order_id = s.order_id
+        LEFT JOIN collection_requests c
+               ON c.registration_id = r.id AND c.order_id = s.order_id AND r.state = 'live' AND sh.cancelled_at IS NULL
        WHERE s.order_id = ${orderId} AND ${dashboardMember(sql`s`)}
        ORDER BY s.created_at, s.id`)
   );
@@ -53,5 +84,19 @@ export async function returnsOfOrder(orderId: string): Promise<OrderReturn[]> {
     state: String(r.state) as SubmissionState,
     amphoraReturnId: r.amphora_return_id ? String(r.amphora_return_id) : null,
     amphoraOrderId: r.amphora_order_id ? String(r.amphora_order_id) : null,
+    collection: collectionOf(r),
   }));
+}
+
+/** The request's answer, built field by field from its own columns (nothing else rides along). */
+function collectionOf(r: any): OrderReturnCollection | null {
+  if (!r.collection_request_id) return null;
+  return {
+    requestId: String(r.collection_request_id),
+    state: String(r.collection_state) as CollectionRequestState,
+    askTicketId: r.collection_ticket_id ? String(r.collection_ticket_id) : null,
+    amphoraOrderId: String(r.collection_amphora_order_id),
+    confirmedDate: r.collection_confirmed_date ? String(r.collection_confirmed_date) : null,
+    owner: String(r.collection_owner) as CollectionRequestOwner,
+  };
 }

@@ -45,7 +45,7 @@ describe("GET /api/returns", () => {
     const { submissionId } = await changeableSelf(q, ORDER);
     expect(await list(gid(ORDER))).toEqual({
       status: 200,
-      body: [{ submissionId, method: "SELF", state: "accepted", amphoraReturnId: AMPHORA_RETURN(ORDER), amphoraOrderId: null }],
+      body: [{ submissionId, method: "SELF", state: "accepted", amphoraReturnId: AMPHORA_RETURN(ORDER), amphoraOrderId: null, collection: null }],
     });
   });
 
@@ -69,9 +69,103 @@ describe("GET /api/returns", () => {
       { readAmphora: async () => [pendingRecord(ORDER)], after: async () => {} }
     );
     expect(out).toMatchObject({ kind: "answered", change: { state: "committed" } });
+    const [{ id: requestId }] = await q(`SELECT id FROM collection_requests WHERE method_change_id = $1`, [CHANGE]);
     expect((await list(gid(ORDER))).body).toEqual([
-      { submissionId, method: "AMPHORA", state: "accepted", amphoraReturnId: AMPHORA_RETURN(ORDER), amphoraOrderId: AMPHORA_ORDER(ORDER) },
+      {
+        submissionId,
+        method: "AMPHORA",
+        state: "accepted",
+        amphoraReturnId: AMPHORA_RETURN(ORDER),
+        amphoraOrderId: AMPHORA_ORDER(ORDER),
+        // The change's collection request on the parcel: planned, its ask not sent yet.
+        collection: { requestId, state: "planned", askTicketId: null, amphoraOrderId: AMPHORA_ORDER(ORDER), confirmedDate: null, owner: "method_change" },
+      },
     ]);
+  });
+
+  describe("collection: the request on the submission's live parcel, by ids only", () => {
+    /** A normal (AMPHORA-lane) request on the parcel, `planned`, frozen as the planner freezes it. */
+    async function normalRequest(registrationId: string) {
+      const [row] = await q(
+        `INSERT INTO collection_requests (id, registration_id, order_id, owner, amphora_return_id, amphora_order_id, members)
+         SELECT gen_random_uuid(), r.id, r.order_id, 'normal', r.amphora_return_id, 'SHP 77',
+                (SELECT array_agg(m.id ORDER BY m.id) FROM return_shipments m WHERE m.registration_id = r.id AND m.cancelled_at IS NULL)
+           FROM parcel_registrations r WHERE r.id = $1
+         RETURNING id`,
+        [registrationId]
+      );
+      return String(row.id);
+    }
+    const collectionOf = async () => (await list(gid(ORDER))).body[0].collection;
+
+    it("a normal collection: planned → asked (the ticket the ask wrote on) → confirmed (its date) → invalidated (the date no longer stands)", async () => {
+      const { registrationId } = await changeableSelf(q, ORDER);
+      const requestId = await normalRequest(registrationId);
+      const base = { requestId, amphoraOrderId: "SHP 77", owner: "normal" };
+      expect(await collectionOf()).toEqual({ ...base, state: "planned", askTicketId: null, confirmedDate: null });
+      await q(`UPDATE collection_requests SET state = 'asked', ticket_id = 'order SHP 77 API', asked_at = now() WHERE id = $1`, [requestId]);
+      expect(await collectionOf()).toEqual({ ...base, state: "asked", askTicketId: "order SHP 77 API", confirmedDate: null });
+      const { confirmRequest } = await import("./support/collectionFixture");
+      await confirmRequest(q, requestId, "2027-01-12");
+      expect(await collectionOf()).toEqual({ ...base, state: "confirmed", askTicketId: "order SHP 77 API", confirmedDate: "2027-01-12" });
+      await q(`UPDATE collection_requests SET state = 'invalidated', invalidated_reason = 'cancelled', invalidated_at = now() WHERE id = $1`, [requestId]);
+      expect(await collectionOf()).toEqual({ ...base, state: "invalidated", askTicketId: "order SHP 77 API", confirmedDate: null });
+    });
+
+    it("none on the parcel is null; a request on a parcel that is not live, or a shipment that left it, is not this submission's", async () => {
+      const { registrationId, shipmentId } = await changeableSelf(q, ORDER);
+      expect(await collectionOf()).toBeNull();
+      await normalRequest(registrationId);
+      expect(await collectionOf()).not.toBeNull();
+      await q(`UPDATE return_shipments SET cancelled_at = now() WHERE id = $1`, [shipmentId]);
+      expect(await collectionOf()).toBeNull();
+      await q(`UPDATE return_shipments SET cancelled_at = NULL WHERE id = $1`, [shipmentId]);
+      await q(`UPDATE parcel_registrations SET state = 'cancelled', cancelled_at = now() WHERE id = $1`, [registrationId]);
+      expect(await collectionOf()).toBeNull();
+    });
+
+    it("a request on ANOTHER parcel of the same order is never this submission's (bound by registration id, not by order)", async () => {
+      const { registrationId } = await changeableSelf(q, ORDER);
+      const [{ id: other }] = await q(
+        `INSERT INTO parcel_registrations (id, order_id, origin, amphora_return_id)
+         SELECT gen_random_uuid(), order_id, 'lifecycle', 'RET other' FROM parcel_registrations WHERE id = $1 RETURNING id`,
+        [registrationId]
+      );
+      await q(
+        `INSERT INTO collection_requests (id, registration_id, order_id, owner, amphora_return_id, amphora_order_id, members)
+         VALUES (gen_random_uuid(), $1, $2, 'normal', 'RET other', 'SHP 77', ARRAY[gen_random_uuid()])`,
+        [other, ORDER]
+      );
+      expect(await collectionOf()).toBeNull();
+    });
+
+    // The multi-registration question, answered by the schema: a submission
+    // has at most ONE shipment (return_shipments.submission_id UNIQUE), that
+    // shipment names exactly ONE registration (registration_id NOT NULL, one
+    // column), and a registration has at most ONE request, ever
+    // (collection_requests_registration_uq). So an entry has at most one
+    // collection and nothing is picked. These pin those invariants.
+    it("the documented state and owner enums are exactly the migration's CHECK sets", async () => {
+      const { COLLECTION_REQUEST_STATES, COLLECTION_REQUEST_OWNERS } = await import("@/lib/collection/states");
+      const allowed = async (name: string) => {
+        const [{ def }] = await q(
+          `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = 'collection_requests'::regclass AND conname = $1`,
+          [name]
+        );
+        return Array.from(String(def).matchAll(/'([a-z_]+)'::text/g), (m) => m[1]).sort();
+      };
+      expect(await allowed("collection_requests_state_check")).toEqual([...COLLECTION_REQUEST_STATES].sort());
+      expect(await allowed("collection_requests_owner_check")).toEqual([...COLLECTION_REQUEST_OWNERS].sort());
+    });
+
+    it("the schema allows one shipment per submission and one request per parcel: nothing to pick between", async () => {
+      const { submissionId, registrationId } = await changeableSelf(q, ORDER);
+      await expect(
+        q(`INSERT INTO return_shipments (submission_id, order_id, method, registration_id) VALUES ($1, $2, 'SELF', $3)`, [submissionId, ORDER, registrationId])
+      ).rejects.toThrow(/unique|duplicate/i);
+      await normalRequest(registrationId);
+      await expect(normalRequest(registrationId)).rejects.toThrow(/unique|duplicate/i);
+    });
   });
 
   it("a frozen Amphora order of ANOTHER return id (the parcel was re-registered since) is not this return's", async () => {

@@ -85,6 +85,8 @@ export type MethodChangeView = {
   payExpiresAt: string | null;
   /** cm-plan N1: the change's collection request (the id the confirm route takes), once committed. */
   collectionRequestId: string | null;
+  /** That request's `ticket_id`: the Amphora ticket its ask wrote on (the confirm route's `amphoraTicketId`); null until the ask is confirmed. */
+  askTicketId: string | null;
   /** The date confirmed on that request (confirmCollection), while it stands. */
   confirmedDate: string | null;
   /** R2-6: how a `done` change was completed (closed). */
@@ -192,6 +194,7 @@ export function viewOf(row: any): MethodChangeView {
     payUrl: row.pay_url ?? null,
     payExpiresAt: row.session_expires_at ? new Date(row.session_expires_at).toISOString() : null,
     collectionRequestId: row.collection_request_id ? String(row.collection_request_id) : null,
+    askTicketId: row.request_ticket_id ? String(row.request_ticket_id) : null,
     confirmedDate: row.request_confirmed_date ? String(row.request_confirmed_date) : null,
     completion: row.completion ? (String(row.completion) as ChangeCompletion) : null,
   };
@@ -200,10 +203,10 @@ export function viewOf(row: any): MethodChangeView {
 export async function readChange(changeId: string): Promise<any | null> {
   if (!UUID.test(changeId)) return null;
   // The booking is the change's collection request's (cm-plan N1 R2-5): its
-  // id, and its date while it is confirmed.
+  // id, the ticket its ask wrote on, and its date while it is confirmed.
   const [row] = rowsOf(
     await readQuery(sql`
-      SELECT mc.*, c.id AS collection_request_id,
+      SELECT mc.*, c.id AS collection_request_id, c.ticket_id AS request_ticket_id,
              CASE WHEN c.state = 'confirmed' THEN to_char(c.confirmed_date, 'YYYY-MM-DD') END AS request_confirmed_date
         FROM method_changes mc LEFT JOIN collection_requests c ON c.method_change_id = mc.id
        WHERE mc.id = ${changeId}::uuid`)

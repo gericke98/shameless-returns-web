@@ -3,7 +3,8 @@
 The HTTP API that `shameless-gateway` calls to change a self-shipped return
 (`SELF`) to an Amphora collection, and to record the collection date Amphora
 confirms. Plan: change-method C6 as amended by R3-8. Code: `app/api/returns/**`,
-`lib/server/gateway.ts`, `lib/server/gatewayAnswers.ts`, `lib/methodChange/*`.
+`lib/server/gateway.ts`, `lib/server/gatewayAnswers.ts`, `lib/server/gatewayReturns.ts`,
+`lib/methodChange/*`, `lib/collection/*`.
 
 The gateway will not call `POST …/change-method` until the live
 approve-without-carrier check has passed and is recorded (plan R3-8).
@@ -26,8 +27,10 @@ approve-without-carrier check has passed and is recorded (plan R3-8).
 - **Errors** are `{"error": <code>, …}` with a closed code (enum below). A `400
   invalid` also carries `detail`, naming the fields that are wrong (never their
   values).
-- **Commands are idempotent by the caller's key.** `idempotencyKey` (a UUID) is
-  the command's id. The same key with the same body answers the stored command
+- **Commands are idempotent by the caller's key.** `idempotencyKey` is the
+  command's id: an RFC 9562 UUID as zod `z.uuid()` checks it (version digit
+  `1`–`8`, variant `8`/`9`/`a`/`b`, hex in either case; the Nil and Max UUIDs
+  are accepted too). Anything else is **400** `invalid`. The same key with the same body answers the stored command
   (the same decision; nothing is decided, charged or sent twice). The same key
   with a different body is **422** `idempotency-conflict`. A refusal is stored
   too: to try again after a refusal, use a new key.
@@ -59,7 +62,7 @@ Query: `shopifyOrderId` = `gid://shopify/Order/<numeric id>`, and nothing else.
 
 | status | body |
 | --- | --- |
-| 200 | `[{submissionId, method, state, amphoraReturnId, amphoraOrderId}]` — `[]` for an order with none |
+| 200 | `[{submissionId, method, state, amphoraReturnId, amphoraOrderId, collection}]` — `[]` for an order with none |
 | 400 | `{"error":"invalid","detail"}` — missing, not an Order gid, repeated, or another parameter |
 
 | field | type | meaning |
@@ -69,6 +72,45 @@ Query: `shopifyOrderId` = `gid://shopify/Order/<numeric id>`, and nothing else.
 | `state` | `submission-state` enum | Its state. A method change is possible only from `accepted`. |
 | `amphoraReturnId` | string \| null | The Amphora return its parcel holds (`RET <n>` or `SHP <id>`); null before Amphora registered it. |
 | `amphoraOrderId` | string \| null | The Amphora ORDER that return belongs to (its tickets live there), as a method change froze it from Amphora's own record of that return id; null when no change has read it yet. |
+| `collection` | object \| null | The collection request of the return's live parcel — a normal Amphora collection's or a method change's alike; null when there is none. See below. |
+
+`collection` is bound by stable ids only: the submission → its shipment (while
+it is not cancelled) → that shipment's parcel (registration, while `live`) →
+the one collection request on that parcel. Never by order name. A submission
+has at most one shipment and its shipment names exactly one parcel, and a
+parcel has at most one collection request, ever (database UNIQUE constraints),
+so there is never more than one to choose from. Returns that share a parcel
+show the same request.
+
+| field | type | meaning |
+| --- | --- | --- |
+| `requestId` | uuid | The collection request: the id `POST /api/returns/collection-requests/{requestId}/confirm` takes. |
+| `state` | `collection-state` enum | Where the request is. `confirm` is possible only from `asked`. |
+| `askTicketId` | string \| null | The Amphora ticket the request's ask wrote on: the confirm route's `amphoraTicketId`. Null until the ask is confirmed (`asked`); kept after. |
+| `amphoraOrderId` | string | The Amphora ORDER the request froze (`SHP <n>`): the ticket must be listed on it. |
+| `confirmedDate` | date \| null | The collection date confirmed on the request, only while `state` is `confirmed`. |
+| `owner` | `collection-owner` enum | Whose request it is. Fixed when it is made. |
+
+<!-- enum:collection-state -->
+Generated from `CollectionRequestState` (`lib/collection/states.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
+
+| value | meaning |
+| --- | --- |
+| `planned` | Planned; the date has not been asked on Amphora's ticket yet. |
+| `asked` | The date was asked on the Amphora order's ticket (`askTicketId`); waiting for Amphora's reply to be confirmed (`confirm`). |
+| `confirmed` | A collection date is confirmed (`confirmedDate`); the parcel's "booked for <date>" email follows. |
+| `failed` | Before its ask was sent, the ask got a definitive "no" or its method change failed: no date was asked; ops are alerted. |
+| `invalidated` | The parcel was re-issued or cancelled after the request was made: it no longer applies. |
+<!-- /enum:collection-state -->
+
+<!-- enum:collection-owner -->
+Generated from `CollectionRequestOwner` (`lib/collection/states.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
+
+| value | meaning |
+| --- | --- |
+| `normal` | The AMPHORA lane's own collection (its Amphora return was approved for collection); the ask asks Amphora for the date it booked. |
+| `method_change` | A method change's collection (`POST …/change-method`); the ask asks for the change's `pickupDate`. |
+<!-- /enum:collection-owner -->
 
 <!-- enum:method -->
 Generated from `LaneMethod` (`lib/lifecycle/lanes.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
@@ -227,6 +269,7 @@ The command as stored. Read-only.
 | `payUrl` | string \| null | The Stripe Checkout link, once attached. |
 | `payExpiresAt` | string \| null | When it expires. |
 | `collectionRequestId` | uuid \| null | The change's collection request, once committed: the id `POST /api/returns/collection-requests/{requestId}/confirm` takes. |
+| `askTicketId` | string \| null | The Amphora ticket that request's ask wrote on: the confirm route's `amphoraTicketId`. Null until the ask is confirmed; kept after. |
 | `confirmedDate` | date \| null | The collection date Amphora confirmed on that request (set only by its `confirm`), while it stands. |
 | `completion` | `completion` enum \| null | Set for `done`: how the customer was told. |
 | `effects` | object | For each `effect` name, `{state, resolution}` or null when the command has no such effect (yet). |
@@ -337,8 +380,22 @@ Body (every field required, no other field):
 }
 ```
 
+- `date`: a `YYYY-MM-DD` calendar date (Europe/Madrid); one before today is refused `date-past`.
+- `amphoraTicketId`: must equal, exactly, the ticket the request's ask wrote on
+  — `askTicketId` of the command, or of the order's `collection` (else
+  `ticket-mismatch`).
+- `messageStamp`: compared EXACTLY (`===`) with the raw `date` string of each
+  of Amphora's own messages (`side: "amphora"`) on that ticket, as `tickets/get`
+  returns it — no trimming, no case or time-zone normalisation, no date
+  parsing. It must not be blank.
+- `by`: free text naming who read the reply; it must not be blank
+  (whitespace-only is `invalid`). Stored with the attempt, never returned.
+- `idempotencyKey`: the attempt's id, a UUID as in Conventions.
+
 Each attempt is its own stored row keyed by `idempotencyKey` (same replay and
 conflict rules as the command; the same key for another request is a conflict).
+The whole body — `date`, `amphoraTicketId`, `messageStamp` and `by` — is what a
+replay is compared with.
 
 | status | body |
 | --- | --- |

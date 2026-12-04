@@ -67,6 +67,8 @@ const KEY = (n: number) => `dddddddd-0000-4000-8000-00000000000${n}`;
 
 /** What seedOrder wrote about the customer: none of it may leave. */
 const CUSTOMER = ["500@example.com", "600@example.com", "Ana Ruiz Garcia", "Calle Mayor", "28001", "600000000", "Madrid", "Spain"];
+/** A valid reason that names the customer (what an agent might paste from her email). */
+const REASON = "Ana Ruiz Garcia (500@example.com), Calle Mayor 12, 28001 Madrid, cannot get to a drop-off point";
 /** No field named like customer data, at any depth. */
 const CUSTOMER_FIELD = /e-?mail|name|address|phone|zip|postal|city|province|country|customer|shipping|street/i;
 
@@ -102,7 +104,9 @@ async function call(route: string, run: () => Promise<Response>) {
 const changeBody = (key: string, over: Record<string, unknown> = {}, expected: Record<string, unknown> = {}) => ({
   method: "AMPHORA",
   pickupDate: weekdayIn(6),
-  reason: "customer cannot get to a drop-off point",
+  // K8 (Codex 283822e finding 8): customer data INSIDE an otherwise valid
+  // request field. The reason is stored privately and never answered.
+  reason: REASON,
   idempotencyKey: key,
   expectedState: { method: "SELF", state: "accepted" },
   expected: { agreementVersion: 0, oldChargedFeeCents: 0, newChargedFeeCents: 500, settlement: "deduct", amountCents: 0, ...expected },
@@ -182,6 +186,8 @@ describe("no customer data in any gateway answer", () => {
       }
       const text = JSON.stringify(a.body);
       for (const value of CUSTOMER) if (text.includes(value)) leaks.push(`${a.route}: value ${value}`);
+      if (text.includes("drop-off point")) leaks.push(`${a.route}: the reason`);
+      for (const field of fieldsOf(a.body)) if (field.split(".").pop() === "reason") leaks.push(`${a.route}: field ${field}`);
     }
     expect(leaks).toEqual([]);
   });

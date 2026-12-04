@@ -34,8 +34,11 @@ const ENUMS = [
 
 // Only the declaring files: each union is local to its module, so nothing
 // needs resolving (and the check stays fast).
+/** K8: the command's public request echo (its closed fields), read from this type. */
+const PUBLIC_REQUEST = { file: "lib/methodChange/request.ts", type: "PublicMethodChangeRequest" } as const;
+
 const program = ts.createProgram(
-  Array.from(new Set(ENUMS.map((e) => join(ROOT, e.file)))),
+  Array.from(new Set([...ENUMS.map((e) => join(ROOT, e.file)), join(ROOT, PUBLIC_REQUEST.file)])),
   { noResolve: true, noEmit: true, strict: true, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, skipLibCheck: true, types: [] }
 );
 const checker = program.getTypeChecker();
@@ -59,6 +62,17 @@ function unionMembers(file: string, typeName: string): string[] {
     if (!t.isStringLiteral()) throw new Error(`${file}: ${typeName} has a member that is not a string literal`);
     return t.value;
   });
+}
+
+/** An object type alias's property names, in declaration order. */
+function propertiesOf(file: string, typeName: string): string[] {
+  const source = program.getSourceFile(join(ROOT, file))!;
+  let alias: ts.TypeAliasDeclaration | undefined;
+  walk(source, (n) => {
+    if (ts.isTypeAliasDeclaration(n) && n.name.text === typeName) alias = n;
+  });
+  if (!alias || !ts.isTypeLiteralNode(alias.type)) throw new Error(`${file}: no object type ${typeName}`);
+  return alias.type.members.map((m) => (m.name && ts.isIdentifier(m.name) ? m.name.text : "?"));
 }
 
 /** The const list's string elements in order, each with its own leading doc comment. */
@@ -126,6 +140,19 @@ describe("docs/api/returns-gateway.md", () => {
     // The const list and the union are the same set (the list is what the doc orders and describes).
     expect([...listed(e.file, e.list).map((r) => r.code)].sort()).toEqual([...unionMembers(e.file, e.type)].sort());
     expect(blockOf(doc, e.block), `regenerate: UPDATE_GATEWAY_DOC=1 npx vitest run tests/gatewayDoc.test.ts`).toBe(render(e));
+  });
+
+  // Codex 283822e K8: the caller's free text (`reason`) never leaves the server.
+  it("GET command's `request` row names exactly the public request's closed fields, and no answer documents a reason", () => {
+    const fields = propertiesOf(PUBLIC_REQUEST.file, PUBLIC_REQUEST.type);
+    expect(fields).toEqual(["submissionId", "method", "pickupDate", "expected"]);
+    const row = doc.split("\n").find((l) => l.startsWith("| `request` |"));
+    expect(row, "the GET command field table has a `request` row").toBeDefined();
+    const named = (/closed fields only: ([^.]*)\./.exec(row!)?.[1] ?? "").match(/`(\w+)`/g)?.map((f) => f.slice(1, -1));
+    expect(named).toEqual(fields);
+    // `reason` appears only in the POST body and in the sentence saying it is never returned.
+    const mentions = doc.split("\n").filter((l) => l.includes("reason"));
+    expect(mentions).toEqual(['  "reason": "non-blank text",', row]);
   });
 
   it("every enum block in the doc is one this test generates", () => {

@@ -70,7 +70,7 @@ const settle = (state: string, key: string) =>
   );
 
 describe("GET /api/returns/commands/{id}", () => {
-  it("a committed deduction: the immutable request echoed, not terminal, the three effects it owns", async () => {
+  it("a committed deduction: the request's closed fields echoed (never its reason), not terminal, the three effects it owns", async () => {
     const { submissionId } = await changeableSelf(q, ORDER);
     await decide(submissionId);
     expect(await get(KEY)).toEqual({
@@ -78,7 +78,8 @@ describe("GET /api/returns/commands/{id}", () => {
       body: {
         commandId: KEY,
         submissionId,
-        request: { ...request(), requestedBy: `gateway:${KEY}` },
+        // K8: closed fields only; `reason`, `expectedState` and `requestedBy` stay stored, never answered.
+        request: { submissionId, method: "AMPHORA", pickupDate: PICKUP, expected: request().expected },
         state: "committed",
         terminal: false,
         refusal: null,

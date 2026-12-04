@@ -53,6 +53,22 @@ export type MethodChangeRequest = {
   };
 };
 
+/**
+ * The request as a caller is shown it (Codex 283822e K8): its CLOSED fields
+ * only — ids, the lane, a calendar date and money. The caller's free text
+ * (`reason`, and `expectedState`'s strings) is part of the stored immutable
+ * request (`method_changes.request`, which replay and conflict compare) and
+ * never leaves the server: free text can carry customer data, and no
+ * redaction of it is attempted — it is simply not part of any answer.
+ */
+export type PublicMethodChangeRequest = {
+  submissionId: string;
+  method: "AMPHORA";
+  /** Europe/Madrid calendar date, YYYY-MM-DD. */
+  pickupDate: string;
+  expected: MethodChangeRequest["expected"];
+};
+
 /** A change as the caller sees it (R3-8 item 4): ids and money, never customer data. */
 export type MethodChangeView = {
   id: string;
@@ -60,7 +76,7 @@ export type MethodChangeView = {
   state: MethodChangeState;
   refusal: MethodChangeRefusal | null;
   terminal: boolean;
-  request: unknown;
+  request: PublicMethodChangeRequest;
   settlement: ChangeSettlement | null;
   amountCents: number | null;
   payUrl: string | null;
@@ -136,6 +152,24 @@ function canonical(r: MethodChangeRequest, requestedBy: string) {
   };
 }
 
+/** The stored request's closed fields, built field by field (never a copy minus some). */
+function publicRequest(row: any): PublicMethodChangeRequest {
+  const r = row.request ?? {};
+  const e = r.expected ?? {};
+  return {
+    submissionId: String(row.submission_id),
+    method: "AMPHORA",
+    pickupDate: String(r.pickupDate),
+    expected: {
+      agreementVersion: Number(e.agreementVersion),
+      oldChargedFeeCents: Number(e.oldChargedFeeCents),
+      newChargedFeeCents: Number(e.newChargedFeeCents),
+      settlement: e.settlement as ChangeSettlement,
+      amountCents: Number(e.amountCents),
+    },
+  };
+}
+
 export function viewOf(row: any): MethodChangeView {
   const state = String(row.state) as MethodChangeState;
   return {
@@ -144,7 +178,7 @@ export function viewOf(row: any): MethodChangeView {
     state,
     refusal: row.refusal ? (String(row.refusal) as MethodChangeRefusal) : null,
     terminal: isChangeTerminal(state),
-    request: row.request,
+    request: publicRequest(row),
     settlement: row.settlement ?? null,
     amountCents: row.amount_cents === null || row.amount_cents === undefined ? null : Number(row.amount_cents),
     payUrl: row.pay_url ?? null,

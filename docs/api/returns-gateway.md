@@ -214,7 +214,7 @@ The command as stored. Read-only.
 | --- | --- | --- |
 | `commandId` | uuid | The `idempotencyKey` it was created with. |
 | `submissionId` | uuid | The return. |
-| `request` | object | The immutable request it was decided on: `method`, `pickupDate`, `reason`, `expectedState`, `expected`, and `requestedBy` (`gateway:<commandId>`). |
+| `request` | object | The request it was decided on, closed fields only: `submissionId`, `method`, `pickupDate`, `expected`. The POST's `reason` (free text) is stored with the command and never returned by any route. |
 | `state` | `command-state` enum | Where it is. |
 | `terminal` | boolean | True when nothing will change it any more (`done`, `refused`, `refused_after_payment`, `expired`, `failed`). |
 | `refusal` | `refusal` enum \| null | Set for `refused` and `refused_after_payment`. |

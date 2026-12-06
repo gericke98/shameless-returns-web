@@ -569,3 +569,6 @@ Primitive (rule 2): Postgres primary-key uniqueness plus READ COMMITTED re-check
 - Codex code review (codex-g2-code.md): SHIP, no P1/P2, every mechanism FOUNDATION. It relies on R2-1a.
 - **Cutover checklist:** 0028 runs right after 0027 inside the same pause, before the deploy.
 - Pushed to origin/feat/change-method @ 839fcf2. 0028 is applied on the preview branch DB.
+
+### Copy approval (2026-12-05)
+Santi approved every PENDING SANTI text ("ok to all"), plus: 3b with no markdown asterisks, and 1c retires "programada" on the normal lane. Markers removed; the test now asserts that none remain. Cutover gate "copy approval" is CLOSED.

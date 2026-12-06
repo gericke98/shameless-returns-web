@@ -1,4 +1,9 @@
-# Customer and Amphora copy waiting for Santi's approval (feat/change-method @ 15d05f6)
+# Customer and Amphora copy: APPROVED by Santi 2026-12-05 ("ok to all")
+
+Decisions: (1) 3b drops the markdown asterisks (plain text); (2) 1c replaces the 'programada' email on normal collections. Applied on feat/change-method; see the copy commit after 839fcf2.
+
+<!-- original page below -->
+# (feat/change-method @ 15d05f6)
 
 Every text below is marked `PENDING SANTI: copy not approved` in the source, and a test checks for that marker.
 Approving the copy is a cutover gate. Reply per item with OK or the new wording; the marker is removed when the wording is final.

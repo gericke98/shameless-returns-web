@@ -190,9 +190,9 @@ export const en: Dictionary = {
     labelPending: "We're preparing your label. We'll email it to you as soon as it's ready.",
     needsAttention: "We need to look at your return. We'll email you with the next steps.",
     labelByEmail: "We've emailed you your label.",
-    // cm-plan N1 — PENDING SANTI: copy not approved. An Amphora collection asked, its date not confirmed yet.
+    // cm-plan N1 — Copy approved by Santi 2026-12-05. An Amphora collection asked, its date not confirmed yet.
     collectionRequested: "We're arranging the collection of your parcel with the warehouse. We'll email you the date as soon as they confirm it.",
-    // Change-method B2 §9 — PENDING SANTI: copy not approved. {date} is written out.
+    // Change-method B2 §9 — Copy approved by Santi 2026-12-05. {date} is written out.
     collectionArranging:
       "We've changed your return to a collection from your address and are arranging it for {date}. We'll email you as soon as the warehouse confirms the day. Please don't send the parcel yourself.",
     collectionBookedFor: "Your collection is confirmed for {date}. The courier will come to your address; you don't need to print anything.",

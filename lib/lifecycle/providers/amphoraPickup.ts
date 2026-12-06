@@ -60,7 +60,7 @@ const SPANISH_DATE = new Intl.DateTimeFormat("es-ES", { timeZone: "UTC", weekday
  * A normal ask (no requested date): the return was auto-approved, Amphora
  * books the collection — tell us the date. A change's: the customer's date.
  */
-// PENDING SANTI: copy not approved (both Spanish ask texts below).
+// Copy approved by Santi 2026-12-05 (both Spanish ask texts below; plain text, no markdown: Amphora's ticket view may not render it).
 export function pickupMessage(r: { returnId: string; ticketOrderId: string; requestedDate: string | null }): string {
   if (r.requestedDate === null) {
     return (
@@ -77,7 +77,7 @@ export function pickupMessage(r: { returnId: string; ticketOrderId: string; requ
     `Buenos días,\n\n` +
     `Hemos aprobado por API la devolución ${r.returnId} (pedido ${r.ticketOrderId}) sin datos de transportista: ` +
     `la recogida en la dirección del cliente la organizáis vosotros.\n\n` +
-    `El cliente pide la recogida para el **${day} (${r.requestedDate})**.\n\n` +
+    `El cliente pide la recogida para el ${day} (${r.requestedDate}).\n\n` +
     `Confirmadnos por escrito en este ticket la fecha de recogida, por favor, antes de que avisemos al cliente. ` +
     `Si ese día no fuera posible, decidnos la primera fecha que sí lo sea.\n\n` +
     `Gracias.`

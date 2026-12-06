@@ -633,7 +633,7 @@ export function longDate(locale: Locale, date: string): string {
 const euros = (cents: number, locale: Locale) =>
   new Intl.NumberFormat(locale === "es" ? "es-ES" : "en-GB", { style: "currency", currency: "EUR" }).format(cents / 100);
 
-// PENDING SANTI: copy not approved
+// Copy approved by Santi 2026-12-05.
 const METHOD_CHANGE_COPY = {
   es: {
     greeting: (name: string) => `Hola <strong>${name}</strong>,`,
@@ -699,7 +699,7 @@ function methodChangeShell(locale: Locale, name: string, paragraphs: string[]): 
 
 const plain = (html: string) => html.replace(/<[^>]+>/g, "");
 
-/** The pay link of a method change whose collection costs more than we owe (R3-8 item 5). PENDING SANTI: copy not approved. */
+/** The pay link of a method change whose collection costs more than we owe (R3-8 item 5). Copy approved by Santi 2026-12-05. */
 export function buildMethodChangePayLinkEmail(name: string, locale: Locale, amountCents: number, payUrl: string, pickupDate: string): EmailPayload {
   const c = METHOD_CHANGE_COPY[locale];
   const intro = c.payLinkIntro(euros(amountCents, locale), longDate(locale, pickupDate));
@@ -713,7 +713,7 @@ export function buildMethodChangePayLinkEmail(name: string, locale: Locale, amou
   };
 }
 
-/** "We're arranging your collection": Amphora approved it, no date confirmed yet (R2-5). PENDING SANTI: copy not approved. */
+/** "We're arranging your collection": Amphora approved it, no date confirmed yet (R2-5). Copy approved by Santi 2026-12-05. */
 export function buildCollectionArrangingEmail(name: string, locale: Locale, requestedDate: string): EmailPayload {
   const c = METHOD_CHANGE_COPY[locale];
   const intro = c.arrangingIntro(longDate(locale, requestedDate));
@@ -732,7 +732,7 @@ export function buildCollectionArrangingEmail(name: string, locale: Locale, requ
  * date confirmed on its collection request. Renders without a tracking number
  * (the date is confirmed before Amphora assigns one) and adds the number when
  * the parcel has it; names the exchange the parcel carries, as the scheduled
- * email did. PENDING SANTI: copy not approved.
+ * email did. Copy approved by Santi 2026-12-05.
  */
 export function buildCollectionBookedEmail(
   name: string,

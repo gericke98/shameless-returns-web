@@ -4,7 +4,7 @@ import { settlementDatabase } from "./support/settlementDb";
 import { changeableSelf, pendingRecord, weekdayIn } from "./support/methodChangeFixture";
 
 // Change-method B2 section 5: the three customer emails of a method change
-// (lib/emails.ts, ES + EN, PENDING SANTI) and the notify effects that send
+// (lib/emails.ts, ES + EN, copy approved 2026-12-05) and the notify effects that send
 // them (lib/lifecycle/providers/notify.ts): each waits for what it states,
 // reads its change through the effect's own method_change_id, and the
 // "booked" email can only state a CONFIRMED date.
@@ -64,14 +64,11 @@ beforeEach(async () => {
   sent.messages.length = 0;
 });
 
-describe("the templates (ES and EN, copy PENDING SANTI)", () => {
-  it("every builder is marked pending Santi's copy approval in the source", () => {
-    const source = readFileSync("lib/emails.ts", "utf8");
-    for (const name of ["buildMethodChangePayLinkEmail", "buildCollectionArrangingEmail", "buildCollectionBookedEmail"]) {
-      const doc = source.slice(Math.max(0, source.indexOf(`export function ${name}`) - 200), source.indexOf(`export function ${name}`));
-      expect(doc).toContain("PENDING SANTI: copy not approved");
+describe("the templates (ES and EN, copy approved 2026-12-05)", () => {
+  it("no customer or Amphora text is left pending approval", () => {
+    for (const file of ["lib/emails.ts", "lib/i18n/es.ts", "lib/i18n/en.ts", "lib/lifecycle/providers/amphoraPickup.ts"]) {
+      expect(readFileSync(file, "utf8")).not.toContain("PENDING SANTI");
     }
-    expect(source).toContain("// PENDING SANTI: copy not approved");
   });
 
   it("a stored calendar date is written out in the customer's language, never shifted by a time zone", () => {

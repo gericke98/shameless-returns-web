@@ -572,3 +572,9 @@ Primitive (rule 2): Postgres primary-key uniqueness plus READ COMMITTED re-check
 
 ### Copy approval (2026-12-05)
 Santi approved every PENDING SANTI text ("ok to all"), plus: 3b with no markdown asterisks, and 1c retires "programada" on the normal lane. Markers removed; the test now asserts that none remain. Cutover gate "copy approval" is CLOSED.
+
+### Live approve-without-carrier check: decided (Santi, 2026-12-06)
+The FIRST real change-of-method case after the cutover IS the live check, with Santi watching. No synthetic case: Amphora approvals are irreversible and a fake return becomes a real ticket. History: the only empty-body PATCH approve, #310905 (2026-07-30), got no carrier, before Amphora fixed assignment in August. The design copes either way: the ask ticket plus confirmation gates "booked". If it fails, refund the collection fee; the customer keeps the SELF label. Gate CLOSED on that basis.
+
+### OPEN before cutover: collection vs drop-off (2026-12-06)
+57/84 Amphora returns are DHP (DHL Parcel, 10 EU countries), 27 UPS. #313772 (DE) and #313044 (IT), both DHP, got a drop-off label to print, while our emails (live collection email; the approved 1c and 2c texts) say "courier collects, nothing to print". Amphora exposes no pickup/drop-off field (company-api.yaml). Santi OK: ask Amphora on a ticket; until then the wording must cover both. Never infer the service from the carrier name (rule 4).

@@ -241,13 +241,13 @@ export async function GET(req: Request) {
           : `[returns] AUTO-APPROVE HELD — order ${label}`,
         enteredSettle
           ? [
-              `The daily auto-approve run threw while settling ${label}.`,
+              `The auto-approve run threw while settling ${label}.`,
               `Every effect is an operation in the settlement ledger, so nothing is paid twice: anything dispatched is judged from Shopify's evidence by the recovery cron.`,
               `Check the order's settlement operations if this repeats.`,
               `Error: ${describeError(error)}`,
             ].join("\n")
           : [
-              `The daily auto-approve run threw while EVALUATING ${label}, before any payout was attempted.`,
+              `The auto-approve run threw while EVALUATING ${label}, before any payout was attempted.`,
               `NO MONEY MOVED and nothing was written. The order is simply held for the next run.`,
               `Error: ${describeError(error)}`,
             ].join("\n")
@@ -299,7 +299,7 @@ async function alertNotSettled(label: string, reason: string) {
   await alertOps(
     `[returns] AUTO-APPROVE NOT SETTLED — order ${label}`,
     [
-      `The daily auto-approve run judged ${label} eligible and then could not pay it.`,
+      `The auto-approve run judged ${label} eligible and then could not pay it.`,
       `Reason: ${reason}`,
       rejected
         ? `Shopify REJECTED an effect, so that effect did not happen. Any other effect of the line already recorded done stays done and is never repeated — check the order's settlement operations.`

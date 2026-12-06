@@ -24,3 +24,9 @@ Next step: a HEAVY plan (orders). At exchange submit, reserve the replacement at
 - 18:43: PATCH /orders/{id} with `unblock_time` → **422 "Invalid properties: {'unblock_time'}"**. The same field wrapped in `{order:…}` → 422.
 - The release date can't be changed after creation; this matches UpdateOrderInput in the spec.
 - 18:44: cancelled (200). Stock back to 26 / 0 at 18:45.
+
+## Test 3 (18:49–19:01Z): does a held normal order keep the stock? (Santi's idea: hold → NEW at arrival)
+- 18:49: a normal (B2C) order was created, `API 8D0F0EC5-TEST-HOLD-20261206-3`, and held at NEW via POST /orders/{id}/hold → 200. Its status shows EXCEPTION_HOLD from 18:50.
+- For 10 minutes, stock stayed at **26 available / 0 committed**. A held order takes no stock: Amphora only allocates when it processes the order, and a held order isn't processed.
+- Not tested: holding an order AFTER it has been allocated (PROCESSING_A). Getting there means letting a normal order run, and the next status, PROCESSING, generates the carrier label. That is too close to a real shipment to try without Santi's OK.
+- 19:00: cancelled (200). All three test orders read CANCELLED at 19:01.

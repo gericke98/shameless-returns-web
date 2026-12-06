@@ -175,7 +175,7 @@ describe("docs/api/returns-gateway.md", () => {
       }
     };
     visit(dir);
-    expect(routes.length).toBe(5);
+    expect(routes.length).toBe(8);
     for (const file of routes) {
       const path = "/" + relative(join(ROOT, "app"), file).replace(/\/route\.ts$/, "").replace(/\[(\w+)\]/g, "{$1}");
       const methods = Array.from(readFileSync(file, "utf8").matchAll(/export async function (GET|POST|PUT|PATCH|DELETE)\b/g)).map((m) => m[1]);

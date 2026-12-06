@@ -30,12 +30,18 @@ export const GATEWAY_ERRORS = [
   "command-not-found",
   /** No collection request has that id. */
   "collection-request-not-found",
+  /** No confirm attempt has that id. */
+  "confirmation-not-found",
   /** The command was decided and refused; `refusal` says why (closed enum). */
   "refused",
   /** The idempotency key was already used with a different request. */
   "idempotency-conflict",
   /** Amphora could not be read: nothing was decided or written; ask again with the same key. */
   "unavailable",
+  /** The idempotency key was fenced (`POST …/fence`): that command did not happen and never will; nothing was decided or written. Use a new key. */
+  "fenced",
+  /** The key's stored records contradict each other (a claim with no decision): nothing was fenced; ops are alerted. */
+  "key-inconsistent",
 ] as const;
 export type GatewayError = (typeof GATEWAY_ERRORS)[number];
 

@@ -3,10 +3,12 @@ import "server-only";
 // one `invalid` answer — so each route stays a credential check, a parse,
 // one domain call and its answer (docs/api/returns-gateway.md).
 //
-// Status codes: 200 a read; 202 a command accepted (its effects run after);
-// 400 `invalid`; 404 `submission-not-found` | `command-not-found`; 409
-// `refused` (a closed `refusal`); 422 `idempotency-conflict`; 503
-// `unavailable` (Amphora unread, nothing decided). ids and money only: no
+// Status codes: 200 a read (or a fence's answer); 202 a command accepted (its
+// effects run after); 400 `invalid`; 404 `submission-not-found` |
+// `command-not-found` | `collection-request-not-found` |
+// `confirmation-not-found`; 409 `refused` (a closed `refusal`) | `fenced`;
+// 422 `idempotency-conflict`; 500 `key-inconsistent`; 503 `unavailable`
+// (Amphora unread, nothing decided). ids and money only: no
 // customer data and no provider text leaves through here.
 //
 // NOT "use server".
@@ -52,6 +54,14 @@ export const ConfirmBody = z.strictObject({
   by: text,
   idempotencyKey: z.uuid(),
 });
+
+/** POST …/fence (cm-plan G2-2): who fences, the same rule as the confirm `by`. */
+export const FenceBody = z.strictObject({
+  by: text,
+});
+
+/** A key named in a fence route's path: a strict uuid (cm-plan G2-2). */
+export const KeyId = z.uuid();
 
 /** 400 `invalid`, naming the fields (never echoing their values). */
 export function invalidAnswer(detail: string | z.ZodError): Response {

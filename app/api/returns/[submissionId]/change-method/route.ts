@@ -51,6 +51,9 @@ function answer(out: RequestOutcome): Response {
     }
     case "idempotency-conflict":
       return gatewayError(422, "idempotency-conflict", { commandId: out.changeId });
+    case "fenced":
+      // The key was fenced (POST …/commands/{id}/fence): this command did not happen and never will.
+      return gatewayError(409, "fenced", { commandId: out.changeId });
     case "invalid":
       return invalidAnswer(out.detail);
     case "not-found":

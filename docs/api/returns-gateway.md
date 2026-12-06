@@ -4,7 +4,7 @@ The HTTP API that `shameless-gateway` calls to change a self-shipped return
 (`SELF`) to an Amphora collection, and to record the collection date Amphora
 confirms. Plan: change-method C6 as amended by R3-8. Code: `app/api/returns/**`,
 `lib/server/gateway.ts`, `lib/server/gatewayAnswers.ts`, `lib/server/gatewayReturns.ts`,
-`lib/methodChange/*`, `lib/collection/*`.
+`lib/methodChange/*`, `lib/collection/*`, `lib/gateway/*` (the key fence, `drizzle/0028`).
 
 The gateway will not call `POST …/change-method` until the live
 approve-without-carrier check has passed and is recorded (plan R3-8).
@@ -32,10 +32,42 @@ approve-without-carrier check has passed and is recorded (plan R3-8).
   `1`–`8`, variant `8`/`9`/`a`/`b`, hex in either case; the Nil and Max UUIDs
   are accepted too). Anything else is **400** `invalid`. The same key with the same body answers the stored command
   (the same decision; nothing is decided, charged or sent twice). The same key
-  with a different body is **422** `idempotency-conflict`. A refusal is stored
-  too: to try again after a refusal, use a new key.
+  with a different body is **422** `idempotency-conflict`. A 422 is answered
+  only after the stored decision under that key was read: **422 ⇒ a stored
+  decision exists; GET it.** A refusal is stored too: to try again after a
+  refusal, use a new key.
 - **503 `unavailable`**: Amphora could not be read; nothing was decided or
   written. Ask again with the same key.
+- **409 `fenced`**: the key was fenced (`POST …/fence`, below): the command
+  under it did not happen and never will; nothing was decided, charged, sent
+  or written. Use a new key.
+
+### Recovering a lost answer (cm-plan G2)
+
+A POST whose answer you lost (a timeout, a 5xx) either was decided or was not;
+a GET alone cannot tell "not decided" from "being decided right now". So:
+
+1. **GET** the key: `GET /api/returns/commands/{idempotencyKey}` for a
+   method change, `GET /api/returns/collection-requests/confirmations/{idempotencyKey}`
+   for a confirm attempt. 200 → that is the decision; done.
+2. **404 → fence** the key: `POST /api/returns/commands/{idempotencyKey}/fence`
+   or `POST /api/returns/collection-requests/confirmations/{idempotencyKey}/fence`.
+   - `{"fenced": true, "fencedAt"}`: the command **did not happen**, and this
+     is now a stored fact — any later POST with that key (the gateway's, a
+     replay in flight, the operator CLI's) is **409 `fenced`** and does
+     nothing. Send a new command with a NEW key if you still want it.
+   - `{"fenced": false, "command" | "attempt"}`: it was decided (possibly
+     while you were asking — the fence waits for a decision in progress); the
+     body is exactly what its GET answers.
+
+The key's claim is the first statement of the decision's own transaction and
+the fence is a row under the same primary key, so exactly one of them wins: a
+fence never succeeds over a stored decision, and a decision never commits over
+a fence. A POST checks for a stored fence before anything else, so a fenced key
+prevents the decision and every provider call that would change anything
+(Stripe, Amphora writes, emails). An Amphora READ that a POST had already
+started before the fence was stored can still overlap it; that read decides
+and writes nothing.
 
 <!-- enum:error -->
 Generated from `GatewayError` (`lib/server/gateway.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
@@ -48,9 +80,12 @@ Generated from `GatewayError` (`lib/server/gateway.ts`) by tests/gatewayDoc.test
 | `submission-not-found` | No submission has that id. |
 | `command-not-found` | No method-change command has that id. |
 | `collection-request-not-found` | No collection request has that id. |
+| `confirmation-not-found` | No confirm attempt has that id. |
 | `refused` | The command was decided and refused; `refusal` says why (closed enum). |
 | `idempotency-conflict` | The idempotency key was already used with a different request. |
 | `unavailable` | Amphora could not be read: nothing was decided or written; ask again with the same key. |
+| `fenced` | The idempotency key was fenced (`POST …/fence`): that command did not happen and never will; nothing was decided or written. Use a new key. |
+| `key-inconsistent` | The key's stored records contradict each other (a claim with no decision): nothing was fenced; ops are alerted. |
 <!-- /enum:error -->
 
 ## GET /api/returns?shopifyOrderId={gid}
@@ -208,6 +243,7 @@ newer agreement version) is refused `price-changed`. `expectedState` must be
 | --- | --- |
 | 202 | `{commandId, state, payUrl?, payExpiresAt?}` — accepted. `state` is `committed` for a deduction or a waiver (no Stripe call), `awaiting_payment` for a pay link. `payUrl` / `payExpiresAt` are present once the Stripe link is attached (the customer is also emailed it); poll the command if absent. A replay answers the command's current `state`. |
 | 409 | `{"error":"refused","refusal","commandId"}` — refused at request (stored; a replay answers the same) |
+| 409 | `{"error":"fenced","commandId"}` — the key was fenced: nothing decided or stored; use a new key |
 | 422 | `{"error":"idempotency-conflict","commandId"}` — the key was used with another body or another return |
 | 400 | `invalid` (malformed JSON, a missing / extra / ill-typed field, a key that is not a UUID) |
 | 404 | `submission-not-found` |
@@ -274,6 +310,22 @@ The command as stored. Read-only.
 | `completion` | `completion` enum \| null | Set for `done`: how the customer was told. |
 | `effects` | object | For each `effect` name, `{state, resolution}` or null when the command has no such effect (yet). |
 | `effectUnknown` | boolean | An effect's outcome is `unknown`: an operator decides it (`resolve-effect`). |
+
+## POST /api/returns/commands/{commandId}/fence
+
+Make "no method change under this key" a stored fact (see *Recovering a lost
+answer*). `commandId` is the `idempotencyKey`; it must be a UUID (else **400**
+`invalid`).
+
+Body (required, no other field): `{"by": "<who fences>"}` — non-blank free
+text (the same rule as the confirm `by`), stored with the fence, never returned.
+
+| status | body |
+| --- | --- |
+| 200 | `{"fenced": true, "fencedAt"}` — no command existed: the key is fenced (a repeat answers the same `fencedAt`) |
+| 200 | `{"fenced": false, "command"}` — a command was decided under the key; `command` is its `GET /api/returns/commands/{commandId}` body |
+| 400 | `invalid` |
+| 500 | `key-inconsistent` — the key's stored records contradict each other; nothing fenced; ops are alerted |
 
 <!-- enum:failure -->
 Generated from `ChangeFailure` (`lib/methodChange/states.ts`) by tests/gatewayDoc.test.ts — do not edit by hand.
@@ -401,6 +453,7 @@ replay is compared with.
 | --- | --- |
 | 200 | `{confirmationId, requestId, state: "confirmed"}` |
 | 409 | `{"error":"refused","refusal","confirmationId","requestId"}` — `refusal` from `confirm-refusal` (stored) |
+| 409 | `{"error":"fenced","confirmationId"}` — the key was fenced: nothing stored, no email; use a new key |
 | 422 | `{"error":"idempotency-conflict","confirmationId"}` |
 | 400 | `invalid` (including a `requestId` that is not a UUID) |
 | 404 | `collection-request-not-found` |
@@ -419,3 +472,42 @@ Generated from `CollectionConfirmRefusal` (`lib/collection/refusals.ts`) by test
 | `message-ambiguous` | Amphora lists MORE than one message of its own with that stamp on that ticket: the stamp names none of them (K5). |
 | `date-past` | The date is before today (Europe/Madrid). |
 <!-- /enum:confirm-refusal -->
+
+## GET /api/returns/collection-requests/confirmations/{confirmationId}
+
+One confirm attempt, by its id (the `idempotencyKey` it was POSTed with) only.
+Read-only. Attempts are never changed or deleted, so an attempt stays readable
+after its collection request is invalidated or its parcel re-issued.
+
+| status | body |
+| --- | --- |
+| 200 | `{confirmationId, requestId, outcome, refusal, date, ticketId, messageStamp, bySha256, createdAt}` |
+| 404 | `{"error":"confirmation-not-found"}` — no attempt has that id (including an id that is not a UUID) |
+
+| field | type | meaning |
+| --- | --- | --- |
+| `confirmationId` | uuid | The attempt: the `idempotencyKey` it was POSTed with. |
+| `requestId` | uuid | The collection request it was for. |
+| `outcome` | `"confirmed"` \| `"refused"` | What was decided. |
+| `refusal` | `confirm-refusal` enum \| null | Set when `outcome` is `refused`. |
+| `date` | date | The `date` the attempt sent. |
+| `ticketId` | string | The `amphoraTicketId` the attempt sent. |
+| `messageStamp` | string | The `messageStamp` the attempt sent, exactly. |
+| `bySha256` | string | Lowercase hex SHA-256 of the UTF-8 bytes of the `by` the attempt sent (`by` itself is never returned): compare it with yours. |
+| `createdAt` | timestamp | When it was decided (ISO 8601 UTC). |
+
+## POST /api/returns/collection-requests/confirmations/{confirmationId}/fence
+
+Make "no confirm attempt under this key" a stored fact (see *Recovering a lost
+answer*). `confirmationId` is the `idempotencyKey`; it must be a UUID (else
+**400** `invalid`).
+
+Body (required, no other field): `{"by": "<who fences>"}` — non-blank free
+text, stored with the fence, never returned.
+
+| status | body |
+| --- | --- |
+| 200 | `{"fenced": true, "fencedAt"}` — no attempt existed: the key is fenced (a repeat answers the same `fencedAt`) |
+| 200 | `{"fenced": false, "attempt"}` — an attempt was decided under the key; `attempt` is its `GET …/confirmations/{confirmationId}` body |
+| 400 | `invalid` |
+| 500 | `key-inconsistent` — the key's stored records contradict each other; nothing fenced; ops are alerted |

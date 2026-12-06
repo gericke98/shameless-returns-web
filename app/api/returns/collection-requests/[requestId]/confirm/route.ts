@@ -44,6 +44,9 @@ function answer(out: ConfirmOutcome): Response {
       return gatewayJson(200, { confirmationId: out.confirmationId, requestId: out.requestId, state: out.state });
     case "idempotency-conflict":
       return gatewayError(422, "idempotency-conflict", { confirmationId: out.confirmationId });
+    case "fenced":
+      // The key was fenced (POST …/confirmations/{id}/fence): this attempt did not happen and never will.
+      return gatewayError(409, "fenced", { confirmationId: out.confirmationId });
     case "invalid":
       return invalidAnswer(out.detail);
     case "not-found":

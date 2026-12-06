@@ -25,11 +25,14 @@ const HANDLERS = new Set(["GET", "POST"]);
 describe("gateway routes (app/api/returns/**/route.ts)", () => {
   const files = routes();
 
-  it("there are the five", () => {
+  it("there are the eight", () => {
     expect(files.map((f) => relative(ROOT, f)).sort()).toEqual([
       "app/api/returns/[submissionId]/change-method/preview/route.ts",
       "app/api/returns/[submissionId]/change-method/route.ts",
       "app/api/returns/collection-requests/[requestId]/confirm/route.ts",
+      "app/api/returns/collection-requests/confirmations/[confirmationId]/fence/route.ts",
+      "app/api/returns/collection-requests/confirmations/[confirmationId]/route.ts",
+      "app/api/returns/commands/[commandId]/fence/route.ts",
       "app/api/returns/commands/[commandId]/route.ts",
       "app/api/returns/route.ts",
     ]);

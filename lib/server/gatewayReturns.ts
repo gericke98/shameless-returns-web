@@ -1,7 +1,8 @@
 import "server-only";
 // Change-method R3-8 item 1: the returns of one order, for the gateway —
 // read-only, by the order's Shopify id only (never by order name), ids and
-// state only.
+// state only. Also the one body of a method-change command as the gateway
+// answers it (`commandBody`, cm-plan G2 R2-2).
 //
 //   submissionId     the submission (every one the dashboard lists: proposals
 //                    that were replaced or expired unpaid are not returns)
@@ -33,6 +34,7 @@ import "server-only";
 import { sql } from "drizzle-orm";
 import { readQuery } from "@/db/drizzle";
 import type { CollectionRequestOwner, CollectionRequestState } from "@/lib/collection/states";
+import type { CommandView } from "@/lib/methodChange/command";
 import type { LaneMethod } from "@/lib/lifecycle/lanes";
 import { dashboardMember, type SubmissionState } from "@/lib/submissionStates";
 
@@ -100,3 +102,32 @@ function collectionOf(r: any): OrderReturnCollection | null {
     owner: String(r.collection_owner) as CollectionRequestOwner,
   };
 }
+
+/**
+ * A method-change command as the gateway answers it (GET
+ * /api/returns/commands/{id}, and a fence that finds the command decided,
+ * cm-plan G2 R2-2): the ONE body mapper, field by field from the command's view.
+ */
+export function commandBody(c: CommandView) {
+  return {
+    commandId: c.id,
+    submissionId: c.submissionId,
+    request: c.request,
+    state: c.state,
+    terminal: c.terminal,
+    refusal: c.refusal,
+    failure: c.failure,
+    error: c.error,
+    settlement: c.settlement,
+    amountCents: c.amountCents,
+    payUrl: c.payUrl,
+    payExpiresAt: c.payExpiresAt,
+    collectionRequestId: c.collectionRequestId,
+    askTicketId: c.askTicketId,
+    confirmedDate: c.confirmedDate,
+    completion: c.completion,
+    effects: c.effects,
+    effectUnknown: c.effectUnknown,
+  };
+}
+export type CommandBody = ReturnType<typeof commandBody>;

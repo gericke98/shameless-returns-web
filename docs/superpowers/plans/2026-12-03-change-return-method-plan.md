@@ -495,3 +495,77 @@ the cutover pending Santi's copy approval, gateway hand-off and the cutover gate
 - Confirm: `POST /api/returns/collection-requests/{id}/confirm`, `messageStamp` (exact raw Amphora `date`),
   `idempotencyKey` RFC 9562 UUID (zod v4), `by` non-blank free text. `ticketMessageId` and `/commands/{id}/confirm` are
   SUPERSEDED.
+
+---
+
+## G2 — gateway recovery: attempt lookup + key fence (2026-12-05, against 15d05f6)
+
+Source: shameless-gateway-c5's Codex review of its gateway plan (relayed 2026-12-05). Both gaps concern a POST whose answer the caller lost (timeout / 5xx).
+
+**Already true (no change):**
+- A replay of the SAME POST with the same key and body is safe. The decision INSERT is `ON CONFLICT (id) DO NOTHING` on the key (method_changes.id, collection_confirmations.id), followed by `answer()`.
+- 422 `idempotency-conflict` is produced only after a stored row under that key was read (request.ts `answer`, confirm.ts `answer`). Doc: "422 ⇒ a stored decision exists; GET it".
+
+**G2-1. Confirm attempt lookup.** `GET /api/returns/collection-requests/confirmations/{confirmationId}`, gateway-authenticated like `commands/{id}`.
+- Reads `collection_confirmations` by id only. The row is immutable and never deleted, so it stays readable after the request is invalidated or the parcel is reissued.
+- Answers `{confirmationId, requestId, outcome: 'confirmed'|'refused', refusal, date, ticketId, messageStamp, bySha256, createdAt}`.
+  - `date`, `ticketId` and `messageStamp` come from the stored canonical `request`.
+  - `bySha256` = lowercase hex SHA-256 of the stored `request.by` UTF-8 bytes (node:crypto). `by` itself is never returned (K8).
+- 404 `confirmation-not-found`.
+- One reader, `readConfirmation(id)` in lib/collection/confirm.ts. The POST's `answer()` uses it as well.
+
+**G2-2. Key fence: absence becomes a stored fact.**
+- Migration `0028_gateway_key_fences.sql` (additive):
+  `command_keys (kind text CHECK kind IN ('method-change','collection-confirmation'), id uuid, fenced_at timestamptz, fenced_by text, created_at timestamptz DEFAULT now(), PRIMARY KEY (kind, id), CHECK ((fenced_at IS NULL) = (fenced_by IS NULL)), CHECK (fenced_by IS NULL OR fenced_by ~ '[^[:space:]]'))`.
+  An immutability trigger allows no UPDATE and no DELETE.
+- **Claim inside the decision.** Both deciding transactions (requestMethodChange's `decide` transaction; confirmCollection's transaction) take two statements, placed BEFORE their locks:
+  - `INSERT INTO command_keys (kind, id) VALUES (...) ON CONFLICT (kind, id) DO NOTHING`;
+  - `SELECT assert_true(NOT EXISTS (SELECT 1 FROM command_keys WHERE kind=… AND id=… AND fenced_at IS NOT NULL), 'fenced:<kind>:<id>')`.
+  The primary key serialises a claim against a fence. The second inserter waits for the first to commit or roll back, and READ COMMITTED gives the next statement a fresh snapshot. RG001 carrying exactly that message maps to outcome `{kind:'fenced'}`, so nothing is decided, charged or sent.
+  Pre-check (an optimisation only, not the authority): before the Amphora read, a stored fence answers `fenced` at once.
+- **Fence.** `fenceKey(kind, id, by)` in a new lib/gateway/fence.ts runs one transaction:
+  - `INSERT INTO command_keys (kind,id,fenced_at,fenced_by) VALUES (…, now(), by) ON CONFLICT DO NOTHING RETURNING id`.
+  - Inserted → `{fenced:true, fencedAt}`.
+  - Not inserted → read the key's row. A fence → `{fenced:true}` (idempotent). A claim → read the decision row (method_changes / collection_confirmations) and return it as GET would, `{fenced:false, command|attempt}`.
+  - A claim whose decision row is missing cannot exist: claim and decision commit in one transaction. If it is seen anyway, the answer is 500 with an ops alert, never a fence.
+- **Routes:**
+  - `POST /api/returns/commands/{commandId}/fence` and `POST /api/returns/collection-requests/confirmations/{confirmationId}/fence`.
+  - Body `{by}`: non-blank, the same rule as the confirm `by`. The id must be a strict uuid (zod v4 `z.uuid()`).
+  - 200 with the answer above. A POST to a fenced key gets 409 `fenced`.
+- **CLI:** scripts/collection.ts confirm and the method-change CLI hit the same claim, so a fenced key refuses there too. No CLI fence command.
+- **Keys not covered:** preview (writes nothing). Customer cancel commands are not gateway-posted, so they are out of scope.
+- **Doc:** docs/api/returns-gateway.md gets both routes, 409 `fenced`, the 422 statement, and the recovery recipe: lost answer → GET → 404 → fence → `fenced:true` means "did not happen", a fact; `fenced:false` gives the decision.
+- **Tests:**
+  - fence then POST → 409, and zero rows in method_changes, submission_payments, shipment_effects and collection_*;
+  - POST then fence → the stored decision;
+  - concurrency: fence and POST racing on two connections; exactly one wins, and both answers agree;
+  - fenced key replay;
+  - a GET of a confirmation after its request is invalidated;
+  - bySha256;
+  - every route's 401/503 gate.
+
+Primitive (rule 2): Postgres primary-key uniqueness plus READ COMMITTED re-check, the same mechanism the existing `ON CONFLICT (id)` replay uses. No advisory lock and no timeout. This is the store-side half of the idempotency-key pattern (cf. Stripe idempotency keys); no library primitive fits a cross-call abandon.
+
+### G2 REV 2 (Codex r1 REVISE: P1 + P2, both adopted)
+
+- **R2-1 (P1) — every decision has an unfenced key, by construction.**
+  - (a) Adoption: G2 ships in the SAME cutover deploy as 0025–0027, and 0028 runs with them inside the pause. method_changes and collection_confirmations do not exist on prod before that deploy, so no pre-G2 writer ever writes them on prod.
+  - (b) 0028 backfills in its own transaction: `INSERT INTO command_keys (kind,id) SELECT 'method-change', id FROM method_changes UNION ALL SELECT 'collection-confirmation', id FROM collection_confirmations ON CONFLICT DO NOTHING`. This covers preview branches that already hold rows.
+  - (c) The fence's own definition is "no decision exists". Its INSERT is `… SELECT … WHERE NOT EXISTS (decision row with that id)`, so a fence never succeeds over a stored decision, even one with no claim.
+  - Tests:
+    - a fence on a pre-existing decision with its key row deleted answers the decision, not `fenced`;
+    - a fence on a backfilled key answers the decision.
+- **R2-2 (P2) — capability and shape.**
+  - `fenceKey(target: SystemTarget, kind, id, by)`. The route mints `systemTarget('gateway-fence')` after `gatewayRefusal`; `by` is attribution only.
+  - One fixed `writeDb(target).transact([...])` batch: the fence INSERT (with R2-1c) `RETURNING`. After commit, the JS branches on the result: inserted → `fenced:true`. Otherwise it READS the key row and the decision via the shared projections (`readCommand` + the commands GET body mapper, extracted to lib/server/gatewayReturns.ts or a sibling; `readConfirmation` + its mapper).
+- **R2-3** RG001 → `fenced` only when SQLSTATE is RG001 AND the message equals the locally built `fenced:<kind>:<id>`. Every other RG001 propagates.
+- **R2-4** Doc: the pre-check prevents a decision and every mutating provider call. An Amphora READ already in flight can still overlap a fence.
+- **R2-5** Add a two-connection identical-key POST regression: one agreement-version increment, one wake, one effect set (the safety rests on commit.ts commitPending's wake guard).
+
+### G2 build record (2026-12-05)
+- Commits: d648ce7 (0028, claim in both deciding transactions, readConfirmation), 97374c6 (fence, lookup routes, 409 fenced, doc), b8625f8 (tests), then 839fcf2 (test-only: `weekdayAfter`, so weekend runs no longer collide on dates; this fixed 3 failures that also failed on 15d05f6).
+- Implementer deviations, accepted by Codex: claim helpers in lib/gateway/commandKeys.ts (import cycle); pre-check after the stored-answer read and before not-found; a repeat fence returns the stored fencedAt; 500 `key-inconsistent` + ops alert; 409 bodies carry the key; non-uuid fence id → 400.
+- Checks: new tests 70/70 (38 PGlite + 5 pg16 races + shape/doc); revert proof: removing the claim fails all 5 race tests; full suite 2626 passed / 3 failed (the date collision, now fixed) / 1 skipped; tsc 0; eslint 0.
+- Codex code review (codex-g2-code.md): SHIP, no P1/P2, every mechanism FOUNDATION. It relies on R2-1a.
+- **Cutover checklist:** 0028 runs right after 0027 inside the same pause, before the deploy.
+- Pushed to origin/feat/change-method @ 839fcf2. 0028 is applied on the preview branch DB.

@@ -90,4 +90,3 @@ Official primitives:
 ## Cutover gates added
 - 0029 applied.
 - D7 backfill run.
-- Amphora's answer on fees (Q3) known, or Santi accepts the unknown.

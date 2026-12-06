@@ -18,3 +18,9 @@ Not tested:
 - the weekday warehouse behaviour (this test ran on a Sunday).
 
 Next step: a HEAVY plan (orders). At exchange submit, reserve the replacement at Amphora. At settlement, cancel the reservation and create the exchange order. If the return is cancelled or rejected, cancel the reservation. Refresh unblock_time while the return is in transit. This closes the sold-out holds class (#312807, #312888, and the 7 cases from the FX rollout).
+
+## Test 2 (18:31–18:45Z): can the release date be moved?
+- 18:31: a second reservation was created, `API 8D0F0EC5-TEST-RESERVE-20261206-2`. It was reserved by 18:42 (stock 25 available / 1 committed).
+- 18:43: PATCH /orders/{id} with `unblock_time` → **422 "Invalid properties: {'unblock_time'}"**. The same field wrapped in `{order:…}` → 422.
+- The release date can't be changed after creation; this matches UpdateOrderInput in the spec.
+- 18:44: cancelled (200). Stock back to 26 / 0 at 18:45.

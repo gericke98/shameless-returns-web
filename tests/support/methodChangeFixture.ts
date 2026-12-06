@@ -66,6 +66,14 @@ export function weekdayIn(days: number, from = new Date()): string {
   return d.toISOString().slice(0, 10);
 }
 
+/** The first weekday strictly after `date` (YYYY-MM-DD): a second date a test needs DIFFERENT from the first, whatever day it runs. */
+export function weekdayAfter(date: string): string {
+  const d = new Date(`${date}T00:00:00Z`);
+  do d.setUTCDate(d.getUTCDate() + 1);
+  while (d.getUTCDay() === 0 || d.getUTCDay() === 6);
+  return d.toISOString().slice(0, 10);
+}
+
 /** The next Saturday at least `days` ahead. */
 export function saturdayIn(days: number, from = new Date()): string {
   const madrid = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Madrid", year: "numeric", month: "2-digit", day: "2-digit" }).format(from);

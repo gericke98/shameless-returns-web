@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
-import { changeableSelf, exactlyIn, pendingRecord, saturdayIn, weekdayIn } from "./support/methodChangeFixture";
+import { changeableSelf, exactlyIn, pendingRecord, saturdayIn, weekdayAfter, weekdayIn } from "./support/methodChangeFixture";
 
 // Change-method C6 / R3-8 — POST /api/returns/{id}/change-method on the REAL
 // migrations (PGlite), through the REAL domain and its after-commit work
@@ -179,7 +179,7 @@ describe("refused (409) and conflict (422)", () => {
     const { submissionId } = await changeableSelf(q, ORDER);
     await post(submissionId, body());
     expect(await post(submissionId, body({ reason: "something else" }))).toEqual({ status: 422, body: { error: "idempotency-conflict", commandId: KEY } });
-    expect(await post(submissionId, body({ pickupDate: weekdayIn(8) }))).toMatchObject({ status: 422 });
+    expect(await post(submissionId, body({ pickupDate: weekdayAfter(weekdayIn(6)) }))).toMatchObject({ status: 422 });
     expect(await q(`SELECT request->>'reason' AS reason FROM method_changes WHERE id = $1`, [KEY])).toEqual([{ reason: "customer cannot get to a drop-off point" }]);
   });
 

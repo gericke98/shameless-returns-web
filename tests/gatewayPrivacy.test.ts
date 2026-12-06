@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
-import { AMPHORA_ORDER, changeableSelf, exactlyIn, pendingRecord, weekdayIn } from "./support/methodChangeFixture";
+import { AMPHORA_ORDER, changeableSelf, exactlyIn, pendingRecord, weekdayAfter, weekdayIn } from "./support/methodChangeFixture";
 
 // Change-method R3-8 item 7: the gateway answers ids and money only — NO
 // customer email, name, address or phone in any response. Every route is
@@ -161,7 +161,7 @@ describe("no customer data in any gateway answer", () => {
     const at = `https://x.test/api/returns/collection-requests/${requestId}/confirm`;
     await call("confirm refused", () => confirm(post(at, { date: weekdayIn(7), amphoraTicketId: TICKET, messageStamp: "nope", by: "agent", idempotencyKey: KEY(6) }), req(requestId)));
     await call("confirm", () => confirm(post(at, { date: weekdayIn(7), amphoraTicketId: TICKET, messageStamp: STAMP, by: "agent", idempotencyKey: KEY(7) }), req(requestId)));
-    await call("confirm conflict", () => confirm(post(at, { date: weekdayIn(8), amphoraTicketId: TICKET, messageStamp: STAMP, by: "agent", idempotencyKey: KEY(7) }), req(requestId)));
+    await call("confirm conflict", () => confirm(post(at, { date: weekdayAfter(weekdayIn(7)), amphoraTicketId: TICKET, messageStamp: STAMP, by: "agent", idempotencyKey: KEY(7) }), req(requestId)));
     for (const id of [KEY(1), KEY(2), KEY(3), KEY(9)]) await call("command", () => command(get(`https://x.test/api/returns/commands/${id}`), cmd(id)));
     for (const id of ["500", "600"]) {
       await call("list after", () => list(get(`https://x.test/api/returns?shopifyOrderId=${encodeURIComponent(`gid://shopify/Order/${id}`)}`)));

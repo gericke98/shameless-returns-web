@@ -2,7 +2,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { settlementDatabase } from "./support/settlementDb";
 import { confirmRequest } from "./support/collectionFixture";
-import { changeableSelf, pendingRecord, weekdayIn } from "./support/methodChangeFixture";
+import { changeableSelf, pendingRecord, weekdayAfter, weekdayIn } from "./support/methodChangeFixture";
 
 // Change-method B2 section 9: once a change committed, /success is the
 // change's — "we're arranging your collection for <requested date>" before a
@@ -125,7 +125,7 @@ describe("the page, read from the database", () => {
     expect(html).toContain("arranging");
     expect(html).not.toContain(t.success.collectionBookedFor.split("{date}")[0]);
 
-    const confirmed = weekdayIn(8);
+    const confirmed = weekdayAfter(requested);
     // cm-plan N1: the date is the change's collection request's (confirmCollection).
     await q(`UPDATE method_changes SET state = 'confirmed', ticket_id = 't' WHERE id = $1`, [CHANGE]);
     const [{ id: requestId }] = await q(`SELECT id FROM collection_requests WHERE method_change_id = $1`, [CHANGE]);

@@ -1,0 +1,20 @@
+# Amphora stock reservation: live test 2026-12-06 (Santi OK'd)
+
+This supersedes the FX rev 2 residual "Amphora allocates nothing for a NEW order; nothing on our side can close this".
+
+| Time (UTC) | Step | Result |
+|---|---|---|
+| 17:58 | POST /Shameless/orders: id TEST-RESERVE-20261206-1, B2B, flags [reserve_stock], unblock_time 2026-12-20T17:58Z, 1 × 20262004 (Icon Velvet L), shipped to Amphora's own warehouse | 201 `{}` |
+| 17:58–18:04 | GET orders | Amphora's id is `API 8D0F0EC5-TEST-RESERVE-20261206-1` (the order is not found by `?ids=<our id>`, only by order_names). Status NEW; stock 26 available / 0 committed |
+| 18:05 | GET orders + inventory | **PROCESSING_RESERVED_STOCK**; stock **25 available / 1 committed** |
+| 18:05 | POST /orders/{id}/cancel | 200 "cancelled successfully" |
+| 18:06 | GET orders + inventory | CANCELLED; stock back to 26 / 0 |
+
+Tested: reserving takes about 7 minutes; the reserved unit leaves `available` (which is what Amphora syncs to sell); cancelling releases it.
+Not tested:
+- what happens at unblock_time (presumably preparation starts, so the reservation must be cancelled before then or replaced);
+- whether the reservation can become the customer's shipment, or must be swapped for the Shopify exchange order (cancel the reservation, then orderCreate, with a short gap);
+- whether reserving shows up in Shopify's stock straight away;
+- the weekday warehouse behaviour (this test ran on a Sunday).
+
+Next step: a HEAVY plan (orders). At exchange submit, reserve the replacement at Amphora. At settlement, cancel the reservation and create the exchange order. If the return is cancelled or rejected, cancel the reservation. Refresh unblock_time while the return is in transit. This closes the sold-out holds class (#312807, #312888, and the 7 cases from the FX rollout).

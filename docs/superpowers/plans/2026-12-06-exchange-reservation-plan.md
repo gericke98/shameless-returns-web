@@ -24,7 +24,7 @@ Official primitives:
 ## Amphora facts the design depends on
 - **Reserving works** (tested above).
 - **Amphora picks the order id.** It assigns `API <hex>-<our id>`, so GET ?ids=<our id> finds nothing and the order is found by `order_names`. We therefore send a unique `name` (`#RSV-<reservation id>`) and store Amphora's id once we read it back.
-- **A reservation can't be changed or converted.** `unblock_time`, `preparation_type` and the items are not in UpdateOrderInput. It can't be extended or turned into the customer's shipment.
+- **A reservation can't be changed or converted.** `unblock_time`, `preparation_type` and the items are not in UpdateOrderInput, and a live PATCH of `unblock_time` returned 422 "Invalid properties" (test 2, 6 Dec). It can't be extended or turned into the customer's shipment.
 - **The real exchange order is a Shopify orderCreate** (`lib/settlement/effects.ts:58-65,124`). Amphora imports it through its connector, and an imported NEW order holds nothing until it is prepared (foundation-plan:92-93).
 
 ## Design
@@ -73,7 +73,7 @@ Official primitives:
 ## Questions for Amphora (none of them block the build)
 - Q1: What happens at `unblock_time`?
 - Q2: Can a reserve_stock order be linked to or replaced by the Shopify order without a gap?
-- Q3: Do these orders cost anything (B2B handling fees)?
+- Q3 (cost): answered by Santi on 6 Dec, there is no cost.
 
 ## Tests
 - Fake Amphora `/orders` in `tests/support/fakeProviders.ts`.

@@ -20,6 +20,12 @@ import "server-only";
 //      compare-and-set (payLink.ts); a commit's effects are started and its
 //      wake delivered (afterCommit.ts).
 //
+// cm-plan G2-2, the key fence: the transaction in 3 starts with the change
+// id's CLAIM (lib/gateway/commandKeys.ts), before its locks. A key fenced by
+// POST /api/returns/commands/{id}/fence rolls the decision back (`fenced`:
+// nothing decided, charged or sent); a stored fence is answered before
+// Amphora is read (the pre-check).
+//
 // NOT "use server".
 import { sql } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
@@ -27,6 +33,7 @@ import { lifecycleLockPrefix } from "@/lib/lifecycle/effects";
 import { getAmphoraReturnsByIds } from "@/lib/server/amphora";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { describeError } from "@/lib/describeError";
+import { claimStatements, isFencedRefusal, keyFenced } from "@/lib/gateway/commandKeys";
 import { commitStatements } from "./commit";
 import { refusalQuery } from "./eligibility";
 import { payLinkKey } from "./keys";
@@ -96,6 +103,8 @@ export type MethodChangeView = {
 export type RequestOutcome =
   | { kind: "answered"; change: MethodChangeView; replayed: boolean }
   | { kind: "idempotency-conflict"; changeId: string }
+  /** G2-2: the key is fenced — this command did not happen and never will; nothing was decided or written. */
+  | { kind: "fenced"; changeId: string }
   | { kind: "invalid"; detail: string }
   | { kind: "not-found" }
   | { kind: "unavailable"; detail: string };
@@ -373,6 +382,8 @@ export async function requestMethodChange(
     if (stored.kind !== "answered") return stored;
     return finish(mint(String((await readChange(input.changeId)).order_id)), true);
   }
+  // G2-2 pre-check (the claim below is the authority): a fenced key reads nothing more.
+  if (await keyFenced("method-change", input.changeId)) return { kind: "fenced", changeId: input.changeId };
 
   const snap = await readSnapshot(input.submissionId);
   if (!snap) return { kind: "not-found" };
@@ -435,7 +446,8 @@ export async function requestMethodChange(
     )
     SELECT (SELECT count(*) FROM ins)::int AS inserted`;
 
-  const statements = [...locks, decide];
+  // The key's claim first, before the locks (G2-2).
+  const statements = [...claimStatements("method-change", input.changeId), ...locks, decide];
   // Nothing to pay (deducted or waived): C4 commits in this transaction.
   if (snap.shipmentId && t.settlement !== "pay-link") {
     statements.push(
@@ -449,7 +461,12 @@ export async function requestMethodChange(
     );
   }
   const job = mint(snap.orderId);
-  await writeDb(job).transact(statements);
+  try {
+    await writeDb(job).transact(statements);
+  } catch (error) {
+    if (isFencedRefusal(error, "method-change", input.changeId)) return { kind: "fenced", changeId: input.changeId };
+    throw error;
+  }
 
   const decided = await answer(false);
   if (!decided) return { kind: "not-found" };

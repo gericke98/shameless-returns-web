@@ -52,7 +52,14 @@ export const MIGRATIONS = [
   "drizzle/0025_method_changes.sql",
   "drizzle/0026_cancel_commands_and_collection.sql",
   "drizzle/0027_collection_requests.sql",
+  "drizzle/0028_gateway_key_fences.sql",
 ];
+
+/**
+ * drizzle/0028 (G2): the command keys — immutable (no UPDATE, no DELETE by
+ * trigger), so emptied by TRUNCATE, which fires no row trigger.
+ */
+export const COMMAND_KEYS_RESET = `TRUNCATE command_keys;`;
 
 /**
  * drizzle/0027 (N1): the collection requests, their confirmations and
@@ -125,6 +132,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
   const withMethodChanges = migrations.includes("drizzle/0025_method_changes.sql");
   const withCancelCommands = migrations.includes("drizzle/0026_cancel_commands_and_collection.sql");
   const withCollection = migrations.includes("drizzle/0027_collection_requests.sql");
+  const withCommandKeys = migrations.includes("drizzle/0028_gateway_key_fences.sql");
   const pg = new PGlite();
   const ready = (async () => {
     await pg.exec(createTableFromSchema(schema.orders));
@@ -149,6 +157,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
       ${withMethodChanges ? METHOD_CHANGES_RESET_HEAD : ""}
       ${withCancelCommands ? CANCEL_COMMANDS_RESET : ""}
       ${withCollection ? COLLECTION_RESET : ""}
+      ${withCommandKeys ? COMMAND_KEYS_RESET : ""}
       ${withParcels ? PARCEL_TABLES_RESET : ""}
       ${withSelfWoken ? "UPDATE return_submissions SET self_woken_attempt_id = NULL WHERE self_woken_attempt_id IS NOT NULL;" : ""}
       DELETE FROM tracking_attempts; DELETE FROM shipment_effects; DELETE FROM return_labels;

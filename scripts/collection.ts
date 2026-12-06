@@ -15,6 +15,8 @@
  * exactly as scripts/amphora-tickets.ts prints it from tickets/get — it selects
  * the message within what confirm reads (a message has no other id). `--key`
  * makes a retry the same attempt; without it a new one is minted and printed.
+ * A key the gateway fenced (POST …/confirmations/{id}/fence, cm-plan G2) is
+ * refused here too (`fenced`): the same claim, in the same transaction.
  * Without --write it only reads and says what it would do.
  *
  * The cutover (cm-plan N1 R2-4 / R3-b, lib/collection/cutover.ts): AMPHORA

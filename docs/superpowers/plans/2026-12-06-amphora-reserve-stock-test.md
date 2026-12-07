@@ -30,3 +30,40 @@ Next step: a HEAVY plan (orders). At exchange submit, reserve the replacement at
 - For 10 minutes, stock stayed at **26 available / 0 committed**. A held order takes no stock: Amphora only allocates when it processes the order, and a held order isn't processed.
 - Not tested: holding an order AFTER it has been allocated (PROCESSING_A). Getting there means letting a normal order run, and the next status, PROCESSING, generates the carrier label. That is too close to a real shipment to try without Santi's OK.
 - 19:00: cancelled (200). All three test orders read CANCELLED at 19:01.
+
+## L1 + L2 (2026-12-07, Santi OK'd "go"): out of stock, and release timing
+Same body as before: B2B, flags [reserve_stock], unblock_time +14 d, shipped to Amphora's own warehouse, price 0, warehouse_remark "TEST de reserva de stock, NO PREPARAR".
+
+**L1, SKU 20261103 (0 available, 0 committed, 0 reserved), order `API 8D0F0EC5-TEST-RESERVE-20261207-L1`:**
+
+| Time (UTC) | Status | Stock |
+|---|---|---|
+| 05:49 | 201, NEW | 0 available, 0 reserved |
+| 05:56 (after ~7 min) | **EXCEPTION** | 0 available, 0 reserved |
+| 05:57–05:59 | EXCEPTION | **reserved_quantity 1** |
+| 06:00:06 | cancel → 200 | |
+| 06:00:50 | still EXCEPTION | reserved_quantity 0 |
+| 06:01:13 | CANCELLED | 0 |
+
+- An out-of-stock reservation goes to EXCEPTION at the same ~7-minute allocation point. It is not refused at POST, and it does not stay NEW.
+- It then holds a backorder claim (`reserved_quantity` 1). It would take the next unit that arrives, ahead of any other order. That is why `short` must be released at once (R2-3 already says so).
+
+**L2, SKU 20262004 (26 available), order `API 8D0F0EC5-TEST-RESERVE-20261207-L2`:**
+
+| Time (UTC) | Status | Stock |
+|---|---|---|
+| 05:49 | NEW | |
+| ~05:56 | PROCESSING_RESERVED_STOCK | 25 available / 1 committed |
+| 05:56:09 | cancel → 200 | |
+| 05:56:34, 05:56:51 | still PROCESSING_RESERVED_STOCK | still 25 / 1 |
+| 05:57:08 | **CANCELLED** | **26 / 0, in the same read** |
+| 05:57:08–05:59:50 | CANCELLED | 26 / 0 |
+
+- A 200 on cancel does not mean released: the order stays reserved for up to ~60 s afterwards.
+- In both tests, status CANCELLED was never seen while the stock was still held. In L2 the stock was freed in the same read; in L1 it was freed just before. So "CANCELLED by GET" is a safe release confirmation (R2-5).
+
+**Effect on the build (R2-3 is now confirmed, not provisional):**
+- PROCESSING_RESERVED_STOCK → `reserved`.
+- EXCEPTION → `short`, with an immediate release effect and an alert.
+- NEW 30 min after creation → `unknown`. The 30-minute threshold is kept: both tests allocated at about 7 min.
+- The release confirms only on CANCELLED. A 200 alone keeps the effect `dispatched` until the observer sees CANCELLED.

@@ -227,7 +227,7 @@ export async function observeStockHolds(deps: ObserverDeps, options: { deadline:
       SELECT e.id, sh.order_id FROM shipment_effects e
         JOIN return_shipments sh ON sh.id = e.shipment_id
        WHERE e.kind = 'amphora_reserve_release' AND e.stock_hold_id IS NOT NULL AND e.state = 'dispatched'
-         AND (e.evidence ->> 'awaitingConfirmation') = 'true'
+         AND e.awaiting_confirmation_at IS NOT NULL
        ORDER BY e.dispatched_at, e.id
        LIMIT ${limit}`)
   );

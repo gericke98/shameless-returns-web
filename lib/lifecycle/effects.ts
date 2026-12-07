@@ -187,6 +187,8 @@ export type EffectRow = {
   collection_request_id?: string | null;
   /** drizzle/0029: the Amphora stock hold this reserve or release is for, if it is one. */
   stock_hold_id?: string | null;
+  /** drizzle/0029: the provider accepted this send; its effect awaits a later read (`awaiting-confirmation`). */
+  awaiting_confirmation_at?: Date | string | null;
 };
 
 /**
@@ -214,7 +216,7 @@ export type DispatchOutcome =
    * ACCEPTED the request, and its effect is confirmed only by a later read of
    * the provider (`reconcile`) — an Amphora cancel answers 200 while the order
    * stays reserved for up to ~60 s. The row stays `dispatched` (its claim
-   * kept), marked `awaitingConfirmation` in its evidence; whoever re-enters it
+   * kept), with `awaiting_confirmation_at` set (drizzle/0029); whoever re-enters it
    * inside the send fence reads again and confirms, or leaves it dispatched;
    * past the fence, re-entry is the ordinary one (read, else `unknown`).
    */
@@ -861,7 +863,7 @@ async function release(scope: EffectScope, effectId: string, token: string, reas
   await writer(scope).execute(sql`
     UPDATE shipment_effects
        SET state = 'undispatched', claim_token = NULL, generation = NULL, request = NULL,
-           dispatched_at = NULL, outcome_at = NULL, last_error = ${reason}
+           dispatched_at = NULL, outcome_at = NULL, awaiting_confirmation_at = NULL, last_error = ${reason}
      WHERE id = ${effectId} AND claim_token = ${token} AND state IN (${CLAIMANT_STATES})`);
 }
 
@@ -1193,20 +1195,22 @@ async function afterLostClaim<Req>(spec: EffectSpec<Req>, row: EffectRow): Promi
 
 /**
  * The claimant's provider accepted the request; its effect awaits a later
- * read. The row stays `dispatched` (claim kept), marked in its evidence.
+ * read. The row stays `dispatched` (claim kept), with `awaiting_confirmation_at`
+ * set — explicit state (drizzle/0029); `last_error` says why it is not confirmed.
  */
 async function markAwaitingConfirmation(scope: EffectScope, effectId: string, token: string, reason: string, evidence: unknown): Promise<boolean> {
   const rows = rowsOf(
     await writer(scope).execute(sql`
       UPDATE shipment_effects
-         SET evidence = ${JSON.stringify({ awaitingConfirmation: true, reason, answer: evidence ?? null })}::jsonb, last_error = NULL
+         SET awaiting_confirmation_at = now(), last_error = ${reason},
+             evidence = COALESCE(${evidence === undefined ? null : JSON.stringify(evidence)}::jsonb, evidence)
        WHERE id = ${effectId} AND claim_token = ${token} AND state = 'dispatched'
       RETURNING id`)
   );
   return rows.length === 1;
 }
 
-const awaitsConfirmation = (row: EffectRow) => (row.evidence as { awaitingConfirmation?: unknown } | null)?.awaitingConfirmation === true;
+const awaitsConfirmation = (row: EffectRow) => row.awaiting_confirmation_at !== null && row.awaiting_confirmation_at !== undefined;
 
 /** Still inside its send fence, by the DATABASE's clock (as resolveEffect decides it). */
 async function insideSendFence(effectId: string): Promise<boolean> {
@@ -1229,7 +1233,7 @@ async function reenter<Req>(spec: EffectSpec<Req>, row: EffectRow): Promise<Effe
       }
       return afterLostOutcome(spec, row.id);
     }
-    return { status: "dispatched", effectId: row.id, reason: (row.evidence as { reason?: string }).reason ?? "awaiting confirmation" };
+    return { status: "dispatched", effectId: row.id, reason: row.last_error ?? "awaiting confirmation" };
   }
   if (spec.reconcile && row.claim_token) {
     const found = await spec.reconcile(row);

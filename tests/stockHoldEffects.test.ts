@@ -227,6 +227,10 @@ describe("the release (R2-5): confirmed ONLY on CANCELLED read back", () => {
     const release = await effectOf(hold.id, "amphora_reserve_release");
     expect(await run(s, release)).toMatchObject({ status: "dispatched" });
     expect(await effectOf(hold.id, "amphora_reserve_release")).toMatchObject({ state: "dispatched" });
+    // P2-4: explicit state, a column — never a flag inside the evidence.
+    const sentRow = await effectOf(hold.id, "amphora_reserve_release");
+    expect(sentRow.awaiting_confirmation_at).not.toBeNull();
+    expect(sentRow.evidence?.awaitingConfirmation).toBeUndefined();
     expect(await holdOf(s.id)).toMatchObject({ state: "reserved" });
     expect(await alerts()).toEqual([]);
     // The observer reads again: still reserved → still dispatched; never a second cancel.

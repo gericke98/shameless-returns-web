@@ -21,9 +21,23 @@
 --                         Amphora refused to cancel a reservation — the order
 --                         moved past reservation; a human decides).
 --
--- Additive: one new table, one nullable column, widened CHECKs. Old code
--- never writes the new kinds or the new cause. Run as one transaction, after
--- 0028:
+--   stock_hold_decisions  an operator's decision on ONE hold (by, evidence,
+--                         decided_at, its own id): cancelled by hand at
+--                         Amphora, Amphora's order id attached, or nothing
+--                         at Amphora (scripts/resolve-stock-hold.ts).
+--   shipment_effects.awaiting_confirmation_at
+--                         a send the provider accepted whose effect is
+--                         confirmed only by a later read (live check L2: an
+--                         Amphora cancel answers 200 while the order stays
+--                         reserved for up to ~60 s).
+--
+-- Additive: two new tables, two nullable columns, widened CHECKs. Old code
+-- never writes the new kinds or the new cause.
+--
+-- DEPLOY ORDER: apply BEFORE the deploy that ships this code — lifecycle
+-- recovery (*/15) reads shipment_effects.stock_hold_id and
+-- awaiting_confirmation_at and amphora_stock_holds on its first run. Run as
+-- one transaction, after 0028:
 --   psql -X --set=ON_ERROR_STOP=on --single-transaction -f drizzle/0029_amphora_stock_holds.sql
 
 CREATE TABLE IF NOT EXISTS "amphora_stock_holds" (
@@ -56,8 +70,8 @@ CREATE TABLE IF NOT EXISTS "amphora_stock_holds" (
   -- matched; `settled` at admission; `expired`; `short`; `not-reserved` when
   -- nothing was ever held), written when the release is decided.
   "release_reason" text
-    CHECK ("release_reason" IN ('cancelled', 'settled', 'refunded', 'approved', 'voided', 'manual',
-                                'disposition', 'expired', 'short', 'not-reserved')),
+    CHECK ("release_reason" IN ('cancelled', 'failed', 'not-accepted', 'settled', 'refunded', 'approved', 'voided',
+                                'manual', 'disposition', 'expired', 'short', 'not-reserved')),
   "release_requested_at" timestamp with time zone,
   "released_at" timestamp with time zone,
   CONSTRAINT "amphora_stock_holds_submission_fk"
@@ -96,6 +110,26 @@ ALTER TABLE "shipment_effects" ADD CONSTRAINT "shipment_effects_stock_hold_check
 -- One reserve and one release per hold.
 CREATE UNIQUE INDEX IF NOT EXISTS "shipment_effects_stock_hold_uq"
   ON "shipment_effects" ("stock_hold_id", "kind") WHERE "stock_hold_id" IS NOT NULL;
+
+-- R2-5 (and L2): a send the provider accepted, awaiting the read that confirms it.
+ALTER TABLE "shipment_effects" ADD COLUMN IF NOT EXISTS "awaiting_confirmation_at" timestamp with time zone;
+ALTER TABLE "shipment_effects" DROP CONSTRAINT IF EXISTS "shipment_effects_awaiting_confirmation_check";
+ALTER TABLE "shipment_effects" ADD CONSTRAINT "shipment_effects_awaiting_confirmation_check"
+  CHECK ("awaiting_confirmation_at" IS NULL OR "dispatched_at" IS NOT NULL);
+
+-- An operator's decision on a hold the system cannot end by itself.
+CREATE TABLE IF NOT EXISTS "stock_hold_decisions" (
+  "id" uuid PRIMARY KEY,
+  "hold_id" uuid NOT NULL REFERENCES "amphora_stock_holds" ("id"),
+  "decision" text NOT NULL CHECK ("decision" IN ('cancelled-by-hand', 'attach', 'nothing-at-amphora')),
+  -- `attach` only: the Amphora order id the operator saw.
+  "amphora_order_id" text,
+  "decided_by" text NOT NULL CHECK ("decided_by" ~ '[^[:space:]]'),
+  "evidence" text NOT NULL CHECK ("evidence" ~ '[^[:space:]]'),
+  "decided_at" timestamp with time zone NOT NULL DEFAULT now(),
+  CONSTRAINT "stock_hold_decisions_attach_check" CHECK (("decision" = 'attach') = ("amphora_order_id" IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS "stock_hold_decisions_hold_idx" ON "stock_hold_decisions" ("hold_id");
 
 -- R2-5: Amphora refused to release a reservation.
 ALTER TABLE "settlement_holds" DROP CONSTRAINT IF EXISTS "settlement_holds_cause_check";

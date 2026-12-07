@@ -57,7 +57,7 @@ export const MIGRATIONS = [
 ];
 
 /** drizzle/0029: the holds, emptied after the effects that name them, before their submissions. */
-export const STOCK_HOLDS_RESET = `DELETE FROM amphora_stock_holds;`;
+export const STOCK_HOLDS_RESET = `DELETE FROM stock_hold_decisions; DELETE FROM amphora_stock_holds;`;
 
 /**
  * drizzle/0028 (G2): the command keys — immutable (no UPDATE, no DELETE by

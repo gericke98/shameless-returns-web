@@ -121,7 +121,7 @@ export async function resolveEffect(
       ? sql`
           UPDATE shipment_effects
              SET state = 'undispatched', claim_token = NULL, generation = NULL, request = NULL,
-                 dispatched_at = NULL, outcome_at = NULL, external_id = NULL,
+                 dispatched_at = NULL, outcome_at = NULL, external_id = NULL, awaiting_confirmation_at = NULL,
                  resolution = 'redispatch', resolution_id = gen_random_uuid(),
                  resolved_by = ${decision.by}, resolved_at = now(),
                  last_error = NULL,

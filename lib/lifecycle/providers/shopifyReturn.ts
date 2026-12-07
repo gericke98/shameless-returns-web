@@ -20,6 +20,7 @@ import { isConfirmable, mayBeConfirmed } from "@/lib/submissionStates";
 import { providerConfig } from "./config";
 import { classifyTransportError, describeBody, PROVIDER_TIMEOUT_MS, rowsOf, type ProviderEffect } from "./common";
 import { describeErrorWithStack } from "@/lib/describeError";
+import { holdStartStatement, type Replacement } from "@/lib/stockHolds/start";
 
 /** One checked line, frozen (T9.5): its row, its fulfillment line item, the agreed quantity, its SKU. */
 export type FrozenLine = { productsorderId: number; fulfillmentLineItemId: string; quantity: number; sku: string };
@@ -34,6 +35,13 @@ export type ShopifyReturnRequest = {
   input: ReturnCreateInput;
   lines: FrozenLine[];
   booking: Booking | null;
+  /**
+   * Exchange reservation plan R2-1/R2-2: each exchange line's replacement as
+   * checked (variant and SKU), frozen — what its Amphora stock hold holds.
+   * Absent from a request frozen before drizzle/0029: such a submission's
+   * holds are started by the cutover backfill (scripts/backfill-stock-holds.ts).
+   */
+  replacements?: Replacement[];
 };
 
 export type ConfirmedLine = { productsorderId: number; fulfillmentLineItemId: string; returnLineItemId: string };
@@ -279,6 +287,9 @@ export function shopifyReturnEffect(scope: LifecycleScope, shipmentId: string): 
           sku: l.sku,
         })),
         booking: checked.booking,
+        replacements: checked.lines
+          .filter((l) => l.action === "CAMBIO" && l.newVariantId && l.replacementSku)
+          .map((l) => ({ productsorderId: l.productsorderId, variantId: String(l.newVariantId), sku: String(l.replacementSku) })),
       };
     },
 
@@ -421,6 +432,12 @@ export function shopifyReturnEffect(scope: LifecycleScope, shipmentId: string): 
            WHERE id = ${submissionId} AND order_id = ${orderId}
              AND ${mayBeConfirmed(sql`return_submissions`)}
              AND ${guard}`,
+        // (e) Exchange reservation plan R2-1: the accepted exchange's
+        // replacements are held at Amphora from now — the holds and their
+        // reserve effects, in the transaction that accepts it (after (b), so
+        // the statement reads it accepted). Started after commit
+        // (lib/lifecycle/steps.ts runPlanned); a crash in between is recovery's.
+        holdStartStatement(submissionId, orderId, request.replacements ?? [], guard),
       ];
     },
   };

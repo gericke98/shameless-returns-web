@@ -179,6 +179,25 @@ export async function wakeChangeFollowUps(job: VerifiedOrderId, shipmentId: stri
 }
 
 /**
+ * Exchange reservation plan R2-1: the submission's stock-hold reserves the
+ * acceptance just inserted (undispatched, unplanned): start their executor.
+ * Called AFTER the commit that accepted it; a crash before it is recovery's.
+ */
+export async function wakeStockHolds(job: VerifiedOrderId, submissionId: string): Promise<string[]> {
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT e.id FROM shipment_effects e
+        JOIN return_shipments sh ON sh.id = e.shipment_id
+       WHERE sh.submission_id = ${submissionId} AND sh.order_id = ${job}
+         AND e.kind = 'amphora_reserve' AND e.stock_hold_id IS NOT NULL AND e.state = 'undispatched'
+       ORDER BY e.created_at, e.id`)
+  );
+  const ids = rows.map((r) => String(r.id));
+  for (const id of ids) await startEffectDispatch(job, id);
+  return ids;
+}
+
+/**
  * Q3 / R2 wakers: the parcel of `shipmentId` now holds its Amphora record (a
  * create confirmed or applied, an operator `link`). Start the executor for
  * every approval of that parcel still `undispatched`. Called AFTER the commit

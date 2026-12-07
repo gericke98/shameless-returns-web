@@ -34,6 +34,9 @@ import { rowHolders, rowLocks, withFrozenMembers } from "./locks";
 import { withFrozenReturnMethod } from "./cutover";
 import { standingReconciliations, submissionOfRow } from "@/lib/settlement/ledger";
 import type { Product } from "@/types";
+import { holdStartStatement, type Replacement } from "@/lib/stockHolds/start";
+import { noSkuAlert, replacementsOf } from "@/lib/stockHolds/replacements";
+import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import {
   idListOf,
   legacySubmissionCtes,
@@ -202,6 +205,10 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
   // write in ONE transaction.
   const submissions: string[] = [];
   const writes: SQL[] = [];
+  // Exchange reservation plan R2-1: each new accepted submission's exchange
+  // lines are held at Amphora, in this same transaction.
+  const holdStarts: SQL[] = [];
+  const unheld: Array<{ productsorderId: number; variantId: string }> = [];
   // Admissible: unsettled, a confirmed return line with an action, no terminal
   // disposition, no standing reconciliation, no submission yet. One basket
   // per Shopify return × tender (legacyTerms prices one return, one tender).
@@ -235,6 +242,11 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
       quantity: manifest.get(po)!.line.quantity,
     }));
     submissions.push(submissionId);
+    const { replacements, noSku } = await replacementsOf(
+      built.terms.lines.map((l) => ({ productsorderId: l.productsorder_id, action: l.action, newVariantId: l.new_variant_id }))
+    );
+    unheld.push(...noSku);
+    holdStarts.push(holdStartStatement(submissionId, orderId, replacements satisfies Replacement[], sql`true`));
     writes.push(sql`WITH ${legacySubmissionCtes(
       order,
       built.terms,
@@ -307,6 +319,8 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
         ON CONFLICT (id) DO NOTHING`,
       sql`SELECT id FROM parcel_registrations WHERE id = ${registrationId} AND decision_id = ${decisionId} FOR UPDATE`,
       ...writes,
+      // After the submissions and their shipments exist (R2-1).
+      ...holdStarts,
       sql`
         INSERT INTO parcel_lines (registration_id, registration_state, order_id, productsorder_id, submission_id,
                                   shopify_return_line_item_id, sku, quantity, source)
@@ -367,6 +381,9 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
     if (code === "23505" || code === "23503") return { ok: false, held: `registration-contended:${constraint ?? code}` };
     throw error;
   }
+  // The holds' reserves are started by lifecycle recovery's unplanned phase
+  // (this writer holds no order credential to start them itself).
+  if (unheld.length > 0) await enqueueOpsAlert(noSkuAlert(orderId, unheld));
   const linked = rowsOf(
     await readQuery(sql`SELECT submission_id FROM registration_links WHERE registration_id = ${registrationId} ORDER BY submission_id`)
   ).map((r) => String(r.submission_id));

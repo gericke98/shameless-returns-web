@@ -31,6 +31,12 @@ export type CheckedLine = {
   reason: string | null;
   notes: string | null;
   newVariantId: string | null;
+  /**
+   * Exchange reservation plan R2-2: an exchange's replacement SKU, resolved
+   * from `newVariantId` in the same read — what the Amphora stock hold holds.
+   * Null for a line that exchanges nothing.
+   */
+  replacementSku: string | null;
 };
 
 /** The checked Correos booking (R1-7): the sender and parcel the label is built from. */
@@ -101,10 +107,24 @@ export async function checkAgreement(scope: LifecycleScope, shipmentId: string):
   // this lane books Amphora (a CORREOS return without pre-registration is
   // still a parcel the warehouse counts by SKU).
   const variants = agreed.filter((l) => l.variant_id !== null && l.variant_id !== undefined).map((l) => String(l.variant_id));
-  const skus: Record<string, string> = variants.length ? await variantSkus(variants) : {};
+  // Exchange reservation plan R2-2: an exchange's replacement is held at
+  // Amphora by its SKU — resolved in the same authoritative read. A
+  // replacement with no SKU can neither be held nor shipped by Amphora
+  // (settlement's stock check would hold it forever): the agreement cannot be
+  // kept as agreed, so it is a problem like any other (D-T9a).
+  const numeric = (variantId: unknown) => String(variantId).replace(/^gid:\/\/shopify\/ProductVariant\//, "");
+  const replacements = agreed.filter((l) => l.action === "CAMBIO" && l.new_variant_id).map((l) => numeric(l.new_variant_id));
+  const asked = [...variants, ...replacements];
+  const skus: Record<string, string> = asked.length ? await variantSkus(asked) : {};
+  const skuOf = (variantId: unknown) => skus[numeric(variantId)];
   for (const l of agreed) {
     if (l.variant_id === null || l.variant_id === undefined) continue;
-    if (!skus[String(l.variant_id)]) problem(l.productsorder_id, `variant ${l.variant_id} resolves to no SKU`);
+    if (!skuOf(l.variant_id)) problem(l.productsorder_id, `variant ${l.variant_id} resolves to no SKU`);
+  }
+  for (const l of agreed) {
+    if (l.action === "CAMBIO" && l.new_variant_id && !skuOf(l.new_variant_id)) {
+      problem(l.productsorder_id, `replacement ${l.new_variant_id} resolves to no SKU`);
+    }
   }
 
   // Correos: the sender is read ONCE; customs follow from that sender.
@@ -156,12 +176,13 @@ export async function checkAgreement(scope: LifecycleScope, shipmentId: string):
       productsorderId: Number(l.productsorder_id),
       fulfillmentLineItemId: String(l.fulfillment_line_item_id),
       quantity: Number(l.quantity),
-      sku: skus[String(l.variant_id)],
+      sku: skuOf(l.variant_id),
       variantId: String(l.variant_id),
       action: l.action ?? null,
       reason: l.reason ?? null,
       notes: l.notes ?? null,
       newVariantId: l.new_variant_id ?? null,
+      replacementSku: l.action === "CAMBIO" && l.new_variant_id ? skuOf(l.new_variant_id) : null,
     })),
     booking,
   };

@@ -38,7 +38,7 @@ vi.mock("@/lib/settlement/legacyTerms", async (importOriginal) => {
           },
           lines: basket.map((r) => ({
             productsorder_id: r.id, shopify_line_item_id: `li-${r.id}`, fulfillment_line_item_id: `gid://shopify/FulfillmentLineItem/${r.id}`,
-            return_line_item_id: r.return_line_item_id, quantity: r.quantity, action: r.action, new_variant_id: null,
+            return_line_item_id: r.return_line_item_id, quantity: r.quantity, action: r.action, new_variant_id: r.new_variant_id ?? null,
             reason: null, notes: null, returned_cents: 5000, replacement_cents: 0, pay_cents: 4500, stripe_funded_cents: 0,
           })),
         },
@@ -47,17 +47,25 @@ vi.mock("@/lib/settlement/legacyTerms", async (importOriginal) => {
   };
 });
 
+// Exchange reservation plan R2-1: the replacement's SKU, on the lifecycle's own read.
+const skus = vi.hoisted(() => ({ fn: (ids: readonly string[]) => Object.fromEntries(ids.map((id) => [id.split("/").pop()!, `SKU-R${id.split("/").pop()}`])) }));
+vi.mock("@/lib/lifecycle/variantSkus", () => ({ variantSkus: async (ids: readonly string[]) => skus.fn(ids) }));
+
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
 const R1 = "gid://shopify/Return/1";
 const rli = (id: number) => `gid://shopify/ReturnLineItem/${id}`;
 
-async function row(id: number, over: { refunded?: boolean; credit?: boolean; returnId?: string; action?: string | null } = {}) {
+async function row(
+  id: number,
+  over: { refunded?: boolean; credit?: boolean; returnId?: string; action?: string | null; newVariantId?: string } = {}
+) {
   await q(`INSERT INTO orders (id, order_number) VALUES ('100', '#100') ON CONFLICT DO NOTHING`);
   await q(
     `INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price, quantity, changed,
-       action, confirmed, return_id, return_line_item_id, refunded, credit)
-     VALUES ($1, '100', $2, 'p', 't', 'M', 'v', '50.00', 1, false, $3, true, $4, $5, $6, $7)`,
-    [id, `li-${id}`, over.action === undefined ? "DEVOLUCIÓN" : over.action, over.returnId ?? R1, rli(id), over.refunded ?? false, over.credit ?? false]
+       action, confirmed, return_id, return_line_item_id, refunded, credit, new_variant_id)
+     VALUES ($1, '100', $2, 'p', 't', 'M', 'v', '50.00', 1, false, $3, true, $4, $5, $6, $7, $8)`,
+    [id, `li-${id}`, over.action === undefined ? "DEVOLUCIÓN" : over.action, over.returnId ?? R1, rli(id), over.refunded ?? false, over.credit ?? false,
+     over.newVariantId ?? null]
   );
 }
 async function manifest(gid: string, ids: number[]) {
@@ -231,6 +239,35 @@ describe("recordLegacyParcel", () => {
     expect(snap.registrations).toEqual([]);
     expect(snap.submissions).toEqual([]);
     expect(snap.lines).toEqual([]);
+  });
+
+  it("R2-1: the legacy acceptance holds its exchange's replacement at Amphora, in the same transaction", async () => {
+    await row(1, { action: "CAMBIO", newVariantId: "gid://shopify/ProductVariant/55" });
+    await row(2);
+    await manifest(R1, [1, 2]);
+    expect(await record(await decide([R1]))).toMatchObject({ ok: true });
+    const holds = await q(`SELECT h.productsorder_id, h.replacement_variant_id, h.replacement_sku, h.state, s.provenance
+                             FROM amphora_stock_holds h JOIN return_submissions s ON s.id = h.submission_id`);
+    expect(holds).toEqual([
+      { productsorder_id: 1, replacement_variant_id: "gid://shopify/ProductVariant/55", replacement_sku: "SKU-R55", state: "requested", provenance: "legacy" },
+    ]);
+    expect(await q(`SELECT kind, state, seq FROM shipment_effects WHERE stock_hold_id IS NOT NULL`)).toEqual([
+      { kind: "amphora_reserve", state: "undispatched", seq: null },
+    ]);
+  });
+
+  it("R2-1: a replacement Shopify gives no SKU is not held, and ops hear of it; the parcel is still recorded", async () => {
+    await row(1, { action: "CAMBIO", newVariantId: "gid://shopify/ProductVariant/56" });
+    await manifest(R1, [1]);
+    const original = skus.fn;
+    skus.fn = () => ({});
+    try {
+      expect(await record(await decide([R1]))).toMatchObject({ ok: true });
+    } finally {
+      skus.fn = original;
+    }
+    expect(await q(`SELECT count(*)::int AS n FROM amphora_stock_holds`)).toEqual([{ n: 0 }]);
+    expect((await q(`SELECT dedupe_key FROM ops_alerts`)).map((r) => r.dedupe_key)).toEqual(["stock-hold-no-sku:100:1"]);
   });
 
   it("an accepted submission recorded before parcels existed is LINKED by the decision, not duplicated", async () => {

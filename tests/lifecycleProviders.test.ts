@@ -333,6 +333,23 @@ describe("shopify_return", () => {
     expect(await q(`SELECT k.shopify_return_id, k.decided_by FROM registration_links k
                       JOIN return_shipments sh ON sh.registration_id = k.registration_id AND sh.submission_id = k.submission_id
                      WHERE sh.id = $1`, [SHIP])).toEqual([{ shopify_return_id: "gid://shopify/Return/9", decided_by: "lifecycle" }]);
+    // Exchange reservation plan R2-1: the accepted exchange's replacement is
+    // held from now — its hold (the REPLACEMENT's SKU, never the returned one)
+    // and its unplanned reserve, in the same transaction.
+    expect(await q(`SELECT submission_id, productsorder_id, replacement_variant_id, replacement_sku, units, state FROM amphora_stock_holds`)).toEqual([
+      { submission_id: SUB, productsorder_id: 1, replacement_variant_id: "gid://shopify/ProductVariant/999", replacement_sku: "SKU-999", units: 1, state: "requested" },
+    ]);
+    expect(await q(`SELECT shipment_id, kind, state, seq FROM shipment_effects WHERE stock_hold_id IS NOT NULL`)).toEqual([
+      { shipment_id: SHIP, kind: "amphora_reserve", state: "undispatched", seq: null },
+    ]);
+  });
+
+  it("R2-2: a replacement that resolves to no SKU refuses the agreement (it could be neither held nor shipped)", async () => {
+    await seed();
+    shopify.skus.mockImplementation(async (ids: string[]) => Object.fromEntries(ids.filter((id) => id !== "999").map((id) => [id, `SKU-${id}`])));
+    const thrown = await shopifyReturnEffect(scope, SHIP).prepare().catch((e) => e);
+    expect(FatalError.is(thrown)).toBe(true);
+    expect(thrown.message).toMatch(/row 1: replacement gid:\/\/shopify\/ProductVariant\/999 resolves to no SKU/);
   });
 
   it("onConfirmed writes nothing when the guard does not hold", async () => {
@@ -344,6 +361,7 @@ describe("shopify_return", () => {
     expect((await q(`SELECT confirmed FROM productsorder WHERE id = 1`))[0].confirmed).toBeNull();
     expect(await q(`SELECT * FROM parcel_lines`)).toEqual([]);
     expect(await q(`SELECT shopify_return_id FROM registration_links WHERE shopify_return_id IS NOT NULL`)).toEqual([]);
+    expect(await q(`SELECT * FROM amphora_stock_holds`)).toEqual([]);
   });
 
   it("adopt reads the return by id and refuses one on another order", async () => {

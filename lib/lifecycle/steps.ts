@@ -31,7 +31,7 @@ import { correosLabelEffect } from "./providers/correosLabel";
 import { notifyEffect, type NotifyTemplate } from "./providers/notify";
 import { parcelNotifyEffect } from "./providers/parcelNotify";
 import { shopifyReturnEffect } from "./providers/shopifyReturn";
-import { wakeCollectionAsks, wakeWaitingApprovals } from "./dispatch";
+import { wakeCollectionAsks, wakeStockHolds, wakeWaitingApprovals } from "./dispatch";
 
 /** What the run is started with. Serializable: Workflow stores it. */
 export type LifecycleInput = { submissionId: string; orderId: string; generation: number };
@@ -104,6 +104,9 @@ export async function runPlanned(
     await wakeWaitingApprovals(job, shipmentId);
     await wakeCollectionAsks(job, shipmentId);
   }
+  // Exchange reservation plan R2-1: the acceptance inserted the exchange's
+  // stock-hold reserves; they are started now.
+  if (effect.kind === "shopify_return" && result.status === "confirmed") await wakeStockHolds(job, input.submissionId);
   return result;
 }
 
@@ -142,6 +145,7 @@ export async function applyResolutions(job: VerifiedOrderId, input: LifecycleInp
         await wakeWaitingApprovals(job, shipmentId);
         await wakeCollectionAsks(job, shipmentId);
       }
+      if (ref.kind === "shopify_return") await wakeStockHolds(job, input.submissionId);
     }
   }
   return applied;

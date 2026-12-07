@@ -32,7 +32,11 @@ vi.mock("@/lib/settlement/shopify", async (importOriginal) => {
     },
   };
 });
-vi.mock("@/lib/server/opsAlertOutbox", () => ({ enqueueOpsAlerts: async () => ({ failed: 0 }) }));
+vi.mock("@/lib/server/opsAlertOutbox", () => ({ enqueueOpsAlerts: async () => ({ failed: 0 }), enqueueOpsAlert: async () => true }));
+// Exchange reservation plan R2-1: the replacement's SKU, on the lifecycle's own read.
+vi.mock("@/lib/lifecycle/variantSkus", () => ({
+  variantSkus: async (ids: readonly string[]) => Object.fromEntries(ids.map((id) => [id.split("/").pop()!, `SKU-R${id.split("/").pop()}`])),
+}));
 
 const q = async (sql: string, params: any[] = []) => (await env.pg.query<any>(sql, params)).rows;
 const CUSTOMER = "gid://shopify/Customer/1";
@@ -358,6 +362,16 @@ describe("standing records hold every payer (D1/D2 = A)", () => {
       { state: "accepted", provenance: "legacy" },
       { state: "reconciled", provenance: "legacy" },
     ]);
+  });
+
+  it("R3-1: an approved (money-only) exchange line gets no Amphora hold — its line is ended by the approval", async () => {
+    facts();
+    await seedRow(7, { action: "CAMBIO", newVariant: "gid://shopify/ProductVariant/42", refunded: false });
+    const { recordApprovedLegacySubmission } = await import("@/lib/settlement/legacy");
+    expect(await recordApprovedLegacySubmission(sys, [approval(7)])).toMatchObject({ ok: true });
+    expect(await q(`SELECT action FROM submission_lines`)).toEqual([{ action: "CAMBIO" }]);
+    expect(await q(`SELECT count(*)::int AS n FROM amphora_stock_holds`)).toEqual([{ n: 0 }]);
+    expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE stock_hold_id IS NOT NULL`)).toEqual([{ n: 0 }]);
   });
 
   it("an approved line may be already marked refunded: that flag was never evidence", async () => {

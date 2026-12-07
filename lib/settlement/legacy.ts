@@ -30,6 +30,8 @@ import { approvalsOf, standingReconciliations, submissionOfRow, type ApprovalBas
 import { liveParcelOfRow, recordLegacyParcel } from "@/lib/parcels/legacyParcel";
 import { withFrozenReturnMethod } from "@/lib/parcels/cutover";
 import { isReconciled } from "@/lib/submissionStates";
+import { holdStartStatement } from "@/lib/stockHolds/start";
+import { replacementsOf } from "@/lib/stockHolds/replacements";
 import {
   approvedTerms,
   idListOf,
@@ -141,6 +143,13 @@ export async function recordApprovedLegacySubmission(cap: WriteCapability, appro
   const returnId = String(rows[0].return_id);
 
   const submissionId = randomUUID();
+  // Exchange reservation plan R2-1 (rev 3 R3-1): the start statement is in
+  // every acceptance writer; here every line is APPROVED (money only), so
+  // exchangeLineEnded holds for each and it holds nothing (so a replacement
+  // with no SKU, which could not be held, is no news here).
+  const { replacements } = await replacementsOf(
+    built.terms.lines.map((l) => ({ productsorderId: l.productsorder_id, action: l.action, newVariantId: l.new_variant_id }))
+  );
   const records = approvals.map((a) => ({
     productsorder_id: a.productsorderId,
     basis: a.basis,
@@ -210,6 +219,7 @@ export async function recordApprovedLegacySubmission(cap: WriteCapability, appro
           RETURNING 1
         )
         SELECT (SELECT count(*) FROM ins)::int AS n, (SELECT count(*) FROM approvals)::int AS a`,
+      holdStartStatement(submissionId, order.id, replacements, sql`true`),
     ]);
   } catch (error) {
     if (isOneHolderViolation(error)) return { ok: false, held: LINE_HELD };

@@ -1,11 +1,16 @@
 import "server-only";
 // R2-6: the cutover backfill of Amphora stock holds (exchange reservation
 // plan rev 2). Every open accepted exchange line that has never had a hold —
-// lifecycle and legacy submissions alike — in `accepted_at` order, per SKU:
-//   - Amphora's `available` (less the units of holds already requested and not
-//     yet allocated) covers it → its hold and reserve, through the ONE start
-//     statement and so the effect engine (lifecycle recovery's unplanned phase
-//     sends the reserves);
+// lifecycle and legacy submissions alike — judged exactly as settlement judges
+// a replacement (lib/stockCoverage.ts `assess`): Amphora's `available` net of
+// the open demand accepted at or before it (ledger `earlierExchangeDemand`,
+// admitted lines included, held lines excluded) and of its own submission's
+// earlier lines:
+//   - covered → its hold and reserve, through the ONE start statement and so
+//     the effect engine (lifecycle recovery's unplanned phase sends the
+//     reserves);
+//   - accepted HOLD_MAX_AGE_DAYS ago or more → no hold (it would expire at
+//     once), alerted;
 //   - it does not → a `short` hold, released at once (nothing was sent, so
 //     nothing is held) and alerted; no settlement hold before the parcel
 //     arrives — settlement's own stock check decides then;
@@ -17,11 +22,11 @@ import type { VerifiedOrderId } from "@/lib/server/identity";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import { lifecycleLockPrefix } from "@/lib/lifecycle/effects";
 import { readAvailable } from "@/lib/server/amphoraStock";
-import { exchangeLineEnded } from "@/lib/settlement/ledger";
+import { earlierExchangeDemand, exchangeLineEnded, openExchangeDemand } from "@/lib/settlement/ledger";
 import { settlementEligible } from "@/lib/submissionStates";
-import { variantGid } from "@/lib/shopifyIds";
+import { assess } from "@/lib/stockCoverage";
 import { noSkuAlert, replacementsOf } from "./replacements";
-import { holdStartStatement, HOLD_UNBLOCK_DAYS } from "./start";
+import { holdStartStatement, HOLD_MAX_AGE_DAYS, HOLD_UNBLOCK_DAYS } from "./start";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -32,18 +37,22 @@ export type BackfillLine = {
   productsorderId: number;
   newVariantId: string;
   units: number;
+  /** Accepted HOLD_MAX_AGE_DAYS ago or more (by the database's clock). */
+  tooOld: boolean;
 };
 export type BackfillDecision =
   | { line: BackfillLine; verdict: "hold"; sku: string }
   | { line: BackfillLine; verdict: "short"; sku: string; available: number }
-  | { line: BackfillLine; verdict: "no-sku" };
+  | { line: BackfillLine; verdict: "no-sku" }
+  | { line: BackfillLine; verdict: "too-old" };
 export type BackfillPlan = { ok: true; decisions: BackfillDecision[] } | { ok: false; reason: string };
 
 /** The open accepted exchange lines with no hold ever, oldest acceptance first. */
 async function candidates(): Promise<BackfillLine[]> {
   return rowsOf(
     await readQuery(sql`
-      SELECT sl.submission_id, s.order_id, sh.id AS shipment_id, sl.productsorder_id, sl.new_variant_id, sl.quantity
+      SELECT sl.submission_id, s.order_id, sh.id AS shipment_id, sl.productsorder_id, sl.new_variant_id, sl.quantity,
+             s.accepted_at + make_interval(days => ${HOLD_MAX_AGE_DAYS}) <= now() AS too_old
         FROM submission_lines sl
         JOIN return_submissions s ON s.id = sl.submission_id
         JOIN productsorder p ON p.id = sl.productsorder_id AND p.order_id = s.order_id
@@ -61,16 +70,8 @@ async function candidates(): Promise<BackfillLine[]> {
     productsorderId: Number(r.productsorder_id),
     newVariantId: String(r.new_variant_id),
     units: Number(r.quantity),
+    tooOld: r.too_old === true || r.too_old === "t",
   }));
-}
-
-/** Units of holds sent to Amphora and not yet allocated, per SKU: they will leave `available`. */
-async function pendingBySku(): Promise<Map<string, number>> {
-  const rows = rowsOf(
-    await readQuery(sql`SELECT replacement_sku, sum(units)::int AS units FROM amphora_stock_holds
-                         WHERE state = 'requested' GROUP BY replacement_sku`)
-  );
-  return new Map(rows.map((r) => [String(r.replacement_sku), Number(r.units)]));
 }
 
 export async function planBackfill(): Promise<BackfillPlan> {
@@ -79,32 +80,37 @@ export async function planBackfill(): Promise<BackfillPlan> {
   const { replacements } = await replacementsOf(
     lines.map((l) => ({ productsorderId: l.productsorderId, action: "CAMBIO", newVariantId: l.newVariantId }))
   );
-  // A productsorder row can be a line of only one live submission: its SKU is the row's.
+  // A productsorder row is a line of only one live submission: its SKU is the row's.
   const skuOfRow = new Map(replacements.map((r) => [r.productsorderId, r.sku]));
-  const read = await readAvailable(Array.from(new Set(lines.map((l) => l.newVariantId))));
+  // Every open promise (unheld), read once with the candidates.
+  const open = await openExchangeDemand();
+  const read = await readAvailable(
+    Array.from(new Set(lines.map((l) => l.newVariantId))),
+    Array.from(new Set(open.map((d) => d.variantGid)))
+  );
   if (!read.ok) return { ok: false, reason: `amphora-unreadable:${read.reason}` };
-  const pending = await pendingBySku();
-  const left = new Map<string, number>();
   const decisions: BackfillDecision[] = [];
   for (const line of lines) {
+    if (line.tooOld) {
+      decisions.push({ line, verdict: "too-old" });
+      continue;
+    }
     const sku = skuOfRow.get(line.productsorderId);
     if (!sku) {
       decisions.push({ line, verdict: "no-sku" });
       continue;
     }
-    if (!left.has(sku)) {
-      const stockSku = read.skuOf.get(variantGid(line.newVariantId) ?? "");
-      const row = stockSku ? read.bySku.get(stockSku) : undefined;
-      if (!row) return { ok: false, reason: `not-at-amphora:${sku}` };
-      left.set(sku, row.available - (pending.get(sku) ?? 0));
-    }
-    const available = left.get(sku)!;
-    if (available >= line.units) {
-      left.set(sku, available - line.units);
-      decisions.push({ line, verdict: "hold", sku });
-    } else {
-      decisions.push({ line, verdict: "short", sku, available });
-    }
+    // D2, as settlement decides it: the open demand of submissions accepted at
+    // or before this one (in SQL, to the microsecond), and this submission's
+    // own earlier lines.
+    const others = await earlierExchangeDemand(line.submissionId);
+    if (!others) return { ok: false, reason: `no-accepted-at:${line.submissionId}` };
+    const siblings = open.filter((d) => d.submissionId === line.submissionId && d.productsorderId < line.productsorderId);
+    const earlier = [...others, ...siblings].map((d) => ({ variantGid: d.variantGid, quantity: d.quantity }));
+    const verdict = assess(read, [{ variantGid: line.newVariantId, quantity: line.units }], earlier);
+    if (verdict.kind === "unreadable") return { ok: false, reason: `amphora-unreadable:${verdict.reason}` };
+    if (verdict.kind === "covered") decisions.push({ line, verdict: "hold", sku });
+    else decisions.push({ line, verdict: "short", sku, available: Math.max(0, verdict.short[0].available - verdict.short[0].earlier) });
   }
   return { ok: true, decisions };
 }
@@ -117,6 +123,21 @@ export async function writeBackfill(mint: (orderId: string) => VerifiedOrderId, 
   for (const d of plan) {
     const { line } = d;
     const locks = lifecycleLockPrefix({ submissionId: line.submissionId, orderId: line.orderId }, line.shipmentId);
+    if (d.verdict === "too-old") {
+      await enqueueOpsAlert({
+        dedupeKey: `stock-hold-too-old:${line.submissionId}:${line.productsorderId}`,
+        subject: `[returns] EXCHANGE NOT HELD AT AMPHORA — accepted over ${HOLD_MAX_AGE_DAYS} days ago — order ${line.orderId}`,
+        body: [
+          `At the stock-hold cutover this accepted exchange was ${HOLD_MAX_AGE_DAYS}+ days old: a hold would expire at once,`,
+          `so none was made. Nothing holds its replacement; settlement's own stock check decides the replacement order.`,
+          ``,
+          `Order:       ${line.orderId}`,
+          `Submission:  ${line.submissionId}`,
+          `Row:         ${line.productsorderId}`,
+        ].join("\n"),
+      });
+      continue;
+    }
     if (d.verdict === "no-sku") {
       out.noSku.push(line.productsorderId);
       await enqueueOpsAlert(noSkuAlert(line.orderId, [{ productsorderId: line.productsorderId, variantId: line.newVariantId }]));

@@ -626,7 +626,7 @@ export async function takenHoldsNotDone(): Promise<Array<{ id: string; submissio
 }
 
 /** One open replacement promise (FX §#2, D2). */
-export type OpenDemand = { submissionId: string; acceptedAt: Date; variantGid: string; quantity: number };
+export type OpenDemand = { submissionId: string; productsorderId: number; acceptedAt: Date; variantGid: string; quantity: number };
 
 /** Why an exchange line's replacement is no longer owed (drizzle/0029 `release_reason`). */
 export type LineEndReason =
@@ -743,6 +743,7 @@ export async function linesHeldAtAmphora(submissionId: string, productsorderIds:
 
 const toDemand = (r: any): OpenDemand => ({
   submissionId: String(r.submission_id),
+  productsorderId: Number(r.productsorder_id),
   acceptedAt: new Date(r.accepted_at),
   variantGid: String(r.new_variant_id),
   quantity: Number(r.quantity),
@@ -752,7 +753,7 @@ const toDemand = (r: any): OpenDemand => ({
 export async function openExchangeDemand(): Promise<OpenDemand[]> {
   const rows = rowsOf(
     await readQuery(sql`
-      SELECT sl.submission_id::text AS submission_id, s.accepted_at, sl.new_variant_id, sl.quantity
+      SELECT sl.submission_id::text AS submission_id, sl.productsorder_id, s.accepted_at, sl.new_variant_id, sl.quantity
         FROM submission_lines sl
         JOIN return_submissions s ON s.id = sl.submission_id
         JOIN productsorder p ON p.id = sl.productsorder_id
@@ -776,7 +777,7 @@ export async function earlierExchangeDemand(submissionId: string): Promise<OpenD
   const rows = rowsOf(
     await readQuery(sql`
       SELECT m.accepted_at IS NOT NULL AS known,
-             d.submission_id, d.accepted_at, d.new_variant_id, d.quantity
+             d.submission_id, d.productsorder_id, d.accepted_at, d.new_variant_id, d.quantity
         FROM (SELECT accepted_at FROM return_submissions WHERE id = ${submissionId}) m
         LEFT JOIN LATERAL (
           SELECT sl.submission_id::text AS submission_id, s.accepted_at, sl.new_variant_id, sl.quantity,

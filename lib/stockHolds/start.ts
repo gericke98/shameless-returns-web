@@ -23,6 +23,8 @@ import { exchangeLineEnded } from "@/lib/settlement/ledger";
 export const HOLD_UNBLOCK_DAYS = 90;
 /** R2-1 end at expiry: released (and alerted) this long before `unblock_at`, never renewed. */
 export const HOLD_EXPIRY_MARGIN_DAYS = 7;
+/** P2-3: a submission accepted this long ago gets no hold — it would be released (expired) at once. */
+export const HOLD_MAX_AGE_DAYS = HOLD_UNBLOCK_DAYS - HOLD_EXPIRY_MARGIN_DAYS;
 
 /** One exchange line's replacement, as resolved before the statement. */
 export type Replacement = { productsorderId: number; variantId: string; sku: string };
@@ -51,6 +53,8 @@ export function holdStartStatement(submissionId: string, orderId: string, replac
        WHERE sl.submission_id = ${submissionId} AND s.order_id = ${orderId}
          AND sl.action = 'CAMBIO'
          AND s.accepted_at IS NOT NULL
+         -- P2-3: never a hold that would expire on its first observation.
+         AND s.accepted_at + make_interval(days => ${HOLD_MAX_AGE_DAYS}) > now()
          -- Settlement (or an operator) holds it: it never gets a hold it would not release.
          AND s.holder IS NULL
          AND NOT ${exchangeLineEnded(sql`sl`, sql`s`, sql`p`)}

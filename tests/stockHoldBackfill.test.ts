@@ -94,6 +94,27 @@ describe("R2-6 backfill", () => {
     expect(await planBackfill()).toEqual({ ok: false, reason: "amphora-unreadable:amphora-http:503" });
   });
 
+  it("P2-3: earlier open demand — an ADMITTED line with no hold, accepted earlier — is subtracted first", async () => {
+    const admitted = await seedSubmission(env.pg, { orderId: "100", lines: [exchange(1)] });
+    await q(`UPDATE return_submissions SET holder = 'settlement', holder_since = now(), accepted_at = '2026-11-20T10:00:00Z' WHERE id = $1`, [admitted.id]);
+    const later = await seedSubmission(env.pg, { orderId: "200", lines: [exchange(2)] });
+    await q(`UPDATE return_submissions SET accepted_at = '2026-11-21T10:00:00Z' WHERE id = $1`, [later.id]);
+    stock.available[V] = 1;
+    expect(await planBackfill()).toMatchObject({ ok: true, decisions: [{ verdict: "short", line: { submissionId: later.id } }] });
+    stock.available[V] = 2;
+    expect(await planBackfill()).toMatchObject({ ok: true, decisions: [{ verdict: "hold", line: { submissionId: later.id } }] });
+  });
+
+  it("P2-3: a line accepted 83 days ago or more gets no hold (it would expire at once): alerted instead", async () => {
+    const s = await seedSubmission(env.pg, { orderId: "100", lines: [exchange(1)] });
+    await q(`UPDATE return_submissions SET accepted_at = now() - interval '83 days' WHERE id = $1`, [s.id]);
+    const plan = await planBackfill();
+    expect(plan).toMatchObject({ ok: true, decisions: [{ verdict: "too-old" }] });
+    await writeBackfill(mint, (plan as any).decisions);
+    expect(await q(`SELECT count(*)::int AS n FROM amphora_stock_holds`)).toEqual([{ n: 0 }]);
+    expect((await q(`SELECT dedupe_key FROM ops_alerts`)).map((r) => r.dedupe_key)).toEqual([`stock-hold-too-old:${s.id}:1`]);
+  });
+
   it("lines that ended, and submissions settlement holds, are not backfilled", async () => {
     const s = await seedSubmission(env.pg, { orderId: "100", lines: [exchange(1)] });
     await q(`UPDATE productsorder SET refunded = true WHERE id = 1`);

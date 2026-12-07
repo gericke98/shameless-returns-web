@@ -103,6 +103,14 @@ describe("start (R2-1): one hold and one reserve per open exchange line, once", 
     expect(await start(s)).toEqual([]);
   });
 
+  it("P2-3: a submission accepted 83 days ago or more gets no hold (it would be released at once)", async () => {
+    const s = await accepted();
+    await q(`UPDATE return_submissions SET accepted_at = now() - interval '83 days' WHERE id = $1`, [s.id]);
+    expect(await start(s)).toEqual([]);
+    await q(`UPDATE return_submissions SET accepted_at = now() - interval '82 days' WHERE id = $1`, [s.id]);
+    expect(await start(s)).toHaveLength(1);
+  });
+
   it("an ended line, or a submission settlement already holds, gets no hold", async () => {
     const s = await accepted();
     await q(`UPDATE productsorder SET refunded = true WHERE id = 1`);

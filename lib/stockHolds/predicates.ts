@@ -37,3 +37,14 @@ export const lineHeldAtAmphora = (sl: SQL) => sql`EXISTS (
 
 /** The hold `h` is live: not released. */
 export const holdLive = (h: SQL) => sql`${h}.state <> 'released'`;
+
+/**
+ * The ONE effect of a submission that is dispatched whatever the submission's
+ * state or holder: a stock hold's release (`amphora_reserve_release`, unplanned,
+ * naming its hold). Releasing a unit at Amphora is owed exactly when the
+ * submission no longer is — cancelled, settled, held by a cancellation — so
+ * the lifecycle's own gate (`lifecycleMayDispatch`) cannot decide it. An
+ * explicit allow-list entry, as `cancellationNotice` is, not a bypass.
+ */
+export const stockHoldRelease = (e: SQL) =>
+  sql`(${e}.seq IS NULL AND ${e}.kind = 'amphora_reserve_release' AND ${e}.stock_hold_id IS NOT NULL)`;

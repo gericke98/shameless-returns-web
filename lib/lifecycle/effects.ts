@@ -52,20 +52,34 @@ import { registrationLocks, registrationMembers, withFrozenMembers, MEMBERSHIP_C
 import { REFUSAL_CONTINUES } from "./lanes";
 import { changeFailure } from "@/lib/methodChange/outcomes";
 import { askFailure, noticeSuppressedConsequence } from "@/lib/collection/outcomes";
+import { releaseRefused, reserveEnded, STOCK_HOLD_REFUSAL_NEXT } from "@/lib/stockHolds/outcomes";
+import { stockHoldRelease } from "@/lib/stockHolds/predicates";
 
 /**
  * The owner an effect row names for its consequence: its method change
  * (drizzle/0025 `method_change_id`) or its collection request (drizzle/0027
  * `collection_request_id`, with the parcel it is on).
  */
-const changeOf = (row: Pick<EffectRow, "method_change_id" | "command_key" | "collection_request_id" | "registration_id">) => ({
+const changeOf = (
+  row: Pick<EffectRow, "method_change_id" | "command_key" | "collection_request_id" | "registration_id" | "stock_hold_id">
+) => ({
   methodChangeId: row.method_change_id ?? null,
   collectionRequestId: row.collection_request_id ?? null,
   registrationId: row.registration_id ?? null,
+  stockHoldId: row.stock_hold_id ?? null,
   commandKey: row.command_key,
 });
 
-export type EffectKind = "shopify_return" | "correos_label" | "amphora_create" | "amphora_approve" | "amphora_pickup" | "notify";
+export type EffectKind =
+  | "shopify_return"
+  | "correos_label"
+  | "amphora_create"
+  | "amphora_approve"
+  | "amphora_pickup"
+  | "notify"
+  /** Exchange reservation plan (drizzle/0029): an exchange line's replacement held at Amphora, and its release. */
+  | "amphora_reserve"
+  | "amphora_reserve_release";
 
 /** An effect is named by its owner, kind and command key — never by content. */
 export type ShipmentEffectRef = { shipmentId: string; kind: EffectKind; commandKey: string };
@@ -171,6 +185,8 @@ export type EffectRow = {
   method_change_id?: string | null;
   /** cm-plan N1 (drizzle/0027): the collection request that owns this ask or notice, if one does. */
   collection_request_id?: string | null;
+  /** drizzle/0029: the Amphora stock hold this reserve or release is for, if it is one. */
+  stock_hold_id?: string | null;
 };
 
 /**
@@ -382,9 +398,18 @@ export async function refusalConsequence(
     methodChangeId?: string | null;
     collectionRequestId?: string | null;
     registrationId?: string | null;
+    /** drizzle/0029: the stock hold a reserve or release names (its own row, rule 4). */
+    stockHoldId?: string | null;
     commandKey?: string;
   }
 ): Promise<Consequence | null> {
+  // Exchange reservation plan R2-3 / R2-5: a reserve that will never be held
+  // ends its hold (nothing is at Amphora); a release Amphora (or an operator)
+  // refused holds the submission's settlement — lib/stockHolds/outcomes.ts.
+  if (kind === "amphora_reserve" && ctx.stockHoldId) return reserveEnded(ctx.stockHoldId, outcome, ctx);
+  if (kind === "amphora_reserve_release" && ctx.stockHoldId && outcome !== "our-refused") {
+    return releaseRefused(ctx.stockHoldId, ctx);
+  }
   // cm-plan N1: a collection request's ask that will never happen fails the
   // request (and its change owner) — lib/collection/outcomes.ts. The row names
   // the request (rule 4); the request names its change.
@@ -601,7 +626,7 @@ function ownedBy(owner: Owner, effectId: string): { from: SQL; where: SQL } {
          AND sh.id = e.shipment_id AND sh.submission_id = ${scope.submissionId} AND sh.order_id = ${scope.orderId}
          AND s.id = sh.submission_id AND s.order_id = sh.order_id
          AND ${scope.generation === null ? sql`e.seq IS NULL` : sql`s.lifecycle_generation = ${scope.generation}`}
-         AND (${lifecycleMayDispatch(sql`s`)} OR ${cancellationNotice(sql`e`, sql`s`)})`,
+         AND (${lifecycleMayDispatch(sql`s`)} OR ${cancellationNotice(sql`e`, sql`s`)} OR ${stockHoldRelease(sql`e`)})`,
   };
 }
 
@@ -813,6 +838,7 @@ async function recordRejected(
 
 /** What an effect's refusal alert tells a human to do next (R1-8). */
 function afterRefusal(kind: EffectKind, consequence: Consequence | null): string {
+  if (kind === "amphora_reserve" || kind === "amphora_reserve_release") return STOCK_HOLD_REFUSAL_NEXT[kind];
   if (consequence) return `The submission is failed. ${FAILED_SUBMISSION_CONTRACT}`;
   if (REFUSAL_CONTINUES.includes(kind)) return `The rest of the return carries on. Tell the customer by hand if they need it.`;
   return `The return lifecycle has stopped here. The Shopify return exists; decide by hand what the customer needs next.`;

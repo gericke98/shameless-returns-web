@@ -31,6 +31,16 @@ export type ProviderBehaviour = {
   shopifyLinesGone?: boolean;
   /** returnCreate creates the return, then its answer is lost (HTTP 502): the effect becomes unknown. */
   shopifyCreateLost?: boolean;
+  /** Amphora answers a reserve_stock order POST with this HTTP status (default 201). */
+  amphoraReserveStatus?: number;
+  /** The reserve order is created, then its answer is lost (HTTP 502). */
+  amphoraReserveLost?: boolean;
+  /** The status a created order reads (default NEW; PROCESSING_RESERVED_STOCK once allocated). */
+  amphoraOrderStatus?: string;
+  /** Amphora answers an order cancel with this HTTP status (default 200). */
+  amphoraCancelStatus?: number;
+  /** The cancel answers 200 but the order does not read CANCELLED (yet). */
+  amphoraCancelNotApplied?: boolean;
 };
 
 /**
@@ -61,6 +71,8 @@ export function fakeProviders() {
   const sent: Sent[] = [];
   const behaviour: ProviderBehaviour = {};
   const amphoraReturns = new Map<string, any>();
+  /** Amphora orders (reserve_stock holds), by Amphora's id. */
+  const amphoraOrders = new Map<string, any>();
   /** Shopify returns created, by id (read back by `ReturnById`). */
   const shopifyReturns = new Map<string, any>();
   let nextReturn = 1;
@@ -210,6 +222,57 @@ export function fakeProviders() {
       amphoraReturns.set(id, ret);
       return { data: { return_order: ret } };
     }
+    // Orders (company-api.yaml tag "Orders"): Amphora picks the id
+    // (`API <hex>-<our id>`, live test 2026-12-06), found by NAME.
+    if (config.method === "POST" && path.endsWith("/orders")) {
+      sent.push({ provider: "amphora", op: "reserve", body: config.data });
+      const status = behaviour.amphoraReserveStatus ?? 201;
+      if (status >= 300) {
+        throw Object.assign(new Error(`Request failed with status code ${status}`), {
+          isAxiosError: true,
+          response: { status, data: { detail: "Invalid properties" } },
+        });
+      }
+      const order = config.data?.order ?? {};
+      const id = `API 8D0F0EC5-${order.id}`;
+      amphoraOrders.set(id, { id, name: order.name ?? null, internal_status: behaviour.amphoraOrderStatus ?? "NEW", body: order });
+      if (behaviour.amphoraReserveLost) {
+        throw Object.assign(new Error("Request failed with status code 502"), {
+          isAxiosError: true,
+          response: { status: 502, data: "upstream" },
+        });
+      }
+      return { status, data: {} };
+    }
+    if (config.method === "GET" && path.endsWith("/orders")) {
+      sent.push({ provider: "amphora", op: "orders", body: config.params });
+      const names = String(config.params?.order_names ?? "").split(",").filter(Boolean);
+      const orders = [...amphoraOrders.values()]
+        .filter((o) => names.length === 0 || names.includes(o.name))
+        .map((o) => ({ id: o.id, name: o.name, internal_status: o.internal_status }));
+      return { data: { orders, next_url: null } };
+    }
+    const cancelOrder = path.match(/\/orders\/([^/]+)\/cancel$/);
+    if (config.method === "POST" && cancelOrder) {
+      const id = decodeURIComponent(cancelOrder[1]);
+      sent.push({ provider: "amphora", op: "cancel-order", body: { id } });
+      const status = behaviour.amphoraCancelStatus ?? 200;
+      if (status !== 200) {
+        throw Object.assign(new Error(`Request failed with status code ${status}`), {
+          isAxiosError: true,
+          response: { status, data: { message: "Order already cancelled or not cancellable" } },
+        });
+      }
+      const order = amphoraOrders.get(id);
+      if (!order) {
+        throw Object.assign(new Error("Request failed with status code 404"), {
+          isAxiosError: true,
+          response: { status: 404, data: { message: "Order not found" } },
+        });
+      }
+      if (!behaviour.amphoraCancelNotApplied) order.internal_status = "CANCELLED";
+      return { data: { message: "Order cancelled successfully" } };
+    }
     if (config.method === "GET" && path.endsWith("/returns")) {
       sent.push({ provider: "amphora", op: "list", body: config.params });
       const ids = String(config.params?.ids ?? "").split(",").filter(Boolean);
@@ -229,6 +292,7 @@ export function fakeProviders() {
     sent,
     behaviour,
     amphoraReturns,
+    amphoraOrders,
     fetch,
     post,
     request,
@@ -236,6 +300,7 @@ export function fakeProviders() {
     reset() {
       sent.length = 0;
       amphoraReturns.clear();
+      amphoraOrders.clear();
       shopifyReturns.clear();
       for (const k of Object.keys(behaviour)) delete (behaviour as any)[k];
     },

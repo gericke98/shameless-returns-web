@@ -110,7 +110,7 @@ const orderNumberOf = (submissionId: SQL) => sql`COALESCE(
   (SELECT ho.order_number FROM return_submissions hs JOIN orders ho ON ho.id = hs.order_id
     WHERE hs.id = ${submissionId}), '(unknown order)')`;
 
-export type HoldCause = "stock-short" | "exchange-rejected" | "legacy-plan" | "operator";
+export type HoldCause = "stock-short" | "exchange-rejected" | "legacy-plan" | "operator" | "stock-hold-release-refused";
 
 /**
  * The durable alert a hold writes in its own statement (outbox key

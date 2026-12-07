@@ -66,7 +66,7 @@ export async function resolveEffect(
 
   const [row] = rowsOf(
     await readQuery(sql`
-      SELECT e.id, e.kind, e.command_key, e.state, e.request, e.last_error, e.shipment_id, e.registration_id, e.method_change_id, e.collection_request_id,
+      SELECT e.id, e.kind, e.command_key, e.state, e.request, e.last_error, e.shipment_id, e.registration_id, e.method_change_id, e.collection_request_id, e.stock_hold_id,
              sh.submission_id, COALESCE(sh.order_id, e.order_id) AS order_id,
              s.state AS submission_state,
              e.dispatched_at + ${fence} AS fence_until, e.dispatched_at + ${fence} > now() AS inside_fence
@@ -154,6 +154,7 @@ export async function resolveEffect(
           methodChangeId: row.method_change_id ? String(row.method_change_id) : null,
           collectionRequestId: row.collection_request_id ? String(row.collection_request_id) : null,
           registrationId: parcel,
+          stockHoldId: row.stock_hold_id ? String(row.stock_hold_id) : null,
           commandKey: String(row.command_key),
         })
       : null;

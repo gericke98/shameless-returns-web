@@ -385,6 +385,102 @@ export async function addAmphoraTicketMessage(ticketId: string, message: string,
   await amphoraRequest("POST", "/tickets/add_message", { body: { id: ticketId, message, user: AMPHORA_COMPANY_USER }, ...opts });
 }
 
+// ── Stock holds (exchange reservation plan, company-api.yaml tag "Orders") ──
+//
+// A replacement is held at Amphora by a B2B order with `flags:
+// ["reserve_stock"]` shipped to Amphora's own warehouse: once Amphora
+// allocates it (PROCESSING_RESERVED_STOCK) the unit leaves `available` until
+// the order is cancelled (live test 2026-12-06). Amphora picks the order's id
+// (`API <hex>-<our id>`), so the order is found by its NAME — ours,
+// `#RSV-<hold id>` (drizzle/0029) — and Amphora's id is stored once read.
+
+/** Amphora's own warehouse: a reservation ships nowhere (it is never prepared). */
+export const AMPHORA_RESERVE_WAREHOUSE = {
+  name: "Amphora Logistics",
+  address: "Calle Pelaya 25",
+  city: "Algete",
+  zip: "28110",
+  countryCode: "ES",
+} as const;
+
+export type AmphoraOrder = {
+  id: string;
+  name?: string | null;
+  internal_status?: string | null;
+  unblock_time?: string | null;
+};
+
+/**
+ * The `POST /{company_id}/orders` body that holds `units` of `sku` until
+ * `unblockTime` (OrderInput: B2B + reserve_stock + unblock_time). Pure, so its
+ * shape is unit-testable without a network call. Price 0: nothing is sold.
+ */
+export function buildReserveOrderBody(input: {
+  /** Our id for the order (the hold's id): Amphora prefixes it with its own. */
+  id: string;
+  /** Our name for the order (`#RSV-<hold id>`): how it is read back. */
+  name: string;
+  sku: string;
+  units: number;
+  /** ISO-8601. */
+  time: string;
+  /** ISO-8601: Amphora's backstop; we release first. */
+  unblockTime: string;
+  /** The customer's order number, for the warehouse remark. */
+  orderNumber: string;
+}) {
+  return {
+    order: {
+      id: input.id,
+      name: input.name,
+      time: input.time,
+      price: 0,
+      currency: "EUR",
+      items: [{ sku: input.sku, quantity: input.units, price: "0" }],
+      shipping_address_name: AMPHORA_RESERVE_WAREHOUSE.name,
+      shipping_address: AMPHORA_RESERVE_WAREHOUSE.address,
+      shipping_address_city: AMPHORA_RESERVE_WAREHOUSE.city,
+      shipping_address_zip: AMPHORA_RESERVE_WAREHOUSE.zip,
+      shipping_address_country_code: AMPHORA_RESERVE_WAREHOUSE.countryCode,
+      preparation_type: "B2B",
+      flags: ["reserve_stock"],
+      unblock_time: input.unblockTime,
+      warehouse_remark: `RESERVA de cambio ${input.orderNumber}, NO PREPARAR`,
+    },
+  };
+}
+
+/** `POST /orders` with a body already built (the effect freezes it first). Amphora answers 201 `{}`. */
+export async function postAmphoraOrderBody(body: ReturnType<typeof buildReserveOrderBody>, opts: { timeout?: number } = {}): Promise<void> {
+  await amphoraRequest("POST", "/orders", { body, ...opts });
+}
+
+/** The orders with these names (max 50 per the spec), across all pages. */
+export async function getAmphoraOrdersByNames(names: readonly string[], opts: { timeout?: number } = {}): Promise<AmphoraOrder[]> {
+  if (names.length === 0) return [];
+  if (names.length > 50) throw new Error(`getAmphoraOrdersByNames: ${names.length} names, the API takes at most 50`);
+  const cfg = amphoraEnv();
+  type Page = { orders?: AmphoraOrder[]; next_url?: string | null };
+  const all: AmphoraOrder[] = [];
+  const seen = new Set<string>();
+  const call = (url: string, query?: Record<string, string>) =>
+    amphoraCall<Page>(cfg, "GET", url, { ...(query ? { query } : {}), ...(opts.timeout ? { timeout: opts.timeout } : {}) });
+  let page = await call(`${cfg.base}/${encodeURIComponent(cfg.tenant)}/orders`, { order_names: names.join(",") });
+  for (;;) {
+    all.push(...(page.orders ?? []));
+    const next = nextAmphoraPage(cfg.base, page.next_url);
+    if (!next) return all;
+    if (seen.has(next)) throw new Error(`Amphora next_url repeated: ${next}`);
+    seen.add(next);
+    page = await call(next);
+  }
+}
+
+/** `POST /orders/{id}/cancel`: 200, or a 400 for an order already cancelled or past cancelling. */
+export async function cancelAmphoraOrder(orderId: string, opts: { timeout?: number } = {}): Promise<void> {
+  await amphoraRequest("POST", `/orders/${encodeURIComponent(orderId)}/cancel`, { ...opts });
+}
+
 /** Create an outbound order (the replacement leg of an exchange). */
 export async function createAmphoraOrder(input: CreateOrderInput): Promise<unknown> {
   const order = {

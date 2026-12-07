@@ -33,6 +33,8 @@ type ConfigOf = {
   amphora_create: AmphoraEnv;
   amphora_approve: AmphoraEnv;
   amphora_pickup: AmphoraEnv;
+  amphora_reserve: AmphoraEnv;
+  amphora_reserve_release: AmphoraEnv;
 };
 
 const READERS: { [K in ProviderKind]: () => ConfigOf[K] } = {
@@ -42,6 +44,9 @@ const READERS: { [K in ProviderKind]: () => ConfigOf[K] } = {
   amphora_approve: amphoraEnv,
   // Change-method C4: the pickup ticket goes through the same Company API key.
   amphora_pickup: amphoraEnv,
+  // Exchange reservation plan: the hold and its release are Company API orders.
+  amphora_reserve: amphoraEnv,
+  amphora_reserve_release: amphoraEnv,
 };
 
 /** What each notify template reads: Postmark always, the app's URL for a portal link. */

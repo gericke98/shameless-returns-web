@@ -61,6 +61,8 @@ import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import { cancellationNotice, lifecycleMayDispatch } from "@/lib/submissionStates";
 import { SEND_FENCE_SECONDS, type EffectKind } from "./effects";
 import { approvePrerequisite } from "./providers/amphoraApprove";
+import { releasePrerequisite } from "./providers/amphoraReserveRelease";
+import { stockHoldRelease } from "@/lib/stockHolds/predicates";
 import { changeEffectRunnable } from "@/lib/methodChange/outcomes";
 import { askReady, noticeReady } from "@/lib/collection/outcomes";
 import { stopsLifecycleSql } from "./lanes";
@@ -361,8 +363,9 @@ export async function unplannedEffectsToRecover(limit: number): Promise<Unplanne
              AND (CASE WHEN e.registration_id IS NOT NULL THEN r.state = 'live'
                             AND (e.kind <> 'amphora_pickup' OR ${askReady(sql`e`)})
                             AND (e.kind <> 'notify' OR ${noticeReady(sql`e`)})
-                       ELSE (${lifecycleMayDispatch(sql`s`)} OR ${cancellationNotice(sql`e`, sql`s`)})
+                       ELSE (${lifecycleMayDispatch(sql`s`)} OR ${cancellationNotice(sql`e`, sql`s`)} OR ${stockHoldRelease(sql`e`)})
                             AND (e.kind <> 'amphora_approve' OR ${approvePrerequisite(sql`sh`)})
+                            AND (e.kind <> 'amphora_reserve_release' OR ${releasePrerequisite(sql`e`)})
                             AND ${changeEffectRunnable(sql`e`)} END))
            OR (e.state = 'dispatched' AND e.dispatched_at < now() - make_interval(secs => ${SEND_FENCE_SECONDS}))
            OR (e.state = 'resolved' AND e.resolution = 'confirmed' AND e.applied_at IS NULL)

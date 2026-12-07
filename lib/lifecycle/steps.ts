@@ -25,6 +25,8 @@ import { labelOnFile } from "./preconditions";
 import { amphoraApproveEffect } from "./providers/amphoraApprove";
 import { amphoraCreateEffect } from "./providers/amphoraCreate";
 import { amphoraPickupEffect } from "./providers/amphoraPickup";
+import { amphoraReserveEffect } from "./providers/amphoraReserve";
+import { amphoraReserveReleaseEffect } from "./providers/amphoraReserveRelease";
 import { correosLabelEffect } from "./providers/correosLabel";
 import { notifyEffect, type NotifyTemplate } from "./providers/notify";
 import { parcelNotifyEffect } from "./providers/parcelNotify";
@@ -73,6 +75,10 @@ function providerFor(scope: LifecycleScope, shipmentId: string, effect: PlannedE
     case "amphora_pickup":
       // cm-plan N1: an ask is its parcel's effect (a registration ref), never a shipment's.
       throw new Error(`amphora_pickup ${effect.commandKey} is a parcel's collection ask, not a shipment effect`);
+    case "amphora_reserve":
+      return amphoraReserveEffect(scope, shipmentId, effect.commandKey);
+    case "amphora_reserve_release":
+      return amphoraReserveReleaseEffect(scope, shipmentId, effect.commandKey);
     case "notify":
       // The reminder is claim-guarded (§1d) wherever it runs: the SELF run or
       // the unplanned-effect executor (F4-2 §1).

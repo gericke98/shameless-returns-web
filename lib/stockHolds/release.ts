@@ -30,7 +30,14 @@ const reserveMayHaveLanded = (e: SQL) =>
  * line, submission, row). Nothing is written unless `gate` holds. `<name>_e`
  * returns the inserted release effects' ids.
  */
-export function holdReleaseCtes(name: string, which: SQL, reason: SQL, gate: SQL): SQL {
+export function holdReleaseCtes(
+  name: string,
+  which: SQL,
+  reason: SQL,
+  gate: SQL,
+  /** P2-6: settlement's admission names the replacement order its released units are for. */
+  settledForOp: SQL = sql`NULL`
+): SQL {
   const t = sql.raw(`${name}_t`);
   return sql`
     ${t} AS (
@@ -46,7 +53,8 @@ export function holdReleaseCtes(name: string, which: SQL, reason: SQL, gate: SQL
     ),
     ${sql.raw(`${name}_d`)} AS (
       UPDATE amphora_stock_holds h
-         SET state = 'released', released_at = now(), release_reason = t.reason, release_requested_at = now()
+         SET state = 'released', released_at = now(), release_reason = t.reason, release_requested_at = now(),
+             settled_for_op = (${settledForOp})::uuid
         FROM ${t} t
        WHERE h.id = t.id AND NOT t.sent
       RETURNING h.id
@@ -60,7 +68,7 @@ export function holdReleaseCtes(name: string, which: SQL, reason: SQL, gate: SQL
     ),
     ${sql.raw(`${name}_r`)} AS (
       UPDATE amphora_stock_holds h
-         SET release_reason = t.reason, release_requested_at = now()
+         SET release_reason = t.reason, release_requested_at = now(), settled_for_op = (${settledForOp})::uuid
         FROM ${t} t
        WHERE h.id = t.id AND t.sent
       RETURNING h.id

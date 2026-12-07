@@ -475,7 +475,22 @@ export async function insertAdmission(cap: WriteCapability, input: {
     -- shipments → parcels): every live hold's release (reason settled), or
     -- its release here when nothing was ever sent. The replacement order's
     -- claim waits until every hold is released (claim, below).
-    ${holdReleaseCtes("rel", sql`h.submission_id = ${input.submissionId}`, sql`'settled'`, sql`EXISTS (SELECT 1 FROM s)`)}
+    --
+    -- It releases ALL of the submission's live holds, not only the rows this
+    -- call admits: the replacement order's claim precondition is "every hold
+    -- of the submission released", so a hold left live here would block that
+    -- order forever. P2-6: each release names that replacement order
+    -- (settled_for_op) — the existing one, else the one planned here — so the
+    -- send-time re-check knows the returned unit is its own.
+    ${holdReleaseCtes(
+      "rel",
+      sql`h.submission_id = ${input.submissionId}`,
+      sql`'settled'`,
+      sql`EXISTS (SELECT 1 FROM s)`,
+      sql`COALESCE((SELECT xo.id FROM settlement_operations xo
+                     WHERE xo.submission_id = ${input.submissionId} AND xo.kind = 'exchange_order'),
+                   ${input.ops.find((o) => o.kind === "exchange_order")?.id ?? null}::uuid)`
+    )}
     SELECT (SELECT count(*) FROM s)::int AS admitted,
            (SELECT count(*) FROM ins)::int AS inserted,
            (SELECT count(*) FROM rfo)::int AS frozen,
@@ -689,6 +704,26 @@ const openDemandWhere = sql`
  * customer). A hold never subtracts on its own.
  */
 const unheldDemandWhere = sql`${openDemandWhere} AND NOT ${lineHeldAtAmphora(sql`sl`)}`;
+
+/**
+ * P2-6 (Santi, 2026-12-07): the lines of `submissionId` whose OWN hold was
+ * reserved at Amphora and released by the admission of replacement order
+ * `opId` (release_reason settled, settled_for_op = opId): the unit Amphora got
+ * back is that order's — no earlier unheld promise takes precedence over it.
+ * Explicit data on the hold row, never inferred from counts.
+ */
+export async function linesReturnedForOp(submissionId: string, productsorderIds: readonly number[], opId: string): Promise<Set<number>> {
+  if (productsorderIds.length === 0) return new Set();
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT h.productsorder_id FROM amphora_stock_holds h
+       WHERE h.submission_id = ${submissionId}
+         AND h.productsorder_id = ANY (${`{${productsorderIds.map(Number).join(",")}}`}::int[])
+         AND h.state = 'released' AND h.release_reason = 'settled' AND h.reserved_at IS NOT NULL
+         AND h.settled_for_op = ${opId}::uuid`)
+  );
+  return new Set(rows.map((r) => Number(r.productsorder_id)));
+}
 
 /**
  * R2-4: the lines of `submissionId` among `productsorderIds` that are held at

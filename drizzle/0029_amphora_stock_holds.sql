@@ -74,6 +74,9 @@ CREATE TABLE IF NOT EXISTS "amphora_stock_holds" (
                                 'manual', 'disposition', 'expired', 'short', 'not-reserved')),
   "release_requested_at" timestamp with time zone,
   "released_at" timestamp with time zone,
+  -- P2-6 (Santi, 2026-12-07): the replacement order (settlement_operations)
+  -- whose admission released this hold — its returned unit is that order's.
+  "settled_for_op" uuid,
   CONSTRAINT "amphora_stock_holds_submission_fk"
     FOREIGN KEY ("submission_id", "order_id") REFERENCES "return_submissions" ("id", "order_id"),
   CONSTRAINT "amphora_stock_holds_row_fk"
@@ -84,6 +87,8 @@ CREATE TABLE IF NOT EXISTS "amphora_stock_holds" (
   CONSTRAINT "amphora_stock_holds_released_check"
     CHECK (("state" = 'released') = ("released_at" IS NOT NULL)
        AND ("state" <> 'released' OR "release_reason" IS NOT NULL)),
+  CONSTRAINT "amphora_stock_holds_settled_for_op_check"
+    CHECK ("settled_for_op" IS NULL OR "release_reason" = 'settled'),
   CONSTRAINT "amphora_stock_holds_reserved_check"
     CHECK ("state" <> 'reserved' OR ("reserved_at" IS NOT NULL AND "amphora_order_id" IS NOT NULL))
 );

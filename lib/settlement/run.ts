@@ -161,7 +161,8 @@ async function authorizeExchangeSend(
     ? await exchangeCoverage(
         op.submissionId,
         request.check.lines.map((l) => ({ variantGid: l.variantGid, quantity: l.quantity, productsorderId: l.sourceProductsorderId })),
-        budget
+        budget,
+        op.id
       )
     : ({ kind: "unreadable", reason: "no-submission" } as const);
   if (coverage.kind === "covered") return { result: "covered" };

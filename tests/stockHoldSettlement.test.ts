@@ -201,3 +201,32 @@ describe("R2-5: orderCreate never claims before the reservation reads CANCELLED"
     expect((await exchangeOp(s.id)).state).toBe("dispatched");
   });
 });
+
+describe("P2-6 (Santi, 2026-12-07): the customer whose unit was held keeps it", () => {
+  it("an earlier unheld promise plus a later held line → the held line's orderCreate proceeds; the earlier line stays stock-short", async () => {
+    const later = await seeded(); // order 100: its own reserved hold
+    const earlier = await seedSubmission(env.pg, { orderId: "200", lines: [exchangeLine(3)] }); // no hold
+    await q(`UPDATE return_submissions SET accepted_at = '2026-11-20T10:00:00Z' WHERE id = $1`, [earlier.id]);
+    await q(`UPDATE return_submissions SET accepted_at = '2026-11-21T10:00:00Z' WHERE id = $1`, [later.id]);
+    shopifyReturn([exchangeLine(1), line(2)], later.orderId);
+    expect(await admit(later.id, [1, 2])).toMatchObject({ ok: true });
+    const [order] = [...providers.amphoraOrders.values()];
+    order.internal_status = "CANCELLED";
+    expect(await runRelease(later)).toMatchObject({ status: "confirmed" });
+    expect(await holdOf(later.holdId)).toMatchObject({ state: "released", release_reason: "settled" });
+    // The held unit is back: ONE available, and an earlier customer's unheld promise for the same SKU.
+    stock.available[V] = 1;
+    const op = await exchangeOp(later.id);
+    expect(await runOp(op.id)).toBe("in-flight");
+    expect((await exchangeOp(later.id)).state).toBe("dispatched");
+    // The earlier one, admitted next (the unit now gone), is held stock-short.
+    stock.available[V] = 0;
+    await q(
+      `UPDATE orders SET shipping_name='Eva', shipping_address1='Calle 2', shipping_zip='28002', shipping_city='Madrid',
+         shipping_province='Madrid', shipping_country='Spain', shipping_phone='600000001', email='e@example.com' WHERE id='200'`
+    );
+    shopifyReturn([exchangeLine(3)], "200");
+    expect(await admit(earlier.id, [3])).toMatchObject({ ok: false, held: expect.stringMatching(/^stock-short:/) });
+  });
+});
+

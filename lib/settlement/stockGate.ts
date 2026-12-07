@@ -15,7 +15,7 @@
 import { readAvailable } from "@/lib/server/amphoraStock";
 import { variantGid } from "@/lib/shopifyIds";
 import { assess, type Assessment, type DemandLine } from "@/lib/stockCoverage";
-import { earlierExchangeDemand, linesHeldAtAmphora, openExchangeDemand } from "./ledger";
+import { earlierExchangeDemand, linesHeldAtAmphora, linesReturnedForOp, openExchangeDemand } from "./ledger";
 import type { Budget } from "@/lib/budget";
 
 /** A replacement line of THIS submission: its row identifies its own Amphora hold (R2-4). */
@@ -25,24 +25,39 @@ export async function exchangeCoverage(
   submissionId: string,
   lines: readonly SubmissionDemandLine[],
   /** F4-3 R2-9: the caller's Budget for the stock read. */
-  budget?: Budget
+  budget?: Budget,
+  /** P2-6: the replacement order being sent (send time); null at admission. */
+  opId: string | null = null
 ): Promise<Assessment> {
   // R2-4: a line its own reserved hold keeps at Amphora is covered by
   // definition — its unit already left `available`. Only the rest is read.
   const held = await linesHeldAtAmphora(submissionId, lines.map((l) => l.productsorderId));
-  const basket = lines.filter((l) => !held.has(l.productsorderId));
-  if (basket.length === 0) return { kind: "covered" };
+  const unheld = lines.filter((l) => !held.has(l.productsorderId));
+  if (unheld.length === 0) return { kind: "covered" };
+  // P2-6: a line whose own hold this order's admission released gets its own
+  // returned unit — checked against `available` alone, ahead of any earlier
+  // unheld promise; the other lines see it as an earlier promise.
+  const own = opId ? await linesReturnedForOp(submissionId, unheld.map((l) => l.productsorderId), opId) : new Set<number>();
+  const mine = unheld.filter((l) => own.has(l.productsorderId));
+  const basket = unheld.filter((l) => !own.has(l.productsorderId));
   // D2 is decided in SQL against this submission's own stored accepted_at
   // (ledger.earlierExchangeDemand). drizzle/0014 makes it total; a missing one
   // is not "earliest".
   const earlier = await earlierExchangeDemand(submissionId);
   if (!earlier) return { kind: "unreadable", reason: "no-accepted-at" };
   const read = await readAvailable(
-    basket.map((l) => l.variantGid),
+    unheld.map((l) => l.variantGid),
     earlier.map((e) => e.variantGid),
     budget
   );
-  return assess(read, basket.map(demandLine), earlier.map(demandLine));
+  const first = mine.length ? assess(read, mine.map(demandLine), []) : ({ kind: "covered" } as const);
+  if (first.kind === "unreadable" || basket.length === 0) return first;
+  const rest = assess(read, basket.map(demandLine), [...earlier.map(demandLine), ...mine.map(demandLine)]);
+  if (rest.kind === "unreadable") return rest;
+  if (first.kind === "short" || rest.kind === "short") {
+    return { kind: "short", short: [...(first.kind === "short" ? first.short : []), ...(rest.kind === "short" ? rest.short : [])] };
+  }
+  return { kind: "covered" };
 }
 
 /**

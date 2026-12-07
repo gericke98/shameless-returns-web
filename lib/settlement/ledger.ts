@@ -11,6 +11,7 @@ import { sql, type SQL } from "drizzle-orm";
 import { admissionLocks } from "@/lib/parcels/locks";
 import { coverageSql } from "@/lib/parcels/receipt";
 import { collectionAskInFlight } from "@/lib/collection/predicates";
+import { lineHeldAtAmphora } from "@/lib/stockHolds/predicates";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
 import {
@@ -594,26 +595,82 @@ export async function takenHoldsNotDone(): Promise<Array<{ id: string; submissio
 /** One open replacement promise (FX §#2, D2). */
 export type OpenDemand = { submissionId: string; acceptedAt: Date; variantGid: string; quantity: number };
 
+/** Why an exchange line's replacement is no longer owed (drizzle/0029 `release_reason`). */
+export type LineEndReason = "cancelled" | "settled" | "refunded" | "approved" | "voided" | "manual" | "disposition";
+
 /**
- * Every replacement still promised to a customer: CAMBIO lines of accepted
- * submissions not being cancelled, not settled (in the ledger, or outside it:
- * `refunded`), not covered by an approval (money only, D1), whose
- * submission's exchange order is not done (or voided), and not settled by
- * hand. An open hold's demand still counts (decision 3). `s` is the demand's
- * return_submissions alias.
+ * Exchange reservation plan rev 3 R3-1: the TERMINAL states that end an
+ * exchange line's promise, in order — the first that holds is the reason.
+ * `sl` submission_lines, `s` its return_submissions, `p` its productsorder.
+ * Deliberately NOT `holder`: a cancellation's holder is a lock, handed back
+ * when the cancel fails (cancellation/commands.ts), never an end.
+ */
+function lineEndClauses(sl: SQL, s: SQL, p: SQL): Array<[LineEndReason, SQL]> {
+  return [
+    // Not accepted any more: the cancellation finished it (submissionScope.ts finishCancellation).
+    ["cancelled", sql`NOT ${settlementEligible(s)}`],
+    ["settled", sql`${sl}.settled_at IS NOT NULL`],
+    // Settled outside the ledger.
+    ["refunded", sql`${p}.refunded IS TRUE`],
+    // Money only (D1): an approval pays the line; no replacement is sent.
+    ["approved", sql`EXISTS (SELECT 1 FROM settlement_approvals ea
+                             WHERE ea.productsorder_id = ${sl}.productsorder_id AND ea.submission_id = ${sl}.submission_id)`],
+    // The replacement order exists.
+    ["settled", sql`EXISTS (SELECT 1 FROM settlement_operations eo
+                            WHERE eo.submission_id = ${s}.id AND eo.kind = 'exchange_order' AND eo.state = 'done')`],
+    // An operator voided it (a hold --take voids the op: the operator handles it by hand).
+    ["voided", sql`EXISTS (SELECT 1 FROM settlement_operations eo
+                           WHERE eo.submission_id = ${s}.id AND eo.kind = 'exchange_order' AND eo.state = 'void')`],
+    ["manual", sql`EXISTS (SELECT 1 FROM settlement_holds eh
+                           WHERE eh.submission_id = ${s}.id AND eh.resolution = 'manual')`],
+    // A human's terminal decision on the row (a transfer is one too).
+    ["disposition", sql`EXISTS (SELECT 1 FROM line_dispositions ed WHERE ed.productsorder_id = ${sl}.productsorder_id)`],
+  ];
+}
+
+/** R3-1: the exchange line no longer owes a replacement (any terminal clause holds). */
+export const exchangeLineEnded = (sl: SQL, s: SQL, p: SQL) =>
+  sql`(${sql.join(lineEndClauses(sl, s, p).map(([, c]) => sql`(${c})`), sql` OR `)})`;
+
+/** R3-1: the first terminal clause that holds, as text (NULL while the line is open). */
+export const exchangeLineEndReason = (sl: SQL, s: SQL, p: SQL) =>
+  sql`(CASE ${sql.join(lineEndClauses(sl, s, p).map(([reason, c]) => sql`WHEN ${c} THEN ${sql.raw(`'${reason}'`)}`), sql` `)} END)`;
+
+/**
+ * Every replacement still promised to a customer (R3-1): CAMBIO lines of
+ * accepted submissions whose line has not ended, and that no cancellation is
+ * holding right now. An open hold's demand still counts (decision 3). `s` is
+ * the demand's return_submissions alias.
  */
 const openDemandWhere = sql`
          sl.action = 'CAMBIO'
      AND ${settlementEligible(sql`s`)}
-     AND s.holder IS DISTINCT FROM 'cancellation'
-     AND sl.settled_at IS NULL
-     AND p.refunded IS NOT TRUE
-     AND NOT EXISTS (SELECT 1 FROM settlement_approvals a
-                      WHERE a.productsorder_id = sl.productsorder_id AND a.submission_id = sl.submission_id)
-     AND NOT EXISTS (SELECT 1 FROM settlement_operations o
-                      WHERE o.submission_id = s.id AND o.kind = 'exchange_order' AND o.state IN ('done', 'void'))
-     AND NOT EXISTS (SELECT 1 FROM settlement_holds h
-                      WHERE h.submission_id = s.id AND h.resolution = 'manual')`;
+     AND NOT ${exchangeLineEnded(sql`sl`, sql`s`, sql`p`)}
+     AND s.holder IS DISTINCT FROM 'cancellation'`;
+
+/**
+ * R2-4: demand that still takes a unit from Amphora's `available` — open
+ * demand whose line is NOT held at Amphora by its own reserved hold (that
+ * unit already left `available`; counting it again would refuse a covered
+ * customer). A hold never subtracts on its own.
+ */
+const unheldDemandWhere = sql`${openDemandWhere} AND NOT ${lineHeldAtAmphora(sql`sl`)}`;
+
+/**
+ * R2-4: the lines of `submissionId` among `productsorderIds` that are held at
+ * Amphora by their own reserved hold — covered by definition.
+ */
+export async function linesHeldAtAmphora(submissionId: string, productsorderIds: readonly number[]): Promise<Set<number>> {
+  if (productsorderIds.length === 0) return new Set();
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT sl.productsorder_id FROM submission_lines sl
+       WHERE sl.submission_id = ${submissionId}
+         AND sl.productsorder_id = ANY (${`{${productsorderIds.map(Number).join(",")}}`}::int[])
+         AND ${lineHeldAtAmphora(sql`sl`)}`)
+  );
+  return new Set(rows.map((r) => Number(r.productsorder_id)));
+}
 
 const toDemand = (r: any): OpenDemand => ({
   submissionId: String(r.submission_id),
@@ -630,7 +687,7 @@ export async function openExchangeDemand(): Promise<OpenDemand[]> {
         FROM submission_lines sl
         JOIN return_submissions s ON s.id = sl.submission_id
         JOIN productsorder p ON p.id = sl.productsorder_id
-       WHERE ${openDemandWhere}
+       WHERE ${unheldDemandWhere}
        ORDER BY s.accepted_at, sl.submission_id, sl.productsorder_id
     `)
   );
@@ -658,7 +715,7 @@ export async function earlierExchangeDemand(submissionId: string): Promise<OpenD
             FROM submission_lines sl
             JOIN return_submissions s ON s.id = sl.submission_id
             JOIN productsorder p ON p.id = sl.productsorder_id
-           WHERE ${openDemandWhere}
+           WHERE ${unheldDemandWhere}
              AND s.accepted_at <= m.accepted_at
              AND s.id <> ${submissionId}
         ) d ON true

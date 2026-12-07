@@ -251,7 +251,11 @@ async function admitWithin(
     // cover exactly the lines it freezes, net of earlier-accepted promises.
     const exchange = plan.ops.find((o) => o.kind === "exchange_order");
     if (exchange && exchange.request.kind === "exchange_order") {
-      const coverage = await exchangeCoverage(submission.id, exchange.request.check.lines, budget);
+      const coverage = await exchangeCoverage(
+        submission.id,
+        exchange.request.check.lines.map((l) => ({ variantGid: l.variantGid, quantity: l.quantity, productsorderId: l.sourceProductsorderId })),
+        budget
+      );
       if (coverage.kind === "unreadable" && coverage.reason === BUDGET_EXHAUSTED) return { ok: false, held: BUDGET_EXHAUSTED };
       if (coverage.kind === "unreadable") return { ok: false, held: `stock-unreadable:${coverage.reason}` };
       if (coverage.kind === "short") {

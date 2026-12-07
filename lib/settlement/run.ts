@@ -160,7 +160,7 @@ async function authorizeExchangeSend(
   const coverage = loaded
     ? await exchangeCoverage(
         op.submissionId,
-        request.check.lines.map((l) => ({ variantGid: l.variantGid, quantity: l.quantity })),
+        request.check.lines.map((l) => ({ variantGid: l.variantGid, quantity: l.quantity, productsorderId: l.sourceProductsorderId })),
         budget
       )
     : ({ kind: "unreadable", reason: "no-submission" } as const);

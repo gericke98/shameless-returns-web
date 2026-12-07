@@ -268,11 +268,11 @@ describe("D2 is decided on the stored microseconds, never a millisecond copy (re
   it("a submission with no accepted_at is never 'earliest': unreadable, not covered", async () => {
     const s = await seeded();
     const { exchangeCoverage } = await import("@/lib/settlement/stockGate");
-    expect(await exchangeCoverage(crypto.randomUUID(), [{ variantGid: V, quantity: 1 }])).toEqual({
+    expect(await exchangeCoverage(crypto.randomUUID(), [{ variantGid: V, quantity: 1, productsorderId: 1 }])).toEqual({
       kind: "unreadable",
       reason: "no-accepted-at",
     });
-    expect(await exchangeCoverage(s.id, [{ variantGid: V, quantity: 1 }])).toMatchObject({ kind: "covered" });
+    expect(await exchangeCoverage(s.id, [{ variantGid: V, quantity: 1, productsorderId: 1 }])).toMatchObject({ kind: "covered" });
   });
 });
 

@@ -15,26 +15,34 @@
 import { readAvailable } from "@/lib/server/amphoraStock";
 import { variantGid } from "@/lib/shopifyIds";
 import { assess, type Assessment, type DemandLine } from "@/lib/stockCoverage";
-import { earlierExchangeDemand, openExchangeDemand } from "./ledger";
+import { earlierExchangeDemand, linesHeldAtAmphora, openExchangeDemand } from "./ledger";
 import type { Budget } from "@/lib/budget";
+
+/** A replacement line of THIS submission: its row identifies its own Amphora hold (R2-4). */
+export type SubmissionDemandLine = DemandLine & { productsorderId: number };
 
 export async function exchangeCoverage(
   submissionId: string,
-  lines: readonly DemandLine[],
+  lines: readonly SubmissionDemandLine[],
   /** F4-3 R2-9: the caller's Budget for the stock read. */
   budget?: Budget
 ): Promise<Assessment> {
+  // R2-4: a line its own reserved hold keeps at Amphora is covered by
+  // definition — its unit already left `available`. Only the rest is read.
+  const held = await linesHeldAtAmphora(submissionId, lines.map((l) => l.productsorderId));
+  const basket = lines.filter((l) => !held.has(l.productsorderId));
+  if (basket.length === 0) return { kind: "covered" };
   // D2 is decided in SQL against this submission's own stored accepted_at
   // (ledger.earlierExchangeDemand). drizzle/0014 makes it total; a missing one
   // is not "earliest".
   const earlier = await earlierExchangeDemand(submissionId);
   if (!earlier) return { kind: "unreadable", reason: "no-accepted-at" };
   const read = await readAvailable(
-    lines.map((l) => l.variantGid),
+    basket.map((l) => l.variantGid),
     earlier.map((e) => e.variantGid),
     budget
   );
-  return assess(read, lines, earlier.map(demandLine));
+  return assess(read, basket.map(demandLine), earlier.map(demandLine));
 }
 
 /**

@@ -10,13 +10,14 @@ import { sql } from "drizzle-orm";
 import type { Consequence, RefusalOutcome } from "@/lib/lifecycle/effects";
 import { holdAlert } from "@/lib/settlement/ledger";
 import { settlementEligible } from "@/lib/submissionStates";
+import { stockHoldCommands } from "./commands";
 
 /** What the effect's refusal alert tells a human next, per kind. */
 export const STOCK_HOLD_REFUSAL_NEXT = {
   amphora_reserve:
     "Nothing was reserved: the exchange's hold has ended. The replacement is not held at Amphora; settlement's own stock check still decides the replacement order.",
   amphora_reserve_release:
-    "The reservation is still held at Amphora. If the submission is still to be settled, its settlement is HELD (see the hold alert): cancel the Amphora order by hand, or settle it by hand.",
+    "The reservation may still be held at Amphora, and the hold is not released: if the submission is still to be settled, its settlement is HELD (see the settlement-held alert, which names the commands). Cancel the Amphora order by hand, then record it with scripts/resolve-stock-hold.ts --cancelled-by-hand.",
 } as const;
 
 /**
@@ -82,14 +83,26 @@ export function reserveEnded(
  * `stock-hold-release-refused`) with its alert: a human decides. The
  * submission row is already locked by the effect write's prefix (R3-5).
  */
-export function releaseRefused(holdId: string, ctx: { orderId: string; submissionId: string | null; reason: string }): Consequence {
+export function releaseRefused(
+  holdId: string,
+  outcome: RefusalOutcome,
+  ctx: { orderId: string; submissionId: string | null; reason: string }
+): Consequence {
   const settlementHold = randomUUID();
   const submissionId = ctx.submissionId ?? "-";
+  const what =
+    outcome === "our-refused"
+      ? `The release of the reservation that holds this exchange's replacement (stock hold ${holdId}) was refused BEFORE it was sent — nothing reached Amphora:`
+      : outcome === "operator-rejected"
+        ? `An operator recorded that the release of the reservation (stock hold ${holdId}) did not happen:`
+        : `Amphora refused to release the reservation that holds this exchange's replacement (stock hold ${holdId}):`;
   const alert = holdAlert(settlementHold, submissionId, "stock-hold-release-refused", [
-    `Amphora did not release the reservation that holds this exchange's replacement (stock hold ${holdId}):`,
+    what,
     `  ${ctx.reason}`,
-    `The unit is still held at Amphora, so the replacement order cannot be created. Cancel the Amphora`,
-    `order by hand (then resolve-effect the release) or settle the submission by hand.`,
+    `The hold is not released, so the replacement order is not created. First, at Amphora: cancel the order`,
+    `by hand (or settle the exchange by hand), then record the hold's end:`,
+    ...stockHoldCommands(holdId),
+    `Then release THIS settlement hold (below) so settlement runs again.`,
   ]);
   return {
     statement: sql`

@@ -421,9 +421,8 @@ export async function refusalConsequence(
   // ends its hold (nothing is at Amphora); a release Amphora (or an operator)
   // refused holds the submission's settlement — lib/stockHolds/outcomes.ts.
   if (kind === "amphora_reserve" && ctx.stockHoldId) return reserveEnded(ctx.stockHoldId, outcome, ctx);
-  if (kind === "amphora_reserve_release" && ctx.stockHoldId && outcome !== "our-refused") {
-    return releaseRefused(ctx.stockHoldId, ctx);
-  }
+  // P3: a release refused BEFORE it was sent holds settlement too — the hold is not released either way.
+  if (kind === "amphora_reserve_release" && ctx.stockHoldId) return releaseRefused(ctx.stockHoldId, outcome, ctx);
   // cm-plan N1: a collection request's ask that will never happen fails the
   // request (and its change owner) — lib/collection/outcomes.ts. The row names
   // the request (rule 4); the request names its change.
@@ -901,7 +900,9 @@ async function recordRefused(owner: Owner, row: EffectRow, reason: string): Prom
         `Effect:      ${row.id}`,
         `Why:         ${reason}`,
         ``,
-        ...(consequence
+        ...(row.kind === "amphora_reserve" || row.kind === "amphora_reserve_release"
+          ? [STOCK_HOLD_REFUSAL_NEXT[row.kind]]
+          : consequence
           ? [`The submission is failed. ${FAILED_SUBMISSION_CONTRACT}`]
           : [
               `Fix the cause, then let lifecycle recovery send it:`,

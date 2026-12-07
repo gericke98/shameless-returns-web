@@ -38,6 +38,7 @@ import { exchangeLineEnded, exchangeLineEndReason } from "@/lib/settlement/ledge
 import { holdReleaseStatement } from "./release";
 import { HOLD_EXPIRY_MARGIN_DAYS } from "./start";
 import { classifyReserveStatus } from "./status";
+import { stockHoldCommands } from "./commands";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -324,7 +325,9 @@ async function observeOne(
       `Stock hold:  ${o.holdId} (our name ${r.amphora_name}, Amphora order ${amphoraId ?? "?"})`,
       ``,
       `Nothing is inferred: the line still counts as demand, so no other customer can take its unit.`,
-      `Check the order in Amphora. It is released when the return ends or settles.`,
+      `The observer keeps reading it (a later PROCESSING_RESERVED_STOCK or EXCEPTION moves it). If Amphora`,
+      `has no order under our name, or we never read its id, nothing can release it by itself — decide it:`,
+      ...stockHoldCommands(o.holdId),
     ].join("\n"),
   });
 }

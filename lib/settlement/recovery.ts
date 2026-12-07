@@ -177,6 +177,10 @@ export async function recoverSettlements(
     }))
   );
 
+  // P1-2: a replacement order an unreleased Amphora stock hold has blocked over 6 h (one alert per op).
+  const { alertExchangesBlockedByHolds } = await import("@/lib/stockHolds/blocked");
+  await alertExchangesBlockedByHolds();
+
   // A2: a hold taken to settle by hand stays in this digest, once a day, until --done.
   const taken = await takenHoldsNotDone();
   report.takenHoldsNotDone = taken.length;

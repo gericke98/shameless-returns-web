@@ -43,6 +43,8 @@ let bands = [{ maxGrams: 2147483647, returnFeeCents: 650, exchangeFeeCents: 1100
 // `orders_self_return_needs_carrier` CHECK rejecting SELF on a row that still
 // carries a live Correos label.
 let persistFails = false;
+// When the customer received the order (null: no delivery date). Today by default.
+let deliveredAt: string | null = new Date().toISOString();
 
 vi.mock("next/navigation", () => ({
   redirect: (to: string) => {
@@ -93,6 +95,7 @@ vi.mock("@/lib/server/amphoraReturn", () => ({
 }));
 
 vi.mock("@/db/queries", () => ({
+  getOrderDeliveries: async () => ({ orderedAt: new Date(Date.now() - 30 * 86_400_000), fulfillments: [{ status: "SUCCESS", deliveredAt }] }),
   getOrderById: async () => order,
   getOrderByIdFresh: async () => order,
 }));
@@ -147,6 +150,7 @@ beforeEach(() => {
   stripeUrl = null;
   stripeMethodSeen = null;
   persistFails = false;
+  deliveredAt = new Date().toISOString();
   bands = [{ maxGrams: 2147483647, returnFeeCents: 650, exchangeFeeCents: 1100 }];
   order.returnMethod = null;
   order.locator = null;
@@ -225,5 +229,32 @@ describe("routing a self-booked return", () => {
     await submit("SELF");
 
     expect(stripeMethodSeen).toBe("SELF");
+  });
+});
+
+describe("the return window at submit", () => {
+  // A customer with an earlier return keeps portal access after the window
+  // closes (lookup), so submit must refuse a NEW return on its own — before
+  // anything is written, booked or charged.
+  it("refuses a return received more than 15 days ago, touching nothing", async () => {
+    deliveredAt = new Date(Date.now() - 20 * 86_400_000).toISOString();
+    expect(await submit("CORREOS")).toEqual({ ok: false, reason: "outside-window" });
+    expect(events).toEqual([]);
+    expect(written).toEqual([]);
+    expect(stripeMethodSeen).toBeNull();
+    expect(calls).toEqual({ self: 0, correos: 0, amphora: 0 });
+  });
+
+  it("refuses when Shopify has no delivery date, touching nothing", async () => {
+    deliveredAt = null;
+    expect(await submit("CORREOS")).toEqual({ ok: false, reason: "no-delivery-date" });
+    expect(written).toEqual([]);
+    expect(stripeMethodSeen).toBeNull();
+  });
+
+  it("goes ahead on the 15th day", async () => {
+    deliveredAt = new Date(Date.now() - 14 * 86_400_000).toISOString();
+    const result = await submit("CORREOS");
+    expect(result.ok).toBe(true);
   });
 });

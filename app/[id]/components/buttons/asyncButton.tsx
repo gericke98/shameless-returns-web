@@ -83,6 +83,8 @@ export const AsyncButton = ({
           if (result.reason === "submission-in-progress") return setMessage(t.action.submissionInProgress);
           if (result.reason === "replacement-unavailable") return setMessage(t.action.replacementUnavailable);
           if (result.reason === "stock-unreadable") return setMessage(t.action.stockUnreadable);
+          if (result.reason === "outside-window") return setMessage(t.action.outsideWindow);
+          if (result.reason === "no-delivery-date") return setMessage(t.action.noDeliveryDate);
           setMessage(t.action[sharedRefusalKey(result.reason) ?? "failed"]);
         });
       }}

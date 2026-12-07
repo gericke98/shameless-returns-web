@@ -30,7 +30,7 @@ export const es = {
     notYetShipped:
       "Estamos preparando tu pedido. Escríbenos a hello@shamelesscollective.com si necesitas algún cambio.",
     outsideWindow:
-      "Solo podemos gestionar cambios y devoluciones en los 60 días siguientes a la entrega, y tu pedido se entregó hace más de 60 días.",
+      "Solo podemos gestionar cambios y devoluciones en los 15 días siguientes a la recepción del pedido, y ese plazo ya ha terminado.",
     failed:
       "No hemos podido buscar tu pedido. Inténtalo de nuevo en unos minutos.",
   },
@@ -210,6 +210,8 @@ export const es = {
     variantNotOffered: "Esa talla ya no está disponible. Elige otra.",
     replacementUnavailable: "No nos queda stock de esa talla para enviarte. Elige otra talla u otro artículo, o devuélvelo en lugar de cambiarlo.",
     stockUnreadable: "No hemos podido comprobar el stock ahora mismo. Inténtalo de nuevo en unos minutos.",
+    outsideWindow: "Solo podemos gestionar cambios y devoluciones en los 15 días siguientes a la recepción del pedido, y ese plazo ya ha terminado.",
+    noDeliveryDate: "Escríbenos a hello@shamelesscollective.com con tu número de pedido para devolver productos de este pedido.",
     incomplete: "Completa todos los campos obligatorios de la dirección.",
     invalidDelivery: "Revisa la dirección de entrega del cambio.",
   },

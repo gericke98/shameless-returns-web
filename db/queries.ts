@@ -286,6 +286,47 @@ export async function getOrderTransactions(orderId: string) {
 }
 
 /**
+ * What the return window counts from (lib/returnWindow.ts): when the order was
+ * placed and, per fulfillment, the delivery date the carrier reported to
+ * Shopify. REST does not carry `deliveredAt`, so this is GraphQL.
+ *
+ * Throws on any failure, including a 200 with GraphQL errors or no order: a
+ * read that failed is never "no delivery date" (which sends the customer to
+ * support) — the lookup answers "try again" instead.
+ */
+export async function getOrderDeliveries(
+  orderId: string | number
+): Promise<{ orderedAt: Date; fulfillments: { status: string; deliveredAt: string | null }[] }> {
+  if (!/^\d+$/.test(String(orderId))) throw new Error(`getOrderDeliveries: "${orderId}" is not a Shopify order id`);
+  const session = createSession();
+  const url = `${session.shopUrl}/admin/api/2025-01/graphql.json`;
+  const query = `
+    query orderDeliveries($id: ID!) {
+      order(id: $id) {
+        createdAt
+        fulfillments(first: 25) { status deliveredAt }
+      }
+    }
+  `;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: session.headers,
+    body: JSON.stringify({ query, variables: { id: `gid://shopify/Order/${orderId}` } }),
+  });
+  if (!response.ok) throw new Error(`getOrderDeliveries: HTTP ${response.status}`);
+  const data = await response.json();
+  if (data?.errors?.length) throw new Error(`getOrderDeliveries: ${JSON.stringify(data.errors).slice(0, 300)}`);
+  const order = data?.data?.order;
+  if (!order?.createdAt || !Array.isArray(order.fulfillments)) {
+    throw new Error(`getOrderDeliveries: no order ${orderId} in Shopify's answer`);
+  }
+  return {
+    orderedAt: new Date(order.createdAt),
+    fulfillments: order.fulfillments.map((f: any) => ({ status: String(f.status), deliveredAt: f.deliveredAt ?? null })),
+  };
+}
+
+/**
  * Create ONE Shopify return for a whole submission.
  *
  * Was called once per line, which gave order #310756 two returns for one

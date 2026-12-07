@@ -10,16 +10,16 @@ import "server-only";
 import { redirect } from "next/navigation";
 import { headers } from "next/headers";
 import { z } from "zod";
-import { getOrderQuery } from "@/db/queries";
+import { getOrderDeliveries, getOrderQuery } from "@/db/queries";
+import { returnWindow } from "@/lib/returnWindow";
 import { OrderData, OrderLineItem } from "@/types";
 import {
   extractOrderNoteInfo,
   calculatePriceWithDiscount,
-  isWithinReturnPeriod,
   wasItemExchanged,
   wasItemReturned,
 } from "@/utils/order-utils";
-import { orderExists, saveOrderDetails, saveOrderItem } from "@/db/repository";
+import { hasPortalReturn, orderExists, saveOrderDetails, saveOrderItem } from "@/db/repository";
 import { planReplacementOrder, type ReplacementPlan } from "@/lib/server/replacementOrder";
 import { isInternationalOrder } from "@/lib/server/amphoraReturn";
 import { normalizeCountry } from "@/lib/countries";
@@ -69,7 +69,7 @@ export async function lookupOrderHandler(
     return answer("lookup.notFound");
   }
 
-  const refusal = validateOrderDetails(order, email);
+  const refusal = validateOrderDetails(order, email) ?? (await windowRefusal(order));
   if (refusal) {
     if (ip) await recordFailedAttempt(ip, now);
     return answer(refusal);
@@ -89,6 +89,23 @@ export async function lookupOrderHandler(
 
   await issueOrderAccess(id);
   redirect(`/${id}`);
+}
+
+/**
+ * The return window (lib/returnWindow.ts): 15 days from the day the customer
+ * received the order, or a campaign's later last day. Runs only after the
+ * email matched, so it tells a stranger nothing about the order.
+ *
+ * A customer who already started a return here keeps access (tracking number,
+ * status, cancel); submitReturn refuses a NEW return outside the window. With
+ * no delivery date the customer is sent to support, where a person decides. A
+ * failed Shopify read throws, and the action answers "try again".
+ */
+async function windowRefusal(order: OrderData): Promise<MessageKey | null> {
+  const verdict = returnWindow(await getOrderDeliveries(order.id), new Date());
+  if (verdict.kind === "open") return null;
+  if (await hasPortalReturn(String(order.id))) return null;
+  return verdict.kind === "closed" ? "lookup.outsideWindow" : "lookup.contactSupport";
 }
 
 function validateOrderDetails(order: OrderData, email?: string): MessageKey | null {
@@ -125,17 +142,6 @@ function validateOrderDetails(order: OrderData, email?: string): MessageKey | nu
     false
   ) {
     return "lookup.notYetShipped";
-  }
-
-  // Validate delivery date
-  const deliveryDate = new Date(order.fulfillments[0].updated_at);
-  if (
-    !isWithinReturnPeriod(deliveryDate) &&
-    order.name !== "#35512" &&
-    order.name !== "#35768" &&
-    order.name !== "#36617"
-  ) {
-    return "lookup.outsideWindow";
   }
 
   // Validate order ID

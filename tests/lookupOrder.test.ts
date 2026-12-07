@@ -22,10 +22,20 @@ const calls = vi.hoisted(() => ({
   failures: [] as string[],
   shopify: null as any,
   exists: false,
+  deliveries: null as any,
+  deliveriesError: null as Error | null,
+  portalReturn: false,
 }));
-vi.mock("@/db/queries", () => ({ getOrderQuery: async () => calls.shopify }));
+vi.mock("@/db/queries", () => ({
+  getOrderQuery: async () => calls.shopify,
+  getOrderDeliveries: async () => {
+    if (calls.deliveriesError) throw calls.deliveriesError;
+    return calls.deliveries;
+  },
+}));
 vi.mock("@/db/repository", () => ({
   orderExists: async () => calls.exists,
+  hasPortalReturn: async () => calls.portalReturn,
   saveOrderDetails: async (id: string) => calls.saved.push(id),
   saveOrderItem: async (item: any, orderId: string) => calls.items.push(`${orderId}:${item.id}`),
 }));
@@ -67,6 +77,13 @@ beforeEach(() => {
   calls.failures.length = 0;
   calls.shopify = SHOPIFY_ORDER();
   calls.exists = false;
+  // Delivered yesterday: inside the 15-day window.
+  calls.deliveries = {
+    orderedAt: new Date(Date.now() - 4 * 86_400_000),
+    fulfillments: [{ status: "SUCCESS", deliveredAt: new Date(Date.now() - 86_400_000).toISOString() }],
+  };
+  calls.deliveriesError = null;
+  calls.portalReturn = false;
 });
 
 describe("lookupOrder", () => {
@@ -104,10 +121,36 @@ describe("lookupOrder", () => {
     expect(calls.sessions).toEqual(["13217168851270"]);
   });
 
-  it("refuses an order outside the return window", async () => {
-    calls.shopify.fulfillments = [{ updated_at: "2020-01-01T00:00:00Z" }];
+  it("refuses an order received more than 15 days ago", async () => {
+    calls.deliveries.fulfillments = [{ status: "SUCCESS", deliveredAt: new Date(Date.now() - 20 * 86_400_000).toISOString() }];
     expect(await lookup({ order: "#312001", email: "ana@example.com" })).toEqual({ message: "lookup.outsideWindow" });
     expect(calls.saved).toEqual([]);
+    expect(calls.sessions).toEqual([]);
+  });
+
+  it("sends an order with no delivery date to support", async () => {
+    calls.deliveries.fulfillments = [{ status: "SUCCESS", deliveredAt: null }];
+    expect(await lookup({ order: "#312001", email: "ana@example.com" })).toEqual({ message: "lookup.contactSupport" });
+    expect(calls.sessions).toEqual([]);
+  });
+
+  it("lets a customer with a return already started back in after the window closed", async () => {
+    calls.deliveries.fulfillments = [{ status: "SUCCESS", deliveredAt: new Date(Date.now() - 20 * 86_400_000).toISOString() }];
+    calls.portalReturn = true;
+    calls.exists = true;
+    await expect(lookup({ order: "#312001", email: "ana@example.com" })).rejects.toThrow("NEXT_REDIRECT");
+    expect(calls.sessions).toEqual(["13217168851270"]);
+  });
+
+  it("never reads the window for the wrong email (tells a stranger nothing)", async () => {
+    calls.deliveriesError = new Error("must not be called");
+    expect(await lookup({ order: "#312001", email: "eve@example.com" })).toEqual({ message: "lookup.mismatch" });
+  });
+
+  it("answers 'try again' when Shopify's delivery read fails, never a refusal", async () => {
+    calls.deliveriesError = new Error("HTTP 502");
+    expect(await lookup({ order: "#312001", email: "ana@example.com" })).toEqual({ message: "lookup.failed" });
+    expect(calls.failures).toEqual([]);
   });
 });
 

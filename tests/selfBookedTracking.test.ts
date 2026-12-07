@@ -75,6 +75,7 @@ vi.mock("@/lib/carrierLookup", () => ({
 }));
 
 vi.mock("@/db/queries", () => ({
+  getOrderDeliveries: async () => ({ orderedAt: new Date(), fulfillments: [{ status: "SUCCESS", deliveredAt: new Date().toISOString() }] }), // received today: window open
   getOrderByIdFresh: async () => order,
   getOrderById: async () => order,
 }));

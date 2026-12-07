@@ -18,7 +18,7 @@ import {
   takenHoldsNotDone,
 } from "./ledger";
 import { recoverDispatchedOutcome, runOutcome, type RunResult } from "./run";
-import type { SystemTarget } from "@/lib/server/identity";
+import type { SystemTarget, VerifiedOrderId } from "@/lib/server/identity";
 import { recoverCancelCommands, type CancelRecoveryDeps, type CancelRecoveryRun } from "@/lib/cancellation/recovery";
 import { recoverPaymentRefunds, type RefundRun } from "@/lib/payments/refundLedger";
 
@@ -43,7 +43,13 @@ export type RecoveryReport = {
 
 export async function recoverSettlements(
   cap: SystemTarget,
-  options: { deadline: number; limit?: number; cancellation: CancelRecoveryDeps }
+  options: {
+    deadline: number;
+    limit?: number;
+    cancellation: CancelRecoveryDeps;
+    /** Exchange reservation plan R3-2: the route's credential per order, to start an admission's stock-hold releases. */
+    mintOrder?: (orderId: string) => VerifiedOrderId;
+  }
 ): Promise<RecoveryReport> {
   const me = randomUUID();
   const report: RecoveryReport = {
@@ -67,7 +73,7 @@ export async function recoverSettlements(
       report.budgetExhausted = true;
       break;
     }
-    const outcome = await admit(cap, awaiting.submissionId, awaiting.lines);
+    const outcome = await admit(cap, awaiting.submissionId, awaiting.lines, undefined, undefined, options.mintOrder);
     report.admittedApprovals.push({
       submission: awaiting.submissionId,
       lines: awaiting.lines,

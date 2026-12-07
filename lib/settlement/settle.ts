@@ -14,7 +14,7 @@ import { admit } from "./admission";
 import { loadSubmission, operationsOf, type ObservationAuthority } from "./ledger";
 import { run } from "./run";
 import type { LineStatus, Operation } from "./types";
-import type { WriteCapability } from "@/lib/server/identity";
+import type { VerifiedOrderId, WriteCapability } from "@/lib/server/identity";
 import { BudgetExhausted, type Budget } from "@/lib/budget";
 
 export type SettleReport = {
@@ -70,11 +70,22 @@ export async function settleSubmission(
    * locked registration no longer matches it. Manual paths pass none and keep
    * the stored-count rule.
    */
-  options: { deadline?: number; me?: string; budget?: Budget; authority?: ObservationAuthority } = {}
+  /**
+   * `mintOrder` (exchange reservation plan R3-2): the caller's credential for
+   * the submission's order, to start the stock-hold releases admission
+   * inserted right after its commit (else lifecycle recovery starts them).
+   */
+  options: {
+    deadline?: number;
+    me?: string;
+    budget?: Budget;
+    authority?: ObservationAuthority;
+    mintOrder?: (orderId: string) => VerifiedOrderId;
+  } = {}
 ): Promise<SettleReport> {
   const me = options.me ?? randomUUID();
   const budget = options.budget;
-  const admitted = await admit(cap, submissionId, productsorderIds, budget, options.authority);
+  const admitted = await admit(cap, submissionId, productsorderIds, budget, options.authority, options.mintOrder);
   if (!admitted.ok) {
     return {
       submissionId,

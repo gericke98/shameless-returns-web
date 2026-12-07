@@ -12,6 +12,7 @@ import { admissionLocks } from "@/lib/parcels/locks";
 import { coverageSql } from "@/lib/parcels/receipt";
 import { collectionAskInFlight } from "@/lib/collection/predicates";
 import { lineHeldAtAmphora } from "@/lib/stockHolds/predicates";
+import { holdReleaseCtes } from "@/lib/stockHolds/release";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
 import {
@@ -395,7 +396,14 @@ export async function insertAdmission(cap: WriteCapability, input: {
   reverseFulfillment: Array<{ productsorder_id: number; rfo: string }>;
   /** F1: an automatic admission's observation authority; absent for manual paths. */
   authority?: ObservationAuthority;
-}): Promise<{ admitted: boolean; inserted: number; observationChanged: boolean; collectionAskHeld: boolean }> {
+}): Promise<{
+  admitted: boolean;
+  inserted: number;
+  observationChanged: boolean;
+  collectionAskHeld: boolean;
+  /** Exchange reservation plan R3-2: the Amphora stock-hold releases this admission inserted (start after commit). */
+  releases: string[];
+}> {
   const ids = sql`${`{${input.rows.map((p) => Number(p)).join(",")}}`}::int[]`;
   const results = await writeDb(cap).transact([
     ...admissionLocks(input.submissionId, [...input.rows, ...(input.reservedOnly ?? [])]),
@@ -459,13 +467,20 @@ export async function insertAdmission(cap: WriteCapability, input: {
           request jsonb, amount_cents integer, currency text)
       ON CONFLICT (scope_key) DO NOTHING
       RETURNING 1
-    )
+    ),
+    -- Exchange reservation plan R3-2: settlement ends the submission's Amphora
+    -- stock holds, in the admission's own statement and locks (submission →
+    -- shipments → parcels): every live hold's release (reason settled), or
+    -- its release here when nothing was ever sent. The replacement order's
+    -- claim waits until every hold is released (claim, below).
+    ${holdReleaseCtes("rel", sql`h.submission_id = ${input.submissionId}`, sql`'settled'`, sql`EXISTS (SELECT 1 FROM s)`)}
     SELECT (SELECT count(*) FROM s)::int AS admitted,
            (SELECT count(*) FROM ins)::int AS inserted,
            (SELECT count(*) FROM rfo)::int AS frozen,
            (SELECT count(*) FROM resv)::int AS reserved,
            (SELECT ok FROM observed) AS observed,
-           (SELECT held FROM asking) AS asking
+           (SELECT held FROM asking) AS asking,
+           (SELECT COALESCE(json_agg(id), '[]'::json) FROM rel_e) AS releases
   `,
   ]);
   const row = (results[results.length - 1] ?? [])[0] ?? {};
@@ -474,6 +489,7 @@ export async function insertAdmission(cap: WriteCapability, input: {
     inserted: Number(row.inserted ?? 0),
     observationChanged: row.observed === false,
     collectionAskHeld: row.asking === true,
+    releases: (typeof row.releases === "string" ? JSON.parse(row.releases) : row.releases ?? []).map(String),
   };
 }
 
@@ -817,6 +833,14 @@ export async function claim(cap: WriteCapability, opId: string, me: string): Pro
                             WHERE d.id = o.after AND d.state = 'done'))
            AND NOT ${blockingHold(sql`o.submission_id`)}
            AND NOT ${takenByHand(sql`o.submission_id`)}
+           -- Exchange reservation plan R2-5/R3-2: the replacement order is
+           -- claimed only once every Amphora stock hold of its submission is
+           -- released (its cancel read back CANCELLED): the unit is back in
+           -- available before orderCreate takes it. Settlement resumes on
+           -- its next pass.
+           AND (o.kind <> 'exchange_order'
+                OR NOT EXISTS (SELECT 1 FROM amphora_stock_holds sh_h
+                                WHERE sh_h.submission_id = o.submission_id AND sh_h.state <> 'released'))
            AND NOT EXISTS (SELECT 1 FROM legacy)
         RETURNING o.*
       ),

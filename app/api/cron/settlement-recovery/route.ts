@@ -32,6 +32,7 @@ export async function GET(req: Request) {
       await recoverSettlements(systemTarget("settlement-recovery"), {
         deadline: Date.now() + BUDGET_MS,
         cancellation: cancelRecoveryDeps((orderId) => systemTarget(orderId, "settlement-recovery")),
+        mintOrder: (orderId) => systemTarget(orderId, "settlement-recovery"),
       })
     );
   } catch (error: any) {

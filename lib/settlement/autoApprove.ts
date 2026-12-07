@@ -217,7 +217,11 @@ async function decideCandidate(candidate: SettlementCandidate, ctx: Context): Pr
     } else {
       ctx.enteredSettle = true;
       const observation: ObservationAuthority = authority;
-      const settled = await settleSubmission(ctx.options.job, candidate.submissionId, eligible, { budget: ctx.budget, authority: observation });
+      const settled = await settleSubmission(ctx.options.job, candidate.submissionId, eligible, {
+        budget: ctx.budget,
+        authority: observation,
+        mintOrder: ctx.options.mintOrder,
+      });
       let admittedAny = false;
       for (const line of settled.lines) {
         if (line.status.startsWith("held:")) {

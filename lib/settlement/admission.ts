@@ -37,7 +37,7 @@ import {
 import { exchangeCoverage } from "./stockGate";
 import { receiptCoverage, receiptRefusal, reservationOf } from "@/lib/parcels/receipt";
 import { planAdmission, type PayingOrder, type ReturnFacts } from "./plan";
-import type { WriteCapability } from "@/lib/server/identity";
+import type { VerifiedOrderId, WriteCapability } from "@/lib/server/identity";
 import { BudgetExhausted, type Budget } from "@/lib/budget";
 import { isSettlementEligible } from "@/lib/submissionStates";
 import { sql } from "drizzle-orm";
@@ -90,10 +90,30 @@ export async function admit(
   requested: readonly number[],
   budget?: Budget,
   /** F1: an automatic admission's observation authority (none for manual paths). */
-  authority?: ObservationAuthority
+  authority?: ObservationAuthority,
+  /**
+   * Exchange reservation plan R3-2: the caller's credential for the
+   * submission's order, to start the stock-hold releases the admission
+   * inserted right after its commit (effectDispatch). A caller without one
+   * leaves them to lifecycle recovery's unplanned phase (as any crash between
+   * commit and start does).
+   */
+  mintOrder?: (orderId: string) => VerifiedOrderId
 ): Promise<AdmitOutcome> {
   try {
-    return await admitWithin(cap, submissionId, requested, budget, authority);
+    const outcome = await admitWithin(cap, submissionId, requested, budget, authority);
+    if (outcome.ok && outcome.releases.length > 0 && mintOrder) {
+      const { startEffectDispatch } = await import("@/lib/lifecycle/run");
+      for (const effectId of outcome.releases) {
+        try {
+          await startEffectDispatch(mintOrder(outcome.orderId), effectId);
+        } catch (error) {
+          console.error(`[settlement] could not start stock-hold release ${effectId}; lifecycle recovery will:`, error);
+        }
+      }
+    }
+    if (outcome.ok) return { ok: true, admitted: outcome.admitted };
+    return outcome;
   } catch (error) {
     if (error instanceof BudgetExhausted) return { ok: false, held: BUDGET_EXHAUSTED };
     throw error;
@@ -123,7 +143,7 @@ async function admitWithin(
   requested: readonly number[],
   budget: Budget | undefined,
   authority: ObservationAuthority | undefined
-): Promise<AdmitOutcome> {
+): Promise<{ ok: true; admitted: number[]; releases: string[]; orderId: string } | { ok: false; held: string }> {
   // One retry on a lost admission_seq race; a cancellation is final.
   for (let round = 0; round < 2; round += 1) {
     const loaded = await loadSubmission(submissionId);
@@ -278,7 +298,7 @@ async function admitWithin(
       reverseFulfillment: plan.reverseFulfillment,
       authority,
     });
-    if (written.admitted) return { ok: true, admitted: admitIds };
+    if (written.admitted) return { ok: true, admitted: admitIds, releases: written.releases, orderId: submission.orderId };
     // F1: the facts the gate approved are not the facts under the lock — no retry.
     if (written.observationChanged) return { ok: false, held: OBSERVATION_CHANGED };
     // cm-plan N1 R2-3: an ask claimed after the early read below — the CAS refused it under the locks.

@@ -41,6 +41,7 @@ export async function settleRowHandler(
   }
   const report = await settleSubmission(ctx.target, input.submissionId, [input.rowId], {
     deadline: Date.now() + BUDGET_MS,
+    mintOrder: ctx.order,
   });
   console.log(
     `settleRow: submission ${input.submissionId}: ` +

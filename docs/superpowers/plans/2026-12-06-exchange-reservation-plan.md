@@ -138,3 +138,32 @@ A voided/refunded line keeps no subtraction and gets released; two lines on one 
 
 ## Cutover gates (replaces rev 1's)
 0029 after 0028; L1 and L2 done and recorded; R2-6 backfill run; open-return age measured (no open accepted return older than 83 days, or it gets released and alerted at cutover).
+
+---
+# REV 3 (2026-12-07): round-2 fixes. Review cap (2 rounds) reached; these close round 2's open items. Coordinator verified finding 1 (cancellation/commands.ts:103-107 hands `holder` back on failure) and ledger.ts:606-616.
+
+## R3-1 One shared predicate: the reservation's end is TERMINAL state, never a lock [r2 #1, #2, #4]
+- New named predicate in ledger.ts: `exchangeLineEnded(sl, s, p)`. It is true when any of these holds:
+  - submission state ≠ `accepted` (e.g. `cancelled` written by finishCancellation, submissionScope.ts:839-844);
+  - `sl.settled_at` is set;
+  - `p.refunded`;
+  - a settlement_approval exists for the line;
+  - the exchange_order op is `done` or `void`;
+  - a `manual` hold;
+  - a row in `line_dispositions` for the line.
+  It deliberately does NOT read `holder`: the cancellation holder is a lock that is handed back on failure.
+- `openDemandWhere` = CAMBIO ∧ settlementEligible ∧ NOT exchangeLineEnded ∧ `holder IS DISTINCT FROM 'cancellation'`. Coverage keeps the holder exclusion it has today. The predicate is not redefined.
+- **Start builder (R2-1):** reserves only the CAMBIO lines where NOT exchangeLineEnded at the moment the statement runs. A money-only legacy approval (legacy.ts:93/168) therefore reserves nothing.
+- **Observer (R2-1):** releases exactly the live reservations whose line satisfies exchangeLineEnded. The reason is the first clause that matched (`cancelled`, `settled`, `refunded`, `approved`, `voided`, `manual`, `disposition`). Transfers are a disposition.
+- **Intended change from rev 1:** hold `--take` voids the op, so the reservation is released at --take (the operator is handling it by hand), not at --done.
+- Tests: one per clause (each one releases), and a failed cancel (the holder is handed back) keeps the reservation.
+
+## R3-2 Settlement release lives in the admission transaction [r2 #3] (corrects R2-5's citation)
+- The release effects (reason `settled`) are inserted by a CTE inside `insertAdmission` (ledger.ts:386-475). It runs in the same `transact([...admissionLocks, statement])`, with the submission and its shipments already locked.
+- admission.ts:268 dispatches them through effectDispatch after the commit. run.ts:118-138 only gains the claim precondition (every reservation `released`).
+- **Real gap:** it runs from admission to the orderCreate claim, so it includes the exchange op's `after` chain and any stock-short hold in between. That is still far shorter than today's acceptance-to-settlement exposure. If a unit sells inside it, the existing coverage re-check refuses and the hold catches it.
+
+## R3-3 Name [r2 #5]
+The table is `amphora_stock_holds`, not `exchange_reservations`, which would be too close to the existing `receipt_reservations` (ledger.ts:436-442). Every "reservation" table, column and effect name in rev 2 reads accordingly; the effect kinds stay `amphora_reserve` and `amphora_reserve_release`.
+
+Per-mechanism after rev 3 (reviewer's round-2 table plus these fixes): every mechanism is FOUNDATION. Build waits only on live checks L1/L2 (Santi's OK) for the R2-3 status classification. Everything else can be built now.

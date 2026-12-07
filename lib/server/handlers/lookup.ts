@@ -97,7 +97,8 @@ export async function lookupOrderHandler(
  * email matched, so it tells a stranger nothing about the order.
  *
  * A customer who already started a return here keeps access (tracking number,
- * status, cancel); submitReturn refuses a NEW return outside the window. With
+ * status, cancel) whether the window closed or has no date to count from;
+ * submitReturn refuses a NEW return in both cases. With
  * no delivery date the customer is sent to support, where a person decides. A
  * failed Shopify read throws, and the action answers "try again".
  */

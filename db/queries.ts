@@ -293,6 +293,10 @@ export async function getOrderTransactions(orderId: string) {
  * Throws on any failure, including a 200 with GraphQL errors or no order: a
  * read that failed is never "no delivery date" (which sends the customer to
  * support) — the lookup answers "try again" instead.
+ *
+ * `fulfillments` is read WITHOUT `first`: the argument only truncates the
+ * array (it is not a paginated connection), and the window needs every live
+ * fulfillment to find the last delivery.
  */
 export async function getOrderDeliveries(
   orderId: string | number
@@ -304,7 +308,7 @@ export async function getOrderDeliveries(
     query orderDeliveries($id: ID!) {
       order(id: $id) {
         createdAt
-        fulfillments(first: 25) { status deliveredAt }
+        fulfillments { status deliveredAt }
       }
     }
   `;

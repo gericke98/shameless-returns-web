@@ -2543,7 +2543,7 @@ Claude-Session: https://claude.ai/code/session_01TaET3YvN7qLLNmxtjRHaof"
 
 ## Manual QA before merge
 
-Preview and production share one `DATABASE_URL`, so **every one of these writes to a live customer order**. Use an order that belongs to the shop owner, and expect the 60-day window to block most of them.
+Preview and production share one `DATABASE_URL`, so **every one of these writes to a live customer order**. Use an order that belongs to the shop owner, and expect the 60-day window to block most of them. *(Superseded 2026-12-07: the window is now 15 days from delivery, `lib/returnWindow.ts`.)*
 
 1. Open a portal session for an order with an exchangeable line. Confirm the address step looks unchanged and the box is absent for a pure return.
 2. Select an exchange. Confirm the box appears, and that the summary still reads the Spanish fee while it is unticked.

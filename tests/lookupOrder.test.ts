@@ -142,6 +142,17 @@ describe("lookupOrder", () => {
     expect(calls.sessions).toEqual(["13217168851270"]);
   });
 
+  // Deliberate: a return started earlier (e.g. under the old 60-day rule, on an
+  // order Shopify never got a delivery date for) must keep its tracking, status
+  // and cancel screens. submitReturn still refuses a NEW return on it.
+  it("lets a customer with a return already started back in when there is no delivery date", async () => {
+    calls.deliveries.fulfillments = [{ status: "SUCCESS", deliveredAt: null }];
+    calls.portalReturn = true;
+    calls.exists = true;
+    await expect(lookup({ order: "#312001", email: "ana@example.com" })).rejects.toThrow("NEXT_REDIRECT");
+    expect(calls.sessions).toEqual(["13217168851270"]);
+  });
+
   it("never reads the window for the wrong email (tells a stranger nothing)", async () => {
     calls.deliveriesError = new Error("must not be called");
     expect(await lookup({ order: "#312001", email: "eve@example.com" })).toEqual({ message: "lookup.mismatch" });

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { customerCtx } from "./support/verified";
 
 // The chosen lane must survive the Stripe round trip. returnFunction redirects
@@ -252,9 +252,22 @@ describe("the return window at submit", () => {
     expect(stripeMethodSeen).toBeNull();
   });
 
-  it("goes ahead on the 15th day", async () => {
-    deliveredAt = new Date(Date.now() - 14 * 86_400_000).toISOString();
-    const result = await submit("CORREOS");
-    expect(result.ok).toBe(true);
+  // Delivered Thu 5 Mar 2026 (CET): the 15th day is Fri 20 Mar, which ends at
+  // 00:00 Madrid on 21 Mar = 23:00Z on 20 Mar. Only Date is faked.
+  describe("at the edge of the 15th day", () => {
+    afterEach(() => vi.useRealTimers());
+
+    it("goes ahead in the last second of the 15th day", async () => {
+      vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-03-20T22:59:59Z") });
+      deliveredAt = "2026-03-05T09:00:00Z";
+      expect((await submit("CORREOS")).ok).toBe(true);
+    });
+
+    it("refuses from 00:00 Madrid on the 16th day", async () => {
+      vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-03-20T23:00:00Z") });
+      deliveredAt = "2026-03-05T09:00:00Z";
+      expect(await submit("CORREOS")).toEqual({ ok: false, reason: "outside-window" });
+      expect(written).toEqual([]);
+    });
   });
 });

@@ -167,3 +167,9 @@ A voided/refunded line keeps no subtraction and gets released; two lines on one 
 The table is `amphora_stock_holds`, not `exchange_reservations`, which would be too close to the existing `receipt_reservations` (ledger.ts:436-442). Every "reservation" table, column and effect name in rev 2 reads accordingly; the effect kinds stay `amphora_reserve` and `amphora_reserve_release`.
 
 Per-mechanism after rev 3 (reviewer's round-2 table plus these fixes): every mechanism is FOUNDATION. Build waits only on live checks L1/L2 (Santi's OK) for the R2-3 status classification. Everything else can be built now.
+
+---
+## Build record + decision (2026-12-07)
+- Built on feat/amphora-stock-holds (9941eed..3ecc97a, 8 commits, 61 new tests). Whole-branch review (fresh Claude): FIX FIRST. 2 P1 (refused release / id-less unknown hold block the exchange with no operator exit), 6 P2, 6 P3. Fix round in progress: resolve-stock-hold operator script, 6 h blocked-claim alert, unknown holds classified, taken-hold terminal clause, backfill reuses assess and adds an 83-day age guard, awaiting_confirmation_at column instead of an evidence flag, pg16 race test.
+- **Santi decision (P2-6):** at the settlement re-check, the customer whose unit was held keeps it. A line whose own hold was released `settled` for this admission is covered by its returned unit; earlier unheld demand does not take it. This supersedes rev 1–3's "re-check unchanged".
+- Cutover: 0029 before the deploy (recovery reads stock_hold_id). Add a Neon E2E of the `#RSV-` order_names read-back.

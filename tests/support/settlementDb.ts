@@ -53,7 +53,11 @@ export const MIGRATIONS = [
   "drizzle/0026_cancel_commands_and_collection.sql",
   "drizzle/0027_collection_requests.sql",
   "drizzle/0028_gateway_key_fences.sql",
+  "drizzle/0029_amphora_stock_holds.sql",
 ];
+
+/** drizzle/0029: the holds, emptied after the effects that name them, before their submissions. */
+export const STOCK_HOLDS_RESET = `DELETE FROM amphora_stock_holds;`;
 
 /**
  * drizzle/0028 (G2): the command keys — immutable (no UPDATE, no DELETE by
@@ -133,6 +137,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
   const withCancelCommands = migrations.includes("drizzle/0026_cancel_commands_and_collection.sql");
   const withCollection = migrations.includes("drizzle/0027_collection_requests.sql");
   const withCommandKeys = migrations.includes("drizzle/0028_gateway_key_fences.sql");
+  const withStockHolds = migrations.includes("drizzle/0029_amphora_stock_holds.sql");
   const pg = new PGlite();
   const ready = (async () => {
     await pg.exec(createTableFromSchema(schema.orders));
@@ -161,6 +166,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
       ${withParcels ? PARCEL_TABLES_RESET : ""}
       ${withSelfWoken ? "UPDATE return_submissions SET self_woken_attempt_id = NULL WHERE self_woken_attempt_id IS NOT NULL;" : ""}
       DELETE FROM tracking_attempts; DELETE FROM shipment_effects; DELETE FROM return_labels;
+      ${withStockHolds ? STOCK_HOLDS_RESET : ""}
       ${withMethodChanges ? METHOD_CHANGES_RESET_TAIL : ""}
       DELETE FROM return_shipments; ${withParcels ? PARCEL_LINKS_RESET : ""} DELETE FROM submission_lines;
       ${withSubmissionPayments ? "DELETE FROM submission_payments;" : ""} DELETE FROM return_submissions;

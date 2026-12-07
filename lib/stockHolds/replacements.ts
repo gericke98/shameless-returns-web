@@ -11,6 +11,7 @@ import "server-only";
 // open demand, and settlement's own stock check decides its replacement order.
 // (The lifecycle's own acceptance refuses instead: lib/lifecycle/agreementCheck.ts.)
 import { variantSkus } from "@/lib/lifecycle/variantSkus";
+import { variantNumericId } from "@/lib/shopifyIds";
 import type { Replacement } from "./start";
 
 export async function replacementsOf(
@@ -18,7 +19,7 @@ export async function replacementsOf(
 ): Promise<{ replacements: Replacement[]; noSku: Array<{ productsorderId: number; variantId: string }> }> {
   const exchanges = lines.filter((l) => l.action === "CAMBIO" && l.newVariantId);
   if (exchanges.length === 0) return { replacements: [], noSku: [] };
-  const numeric = (id: string) => id.replace(/^gid:\/\/shopify\/ProductVariant\//, "");
+  const numeric = (id: string) => variantNumericId(id) ?? "";
   const skus = await variantSkus(exchanges.map((l) => numeric(String(l.newVariantId))));
   const replacements: Replacement[] = [];
   const noSku: Array<{ productsorderId: number; variantId: string }> = [];

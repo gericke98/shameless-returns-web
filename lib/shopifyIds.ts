@@ -58,6 +58,12 @@ export function variantGid(
   return `${VARIANT_PREFIX}${numeric}`;
 }
 
+/** A variant's numeric id, from either shape (via `variantGid`) — or null when it is not a variant id. */
+export function variantNumericId(id: string | number | null | undefined): string | null {
+  const gid = variantGid(id);
+  return gid ? gid.slice(VARIANT_PREFIX.length) : null;
+}
+
 const PRODUCT_PREFIX = "gid://shopify/Product/";
 
 /**

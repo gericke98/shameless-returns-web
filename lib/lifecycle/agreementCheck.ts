@@ -13,6 +13,7 @@ import { sql } from "drizzle-orm";
 import { FatalError } from "workflow";
 import { readQuery } from "@/db/drizzle";
 import { variantSkus } from "@/lib/lifecycle/variantSkus";
+import { variantNumericId } from "@/lib/shopifyIds";
 import { refundableQuantities } from "@/lib/fulfillmentLines";
 import type { EffectKind, LifecycleScope } from "@/lib/lifecycle/effects";
 import { parseShippingName, requiresCustomsData, type CorreosParcelLine, type CorreosSender } from "@/lib/server/shipping";
@@ -112,7 +113,8 @@ export async function checkAgreement(scope: LifecycleScope, shipmentId: string):
   // replacement with no SKU can neither be held nor shipped by Amphora
   // (settlement's stock check would hold it forever): the agreement cannot be
   // kept as agreed, so it is a problem like any other (D-T9a).
-  const numeric = (variantId: unknown) => String(variantId).replace(/^gid:\/\/shopify\/ProductVariant\//, "");
+  // One reading of a variant id (lib/shopifyIds.ts): never a second regex.
+  const numeric = (variantId: unknown) => variantNumericId(String(variantId)) ?? "";
   const replacements = agreed.filter((l) => l.action === "CAMBIO" && l.new_variant_id).map((l) => numeric(l.new_variant_id));
   const asked = [...variants, ...replacements];
   const skus: Record<string, string> = asked.length ? await variantSkus(asked) : {};

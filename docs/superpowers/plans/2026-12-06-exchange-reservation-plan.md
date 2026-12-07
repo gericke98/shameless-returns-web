@@ -90,3 +90,51 @@ Official primitives:
 ## Cutover gates added
 - 0029 applied.
 - D7 backfill run.
+
+---
+# REV 2 (2026-12-07). Supersedes rev 1 where it differs.
+Santi, 7 Dec: "we need to build now". Codex is unavailable until 9 Dec, so a fresh Claude reviewer did the plan review (REVISE: 4 P1, 8 P2, 2 P3; D1–D7 all PATCH as written, approach FOUNDATION). Codex still does the one code review on 9 Dec. Coordinator re-checked F1 (legacyTerms.ts:180-183 writes `accepted_at = now()`; callers legacyParcel.ts:238, legacy.ts:168) and the shipment_effects shape (0017:138; `resolution` already has `redispatch`).
+
+## R2-1 One rule for a reservation's life [F2, F3, F12]
+A reservation is live exactly while its line is open exchange demand of its submission (the same predicate coverage uses, ledger.ts:606-616: not voided, not refunded, holder ≠ cancellation, submission not ended). This is explicit state, not inferred.
+- **Start:** one statement builder `reservationStatements(submissionId)` (lib/reservations/) is included by EVERY writer of an accepted submission: shopifyReturn onConfirmed (418-423), legacyParcel.ts:238 and legacy.ts:168. `reconcileLedger.ts:254` writes `reconciled` (already settled): nothing to hold.
+- **End, everywhere except settlement:** one observer in lifecycle-recovery (*/15) inserts and dispatches an `amphora_reserve_release` effect for every live reservation whose line is no longer open demand, with reason taken from the line's state (`cancelled`, `voided`, `refunded`, `disposition`, `transferred`). This covers customer cancel, registration cancel, hold --take/--done, refunded, and every resolve-investigation outcome without touching each writer. Rev 1 D5 is replaced by this.
+- **End at settlement:** see R2-5 (ordering matters there, so it is explicit, not the observer).
+- **End at expiry:** the same observer releases (reason `expired`) any reservation at `unblock_at − 7 days` and alerts ops. Never renewed. `unblock_time` stays at accepted + 90 days only as Amphora's backstop; we always release first, so Q1 no longer decides anything.
+
+## R2-2 Data [F2, F8, F10] (replaces D1)
+Migration 0029 (additive; applied strictly after 0025–0028; its kind CHECK is 0025's list plus the two new kinds):
+- `exchange_reservations`: `id` uuid, `submission_id` FK, `productsorder_id` FK, `replacement_variant_id`, `replacement_sku`, `units`, `amphora_name` UNIQUE (`#RSV-<id>`), `amphora_order_id`, `state`, `unblock_at`, timestamps, `release_reason`.
+- One live row per (submission_id, productsorder_id): partial unique index where state ≠ released. Two lines on the same SKU are two rows.
+- `replacement_sku` is the SKU acceptCoverage checked (stockGate.ts, resolved from `new_variant_id` via variantSkus.ts), frozen by the start statement, never `submission_lines.sku` (that is the RETURNED item, shopifyReturn.ts:381-383).
+- `shipment_effects.reservation_id uuid REFERENCES exchange_reservations`: effect ownership is data, as 0025 did with `method_change_id`.
+
+## R2-3 States and observation [F4, F7] (replaces D2's confirm rule)
+- The `amphora_reserve` effect confirms on the 201 or on adoption by `order_names` (identity = our `#RSV-<id>`, Amphora's id stored once read). Effect confirmation ≠ allocation.
+- The R2-1 observer also reads every `requested` row (GET ?order_names=) and moves it: PROCESSING_RESERVED_STOCK → `reserved`; EXCEPTION* or a refusal → `short` (alert) and immediately a release effect (an EXCEPTION order is live work for Amphora staff and must not linger); still NEW 30 min after the create → `unknown` (alert, ops decides; never inferred as short).
+- `short → released` and `unknown → released` exist, so settlement's precondition can always be met.
+- Between allocation and the next observation a unit counts twice (still `requested` demand, already gone from `available`). This fails closed: a wrong refusal for ≤15 min, never an oversell. Stated, accepted.
+
+## R2-4 Coverage [F2] (replaces D3)
+Coverage keeps subtracting open demand line by line, but excludes a demand line whose OWN reservation (joined on productsorder_id) is `reserved`, and treats that line as covered. Reservation rows never subtract on their own. A reserved row whose line left open demand subtracts nothing and gets released by R2-1.
+
+## R2-5 Settlement swap [F5, F6, F9] (replaces D4)
+- Admission to settlement (run.ts:118-138, the same transaction that admits it) inserts the `amphora_reserve_release` effects (reason `settled`) and dispatches them straight after commit via effectDispatch, as finishCancellation does.
+- The release confirms ONLY on the order's status CANCELLED read by GET (never on inventory counts).
+- orderCreate's claim precondition: every reservation of the submission is `released`. Settlement resumes on its next pass.
+- Unknown cancel and GET still shows the reservation: operator/engine `redispatch` (a cancel that did not land is safe to re-send). Amphora refuses the cancel (order moved past reservation): settlement hold + P1 alert.
+- **Real gap:** cancel (seconds) + Amphora release (~1 min) + next settlement pass (settlement-recovery */15) = worst case ~16 min, not "minutes". If the unit sells in that window, the existing coverage re-check refuses and the stock-short hold catches it, as today.
+
+## R2-6 Backfill [F11] (replaces D7)
+Operator command, dry run then write, inside the cutover pause, through the effect engine only. Per SKU, in `accepted_at` order, it creates reservations only for lines that Amphora's `available` covers. Uncovered lines get a `short` row + alert, with no settlement hold before the parcel arrives. Legacy accepted submissions are included.
+
+## R2-7 Live checks before the provider code is final (Santi's OK needed: real Amphora orders, cancelled at once)
+- **L1, out of stock:** reserve 1 unit of a SKU with 0 available; read status every 2 min for 20 min; cancel. Decides what `short` looks like (NEW forever vs EXCEPTION vs refusal).
+- **L2, release timing:** reserve 1 in-stock unit, wait for PROCESSING_RESERVED_STOCK, cancel, read status AND inventory every 15 s. Confirms that CANCELLED and the stock coming back happen together (R2-5 relies on it).
+- In the Neon-branch E2E: check that a reserved unit lowers Shopify's sellable stock, and that it allocates at location "10" (the one readAvailable reads) [F13].
+
+## Tests added (beyond rev 1)
+A voided/refunded line keeps no subtraction and gets released; two lines on one SKU; both legacy acceptance writers reserve; EXCEPTION → short → released; NEW for 30 min → unknown; expiry at unblock_at − 7d; unknown cancel → redispatch; refused cancel → hold; orderCreate never claims before CANCELLED. Revert proofs: drop the per-line join (last-unit test fails); drop the precondition (swap test fails); drop the legacy include (legacy test fails).
+
+## Cutover gates (replaces rev 1's)
+0029 after 0028; L1 and L2 done and recorded; R2-6 backfill run; open-return age measured (no open accepted return older than 83 days, or it gets released and alerted at cutover).

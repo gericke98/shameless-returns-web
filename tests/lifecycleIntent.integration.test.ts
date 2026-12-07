@@ -213,6 +213,9 @@ beforeEach(async () => {
   baseline = new Set((await runs()).map((r) => r.runId));
 });
 const ownRuns = async () => (await runs()).filter((r) => !baseline.has(r.runId));
+/** Exchange reservation plan R2-1: an exchanged garment's Amphora hold is reserved by its own unplanned run (effectDispatch). */
+const isLifecycleRun = (r: any) => String(r.workflowName ?? "").includes("returnLifecycle");
+const lifecycleRuns = async () => (await ownRuns()).filter(isLifecycleRun);
 
 describe.each(LANES)("free submit — $name", (lane) => {
   it("records intent and starts the lifecycle exactly once", async () => {
@@ -249,9 +252,14 @@ describe.each(LANES)("Stripe webhook — $name", (lane) => {
     // Stripe redelivers the same event.
     expect((await deliver()).status).toBe(200);
     expect(await intentOf(sub.id)).toEqual(before);
-    expect((await ownRuns()).map((r) => r.runId)).toEqual([run.runId]);
+    expect((await lifecycleRuns()).map((r) => r.runId)).toEqual([run.runId]);
     expect((await submissions())[0].workflow_run_id).toBe(run.runId);
     expect(providers.count("shopify", "CreateReturn")).toBe(1);
+    // The exchanged garment's replacement is reserved at Amphora exactly once, redelivery or not.
+    const [{ n: holds }] = await q(`SELECT count(*)::int AS n FROM amphora_stock_holds WHERE submission_id = $1`, [sub.id]);
+    expect(holds).toBe(1); // the paid submission exchanges one garment
+    expect(providers.count("amphora", "reserve")).toBe(holds);
+    expect((await ownRuns()).filter((r) => !isLifecycleRun(r))).toHaveLength(holds);
   });
 });
 
@@ -259,8 +267,7 @@ describe.each(LANES)("Stripe webhook — $name", (lane) => {
 async function expectOneRunOwn(submissionId: string, lane: Lane) {
   const [row] = await q(`SELECT workflow_run_id FROM return_submissions WHERE id = $1`, [submissionId]);
   expect(row.workflow_run_id).toBeTruthy();
-  expect((await ownRuns()).map((r) => r.runId)).toEqual([row.workflow_run_id]);
-  expect(world.starts).toBe(1);
+  expect((await lifecycleRuns()).map((r) => r.runId)).toEqual([row.workflow_run_id]);
   const run = getRun(row.workflow_run_id);
   if (lane.method === "SELF") {
     // It waits for the customer's tracking; its booking is done.
@@ -269,6 +276,12 @@ async function expectOneRunOwn(submissionId: string, lane: Lane) {
     expect(await run.returnValue).toEqual({ done: true });
   }
   expect(providers.count("shopify", "CreateReturn")).toBe(1);
+  // The lifecycle was started once from outside it (the reserve runs a paid
+  // exchange's hold starts are started inside its step, which this mock does not count).
+  expect(world.starts).toBe(1);
+  // Exchange reservation plan R2-1: each Amphora hold's reserve is sent exactly once.
+  const [{ n: holds }] = await q(`SELECT count(*)::int AS n FROM amphora_stock_holds WHERE submission_id = $1`, [submissionId]);
+  await vi.waitFor(async () => expect(providers.count("amphora", "reserve")).toBe(holds), { timeout: 20_000 });
   return run;
 }
 

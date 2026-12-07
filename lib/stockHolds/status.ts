@@ -1,7 +1,9 @@
 // R2-3: what Amphora's status of a reserve_stock order says about the hold.
-// Pure. AWAITS the live checks L1 (what an out-of-stock reservation looks like)
-// and L2 (that CANCELLED and the unit coming back happen together) before it
-// is final — exchange reservation plan R2-7.
+// Pure. CONFIRMED by the live checks L1 + L2 (2026-12-07, amphora-reserve-
+// stock-test.md): an out-of-stock reservation is not refused at POST, goes
+// NEW → EXCEPTION at the ~7-minute allocation point and then holds a backorder
+// claim (so `short` is released at once); an in-stock one goes NEW →
+// PROCESSING_RESERVED_STOCK at the same point.
 //
 //   PROCESSING_RESERVED_STOCK          → reserved (the unit left `available`)
 //   EXCEPTION*                         → short (alert, and released at once:

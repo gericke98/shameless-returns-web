@@ -86,6 +86,8 @@ export type LifecycleRecoveryReport = {
   /** F4-2 R7: unplanned effects whose executor was (re)started. */
   dispatched: Array<{ effect: string; kind: EffectKind; commandKey: string }>;
   failedToStart: Array<{ submission: string; error: string }>;
+  /** Exchange reservation plan: what the stock-hold observer did this scan. */
+  stockHolds?: import("@/lib/stockHolds/observe").StockHoldReport;
   budgetExhausted: boolean;
 };
 
@@ -291,6 +293,15 @@ export async function recoverLifecycles(
     } catch (error) {
       report.failedToStart.push({ submission: effect.submissionId, error: error instanceof Error ? error.message : String(error) });
     }
+  }
+
+  // Exchange reservation plan R2-1/R2-3: the Amphora stock holds' one observer.
+  if (Date.now() < options.deadline) {
+    const [{ observeStockHolds }, { dispatchEffect }] = await Promise.all([import("@/lib/stockHolds/observe"), import("./dispatch")]);
+    report.stockHolds = await observeStockHolds(
+      { mint, start: startEffectDispatch, reenter: (job, effectId) => dispatchEffect(job, { effectId, orderId: job }) },
+      { deadline: options.deadline, limit: options.limit ?? 50 }
+    );
   }
 
   // R2-5 / C7: a sent pickup ticket whose date nobody confirmed in 3 days.

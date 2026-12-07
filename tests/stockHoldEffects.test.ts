@@ -219,16 +219,36 @@ describe("the release (R2-5): confirmed ONLY on CANCELLED read back", () => {
     expect(await effectOf(hold.id, "amphora_reserve_release")).toMatchObject({ state: "undispatched" });
   });
 
-  it("a cancel that does not read CANCELLED → unknown (never confirmed); an operator's redispatch sends it again", async () => {
+  it("L2: cancel 200 while the order still reads PROCESSING_RESERVED_STOCK → stays dispatched, NOT released; CANCELLED read later → released", async () => {
+    const s = await accepted();
+    const { hold, order } = await reserved(s);
+    await releaseFor(s.id);
+    providers.behaviour.amphoraCancelNotApplied = true;
+    const release = await effectOf(hold.id, "amphora_reserve_release");
+    expect(await run(s, release)).toMatchObject({ status: "dispatched" });
+    expect(await effectOf(hold.id, "amphora_reserve_release")).toMatchObject({ state: "dispatched" });
+    expect(await holdOf(s.id)).toMatchObject({ state: "reserved" });
+    expect(await alerts()).toEqual([]);
+    // The observer reads again: still reserved → still dispatched; never a second cancel.
+    expect(await run(s, release)).toMatchObject({ status: "dispatched" });
+    expect(await holdOf(s.id)).toMatchObject({ state: "reserved" });
+    // Amphora now reads CANCELLED → released.
+    providers.amphoraOrders.get(order.id).internal_status = "CANCELLED";
+    expect(await run(s, release)).toMatchObject({ status: "confirmed", externalId: order.id });
+    expect(await holdOf(s.id)).toMatchObject({ state: "released", amphora_status: "CANCELLED" });
+    expect(providers.count("amphora", "cancel-order")).toBe(1);
+  });
+
+  it("still not CANCELLED past the send fence → unknown for an operator, whose redispatch sends it again", async () => {
     const s = await accepted();
     const { hold } = await reserved(s);
     await releaseFor(s.id);
     providers.behaviour.amphoraCancelNotApplied = true;
     const release = await effectOf(hold.id, "amphora_reserve_release");
+    expect(await run(s, release)).toMatchObject({ status: "dispatched" });
+    await q(`UPDATE shipment_effects SET dispatched_at = now() - interval '31 minutes' WHERE id = $1`, [release.id]);
     expect(await run(s, release)).toMatchObject({ status: "unknown" });
     expect(await holdOf(s.id)).toMatchObject({ state: "reserved" });
-    // Past the send fence, an operator who saw it still held redispatches it.
-    await q(`UPDATE shipment_effects SET dispatched_at = now() - interval '31 minutes' WHERE id = $1`, [release.id]);
     expect(
       await resolveEffect(systemTarget("ops"), String(release.id), { verb: "redispatch", by: "santi", evidence: "still PROCESSING_RESERVED_STOCK" }, { write: true })
     ).toMatchObject({ ok: true, written: true });

@@ -138,6 +138,10 @@ export function resultStops(kind: EffectKind, planned: boolean, result: EffectRe
       // Q3: its prerequisite is another effect's or an operator's data; the
       // writer of that data wakes it. The run stops here, nothing is refused.
       return true;
+    case "dispatched":
+      // R2-5: sent and accepted, its confirmation awaits a later read (only an
+      // unplanned stock-hold release answers this): the run stops here.
+      return true;
     case "rejected":
       return stopsLifecycle({
         kind,

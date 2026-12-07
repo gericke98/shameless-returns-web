@@ -4,10 +4,12 @@ import "server-only";
 // so the unit goes back to Amphora's `available`.
 //
 // It confirms ONLY on the order's status CANCELLED read by GET (never on a 200,
-// never on inventory counts). A cancel Amphora answered but whose order does
-// not read CANCELLED yet is ambiguous → reconciled by the same read → unknown
-// for an operator; a cancel that did not land is safe to re-send
-// (resolve-effect --redispatch). Amphora refusing the cancel (400: the order
+// never on inventory counts — live check L2: the order stays reserved for up to
+// ~60 s after the 200; CANCELLED was never seen while the stock was held). A
+// cancel Amphora accepted whose order does not read CANCELLED yet stays
+// `dispatched` (awaiting-confirmation) and the observer reads it again; past
+// the send fence it is re-entered as ever (read, else unknown → an operator;
+// a cancel that did not land is safe to re-send: resolve-effect --redispatch). Amphora refusing the cancel (400: the order
 // moved past reservation) is read first — an order someone already cancelled
 // is confirmed — else rejected, and its consequence holds settlement
 // (lib/lifecycle/effects.ts refusalConsequence).
@@ -85,12 +87,15 @@ export function amphoraReserveReleaseEffect(
         }
         return classifyAmphoraError(error);
       }
+      // Live check L2: a 200 is NOT the release — the order stays reserved for
+      // up to ~60 s after it. Confirmed only when a GET reads CANCELLED; until
+      // then the effect stays dispatched and the observer reads it again.
       try {
         const now = await readOrder(request);
         if (now?.status === CANCELLED_STATUS) return cancelled(request, now.status);
-        return { kind: "ambiguous", reason: `Amphora answered the cancel; the order reads ${now?.status ?? "not found"}, not CANCELLED` };
+        return { kind: "awaiting-confirmation", reason: `Amphora accepted the cancel; the order reads ${now?.status ?? "not found"}, not CANCELLED yet`, evidence: { status: now?.status ?? null } };
       } catch (readError) {
-        return { kind: "ambiguous", reason: `Amphora answered the cancel; the read-back failed: ${classifyTransportError(readError).reason}` };
+        return { kind: "awaiting-confirmation", reason: `Amphora accepted the cancel; the read-back failed: ${classifyTransportError(readError).reason}` };
       }
     },
 

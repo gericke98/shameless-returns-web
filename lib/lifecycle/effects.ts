@@ -208,7 +208,17 @@ export type DispatchOutcome =
   | { kind: "confirmed"; externalId: string | null; evidence: unknown; payload?: unknown }
   | { kind: "rejected"; reason: string; evidence: unknown }
   | { kind: "not-sent"; reason: string; retryAfter?: number }
-  | { kind: "ambiguous"; reason: string; evidence?: unknown };
+  | { kind: "ambiguous"; reason: string; evidence?: unknown }
+  /**
+   * Exchange reservation plan R2-5 (live check L2, 2026-12-07): the provider
+   * ACCEPTED the request, and its effect is confirmed only by a later read of
+   * the provider (`reconcile`) — an Amphora cancel answers 200 while the order
+   * stays reserved for up to ~60 s. The row stays `dispatched` (its claim
+   * kept), marked `awaitingConfirmation` in its evidence; whoever re-enters it
+   * inside the send fence reads again and confirms, or leaves it dispatched;
+   * past the fence, re-entry is the ordinary one (read, else `unknown`).
+   */
+  | { kind: "awaiting-confirmation"; reason: string; evidence?: unknown };
 
 /** Provider evidence found for a `dispatched` effect with no recorded outcome. */
 export type ReconcileOutcome = { kind: "confirmed"; externalId: string | null; evidence: unknown } | { kind: "absent" };
@@ -223,6 +233,8 @@ export type ReconcileOutcome = { kind: "confirmed"; externalId: string | null; e
  */
 export type EffectResult =
   | { status: "confirmed"; externalId: string | null; evidence: unknown }
+  /** Sent and accepted; its confirmation awaits a later read (`awaiting-confirmation`). */
+  | { status: "dispatched"; effectId: string; reason: string }
   | { status: "rejected"; reason: string; state: "rejected" | "resolved" | "refused" }
   | { status: "withheld"; reason: string }
   | { status: "waiting"; reason: string }
@@ -1092,6 +1104,12 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
       }
       return afterLostOutcome(spec, row.id);
     }
+    case "awaiting-confirmation": {
+      if (await markAwaitingConfirmation(spec.scope, row.id, token, outcome.reason, outcome.evidence)) {
+        return { status: "dispatched", effectId: row.id, reason: outcome.reason };
+      }
+      return afterLostOutcome(spec, row.id);
+    }
     case "not-sent":
       await release(spec.scope, row.id, token, `not-sent: ${outcome.reason}`);
       throw new RetryableError(`effect ${row.id} not sent: ${outcome.reason}`, {
@@ -1173,8 +1191,46 @@ async function afterLostClaim<Req>(spec: EffectSpec<Req>, row: EffectRow): Promi
   return finish(spec, await loadEffect(spec.scope, spec.ref), row.id);
 }
 
+/**
+ * The claimant's provider accepted the request; its effect awaits a later
+ * read. The row stays `dispatched` (claim kept), marked in its evidence.
+ */
+async function markAwaitingConfirmation(scope: EffectScope, effectId: string, token: string, reason: string, evidence: unknown): Promise<boolean> {
+  const rows = rowsOf(
+    await writer(scope).execute(sql`
+      UPDATE shipment_effects
+         SET evidence = ${JSON.stringify({ awaitingConfirmation: true, reason, answer: evidence ?? null })}::jsonb, last_error = NULL
+       WHERE id = ${effectId} AND claim_token = ${token} AND state = 'dispatched'
+      RETURNING id`)
+  );
+  return rows.length === 1;
+}
+
+const awaitsConfirmation = (row: EffectRow) => (row.evidence as { awaitingConfirmation?: unknown } | null)?.awaitingConfirmation === true;
+
+/** Still inside its send fence, by the DATABASE's clock (as resolveEffect decides it). */
+async function insideSendFence(effectId: string): Promise<boolean> {
+  const [r] = rowsOf(
+    await readQuery(sql`SELECT dispatched_at + make_interval(secs => ${SEND_FENCE_SECONDS}) > now() AS inside
+                          FROM shipment_effects WHERE id = ${effectId}`)
+  );
+  return r?.inside === true || r?.inside === "t";
+}
+
 /** An earlier attempt dispatched and recorded no outcome. Never send again. */
 async function reenter<Req>(spec: EffectSpec<Req>, row: EffectRow): Promise<EffectResult> {
+  // R2-5: a request the provider accepted, awaiting its read: read again;
+  // not shown yet and inside the send fence → still dispatched, never unknown.
+  if (awaitsConfirmation(row) && spec.reconcile && row.claim_token && (await insideSendFence(row.id))) {
+    const found = await spec.reconcile(row);
+    if (found.kind === "confirmed") {
+      if (await recordConfirmed(spec, row.id, row.claim_token, found, row.request as Req)) {
+        return { status: "confirmed", externalId: found.externalId, evidence: found.evidence };
+      }
+      return afterLostOutcome(spec, row.id);
+    }
+    return { status: "dispatched", effectId: row.id, reason: (row.evidence as { reason?: string }).reason ?? "awaiting confirmation" };
+  }
   if (spec.reconcile && row.claim_token) {
     const found = await spec.reconcile(row);
     if (found.kind === "confirmed") {

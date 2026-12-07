@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { classifyReserveStatus, RESERVE_ALLOCATION_WINDOW_MS } from "@/lib/stockHolds/status";
 
-// R2-3 (AWAITS live checks L1/L2): Amphora's status of a reserve_stock order,
+// R2-3 (confirmed by live checks L1/L2, 2026-12-07): Amphora's status of a reserve_stock order,
 // classified — reserved, short, still early, or unknown; never inferred.
 
 describe("classifyReserveStatus", () => {

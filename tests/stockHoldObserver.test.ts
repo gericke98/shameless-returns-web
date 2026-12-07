@@ -130,6 +130,28 @@ describe("status (R2-3, live checks L1/L2)", () => {
     expect(await alertKeys()).toEqual([`stock-hold-unknown:${hold.id}`]);
   });
 
+  it("P2-1: an unknown hold is classified like a requested one — later PROCESSING_RESERVED_STOCK → reserved", async () => {
+    const s = await accepted();
+    const hold = await sent(s, "NEW");
+    await q(`UPDATE shipment_effects SET dispatched_at = now() - interval '31 minutes' WHERE stock_hold_id = $1`, [hold.id]);
+    await observe();
+    expect(await holdOf(s.id)).toMatchObject({ state: "unknown" });
+    [...providers.amphoraOrders.values()][0].internal_status = "PROCESSING_RESERVED_STOCK";
+    expect((await observe()).reserved).toEqual([hold.id]);
+    expect(await holdOf(s.id)).toMatchObject({ state: "reserved" });
+  });
+
+  it("P2-1: an unknown hold that turns EXCEPTION → short and its release started at once", async () => {
+    const s = await accepted();
+    const hold = await sent(s, "NEW");
+    await q(`UPDATE shipment_effects SET dispatched_at = now() - interval '31 minutes' WHERE stock_hold_id = $1`, [hold.id]);
+    await observe();
+    [...providers.amphoraOrders.values()][0].internal_status = "EXCEPTION";
+    expect((await observe()).short).toEqual([hold.id]);
+    expect(await holdOf(s.id)).toMatchObject({ state: "short", release_reason: "short" });
+    expect(started).toEqual([(await effectOf(hold.id, "amphora_reserve_release")).id]);
+  });
+
   it("a reserve not yet sent is not read", async () => {
     const s = await accepted();
     await env.transact([holdStartStatement(s.id, s.orderId, [{ productsorderId: 1, variantId: V, sku: "SKU-REPL" }], sql`true`)]);
@@ -204,6 +226,25 @@ describe("ends (R3-1): every terminal clause releases; the cancellation lock doe
       expect((await observe()).ended).toEqual([]);
     });
   }
+
+  it("P2-2: a hold taken by hand before admission (resolve-hold --take) releases the hold (reason manual)", async () => {
+    const s = await accepted();
+    const hold = await reserved(s);
+    const { openHold, resolveHold } = await import("@/lib/settlement/holdResolution");
+    const ops = systemTarget("ops");
+    expect(await openHold(ops, s.id, { by: "santi", evidence: "paid by hand" }, { write: true })).toMatchObject({ ok: true, written: true });
+    const [settlementHold] = await q(`SELECT id FROM settlement_holds WHERE submission_id = $1`, [s.id]);
+    expect(await resolveHold(ops, settlementHold.id, { verb: "take", by: "santi", evidence: "" }, { write: true })).toMatchObject({ ok: true, written: true });
+    expect((await observe()).ended).toEqual([{ hold: hold.id, reason: "manual" }]);
+    expect(await holdOf(s.id)).toMatchObject({ release_reason: "manual" });
+  });
+
+  it("a failed submission's hold is released with reason failed", async () => {
+    const s = await accepted();
+    const hold = await reserved(s);
+    await q(`UPDATE return_submissions SET state = 'failed', failed_at = now(), failed_reason = 'x' WHERE id = $1`, [s.id]);
+    expect((await observe()).ended).toEqual([{ hold: hold.id, reason: "failed" }]);
+  });
 
   it("a failed cancel (the cancellation's holder handed back) keeps the hold", async () => {
     const s = await accepted();

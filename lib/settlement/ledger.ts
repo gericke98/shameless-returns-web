@@ -16,6 +16,8 @@ import { holdReleaseCtes } from "@/lib/stockHolds/release";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
 import {
+  cancelledState,
+  failedSubmission,
   cancellationUnfinished,
   isReconciled,
   isReconciliationRecord,
@@ -612,7 +614,16 @@ export async function takenHoldsNotDone(): Promise<Array<{ id: string; submissio
 export type OpenDemand = { submissionId: string; acceptedAt: Date; variantGid: string; quantity: number };
 
 /** Why an exchange line's replacement is no longer owed (drizzle/0029 `release_reason`). */
-export type LineEndReason = "cancelled" | "settled" | "refunded" | "approved" | "voided" | "manual" | "disposition";
+export type LineEndReason =
+  | "cancelled"
+  | "failed"
+  | "not-accepted"
+  | "settled"
+  | "refunded"
+  | "approved"
+  | "voided"
+  | "manual"
+  | "disposition";
 
 /**
  * Exchange reservation plan rev 3 R3-1: the TERMINAL states that end an
@@ -623,8 +634,11 @@ export type LineEndReason = "cancelled" | "settled" | "refunded" | "approved" | 
  */
 function lineEndClauses(sl: SQL, s: SQL, p: SQL): Array<[LineEndReason, SQL]> {
   return [
-    // Not accepted any more: the cancellation finished it (submissionScope.ts finishCancellation).
-    ["cancelled", sql`NOT ${settlementEligible(s)}`],
+    // Not accepted any more: the cancellation finished it (submissionScope.ts
+    // finishCancellation), or it failed; any other state is named as such.
+    ["cancelled", cancelledState(s)],
+    ["failed", failedSubmission(s)],
+    ["not-accepted", sql`NOT ${settlementEligible(s)}`],
     ["settled", sql`${sl}.settled_at IS NOT NULL`],
     // Settled outside the ledger.
     ["refunded", sql`${p}.refunded IS TRUE`],
@@ -639,6 +653,10 @@ function lineEndClauses(sl: SQL, s: SQL, p: SQL): Array<[LineEndReason, SQL]> {
                            WHERE eo.submission_id = ${s}.id AND eo.kind = 'exchange_order' AND eo.state = 'void')`],
     ["manual", sql`EXISTS (SELECT 1 FROM settlement_holds eh
                            WHERE eh.submission_id = ${s}.id AND eh.resolution = 'manual')`],
+    // P2-2: an operator TOOK a hold to settle it by hand (resolve-hold --take,
+    // holdResolution.ts) — explicit data on the hold, before or after admission.
+    ["manual", sql`EXISTS (SELECT 1 FROM settlement_holds et
+                           WHERE et.submission_id = ${s}.id AND et.taken_at IS NOT NULL AND et.resolved_at IS NULL)`],
     // A human's terminal decision on the row (a transfer is one too).
     ["disposition", sql`EXISTS (SELECT 1 FROM line_dispositions ed WHERE ed.productsorder_id = ${sl}.productsorder_id)`],
   ];

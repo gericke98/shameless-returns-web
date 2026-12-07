@@ -185,7 +185,7 @@ export async function observeStockHolds(deps: ObserverDeps, options: { deadline:
                             WHERE rv.stock_hold_id = h.id AND rv.kind = 'amphora_reserve'
                               AND (rv.state = 'confirmed' OR (rv.state = 'resolved' AND rv.resolution = 'confirmed' AND rv.applied_at IS NOT NULL)))`;
   const toRead = await liveHolds(
-    sql`h.state <> 'released' AND ${sent} AND (h.state = 'requested' OR h.amphora_order_id IS NULL)`,
+    sql`h.state <> 'released' AND ${sent} AND (h.state IN ('requested', 'unknown') OR h.amphora_order_id IS NULL)`,
     sql`, (SELECT (extract(epoch FROM now() - rv.dispatched_at) * 1000)::bigint FROM shipment_effects rv
             WHERE rv.stock_hold_id = h.id AND rv.kind = 'amphora_reserve') AS since_ms`,
     limit
@@ -255,22 +255,26 @@ async function observeOne(
 ) {
   const seen = sql`amphora_order_id = COALESCE(amphora_order_id, ${amphoraId}::text),
                    amphora_status = COALESCE(${status}::text, amphora_status), observed_at = now()`;
-  // A hold no longer `requested` only needed Amphora's id (its release waits for it).
-  if (String(r.state) !== "requested") {
+  // P2-1: an `unknown` hold is classified exactly like a `requested` one (a
+  // later read may show it reserved or EXCEPTION); any other only needed
+  // Amphora's id (its release waits for it).
+  const open = String(r.state) === "requested" || String(r.state) === "unknown";
+  if (!open) {
     if (amphoraId) {
       await underLocks(deps, o, [sql`UPDATE amphora_stock_holds SET ${seen} WHERE id = ${o.holdId} AND amphora_order_id IS NULL RETURNING id`]);
     }
     return;
   }
   const verdict = classifyReserveStatus(status, sinceMs);
-  if (verdict === "waiting") {
-    if (amphoraId) await underLocks(deps, o, [sql`UPDATE amphora_stock_holds SET ${seen} WHERE id = ${o.holdId} AND state = 'requested' RETURNING id`]);
+  // Still early, or still not allocated for a hold already unknown: what was read is stored, nothing moves.
+  if (verdict === "waiting" || (verdict === "unknown" && String(r.state) === "unknown")) {
+    if (amphoraId) await underLocks(deps, o, [sql`UPDATE amphora_stock_holds SET ${seen} WHERE id = ${o.holdId} AND state IN ('requested', 'unknown') RETURNING id`]);
     return;
   }
   if (verdict === "reserved") {
     const changed = await underLocks(deps, o, [
       sql`UPDATE amphora_stock_holds SET state = 'reserved', reserved_at = now(), ${seen}
-           WHERE id = ${o.holdId} AND state = 'requested' RETURNING id`,
+           WHERE id = ${o.holdId} AND state IN ('requested', 'unknown') RETURNING id`,
     ]);
     if (changed.length) report.reserved.push(o.holdId);
     return;
@@ -279,7 +283,7 @@ async function observeOne(
     // L1: an EXCEPTION reservation holds a backorder claim — released at once.
     const effects = await underLocks(deps, o, [
       sql`UPDATE amphora_stock_holds SET state = 'short', short_at = now(), ${seen}
-           WHERE id = ${o.holdId} AND state = 'requested' RETURNING id`,
+           WHERE id = ${o.holdId} AND state IN ('requested', 'unknown') RETURNING id`,
       holdReleaseStatement(sql`h.id = ${o.holdId} AND h.state = 'short'`, sql`'short'`),
     ]);
     report.short.push(o.holdId);

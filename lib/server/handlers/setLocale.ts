@@ -8,11 +8,11 @@ import "server-only";
 import { cookies } from "next/headers";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
-import { LOCALE_COOKIE, LOCALES } from "@/lib/i18n";
+import { LOCALE_COOKIE, PORTAL_LOCALES } from "@/lib/i18n";
 import { ok, type HandlerResult } from "@/lib/actionResult";
 import type { PublicContext } from "@/lib/server/actions";
 
-export const setLocaleInput = z.strictObject({ locale: z.enum(LOCALES as ["es", "en"]) });
+export const setLocaleInput = z.strictObject({ locale: z.enum(PORTAL_LOCALES) });
 
 export async function setLocaleHandler(
   _ctx: PublicContext,

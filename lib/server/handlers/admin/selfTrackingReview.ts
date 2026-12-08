@@ -15,7 +15,7 @@ import { z } from "zod";
 import db, { writeDb } from "@/db/drizzle";
 import { orders } from "@/db/schema";
 import { pinSelfTracking } from "@/lib/pinSelfTracking";
-import { readLocale } from "@/lib/i18n";
+import { readEmailLocale } from "@/lib/i18n";
 import { ok, refuse, type HandlerResult } from "@/lib/actionResult";
 import type { AdminContext } from "@/lib/server/actions";
 import type { VerifiedOrderId } from "@/lib/server/identity";
@@ -118,7 +118,7 @@ export async function rejectSelfTrackingHandler(
     ? await sendSelfTrackingRejected(
         current.email,
         current.shippingName ?? "",
-        readLocale(current.locale),
+        readEmailLocale(current.locale),
         id,
         current.locator
       )

@@ -21,7 +21,7 @@ import {
   buildTrackingUpdateEmail,
 } from "@/lib/emails";
 import { exchangeFromProducts } from "@/lib/exchange";
-import { readLocale } from "@/lib/i18n";
+import { readEmailLocale } from "@/lib/i18n";
 import {
   decideWebhookActions,
   type AmphoraWebhookReturn,
@@ -102,7 +102,7 @@ export async function applyReturnStatus(
 
   await writeDb(id).update(orders).set(actions.persist).where(eq(orders.id, id));
 
-  const locale = readLocale(order.locale);
+  const locale = readEmailLocale(order.locale);
   const exchange = exchangeFromProducts((order as any).products);
   const emailsSent: string[] = [];
   const emailsFailed: string[] = [];

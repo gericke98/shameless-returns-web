@@ -20,7 +20,7 @@ import {
   type TrackingStatus,
 } from "@/lib/trackingStatus";
 import { extractLabelPdf } from "@/lib/correosLabel";
-import { readLocale, type Locale } from "@/lib/i18n";
+import { readEmailLocale, type EmailLocale } from "@/lib/i18n";
 import axios from "axios";
 import { eq } from "drizzle-orm";
 import { preregisterDomesticReturn } from "./amphoraReturn";
@@ -268,7 +268,7 @@ async function sendEmail(
   base64Pdf: string,
   recipientEmail: string,
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   exchange: ExchangeInfo | null
 ): Promise<ShippingResponse> {
   let postmarkToken: string;
@@ -395,13 +395,13 @@ export async function createShippingLabel(id: VerifiedOrderId): Promise<number> 
     }
 
     // Language the customer chose in the portal, persisted on the order when the
-    // return was created (see actions/return.ts). `readLocale` falls back to "es".
+    // return was created (see actions/return.ts). `readEmailLocale` falls back to "es".
     const emailResponse = labelPdf
       ? await sendEmail(
           labelPdf,
           order.email,
           name,
-          readLocale(order.locale),
+          readEmailLocale(order.locale),
           exchangeFromProducts((order as any).products)
         )
       : {
@@ -491,7 +491,7 @@ export async function resendReturnLabel(id: VerifiedOrderId): Promise<number> {
     label.pdfBase64,
     order.email,
     name,
-    readLocale(order.locale),
+    readEmailLocale(order.locale),
     exchangeFromProducts((order as any).products)
   );
 

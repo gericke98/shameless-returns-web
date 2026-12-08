@@ -11,7 +11,7 @@ import { eq } from "drizzle-orm";
 import { normalizeCountry } from "@/lib/countries";
 import { buildAmphoraEmail, type ExchangeInfo } from "@/lib/emails";
 import { exchangeFromProducts } from "@/lib/exchange";
-import { readLocale, type Locale } from "@/lib/i18n";
+import { readEmailLocale, type EmailLocale } from "@/lib/i18n";
 import { alertOps } from "./opsAlert";
 import {
   amphoraOrderIdFromShopifyId,
@@ -38,7 +38,7 @@ async function sendAmphoraConfirmationEmail(
   // missing record threw straight into the caller's revert path — turning a
   // cosmetic gap (no tracking yet) into a lost return.
   ret: AmphoraReturn | undefined,
-  locale: Locale,
+  locale: EmailLocale,
   exchange: ExchangeInfo | null
 ): Promise<{ status: number; error?: string }> {
   let postmarkToken: string;
@@ -255,12 +255,12 @@ export async function createInternationalReturn(id: VerifiedOrderId): Promise<nu
     }
 
     // Language the customer chose in the portal, persisted on the order when the
-    // return was created (see actions/return.ts). `readLocale` falls back to "es".
+    // return was created (see actions/return.ts). `readEmailLocale` falls back to "es".
     const emailResult = await sendAmphoraConfirmationEmail(
       order.email,
       order.shippingName,
       ret,
-      readLocale(order.locale),
+      readEmailLocale(order.locale),
       exchangeFromProducts(products)
     );
     if (emailResult.status !== 200) {

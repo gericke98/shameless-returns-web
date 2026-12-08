@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useMemo } from "react";
 import { FormInput } from "@/components/formInput";
-import { SUPPORTED_COUNTRIES } from "@/lib/countries";
+import { SUPPORTED_COUNTRIES, countryName } from "@/lib/countries";
 import { useLocale, useT } from "@/lib/i18n/context";
 import { useDeliveryDraft } from "../feesContext";
 import { parseDeliveryInput } from "@/lib/deliveryAddressInput";
@@ -53,7 +53,7 @@ export const DeliveryAddressFields = ({ order }: { order: OrderAddressFields }) 
     () =>
       SUPPORTED_COUNTRIES.map((c) => ({
         code: c.code,
-        label: locale === "es" ? c.nameEs : c.nameEn,
+        label: countryName(c, locale),
       })).sort((a, b) => a.label.localeCompare(b.label, locale)),
     [locale]
   );

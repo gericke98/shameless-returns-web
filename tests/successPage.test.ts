@@ -10,13 +10,17 @@ import { dictionaries } from "@/lib/i18n";
 const currentOrderId = vi.fn();
 const getOrderById = vi.fn();
 
+// Locale pinned to English so the assertions read as prose, except where a
+// test sets another one.
+const request = { cookie: "en" as string | undefined, acceptLanguage: "" };
 vi.mock("next/headers", () => ({
+  headers: async () => new Headers(request.acceptLanguage ? { "accept-language": request.acceptLanguage } : {}),
   cookies: () => ({
-    // Locale pinned to English so the assertions read as prose.
     get: (name: string) =>
-      name === "locale" ? { name, value: "en" } : undefined,
+      name === "locale" && request.cookie ? { name, value: request.cookie } : undefined,
   }),
 }));
+vi.mock("server-only", () => ({}));
 
 vi.mock("@/lib/orderAccess", () => ({
   currentOrderId: () => currentOrderId(),
@@ -35,6 +39,8 @@ async function render() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  request.cookie = "en";
+  request.acceptLanguage = "";
 });
 
 describe("the success page", () => {
@@ -106,5 +112,25 @@ describe("the success page", () => {
 
     expect(html).toContain(t.success.title);
     expect(html).not.toContain(t.error.title);
+  });
+});
+
+describe("the success page in the customer's portal language", () => {
+  // The page speaks the language the customer used the portal in — NOT the
+  // email language (orders.locale is es|en only): a German customer must not
+  // drop to English right after checkout.
+  it.each([
+    ["de", ""],
+    [undefined, "de-AT,de;q=0.9"],
+  ])("speaks German (cookie %s, browser %s)", async (cookie, acceptLanguage) => {
+    request.cookie = cookie;
+    request.acceptLanguage = acceptLanguage;
+    currentOrderId.mockResolvedValue("13092191797574");
+    getOrderById.mockResolvedValue({ products: [{ confirmed: true }], locator: null, locale: "en" });
+
+    const html = await render();
+
+    expect(html).toContain(dictionaries.de.success.title);
+    expect(html).not.toContain(dictionaries.en.success.title);
   });
 });

@@ -6,7 +6,7 @@ import { orders } from "@/db/schema";
 import { getSelfReturnsAwaitingTracking } from "@/db/queries";
 import { nudgeDue, ALERT_AFTER_DAYS } from "@/lib/selfReturnNudges";
 import { sendSelfReturnReminder } from "@/lib/server/selfReturnEmails";
-import { readLocale } from "@/lib/i18n";
+import { readEmailLocale } from "@/lib/i18n";
 import { alertOps } from "./opsAlert";
 import { describeError } from "@/lib/describeError";
 
@@ -56,7 +56,7 @@ export async function sweepSelfReturns(
         const status = await sendSelfReturnReminder(
           order.email,
           order.shippingName,
-          readLocale(order.locale),
+          readEmailLocale(order.locale),
           order.id
         );
         if (status !== 200) {

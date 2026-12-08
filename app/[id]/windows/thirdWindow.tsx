@@ -12,7 +12,7 @@ import CardBlack from "@/public/cardBlack.svg";
 import { creditTotal } from "@/lib/agreement";
 import { usePortalWizard } from "../wizardContext";
 import { useLocale, useT } from "@/lib/i18n/context";
-import { formatEuros, type Dictionary, type Locale } from "@/lib/i18n";
+import { formatEuros, type Dictionary, type PortalLocale } from "@/lib/i18n";
 
 // Reusable sub-component for Store Credit.
 // `t` and `locale` arrive as props, for consistency with sibling components
@@ -28,7 +28,7 @@ const StoreCredit = ({
   isSelected: boolean;
   onClick: () => void;
   t: Dictionary;
-  locale: Locale;
+  locale: PortalLocale;
 }) => (
   <div
     className={cn(
@@ -96,7 +96,7 @@ const OriginalPayment = ({
   isSelected: boolean;
   onClick: () => void;
   t: Dictionary;
-  locale: Locale;
+  locale: PortalLocale;
 }) => (
   <div
     className={cn(

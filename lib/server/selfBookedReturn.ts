@@ -7,7 +7,7 @@ import { getOrderByIdFresh, getVariantSkusByIds } from "@/db/queries";
 import { amphoraOrderIdFromShopifyId, createAmphoraReturn } from "./amphora";
 import { alertOps } from "./opsAlert";
 import { sendSelfReturnInstructions } from "@/lib/server/selfReturnEmails";
-import { readLocale } from "@/lib/i18n";
+import { readEmailLocale } from "@/lib/i18n";
 import { describeError } from "@/lib/describeError";
 
 /**
@@ -124,7 +124,7 @@ export async function createSelfBookedReturn(id: VerifiedOrderId): Promise<numbe
   const emailStatus = await sendSelfReturnInstructions(
     order.email,
     order.shippingName,
-    readLocale(order.locale),
+    readEmailLocale(order.locale),
     order.id
   );
   if (emailStatus !== 200) {

@@ -1,0 +1,245 @@
+import type { Dictionary } from "./es";
+
+// Typed against the Spanish dictionary: a missing key fails the build.
+export const de: Dictionary = {
+  common: {
+    continue: "Weiter",
+    processing: "Wird bearbeitet...",
+    updateOrder: "Bestellung aktualisieren",
+    header: "RÜCKGABE & UMTAUSCH",
+  },
+  lookup: {
+    intro: "Gib die Daten deiner ursprünglichen Bestellung ein, um zu starten.",
+    policyLink: "Rückgaberichtlinie ansehen",
+    orderNumber: "Bestellnummer",
+    orderPlaceholder: "Gib deine Bestellnummer ein",
+    email: "E-Mail",
+    emailPlaceholder: "Gib deine E-Mail-Adresse ein",
+    submit: "Bestellung suchen",
+    consent: "Indem du fortfährst, akzeptierst du Folgendes:",
+    legal: { terms: "AGB", privacy: "Datenschutzerklärung", cookies: "Cookie-Richtlinie" },
+    errorTitle: "Bei deiner Anfrage ist ein Fehler aufgetreten",
+    sessionExpired: "Bitte suche deine Bestellung erneut, um fortzufahren.",
+    tooManyAttempts:
+      "Zu viele Versuche. Bitte warte ein paar Minuten und versuch es dann noch einmal.",
+    invalidInput: "Bitte gib eine gültige Bestellnummer ein.",
+    notFound: "Bitte gib eine gültige Bestellung ein.",
+    mismatch: "Bitte gib eine gültige E-Mail-Adresse ein.",
+    contactSupport:
+      "Bitte schreib uns an hello@shamelesscollective.com mit deiner Bestellnummer, um Artikel aus dieser Bestellung zurückzusenden.",
+    notYetShipped:
+      "Wir bereiten deine Bestellung gerade vor. Schreib uns an hello@shamelesscollective.com, wenn du etwas ändern möchtest.",
+    outsideWindow:
+      "Rückgaben und Umtausch sind nur innerhalb von 15 Tagen nach Erhalt der Bestellung möglich, und diese Frist ist bereits abgelaufen.",
+    failed:
+      "Wir konnten deine Bestellung nicht finden. Bitte versuch es in ein paar Minuten noch einmal.",
+  },
+  first: {
+    orderTitle: "Bestellung",
+    selectPrompt: "Wähle die Artikel aus, die du zurücksenden oder umtauschen möchtest:",
+  },
+  productLine: {
+    selection: "Auswahl",
+    alreadyModified: "Dieser Artikel wurde bereits geändert",
+  },
+  dialog: {
+    actionTitle: "Was möchtest du tun?",
+    actionChange: "Umtausch",
+    actionReturn: "Rücksendung",
+    reasonChange: "Grund für den Umtausch",
+    reasonReturn: "Grund für die Rücksendung",
+    notes: "Anmerkungen",
+    newSize: "Neue Größe",
+    newProductHeading: "NEUER ARTIKEL",
+    selectProduct: "Artikel auswählen",
+    selectProductPlaceholder: "Wähle einen Artikel",
+    confirm: "Auswahl bestätigen",
+    clear: "Auswahl aufheben",
+  },
+  reasons: {
+    TOO_BIG: "Zu groß",
+    TOO_SMALL: "Zu klein",
+    UNCOMFORTABLE: "Unbequem oder drückt",
+    DISLIKE: "Gefällt mir nicht",
+    BOUGHT_OPTIONS: "Ich habe mehrere Varianten zum Anprobieren bestellt",
+    DAMAGED: "Der Artikel ist beschädigt",
+    WRONG_ITEM: "Ich habe den falschen Artikel erhalten",
+    LATE: "Der Artikel kam zu spät an",
+    OTHER: "Anderer Grund",
+    NOT_AS_SHOWN: "Der Artikel sieht anders aus als abgebildet",
+  },
+  second: {
+    title: "Rücksendeart",
+    saveError:
+      "Wir konnten die Adresse nicht speichern. Prüfe deine Angaben und versuch es noch einmal.",
+    subtitle:
+      "Wähle aus, wie du die ausgewählten Artikel zurücksenden möchtest",
+    pickup: "Abholung bei dir zu Hause",
+    pickupTitle: "Abholung bei dir zu Hause",
+    pickupBody:
+      "Bestätige deine Adresse, damit wir die Abholung organisieren können. Der Versanddienstleister holt dein Paket dort ab.",
+    dropoff: "Abgabe an einer Correos-Annahmestelle",
+    cost: "Kosten",
+    dropoffTitle: "Abgabe an einer Annahmestelle",
+    dropoffBody:
+      "Bestätige deine Lieferadresse, damit wir das Rücksendeetikett erstellen können. Du erhältst es per E-Mail und kannst damit dein Paket an einer Correos-Annahmestelle abgeben.",
+    dropoffLink: "Standorte ansehen",
+    name: "Name",
+    address: "Straße und Hausnummer",
+    address2: "Wohnung, Etage usw. (optional)",
+    zip: "Postleitzahl",
+    city: "Stadt",
+    province: "Region",
+    country: "Land",
+    phone: "Telefon",
+    deliverElsewhere: "Meinen Umtauschartikel an eine andere Adresse senden",
+    deliverElsewhereHint:
+      "Dein Paket wird weiterhin an der Adresse oben abgeholt. Nur der Umtauschartikel wird hierher geschickt, und die Versandkosten werden für dieses Land angepasst.",
+    deliveryCountry: "Lieferland",
+    deliveryCountryPlaceholder: "Wähle ein Land",
+    deliveryIncomplete:
+      "Bitte füll alle Lieferfelder aus, außer den optionalen.",
+  },
+  third: {
+    title: "Wähle deine Erstattung",
+    storeCredit: "Shop-Guthaben",
+    storeCreditBadge: "+15% extra",
+    storeCreditBody:
+      "Sobald deine Rücksendung akzeptiert ist, erhältst du einen Geschenkgutschein für den Online-Shop von Shameless Collective, mit bis zu +15% extra auf deine Erstattung.",
+    originalPayment: "Ursprüngliche Zahlungsmethode",
+    originalPaymentBody:
+      "Sobald deine Rücksendung akzeptiert ist, erhältst du dein Geld über die Zahlungsmethode deines Kaufs zurück. Das kann bis zu 15 Tage dauern.",
+    totalRefund: "Gesamterstattung",
+  },
+  summary: {
+    heading: "ÜBERSICHT DEINER ANFRAGE",
+    toReturn: "Artikel zur Rücksendung",
+    newProducts: "Neue Artikel",
+    andLogistics: "& Versand",
+    shipping: "Versand",
+    returnShipping: "Rückversand",
+    deliveryShipping: "Versand der neuen Artikel",
+    bonus: "Bonus - Shop-Guthaben",
+    totalRefund: "Gesamterstattung",
+    totalToPay: "Zu zahlen",
+    provisional: "Vorläufige Übersicht. Sie kann sich im Laufe des Prozesses ändern",
+  },
+  last: {
+    title: "Abschließende Übersicht",
+    exchangeTitle: "Umtausch",
+    exchangeBodyBold: "Sobald du deine Artikel zurückgeschickt hast,",
+    exchangeBodyRest: "erhältst du die neuen Artikel, die du ausgewählt hast.",
+    creditTitle: "Shop-Guthaben",
+    creditBodyStart: "Du erhältst per E-Mail einen Code im Wert von",
+    creditBodyMid: "für deinen nächsten Einkauf bei Shameless Collective,",
+    creditBodyEnd: "sobald deine Rücksendung akzeptiert ist.",
+    refundTitle: "Klassische Erstattung",
+    refundBodyStart: "Du erhältst deine Erstattung von",
+    refundBodyMid: "über die Zahlungsmethode deines ursprünglichen Kaufs,",
+    refundBodyEnd: "sobald deine Rücksendung akzeptiert ist.",
+    refundDelayStart:
+      "Da wir Zeit brauchen, um die Artikel zu erhalten, zu prüfen und die Rücksendung zu bearbeiten,",
+    refundDelayBold: "kann es bis zu 15 Tage dauern,",
+    refundDelayEnd: "bis du dein Geld erhältst.",
+  },
+  method: {
+    title: "Wie möchtest du es versenden?",
+    ourLabel: "Wir kümmern uns um den Versand",
+    selfLabel: "Ich versende selbst",
+    selfHint:
+      "Du wählst den Versanddienstleister und zahlst den Versand. Danach teilst du uns die Sendungsnummer mit.",
+    free: "kostenlos",
+  },
+  tracking: {
+    title: "Teil uns die Sendungsnummer mit",
+    intro:
+      "Sobald du das Paket verschickt hast, sag uns, mit welchem Versanddienstleister, damit das Lager es erwartet.",
+    carrier: "Versanddienstleister",
+    number: "Sendungsnummer",
+    submit: "Senden",
+    permanent:
+      "Wir können das später nicht mehr ändern, also prüf es bitte genau, bevor du es sendest.",
+    done: "Danke! Das Lager weiß jetzt, dass dein Paket unterwegs ist.",
+    error: "Wir konnten das nicht speichern. Prüfe deine Angaben und versuch es noch einmal.",
+    link: "Tracking-Link",
+    linkHelp:
+      "Füge den Tracking-Link ein, den du vom Versanddienstleister bekommen hast (in der E-Mail oder auf dem Beleg). Das Lager braucht ihn, um dein Paket zu erwarten.",
+    linkInvalid: "Das sieht nicht wie ein Link aus. Er muss mit https:// beginnen",
+    noLink:
+      "Kein Link? Schreib uns an hello@shamelesscollective.com mit deiner Bestellnummer.",
+    orderNumber:
+      "Das ist deine Bestellnummer. Wir brauchen die Sendungsnummer vom Versanddienstleister, auf dem Beleg oder in seiner E-Mail.",
+    wrongFormat: "Diese Nummer passt nicht zu diesem Versanddienstleister. Beispiel:",
+    pending:
+      "Danke! Wir haben sie gespeichert. Wir prüfen die Nummer beim Versanddienstleister und informieren das Lager; falls etwas nicht stimmt, schreiben wir dir.",
+    notAtCarrier:
+      "Der Versanddienstleister kennt diese Nummer nicht. Prüfe, ob du sie genau vom Beleg oder aus der E-Mail kopiert hast. Wenn du das Paket gerade erst verschickt hast, versuch es in ein paar Stunden noch einmal.",
+    tooLong:
+      "Das ist zu lang für eine Sendungsnummer. Prüfe, ob du nur die Nummer kopiert hast.",
+  },
+  success: {
+    title: "Wir haben deine Anfrage erhalten!",
+    body: "Wir haben deine Anfrage erhalten und dir eine E-Mail mit den nächsten Schritten geschickt.",
+    carrierLabel: "Versanddienstleister",
+    trackingLabel: "Sendungsnummer",
+  },
+  error: {
+    title: "Etwas ist schiefgelaufen",
+    body: "Wir konnten den Vorgang nicht abschließen. Bitte versuch es noch einmal. Wenn das Problem weiterhin besteht, schreib uns an hello@shamelesscollective.com mit deiner Bestellnummer.",
+    retry: "Erneut versuchen",
+  },
+  action: {
+    notSaved: "Nicht gespeichert. Prüfe deine Verbindung und versuch es noch einmal.",
+    failed:
+      "Wir konnten den Vorgang nicht abschließen. Bitte versuch es noch einmal. Wenn das Problem weiterhin besteht, schreib uns an hello@shamelesscollective.com mit deiner Bestellnummer.",
+    orderMismatch:
+      "Du hast in einem anderen Tab eine andere Bestellung geöffnet. Lade diese Seite neu, um mit der richtigen Bestellung weiterzumachen.",
+    notAdmin: "Deine Admin-Sitzung ist abgelaufen. Bitte melde dich erneut an.",
+    invalidInput: "Bitte prüfe deine Angaben und versuch es noch einmal.",
+    nothingSelected:
+      "Du hast keinen Artikel ausgewählt. Geh zurück und wähle aus, was du zurücksenden oder umtauschen möchtest.",
+    submissionInProgress:
+      "Wir bearbeiten deine Anfrage bereits. Warte ein paar Sekunden, bevor du es noch einmal versuchst.",
+    notEditable: "Dieser Artikel kann nicht mehr geändert werden. Bitte lade die Seite neu.",
+    variantNotOffered: "Diese Größe ist nicht mehr verfügbar. Bitte wähle eine andere.",
+    replacementUnavailable:
+      "Diese Größe haben wir nicht mehr auf Lager. Wähle eine andere Größe oder einen anderen Artikel, oder sende ihn zurück, statt ihn umzutauschen.",
+    stockUnreadable:
+      "Wir konnten den Lagerbestand gerade nicht prüfen. Bitte versuch es in ein paar Minuten noch einmal.",
+    outsideWindow:
+      "Rückgaben und Umtausch sind nur innerhalb von 15 Tagen nach Erhalt der Bestellung möglich, und diese Frist ist bereits abgelaufen.",
+    noDeliveryDate:
+      "Bitte schreib uns an hello@shamelesscollective.com mit deiner Bestellnummer, um Artikel aus dieser Bestellung zurückzusenden.",
+    incomplete: "Bitte füll alle Pflichtfelder der Adresse aus.",
+    invalidDelivery: "Bitte prüfe die Lieferadresse für den Umtausch.",
+  },
+  cancel: {
+    heading: "Deine Rücksendung",
+    trackingLabel: "Sendungsnummer",
+    carrierLabel: "Versanddienstleister",
+    button: "Rücksendung stornieren",
+    confirmQuestion: "Möchtest du wirklich stornieren?",
+    confirmDetail:
+      "Wir erstatten dir alles, was du bezahlt hast. Das Etikett, das wir dir geschickt haben, ist dann nicht mehr gültig.",
+    confirmYes: "Ja, stornieren",
+    confirmNo: "Nein, behalten",
+    cancelling: "Wird storniert...",
+    doneTitle: "Wir haben deine Rücksendung storniert",
+    doneBody:
+      "Wir erstatten den Betrag über die Zahlungsmethode, die du verwendet hast. Bitte verwende das Etikett, das wir dir geschickt haben, nicht.",
+    startNew: "Neue Anfrage starten",
+    blockedInTransit:
+      "Dein Paket ist bereits auf dem Weg zu uns, daher kann diese Rücksendung nicht mehr storniert werden.",
+    blockedSettled:
+      "Wir haben diese Rücksendung bereits bearbeitet, daher kann sie nicht storniert werden. Schreib uns, wenn du Hilfe brauchst.",
+    blockedUnreadable:
+      "Wir können den Status deines Pakets gerade nicht prüfen. Bitte versuch es in ein paar Minuten noch einmal.",
+    failed:
+      "Wir konnten deine Rücksendung nicht stornieren. Bitte schreib uns an hello@shamelesscollective.com mit deiner Bestellnummer.",
+    emailSubject: "Rücksendung storniert – Bestellung",
+    emailBody:
+      "Wir haben deine Rücksendung storniert und erstatten dir den bezahlten Betrag über die ursprüngliche Zahlungsmethode.",
+    emailLabelWarning:
+      "WICHTIG: Das Versandetikett, das wir dir geschickt haben, ist nicht mehr gültig. Wenn du später etwas zurücksenden möchtest, starte eine neue Anfrage und wir schicken dir ein neues Etikett.",
+  },
+};

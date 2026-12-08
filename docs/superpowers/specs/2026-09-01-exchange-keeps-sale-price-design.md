@@ -81,6 +81,8 @@ routes all 289 through catalogue arithmetic none of the 221 need.
 
 ### The catalogue cannot drift far
 
+> **Superseded 2026-12-07:** `isWithinReturnPeriod` and the 60-day cap are gone; the window is now 15 days from reception (`lib/returnWindow.ts`), with campaign extensions such as Black Friday 2026 to 10 Jan 2027. The bound below still holds, more tightly.
+
 `isWithinReturnPeriod` (`utils/order-utils.ts:50`) caps returns at 60 days, so an
 exchange is always priced against a catalogue at most ~60 days newer than the
 order. That upstream rule is why 0 of 289 originals had left the catalogue, and

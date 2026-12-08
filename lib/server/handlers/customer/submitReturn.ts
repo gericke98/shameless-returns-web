@@ -5,7 +5,8 @@ import "server-only";
 // never an amount, never the order's own data.
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
-import { getOrderById } from "@/db/queries";
+import { getOrderById, getOrderDeliveries } from "@/db/queries";
+import { returnWindow } from "@/lib/returnWindow";
 import { getFeeTable } from "@/db/fees";
 import { defaultMethodFor, resolveReturnMethod, type ReturnMethod } from "@/lib/returnMethods";
 import { loadBasket } from "@/lib/loadBasket";
@@ -35,7 +36,10 @@ export const submitReturnInput = z.strictObject({
   method: z.enum(["CORREOS", "AMPHORA", "SELF"]),
 });
 
-export type SubmitReturnRefusal = ProposalRefusal;
+/** `outside-window` / `no-delivery-date`: the return window (lib/returnWindow.ts)
+ *  is checked again here, because a customer with an earlier return keeps
+ *  portal access after the window closes and must not start a new one. */
+export type SubmitReturnRefusal = ProposalRefusal | "outside-window" | "no-delivery-date";
 
 /**
  * What the customer's claimed method actually resolves to, and the return-leg
@@ -161,6 +165,12 @@ export async function submitReturnHandler(
 ): Promise<HandlerResult<{ navigate: string }, SubmitReturnRefusal>> {
   const id = ctx.orderId;
   const isCredit = input.payout === null ? null : input.payout === "credit";
+
+  // The window, before anything is written, booked or charged. A failed
+  // Shopify read throws: the customer is told to try again, never refused.
+  const window = returnWindow(await getOrderDeliveries(id), new Date());
+  if (window.kind === "closed") return refuse("outside-window");
+  if (window.kind === "no-delivery-date") return refuse("no-delivery-date");
 
   // Before the payment branch, so it covers BOTH outcomes: the free path
   // continues below, and the paid path goes to Stripe and comes back through

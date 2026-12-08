@@ -1,7 +1,7 @@
 import "server-only";
 // NOT "use server": every export of such a module is a public endpoint.
 import db, { writeDb } from "@/db/drizzle";
-import { orders, productsOrder } from "@/db/schema";
+import { orders, productsOrder, returnSubmissions } from "@/db/schema";
 import { OrderData, OrderLineItem } from "@/types";
 import { eq } from "drizzle-orm";
 import { formatOrderId } from "@/utils/order-utils";
@@ -19,6 +19,20 @@ export async function orderExists(orderId: string): Promise<boolean> {
   });
 
   return !!orderDB;
+}
+
+/**
+ * Whether the customer already started a return for this order in the portal
+ * (any submission row). Such a customer keeps access after the return window
+ * closes — to add a tracking number, see the status or cancel — while a NEW
+ * return is still refused at submit (lib/returnWindow.ts).
+ */
+export async function hasPortalReturn(orderId: string): Promise<boolean> {
+  const row = await db.query.returnSubmissions.findFirst({
+    where: eq(returnSubmissions.orderId, orderId),
+    columns: { id: true },
+  });
+  return !!row;
 }
 
 /**

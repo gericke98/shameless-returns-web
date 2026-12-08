@@ -30,7 +30,7 @@ export const en: Dictionary = {
     notYetShipped:
       "The order is being prepared. Please contact hello@shamelesscollective.com for any changes.",
     outsideWindow:
-      "Returns and exchanges can only be processed within 60 days of delivery and your order was delivered more than 60 days ago.",
+      "Returns and exchanges can only be processed within 15 days of receiving your order, and that period has ended.",
     failed: "We could not look up your order. Please try again in a few minutes.",
   },
   first: {
@@ -201,6 +201,8 @@ export const en: Dictionary = {
     variantNotOffered: "That size is no longer available. Please choose another.",
     replacementUnavailable: "We have no stock left of that size to send you. Choose another size or item, or return it instead of exchanging it.",
     stockUnreadable: "We could not check our stock just now. Please try again in a few minutes.",
+    outsideWindow: "Returns and exchanges can only be processed within 15 days of receiving your order, and that period has ended.",
+    noDeliveryDate: "Please contact hello@shamelesscollective.com with your order number to return items from this order.",
     incomplete: "Please fill in every required address field.",
     invalidDelivery: "Please check the delivery address for the exchange.",
   },

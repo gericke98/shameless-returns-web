@@ -1,13 +1,6 @@
 import { OrderLineItem, OrderData } from "@/types";
 
 /**
- * Constants for order processing
- */
-export const ORDER_CONSTANTS = {
-  SIXTY_DAYS_IN_MS: 60 * 24 * 60 * 60 * 1000,
-};
-
-/**
  * Extracts exchange and return information from order notes
  *
  * @param note Order note text to parse
@@ -51,19 +44,6 @@ export function calculatePriceWithDiscount(item: OrderLineItem): number {
     0
   );
   return Math.max(0, unit - allocated / quantity);
-}
-
-/**
- * Checks if a delivery date is within the allowed return period
- *
- * @param deliveryDate Date of delivery
- * @returns Boolean indicating if the delivery is within the return period
- */
-export function isWithinReturnPeriod(deliveryDate: Date): boolean {
-  const sixtyDaysAgo = new Date(
-    Date.now() - ORDER_CONSTANTS.SIXTY_DAYS_IN_MS
-  );
-  return deliveryDate >= sixtyDaysAgo;
 }
 
 /**

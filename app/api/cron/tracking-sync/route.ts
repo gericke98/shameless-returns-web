@@ -10,7 +10,7 @@ import { decideTrackingUpdate } from "@/lib/trackingUpdate";
 import { buildTrackingUpdateEmail } from "@/lib/emails";
 import { isInternationalOrder } from "@/lib/countries";
 import { tracksWithCorreos } from "@/lib/trackingStatus";
-import { readLocale } from "@/lib/i18n";
+import { readEmailLocale } from "@/lib/i18n";
 import { alertOps } from "@/lib/server/opsAlert";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { postmarkEnv, ServiceNotConfigured } from "@/lib/server/serviceEnv";
@@ -240,7 +240,7 @@ export async function GET(req: Request) {
       const built = buildTrackingUpdateEmail(
         decision.notify,
         order.shippingName,
-        readLocale(order.locale)
+        readEmailLocale(order.locale)
       );
       const status_ = await sendEmail({
         ...built,

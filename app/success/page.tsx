@@ -2,8 +2,8 @@ import Image from "next/image";
 import SuccessIcon from "@/public/check_circle.svg";
 import Logo from "@/public/LOGO_2025.svg";
 import Link from "next/link";
-import { cookies } from "next/headers";
-import { LOCALE_COOKIE, dictionaries, readLocale } from "@/lib/i18n";
+import { dictionaries } from "@/lib/i18n";
+import { requestLocale } from "@/lib/i18n/server";
 import { currentOrderId } from "@/lib/orderAccess";
 import { getOrderById } from "@/db/queries";
 import { returnOutcome } from "@/lib/returnOutcome";
@@ -20,7 +20,7 @@ import { returnOutcome } from "@/lib/returnOutcome";
 export const dynamic = "force-dynamic";
 
 export default async function SuccessPage() {
-  const locale = readLocale((await cookies()).get(LOCALE_COOKIE)?.value);
+  const locale = await requestLocale();
   const t = dictionaries[locale];
 
   const orderId = await currentOrderId();

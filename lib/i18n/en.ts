@@ -18,6 +18,7 @@ export const en: Dictionary = {
     emailPlaceholder: "Enter your email",
     submit: "Find order",
     consent: "By continuing, you confirm that you accept the",
+    legal: { terms: "Terms and Conditions", privacy: "Privacy Policy", cookies: "the Cookie Policy" },
     errorTitle: "There was an error in your request",
     sessionExpired: "Please look up your order to continue.",
     tooManyAttempts:

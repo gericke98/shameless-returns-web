@@ -15,7 +15,7 @@ import { refundOrderPayment } from "@/lib/server/refundPayment";
 import { alertOps } from "@/lib/server/opsAlert";
 import { postmarkEnv } from "@/lib/server/serviceEnv";
 import { finishCancellation, releaseCancellation } from "@/lib/server/submissionScope";
-import { dictionaries, readLocale } from "@/lib/i18n";
+import { dictionaries, readEmailLocale } from "@/lib/i18n";
 import { describeError } from "@/lib/describeError";
 
 export const cancelReturnInput = z.strictObject({ expectedOrderId: z.string() });
@@ -193,7 +193,7 @@ async function sendCancellationEmail(order: {
   locale?: string | null;
   orderNumber: string;
 }): Promise<void> {
-  const t = dictionaries[readLocale(order.locale)];
+  const t = dictionaries[readEmailLocale(order.locale)];
   try {
     // Inside the try: an environment with no Postmark is logged below like
     // any other failed send, never skipped in silence.

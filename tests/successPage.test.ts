@@ -11,6 +11,7 @@ const currentOrderId = vi.fn();
 const getOrderById = vi.fn();
 
 vi.mock("next/headers", () => ({
+  headers: async () => new Headers(),
   cookies: () => ({
     // Locale pinned to English so the assertions read as prose.
     get: (name: string) =>

@@ -4,9 +4,9 @@
 // only export async functions, so nothing in them can be unit-tested directly.
 //
 // Every email is SINGLE-language. The locale comes from `orders.locale`
-// (written when the return is created) via `readLocale`, so the fallback is
+// (written when the return is created) via `readEmailLocale`, so the fallback is
 // always "es".
-import type { Locale } from "@/lib/i18n";
+import type { EmailLocale } from "@/lib/i18n";
 import type { TrackingKey } from "@/lib/trackingUpdate";
 
 const FROM = "hello@shamelesscollective.com";
@@ -63,7 +63,7 @@ const EXCHANGE_COPY = {
 
 /** The exchange paragraph, or "" for a plain return. */
 function exchangeLine(
-  locale: Locale,
+  locale: EmailLocale,
   exchange: ExchangeInfo | null | undefined,
   style: string
 ): string {
@@ -124,7 +124,7 @@ const CORREOS_COPY = {
 
 export function buildCorreosEmail(
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   exchange?: ExchangeInfo | null
 ): EmailPayload {
   const c = CORREOS_COPY[locale];
@@ -203,7 +203,7 @@ const AMPHORA_COPY = {
 
 export function buildAmphoraEmail(
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   tracking: { number?: string | null; url?: string | null },
   exchange?: ExchangeInfo | null
 ): EmailPayload {
@@ -274,7 +274,7 @@ const SCHEDULED_COPY = {
 
 export function buildCollectionScheduledEmail(
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   tracking: { number?: string | null; url?: string | null },
   exchange?: ExchangeInfo | null
 ): EmailPayload {
@@ -378,7 +378,7 @@ const TRACKING_TAIL = {
 export function buildTrackingUpdateEmail(
   key: TrackingKey,
   name: string,
-  locale: Locale
+  locale: EmailLocale
 ): EmailPayload {
   const c = TRACKING_COPY[locale][key];
   const t = TRACKING_TAIL[locale];
@@ -492,7 +492,7 @@ function selfReturnLink(orderId: string, portalUrl: string): string {
 }
 
 function selfReturnShell(
-  c: (typeof SELF_COPY)[Locale],
+  c: (typeof SELF_COPY)[EmailLocale],
   name: string,
   orderId: string,
   portalUrl: string,
@@ -529,7 +529,7 @@ function selfReturnShell(
 
 export function buildSelfReturnInstructionsEmail(
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   orderId: string,
   portalUrl: string
 ): EmailPayload {
@@ -545,7 +545,7 @@ export function buildSelfReturnInstructionsEmail(
 
 export function buildSelfReturnReminderEmail(
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   orderId: string,
   portalUrl: string
 ): EmailPayload {
@@ -565,7 +565,7 @@ const escapeHtml = (value: string) =>
 /** Ops rejected the customer's number (actions/selfTrackingReview). */
 export function buildSelfTrackingRejectedEmail(
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   orderId: string,
   portalUrl: string,
   number: string

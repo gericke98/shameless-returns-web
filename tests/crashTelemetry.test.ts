@@ -45,6 +45,7 @@ vi.mock("next/cache", async (importOriginal) => ({
   },
 }));
 vi.mock("next/headers", () => ({
+  headers: async () => new Headers(),
   cookies: () => ({ get: () => ({ name: "locale", value: "es" }) }),
 }));
 const stripe = { error: null as Error | null, refusal: null as string | null };

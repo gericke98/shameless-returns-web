@@ -1,11 +1,10 @@
 import type { Metadata } from "next";
-import { cookies } from "next/headers";
 import "./globals.css";
 import { Toaster } from "@/components/ui/toaster";
 import { Providers } from "@/components/providers";
 import { ClientErrorReporter } from "@/components/clientErrorReporter";
 import { siteConfig } from "@/lib/config";
-import { LOCALE_COOKIE, readLocale } from "@/lib/i18n";
+import { requestLocale } from "@/lib/i18n/server";
 import { LocaleProvider } from "@/lib/i18n/context";
 
 export const metadata: Metadata = {
@@ -20,15 +19,19 @@ export default async function RootLayout(
     children: React.ReactNode;
   }
 ) {
-  // The portal is Spanish by default and switchable to English, so `lang` has
-  // to follow the same cookie the pages read rather than being hardcoded.
-  // `readLocale` falls back to "es" for an absent or junk cookie.
+  // `lang` follows the same locale the pages render in (`requestLocale`:
+  // the switcher cookie, else the browser languages, else Spanish).
+  //
+  // `translate="no"`: the portal already serves the customer's language,
+  // and a browser translating it rewrites text nodes React owns, which crashes
+  // React on the next update (facebook/react#11538; 6 crash alerts 24 Nov–
+  // 7 Dec 2026, all from customers outside Spain).
   //
   // The admin pages are English whatever this says — see components/htmlLang.tsx.
-  const locale = readLocale((await cookies()).get(LOCALE_COOKIE)?.value);
+  const locale = await requestLocale();
 
   return (
-    <html lang={locale}>
+    <html lang={locale} translate="no">
       {/* Type comes from the Tailwind `sans` stack (Helvetica, then Arial),
           not a webfont — see tailwind.config.ts. */}
       <body>

@@ -4,8 +4,7 @@ import { redirect } from "next/navigation";
 import { getFeeTable } from "@/db/fees";
 import { normalizeCountry } from "@/lib/countries";
 import { FeesProvider } from "./feesContext";
-import { cookies } from "next/headers";
-import { LOCALE_COOKIE, readLocale } from "@/lib/i18n";
+import { requestLocale } from "@/lib/i18n/server";
 import { LocaleProvider } from "@/lib/i18n/context";
 import { hasOrderAccess } from "@/lib/orderAccess";
 import { readCarrierMovement } from "@/lib/server/shipping";
@@ -76,7 +75,7 @@ export default async function OrderPage(props: OrderPageProps) {
 
   const feeTable = await getFeeTable();
 
-  const locale = readLocale((await cookies()).get(LOCALE_COOKIE)?.value);
+  const locale = await requestLocale();
 
   // Computed here for what to SHOW. `cancelReturnFunction` computes it again
   // from its own fresh reads — what this page rendered is a hint, never the

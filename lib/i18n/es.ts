@@ -16,6 +16,7 @@ export const es = {
     emailPlaceholder: "Introduce tu email",
     submit: "Buscar pedido",
     consent: "Al continuar, confirmas que aceptas los",
+    legal: { terms: "Términos y Condiciones", privacy: "Política de privacidad", cookies: "la Política de cookies" },
     errorTitle: "Ha habido un error en tu solicitud",
     sessionExpired: "Vuelve a buscar tu pedido para continuar.",
     tooManyAttempts:

@@ -16,6 +16,7 @@ import { en } from "@/lib/i18n/en";
 import type { Product } from "@/types";
 import { wizardWrapper } from "./support/wizard";
 import type { ConfirmedAmount } from "@/lib/confirmedAmounts";
+import type { VariantFacts } from "@/lib/variantFacts";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: () => {}, refresh: () => {} }) }));
 vi.mock("@/lib/i18n/context", () => ({
@@ -165,7 +166,7 @@ describe("ProductLineClient — a confirmed line's amounts come from the record,
   /** Both card instances: the list card, and the dialog's card once it is opened. */
   const both = (
     line: Record<string, unknown>,
-    opts: { amounts?: Record<number, ConfirmedAmount>; allProducts?: Product[]; product?: Product | null } = {}
+    opts: { amounts?: Record<number, ConfirmedAmount>; allProducts?: Product[]; product?: Product | null; facts?: VariantFacts } = {}
   ) => {
     const allProducts = opts.allProducts ?? ALL_PRODUCTS;
     const view = render(
@@ -174,7 +175,7 @@ describe("ProductLineClient — a confirmed line's amounts come from the record,
         product={opts.product === undefined ? ORIGINAL : opts.product}
         allProducts={allProducts}
       />,
-      { wrapper: wizardWrapper({ items: [line as never], allProducts, confirmedAmounts: opts.amounts ?? {} }) }
+      { wrapper: wizardWrapper({ items: [line as never], allProducts, confirmedAmounts: opts.amounts ?? {}, facts: opts.facts }) }
     );
     const listCard = view.container.textContent ?? "";
     fireEvent.click(view.container.querySelector("button")!);
@@ -242,5 +243,39 @@ describe("ProductLineClient — a confirmed line's amounts come from the record,
       amounts: { 1: { kind: "agreed", returnedCents: 4275, replacementCents: 4999 } },
     });
     expect(listCard).toContain("Garnet Crewneck");
+  });
+
+  it("a replacement Shopify has but gives no title: its agreed amount still shows on both cards", () => {
+    const titleless = new Map([
+      [vgid("54623384437062"), {
+        kind: "found" as const, variantGid: vgid("54623384437062"), productGid: "gid://shopify/Product/14958568177990",
+        status: "ACTIVE", priceCents: 6900, grams: 400, productTitle: null,
+      }],
+    ]);
+    const { listCard, dialogCard } = both(confirmed({}), {
+      amounts: { 1: { kind: "agreed", returnedCents: 4275, replacementCents: 4999 } },
+      allProducts: [ORIGINAL],
+      facts: titleless,
+    });
+    for (const text of [listCard, dialogCard]) expect(text).toContain("€49.99");
+  });
+
+  it("a confirmed same-product exchange shows its agreed replacement amount, under the line's one title", () => {
+    const sameSize = new Map([
+      [vgid("55598268973399"), {
+        kind: "found" as const, variantGid: vgid("55598268973399"), productGid: "gid://shopify/Product/15296978026822",
+        status: "ACTIVE", priceCents: 5500, grams: 400, productTitle: "Product 15296978026822",
+      }],
+    ]);
+    const line = confirmed({ new_variant_id: vgid("55598268973399"), new_variant_title: "M" });
+    const { listCard, dialogCard } = both(line, {
+      amounts: { 1: { kind: "agreed", returnedCents: 4275, replacementCents: 4275 } },
+      facts: sameSize,
+    });
+    for (const text of [listCard, dialogCard]) {
+      expect(text).toContain("M - €42.75");
+      // One product, one title: no second product card for the same garment.
+      expect(text.split("Product 15296978026822").length - 1).toBeLessThanOrEqual(1);
+    }
   });
 });

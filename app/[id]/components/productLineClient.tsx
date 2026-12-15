@@ -99,9 +99,15 @@ const ReasonNote = ({ reason }: { reason: string }) => {
   );
 };
 
-/** The replacement a card shows beside its line; null when there is none to show. */
+/**
+ * The replacement a card shows beside its line; null when there is none to
+ * show. `cents` comes from `LineAmountView` alone; the catalogue only decides
+ * how the replacement is DESCRIBED (title, image, same product or not).
+ */
 type ReplacementView = {
-  /** The replacement product's title; null when it is no longer in Shopify. */
+  /** Same product as the line: described by its size only, under the line's one title. */
+  readonly sameProduct: boolean;
+  /** The replacement product's title; null when Shopify gives none or no longer has it. */
   readonly title: string | null;
   readonly imageSrc: string | null;
   readonly cents: number | null;
@@ -159,7 +165,13 @@ const ProductInfo = ({
         {t.productLine.alreadyModified}
       </span>
     )}
-    {replacement && (
+    {replacement?.sameProduct && replacement.cents != null && (
+      <span className="text-xs text-gray-500">
+        {newVariant}
+        {` - ${formatEuros(replacement.cents / 100, locale)}`}
+      </span>
+    )}
+    {replacement && !replacement.sameProduct && (
       <div className="mt-2 w-full flex items-center gap-2 p-2 bg-gray-50 rounded-md">
         <div className="relative w-8 h-8">
           <Image
@@ -204,15 +216,18 @@ function useLineView(orderProduct: ProductLineProps["orderProduct"], allProducts
     wizard.confirmedAmount(orderProduct.id)
   );
   const isNewProduct = display.productGid !== null && display.productGid !== productGid(orderProduct.productId);
-  let replacement: ReplacementView | null = null;
-  if (orderProduct.action === "CAMBIO") {
-    if (isNewProduct && display.title) {
-      replacement = { title: display.title, imageSrc: display.product?.image?.src ?? null, cents: amount.replacementCents };
-    } else if (display.productGid === null && amount.replacementCents != null) {
-      // The replacement is gone from Shopify, but its amount is on record.
-      replacement = { title: null, imageSrc: null, cents: amount.replacementCents };
-    }
-  }
+  // The money is the amount view's, with no catalogue condition; the
+  // catalogue only describes the replacement.
+  const sameProduct = display.productGid !== null && !isNewProduct;
+  const replacement: ReplacementView | null =
+    orderProduct.action === "CAMBIO" && (isNewProduct || amount.replacementCents != null)
+      ? {
+          sameProduct,
+          title: isNewProduct ? display.title : null,
+          imageSrc: isNewProduct ? display.product?.image?.src ?? null : null,
+          cents: amount.replacementCents,
+        }
+      : null;
   return {
     isNewProduct,
     returnedCents: amount.returnedCents,

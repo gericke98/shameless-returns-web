@@ -1,6 +1,5 @@
 "use client";
 
-import { useMemo } from "react";
 import { productsOrder } from "@/db/schema";
 import { SummaryLine } from "./summaryLine";
 import { SummaryShipping } from "./summaryShipping";
@@ -12,16 +11,11 @@ import {
 } from "@/components/ui/accordion";
 import { Product } from "@/types";
 import { useFeeLegs } from "../../feesContext";
+import { usePortalWizard } from "../../wizardContext";
 import { centsToEuros } from "@/lib/fees";
-import { valueBasket } from "@/lib/basket";
 import { shownTotalEuros, type Tender } from "@/lib/agreement";
 import { selectionTerms } from "@/lib/selectionTerms";
-import {
-  indexCatalogue,
-  orderRatio,
-  replacementPrice,
-  type PricedLine,
-} from "@/lib/replacementPricing";
+import { replacementDisplay, unpriceableNote } from "@/lib/valuationDisplay";
 import { useLocale, useT } from "@/lib/i18n/context";
 import { formatEuros } from "@/lib/i18n";
 import type { ReturnMethod } from "@/lib/returnMethods";
@@ -60,49 +54,34 @@ export const SummaryComponent = ({
 }: Props) => {
   const t = useT();
   const locale = useLocale();
-  const { basket, itemsToDevolver, itemsToCambio, itemsToDev, priceFor } =
-    useMemo(() => {
-      // The money comes from the one shared valuation (lib/basket.ts) — the
-      // same one payments.ts charges from — so the figures below cannot
-      // drift from the amount Stripe bills.
-      const basket = valueBasket(items, allProducts);
+  // The money comes from the wizard's one valuation (lib/basket.ts) — the
+  // same function the server charges from — so no figure here is derived
+  // separately. The accordion bodies render rows, so those filters stay local;
+  // they are the predicates the valuation itself applies.
+  const wizard = usePortalWizard();
+  const valuation = wizard.valuation;
+  const itemsToDevolver = items.filter((item) => Boolean(item.action) && !item.confirmed);
+  const itemsToCambio = items.filter((item) => item.action === "CAMBIO" && !item.confirmed);
 
-      // valueBasket returns totals, not the underlying rows. The accordion
-      // bodies render the rows, so those filters stay local. They are the
-      // same predicates valueBasket applies internally.
-      const itemsToDevolver = items.filter(
-        (item) => Boolean(item.action) && !item.confirmed
-      );
-
-      const itemsToCambio = items.filter(
-        (item) => item.action === "CAMBIO" && !item.confirmed
-      );
-
-      const itemsToDev = items.filter(
-        (item) => item.action === "DEVOLUCIÓN" && !item.confirmed
-      );
-
-      // Per-line replacement price, priced the same way valueBasket prices
-      // it internally: this line's own discount depth first, falling back
-      // to the order's median. Rows previously rendered the new product's
-      // first-variant list price instead — wrong variant, wrong basis.
-      const index = indexCatalogue(allProducts);
-      const fallbackRatio = orderRatio(items as unknown as PricedLine[], index);
-      const priceFor = (item: (typeof items)[number]) =>
-        replacementPrice(item as unknown as PricedLine, index, fallbackRatio)
-          .price;
-
-      return { basket, itemsToDevolver, itemsToCambio, itemsToDev, priceFor };
-    }, [items, allProducts]);
-
-  const totalPriceDevolver = basket.returnPrice;
-  const totalPriceCambio = basket.exchangePrice;
+  /** A row's amount from its own valuation, or the reason it has none. */
+  const rowOf = (item: (typeof items)[number], replacement: boolean) => {
+    const r = wizard.lineValuation(item.id);
+    if (!r) return { amountCents: null, note: null };
+    if (!r.ok) return { amountCents: null, note: unpriceableNote(t, r.failure.reason) };
+    return { amountCents: replacement ? r.line.replacementCents : r.line.returnedCents, note: null };
+  };
 
   const legs = useFeeLegs();
   // The terms the server agrees the submit from (lib/selectionTerms), so the
-  // box, the paragraph under it and the charge cannot disagree.
-  const terms = selectionTerms(basket, legs, method ?? "CORREOS", payout);
-  const { returnLegCents, outboundLegCents, feeCents } = terms.fee;
+  // box, the paragraph under it and the charge cannot disagree. None while a
+  // selected line cannot be valued: no total is shown then.
+  const terms =
+    valuation.kind === "complete" ? selectionTerms(valuation, legs, method ?? "CORREOS", payout) : null;
+  const totalPriceDevolver = valuation.kind === "complete" ? valuation.returnPrice : 0;
+  const totalPriceCambio = valuation.kind === "complete" ? valuation.exchangePrice : 0;
+  const returnLegCents = terms?.fee.returnLegCents ?? 0;
+  const outboundLegCents = terms?.fee.outboundLegCents ?? 0;
+  const feeCents = terms?.fee.feeCents ?? 0;
   // A self-booked return pays the outbound leg only, never the return leg.
   // The customer is paying their own courier for that journey.
   const selfBooked = method === "SELF";
@@ -131,22 +110,12 @@ export const SummaryComponent = ({
 
   // Until a required payout is chosen there is no agreement: show the cash
   // value, never a tender's.
-  const agreement = terms.agreement;
-  const finalTotal = agreement ? shownTotalEuros(agreement) : terms.netCents / 100;
+  const agreement = terms?.agreement ?? null;
+  const finalTotal = agreement ? shownTotalEuros(agreement) : (terms?.netCents ?? 0) / 100;
   const isCredit = agreement?.tender === "credit" && agreement.netCents > 0;
   // The bonus is what credit adds on top of the cash value — only ever on
   // money coming back, never on a charge.
   const creditBonus = isCredit ? (agreement.owedCents - agreement.netCents) / 100 : 0;
-
-  // Helper function to find a product by variant ID
-  const findProductByVariantId = (variantId: string | null) => {
-    if (!variantId) return null;
-    return (
-      allProducts.find((p) =>
-        p.variants.edges.some((v) => v.node.id === variantId)
-      ) || null
-    );
-  };
 
   return (
     // Reduced top margin & padding on mobile, larger on desktop
@@ -169,7 +138,7 @@ export const SummaryComponent = ({
 
               {/* Right side (total, right-aligned) */}
               <span className="font-semibold text-sm text-right mt-1 sm:mt-0 w-full">
-                {formatEuros(totalPriceDevolver, locale)}
+                {terms ? formatEuros(totalPriceDevolver, locale) : "—"}
               </span>
             </div>
           </AccordionTrigger>
@@ -179,7 +148,8 @@ export const SummaryComponent = ({
                 key={item.id}
                 item={item}
                 newAction={false}
-                newProduct={null}
+                title={item.title}
+                {...rowOf(item, false)}
               />
             ))}
           </AccordionContent>
@@ -201,13 +171,12 @@ export const SummaryComponent = ({
 
               {/* Right side (total, right-aligned) */}
               <span className="font-semibold text-sm text-right mt-1 sm:mt-0 w-full">
-                {(totalPriceCambio > 0 || showsShipping) && "-"}
-                {formatEuros(
-                  showsShipping
-                    ? totalPriceCambio + shippingCost
-                    : totalPriceCambio,
-                  locale
-                )}
+                {terms
+                  ? `${totalPriceCambio > 0 || showsShipping ? "-" : ""}${formatEuros(
+                      showsShipping ? totalPriceCambio + shippingCost : totalPriceCambio,
+                      locale
+                    )}`
+                  : "—"}
               </span>
             </div>
           </AccordionTrigger>
@@ -217,8 +186,8 @@ export const SummaryComponent = ({
                 key={item.id}
                 item={item}
                 newAction={true}
-                newProduct={findProductByVariantId(item.new_variant_id)}
-                newPrice={priceFor(item)}
+                title={replacementDisplay(allProducts, wizard.facts, item.new_variant_id).title ?? ""}
+                {...rowOf(item, true)}
               />
             ))}
             {showsShipping && (
@@ -244,14 +213,18 @@ export const SummaryComponent = ({
       {/* Total row */}
       {/* White rather than grey. It needs the border to still read as a box:
           the card behind it is the off-white paper texture, not pure white. */}
-      <div className="bg-white border border-gray-200 flex flex-row justify-between items-center px-1 py-2 my-3 sm:px-2 sm:py-3 sm:my-4 rounded-sm">
-        <span className="font-semibold">
-          {finalTotal > 0 ? t.summary.totalRefund : t.summary.totalToPay}
-        </span>
-        <span className="font-semibold">
-          {formatEuros(Math.abs(finalTotal), locale)}
-        </span>
-      </div>
+      {/* No total while any selected line cannot be valued: an incomplete
+          basket has no aggregate money (lib/basket.ts). */}
+      {terms && (
+        <div className="bg-white border border-gray-200 flex flex-row justify-between items-center px-1 py-2 my-3 sm:px-2 sm:py-3 sm:my-4 rounded-sm">
+          <span className="font-semibold">
+            {finalTotal > 0 ? t.summary.totalRefund : t.summary.totalToPay}
+          </span>
+          <span className="font-semibold">
+            {formatEuros(Math.abs(finalTotal), locale)}
+          </span>
+        </div>
+      )}
 
       {!final && (
         <span className="text-xs font-light">{t.summary.provisional}</span>

@@ -10,6 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import { en } from "@/lib/i18n/en";
+import { wizardWrapper } from "./support/wizard";
 import { fakeShopifyFetch } from "./support/shopifyFake";
 
 vi.mock("react", async (importOriginal) => {
@@ -90,8 +91,8 @@ describe("a fresh same-product exchange", () => {
         setChanged={() => {}}
         onSuccess={() => {}}
         allProducts={[]}
-        fallbackRatio={null}
-      />
+      />,
+      { wrapper: wizardWrapper() }
     );
 
     const option = (size: string) => screen.getByRole("option", { name: size }) as HTMLOptionElement;

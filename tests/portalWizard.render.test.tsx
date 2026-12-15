@@ -42,8 +42,11 @@ import { ClientOrder } from "@/app/[id]/clientOrder";
 import { FeesProvider } from "@/app/[id]/feesContext";
 import { DEFAULT_FEE_KEY, type FeeTable } from "@/lib/fees";
 import type { OrderItem } from "@/types";
+import { fact, factsOf } from "./support/facts";
 
 const ORDER_ID = "13577291399494";
+// What the page reads directly for the original: product 1, variant 1, 400 g.
+const FACTS = factsOf(fact(1, 1, { price: "60.00", grams: 400 }));
 
 function item(price: string): OrderItem {
   return {
@@ -108,6 +111,8 @@ function portal(items: any[]) {
         order={ORDER}
         id={ORDER_ID}
         allProducts={[]}
+        facts={FACTS}
+        confirmedAmounts={{}}
         statusPanel={null}
       />
     </FeesProvider>
@@ -217,7 +222,17 @@ describe("the portal wizard", () => {
     expect(heading(en.last.title)).not.toBeNull();
     expect(heading(en.last.refundTitle)).not.toBeNull();
     await user.click(submitButton()!);
-    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: "refund", method: "CORREOS" });
+    expect(returnFunction).toHaveBeenCalledWith({
+      expectedOrderId: ORDER_ID,
+      payout: "refund",
+      method: "CORREOS",
+      // What the customer was shown: the server refuses anything else (R5).
+      shownTerms: {
+        selfBooked: false, tender: "refund", returnLegCents: 500, outboundLegCents: 0, feeCents: 500,
+        payoutCents: 4500, netCents: 4500,
+        lines: [{ productsorderId: 1, action: "DEVOLUCIÓN", quantity: 1, replacementVariantGid: null, returnedCents: 5000, replacementCents: 0 }],
+      },
+    });
   });
 
   // The second route: €4 back before a €5 fee. With our courier nothing comes
@@ -249,7 +264,16 @@ describe("the portal wizard", () => {
     expect(heading(en.last.refundTitle)).toBeNull();
     expect(heading(en.last.creditTitle)).toBeNull();
     await user.click(submitButton()!);
-    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: null, method: "CORREOS" });
+    expect(returnFunction).toHaveBeenCalledWith({
+      expectedOrderId: ORDER_ID,
+      payout: null,
+      method: "CORREOS",
+      shownTerms: {
+        selfBooked: false, tender: "refund", returnLegCents: 500, outboundLegCents: 0, feeCents: 500,
+        payoutCents: 0, netCents: -100,
+        lines: [{ productsorderId: 1, action: "DEVOLUCIÓN", quantity: 1, replacementVariantGid: null, returnedCents: 400, replacementCents: 0 }],
+      },
+    });
   });
 
   it("self-booking is threaded to submit, and the total drops the return leg", async () => {
@@ -266,7 +290,12 @@ describe("the portal wizard", () => {
     expect(screen.queryByText("€45.00")).toBeNull();
     expect(screen.queryByText("-€5.00")).toBeNull();
     await user.click(submitButton()!);
-    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: "refund", method: "SELF" });
+    expect(returnFunction).toHaveBeenCalledWith({
+      expectedOrderId: ORDER_ID,
+      payout: "refund",
+      method: "SELF",
+      shownTerms: expect.objectContaining({ selfBooked: true, feeCents: 0, payoutCents: 5000, netCents: 5000 }),
+    });
   });
 
   it("a server refusal for a missing payout returns to the payout step, not the crash screen", async () => {
@@ -283,6 +312,36 @@ describe("the portal wizard", () => {
 
     await waitFor(() => expect(heading(en.third.title)).not.toBeNull());
     expect(submitButton()).toBeNull();
+  });
+
+  it("terms-changed: the server's terms differ, so the customer is told and confirms again", async () => {
+    const user = userEvent.setup();
+    returnFunction.mockResolvedValue({ ok: false, reason: "terms-changed", detail: { terms: {} } });
+    renderPortal();
+    await toAddress(user);
+    await user.click(continueButton());
+    await waitFor(() => expect(heading(en.third.title)).not.toBeNull());
+    await user.click(screen.getByText(en.third.originalPayment));
+    await user.click(continueButton());
+
+    await user.click(submitButton()!);
+
+    // Back to choosing a payout for the terms now on screen, with the reason said.
+    await waitFor(() => expect(heading(en.third.title)).not.toBeNull());
+    expect(screen.getByText(en.action.termsChanged)).not.toBeNull();
+    expect(submitButton()).toBeNull();
+    expect(returnFunction).toHaveBeenCalledOnce();
+  });
+
+  it("a line that cannot be valued holds the customer on the items step: no total, no continue", async () => {
+    render(
+      <FeesProvider table={TABLE} order={ORDER}>
+        <ClientOrder name="Ana" items={[item("50.00")]} order={ORDER} id={ORDER_ID} allProducts={[]}
+          facts={{}} confirmedAmounts={{}} statusPanel={null} />
+      </FeesProvider>
+    );
+    expect(screen.getAllByText(en.valuation.lineUnpriceable).length).toBeGreaterThan(0);
+    expect((continueButton() as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("back from the summary returns to the payout step when one exists, else to the address", async () => {

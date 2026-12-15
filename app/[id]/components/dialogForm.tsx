@@ -3,7 +3,7 @@ import Image from "next/image";
 import { FormInput } from "../../../components/formInput";
 import { FormSelect } from "../../../components/formSelect";
 import { FormSelectSize } from "../../../components/formSelectSize";
-import { useState, useRef, useEffect, useMemo } from "react";
+import { useState, useRef, useEffect } from "react";
 import { DialogFooter } from "@/components/ui/dialog";
 import { Product } from "@/types";
 import { productsOrder } from "@/db/schema";
@@ -18,13 +18,11 @@ import {
 } from "@/lib/exchangeSelection";
 import type { ReasonKey } from "@/placeholder";
 import { ACTIONS, REASON_KEYS } from "@/placeholder";
-import { useT } from "@/lib/i18n/context";
+import { useLocale, useT } from "@/lib/i18n/context";
+import { formatEuros } from "@/lib/i18n";
 import { toReasonKey } from "@/lib/reasons";
-import {
-  indexCatalogue,
-  replacementPriceForVariant,
-  type PricedLine,
-} from "@/lib/replacementPricing";
+import { sizePriceView } from "@/lib/valuationDisplay";
+import { usePortalWizard } from "../wizardContext";
 
 type Props = {
   /** The original garment as the page loaded it; null when it was not. Its
@@ -36,10 +34,6 @@ type Props = {
   onSuccess: () => void;
   onItemChange?: (updatedItem: typeof productsOrder.$inferSelect) => void;
   allProducts: Product[];
-  /** Same order-wide ratio ProductLineClient receives — see
-   *  ProductLineProps.fallbackRatio in types/index.ts for why it must be the
-   *  identical value the summary/Stripe total is priced from. */
-  fallbackRatio: number | null;
 };
 
 export const FormProduct = ({
@@ -50,9 +44,10 @@ export const FormProduct = ({
   onSuccess,
   onItemChange,
   allProducts,
-  fallbackRatio,
 }: Props) => {
   const t = useT();
+  const locale = useLocale();
+  const wizard = usePortalWizard();
   const [action, setAction] = useState<string | null>(
     orderProduct.action === "CAMBIO" ? ACTIONS.CHANGE : ACTIONS.RETURN
   );
@@ -223,35 +218,10 @@ export const FormProduct = ({
 
   const showNewProduct = action === ACTIONS.CHANGE && motivo !== "";
 
-  // Hoisted so the index is not rebuilt on every render of the dropdown's
-  // option list below.
-  const catalogueIndex = useMemo(
-    () => indexCatalogue(allProducts),
-    [allProducts]
-  );
-
-  // The "Selected Product Preview" price, for whichever variant is actually
-  // chosen (variantId) rather than the new product's first variant — this
-  // used to show list price for a garment the customer would be charged the
-  // sale-adjusted price for.
-  //
-  // Display-only: the price itself comes straight from
-  // replacementPriceForVariant, which tests/replacementPricing.test.ts
-  // exhaustively unit-tests (paid/ratio/median/none bases). Deliberately not
-  // covered by a render test here — FormProduct's stateful, stock-aware size
-  // selection makes a faithful harness for this specific call site
-  // disproportionate to the risk (R15).
-  const previewPrice = useMemo(() => {
-    if (!new_product_change) return null;
-    const selectedVariantId =
-      variantId || new_product_change.variants.edges[0]?.node.id || null;
-    return replacementPriceForVariant(
-      orderProduct as unknown as PricedLine,
-      selectedVariantId,
-      catalogueIndex,
-      fallbackRatio
-    ).price;
-  }, [orderProduct, variantId, new_product_change, catalogueIndex, fallbackRatio]);
+  // The preview's price is the chosen SIZE's own, valued from the facts
+  // exactly as the submit will value it (V3, R3). No size chosen, no price:
+  // a product has no single price across its sizes.
+  const preview = sizePriceView(t, orderProduct, variantId, wizard.facts);
 
   return (
     <div className="relative">
@@ -385,41 +355,17 @@ export const FormProduct = ({
                         // predicate the server checks the choice against).
                         const hasStock = p.variants.edges.some((v) => offered(p, v.node));
 
-                        // Get the first variant with stock or the first variant if none have stock
-                        const firstVariant = p.variants.edges[0]?.node;
-                        // Priced against this line's own pairing (its paid
-                        // price / discount depth), not the catalogue's raw
-                        // list price — a raw price here showed €55 for a
-                        // garment the customer would actually pay €42.75 for.
-                        //
-                        // Display-only: the price itself comes straight from
-                        // replacementPriceForVariant, which
-                        // tests/replacementPricing.test.ts exhaustively
-                        // unit-tests. Deliberately not covered by a render
-                        // test here — FormProduct's stateful, stock-aware
-                        // size selection makes a faithful harness for this
-                        // dropdown disproportionate to the risk (R15).
-                        const price = firstVariant
-                          ? String(
-                              replacementPriceForVariant(
-                                orderProduct as unknown as PricedLine,
-                                firstVariant.id,
-                                catalogueIndex,
-                                fallbackRatio
-                              ).price
-                            )
-                          : "";
-
+                        // No price here: a product's sizes are priced each
+                        // from its own variant, once a size is chosen (R3).
                         return {
                           product: p,
                           totalStock,
                           hasStock,
-                          price,
                         };
                       })
                       // Sort by total stock (highest first)
                       .sort((a, b) => b.totalStock - a.totalStock)
-                      .map(({ product: p, hasStock, price }) => (
+                      .map(({ product: p, hasStock }) => (
                         <div
                           key={p.id}
                           className={`relative py-2 pl-3 pr-9 flex items-center ${
@@ -449,9 +395,6 @@ export const FormProduct = ({
                             </div>
                             <div className="flex flex-col">
                               <span className="block truncate">{p.title}</span>
-                              <span className="text-xs text-gray-500">
-                                {price} €
-                              </span>
                             </div>
                           </div>
 
@@ -493,9 +436,16 @@ export const FormProduct = ({
                     <p className="text-sm font-medium">
                       {new_product_change.title}
                     </p>
-                    <p className="text-xs text-gray-500">
-                      {previewPrice ?? ""} €
-                    </p>
+                    {preview.replacementCents != null && (
+                      <p className="text-xs text-gray-500">
+                        {formatEuros(preview.replacementCents / 100, locale)}
+                      </p>
+                    )}
+                    {preview.note && (
+                      <p role="note" className="text-xs text-red-700">
+                        {preview.note}
+                      </p>
+                    )}
                   </div>
                 </div>
               )}

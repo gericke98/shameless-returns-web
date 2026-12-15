@@ -8,16 +8,21 @@
 // This proves the screen's rendered total now equals valueBasket's netAmount,
 // not the value the old inline copy would have produced.
 
-import { describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, render, screen } from "@testing-library/react";
 import { ThirdWindow } from "@/app/[id]/windows/thirdWindow";
 import { FeesProvider } from "@/app/[id]/feesContext";
 import { PortalWizardProvider } from "@/app/[id]/wizardContext";
 import type { FeeTable } from "@/lib/fees";
 import type { OrderAddressFields } from "@/lib/deliveryAddress";
 import { valueBasket } from "@/lib/basket";
+import { offerFacts } from "@/lib/variantFacts";
 import { en } from "@/lib/i18n/en";
 import type { OrderItem, Product } from "@/types";
+
+// RTL auto-cleanup needs vitest globals, which are off: unmount by hand, or the
+// window leaks into the next file in a single-fork run.
+afterEach(cleanup);
 
 const vgid = (n: string) => `gid://shopify/ProductVariant/${n}`;
 
@@ -128,7 +133,9 @@ const ORDER = {
 
 describe("ThirdWindow total agrees with valueBasket", () => {
   it("renders the shared valuation's netAmount, not the old inline copy's total", () => {
-    const expected = valueBasket(ITEMS, CATALOGUE).netAmount;
+    const valuation = valueBasket(ITEMS, offerFacts(CATALOGUE));
+    if (valuation.kind !== "complete") throw new Error("fixture must be priceable");
+    const expected = valuation.netAmount;
     // Sanity check on the fixture itself: this order nets close to zero
     // because both lines were paid at their own sale depth. The bug this
     // task closes would have rendered -34.22 instead (124.00 - 89.78 also
@@ -137,7 +144,7 @@ describe("ThirdWindow total agrees with valueBasket", () => {
 
     render(
       <FeesProvider table={EMPTY_TABLE} order={ORDER}>
-        <PortalWizardProvider items={ITEMS} allProducts={CATALOGUE}>
+        <PortalWizardProvider items={ITEMS} allProducts={CATALOGUE} facts={{}} confirmedAmounts={{}}>
           <ThirdWindow />
         </PortalWizardProvider>
       </FeesProvider>

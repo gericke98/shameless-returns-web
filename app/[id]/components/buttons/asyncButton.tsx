@@ -5,14 +5,17 @@ import { sharedRefusalKey, useCallAction } from "@/lib/callAction";
 import { cn } from "@/lib/utils";
 import { useT } from "@/lib/i18n/context";
 import type { ReturnMethod } from "@/lib/returnMethods";
+import type { ShownTerms } from "@/lib/shownTerms";
 
 export const AsyncButton = ({
   text,
   id,
   isCredit,
   method,
+  shownTerms,
   disabled,
   onPayoutRefused,
+  onTermsChanged,
 }: {
   text: string;
   id: string;
@@ -26,6 +29,11 @@ export const AsyncButton = ({
    */
   method: ReturnMethod;
   /**
+   * The terms on screen, sent so the server can refuse when its own differ
+   * (rev 3 R5). They can only block: the server charges its own valuation.
+   */
+  shownTerms: ShownTerms | null;
+  /**
    * The wizard's canSubmit is false: the terms are not agreed yet (a required
    * payout is missing). The server refuses the same case; this keeps the
    * customer from reaching it.
@@ -33,6 +41,8 @@ export const AsyncButton = ({
   disabled: boolean;
   /** The server refused for a missing payout: send the customer to choose one. */
   onPayoutRefused: () => void;
+  /** The server's terms differ from the ones on screen: void the old choice. */
+  onTermsChanged: () => void;
 }) => {
   const t = useT();
   const [isPending, startTransition] = useTransition();
@@ -58,13 +68,14 @@ export const AsyncButton = ({
       disabled={isPending || disabled}
       aria-busy={isPending}
       onClick={() => {
-        if (isPending || disabled) return;
+        if (isPending || disabled || shownTerms === null) return;
         setMessage(null);
         startTransition(async () => {
           const outcome = await callAction(submitReturn, {
             expectedOrderId: id,
             payout: isCredit === null ? null : isCredit ? "credit" : "refund",
             method,
+            shownTerms,
           });
           // No answer: whether the submit happened is unknown, so the crash
           // screen (unchanged until F4 resolves unknown outcomes).
@@ -78,6 +89,14 @@ export const AsyncButton = ({
             return;
           }
           if (result.reason === "payout-required") return onPayoutRefused();
+          if (result.reason === "terms-changed") {
+            // The page is revalidated with the server's selection; the wizard
+            // voids the old choice and says why (ClientOrder), and the customer
+            // confirms the new terms with this same button.
+            return onTermsChanged();
+          }
+          if (result.reason === "unpriceable") return setMessage(t.action.unpriceable);
+          if (result.reason === "facts-unreadable") return setMessage(t.action.factsUnreadable);
           if (result.reason === "no-session") return;
           if (result.reason === "nothing-selected") return setMessage(t.action.nothingSelected);
           if (result.reason === "submission-in-progress") return setMessage(t.action.submissionInProgress);

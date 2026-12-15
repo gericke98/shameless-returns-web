@@ -156,12 +156,15 @@ const ThirdWindowBase = () => {
   // submit from (lib/selectionTerms) — including the return method, which the
   // old inline valuation here ignored. Credit is the server's own rounding
   // (creditTotal: 115%, half up, in cents), not `total * 1.15` in floats.
-  const netCents = wizard.terms.netCents;
-  const refundTotal = netCents / 100;
-  const creditTotalEuros = creditTotal(netCents) / 100;
+  const netCents = wizard.terms?.netCents ?? null;
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
+  // Unreachable without terms (currentStep keeps an unpriceable basket on the
+  // items step): never render a payout that is not one.
+  if (netCents === null) return null;
+  const refundTotal = netCents / 100;
+  const creditTotalEuros = creditTotal(netCents) / 100;
 
   return (
     // Use a container with max-w to keep things narrow on large screens,

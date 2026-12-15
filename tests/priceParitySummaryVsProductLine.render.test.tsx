@@ -1,24 +1,16 @@
 // @vitest-environment jsdom
 
-// F2 (final whole-branch review): summary.tsx/valueBasket and
-// productLineClient.tsx/dialogForm.tsx both call replacementPricing's
-// replacementPrice/replacementPriceForVariant, but only summary.tsx (and
-// valueBasket) passed the order's real fallback ratio —
-// `orderRatio(items, index)`. productLineClient.tsx and dialogForm.tsx
-// hardcoded `null`, so whenever a line's own original variant has left the
-// catalogue (degraded to the "median" basis) the "chosen replacement" card
-// and the edit dialog's preview/dropdown prices disagreed with the summary
-// and the Stripe total for the exact same line — by the full gap between the
-// order's median discount and the replacement's raw list price.
+// Rendered parity (rev 3 R10): every surface that shows a line's replacement
+// price — the picker's preview for the chosen size, the saved card, the
+// summary — reads the ONE valuation the server charges from (lib/basket.ts,
+// over the page's facts), so they show the same number for the same line.
 //
-// This proves the two surfaces agree once ProductLineClient receives the
-// SAME `orderRatio(items, index)` value summary.tsx computes, using a
-// fixture engineered to hit the "median" basis: line A's own original
-// variant is not in the catalogue at all (so its own ratio is null), and
-// line B's is, giving the order a single resolvable ratio (0.70) for the
-// median to equal. Line A's replacement lists at 100.00, so the two bases
-// disagree by a full EUR 30 (100.00 raw vs 70.00 median-priced) — not a
-// rounding-sized gap that could pass by coincidence.
+// Rewritten from the borrowed-ratio parity test. That test proved the card
+// and the summary agreed on a MEDIAN price borrowed from line B for line A,
+// whose original had left the catalogue: two surfaces agreeing on a guess.
+// Line A's original now comes from its own direct read (a DRAFT product the
+// offer list cannot see), and its depth is its own. When that fact is
+// absent, every surface says the line cannot be priced; none shows a number.
 
 import { describe, expect, it, vi, afterEach } from "vitest";
 import { render, cleanup, screen, within } from "@testing-library/react";
@@ -28,7 +20,11 @@ import { ProductLineClient } from "@/app/[id]/components/productLineClient";
 import { FeesProvider } from "@/app/[id]/feesContext";
 import type { FeeTable } from "@/lib/fees";
 import type { OrderAddressFields } from "@/lib/deliveryAddress";
-import { orderRatio, indexCatalogue, type PricedLine } from "@/lib/replacementPricing";
+import { FormProduct } from "@/app/[id]/components/dialogForm";
+import { fireEvent } from "@testing-library/react";
+import { wizardWrapper } from "./support/wizard";
+import { fact, factsOf } from "./support/facts";
+import type { VariantFacts } from "@/lib/variantFacts";
 import { en } from "@/lib/i18n/en";
 import type { Product } from "@/types";
 
@@ -76,13 +72,14 @@ function product(id: string, variants: { id: string; price: string }[]): Product
   };
 }
 
-// Line A's ORIGINAL product ("999999999999999") is deliberately absent from
-// this catalogue — genuinely gone (or DRAFT; see lib/basket.ts's corrected
-// docstring). Its replacement product IS present and lists at 100.00.
+// Line A's ORIGINAL product ("999999999999999") is DRAFT: the ACTIVE offer
+// list does not hold it, the page's direct read does. Paid 40.00 against its
+// own 80.00 is a 0.5 depth. Its replacement lists at 100.00 (M) and 120.00 (L).
 const REPLACEMENT = product("15296978026822", [
   { id: "55598268940614", price: "100.00" },
+  { id: "55598268940615", price: "120.00" },
 ]);
-// Line B's original variant, present, prices its ratio at 35.00 / 50.00 = 0.70.
+// Line B: a plain return in the same order. Its own 0.70 depth must never leak into line A.
 const B_PRODUCT = product("14958568177990", [
   { id: "54623384437062", price: "50.00" },
 ]);
@@ -160,51 +157,99 @@ const ORDER = {
   deliveryCountry: null,
 } satisfies OrderAddressFields;
 
-describe("summary and ProductLineClient agree on the median basis", () => {
-  it("prices line A's replacement the same way in both surfaces: 70.00, not the raw 100.00 list price", async () => {
-    // Surface 1: the summary/Stripe path. summary.tsx derives its own
-    // fallbackRatio via orderRatio(items, index) internally, same as
-    // valueBasket (and so createStripeUrl) does.
-    const { container: summaryContainer } = render(
-      <FeesProvider table={EMPTY_TABLE} order={ORDER}>
-        <SummaryComponent
-          items={ITEMS}
-          shipping={false}
-          final={true}
-          allProducts={CATALOGUE}
-        />
-      </FeesProvider>
-    );
-    const user = userEvent.setup();
-    await user.click(screen.getByText(en.summary.newProducts));
-    const summaryText = summaryContainer.textContent ?? "";
-    expect(summaryText).toContain("€70.00");
-    expect(summaryText).not.toContain("€100.00");
+/** What app/[id]/page.tsx reads directly: every original, including the DRAFT one. */
+const DIRECT: VariantFacts = factsOf(
+  fact("888888888888888", "999999999999999", { price: "80.00", status: "DRAFT", title: "Line A original" }),
+  fact("54623384437062", "14958568177990", { price: "50.00" })
+);
+
+async function summaryText(facts: VariantFacts) {
+  const { container } = render(
+    <FeesProvider table={EMPTY_TABLE} order={ORDER}>
+      <SummaryComponent items={ITEMS} shipping={false} final={true} allProducts={CATALOGUE} />
+    </FeesProvider>,
+    { wrapper: wizardWrapper({ items: ITEMS, allProducts: CATALOGUE, facts }) }
+  );
+  await userEvent.setup().click(screen.getByText(en.summary.newProducts));
+  const text = container.textContent ?? "";
+  cleanup();
+  return text;
+}
+
+function cardText(facts: VariantFacts) {
+  const { container } = render(
+    <ProductLineClient orderProduct={lineA} product={REPLACEMENT} allProducts={CATALOGUE} />,
+    { wrapper: wizardWrapper({ items: ITEMS, allProducts: CATALOGUE, facts }) }
+  );
+  const text = container.textContent ?? "";
+  cleanup();
+  return text;
+}
+
+function renderPicker(facts: VariantFacts) {
+  return render(
+    <FormProduct
+      product={null}
+      orderProduct={lineA}
+      changed={false}
+      setChanged={() => {}}
+      onSuccess={() => {}}
+      allProducts={CATALOGUE}
+    />,
+    { wrapper: wizardWrapper({ items: ITEMS, allProducts: CATALOGUE, facts }) }
+  );
+}
+
+describe("every surface shows line A's replacement at line A's own depth", () => {
+  it("summary, saved card and picker preview all show 50.00 — never 100.00, never line B's 70.00", async () => {
+    const summary = await summaryText(DIRECT);
+    const card = cardText(DIRECT);
+    renderPicker(DIRECT);
+    const preview = document.body.textContent ?? "";
     cleanup();
 
-    // Surface 2: the "chosen replacement" card, given the SAME order-wide
-    // ratio a real screen (firstWindow.tsx / lastWindow.tsx) would compute
-    // once and thread down — exactly what summary.tsx computed above.
-    const index = indexCatalogue(CATALOGUE);
-    const fallbackRatio = orderRatio(ITEMS as unknown as PricedLine[], index);
-    expect(fallbackRatio).toBeCloseTo(0.7, 5);
+    for (const text of [summary, card, preview]) {
+      expect(text).toContain("€50.00");
+      expect(text).not.toContain("€100.00");
+      expect(text).not.toContain("€70.00");
+    }
+  });
 
-    const { container: cardContainer } = render(
-      <ProductLineClient
-        orderProduct={lineA}
-        product={REPLACEMENT}
-        allProducts={CATALOGUE}
-        fallbackRatio={fallbackRatio}
-      />
-    );
-    const cardText = cardContainer.textContent ?? "";
+  it("the picker prices each SIZE from its own variant; the product list shows no price", () => {
+    renderPicker(DIRECT);
+    // The saved size (M, 100.00 list) at 0.5.
+    expect(document.body.textContent).toContain("€50.00");
+    const size = document.querySelector('[name="newSize"]') as HTMLSelectElement;
+    fireEvent.change(size, { target: { value: vgid("55598268940615") } });
+    // L lists at 120.00: its own price at the same depth.
+    expect(document.body.textContent).toContain("€60.00");
+    expect(document.body.textContent).not.toContain("€50.00");
 
-    // The point of this test: both surfaces must show the SAME number for
-    // the SAME line. Before this line received the order's real fallback
-    // ratio it hardcoded `null`, landing on the "none" basis (raw list
-    // price, 100.00) instead of "median" (70.00) — a EUR 30 gap between two
-    // screens in the same flow.
-    expect(cardText).toContain("€70.00");
-    expect(cardText).not.toContain("€100.00");
+    // The product dropdown lists products, not prices: a product has no single price.
+    fireEvent.click(screen.getByText(en.dialog.selectProduct).parentElement!.querySelector("button")!);
+    const options = Array.from(document.querySelectorAll(".absolute.z-10 > div")).map((o) => o.textContent ?? "");
+    expect(options.length).toBeGreaterThan(0);
+    for (const o of options) expect(o).not.toMatch(/€|\d+\.\d\d/);
+    // The DRAFT original is valued from its direct read but is never offered.
+    expect(options.join("|")).not.toContain("Line A original");
+  });
+
+  it("without line A's own original fact, every surface says it cannot be priced and shows no number", async () => {
+    const offerOnly: VariantFacts = factsOf(fact("54623384437062", "14958568177990", { price: "50.00" }));
+    const summary = await summaryText(offerOnly);
+    const card = cardText(offerOnly);
+    renderPicker(offerOnly);
+    const preview = document.body.textContent ?? "";
+    cleanup();
+
+    for (const text of [summary, card, preview]) {
+      expect(text).toContain(en.valuation.lineUnpriceable);
+      expect(text).not.toContain("€70.00");
+      expect(text).not.toContain("€100.00");
+      expect(text).not.toContain("€50.00");
+    }
+    // No total either: an incomplete basket has no aggregate money.
+    expect(summary).not.toContain(en.summary.totalRefund);
+    expect(summary).not.toContain(en.summary.totalToPay);
   });
 });

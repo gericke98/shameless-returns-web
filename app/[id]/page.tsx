@@ -1,4 +1,6 @@
-import { getOrderById, getProduct, getProducts } from "@/db/queries";
+import { getOrderById, getProduct, getProducts, readVariantFacts } from "@/db/queries";
+import { factIdsFor } from "@/lib/basket";
+import { readConfirmedAmounts } from "@/lib/server/confirmedAmounts";
 import { ClientOrder } from "./clientOrder";
 import { redirect } from "next/navigation";
 import { getFeeTable } from "@/db/fees";
@@ -39,10 +41,13 @@ async function fetchOrderWithProducts(orderId: string) {
 
   const productsWithDetails = await Promise.all(
     order.products.map(async (product) => {
+      // Display only (image, title, the picker's sizes of the same garment).
+      // Null when Shopify no longer has the product: the line still renders,
+      // and its valuation refuses it from the facts (original-absent).
       const productDetails = await getProduct(product.productId.toString());
       return {
         ...product,
-        newp: productDetails,
+        newp: productDetails ?? undefined,
       };
     })
   );
@@ -66,12 +71,23 @@ export default async function OrderPage(props: OrderPageProps) {
   }
 
   const orderData = await fetchOrderWithProducts(params.id);
-  // Raw catalogue. Replacement prices are per-line; see lib/replacementPricing.ts.
-  const allProducts = await getProducts();
 
   if (!orderData) {
     redirect("/");
   }
+
+  // The OFFER: what a customer may choose as a replacement (ACTIVE products).
+  // It feeds the picker only. Prices and weights come from the facts below.
+  const allProducts = await getProducts();
+  // The FACTS, read once, after the access check: every line's original
+  // variant and every saved replacement, by exact id (V5). Serializable, so
+  // the wizard values the basket with the same function the server charges
+  // from. A Shopify failure throws, as any other read here does.
+  const facts = await readVariantFacts(factIdsFor(orderData.products));
+  // A confirmed line shows what was persisted for it, never a live price (R6).
+  const confirmedAmounts = orderData.products.some((line: any) => line?.confirmed === true)
+    ? await readConfirmedAmounts(orderData.id)
+    : {};
 
   const feeTable = await getFeeTable();
 
@@ -110,6 +126,8 @@ export default async function OrderPage(props: OrderPageProps) {
           order={orderData}
           id={orderData.id}
           allProducts={allProducts}
+          facts={facts}
+          confirmedAmounts={confirmedAmounts}
           statusPanel={statusPanel}
         />
       </FeesProvider>

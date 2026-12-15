@@ -14,6 +14,8 @@ import { afterEach } from "vitest";
 import { ProductLineClient } from "@/app/[id]/components/productLineClient";
 import { en } from "@/lib/i18n/en";
 import type { Product } from "@/types";
+import { wizardWrapper } from "./support/wizard";
+import type { ConfirmedAmount } from "@/lib/confirmedAmounts";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: () => {}, refresh: () => {} }) }));
 vi.mock("@/lib/i18n/context", () => ({
@@ -105,8 +107,8 @@ describe("ProductLineClient — the chosen-replacement card", () => {
         orderProduct={orderProduct}
         product={ORIGINAL}
         allProducts={ALL_PRODUCTS}
-        fallbackRatio={null}
-      />
+      />,
+      { wrapper: wizardWrapper({ items: [orderProduct], allProducts: ALL_PRODUCTS }) }
     );
 
     // The replacement's price/title span renders three sibling text nodes
@@ -122,5 +124,39 @@ describe("ProductLineClient — the chosen-replacement card", () => {
     // ("69.00 €") is on screen.
     expect(container.textContent).not.toContain("€69.00");
     expect(container.textContent).not.toMatch(/69\.00\s*€/);
+  });
+});
+
+describe("ProductLineClient — what a line shows when it has no live price", () => {
+  const card = (line: Record<string, unknown>, confirmedAmounts: Record<number, ConfirmedAmount> = {}, allProducts = ALL_PRODUCTS) =>
+    render(<ProductLineClient orderProduct={line as never} product={ORIGINAL} allProducts={allProducts} />, {
+      wrapper: wizardWrapper({ items: [line as never], allProducts, confirmedAmounts }),
+    }).container.textContent ?? "";
+
+  const confirmed = { ...(orderProduct as object), confirmed: true };
+
+  it("a confirmed row shows the amount its portal agreement persisted, never today's price", () => {
+    const text = card(confirmed, { 1: { kind: "agreed", returnedCents: 4275, replacementCents: 4999 } });
+    expect(text).toContain("€49.99");
+    expect(text).not.toContain("€53.63");
+  });
+
+  it("a confirmed row settled by an operator says so and shows no replacement amount", () => {
+    const text = card(confirmed, { 1: { kind: "operator-settled" } });
+    expect(text).toContain(en.valuation.settledByOperator);
+    expect(text).not.toContain("€53.63");
+  });
+
+  it("a confirmed legacy row with no submission says the amount is unavailable; it is never revalued", () => {
+    const text = card(confirmed);
+    expect(text).toContain(en.valuation.amountUnavailable);
+    expect(text).not.toContain("€53.63");
+  });
+
+  it("a selected line whose original is not in the facts says why, and shows no price", () => {
+    const text = card(orderProduct as never, {}, [REPLACEMENT]);
+    expect(text).toContain(en.valuation.lineUnpriceable);
+    expect(text).not.toContain("€53.63");
+    expect(text).not.toContain("€69.00");
   });
 });

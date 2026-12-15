@@ -10,9 +10,9 @@ import {
   type WizardState,
 } from "@/lib/portalWizard";
 
-const owed: WizardContext = { hasItems: true, payoutRequired: true };
-const even: WizardContext = { hasItems: true, payoutRequired: false };
-const empty: WizardContext = { hasItems: false, payoutRequired: false };
+const owed: WizardContext = { hasItems: true, payoutRequired: true, priceable: true };
+const even: WizardContext = { hasItems: true, payoutRequired: false, priceable: true };
+const empty: WizardContext = { hasItems: false, payoutRequired: false, priceable: true };
 
 const run = (events: WizardEvent[], from: WizardState = initialWizard("CORREOS")) =>
   events.reduce(wizardReducer, from);
@@ -97,5 +97,24 @@ describe("portal wizard", () => {
     expect(currentStep(s, empty)).toBe("items");
     expect(canContinue(s, empty)).toBe(false);
     expect(canSubmit(s, empty)).toBe(false);
+  });
+
+  it("a selected line that cannot be valued holds the customer on the items step", () => {
+    const unpriceable: WizardContext = { hasItems: true, payoutRequired: false, priceable: false };
+    const s = run([{ type: "addressSaved", ctx: owed }, { type: "payoutChosen", payout: "refund" }], atAddress);
+    expect(currentStep(s, unpriceable)).toBe("items");
+    expect(canContinue(s, unpriceable)).toBe(false);
+    expect(canSubmit(s, unpriceable)).toBe(false);
+  });
+
+  it("terms-changed voids the payout chosen for the old terms, so the customer confirms again", () => {
+    const done = run(
+      [{ type: "addressSaved", ctx: owed }, { type: "payoutChosen", payout: "refund" }, { type: "next", ctx: owed }],
+      atAddress
+    );
+    expect(canSubmit(done, owed)).toBe(true);
+    const changed = run([{ type: "termsChanged" }], done);
+    expect(changed.payout).toBeNull();
+    expect(canSubmit(changed, owed)).toBe(false);
   });
 });

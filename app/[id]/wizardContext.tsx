@@ -7,7 +7,10 @@
 // how five different components each came to move the step on their own).
 import { createContext, useCallback, useContext, useMemo, useReducer, useState } from "react";
 import type { Tender } from "@/lib/agreement";
-import { valueBasket } from "@/lib/basket";
+import { valueBasket, type BasketValuation, type LineValuation } from "@/lib/basket";
+import { offerFacts, withDirectFacts, type VariantFacts } from "@/lib/variantFacts";
+import { confirmedAmountOf, type ConfirmedAmount } from "@/lib/confirmedAmounts";
+import { shownTermsOf, type ShownTerms } from "@/lib/shownTerms";
 import {
   canContinue,
   canSubmit,
@@ -18,7 +21,7 @@ import {
   type WizardContext,
 } from "@/lib/portalWizard";
 import type { ReturnMethod } from "@/lib/returnMethods";
-import { selectionTerms, type SelectionTerms, type ValuedBasket } from "@/lib/selectionTerms";
+import { selectionTerms, type SelectionTerms } from "@/lib/selectionTerms";
 import type { OrderItem, Product } from "@/types";
 import { useFeeLegs } from "./feesContext";
 
@@ -27,9 +30,25 @@ export type PortalWizard = {
   readonly step: Step;
   readonly payout: Tender | null;
   readonly method: ReturnMethod;
-  readonly basket: ValuedBasket;
-  /** The same terms the server agrees the submit from (lib/selectionTerms). */
-  readonly terms: SelectionTerms;
+  /**
+   * The facts every surface prices from: the offer list's variants projected
+   * through the one fact mapper, with the page's direct reads (every original,
+   * every saved replacement) on top (rev 3 R3).
+   */
+  readonly facts: VariantFacts;
+  /** THE valuation of the current selection (lib/basket.ts). No surface does its own maths. */
+  readonly valuation: BasketValuation;
+  /** One selected line's own valuation, by `productsorder.id`; undefined when it is not selected. */
+  lineValuation(productsorderId: number): LineValuation | undefined;
+  /** A confirmed line's amount, from what was persisted — never revalued (R6). */
+  confirmedAmount(productsorderId: number): ConfirmedAmount;
+  /**
+   * The same terms the server agrees the submit from (lib/selectionTerms).
+   * Null while any selected line cannot be valued: there are no terms then.
+   */
+  readonly terms: SelectionTerms | null;
+  /** What the submit sends as `shownTerms` (R5); null until there is an agreement. */
+  readonly shownTerms: ShownTerms | null;
   readonly canContinue: boolean;
   readonly canSubmit: boolean;
   next(): void;
@@ -39,6 +58,10 @@ export type PortalWizard = {
   choosePayout(payout: Tender): void;
   chooseMethod(method: ReturnMethod): void;
   payoutRefused(): void;
+  /** The server's terms differ from the ones on screen: confirm again. */
+  termsChanged(): void;
+  /** True after a `terms-changed` refusal, until the selection is edited: say why the customer must confirm again. */
+  readonly termsNotice: boolean;
 };
 
 const WizardCtx = createContext<PortalWizard | null>(null);
@@ -46,10 +69,15 @@ const WizardCtx = createContext<PortalWizard | null>(null);
 export function PortalWizardProvider({
   items,
   allProducts,
+  facts: directFacts,
+  confirmedAmounts,
   children,
 }: {
   items: OrderItem[];
   allProducts: Product[];
+  /** Read by the page, after its access check: every original and saved replacement. */
+  facts: VariantFacts;
+  confirmedAmounts: Readonly<Record<number, ConfirmedAmount>>;
   children: React.ReactNode;
 }) {
   // "CORREOS" is what the submit sent before self-booking existed; the server
@@ -57,12 +85,28 @@ export function PortalWizardProvider({
   const [state, dispatch] = useReducer(wizardReducer, "CORREOS", initialWizard);
   const legs = useFeeLegs();
 
-  const basket = useMemo(() => valueBasket(items, allProducts), [items, allProducts]);
+  const facts = useMemo(() => withDirectFacts(offerFacts(allProducts), directFacts), [allProducts, directFacts]);
+  const valuation = useMemo(() => valueBasket(items, facts), [items, facts]);
   const terms = useMemo(
-    () => selectionTerms(basket, legs, state.method, state.payout),
-    [basket, legs, state.method, state.payout]
+    () => (valuation.kind === "complete" ? selectionTerms(valuation, legs, state.method, state.payout) : null),
+    [valuation, legs, state.method, state.payout]
   );
-  const hasItems = basket.hasItems;
+  const shownTerms = useMemo(() => {
+    if (!terms?.agreement) return null;
+    const replacementOf = new Map(items.map((item) => [Number(item.id), item.new_variant_id]));
+    return shownTermsOf(terms.agreement, state.method, (id) => replacementOf.get(id));
+  }, [terms, items, state.method]);
+  const resultsById = useMemo(
+    () => new Map(valuation.results.map((r) => [r.id, r])),
+    [valuation]
+  );
+  const lineValuation = useCallback((id: number) => resultsById.get(id), [resultsById]);
+  const confirmedAmount = useCallback(
+    (id: number) => confirmedAmountOf(confirmedAmounts, id),
+    [confirmedAmounts]
+  );
+  const hasItems = valuation.hasItems;
+  const priceable = valuation.kind === "complete";
   // React's "adjusting state when a prop changes": the selection arrives as
   // props after the server saves it, so the moment it becomes empty is seen
   // here, during render, not in an effect (which would paint the stale step
@@ -72,16 +116,20 @@ export function PortalWizardProvider({
     setHadItems(hasItems);
     if (!hasItems) dispatch({ type: "selectionEmptied" });
   }
-  const payoutRequired = terms.payoutRequired;
+  const payoutRequired = terms?.payoutRequired ?? false;
   const ctx: WizardContext = useMemo(
-    () => ({ hasItems, payoutRequired }),
-    [hasItems, payoutRequired]
+    () => ({ hasItems, payoutRequired, priceable }),
+    [hasItems, payoutRequired, priceable]
   );
 
   const next = useCallback(() => dispatch({ type: "next", ctx }), [ctx]);
   const back = useCallback(() => dispatch({ type: "back", ctx }), [ctx]);
   const addressSaved = useCallback(() => dispatch({ type: "addressSaved", ctx }), [ctx]);
-  const itemChanged = useCallback(() => dispatch({ type: "itemChanged" }), []);
+  const [termsNotice, setTermsNotice] = useState(false);
+  const itemChanged = useCallback(() => {
+    dispatch({ type: "itemChanged" });
+    setTermsNotice(false);
+  }, []);
   const choosePayout = useCallback(
     (payout: Tender) => dispatch({ type: "payoutChosen", payout }),
     []
@@ -91,14 +139,22 @@ export function PortalWizardProvider({
     []
   );
   const payoutRefused = useCallback(() => dispatch({ type: "payoutRefused" }), []);
+  const termsChanged = useCallback(() => {
+    dispatch({ type: "termsChanged" });
+    setTermsNotice(true);
+  }, []);
 
   const value = useMemo<PortalWizard>(
     () => ({
       step: currentStep(state, ctx),
       payout: state.payout,
       method: state.method,
-      basket,
+      facts,
+      valuation,
+      lineValuation,
+      confirmedAmount,
       terms,
+      shownTerms,
       canContinue: canContinue(state, ctx),
       canSubmit: canSubmit(state, ctx),
       next,
@@ -108,8 +164,10 @@ export function PortalWizardProvider({
       choosePayout,
       chooseMethod,
       payoutRefused,
+      termsChanged,
+      termsNotice,
     }),
-    [state, ctx, basket, terms, next, back, itemChanged, addressSaved, choosePayout, chooseMethod, payoutRefused]
+    [termsNotice, state, ctx, facts, valuation, lineValuation, confirmedAmount, terms, shownTerms, next, back, itemChanged, addressSaved, choosePayout, chooseMethod, payoutRefused, termsChanged]
   );
 
   return <WizardCtx.Provider value={value}>{children}</WizardCtx.Provider>;

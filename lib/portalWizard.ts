@@ -27,6 +27,12 @@ export type WizardContext = {
   readonly hasItems: boolean;
   /** From selectionTerms: money comes back, so a payout must be chosen. */
   readonly payoutRequired: boolean;
+  /**
+   * Every selected line was valued from its own facts (lib/basket.ts). When
+   * one cannot be, there are no terms at all: the customer stays on the items
+   * step, where the line says why, and nothing can be submitted.
+   */
+  readonly priceable: boolean;
 };
 
 export type WizardEvent =
@@ -46,7 +52,13 @@ export type WizardEvent =
   | { type: "methodChanged"; method: ReturnMethod }
   | { type: "payoutChosen"; payout: Tender }
   /** The server refused the submit because a payout is required (safety net). */
-  | { type: "payoutRefused" };
+  | { type: "payoutRefused" }
+  /**
+   * The server refused the submit because its terms are not the ones on screen
+   * (`terms-changed`, rev 3 R5). Anything chosen for the old terms is void:
+   * the customer confirms the new ones, choosing a payout again if one is owed.
+   */
+  | { type: "termsChanged" };
 
 export function initialWizard(method: ReturnMethod): WizardState {
   return { step: "items", payout: null, method };
@@ -59,7 +71,7 @@ export function initialWizard(method: ReturnMethod): WizardState {
  * exists.
  */
 export function currentStep(state: WizardState, ctx: WizardContext): Step {
-  if (!ctx.hasItems) return "items";
+  if (!ctx.hasItems || !ctx.priceable) return "items";
   if (state.step === "summary" && ctx.payoutRequired && state.payout === null) {
     return "payout";
   }
@@ -79,7 +91,7 @@ export function canSubmit(state: WizardState, ctx: WizardContext): boolean {
 export function canContinue(state: WizardState, ctx: WizardContext): boolean {
   switch (currentStep(state, ctx)) {
     case "items":
-      return ctx.hasItems;
+      return ctx.hasItems && ctx.priceable;
     case "payout":
       return state.payout !== null;
     // The address step submits its own form; the summary submits the return.
@@ -152,5 +164,7 @@ export function wizardReducer(state: WizardState, event: WizardEvent): WizardSta
       return { ...state, payout: event.payout };
     case "payoutRefused":
       return { ...state, payout: null, step: "payout" };
+    case "termsChanged":
+      return repriced(state);
   }
 }

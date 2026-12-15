@@ -16,7 +16,9 @@
 //   - the product shown and the variant submitted always belong together.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render as rtlRender, screen, within } from "@testing-library/react";
+import type { ReactElement } from "react";
+import { wizardWrapper } from "./support/wizard";
 import { en } from "@/lib/i18n/en";
 import type { Product } from "@/types";
 
@@ -28,6 +30,9 @@ import { FormProduct } from "@/app/[id]/components/dialogForm";
 import { ProductLineClient } from "@/app/[id]/components/productLineClient";
 
 afterEach(cleanup);
+
+// Every line surface reads the portal wizard; nothing here is selected, so it values nothing.
+const render = (ui: ReactElement) => rtlRender(ui, { wrapper: wizardWrapper() });
 
 const vgid = (n: string) => `gid://shopify/ProductVariant/${n}`;
 
@@ -97,7 +102,6 @@ function renderForm(orderProduct: never) {
       setChanged={() => {}}
       onSuccess={() => {}}
       allProducts={CATALOGUE}
-      fallbackRatio={null}
     />
   );
 }
@@ -189,7 +193,6 @@ describe("FormProduct — refreshed props for the same open line (Codex P2)", ()
       setChanged={() => {}}
       onSuccess={() => {}}
       allProducts={catalogue}
-      fallbackRatio={null}
     />
   );
 
@@ -232,7 +235,6 @@ describe("FormProduct — intent, not snapshots (Codex re-review)", () => {
       setChanged={() => {}}
       onSuccess={() => {}}
       allProducts={catalogue}
-      fallbackRatio={null}
     />
   );
 
@@ -306,7 +308,6 @@ describe("FormProduct — the original garment is the LINE's product (Codex roun
       setChanged={() => {}}
       onSuccess={() => {}}
       allProducts={catalogue}
-      fallbackRatio={null}
     />
   );
   const WITHOUT_ORIGINAL = [OTHER, SOLD_OUT, DRAFT];
@@ -336,7 +337,7 @@ describe("FormProduct — the original garment is the LINE's product (Codex roun
 
 describe("ProductLineClient — a line whose product was not loaded (Codex round 3)", () => {
   it("renders without a stand-in product, and its dialog finds the original garment by the line's product id", () => {
-    render(<ProductLineClient orderProduct={line()} product={null} allProducts={CATALOGUE} fallbackRatio={null} />);
+    render(<ProductLineClient orderProduct={line()} product={null} allProducts={CATALOGUE} />);
     expect((document.querySelector("img") as HTMLImageElement).alt).toBe("Product image");
     fireEvent.click(screen.getAllByRole("button")[0]);
     expect(shownProduct()).toBe(ORIGINAL.id);
@@ -354,7 +355,6 @@ describe("FormProduct — a label-only refresh (Codex round 3)", () => {
         setChanged={() => {}}
         onSuccess={() => {}}
         allProducts={catalogue}
-        fallbackRatio={null}
       />
     );
     const { rerender } = render(form(line({ new_variant_id: vgid("200S"), new_variant_title: "S" }), CATALOGUE));
@@ -439,7 +439,7 @@ describe("ProductLineClient — the dialog", () => {
 
   it("starts from the persisted selection every time it opens; an unsaved pick is dropped on close", () => {
     render(
-      <ProductLineClient orderProduct={line()} product={ORIGINAL} allProducts={CATALOGUE} fallbackRatio={null} />
+      <ProductLineClient orderProduct={line()} product={ORIGINAL} allProducts={CATALOGUE} />
     );
     open();
     expect(shownProduct()).toBe(ORIGINAL.id);
@@ -462,7 +462,6 @@ describe("ProductLineClient — the chosen-replacement card", () => {
         orderProduct={line({ changed: true, new_variant_id: vgid("200XL"), new_variant_title: "XL" })}
         product={ORIGINAL}
         allProducts={CATALOGUE}
-        fallbackRatio={null}
       />
     );
     expect(card()).toBe(true);
@@ -477,7 +476,6 @@ describe("ProductLineClient — the chosen-replacement card", () => {
         orderProduct={line({ changed: true, new_variant_id: vgid("400S"), new_variant_title: "S" })}
         product={ORIGINAL}
         allProducts={CATALOGUE}
-        fallbackRatio={null}
       />
     );
     expect(card()).toBe(false);
@@ -488,7 +486,6 @@ describe("ProductLineClient — the chosen-replacement card", () => {
         orderProduct={line({ changed: true, new_variant_id: null, new_variant_title: null })}
         product={ORIGINAL}
         allProducts={CATALOGUE}
-        fallbackRatio={null}
       />
     );
     expect(screen.queryByText("Draft shirt")).toBeNull();
@@ -500,7 +497,6 @@ describe("ProductLineClient — the chosen-replacement card", () => {
         orderProduct={line({ changed: true, new_variant_id: vgid("999"), new_variant_title: "S" })}
         product={ORIGINAL}
         allProducts={CATALOGUE}
-        fallbackRatio={null}
       />
     );
     for (const p of [OTHER, SOLD_OUT, DRAFT]) expect(screen.queryByText(p.title)).toBeNull();
@@ -513,7 +509,6 @@ describe("ProductLineClient — the chosen-replacement card", () => {
         orderProduct={line({ changed: true, new_variant_id: vgid("100L"), new_variant_title: "L" })}
         product={ORIGINAL}
         allProducts={CATALOGUE}
-        fallbackRatio={null}
       />
     );
     // ProductInfo prints the original title once (the trigger); a card would print it again.

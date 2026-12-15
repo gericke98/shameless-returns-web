@@ -210,6 +210,15 @@ export const it: Dictionary = {
       "Scrivici a hello@shamelesscollective.com con il tuo numero d'ordine per restituire i prodotti di questo ordine.",
     incomplete: "Compila tutti i campi obbligatori dell'indirizzo.",
     invalidDelivery: "Controlla l'indirizzo di consegna del cambio.",
+    unpriceable: "Non possiamo calcolare l'importo di questo reso o cambio online. Scrivici a hello@shamelesscollective.com con il tuo numero d'ordine e ce ne occupiamo noi.",
+    factsUnreadable: "Non siamo riusciti a controllare i dati dei prodotti in questo momento. Riprova tra qualche minuto.",
+    termsChanged: "L'importo o la tua selezione sono cambiati da quando hai aperto questa pagina. Controlla il riepilogo aggiornato e conferma di nuovo.",
+  },
+  valuation: {
+    lineUnpriceable: "Non possiamo calcolare l'importo di questo articolo online. Scrivici a hello@shamelesscollective.com con il tuo numero d'ordine.",
+    lineReselect: "Questo articolo di cambio non è più disponibile. Scegline un altro.",
+    amountUnavailable: "Importo registrato non disponibile",
+    settledByOperator: "Gestito dal nostro team",
   },
   cancel: {
     heading: "Il tuo reso",

@@ -1,10 +1,11 @@
 import "server-only";
 import { stripeClient } from "@/lib/stripe";
-import { alertOps } from "@/lib/server/opsAlert";
-import { centsToEuros, checkoutLines, type CheckoutLine } from "@/lib/fees";
+import { checkoutLines, type CheckoutLine } from "@/lib/fees";
 import { dictionaries, readEmailLocale } from "@/lib/i18n";
 import type { ReturnMethod } from "@/lib/returnMethods";
-import { proposeCurrentSelection, type ProposalRefusal } from "@/lib/submissionProposal";
+import type { PricedBasket } from "@/lib/loadBasket";
+import type { ShownTerms } from "@/lib/shownTerms";
+import { proposeCurrentSelection, type ProposalOutcome } from "@/lib/submissionProposal";
 import type { VerifiedOrderId, VerifiedSubmission } from "./identity";
 import { attachStripeSession } from "./submissionScope";
 import { appEnv } from "./serviceEnv";
@@ -17,13 +18,13 @@ function absoluteUrl(path: string) {
 
 export type CheckoutOutcome =
   | { ok: true; url: string | null; submission: VerifiedSubmission }
-  | { ok: false; reason: ProposalRefusal };
+  | Extract<ProposalOutcome, { ok: false }>;
 
 /**
  * Create a Stripe Checkout session for the amount the customer owes.
  *
- * The amount is derived here, from the order's own items and its destination
- * country. It is deliberately NOT accepted from the caller: this used to take
+ * The amount is derived here, from the server's one valuation of the order's
+ * own items (`loaded`, lib/loadBasket.ts) and its destination country. It is deliberately NOT accepted from the caller: this used to take
  * a `total` computed in the browser, which meant the page could set its own
  * price. So is the email Stripe receipts go to: the order's own, never the
  * browser's.
@@ -31,56 +32,29 @@ export type CheckoutOutcome =
  * Saves the submission's agreement first (lib/server/submissionScope.ts) and
  * binds the session to it. `url: null` means nothing is owed to Stripe —
  * callers must accept the submission themselves. A refusal means there is no
- * agreement to save (nothing selected, a payout owed but not chosen, or a
- * concurrent submit).
+ * agreement to save (nothing selected, a payout owed but not chosen, terms
+ * the customer was not shown, or a concurrent submit).
+ *
+ * `loaded` is always a complete valuation: an unpriceable line is refused
+ * before this is reached, so a checkout can never be built on a guess (the
+ * after-the-fact "priced on a fallback" alert that used to live here is gone
+ * with the fallback itself).
  */
 export const createStripeUrl = async (
   id: VerifiedOrderId,
+  loaded: PricedBasket,
   isCredit: boolean | null,
-  method: ReturnMethod
+  method: ReturnMethod,
+  shown: ShownTerms
 ): Promise<CheckoutOutcome> => {
   // The agreement — what the customer is shown, what Stripe takes and what is
   // later owed — saved BEFORE any session exists, so the webhook confirms what
   // was paid for rather than whatever the rows say by then. Built by the same
   // function the portal total reads (lib/agreement.ts).
-  const proposed = await proposeCurrentSelection(id, isCredit, method);
+  const proposed = await proposeCurrentSelection(id, loaded, isCredit, method, shown);
   if (!proposed.ok) return proposed;
   const { submission, agreement } = proposed.proposal;
-  const { order, basket } = proposed.proposal.loaded;
-
-  const chargeCents = agreement.chargedFeeCents;
-  // netAmount is what the customer is owed; the fee reduces it. A negative
-  // total means the customer owes us that much.
-  const totalEuros = agreement.netCents / 100;
-  const amountCents = Math.max(0, -agreement.netCents);
-
-  if (basket.degraded) {
-    if (totalEuros >= 0) {
-      await alertOps(
-        "EXCHANGE PRICED ON A FALLBACK — no charge",
-        `Order ${id}: a replacement was priced from a fallback, not its own ` +
-          `line. The customer was NOT charged — net amount computed as ` +
-          `€${totalEuros.toFixed(2)} (return €${basket.netAmount.toFixed(2)} ` +
-          `minus fee €${centsToEuros(chargeCents).toFixed(2)}). That total ` +
-          `itself may be wrong — check the pricing, not a refund.`
-      );
-    } else if (amountCents < 50) {
-      await alertOps(
-        "EXCHANGE PRICED ON A FALLBACK — no charge",
-        `Order ${id}: a replacement was priced from a fallback, not its own ` +
-          `line. The amount owed, €${centsToEuros(amountCents).toFixed(2)}, is ` +
-          `under Stripe's €0.50 minimum, so the customer was NOT charged. That ` +
-          `total itself may be wrong — check the pricing, not a refund.`
-      );
-    } else {
-      await alertOps(
-        "EXCHANGE PRICED ON A FALLBACK — charging",
-        `Order ${id}: a replacement was priced from a fallback, not its own ` +
-          `line. About to charge €${centsToEuros(amountCents).toFixed(2)}. Check ` +
-          `the price is right.`
-      );
-    }
-  }
+  const { order, valuation: basket } = proposed.proposal.loaded;
 
   // Nothing to collect: a refund or a break-even, or a shortfall under
   // Stripe's €0.50 minimum (per-country fees may legitimately be €0.00, which

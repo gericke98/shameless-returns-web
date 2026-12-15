@@ -212,6 +212,15 @@ export const nl: Dictionary = {
       "Mail ons op hello@shamelesscollective.com met je bestelnummer om artikelen uit deze bestelling te retourneren.",
     incomplete: "Vul alle verplichte adresvelden in.",
     invalidDelivery: "Controleer het bezorgadres voor de ruil.",
+    unpriceable: "We kunnen het bedrag voor deze retour of ruil niet online berekenen. Mail ons op hello@shamelesscollective.com met je bestelnummer, dan regelen wij het.",
+    factsUnreadable: "We konden de productgegevens nu niet controleren. Probeer het over een paar minuten opnieuw.",
+    termsChanged: "Het bedrag of je keuze is veranderd sinds deze pagina werd geladen. Bekijk het bijgewerkte overzicht en bevestig opnieuw.",
+  },
+  valuation: {
+    lineUnpriceable: "We kunnen het bedrag voor dit artikel niet online berekenen. Mail ons op hello@shamelesscollective.com met je bestelnummer.",
+    lineReselect: "Dit ruilartikel is niet meer beschikbaar. Kies een ander.",
+    amountUnavailable: "Geregistreerd bedrag niet beschikbaar",
+    settledByOperator: "Afgehandeld door ons team",
   },
   cancel: {
     heading: "Je retour",

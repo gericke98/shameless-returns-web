@@ -48,12 +48,14 @@ vi.mock("@/lib/server/handlers/admin/settleRow", withSpies(["settleRowHandler"])
 vi.mock("@/lib/server/handlers/admin/saveShippingFee", withSpies(["saveShippingFeeHandler"]));
 vi.mock("@/lib/server/handlers/admin/selfTrackingReview", withSpies(["confirmSelfTrackingHandler", "rejectSelfTrackingHandler"]));
 
+import { SOME_SHOWN_TERMS } from "./support/proposal";
+
 const A = "13217168851270";
 const B = "13217168851271";
 
 /** A valid input for each customer action, for order `id`. */
 const customer = async (id: string) => [
-  ["submitReturn", (await import("@/actions/return")).submitReturn, { expectedOrderId: id, payout: "refund", method: "CORREOS" }],
+  ["submitReturn", (await import("@/actions/return")).submitReturn, { expectedOrderId: id, payout: "refund", method: "CORREOS", shownTerms: SOME_SHOWN_TERMS }],
   ["setLineSelection", (await import("@/actions/lines")).setLineSelection, { expectedOrderId: id, rowId: 1, action: "DEVOLUCIÓN", reason: "TOO_BIG", notes: "" }],
   ["clearLineSelection", (await import("@/actions/lines")).clearLineSelection, { expectedOrderId: id, rowId: 1 }],
   ["saveAddress", (await import("@/actions/address")).saveAddress, { expectedOrderId: id, name: "a", address1: "b", zip: "c", city: "d", delivery: null, deliveryBlockOffered: false }],

@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { vid, vsub } from "./support/verified";
+import { fact, factsOf, orderLine } from "./support/facts";
+import { shownFor } from "./support/proposal";
+import type { PricedBasket } from "@/lib/loadBasket";
 
 // Self-booking is a SUBTRACTION from the fee we already compute, not a new
 // pricing path: resolveFee already splits the charge into the customer's parcel
@@ -37,20 +40,22 @@ const US_BANDS = [
   { maxGrams: 2147483647, returnFeeCents: 2200, exchangeFeeCents: 3496 },
 ];
 
-const basket: Record<string, any> = { hasItems: true, grams: 500 };
+// The REAL loadBasket values the order's rows from their variants' facts and
+// resolves both fee legs from the order's addresses (V4): only the reads are
+// mocked, so the delivery-zone wiring below is the production wiring.
+const FACTS = factsOf(fact(11, 1, { price: "50.00", grams: 500 }), fact(12, 1, { price: "50.00", grams: 500 }));
+const rows: { value: unknown[] } = { value: [] };
 
 /**
- * netAmount 0 is a like-for-like exchange (one line swapped at the same
- * price); anything above it is a pure return of that value.
+ * netAmount 0 is a like-for-like exchange (one line swapped for another size
+ * of the same product); anything above it is a pure return of that value.
  */
 function setNet(netAmount: number) {
-  const cents = Math.round(netAmount * 100);
-  basket.netAmount = netAmount;
-  basket.netCents = cents;
-  basket.lines =
-    cents === 0
-      ? [{ id: 1, action: "CAMBIO", quantity: 1, returnedCents: 5000, replacementCents: 5000, degraded: false }]
-      : [{ id: 1, action: "DEVOLUCIÓN", quantity: 1, returnedCents: cents, replacementCents: 0, degraded: false }];
+  const row =
+    netAmount === 0
+      ? orderLine({ id: 1, productId: 1, variant: 11, price: "50.00", action: "CAMBIO", replacement: 12 })
+      : orderLine({ id: 1, productId: 1, variant: 11, price: netAmount.toFixed(2), action: "DEVOLUCIÓN" });
+  rows.value = [{ ...row, lineItemId: "li1" }];
 }
 const sessions: any[] = [];
 
@@ -62,6 +67,8 @@ vi.mock("@/lib/fulfillmentLines", () => ({
 }));
 vi.mock("@/db/queries", () => ({
   getOrderTotal: async () => ({ id: order.id, fulfillments: [] }),
+  getOrderById: async () => ({ ...order, products: rows.value }),
+  readVariantFacts: async () => FACTS,
 }));
 vi.mock("@/lib/server/submissionScope", () => ({
   proposeSubmission: async (orderId: string) => ({ ok: true, submission: { id: "sub-1", orderId } }),
@@ -70,9 +77,6 @@ vi.mock("@/lib/server/submissionScope", () => ({
 vi.mock("@/lib/orderAccess", () => ({ hasOrderAccess: async () => true }));
 vi.mock("@/db/fees", () => ({
   getFeeTable: async () => ({ "*": BANDS, ES: ES_BANDS, US: US_BANDS }),
-}));
-vi.mock("@/lib/loadBasket", () => ({
-  loadBasket: async () => ({ order, catalogue: [], basket }),
 }));
 vi.mock("@/lib/stripe", () => ({
   stripeClient: () => ({
@@ -89,7 +93,9 @@ vi.mock("@/lib/stripe", () => ({
 
 async function priceIt(method: "AMPHORA" | "SELF") {
   const { createStripeUrl } = await import("@/lib/server/payments");
-  return createStripeUrl(vid(order.id), false, method);
+  const { loadBasket } = await import("@/lib/loadBasket");
+  const loaded = (await loadBasket(order.id)) as PricedBasket;
+  return createStripeUrl(vid(order.id), loaded, false, method, shownFor(loaded, false, method));
 }
 
 /** What Stripe was actually asked to charge, in cents. */
@@ -192,7 +198,7 @@ describe("the real createStripeUrl path charges the delivery zone, not the colle
 
   afterEach(() => {
     // The `order` object above is shared by every test in this file via the
-    // loadBasket mock's closure — restore it so later tests see the Italy
+    // getOrderById mock's closure — restore it so later tests see the Italy
     // address they were written against.
     order.shippingCountry = originalShippingCountry;
     order.shippingZip = originalShippingZip;

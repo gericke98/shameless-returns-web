@@ -30,23 +30,13 @@ const order = {
   products: [{ id: 1, lineItemId: "11", new_variant_id: "gid://shopify/ProductVariant/9", reason: "size", notes: null }],
 };
 // An upgrade: returned 40.00, replacement 60.00, so the customer owes 20.00 + fee.
-const basket = {
-  hasItems: true,
-  grams: 500,
-  netAmount: -20,
-  netCents: -2000,
-  lines: [{ id: 1, action: "CAMBIO", quantity: 1, returnedCents: 4000, replacementCents: 6000, degraded: false }],
-};
+const FEE_BANDS = [{ maxGrams: 2147483647, returnFeeCents: 500, exchangeFeeCents: 850 }];
 
 const sessions: any[] = [];
 const stripeHook: { duringCreate: () => Promise<void> } = { duringCreate: async () => {} };
 const shopify = { shipped: true };
 
 vi.mock("@/lib/orderAccess", () => ({ hasOrderAccess: async () => true }));
-vi.mock("@/db/fees", () => ({
-  getFeeTable: async () => ({ "*": [{ maxGrams: 2147483647, returnFeeCents: 500, exchangeFeeCents: 850 }] }),
-}));
-vi.mock("@/lib/loadBasket", () => ({ loadBasket: async () => ({ order, catalogue: [], basket }) }));
 vi.mock("@/db/queries", () => ({ getOrderTotal: async () => ({ id: order.id, fulfillments: [] }) }));
 vi.mock("@/lib/fulfillmentLines", () => ({
   resolveFulfillmentLineItems: async (lines: Array<{ productsorderId: number }>) =>
@@ -70,9 +60,13 @@ vi.mock("@/lib/stripe", () => ({
   }),
 }));
 
+/** The submit's one valuation of the order (V4), and the terms the customer was shown for it. */
 async function checkout() {
   const { createStripeUrl } = await import("@/lib/server/payments");
-  return createStripeUrl(vid(order.id), false, "CORREOS" as any);
+  const { sameZone } = await import("@/lib/fees");
+  const { pricedBasket, shownFor, valued } = await import("./support/proposal");
+  const loaded = pricedBasket([valued(1, 4000, 6000)], { legs: sameZone(FEE_BANDS), order });
+  return createStripeUrl(vid(order.id), loaded, false, "CORREOS", shownFor(loaded, false, "CORREOS"));
 }
 
 beforeAll(async () => {

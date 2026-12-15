@@ -159,4 +159,30 @@ describe("readConfirmedAmounts", () => {
     expect(await read()).toEqual({});
     expect(await read("200")).toEqual({});
   });
+
+  it("two agreed owners of the same current return line are ambiguous: no amount is chosen", async () => {
+    await row(1, RL(1));
+    await submission(1, RL(1), { state: "accepted", replacement: 1000 });
+    await submission(1, RL(1), { state: "accepted", replacement: 3000 });
+    expect(await read()).toEqual({ 1: { kind: "ambiguous" } });
+  });
+
+  it("a portal agreement and a reconciliation record disagree: ambiguous, never ranked", async () => {
+    await row(1, RL(1));
+    await submission(1, RL(1), { state: "accepted", replacement: 2660 });
+    await submission(1, RL(1), { state: "reconciled", provenance: "legacy" });
+    expect(await read()).toEqual({ 1: { kind: "ambiguous" } });
+  });
+
+  it("an approved owner and a reconciliation record agree (the swap over a done exchange): operator-settled", async () => {
+    await row(1, RL(1));
+    const id = await submission(1, RL(1), { state: "accepted", provenance: "legacy" });
+    await q(
+      `INSERT INTO settlement_approvals (productsorder_id, submission_id, basis, amount_cents, cap_cents, approved_by)
+       VALUES (1, $1, 'swap', 500, 500, 'santi')`,
+      [id]
+    );
+    await submission(1, RL(1), { state: "reconciled", provenance: "legacy" });
+    expect(await read()).toEqual({ 1: { kind: "operator-settled" } });
+  });
 });

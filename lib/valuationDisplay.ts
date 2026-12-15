@@ -45,6 +45,8 @@ export type LineAmountProvenance =
   | "operator-settled"
   /** A confirmed line with nothing the customer was quoted on record. */
   | "unavailable"
+  /** A confirmed line whose record names no single owner: no amount is chosen. */
+  | "ambiguous"
   /** A selected line: the wizard's one valuation. */
   | "valued"
   /** A selected line the valuation refused. */
@@ -86,9 +88,11 @@ export function lineAmountView(
         note: null,
       };
     }
-    return confirmed.kind === "operator-settled"
-      ? { returnedCents: null, replacementCents: null, provenance: "operator-settled", note: t.valuation.settledByOperator }
-      : { returnedCents: null, replacementCents: null, provenance: "unavailable", note: t.valuation.amountUnavailable };
+    if (confirmed.kind === "operator-settled") {
+      return { returnedCents: null, replacementCents: null, provenance: "operator-settled", note: t.valuation.settledByOperator };
+    }
+    // Ambiguous ownership shows no amount; the customer is told none is on record.
+    return { returnedCents: null, replacementCents: null, provenance: confirmed.kind, note: t.valuation.amountUnavailable };
   }
   if (!valuation) {
     return { returnedCents: lineTotalCents(line.price, line.quantity), replacementCents: null, provenance: "paid", note: null };

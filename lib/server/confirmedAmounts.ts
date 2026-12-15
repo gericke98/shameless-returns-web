@@ -16,7 +16,7 @@ import { confirmedAmountsOf, type ConfirmedAmount } from "@/lib/confirmedAmounts
 /** A read for display, behind the page's own access check (like getOrderById). */
 export async function readConfirmedAmounts(orderId: string): Promise<Record<number, ConfirmedAmount>> {
   const result = await readQuery(sql`
-    SELECT sl.productsorder_id, s.state, s.provenance, sl.returned_cents, sl.replacement_cents,
+    SELECT sl.productsorder_id, s.id::text AS submission_id, s.state, s.provenance, sl.returned_cents, sl.replacement_cents,
            EXISTS (SELECT 1 FROM settlement_approvals a
                     WHERE a.submission_id = s.id AND a.productsorder_id = sl.productsorder_id) AS approved
       FROM submission_lines sl
@@ -32,6 +32,7 @@ export async function readConfirmedAmounts(orderId: string): Promise<Record<numb
   return confirmedAmountsOf(
     (result.rows ?? []).map((r: any) => ({
       productsorderId: Number(r.productsorder_id),
+      submissionId: String(r.submission_id),
       state: String(r.state),
       provenance: String(r.provenance),
       returnedCents: Number(r.returned_cents),

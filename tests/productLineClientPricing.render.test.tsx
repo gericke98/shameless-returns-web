@@ -227,8 +227,8 @@ describe("ProductLineClient — a confirmed line's amounts come from the record,
     }
   });
 
-  it("an unavailable or operator-settled row shows its status and NO amount, not even the stored price", () => {
-    for (const amounts of [{}, { 1: { kind: "operator-settled" } }] as Record<number, ConfirmedAmount>[]) {
+  it("an unavailable, operator-settled or ambiguous row shows its status and NO amount, not even the stored price", () => {
+    for (const amounts of [{}, { 1: { kind: "operator-settled" } }, { 1: { kind: "ambiguous" } }] as Record<number, ConfirmedAmount>[]) {
       const { listCard, dialogCard } = both(confirmed({}), { amounts });
       for (const text of [listCard, dialogCard]) {
         expect(text).not.toMatch(/€\d/);

@@ -1,23 +1,36 @@
 // What a CONFIRMED line shows (V5, rev 3 R6, rev 3.1 #2). Pure, client-safe.
 //
 // A confirmed line is never revalued live: its amount is a historical fact,
-// and today's Shopify prices are not evidence of it. It shows:
-//   - "agreed": the amounts its portal-accepted submission persisted;
-//   - "operator-settled": its submission was built by settlement, not quoted
-//     to the customer (provenance 'legacy' — the legacy admission's
-//     calculation or Santi's approved amounts — or a 'reconciled' record).
-//     Those replacement amounts are accounting constructions, so none is
-//     shown as the customer's quote;
-//   - "unavailable": no submission holds it (a legacy row not yet admitted).
+// and today's Shopify prices are not evidence of it. Its record is the
+// standing submissions that name the row by its CURRENT Shopify return line
+// (lib/server/confirmedAmounts.ts), each with its own id. It shows:
+//   - "agreed": its ONE accepted owner is a portal agreement
+//     (provenance 'agreed'): the amounts that agreement persisted;
+//   - "operator-settled": a person settled it — its one accepted owner is a
+//     legacy submission Santi explicitly approved this line in
+//     (settlement_approvals, lib/settlement/ledger.ts `approvalsOf`), and/or a
+//     reconciliation record (state 'reconciled') names it;
+//   - "unavailable": nothing the customer was quoted is on record — no
+//     submission names it, or only settlement's AUTOMATIC legacy calculation
+//     does (provenance 'legacy', no approval), which is an accounting
+//     construction, not a quote and not an operator's decision;
+//   - "ambiguous": the record does not establish one owner — two accepted
+//     submissions name the row (the invariant lib/settlement/ledger.ts
+//     `submissionOfRow` refuses), or its sources say different things (a
+//     portal agreement and a reconciliation record). No amount is shown and
+//     none is chosen: never by rank, never by the order rows were read in.
 
 export type ConfirmedAmount =
   | { readonly kind: "agreed"; readonly returnedCents: number; readonly replacementCents: number }
   | { readonly kind: "operator-settled" }
-  | { readonly kind: "unavailable" };
+  | { readonly kind: "unavailable" }
+  | { readonly kind: "ambiguous" };
 
 /** One submission line that names the row by its CURRENT Shopify return line. */
 export type ConfirmedSubmissionRow = {
   productsorderId: number;
+  /** The submission's id: its identity, kept so ownership is decided by it. */
+  submissionId: string;
   state: string;
   provenance: string;
   returnedCents: number;
@@ -26,24 +39,39 @@ export type ConfirmedSubmissionRow = {
   approved: boolean;
 };
 
-const RANK: Record<ConfirmedAmount["kind"], number> = { unavailable: 0, "operator-settled": 1, agreed: 2 };
-
-function amountOf(r: ConfirmedSubmissionRow): ConfirmedAmount {
-  if (r.state === "accepted" && r.provenance === "agreed") {
-    return { kind: "agreed", returnedCents: r.returnedCents, replacementCents: r.replacementCents };
+/** One row's record → what it shows. */
+function resolve(rows: readonly ConfirmedSubmissionRow[]): ConfirmedAmount {
+  const accepted = new Map<string, ConfirmedSubmissionRow>();
+  let reconciled = false;
+  for (const r of rows) {
+    if (r.state === "accepted") accepted.set(r.submissionId, r);
+    else if (r.state === "reconciled") reconciled = true;
   }
-  if (r.state === "reconciled" || r.approved) return { kind: "operator-settled" };
-  return { kind: "unavailable" };
+  if (accepted.size > 1) return { kind: "ambiguous" };
+
+  // What each source says, then whether they all say the same thing.
+  const verdicts: ConfirmedAmount[] = [];
+  const owner = Array.from(accepted.values())[0];
+  if (owner) {
+    if (owner.provenance === "agreed") {
+      verdicts.push({ kind: "agreed", returnedCents: owner.returnedCents, replacementCents: owner.replacementCents });
+    } else if (owner.approved) {
+      verdicts.push({ kind: "operator-settled" });
+    } else {
+      verdicts.push({ kind: "unavailable" });
+    }
+  }
+  if (reconciled) verdicts.push({ kind: "operator-settled" });
+  if (verdicts.length === 0) return { kind: "unavailable" };
+  return verdicts.every((v) => v.kind === verdicts[0].kind) ? verdicts[0] : { kind: "ambiguous" };
 }
 
-/** Per productsorder id; a row with no entry is "unavailable". A portal agreement wins, then an operator's settlement. */
+/** Per productsorder id; a row with no entry is "unavailable". */
 export function confirmedAmountsOf(rows: readonly ConfirmedSubmissionRow[]): Record<number, ConfirmedAmount> {
+  const byRow = new Map<number, ConfirmedSubmissionRow[]>();
+  for (const r of rows) byRow.set(r.productsorderId, [...(byRow.get(r.productsorderId) ?? []), r]);
   const out: Record<number, ConfirmedAmount> = {};
-  for (const r of rows) {
-    const next = amountOf(r);
-    const held = out[r.productsorderId];
-    if (!held || RANK[next.kind] > RANK[held.kind]) out[r.productsorderId] = next;
-  }
+  for (const [id, record] of byRow) out[id] = resolve(record);
   return out;
 }
 

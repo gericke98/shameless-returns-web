@@ -245,8 +245,8 @@ describe("prepareAdmission — persisted source", () => {
       stockSimulated: false,
       gaps: [],
       reads: [
-        { source: "shopify-return", asked: ["gid://shopify/Return/1"], startedAt: expect.any(String), finishedAt: expect.any(String) },
-        { source: "amphora-stock", asked: [V], startedAt: expect.any(String), finishedAt: expect.any(String) },
+        { callId: expect.any(String), source: "shopify-return", asked: ["gid://shopify/Return/1"], startedAt: expect.any(String), finishedAt: expect.any(String), outcome: "answered" },
+        { callId: expect.any(String), source: "amphora-stock", asked: [V], startedAt: expect.any(String), finishedAt: expect.any(String), outcome: "answered" },
       ],
       acceptedDemand: [],
     });
@@ -609,7 +609,7 @@ describe("Codex P0-1 — every required read's missing evidence reaches the reco
     carrier: null, carrier_number: null, carrier_url: null, items: [{ sku: "SKU-V", product_id: null, quantity: "1", quantity_received: "1" }],
   });
   /** The real reconciliation over the real preview (real prepareAdmission on PGlite); only Amphora's listing and Shopify's batch reads are stubbed. */
-  async function reconcile(orderId: string) {
+  async function reconcile(orderId: string, previewDeps: typeof deps = deps) {
     const { runReconciliation } = await import("@/lib/server/amphoraReconciliation");
     const { previewAutoApprove } = await import("@/lib/server/autoApprovePreview");
     const { getOrdersWithUnsettledReturns } = await import("@/db/queries");
@@ -623,7 +623,7 @@ describe("Codex P0-1 — every required read's missing evidence reaches the reco
         shopifyReturnStatuses: async (ids) => Object.fromEntries(ids.map((id) => [id, "OPEN"])),
         shortfallRows: async () => [],
         acceptedAlerts: async () => new Map(),
-        preview: (input) => previewAutoApprove({ ...input, graceDays: 0, cap: 25, deps }),
+        preview: (input) => previewAutoApprove({ ...input, graceDays: 0, cap: 25, deps: previewDeps }),
         now: () => new Date("2026-12-14T12:00:00Z"),
         config: { cap: 25, graceDays: 0 },
         protectedList: [],
@@ -634,6 +634,27 @@ describe("Codex P0-1 — every required read's missing evidence reaches the reco
     );
   }
   const admissionGaps = (report: Awaited<ReturnType<typeof reconcile>>) => report.incompleteBecause.filter((w) => w.startsWith("admission evidence"));
+
+  it("Codex P2: a preparation that throws after its first read still reports that read, by its call id", async () => {
+    await q(`INSERT INTO orders (id, order_number, shipping_country, email) VALUES ('300', '#300', 'Spain', 'c@example.com')`);
+    await q(
+      `INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price, quantity,
+         changed, action, confirmed, return_id, return_line_item_id, transaction_id, credit)
+       VALUES (31, '300', '7031', 'p', 't', 'M', 'v', '50.00', 1, false, 'DEVOLUCIÓN', true, 'gid://shopify/Return/1',
+               'gid://shopify/ReturnLineItem/31', 'gid://shopify/OrderTransaction/7', false)`
+    );
+    shopifyReturn([{ productsorderId: 31, quantity: 1, returnLineItemId: "gid://shopify/ReturnLineItem/31", fulfillmentLineItemId: "gid://shopify/FulfillmentLineItem/31" }], "300");
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const failingFees = { ...deps, feeTable: async (): Promise<never> => { throw new Error("fee table unreachable"); } };
+    const report = await reconcile("300", failingFees as any);
+    err.mockRestore();
+    expect(report.status).toBe("INCOMPLETE");
+    expect(report.autoApprove!.orders[0].error).not.toBeNull();
+    expect(report.autoApprove!.evidenceCalls.map((c) => [c.source, c.asked, c.outcome])).toEqual([
+      ["shopify-return", ["gid://shopify/Return/1"], "answered"],
+    ]);
+    expect(report.sources.find((s) => s.source === "admission:shopify-return")).toMatchObject({ required: true, attempted: true, calls: 1 });
+  });
 
   it("a Shopify return that answered 'none' is a missing gap; the armed run still refuses", async () => {
     const s = await seeded({ lines: [line(1)] });
@@ -701,6 +722,15 @@ describe("Codex P2 — admission reports every evidence read it actually made, e
     for (const r of prepared.reads) {
       expect(r.startedAt >= t0 && r.finishedAt <= t1 && r.startedAt <= r.finishedAt).toBe(true);
     }
+  });
+
+  it("each call has its own id: two reads of the same return in two preparations are two calls", async () => {
+    const s = await seeded({ lines: [line(1)] });
+    const { prepareAdmission } = await admission();
+    const one = await prepareAdmission({ kind: "persisted", submissionId: s.id }, [1]);
+    const two = await prepareAdmission({ kind: "persisted", submissionId: s.id }, [1]);
+    expect(one.reads[0].callId).not.toBe(two.reads[0].callId);
+    expect(one.reads[0].callId).toMatch(/^[0-9a-f-]{36}$/);
   });
 
   it("a refusal before any read reports none", async () => {

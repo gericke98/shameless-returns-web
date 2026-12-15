@@ -162,8 +162,12 @@ PATCH. Each is fixed at its source, on this branch, one commit each:
   `simulatedEarlier`. A prospective outcome held because its stock read failed still reports `stockSimulated: true`.
 - **Stock failures (F9).** These are structured where they arise: kind, variant or SKU id, and status only. The error
   text goes only to the log, never to a preview, a report or an identity.
-- **Source timings (P2).** Each source reports `required`, `attempted`, its real call windows (null when not
-  attempted) and the calls made. Protected reads have their own phase.
+- **Source timings (P2; coordinator decision 3).** Each source reports `required`, `attempted`, its real call
+  windows (null when not attempted) and the calls made. Protected reads have their own phase. Every evidence call
+  carries an explicit `callId`, minted when it starts, and its outcome (`answered` or `threw`). The call is recorded
+  in the preview's `evidenceCalls` journal when it ends, whether or not the preparation that made it succeeds.
+  The reconciliation aggregates by `callId`, never by object identity, so a serialized preview reports the same
+  calls.
 - **Shortfall simulation (P2).** Cases are keyed by (return, SKU) in a nested map, the table's conflict target. A case
   seen short again moves to the order that saw it, as the upsert does.
 - **Fee parity.** The armed legacy recording (`recordLegacySubmissionFor`) reads `readFeeTable`, uncached, as the

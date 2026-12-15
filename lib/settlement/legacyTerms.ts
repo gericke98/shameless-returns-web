@@ -7,6 +7,7 @@
 // `deps`, so a script outside Next can build the same terms.
 //
 // NOT "use server".
+import { randomUUID } from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
 import type { orders, productsOrder } from "@/db/schema";
 import { buildAgreement, type Agreement } from "@/lib/agreement";
@@ -66,25 +67,41 @@ export type EvidenceSource = EvidenceGap["source"];
  * of anything else, and never one made up when no read happened.
  */
 export type EvidenceRead = {
+  /**
+   * This call's own id, minted when the call starts (rule 4): the same call
+   * keeps it through copies and serialization, and two calls never share it —
+   * even with identical sources, ids asked and timestamps.
+   */
+  callId: string;
   source: EvidenceSource;
   /** A Shopify return gid, an order id, or the replacement variants a stock check asked about. */
   asked: string[];
   startedAt: string;
   finishedAt: string;
+  /** Whether the call returned (whatever it answered) or threw. */
+  outcome: "answered" | "threw";
 };
 
-/** Runs one evidence read and reports its real window to `observe`. */
+/**
+ * Runs one evidence read and reports it to `observe` when it ends, whether it
+ * answered or threw — so the call is known even when the preparation that made
+ * it later fails.
+ */
 export async function observed<T>(
   observe: ((read: EvidenceRead) => void) | undefined,
   source: EvidenceSource,
   asked: string[],
   run: () => Promise<T>
 ): Promise<T> {
+  const callId = randomUUID();
   const startedAt = new Date().toISOString();
+  let outcome: EvidenceRead["outcome"] = "threw";
   try {
-    return await run();
+    const value = await run();
+    outcome = "answered";
+    return value;
   } finally {
-    observe?.({ source, asked, startedAt, finishedAt: new Date().toISOString() });
+    observe?.({ callId, source, asked, startedAt, finishedAt: new Date().toISOString(), outcome });
   }
 }
 

@@ -181,6 +181,12 @@ export type PrepareOptions = {
    * prospective stock check would otherwise reuse the units they promise.
    */
   simulatedDemand?: readonly DemandLine[];
+  /**
+   * Told of every evidence call as it ends (Codex P2), independently of how
+   * the preparation ends: a preparation that throws after a read still
+   * reports that read here. The outcome's own `reads` lists the same calls.
+   */
+  observe?: (read: EvidenceRead) => void;
 };
 
 export async function prepareAdmission(
@@ -261,6 +267,7 @@ export async function prepareAdmission(
     coverage: (check) => exchangeCoverage(submission.id, check),
     stockSimulated: false,
     reads: [],
+    observe: options.observe,
     acceptedDemand: [],
   });
 }
@@ -285,7 +292,10 @@ async function prepareProspective(
   // From here on the agreement's membership is known: only the asked rows of this basket.
   const inBasket = asked.filter((id) => basket.includes(id));
   const reads: EvidenceRead[] = [];
-  const built = await legacyTerms(found.order, found.basket, found.all, deps, (r) => reads.push(r));
+  const built = await legacyTerms(found.order, found.basket, found.all, deps, (r) => {
+    reads.push(r);
+    options.observe?.(r);
+  });
   if (!built.ok) {
     return {
       kind: "held",
@@ -348,6 +358,7 @@ async function prepareProspective(
     coverage: (check) => acceptCoverage(check, options.simulatedDemand ?? []),
     stockSimulated: true,
     reads,
+    observe: options.observe,
     // What `openDemandWhere` (ledger.ts) will count for it once recorded: its CAMBIO lines.
     acceptedDemand: built.terms.lines
       .filter((l) => l.action === "CAMBIO")
@@ -371,6 +382,8 @@ async function planFromAgreement(input: {
   stockSimulated: boolean;
   /** Evidence reads already made for this agreement (a prospective one's legacy terms). */
   reads: EvidenceRead[];
+  /** The caller's sink for every evidence call this makes (PrepareOptions.observe). */
+  observe: ((read: EvidenceRead) => void) | undefined;
   acceptedDemand: DemandLine[];
 }): Promise<PreparedAdmission> {
   const { submission, lines, admitIds, approved, existing, order } = input;
@@ -379,7 +392,10 @@ async function planFromAgreement(input: {
   // and every read's real window.
   const gaps: EvidenceGap[] = [];
   const reads: EvidenceRead[] = [...input.reads];
-  const observe = (r: EvidenceRead) => reads.push(r);
+  const observe = (r: EvidenceRead) => {
+    reads.push(r);
+    input.observe?.(r);
+  };
   const held = (reason: string, gap: EvidenceGap | null = null, stockSimulated = false): PreparedAdmission => ({
     kind: "held",
     reason,

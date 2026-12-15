@@ -195,6 +195,13 @@ export type CappedForecast = {
 export type PreviewReport = {
   orders: OrderPreview[];
   forecast: CappedForecast;
+  /**
+   * Every evidence call admission made in this preview, once each, by its own
+   * `callId` (Codex P2) — recorded as each call ends, so a call whose
+   * preparation later threw is still here. Outcomes' `reads` list the same
+   * calls; a cached outcome reused by the forecast made no new call.
+   */
+  evidenceCalls: EvidenceRead[];
   totals: {
     evaluated: number;
     gateYes: number;
@@ -348,7 +355,8 @@ async function admissionsFor(
   submissionOf: ReadonlyMap<number, string>,
   ask: Ask,
   deps: LegacyDeps | undefined,
-  scenario: Scenario
+  scenario: Scenario,
+  observe: (read: EvidenceRead) => void
 ): Promise<SubmissionPreview[]> {
   const out: SubmissionPreview[] = [];
   const bySubmission = new Map<string, number[]>();
@@ -361,7 +369,7 @@ async function admissionsFor(
   for (const [submissionId, ids] of Array.from(bySubmission)) {
     out.push(
       await ask("persisted", orderId, `p:${submissionId}:${ids.join(",")}`, [], () =>
-        prepareAdmission({ kind: "persisted", submissionId }, ids, deps)
+        prepareAdmission({ kind: "persisted", submissionId }, ids, deps, { observe })
       )
     );
   }
@@ -375,7 +383,7 @@ async function admissionsFor(
       // The answer depends on the demand simulated before it, so that is part of the key.
       `l:${orderId}:${ids.join(",")}|${JSON.stringify(earlier)}`,
       earlier,
-      () => prepareAdmission({ kind: "prospective-legacy", orderId, rowIds: ids }, ids, deps, { simulatedDemand })
+      () => prepareAdmission({ kind: "prospective-legacy", orderId, rowIds: ids }, ids, deps, { simulatedDemand, observe })
     );
     out.push(preview);
     if (preview.acceptedDemand.length) {
@@ -456,6 +464,8 @@ export async function previewAutoApprove(input: {
   };
 
   const orders: OrderPreview[] = [];
+  const evidenceCalls: EvidenceRead[] = [];
+  const observe = (read: EvidenceRead) => evidenceCalls.push(read);
   const uncapped = newScenario();
   const verdicts = new Map<string, number[]>();
   const submissionOfByOrder = new Map<string, Map<number, string>>();
@@ -509,7 +519,7 @@ export async function previewAutoApprove(input: {
           if (owner) submissionOf.set(id, owner);
         }
         submissionOfByOrder.set(orderId, submissionOf);
-        preview.submissions = await admissionsFor(orderId, ids, submissionOf, ask, input.deps, uncapped);
+        preview.submissions = await admissionsFor(orderId, ids, submissionOf, ask, input.deps, uncapped, observe);
       }
     } catch (error) {
       // One order's failure is reported, never alerted or retried here.
@@ -541,7 +551,7 @@ export async function previewAutoApprove(input: {
     try {
       const reached = new Set<number>(take);
       if (take.length) {
-        for (const submission of await admissionsFor(order.orderId, take, submissionOf, ask, input.deps, capped)) {
+        for (const submission of await admissionsFor(order.orderId, take, submissionOf, ask, input.deps, capped, observe)) {
           const countsLines = countedOnSuccess(submission, order.existing);
           const existingExecution = existingExecutionOf(submission, order.existing);
           forecast.admissions.push({ order: order.order, orderId: order.orderId, requested: take, submission, countsLines, existingExecution });
@@ -572,6 +582,7 @@ export async function previewAutoApprove(input: {
   return {
     orders,
     forecast,
+    evidenceCalls,
     totals: {
       evaluated: orders.length,
       gateYes: orders.filter((o) => o.gate.settle).length,

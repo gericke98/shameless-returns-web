@@ -695,12 +695,15 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
       ...autoApprove.orders.flatMap((o) => o.submissions.map((s) => ({ order: o.orderId, s }))),
       ...autoApprove.forecast.admissions.map((a) => ({ order: a.orderId, s: a.submission })),
     ];
-    // Each admission source from the reads admission actually made (Codex
-    // P2): the forecast reuses the uncapped outcome's reads when it asks the
-    // same thing, so each measured call is counted once.
-    const measured = Array.from(new Set(outcomes.flatMap((o) => o.s.reads)));
+    // Each admission source from the calls admission actually made (Codex
+    // P2): the preview's call journal, one entry per call by its own
+    // `callId` — never by object identity, and including calls whose
+    // preparation later threw.
+    const byCall = new Map(autoApprove.evidenceCalls.map((c) => [c.callId, c]));
+    const measured = Array.from(byCall.values());
     for (const source of ADMISSION_SOURCES) {
       const calls = measured.filter((r) => r.source === source);
+      const threw = calls.filter((c) => c.outcome === "threw");
       const gaps = outcomes.filter((o) => o.s.gaps.some((g) => g.source === source));
       reads.push({
         source: `admission:${source}`,
@@ -709,8 +712,11 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
         calls: calls.length,
         startedAt: calls.length ? calls.map((c) => c.startedAt).sort()[0] : null,
         finishedAt: calls.length ? calls.map((c) => c.finishedAt).sort().reverse()[0] : null,
-        complete: gaps.length === 0,
-        detail: gaps.length ? `${gaps.length} outcome(s) without this evidence` : calls.length ? null : "no admission needed it",
+        complete: gaps.length === 0 && threw.length === 0,
+        detail: [
+          gaps.length ? `${gaps.length} outcome(s) without this evidence` : null,
+          threw.length ? `${threw.length} call(s) threw` : null,
+        ].filter(Boolean).join("; ") || (calls.length ? null : "no admission needed it"),
       });
     }
     const seenGap = new Set<string>();

@@ -47,6 +47,7 @@ const order = (id: string, over: Partial<ReconcileOrder> = {}): ReconcileOrder =
 });
 
 const emptyPreview = (orders: ReconcileOrder[]): PreviewReport => ({
+  evidenceCalls: [],
   orders: orders.map((o) => ({
     order: String(o.orderNumber), orderId: String(o.id), gate: { settle: false, reason: "no-amphora-record" },
     amphoraReturnId: null, existing: [], submissions: [], error: null,
@@ -222,11 +223,13 @@ describe("reconciliation — completeness", () => {
         preview: async (input) => {
           const p = emptyPreview(input.orders);
           p.orders[0].gate = { settle: true, lines: [1000] };
+          const call = { callId: "call-1", source: "shopify-return" as const, asked: ["gid://shopify/Return/100"], ...WINDOW, outcome: "answered" as const };
           p.orders[0].submissions = [outcome({
             outcome: "held", heldReason: "(any text)",
             gaps: [{ source: "shopify-return", id: "gid://shopify/Return/100", gap: "unreadable" }],
-            reads: [{ source: "shopify-return", asked: ["gid://shopify/Return/100"], ...WINDOW }],
+            reads: [call],
           })];
+          p.evidenceCalls = [call];
           return p;
         },
       }),
@@ -616,28 +619,54 @@ describe("reconciliation — source inventory: every source is read, and each on
 });
 
 describe("reconciliation — source timings are the calls actually made (Codex P2)", () => {
+  const call = (callId: string, source: "shopify-return" | "amphora-stock", asked: string, startedAt: string, finishedAt: string) =>
+    ({ callId, source, asked: [asked], startedAt, finishedAt, outcome: "answered" as const });
+  const a = call("call-a", "shopify-return", "gid://shopify/Return/100", "2026-12-14T12:00:01.000Z", "2026-12-14T12:00:02.000Z");
+  const b = call("call-b", "amphora-stock", "gid://shopify/ProductVariant/7", "2026-12-14T12:00:03.000Z", "2026-12-14T12:00:05.000Z");
+  const c = call("call-c", "shopify-return", "gid://shopify/Return/200", "2026-12-14T12:00:04.000Z", "2026-12-14T12:00:06.000Z");
+  /** A preview whose forecast reuses order 100's outcome; the journal lists each call once. */
+  const twoOrders = (input: { orders: ReconcileOrder[] }) => {
+    const p = emptyPreview(input.orders);
+    const shared = outcome({ reads: [a, b] });
+    p.orders[0].submissions = [shared];
+    p.orders[1].submissions = [outcome({ reads: [c] })];
+    p.forecast.admissions = [{ order: "#100", orderId: "100", requested: [1000], countsLines: 1, existingExecution: { ready: [], afterPredecessor: [], dependencyBlocked: [], refused: [] }, submission: shared }];
+    p.evidenceCalls = [a, b, c];
+    return p;
+  };
+  const by = (report: Awaited<ReturnType<typeof runReconciliation>>, name: string) => report.sources.find((s) => s.source === name)!;
+
   it("each admission source aggregates its own measured calls, once each even when the forecast reuses an outcome", async () => {
-    const a = { source: "shopify-return" as const, asked: ["gid://shopify/Return/100"], startedAt: "2026-12-14T12:00:01.000Z", finishedAt: "2026-12-14T12:00:02.000Z" };
-    const b = { source: "amphora-stock" as const, asked: ["gid://shopify/ProductVariant/7"], startedAt: "2026-12-14T12:00:03.000Z", finishedAt: "2026-12-14T12:00:05.000Z" };
-    const c = { source: "shopify-return" as const, asked: ["gid://shopify/Return/200"], startedAt: "2026-12-14T12:00:04.000Z", finishedAt: "2026-12-14T12:00:06.000Z" };
+    const report = await runReconciliation(sources({ orders: [order("100"), order("200")], preview: async (input) => twoOrders(input) }), "abc");
+    expect(by(report, "admission:shopify-return")).toMatchObject({ required: true, attempted: true, calls: 2, startedAt: a.startedAt, finishedAt: c.finishedAt, complete: true });
+    expect(by(report, "admission:amphora-stock")).toMatchObject({ calls: 1, startedAt: b.startedAt, finishedAt: b.finishedAt });
+    expect(by(report, "admission:shopify-paying-order")).toMatchObject({ required: false, attempted: false, calls: 0, startedAt: null, finishedAt: null });
+  });
+
+  it("a serialized (JSON round-tripped) preview reports the same calls: identity is the call id, never the object", async () => {
+    const report = await runReconciliation(
+      sources({ orders: [order("100"), order("200")], preview: async (input) => JSON.parse(JSON.stringify(twoOrders(input))) }),
+      "abc"
+    );
+    expect(by(report, "admission:shopify-return")).toMatchObject({ calls: 2, complete: true });
+    expect(by(report, "admission:amphora-stock")).toMatchObject({ calls: 1 });
+  });
+
+  it("two distinct calls with identical timestamps and ids asked are two calls", async () => {
+    const twin = { ...a, callId: "call-a2" };
     const report = await runReconciliation(
       sources({
-        orders: [order("100"), order("200")],
+        orders: [order("100")],
         preview: async (input) => {
           const p = emptyPreview(input.orders);
-          const shared = outcome({ reads: [a, b] });
-          p.orders[0].submissions = [shared];
-          p.orders[1].submissions = [outcome({ reads: [c] })];
-          p.forecast.admissions = [{ order: "#100", orderId: "100", countsLines: 1, existingExecution: { ready: [], afterPredecessor: [], dependencyBlocked: [], refused: [] }, submission: shared } as any];
+          p.orders[0].submissions = [outcome({ reads: [a] }), outcome({ reads: [twin] })];
+          p.evidenceCalls = [a, twin];
           return p;
         },
       }),
       "abc"
     );
-    const by = (name: string) => report.sources.find((s) => s.source === name)!;
-    expect(by("admission:shopify-return")).toMatchObject({ required: true, attempted: true, calls: 2, startedAt: a.startedAt, finishedAt: c.finishedAt, complete: true });
-    expect(by("admission:amphora-stock")).toMatchObject({ calls: 1, startedAt: b.startedAt, finishedAt: b.finishedAt });
-    expect(by("admission:shopify-paying-order")).toMatchObject({ required: false, attempted: false, calls: 0, startedAt: null, finishedAt: null });
+    expect(by(report, "admission:shopify-return")).toMatchObject({ calls: 2 });
   });
 
   it("the protected reads are their own phase, outside the preview's", async () => {

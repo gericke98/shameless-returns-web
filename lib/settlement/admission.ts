@@ -114,6 +114,12 @@ export type PreparedAdmission =
       reads: EvidenceRead[];
       /** See `plan`. */
       acceptedDemand: DemandLine[];
+      /**
+       * True when the refusal came from a stock check that simulated
+       * acceptance now (a prospective legacy submission whose stock read
+       * failed); false for every other refusal.
+       */
+      stockSimulated: boolean;
       /** The hold that refuses it (blocking, or resolved by hand), by id (review F2); null for any other refusal. */
       holdId: string | null;
     }
@@ -202,6 +208,7 @@ export async function prepareAdmission(
     gaps: [],
     reads: [],
     acceptedDemand: [],
+    stockSimulated: false,
     holdId,
   });
   const loaded = await loadSubmission(submissionId);
@@ -267,12 +274,12 @@ async function prepareProspective(
 ): Promise<PreparedAdmission> {
   const first = source.rowIds[0];
   if (first === undefined) {
-    return { kind: "held", reason: "nothing-requested", submissionId: null, requested: [], expanded: null, basket: [], gaps: [], reads: [], acceptedDemand: [], holdId: null };
+    return { kind: "held", reason: "nothing-requested", submissionId: null, requested: [], expanded: null, basket: [], gaps: [], reads: [], acceptedDemand: [], stockSimulated: false, holdId: null };
   }
   const found = await legacyBasketFor(source.orderId, first);
   // No basket yet: the refusal is about the row the basket was looked up from, and only it.
   if (!found.ok) {
-    return { kind: "held", reason: found.held, submissionId: null, requested: [first], expanded: null, basket: [], gaps: [], reads: [], acceptedDemand: [], holdId: null };
+    return { kind: "held", reason: found.held, submissionId: null, requested: [first], expanded: null, basket: [], gaps: [], reads: [], acceptedDemand: [], stockSimulated: false, holdId: null };
   }
   const basket = found.basket.map((r) => r.id).sort((a, b) => a - b);
   // From here on the agreement's membership is known: only the asked rows of this basket.
@@ -290,6 +297,7 @@ async function prepareProspective(
       gaps: built.unreadable ? [built.unreadable] : [],
       reads,
       acceptedDemand: [],
+      stockSimulated: false,
       holdId: null,
     };
   }
@@ -372,7 +380,7 @@ async function planFromAgreement(input: {
   const gaps: EvidenceGap[] = [];
   const reads: EvidenceRead[] = [...input.reads];
   const observe = (r: EvidenceRead) => reads.push(r);
-  const held = (reason: string, gap: EvidenceGap | null = null): PreparedAdmission => ({
+  const held = (reason: string, gap: EvidenceGap | null = null, stockSimulated = false): PreparedAdmission => ({
     kind: "held",
     reason,
     submissionId,
@@ -382,6 +390,7 @@ async function planFromAgreement(input: {
     gaps: gap ? [...gaps, gap] : [...gaps],
     reads: [...reads],
     acceptedDemand: input.acceptedDemand,
+    stockSimulated,
     holdId: null,
   });
   const rows = new Map(
@@ -464,12 +473,12 @@ async function planFromAgreement(input: {
     const asked = Array.from(new Set(lines.map((l) => l.variantGid))).sort();
     const coverage = await observed(observe, "amphora-stock", asked, () => input.coverage(lines));
     if (coverage.kind === "unreadable") {
-      return held(`stock-unreadable:${stockFailureReason(coverage.failure)}`, {
-        source: "amphora-stock",
-        variants: asked,
-        gap: "unreadable",
-        failure: coverage.failure,
-      });
+      return held(
+        `stock-unreadable:${stockFailureReason(coverage.failure)}`,
+        { source: "amphora-stock", variants: asked, gap: "unreadable", failure: coverage.failure },
+        // The check that failed was the simulated one (Codex P1 provenance).
+        input.stockSimulated
+      );
     }
     if (coverage.kind === "short") {
       return {

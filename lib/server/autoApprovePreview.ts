@@ -137,26 +137,23 @@ export type OrderPreview = {
 };
 
 /**
- * What a capped armed run would do — a forecast, never an exact execution
- * plan (review F5, Codex P1). It walks the orders with the armed run's own
- * capacity rules (lib/autoApproveCap.ts): the counted lines on entry decide
- * how many of an order's lines are asked for, sliced before anything is
- * settled. `admissions` is that walk when every effect succeeds.
+ * What a capped armed run would do when every effect succeeds — the baseline
+ * armed traversal, never an exact execution plan (review F5). It walks the
+ * orders with the armed run's own capacity rules (lib/autoApproveCap.ts): the
+ * lines counted on entry decide how many of an order's lines are asked for,
+ * sliced before anything is settled.
  *
- * A rejected effect reports its line `held:rejected:<kind>`, which does not
- * count, so a later order can be entered with more capacity. `contingent`
- * lists exactly those capacities a prior transition could reach: an order's
- * row i is asked for only if at least `requiresFreedLines` counted lines of
- * EARLIER orders are rejected — never more than those orders could free
- * (`freeableBefore`). A row expansion already admitted is not contingent.
- * Each contingent step carries admission's regrouped outcome for exactly the
- * rows the run would then ask for.
+ * Rows the baseline does not reach are listed in `notReached`, with no
+ * prediction. A rejected effect frees capacity in the real run, but which later
+ * rows that lets in depends on outcomes that are unknown before the run, so it
+ * is not forecast (plan Rev 5, coordinator decision 1): the first armed run is
+ * checked from the ledger by correlation key instead.
  */
 export type CappedForecast = {
   cap: number;
   /** True when some gate-eligible line is outside the admitted membership. */
   capped: boolean;
-  basis: "admitted assumes every effect succeeds; contingent lists what a rejected effect could let in";
+  basis: "the baseline armed traversal when every effect succeeds; rows past it are not reached and not predicted";
   /** Admitted membership: what the run admits when every effect succeeds, in the run's order. */
   admissions: Array<{
     order: string;
@@ -166,33 +163,17 @@ export type CappedForecast = {
     submission: SubmissionPreview;
     /** Lines this admission counts against the cap if its effects succeed (settlement's line status, simulated). */
     countsLines: number;
-    /** Of those, the lines an effect run now could leave `held:rejected` — the most a rejection here can free. */
-    freeableLines: number;
     /**
      * Operations already in the ledger for this submission, by what the run
-     * would do with them (the production readiness predicate): run now, run
-     * only after a predecessor succeeds, or not run because a predecessor
-     * cannot finish. Admission passed its hold and holder checks to plan, so
-     * no submission-level restriction applies on top.
+     * would do with them: run now, run only after a predecessor succeeds, or
+     * not run (a predecessor cannot finish, or the ledger would refuse it).
      */
     existingExecution: ExistingExecution;
   }>;
   /** Lines the admitted membership counts when every effect succeeds. */
   lines: number;
-  contingent: Array<{
-    order: string;
-    orderId: string;
-    /** The row this capacity step newly asks for. */
-    row: number;
-    /** Counted lines of earlier orders that must be rejected for the run to ask for it. */
-    requiresFreedLines: number;
-    /** The most counted lines earlier orders' effects could free; never below requiresFreedLines. */
-    freeableBefore: number;
-    /** What the run would then ask of the order (requested membership)… */
-    requested: number[];
-    /** …and admission's outcome for it, regrouped (expanded membership in each). */
-    submissions: SubmissionPreview[];
-  }>;
+  /** Gate-eligible rows the baseline traversal does not reach this run, by order. Not a prediction of anything. */
+  notReached: Array<{ order: string; orderId: string; rows: number[] }>;
 };
 
 export type PreviewReport = {
@@ -295,7 +276,7 @@ function submissionPreview(
     acceptedDemand: p.acceptedDemand,
   };
   if (p.kind === "held") {
-    return { ...base, expanded: p.expanded, outcome: "held", heldReason: p.reason, stockShort: null, stockSimulated: false, newOps: [] };
+    return { ...base, expanded: p.expanded, outcome: "held", heldReason: p.reason, stockShort: null, stockSimulated: p.stockSimulated, newOps: [] };
   }
   if (p.kind === "stock-short") {
     return {
@@ -338,7 +319,6 @@ type Ask = (
 type Scenario = { demand: DemandLine[]; recorded: string[] };
 
 const newScenario = (): Scenario => ({ demand: [], recorded: [] });
-const snapshotOf = (s: Scenario): Scenario => ({ demand: [...s.demand], recorded: [...s.recorded] });
 
 /**
  * What admission would do for `rows` of one order: grouped by the accepted
@@ -417,15 +397,13 @@ function executionOf(submission: SubmissionPreview, existing: ExistingGroup[]): 
  * admitted line when every effect run now succeeds, and so what it counts
  * against the cap (`countsAgainstCap`). A line counts unless it has no
  * operation (`held:not-admitted`) or keeps a rejected one this run does not
- * re-run; an unresolved one counts whatever happens. It is freeable when an
- * operation run now could leave it `held:rejected` instead.
+ * re-run; an unresolved one counts whatever happens.
  */
-function countedOnSuccess(submission: SubmissionPreview, existing: ExistingGroup[]): { countsLines: number; freeableLines: number } {
-  if (submission.outcome !== "plan") return { countsLines: 0, freeableLines: 0 };
+function countedOnSuccess(submission: SubmissionPreview, existing: ExistingGroup[]): number {
+  if (submission.outcome !== "plan") return 0;
   const runsNow = (o: ExistingOp) => o.readiness === "ready" || o.readiness === "after-predecessor";
   const ops = existingOpsOf(submission, existing);
   let countsLines = 0;
-  let freeableLines = 0;
   for (const line of submission.expanded ?? []) {
     const planned = submission.newOps.filter((o) => o.members.includes(line));
     const mine = ops.filter((o) => o.members.includes(line));
@@ -434,9 +412,8 @@ function countedOnSuccess(submission: SubmissionPreview, existing: ExistingGroup
     const staysRejected = mine.some((o) => o.state === "rejected" && !runsNow(o));
     if (!unresolved && staysRejected) continue; // held:rejected, this run cannot change it
     countsLines += 1;
-    if (!unresolved && (planned.length > 0 || mine.some(runsNow))) freeableLines += 1;
   }
-  return { countsLines, freeableLines };
+  return countsLines;
 }
 
 export async function previewAutoApprove(input: {
@@ -531,54 +508,33 @@ export async function previewAutoApprove(input: {
   const forecast: CappedForecast = {
     cap: input.cap,
     capped: false,
-    basis: "admitted assumes every effect succeeds; contingent lists what a rejected effect could let in",
+    basis: "the baseline armed traversal when every effect succeeds; rows past it are not reached and not predicted",
     admissions: [],
     lines: 0,
-    contingent: [],
+    notReached: [],
   };
-  /** Counted lines earlier admissions could free by a rejected effect. */
-  let freeable = 0;
   const capped = newScenario();
   for (const order of orders) {
     if (order.error || !order.gate.settle) continue;
     const ids = verdicts.get(order.orderId) ?? [];
     const submissionOf = submissionOfByOrder.get(order.orderId) ?? new Map<number, string>();
     const countedOnEntry = forecast.lines;
-    const freeableOnEntry = freeable;
-    // A contingent step replaces this order's admitted slice, so it sees only
-    // the demand recorded before the order.
-    const onEntry = snapshotOf(capped);
     const { take, cut } = capReached(input.cap, countedOnEntry) ? { take: [] as number[], cut: ids.length > 0 } : admitUnderCap(ids, input.cap, countedOnEntry);
     if (cut) forecast.capped = true;
     try {
-      const admitted = new Set<number>();
+      const reached = new Set<number>(take);
       if (take.length) {
         for (const submission of await admissionsFor(order.orderId, take, submissionOf, ask, input.deps, capped)) {
-          const counted = countedOnSuccess(submission, order.existing);
+          const countsLines = countedOnSuccess(submission, order.existing);
           const existingExecution = executionOf(submission, order.existing);
-          forecast.admissions.push({ order: order.order, orderId: order.orderId, requested: take, submission, ...counted, existingExecution });
-          forecast.lines += counted.countsLines;
-          freeable += counted.freeableLines;
-          if (submission.outcome === "plan") for (const id of submission.expanded ?? []) admitted.add(id);
+          forecast.admissions.push({ order: order.order, orderId: order.orderId, requested: take, submission, countsLines, existingExecution });
+          forecast.lines += countsLines;
+          // An exchange expansion reaches rows beyond the slice.
+          if (submission.outcome === "plan") for (const id of submission.expanded ?? []) reached.add(id);
         }
       }
-      // The capacities a prior rejection could open at this order: row i is
-      // asked for when the lines counted on entry are at most cap − (i + 1).
-      for (let i = take.length; i < ids.length; i += 1) {
-        if (admitted.has(ids[i])) continue; // the exchange expansion already admitted it
-        const requiresFreedLines = countedOnEntry - input.cap + i + 1;
-        if (requiresFreedLines > freeableOnEntry) break; // no earlier transition can free that much
-        const requested = ids.slice(0, i + 1);
-        forecast.contingent.push({
-          order: order.order,
-          orderId: order.orderId,
-          row: ids[i],
-          requiresFreedLines,
-          freeableBefore: freeableOnEntry,
-          requested,
-          submissions: await admissionsFor(order.orderId, requested, submissionOf, ask, input.deps, snapshotOf(onEntry)),
-        });
-      }
+      const rows = ids.filter((id) => !reached.has(id));
+      if (rows.length) forecast.notReached.push({ order: order.order, orderId: order.orderId, rows });
     } catch (error) {
       console.error(`[auto-approve preview] forecast for order ${order.orderId} failed:`, describeError(error));
       order.error = order.error ?? safeErrorOf("preview:forecast", error);

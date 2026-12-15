@@ -203,6 +203,7 @@ describe("prepareAdmission — persisted source", () => {
       gaps: [],
       reads: [],
       acceptedDemand: [],
+      stockSimulated: false,
       holdId,
     });
   });
@@ -364,7 +365,7 @@ describe("prepareAdmission — exact membership on every refusal (review F7)", (
         feeTable: async () => ({}),
         catalogue: async () => [],
       })
-    ).toEqual({ kind: "held", reason: "reconciliation-done", submissionId: null, requested: [41], expanded: null, basket: [], gaps: [], reads: [], acceptedDemand: [], holdId: null });
+    ).toEqual({ kind: "held", reason: "reconciliation-done", submissionId: null, requested: [41], expanded: null, basket: [], gaps: [], reads: [], acceptedDemand: [], stockSimulated: false, holdId: null });
   });
 
   it("a persisted refusal after expansion keeps the expanded membership (the exchange sibling)", async () => {
@@ -771,10 +772,17 @@ describe("Codex P1 — a prospective exchange's stock check sees the demand the 
     expect(report.orders[1].submissions[0]).toMatchObject({ outcome: "stock-short", simulatedEarlier: ["prospective:300:31"] });
   });
 
-  it("capped: a contingent step sees only the demand recorded before its order", async () => {
-    // Order 300's exchange is rejected-able (freeable), so order 400's row is contingent on it — and still short, since 300 stays recorded.
+  it("a failed prospective stock read is held, and still says its coverage was simulated", async () => {
+    stock.failure = { kind: "amphora-http", status: 503 };
+    const report = await preview(25);
+    expect(report.orders[0].submissions[0]).toMatchObject({
+      source: "prospective-legacy", outcome: "held", heldReason: "stock-unreadable:amphora-http:503", stockSimulated: true,
+    });
+  });
+
+  it("capped: the row past the cap is listed as not reached, with no outcome predicted for it", async () => {
     const report = await preview(1);
-    expect(report.forecast.contingent.map((c) => [c.orderId, c.row, c.requiresFreedLines])).toEqual([["400", 41, 1]]);
-    expect(report.forecast.contingent[0].submissions[0]).toMatchObject({ outcome: "stock-short", simulatedEarlier: ["prospective:300:31"] });
+    expect(report.forecast.notReached).toEqual([{ order: "#400", orderId: "400", rows: [41] }]);
+    expect(report.forecast).not.toHaveProperty("contingent");
   });
 });

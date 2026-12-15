@@ -52,8 +52,8 @@ const emptyPreview = (orders: ReconcileOrder[]): PreviewReport => ({
     amphoraReturnId: null, existing: [], submissions: [], error: null,
   })),
   forecast: {
-    cap: 25, capped: false, admissions: [], lines: 0, contingent: [],
-    basis: "admitted assumes every effect succeeds; contingent lists what a rejected effect could let in",
+    cap: 25, capped: false, admissions: [], lines: 0, notReached: [],
+    basis: "the baseline armed traversal when every effect succeeds; rows past it are not reached and not predicted",
   },
   totals: { evaluated: orders.length, gateYes: 0, plannedLines: 0, forecastLines: 0, held: {}, errors: 0 },
 });
@@ -245,7 +245,7 @@ describe("reconciliation — completeness", () => {
         orders: [order("100")],
         preview: async (input) => {
           const p = emptyPreview(input.orders);
-          p.forecast.admissions = [{ order: "#100", orderId: "100", requested: [1000], countsLines: 0, freeableLines: 0, existingExecution: { ready: [], afterPredecessor: [], dependencyBlocked: [] }, submission: outcome({
+          p.forecast.admissions = [{ order: "#100", orderId: "100", requested: [1000], countsLines: 0, existingExecution: { ready: [], afterPredecessor: [], dependencyBlocked: [] }, submission: outcome({
             outcome: "held", heldReason: "x",
             gaps: [{ source: "shopify-paying-order", id: "100", gap: "unreadable" }],
           }) }];
@@ -729,25 +729,6 @@ describe("reconciliation — the --protected file must equal the operator-hold r
     const lookalike = "448ab590-ffff-4fff-8fff-ffffffffffff";
     const prefix = await run([{ submissionId: A.sub, expectedHoldId: A.hold }, { submissionId: lookalike, expectedHoldId: B.hold }], [rosterHold(A.sub, A.hold), rosterHold(B.sub, B.hold)]);
     expect(prefix.protectedRoster).toMatchObject({ missing: [B.sub], unexpected: [lookalike] });
-  });
-});
-
-describe("reconciliation — a gap only in a contingent forecast outcome still makes it INCOMPLETE (Codex P1)", () => {
-  it("reads every outcome the forecast holds", async () => {
-    const report = await runReconciliation(
-      sources({
-        orders: [order("100")],
-        preview: async (input) => {
-          const p = emptyPreview(input.orders);
-          p.forecast.contingent = [{ order: "#100", orderId: "100", row: 1000, requiresFreedLines: 1, freeableBefore: 1, requested: [1000], submissions: [outcome({
-            outcome: "held", heldReason: "x", gaps: [{ source: "shopify-return", id: "gid://shopify/Return/100", gap: "missing" }],
-          })] }];
-          return p;
-        },
-      }),
-      "abc"
-    );
-    expect(report.incompleteBecause).toEqual(["admission evidence missing: shopify-return gid://shopify/Return/100 (order 100)"]);
   });
 });
 

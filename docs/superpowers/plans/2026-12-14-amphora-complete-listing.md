@@ -140,15 +140,21 @@ PATCH. Each is fixed at its source, on this branch, one commit each:
   own query. `--protected` must equal it exactly, by full submission id. Missing, unexpected and unresolved (a roster
   hold that is not done by hand) ids are reported, and any difference makes the report INCOMPLETE. No identity is
   inferred from names or prefixes. Rollout step 1's list above is therefore checked against the roster, not trusted.
-- **Capped forecast (P1).** The forecast uses the armed run's own capacity rules (`lib/autoApproveCap.ts`, shared
-  with the route). `admissions` gives each order's requested slice and admission's expanded membership. `contingent`
-  lists only the rows that a rejection of earlier counted lines can reach (`requiresFreedLines ≤ freeableBefore`). An
-  expansion that is already admitted is never contingent.
+- **Capped forecast (P1; coordinator decision 1 after Codex's second code review).** The forecast reports only the
+  baseline armed traversal: the orders and rows the run reaches when every effect succeeds, using the armed run's
+  own capacity rules (`lib/autoApproveCap.ts`, shared with the route). Rows past it are listed in `notReached`, and
+  no outcome is predicted for them. The contingent forecast is removed entirely: its code, its fields and its tests.
+  Why: a rejected effect frees capacity, but which later rows that lets in depends on the outcome of every
+  intervening operation. Those outcomes include unresolved operations that count anyway, refunds blocked behind an
+  existing exchange, and prospective exchanges whose recorded demand refuses later ones. None of them is known before
+  the run. Codex showed two counterexamples where the contingent rows were unreachable or mis-stocked. Rollout step 4
+  already checks the first armed run from the ledger by correlation key, so nothing about reachability needs
+  predicting.
 - **Existing operations (P1).** The preview uses settlement's own readiness predicate (`lib/settlement/readiness.ts`,
   extracted from settle.ts). It classifies operations as ready, after-predecessor, dependency-blocked or not-runnable.
 - **Prospective stock (P1).** A preview simulates the demand that would-be legacy submissions add once recorded, in
-  acceptance order. The uncapped walk and the capped forecast each keep their own copy, and a contingent step sees only
-  the demand recorded before its order. Each outcome discloses `simulatedEarlier`.
+  acceptance order. The uncapped walk and the capped baseline walk each keep their own copy. Each outcome discloses
+  `simulatedEarlier`. A prospective outcome held because its stock read failed still reports `stockSimulated: true`.
 - **Stock failures (F9).** These are structured where they arise: kind, variant or SKU id, and status only. The error
   text goes only to the log, never to a preview, a report or an identity.
 - **Source timings (P2).** Each source reports `required`, `attempted`, its real call windows (null when not

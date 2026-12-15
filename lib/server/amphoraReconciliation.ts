@@ -694,7 +694,6 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     const outcomes = [
       ...autoApprove.orders.flatMap((o) => o.submissions.map((s) => ({ order: o.orderId, s }))),
       ...autoApprove.forecast.admissions.map((a) => ({ order: a.orderId, s: a.submission })),
-      ...autoApprove.forecast.contingent.flatMap((c) => c.submissions.map((s) => ({ order: c.orderId, s }))),
     ];
     // Each admission source from the reads admission actually made (Codex
     // P2): the forecast reuses the uncapped outcome's reads when it asks the

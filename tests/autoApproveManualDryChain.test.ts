@@ -252,7 +252,7 @@ describe("a multi-line credit submission crossing the cap: the real planner's ca
 
     // The forecast, from the real planner on the real ledger.
     const dry = await (await GET(new Request("https://x.test/api/cron/auto-approve?dry=1", auth))).json();
-    expect(dry.forecast).toMatchObject({ cap: 2, capped: true, lines: 2, contingent: [] });
+    expect(dry.forecast).toMatchObject({ cap: 2, capped: true, lines: 2, notReached: [{ orderId: "100", rows: [3] }] });
     expect(dry.forecast.admissions.map((a: any) => [a.requested, a.submission.submissionId, a.submission.expanded])).toEqual([[[1, 2], s.id, [1, 2]]]);
     const forecastOps = dry.forecast.admissions.flatMap((a: any) => a.submission.newOps);
     expect(forecastOps.filter((o: any) => o.kind === "gift_card").map((o: any) => [o.members, o.amountCents])).toEqual([[[1, 2], 3000]]);

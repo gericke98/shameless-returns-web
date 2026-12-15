@@ -33,7 +33,7 @@ export type ShortfallLine = {
 };
 
 export type ShortfallItem = {
-  sku: string | null;
+  sku?: string | null;
   quantity_received: number | string;
 };
 

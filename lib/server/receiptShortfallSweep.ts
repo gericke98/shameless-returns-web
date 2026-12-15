@@ -5,7 +5,11 @@ import "server-only";
 //
 // NOT a server action: nothing here is callable from a client. Runs from
 // /api/cron/receipt-shortfalls. It never settles, refunds or emails a customer.
-import { getAmphoraReturns } from "@/lib/server/amphora";
+import {
+  AmphoraListingUnreadable,
+  LISTING_BUDGET_MS,
+  readAmphoraReturns,
+} from "@/lib/server/amphoraListing";
 import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
 import {
   getOrderByIdFresh,
@@ -50,7 +54,9 @@ type SweepOrder = {
 
 /** One sweep. Throws only when an upstream read every order depends on fails
  *  (Amphora list, Shopify SKUs/statuses, the open-case list); per-order
- *  failures are counted and the rest go ahead. */
+ *  failures are counted and the rest go ahead. An unreadable Amphora listing
+ *  throws `AmphoraListingUnreadable` BEFORE anything is read or written: no
+ *  case is opened, resolved or advanced on a partial listing. */
 export async function sweepReceiptShortfalls(
   job: SystemTarget,
   now: Date = new Date()
@@ -59,9 +65,17 @@ export async function sweepReceiptShortfalls(
     scanned: 0, short: 0, resolved: 0, unknown: 0, failed: 0, alertsQueued: 0, alertsNotQueued: 0,
   };
 
+  // Every page, or nothing (plan 2026-12-14): a return listed only on page 2
+  // is as owed as one on page 1.
+  const listing = await readAmphoraReturns(
+    { kind: "all" },
+    { caller: "receipt-shortfalls", deadline: Date.now() + LISTING_BUDGET_MS }
+  );
+  if (!listing.ok) throw new AmphoraListingUnreadable(listing.failure);
+
   // Conflicted records are refused here exactly as in the other crons (and
   // reported by amphora-sync): the order gets no record and observes `unknown`.
-  const { matches } = matchReturnsToOrderIds(await getAmphoraReturns());
+  const { matches } = matchReturnsToOrderIds(listing.records);
   const matchByOrderId = new Map(matches.map((m) => [m.orderId, m]));
 
   const candidates = (await getOrdersWithUnsettledReturns()) as SweepOrder[];
@@ -103,7 +117,7 @@ export async function sweepReceiptShortfalls(
       const match = matchByOrderId.get(String(order.id)) ?? null;
       const observation = observeReturnReceipt({
         lines,
-        amphora: (match?.ret as any) ?? null,
+        amphora: match?.ret ?? null,
         shopifyReturnStatus,
       });
 

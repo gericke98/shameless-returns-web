@@ -46,13 +46,38 @@ const amphora = (received: { a: string; b: string }, over: Record<string, unknow
 
 const world = {
   returns: [] as any[],
+  pages: null as any[][] | null,
+  pageFails: null as number | null,
   orders: [] as any[],
   shopify: { "gid://shopify/Return/1": "OPEN" } as Record<string, string>,
   postmarkOk: true,
 };
 const sent: string[] = [];
 
-vi.mock("@/lib/server/amphora", () => ({ getAmphoraReturns: async () => world.returns }));
+// Amphora is mocked at the HTTP layer UNDER the complete reader
+// (lib/server/amphoraListing.ts), so the sweep reads every page for real.
+// `world.pages`, when set, is the listing page by page; otherwise one page of
+// `world.returns`. `world.pageFails` makes that page's request fail.
+process.env.AMPHORA_API_KEY = "amphora-key";
+process.env.AMPHORA_TENANT_ID = "Shameless";
+process.env.AMPHORA_COMPANY_API_URL = "https://api.amphora.test/prod-integrations-api";
+const LIST = "https://api.amphora.test/prod-integrations-api/Shameless/returns";
+const http = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("axios", async (importOriginal) => {
+  const actual = (await importOriginal<any>()).default;
+  return {
+    default: {
+      ...actual,
+      request: async (config: any) => {
+        http.calls += 1;
+        const pages: any[][] = world.pages ?? [world.returns];
+        const n = config.url === LIST ? 1 : Number(new URL(config.url).searchParams.get("page"));
+        if (world.pageFails === n) throw Object.assign(new Error("Request failed with status code 503"), { response: { status: 503 } });
+        return { data: { return_orders: pages[n - 1], next_url: n < pages.length ? `${LIST}?page=${n + 1}` : null } };
+      },
+    },
+  };
+});
 vi.mock("@/db/queries", () => ({
   getOrdersWithUnsettledReturns: async () =>
     world.orders.filter((o) => o.products.some((p: any) => !p.refunded)),
@@ -89,6 +114,9 @@ beforeAll(async () => {
 beforeEach(async () => {
   await pg.exec("DELETE FROM receipt_shortfalls; DELETE FROM ops_alerts;");
   world.returns = [amphora({ a: "0", b: "1" })];
+  world.pages = null;
+  world.pageFails = null;
+  http.calls = 0;
   world.orders = [order()];
   world.shopify = { "gid://shopify/Return/1": "OPEN" };
   world.postmarkOk = true;
@@ -249,12 +277,15 @@ describe("receipt-shortfall sweep", () => {
     expect(await cases()).toEqual([]);
   });
 
-  it("does not resolve an open case on `unknown` or on absence", async () => {
+  it("does not resolve an open case on `unknown`, on an unreadable listing, or on absence", async () => {
     await sweep();
 
-    // The count is not readable now, then the Amphora record vanishes.
+    // A received item without a SKU (R9), then a count the reader refuses
+    // (the whole listing is unreadable), then the Amphora record vanishes.
+    world.returns = [amphora({ a: "0", b: "1" }, { items: [{ sku: null, quantity: "1", quantity_received: "1" }] })];
+    expect((await sweep()).unknown).toBe(1);
     world.returns = [amphora({ a: "n/a", b: "1" })];
-    await sweep();
+    await expect(sweep()).rejects.toMatchObject({ name: "AmphoraListingUnreadable", failure: { kind: "shape" } });
     world.returns = [];
     await sweep();
 
@@ -296,5 +327,28 @@ describe("receipt-shortfall sweep", () => {
     await sweep();
 
     expect((await cases()).map((r: any) => r.amphora_return_id)).toEqual(["RET 179000000000000001"]);
+  });
+
+  it("opens the case for a return listed only on page 2", async () => {
+    world.pages = [[amphora({ a: "1", b: "1" }, { id: "SHP 1", order_id: "SHP 1", external_id: null })], [amphora({ a: "0", b: "1" })]];
+
+    await sweep();
+
+    expect((await cases()).map((r: any) => r.amphora_return_id)).toEqual(["RET 179000000000000001"]);
+    expect(http.calls).toBe(2);
+  });
+
+  it("a failed page 2 does no listing-dependent work: nothing opened, resolved or advanced", async () => {
+    await sweep();
+    await dispatch();
+    const before = await cases();
+    const alertsBefore = (await pg.query<any>("SELECT dedupe_key FROM ops_alerts ORDER BY dedupe_key")).rows;
+
+    world.pages = [[amphora({ a: "1", b: "1" })], [amphora({ a: "1", b: "1" }, { id: "RET 2", order_id: "SHP 2", external_id: "2" })]];
+    world.pageFails = 2;
+    await expect(sweep()).rejects.toMatchObject({ failure: { kind: "http", status: 503, page: 2 } });
+
+    expect(await cases()).toEqual(before);
+    expect((await pg.query<any>("SELECT dedupe_key FROM ops_alerts ORDER BY dedupe_key")).rows).toEqual(alertsBefore);
   });
 });

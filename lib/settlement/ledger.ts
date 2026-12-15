@@ -148,6 +148,38 @@ export async function operationsOf(submissionId: string): Promise<Operation[]> {
   return rows.map(toOperation);
 }
 
+/**
+ * Every operation that touches these rows, whatever submission holds it and
+ * whatever that submission's state (review F6): by the operation's own
+ * members, and by membership of its submission's lines. Unlike
+ * `submissionsOfRows` it does not depend on the row's CURRENT accepted
+ * binding, so a historical reconciliation record, a cancelled submission's
+ * operations and an ambiguous binding's operations all show. Read-only.
+ */
+export async function operationsTouchingRows(
+  productsorderIds: readonly number[]
+): Promise<Array<Operation & { submissionState: string; submissionProvenance: string | null }>> {
+  if (productsorderIds.length === 0) return [];
+  const ids = JSON.stringify(productsorderIds);
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT o.*, s.state AS submission_state, s.provenance AS submission_provenance
+        FROM settlement_operations o
+        JOIN return_submissions s ON s.id = o.submission_id
+       WHERE o.members && ARRAY(SELECT (jsonb_array_elements_text(${ids}::jsonb))::int)
+          OR o.submission_id IN (
+               SELECT sl.submission_id FROM submission_lines sl
+                WHERE sl.productsorder_id IN (SELECT (jsonb_array_elements_text(${ids}::jsonb))::int))
+       ORDER BY o.submission_id, o.created_at, o.scope_key
+    `)
+  );
+  return rows.map((r) => ({
+    ...toOperation(r),
+    submissionState: String(r.submission_state),
+    submissionProvenance: r.submission_provenance == null ? null : String(r.submission_provenance),
+  }));
+}
+
 export type SubmissionForAdmission = {
   id: string;
   orderId: string;

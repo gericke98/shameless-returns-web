@@ -26,6 +26,9 @@ const state = {
   prepareThrowsOn: null as string | null,
   prepareThrowsWith: null as unknown,
   existingOps: {} as Record<string, any[]>,
+  /** Submissions other than `sub-<order>` touching the rows, by state. */
+  otherSubmissions: {} as Record<string, string>,
+  ownerThrowsOn: null as number | null,
   orders: [] as any[],
   shopifyStatuses: {} as Record<string, string>,
   skus: {} as Record<string, string>,
@@ -97,9 +100,18 @@ vi.mock("@/lib/settlement/legacy", () => ({
   },
 }));
 vi.mock("@/lib/settlement/ledger", () => ({
-  submissionOfRow: async (id: number) => `sub-${rowOrder[id]}`,
-  submissionsOfRows: async (ids: number[]) => new Map(ids.map((id) => [id, `sub-${rowOrder[id]}`])),
-  operationsOf: async (submissionId: string) => state.existingOps[submissionId] ?? [],
+  submissionOfRow: async (id: number) => {
+    if (state.ownerThrowsOn === id) throw new Error(`row ${id} belongs to 2 accepted submissions`);
+    return `sub-${rowOrder[id]}`;
+  },
+  // Every operation touching the rows: the order's own submission's, plus
+  // any other submission's (a reconciliation, a cancelled one) the test names.
+  operationsTouchingRows: async (ids: number[]) => {
+    const subs = new Set([...ids.map((id) => `sub-${rowOrder[id]}`), ...Object.keys(state.otherSubmissions)]);
+    return Array.from(subs).flatMap((sub) =>
+      (state.existingOps[sub] ?? []).map((o) => ({ submissionState: state.otherSubmissions[sub] ?? "accepted", submissionProvenance: null, ...o }))
+    );
+  },
 }));
 // The preview's admission read (manual-dry). Its own behaviour is proven in
 // tests/prepareAdmission.test.ts; here it only answers.
@@ -205,6 +217,8 @@ beforeEach(() => {
   state.prepareThrowsOn = null;
   state.prepareThrowsWith = null;
   state.existingOps = {};
+  state.otherSubmissions = {};
+  state.ownerThrowsOn = null;
   prepareCalls.length = 0;
   prepareDeps.length = 0;
   http.calls = 0;
@@ -748,9 +762,11 @@ describe("auto-approve cron — manual-dry (?dry=1) writes and sends nothing (D2
     expect(body.orders[0].existing).toEqual([
       {
         submissionId: "sub-1001",
+        submissionState: "accepted",
+        historical: false,
         ops: [{ id: "op-9", kind: "gift_card", members: [10011], amountCents: 5175, currency: "EUR", after: null,
           scopeKey: "credit:sub-1001:10011", notification: "shopify-default", state: "dispatched",
-          dispatchedAt: "2026-12-01T10:00:00.000Z", effectRef: null }],
+          dispatchedAt: "2026-12-01T10:00:00.000Z", effectRef: null, runnable: false }],
       },
     ]);
   });
@@ -797,5 +813,51 @@ describe("auto-approve cron — manual-dry errors are redacted (review F9)", () 
     expect(text).not.toContain("ana@example.test");
     expect(text).not.toContain("+34600111222");
     expect(JSON.parse(text).orders[0].error).toEqual({ source: "preview:order", class: "AxiosError", status: 502 });
+  });
+});
+
+describe("auto-approve cron — manual-dry existing operations and ownership (review F6)", () => {
+  const dryCall = async () => call({ authorization: "Bearer s3cret" }, "?dry=1");
+  const op = (over: Record<string, unknown>) => ({
+    id: "op-x", submissionId: "sub-1001", kind: "process_refund", scopeKey: "money:x", members: [10011], after: null,
+    amountCents: 4500, currency: "EUR", state: "done", dispatchedAt: null, effectRef: null, request: { kind: "process_refund" },
+    attempt: 1, leaseGen: 1, owner: null, leaseUntil: null, evidence: null, error: null, ...over,
+  });
+
+  it("shows a reconciled submission's operation on the order's rows, marked historical and not runnable", async () => {
+    state.otherSubmissions = { "rec-1": "reconciled" };
+    state.existingOps["rec-1"] = [op({ id: "op-r", submissionId: "rec-1", scopeKey: "money:rec-1:10011", state: "pending" })];
+
+    const body = await (await dryCall()).json();
+
+    expect(body.orders[0].existing).toEqual([
+      expect.objectContaining({ submissionId: "rec-1", submissionState: "reconciled", historical: true,
+        ops: [expect.objectContaining({ id: "op-r", runnable: false })] }),
+    ]);
+  });
+
+  it("an accepted submission's pending, rejected and expired-claimed operations are runnable; a live claim is not", async () => {
+    state.existingOps["sub-1001"] = [
+      op({ id: "a", scopeKey: "a", state: "pending" }),
+      op({ id: "b", scopeKey: "b", state: "rejected" }),
+      op({ id: "c", scopeKey: "c", state: "claimed", leaseUntil: new Date(0) }),
+      op({ id: "d", scopeKey: "d", state: "claimed", leaseUntil: new Date(8.64e15) }),
+      op({ id: "e", scopeKey: "e", state: "done" }),
+    ];
+
+    const body = await (await dryCall()).json();
+
+    expect(body.orders[0].existing[0].ops.map((o: any) => [o.id, o.runnable])).toEqual([
+      ["a", true], ["b", true], ["c", true], ["d", false], ["e", false],
+    ]);
+  });
+
+  it("a row two accepted submissions claim is an order error, as in the armed run — never a silent pick", async () => {
+    state.ownerThrowsOn = 10011;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const body = await (await dryCall()).json();
+
+    expect(body.orders[0]).toMatchObject({ order: "#1001", error: { source: "preview:order", class: "Error" }, submissions: [] });
   });
 });

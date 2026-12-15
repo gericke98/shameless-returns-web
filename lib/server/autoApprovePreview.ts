@@ -16,7 +16,7 @@ import { decideAutoApprove, type GateLine } from "@/lib/autoApproveGate";
 import type { ReturnMatch } from "@/lib/amphoraReturnMatch";
 import type { ListedReturn } from "./amphoraListing";
 import { prepareAdmission, type PreparedAdmission } from "@/lib/settlement/admission";
-import { operationsOf, submissionsOfRows, type NewOperation } from "@/lib/settlement/ledger";
+import { operationsTouchingRows, submissionOfRow, type NewOperation } from "@/lib/settlement/ledger";
 import type { EvidenceGap, LegacyDeps } from "@/lib/settlement/legacyTerms";
 import type { OpKind, Operation } from "@/lib/settlement/types";
 import { describeError } from "@/lib/describeError";
@@ -54,6 +54,21 @@ export type ExistingOp = PreviewOp & {
   state: string;
   dispatchedAt: string | null;
   effectRef: string | null;
+  /**
+   * Whether a settlement run would execute it (lib/settlement/settle.ts
+   * `runnable`): an ACCEPTED submission's pending or rejected operation, or an
+   * expired claim that never dispatched. Dependencies still apply.
+   */
+  runnable: boolean;
+};
+
+/** The operations of one submission that touch the order's rows (review F6). */
+export type ExistingGroup = {
+  submissionId: string;
+  submissionState: string;
+  /** A `reconciled` submission: a record of what was paid before the ledger, never executed. */
+  historical: boolean;
+  ops: ExistingOp[];
 };
 
 export type SubmissionPreview = {
@@ -83,7 +98,8 @@ export type OrderPreview = {
   gate: { settle: true; lines: number[] } | { settle: false; reason: string };
   amphoraReturnId: string | null;
   /** Operations the ledger already holds for any submission of the order's lines — listed whatever the gate says. */
-  existing: Array<{ submissionId: string; ops: ExistingOp[] }>;
+  /** Every operation touching the order's rows, by its actual submission, whatever the gate, the binding or admission says. */
+  existing: ExistingGroup[];
   /** Uncapped: every gate-eligible line, as admission would plan it. */
   submissions: SubmissionPreview[];
   /** Set when the preview of this order threw; nothing was sent or written. */
@@ -142,7 +158,27 @@ function sanitizeNew(ops: NewOperation[]): PreviewOp[] {
   }));
 }
 
-function sanitizeExisting(ops: Operation[]): ExistingOp[] {
+function runnableNow(o: Operation, submissionState: string, now: Date): boolean {
+  if (submissionState !== "accepted") return false;
+  if (o.state === "pending" || o.state === "rejected") return true;
+  return o.state === "claimed" && !o.dispatchedAt && !!o.leaseUntil && o.leaseUntil.getTime() < now.getTime();
+}
+
+function existingGroups(
+  ops: Array<Operation & { submissionState: string }>,
+  now: Date
+): ExistingGroup[] {
+  const bySubmission = new Map<string, Array<Operation & { submissionState: string }>>();
+  for (const o of ops) bySubmission.set(o.submissionId, [...(bySubmission.get(o.submissionId) ?? []), o]);
+  return Array.from(bySubmission, ([submissionId, group]) => ({
+    submissionId,
+    submissionState: group[0].submissionState,
+    historical: group[0].submissionState === "reconciled",
+    ops: sanitizeExisting(group, now),
+  }));
+}
+
+function sanitizeExisting(ops: Array<Operation & { submissionState: string }>, now: Date): ExistingOp[] {
   const scopeOf = new Map(ops.map((o) => [o.id, o.scopeKey]));
   return ops.map((o) => ({
     id: o.id,
@@ -156,6 +192,7 @@ function sanitizeExisting(ops: Operation[]): ExistingOp[] {
     state: o.state,
     dispatchedAt: o.dispatchedAt ? o.dispatchedAt.toISOString() : null,
     effectRef: o.effectRef,
+    runnable: runnableNow(o, o.submissionState, now),
   }));
 }
 
@@ -305,17 +342,21 @@ export async function previewAutoApprove(input: {
         ? { settle: true, lines: verdict.lines.map((l) => Number(l.id)) }
         : { settle: false, reason: verdict.reason };
 
-      // Existing operations, whatever the gate or admission says.
-      const submissionOf = await submissionsOfRows(order.products.map((p) => Number(p.id)));
-      submissionOfByOrder.set(orderId, submissionOf);
-      for (const submissionId of Array.from(new Set(submissionOf.values()))) {
-        const ops = await operationsOf(submissionId);
-        if (ops.length) preview.existing.push({ submissionId, ops: sanitizeExisting(ops) });
-      }
+      // Existing operations, whatever the gate, the current binding or
+      // admission says: by the rows themselves, any submission, any state.
+      preview.existing = existingGroups(await operationsTouchingRows(order.products.map((p) => Number(p.id))), input.now);
 
       if (verdict.settle) {
         const ids = verdict.lines.map((l) => Number(l.id));
         verdicts.set(orderId, ids);
+        // The armed run's own lookup, row by row: it THROWS on a row two
+        // accepted submissions claim, and so does the preview (review F6).
+        const submissionOf = new Map<number, string>();
+        for (const id of ids) {
+          const owner = await submissionOfRow(id);
+          if (owner) submissionOf.set(id, owner);
+        }
+        submissionOfByOrder.set(orderId, submissionOf);
         preview.submissions = await admissionsFor(orderId, ids, submissionOf, ask, input.deps);
       }
     } catch (error) {

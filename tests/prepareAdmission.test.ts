@@ -399,3 +399,51 @@ describe("prepareAdmission — evidence it could not get is typed (review F1)", 
     expect(await prepareAdmission({ kind: "persisted", submissionId: s.id }, [1])).toMatchObject({ kind: "held", unreadable: null });
   });
 });
+
+describe("operationsTouchingRows — every operation on the rows, whatever the binding (review F6)", () => {
+  const ledger = () => import("@/lib/settlement/ledger");
+  async function reconciled(orderId: string, members: number[]) {
+    const [{ id }] = await q(
+      `INSERT INTO return_submissions (order_id, state, provenance, tender, return_method, return_leg_cents,
+         outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
+         stripe_charge_cents, waived_cents, owed_cents, residual_cents)
+       VALUES ($1, 'reconciled', 'legacy', 'refund', 'LEGACY', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) RETURNING id`,
+      [orderId]
+    );
+    await q(
+      `INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request, state, amount_cents, currency)
+       VALUES (gen_random_uuid(), $1, 'process_refund', $2, $3, '{"kind":"reconciliation"}'::jsonb, 'done', 4500, 'EUR')`,
+      [id, `money:${id}:${members.join(",")}`, `{${members.join(",")}}`]
+    );
+    return String(id);
+  }
+
+  it("shows a reconciled submission's operation on a row the accepted submission also holds", async () => {
+    const s = await seeded({ lines: [line(1)] });
+    const rec = await reconciled(s.orderId, [1]);
+    const { operationsTouchingRows } = await ledger();
+    const ops = await operationsTouchingRows([1]);
+    expect(ops.map((o) => [o.submissionId, o.submissionState, o.members])).toEqual([[rec, "reconciled", [1]]]);
+  });
+
+  it("shows a cancelled submission's operations by its line membership, not only by the op's members", async () => {
+    const s = await seeded({ lines: [line(1), line(2)] });
+    await q(
+      `INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request, state, amount_cents, currency)
+       VALUES (gen_random_uuid(), $1, 'process_refund', $2, '{2}', '{}'::jsonb, 'rejected', 4500, 'EUR')`,
+      [s.id, `money:${s.id}:2`]
+    );
+    await q(`UPDATE return_submissions SET state = 'cancelled' WHERE id = $1`, [s.id]);
+    const { operationsTouchingRows } = await ledger();
+    expect((await operationsTouchingRows([1])).map((o) => [o.submissionId, o.submissionState, o.members])).toEqual([
+      [s.id, "cancelled", [2]],
+    ]);
+  });
+
+  it("an unrelated row sees nothing", async () => {
+    const s = await seeded({ lines: [line(1)] });
+    await reconciled(s.orderId, [1]);
+    const { operationsTouchingRows } = await ledger();
+    expect(await operationsTouchingRows([99])).toEqual([]);
+  });
+});

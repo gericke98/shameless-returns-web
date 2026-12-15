@@ -358,9 +358,9 @@ describe("reconciliation — settlement notification intent", () => {
           p.orders[0].submissions = [outcome({
             newOps: [{ kind: "process_refund", members: [1000], amountCents: 4500, currency: "EUR", after: null, scopeKey: "money:s1:1000", notification: "notifies" }],
           })];
-          p.orders[0].existing = [{ submissionId: "s1", ops: [{
+          p.orders[0].existing = [{ submissionId: "s1", submissionState: "accepted", historical: false, ops: [{
             id: "op-1", kind: "exchange_order", members: [1001], amountCents: 0, currency: "EUR", after: null, scopeKey: "exchange:s1:1001",
-            notification: "notifies", state: "done", dispatchedAt: null, effectRef: "gid://shopify/Order/1",
+            notification: "notifies", state: "done", dispatchedAt: null, effectRef: "gid://shopify/Order/1", runnable: false,
           }] }];
           return p;
         },

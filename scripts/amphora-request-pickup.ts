@@ -12,19 +12,31 @@
  * thread when there is one and opens a new one when there is not, so it is safe
  * to re-run over the same orders.
  *
- *   npx tsx scripts/amphora-request-pickup.ts --date "jueves 6 de agosto" --dry-run '#310761'
- *   npx tsx scripts/amphora-request-pickup.ts --date "jueves 6 de agosto" '#310761' '#310905'
+ *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/amphora-request-pickup.ts \
+ *     --date "jueves 6 de agosto" --dry-run '#310761'
  *
  * The collection address is read from Amphora's own return record rather than
  * our DB, so what we quote them is what they already hold.
  *
- * Writes: `tickets/add_message` and `tickets/create`, nothing else. Both are
- * one-way — a sent message cannot be unsent — so --dry-run prints the exact
- * payloads first.
+ * READ-ONLY until follow-up F-C (plan 2026-12-14). The ticket WRITE path
+ * (`tickets/add_message`, `tickets/create`) is removed, not flagged off: it
+ * chose the return by order NAME and the ticket by position, and ticket writes
+ * are one-way. F-C restores it targeting the Amphora order id and a return
+ * chosen by its id. Until then a run without --dry-run is refused, and
+ * --dry-run prints the payloads it would have sent. Output is diagnostic only.
+ *
+ * The listing is read through the complete reader (lib/server/amphoraListing.ts):
+ * every page, or exit 1 with why.
  */
 import { readFileSync } from "fs";
 import { join } from "path";
 import { describeError } from "@/lib/describeError";
+import {
+  describeListingFailure,
+  LISTING_BUDGET_MS,
+  readAmphoraReturns,
+  type ListedReturn,
+} from "@/lib/server/amphoraListing";
 
 const AGENT_ENV = join(
   process.env.HOME ?? "",
@@ -50,23 +62,15 @@ const BASE =
   process.env.AMPHORA_COMPANY_API_URL ||
   "https://api.amphoralogistics.com/prod-integrations-api";
 
-/** The only company_user Amphora accepts for us — a personal address 422s. */
-const COMPANY_USER = "hello@shamelesscollective.com";
-
-type AmphoraReturn = {
-  id: string;
-  name: string | null;
-  external_id: string | null;
-  internal_status: string;
-  carrier: string | null;
-  time: string | null;
-  shipping_address: string | null;
-  shipping_address2: string | null;
-  shipping_address_city: string | null;
-  shipping_address_country_code: string | null;
-  shipping_address_zip: string | null;
-  shipping_address_name: string | null;
-  customer_phone: string | null;
+/** The listing record, with the collection-address fields this script quotes (passed through unvalidated). */
+type AmphoraReturn = ListedReturn & {
+  shipping_address?: string | null;
+  shipping_address2?: string | null;
+  shipping_address_city?: string | null;
+  shipping_address_country_code?: string | null;
+  shipping_address_zip?: string | null;
+  shipping_address_name?: string | null;
+  customer_phone?: string | null;
 };
 
 type Ticket = {
@@ -97,7 +101,7 @@ async function amphora<T>(
   return (text ? JSON.parse(text) : {}) as T;
 }
 
-const days = (stamp: string | null) => {
+const days = (stamp: string | null | undefined) => {
   if (!stamp) return null;
   const iso = /[Z+]|-\d{2}:\d{2}$/.test(stamp) ? stamp : `${stamp}Z`;
   return (Date.now() - new Date(iso).getTime()) / 86_400_000;
@@ -211,22 +215,40 @@ async function main() {
     (a, i) => !a.startsWith("--") && !["--date", "--slot"].includes(argv[i - 1])
   );
 
+  if (!dryRun) {
+    console.error(
+      "Refused: this script is read-only until follow-up F-C (plan 2026-12-14). Its ticket write path " +
+        "picked the return by order name and the ticket by position, and a ticket cannot be unsent, so it " +
+        "was removed until it targets the Amphora order id and a return chosen by its id. " +
+        "Run with --dry-run to print the payloads, then send them by hand."
+    );
+    process.exitCode = 1;
+    return;
+  }
   if (!date && !reassigning) throw new Error(`--date is required, e.g. --date "jueves 6 de agosto"`);
   if (orders.length === 0) throw new Error("pass at least one order, e.g. '#310761'");
 
-  const body = await amphora<{ return_orders?: AmphoraReturn[]; returns?: AmphoraReturn[] }>(
-    "/returns"
+  // Every page, with this script's own credentials.
+  const listing = await readAmphoraReturns(
+    { kind: "all" },
+    {
+      caller: "amphora-request-pickup",
+      deadline: Date.now() + LISTING_BUDGET_MS,
+      config: { base: BASE, tenant: TENANT, apiKey: API_KEY, shopName: "" },
+    }
   );
-  const all = body.return_orders ?? body.returns ?? [];
+  if (!listing.ok) {
+    console.error(`Amphora listing unreadable — nothing printed: ${describeListingFailure(listing.failure)}`);
+    process.exitCode = 1;
+    return;
+  }
+  const all = listing.records as AmphoraReturn[];
   // Counts ONLY returns we created through the Company API (`external_id` set)
   // that are still carrier-less. It is deliberately NOT the number
   // watch-amphora-carriers.ts prints: that script resolves ownership against our
   // orders table and so also counts the ones Amphora re-created in their UI,
-  // which carry no external_id. This script has no database access, and adding
-  // one to align them is not worth it — but the difference matters, because this
-  // number is interpolated into ticket text and ticket writes are one-way: they
-  // vanish from the merchant UI permanently, so a wrong figure cannot be
-  // corrected afterwards. Under-counting is the safe direction.
+  // which carry no external_id. Under-counting is the safe direction for text
+  // that goes into a ticket.
   const stranded = all.filter(
     (r) => r.external_id && !r.carrier && !["CANCELLED", "FINISHED"].includes(r.internal_status)
   ).length;
@@ -239,6 +261,7 @@ async function main() {
     }
     const waiting = Math.round(days(r.time) ?? 0);
 
+    // A read: the documented tickets/get POST.
     const got = await amphora<{ tickets?: Ticket[] }>("/tickets/get", {
       method: "POST",
       body: { entity_id: order },
@@ -262,39 +285,14 @@ async function main() {
           ? reply(r, date, slot, waiting, stranded)
           : opener(r, date, slot, waiting, stranded);
 
-    console.log(`\n${"═".repeat(100)}\n${order}  →  tickets/${action}` +
+    console.log(`\n${"═".repeat(100)}\n${order}  →  WOULD tickets/${action} (not sent: read-only until F-C)` +
       (open ? `  (zendesk ${open.zendesk_id}, id "${ticketId}")` : "  (new thread)") +
       `\n${"═".repeat(100)}\n${message}`);
-
-    if (dryRun) continue;
-
-    if (open) {
-      if (!ticketId) {
-        console.log(`  ⚠️  open ticket has no id field — cannot reply, skipped`);
-        continue;
-      }
-      await amphora("/tickets/add_message", {
-        method: "POST",
-        body: { id: ticketId, message, user: COMPANY_USER },
-      });
-      console.log(`  ✔ replied on zendesk ${open.zendesk_id}`);
-    } else {
-      const created = await amphora<{ ticket_id?: string }>("/tickets/create", {
-        method: "POST",
-        body: {
-          ticket_type: "order",
-          subcategory: "order chn_ret",
-          message,
-          order_id: order,
-          company_user: { email: COMPANY_USER },
-        },
-      });
-      console.log(`  ✔ opened ticket ${created.ticket_id ?? "(id not returned)"}`);
-    }
   }
 }
 
-main().catch((e) => {
+/** Settles when the run is over; the smoke test (tests/amphoraScripts.test.ts) awaits it. */
+export const done = main().catch((e) => {
   console.error("amphora-request-pickup failed:", describeError(e));
   process.exitCode = 1;
 });

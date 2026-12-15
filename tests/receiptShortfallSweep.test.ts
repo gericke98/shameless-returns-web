@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { sys } from "./support/verified";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import * as schema from "@/db/schema";
@@ -70,9 +70,12 @@ const sent: string[] = [];
 // (lib/server/amphoraListing.ts), so the sweep reads every page for real.
 // `world.pages`, when set, is the listing page by page; otherwise one page of
 // `world.returns`. `world.pageFails` makes that page's request fail.
-process.env.AMPHORA_API_KEY = "amphora-key";
-process.env.AMPHORA_TENANT_ID = "Shameless";
-process.env.AMPHORA_COMPANY_API_URL = "https://api.amphora.test/prod-integrations-api";
+/** Amphora's configuration, stubbed per test and restored after it (vi.unstubAllEnvs). */
+function stubAmphoraEnv() {
+  vi.stubEnv("AMPHORA_API_KEY", "amphora-key");
+  vi.stubEnv("AMPHORA_TENANT_ID", "Shameless");
+  vi.stubEnv("AMPHORA_COMPANY_API_URL", "https://api.amphora.test/prod-integrations-api");
+}
 const LIST = "https://api.amphora.test/prod-integrations-api/Shameless/returns";
 const http = vi.hoisted(() => ({ calls: 0 }));
 vi.mock("axios", async (importOriginal) => {
@@ -133,7 +136,9 @@ beforeEach(async () => {
   world.shopify = { "gid://shopify/Return/1": "OPEN" };
   world.postmarkOk = true;
   sent.length = 0;
+  stubAmphoraEnv();
 });
+afterEach(() => vi.unstubAllEnvs());
 
 describe("receipt-shortfall sweep", () => {
   it("opens one case per short SKU and alerts ops once", async () => {

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // The complete Amphora listing (plan 2026-12-14, R1–R9 and T "Reader").
 // Every page or nothing: a read is `ok: true` only when every page was read,
@@ -6,9 +6,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // Fixtures are synthetic, built from the field list of the captured pages
 // (no customer data).
 
-process.env.AMPHORA_API_KEY = "amphora-key";
-process.env.AMPHORA_TENANT_ID = "Shameless";
-process.env.AMPHORA_COMPANY_API_URL = "https://api.amphora.test/prod-integrations-api";
+/** Amphora's configuration, stubbed per test and restored after it (vi.unstubAllEnvs). */
+function stubAmphoraEnv() {
+  vi.stubEnv("AMPHORA_API_KEY", "amphora-key");
+  vi.stubEnv("AMPHORA_TENANT_ID", "Shameless");
+  vi.stubEnv("AMPHORA_COMPANY_API_URL", "https://api.amphora.test/prod-integrations-api");
+}
 
 const http = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock("axios", async (importOriginal) => {
@@ -23,6 +26,7 @@ import {
   readAmphoraReturnsSince,
   type ReturnsQuery,
 } from "@/lib/server/amphoraListing";
+import { matchReturnsToOrderIds } from "@/lib/amphoraReturnMatch";
 
 const BASE = "https://api.amphora.test/prod-integrations-api";
 const LIST = `${BASE}/Shameless/returns`;
@@ -74,7 +78,9 @@ const urls = () => http.request.mock.calls.map(([c]) => c.url);
 beforeEach(() => {
   http.request.mockReset();
   vi.restoreAllMocks();
+  stubAmphoraEnv();
 });
+afterEach(() => vi.unstubAllEnvs());
 
 describe("reader — pages", () => {
   it("reads two pages (absolute link) and three pages (path link); filters go on the first request only", async () => {
@@ -215,14 +221,9 @@ describe("reader — the next-page link is refused unless it is the listing on o
   });
 
   it("missing keys are a config failure and nothing is sent", async () => {
-    const saved = process.env.AMPHORA_API_KEY;
-    delete process.env.AMPHORA_API_KEY;
-    try {
-      expect(await readAmphoraReturns({ kind: "all" }, opts())).toMatchObject({ ok: false, failure: { kind: "config", tenant: null } });
-      expect(http.request).not.toHaveBeenCalled();
-    } finally {
-      process.env.AMPHORA_API_KEY = saved;
-    }
+    vi.stubEnv("AMPHORA_API_KEY", undefined);
+    expect(await readAmphoraReturns({ kind: "all" }, opts())).toMatchObject({ ok: false, failure: { kind: "config", tenant: null } });
+    expect(http.request).not.toHaveBeenCalled();
   });
 
   it("a passed config is used, frozen, for the whole traversal", async () => {
@@ -345,6 +346,10 @@ describe("reader — records (R6)", () => {
       .mockResolvedValueOnce(page([rec("RET 179000000000000009", { order_id: `SHP ${order}`, external_id: order })], null));
     const read = await readAmphoraReturns({ kind: "all" }, opts());
     expect(read.ok && amphoraReturnsBoundTo(read.records, order).map((r) => r.id)).toEqual([`SHP ${order}`, "RET 179000000000000009"]);
+    // And the matcher, over the complete read, selects the RET we created — not the shadow, and no conflict.
+    const { matches, conflicts } = matchReturnsToOrderIds(read.ok ? read.records : []);
+    expect(matches.map((m) => [m.orderId, m.amphoraReturnId, m.viaExternalId])).toEqual([[order, "RET 179000000000000009", true]]);
+    expect(conflicts).toEqual([]);
   });
 });
 

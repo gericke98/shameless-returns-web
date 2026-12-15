@@ -58,9 +58,12 @@ const clock = { t: 0 };
 // (lib/server/amphoraListing.ts): the route reads every page for real.
 // `state.pages`, when set, is the listing page by page; otherwise one page of
 // `state.returns`. `state.pageFails` makes that page's request fail.
-process.env.AMPHORA_API_KEY = "amphora-key";
-process.env.AMPHORA_TENANT_ID = "Shameless";
-process.env.AMPHORA_COMPANY_API_URL = "https://api.amphora.test/prod-integrations-api";
+/** Amphora's configuration, stubbed per test and restored after it (vi.unstubAllEnvs). */
+function stubAmphoraEnv() {
+  vi.stubEnv("AMPHORA_API_KEY", "amphora-key");
+  vi.stubEnv("AMPHORA_TENANT_ID", "Shameless");
+  vi.stubEnv("AMPHORA_COMPANY_API_URL", "https://api.amphora.test/prod-integrations-api");
+}
 const LIST = "https://api.amphora.test/prod-integrations-api/Shameless/returns";
 const http = vi.hoisted(() => ({ calls: 0 }));
 vi.mock("axios", async (importOriginal) => {
@@ -252,19 +255,21 @@ beforeEach(() => {
   state.skus = { v1: "SKU1" };
   state.settleThrowsOn = null;
   state.settleRefusesOn = null;
-  process.env.CRON_SECRET = "s3cret";
-  process.env.AUTO_APPROVE_ENABLED = "true";
-  delete process.env.AUTO_APPROVE_MAX_PER_RUN;
-  delete process.env.AUTO_APPROVE_GRACE_DAYS;
+  stubAmphoraEnv();
+  vi.stubEnv("CRON_SECRET", "s3cret");
+  vi.stubEnv("AUTO_APPROVE_ENABLED", "true");
+  vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", undefined);
+  vi.stubEnv("AUTO_APPROVE_GRACE_DAYS", undefined);
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 describe("auto-approve cron — authorisation", () => {
   it("401s when no secret is configured, rather than running open", async () => {
-    delete process.env.CRON_SECRET;
+    vi.stubEnv("CRON_SECRET", undefined);
     const res = await call({ authorization: "Bearer anything" });
     expect(res.status).toBe(401);
     expect(settled).toHaveLength(0);
@@ -343,7 +348,7 @@ function threeEligibleOrders() {
 describe("auto-approve cron — throttles", () => {
   it("stops at the per-run cap and reports the remainder", async () => {
     threeEligibleOrders();
-    process.env.AUTO_APPROVE_MAX_PER_RUN = "2";
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "2");
 
     const body = await (await call({ authorization: "Bearer s3cret" })).json();
     expect(settled).toHaveLength(2);
@@ -379,7 +384,7 @@ describe("auto-approve cron — throttles", () => {
     // `Number("")` is 0 and `0 >= 0` passes the old guard, so a variable added
     // in the Vercel dashboard and left blank meant "no grace period at all" —
     // a fail-OPEN on a safety control. Blank must read as absent.
-    process.env.AUTO_APPROVE_GRACE_DAYS = "";
+    vi.stubEnv("AUTO_APPROVE_GRACE_DAYS", "");
     state.returns = [
       amphoraReturn("1001", ["SKU1"], { time_received: new Date().toISOString() }),
     ];
@@ -393,7 +398,7 @@ describe("auto-approve cron — throttles", () => {
   it("keeps the default cap when AUTO_APPROVE_MAX_PER_RUN is blank", async () => {
     // Same helper, the other direction: blank used to mean a cap of 0, which
     // settled nothing at all.
-    process.env.AUTO_APPROVE_MAX_PER_RUN = "";
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "");
     threeEligibleOrders();
 
     const body = await (await call({ authorization: "Bearer s3cret" })).json();
@@ -403,7 +408,7 @@ describe("auto-approve cron — throttles", () => {
   });
 
   it("is DRY when AUTO_APPROVE_ENABLED is unset — a deploy alone pays nobody", async () => {
-    delete process.env.AUTO_APPROVE_ENABLED;
+    vi.stubEnv("AUTO_APPROVE_ENABLED", undefined);
     const body = await (await call({ authorization: "Bearer s3cret" })).json();
     expect(settled).toHaveLength(0);
     expect(body.dry).toBe(true);
@@ -421,7 +426,7 @@ describe("auto-approve cron — throttles", () => {
   // adds a variable and leaves it empty — must pay nobody.
   for (const value of ["1", "TRUE", ""]) {
     it(`is DRY when AUTO_APPROVE_ENABLED is ${JSON.stringify(value)}`, async () => {
-      process.env.AUTO_APPROVE_ENABLED = value;
+      vi.stubEnv("AUTO_APPROVE_ENABLED", value);
       const body = await (await call({ authorization: "Bearer s3cret" })).json();
       expect(settled).toHaveLength(0);
       expect(body.dry).toBe(true);
@@ -591,7 +596,7 @@ describe("auto-approve cron — a refused payout is not a quiet one", () => {
 
   it("does not alert, record or settle in a dry run — nothing was tried", async () => {
     state.settleRefusesOn = { variant: "v1", reason: "held:rejected:process_refund" };
-    process.env.AUTO_APPROVE_ENABLED = "false";
+    vi.stubEnv("AUTO_APPROVE_ENABLED", "false");
 
     await call({ authorization: "Bearer s3cret" });
 
@@ -684,7 +689,7 @@ describe("auto-approve cron — every Amphora page", () => {
   it.each(["armed", "unarmed"] as const)(
     "%s: a failed page 2 does zero listing-dependent work and queues exactly one keyed alert",
     async (mode) => {
-      if (mode === "unarmed") delete process.env.AUTO_APPROVE_ENABLED;
+      if (mode === "unarmed") vi.stubEnv("AUTO_APPROVE_ENABLED", undefined);
       state.pages = [[amphoraReturn("1001", ["SKU1"])], [amphoraReturn("1002", ["SKU2"])]];
       state.pageFails = 2;
 
@@ -741,7 +746,7 @@ describe("auto-approve cron — manual-dry (?dry=1) writes and sends nothing (D2
 
   it("evaluates every outstanding order past the cap, and labels the capped forecast beside the uncapped plan", async () => {
     threeEligibleOrders();
-    process.env.AUTO_APPROVE_MAX_PER_RUN = "2";
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "2");
 
     const body = await (await dryCall()).json();
 
@@ -904,7 +909,7 @@ describe("auto-approve cron — the capped forecast is admitted membership plus 
 
   it("cap 1: the first order is admitted with its runnable rejected refund shown; the rest are contingent on a rejection", async () => {
     threeEligibleOrders();
-    process.env.AUTO_APPROVE_MAX_PER_RUN = "1";
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "1");
     state.existingOps["sub-1001"] = [
       { id: "op-r", submissionId: "sub-1001", kind: "process_refund", scopeKey: "money:sub-1001:10011", members: [10011], after: null,
         amountCents: 4500, currency: "EUR", state: "rejected", dispatchedAt: null, effectRef: null, request: { kind: "process_refund" },
@@ -930,7 +935,7 @@ describe("auto-approve cron — the capped forecast is admitted membership plus 
     state.shopifyStatuses = { "gid://shopify/Return/v1": "OPEN", "gid://shopify/Return/v2": "OPEN", "gid://shopify/Return/v3": "OPEN" };
     state.returns = [amphoraReturn("1001", ["SKU1", "SKU2", "SKU3"])];
     state.prepareKind = "gift_card";
-    process.env.AUTO_APPROVE_MAX_PER_RUN = "2";
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "2");
 
     const body = await (await dryCall()).json();
 
@@ -961,7 +966,7 @@ describe("auto-approve cron — contingent rows only where a prior transition ca
       ops: [{ id: "op-x", kind: "exchange_order", scope_key: "exchange:sub-1001", members: [10011, 10013], after: null, amount_cents: 0, currency: "EUR",
         request: { kind: "exchange_order", variables: { options: {} }, check: {} } }],
     };
-    process.env.AUTO_APPROVE_MAX_PER_RUN = "2";
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "2");
 
     const body = await (await dryCall()).json();
 
@@ -978,7 +983,7 @@ describe("auto-approve cron — contingent rows only where a prior transition ca
   it("nothing is contingent behind admissions that cannot be rejected (a held outcome frees nothing)", async () => {
     threeEligibleOrders();
     state.prepared["sub-1001"] = { kind: "held", reason: "taken-by-hand", submissionId: "sub-1001", requested: [10011], expanded: null, basket: [10011], gaps: [], reads: [], acceptedDemand: [], holdId: null };
-    process.env.AUTO_APPROVE_MAX_PER_RUN = "1";
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "1");
 
     const body = await (await dryCall()).json();
 

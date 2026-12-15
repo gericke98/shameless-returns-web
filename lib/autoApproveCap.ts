@@ -21,3 +21,13 @@ export function admitUnderCap<T>(lineIds: readonly T[], cap: number, counted: nu
 
 /** A reported line counts against the cap unless settlement held it (`held:<why>`). */
 export const countsAgainstCap = (status: string): boolean => !status.startsWith("held:");
+
+/** What the capped forecast is, and what it does not simulate (Codex review 3, disclosure). */
+export const FORECAST_BASIS = {
+  traversal: "the baseline armed traversal when every effect succeeds; rows past it are not reached and not predicted",
+  notSimulated: [
+    "newly planned operations are not simulated against a legacy-plan hold that an existing operation's claim would open: " +
+      "they are admitted and count against the cap, but such a hold would stop them being dispatched (and their notifications sent) this run; " +
+      "existing operations are simulated (existingExecution.refused)",
+  ],
+} as const;

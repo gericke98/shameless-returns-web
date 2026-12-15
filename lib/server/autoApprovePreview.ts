@@ -22,7 +22,7 @@ import type { OpKind, Operation } from "@/lib/settlement/types";
 import type { Readiness } from "@/lib/settlement/readiness";
 import { executionOf, type Execution, type ExecutionRefusal } from "@/lib/settlement/execution";
 import type { ExecutionEligibility } from "@/lib/settlement/ledger";
-import { admitUnderCap, capReached } from "@/lib/autoApproveCap";
+import { admitUnderCap, capReached, FORECAST_BASIS } from "@/lib/autoApproveCap";
 import { describeError } from "@/lib/describeError";
 import type { DemandLine } from "@/lib/stockCoverage";
 import { safeErrorOf, type SafeError } from "./safeError";
@@ -165,11 +165,13 @@ export type OrderPreview = {
  * is not forecast (plan Rev 5, coordinator decision 1): the first armed run is
  * checked from the ledger by correlation key instead.
  */
+export { FORECAST_BASIS };
+
 export type CappedForecast = {
   cap: number;
   /** True when some gate-eligible line is outside the admitted membership. */
   capped: boolean;
-  basis: "the baseline armed traversal when every effect succeeds; rows past it are not reached and not predicted";
+  basis: typeof FORECAST_BASIS;
   /** Admitted membership: what the run admits when every effect succeeds, in the run's order. */
   admissions: Array<{
     order: string;
@@ -535,7 +537,7 @@ export async function previewAutoApprove(input: {
   const forecast: CappedForecast = {
     cap: input.cap,
     capped: false,
-    basis: "the baseline armed traversal when every effect succeeds; rows past it are not reached and not predicted",
+    basis: FORECAST_BASIS,
     admissions: [],
     lines: 0,
     notReached: [],

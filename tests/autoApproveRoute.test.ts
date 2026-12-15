@@ -976,7 +976,8 @@ describe("auto-approve cron — the capped forecast is the baseline armed traver
       { order: "#1003", orderId: "1003", rows: [10033] },
     ]);
     expect(body.forecast).not.toHaveProperty("contingent");
-    expect(body.forecast.basis).toMatch(/not reached and not predicted/);
+    expect(body.forecast.basis.traversal).toMatch(/not reached and not predicted/);
+    expect(body.forecast.basis.notSimulated).toEqual([expect.stringMatching(/newly planned operations are not simulated against a legacy-plan hold/)]);
   });
 
   it("a multi-line credit submission crossing the cap: the card covers exactly the rows that fit; the third row is not reached", async () => {

@@ -12,6 +12,7 @@ vi.mock("@/db/queries", () => ({}));
 import { runReconciliation, simulateShortfalls, type ReconcileSources, type ReconcileOrder } from "@/lib/server/amphoraReconciliation";
 import type { ListedReturn } from "@/lib/server/amphoraListing";
 import type { PreviewReport, SubmissionPreview } from "@/lib/server/autoApprovePreview";
+import { FORECAST_BASIS } from "@/lib/autoApproveCap";
 
 const NOW = new Date("2026-12-14T12:00:00Z");
 
@@ -54,7 +55,7 @@ const emptyPreview = (orders: ReconcileOrder[]): PreviewReport => ({
   })),
   forecast: {
     cap: 25, capped: false, admissions: [], lines: 0, notReached: [],
-    basis: "the baseline armed traversal when every effect succeeds; rows past it are not reached and not predicted",
+    basis: FORECAST_BASIS,
   },
   totals: { evaluated: orders.length, gateYes: 0, plannedLines: 0, forecastLines: 0, held: {}, errors: 0 },
 });

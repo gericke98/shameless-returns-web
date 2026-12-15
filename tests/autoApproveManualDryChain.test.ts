@@ -143,11 +143,10 @@ async function snapshot() {
   ];
   const out: Record<string, unknown> = {};
   for (const t of tables) {
-    try {
-      out[t] = await q(`SELECT * FROM ${t} ORDER BY 1`);
-    } catch {
-      out[t] = "(no such table in the harness)";
-    }
+    // Only a table the harness genuinely lacks is skipped, and it is named so;
+    // any other failure of the read fails the test.
+    const [{ present }] = await q(`SELECT to_regclass($1) IS NOT NULL AS present`, [t]);
+    out[t] = present ? await q(`SELECT * FROM ${t} ORDER BY 1`) : "(no such table in the harness)";
   }
   return JSON.stringify(out);
 }

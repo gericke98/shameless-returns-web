@@ -106,12 +106,35 @@ export type OrderPreview = {
   error: SafeError | null;
 };
 
+/**
+ * What a capped armed run would do — a forecast in two parts, never an exact
+ * execution plan (review F5). The armed run counts a line against the cap
+ * only when settlement reports it not held; a rejected effect reports
+ * `held:rejected:<kind>` and frees that capacity for the orders after it.
+ */
 export type CappedForecast = {
   cap: number;
+  /** True when some gate-eligible line is outside the admitted membership. */
   capped: boolean;
-  /** Lines the capped run would admit, by order and submission. */
-  admissions: Array<{ order: string; orderId: string; submission: SubmissionPreview }>;
+  basis: "admitted assumes every effect succeeds; contingent lists what a rejected effect could let in";
+  /** Admitted membership: what the run admits when every effect succeeds, in the run's order. */
+  admissions: Array<{
+    order: string;
+    orderId: string;
+    submission: SubmissionPreview;
+    /** Lines this admission counts against the cap if its effects succeed. */
+    countsLines: number;
+    /** Operations already in the ledger for this submission that the run would execute too. */
+    existingRunnable: ExistingOp[];
+  }>;
+  /** Lines the admitted membership counts when every effect succeeds. */
   lines: number;
+  /**
+   * Rows the run reaches only if earlier effects are rejected: each with the
+   * least number of counted lines that must be freed first. An upper bound on
+   * extra admissions; their outcomes are the uncapped plan's for the order.
+   */
+  contingent: Array<{ order: string; orderId: string; rows: Array<{ row: number; requiresFreedLines: number }> }>;
 };
 
 export type PreviewReport = {
@@ -367,23 +390,40 @@ export async function previewAutoApprove(input: {
     }
   }
 
-  // The capped forecast: the armed run's walk, oldest order first, stopping
-  // at the cap and admitting only the lines that still fit.
-  const forecast: CappedForecast = { cap: input.cap, capped: false, admissions: [], lines: 0 };
+  // The capped forecast: the armed run's walk (app/api/cron/auto-approve/
+  // route.ts), orders oldest first and lines in the query's id order; at each
+  // order the run admits the lines that fit the capacity left on entry.
+  const forecast: CappedForecast = {
+    cap: input.cap,
+    capped: false,
+    basis: "admitted assumes every effect succeeds; contingent lists what a rejected effect could let in",
+    admissions: [],
+    lines: 0,
+    contingent: [],
+  };
   for (const order of orders) {
     if (order.error || !order.gate.settle) continue;
-    if (forecast.lines >= input.cap) {
-      forecast.capped = true;
-      break;
-    }
     const ids = verdicts.get(order.orderId) ?? [];
-    const fits = ids.slice(0, Math.max(0, input.cap - forecast.lines));
-    if (fits.length < ids.length) forecast.capped = true;
+    const capacity = input.cap - forecast.lines;
+    const fits = capacity > 0 ? ids.slice(0, capacity) : [];
+    // Row i is sliced in only when the capacity on entry exceeds i: it needs
+    // at least i - capacity + 1 counted lines freed by earlier rejections.
+    const later = ids.slice(fits.length).map((row, k) => ({ row, requiresFreedLines: fits.length + k - capacity + 1 }));
+    if (later.length) {
+      forecast.capped = true;
+      forecast.contingent.push({ order: order.order, orderId: order.orderId, rows: later });
+    }
+    if (fits.length === 0) continue;
     try {
       const admissions = await admissionsFor(order.orderId, fits, submissionOfByOrder.get(order.orderId) ?? new Map(), ask, input.deps);
       for (const submission of admissions) {
-        forecast.admissions.push({ order: order.order, orderId: order.orderId, submission });
-        forecast.lines += admittedLines(submission);
+        const countsLines = admittedLines(submission);
+        const existingRunnable =
+          submission.outcome === "plan" && submission.submissionId
+            ? order.existing.filter((g) => g.submissionId === submission.submissionId).flatMap((g) => g.ops.filter((o) => o.runnable))
+            : [];
+        forecast.admissions.push({ order: order.order, orderId: order.orderId, submission, countsLines, existingRunnable });
+        forecast.lines += countsLines;
       }
     } catch (error) {
       console.error(`[auto-approve preview] forecast for order ${order.orderId} failed:`, describeError(error));

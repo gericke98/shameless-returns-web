@@ -29,6 +29,8 @@ const state = {
   /** Submissions other than `sub-<order>` touching the rows, by state. */
   otherSubmissions: {} as Record<string, string>,
   ownerThrowsOn: null as number | null,
+  /** The kind of the one operation the mocked admission plans (a refund, or a credit's card). */
+  prepareKind: "process_refund" as "process_refund" | "gift_card",
   orders: [] as any[],
   shopifyStatuses: {} as Record<string, string>,
   skus: {} as Record<string, string>,
@@ -126,9 +128,11 @@ vi.mock("@/lib/settlement/admission", () => ({
       state.prepared[source.submissionId] ?? {
         kind: "plan", submissionId: source.submissionId, seenSeq: 0, requested, expanded: requested, basket: requested,
         existing: [], stockSimulated: false, reverseFulfillment: [],
-        ops: [{ id: "op-1", kind: "process_refund", scope_key: `money:${source.submissionId}:${requested[0]}`, members: requested,
-          after: null, amount_cents: 4500, currency: "EUR",
-          request: { kind: "process_refund", variables: { input: { notifyCustomer: true, returnId: "gid://shopify/Return/1" } }, check: {} } }],
+        ops: [{ id: "op-1", kind: state.prepareKind, scope_key: `money:${source.submissionId}:${requested[0]}`, members: requested,
+          after: null, amount_cents: 4500 * requested.length, currency: "EUR",
+          request: state.prepareKind === "gift_card"
+            ? { kind: "gift_card", variables: { input: { initialValue: "1.00" } }, check: {} }
+            : { kind: "process_refund", variables: { input: { notifyCustomer: true, returnId: "gid://shopify/Return/1" } }, check: {} } }],
       }
     );
   },
@@ -219,6 +223,7 @@ beforeEach(() => {
   state.existingOps = {};
   state.otherSubmissions = {};
   state.ownerThrowsOn = null;
+  state.prepareKind = "process_refund";
   prepareCalls.length = 0;
   prepareDeps.length = 0;
   http.calls = 0;
@@ -859,5 +864,49 @@ describe("auto-approve cron — manual-dry existing operations and ownership (re
     const body = await (await dryCall()).json();
 
     expect(body.orders[0]).toMatchObject({ order: "#1001", error: { source: "preview:order", class: "Error" }, submissions: [] });
+  });
+});
+
+describe("auto-approve cron — the capped forecast is admitted membership plus contingent rows (review F5)", () => {
+  const dryCall = async () => call({ authorization: "Bearer s3cret" }, "?dry=1");
+
+  it("cap 1: the first order is admitted with its runnable rejected refund shown; the rest are contingent on a rejection", async () => {
+    threeEligibleOrders();
+    process.env.AUTO_APPROVE_MAX_PER_RUN = "1";
+    state.existingOps["sub-1001"] = [
+      { id: "op-r", submissionId: "sub-1001", kind: "process_refund", scopeKey: "money:sub-1001:10011", members: [10011], after: null,
+        amountCents: 4500, currency: "EUR", state: "rejected", dispatchedAt: null, effectRef: null, request: { kind: "process_refund" },
+        attempt: 1, leaseGen: 1, owner: null, leaseUntil: null, evidence: null, error: null },
+    ];
+
+    const body = await (await dryCall()).json();
+
+    expect(body.forecast.admissions.map((a: any) => [a.order, a.countsLines, a.existingRunnable.map((o: any) => o.id)])).toEqual([
+      ["#1001", 1, ["op-r"]],
+    ]);
+    expect(body.forecast.contingent).toEqual([
+      { order: "#1002", orderId: "1002", rows: [{ row: 10022, requiresFreedLines: 1 }] },
+      { order: "#1003", orderId: "1003", rows: [{ row: 10033, requiresFreedLines: 1 }] },
+    ]);
+    expect(body.forecast.basis).toMatch(/assumes every effect succeeds/);
+  });
+
+  it("a multi-line credit submission crossing the cap: the card covers exactly the rows that fit, the rest are contingent", async () => {
+    state.orders = [order("1001", ["v1", "v2", "v3"])];
+    state.skus = { v1: "SKU1", v2: "SKU2", v3: "SKU3" };
+    state.shopifyStatuses = { "gid://shopify/Return/v1": "OPEN", "gid://shopify/Return/v2": "OPEN", "gid://shopify/Return/v3": "OPEN" };
+    state.returns = [amphoraReturn("1001", ["SKU1", "SKU2", "SKU3"])];
+    state.prepareKind = "gift_card";
+    process.env.AUTO_APPROVE_MAX_PER_RUN = "2";
+
+    const body = await (await dryCall()).json();
+
+    expect(body.forecast.admissions).toHaveLength(1);
+    expect(body.forecast.admissions[0].submission.newOps.map((o: any) => [o.kind, o.members, o.amountCents])).toEqual([
+      ["gift_card", [10011, 10012], 9000],
+    ]);
+    expect(body.forecast.contingent).toEqual([{ order: "#1001", orderId: "1001", rows: [{ row: 10013, requiresFreedLines: 1 }] }]);
+    // The uncapped plan still shows the whole basket.
+    expect(body.orders[0].submissions[0].newOps[0]).toMatchObject({ members: [10011, 10012, 10013], amountCents: 13500 });
   });
 });

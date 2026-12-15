@@ -51,7 +51,10 @@ const emptyPreview = (orders: ReconcileOrder[]): PreviewReport => ({
     order: String(o.orderNumber), orderId: String(o.id), gate: { settle: false, reason: "no-amphora-record" },
     amphoraReturnId: null, existing: [], submissions: [], error: null,
   })),
-  forecast: { cap: 25, capped: false, admissions: [], lines: 0 },
+  forecast: {
+    cap: 25, capped: false, admissions: [], lines: 0, contingent: [],
+    basis: "admitted assumes every effect succeeds; contingent lists what a rejected effect could let in",
+  },
   totals: { evaluated: orders.length, gateYes: 0, plannedLines: 0, forecastLines: 0, held: {}, errors: 0 },
 });
 
@@ -213,7 +216,7 @@ describe("reconciliation — completeness", () => {
         orders: [order("100")],
         preview: async (input) => {
           const p = emptyPreview(input.orders);
-          p.forecast.admissions = [{ order: "#100", orderId: "100", submission: outcome({
+          p.forecast.admissions = [{ order: "#100", orderId: "100", countsLines: 0, existingRunnable: [], submission: outcome({
             outcome: "held", heldReason: "x",
             unreadable: { source: "shopify-paying-order", id: "100", gap: "unreadable" },
           }) }];

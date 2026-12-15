@@ -83,7 +83,10 @@ const rowOrder: Record<number, string> = {};
 const settleCalls: Array<[string, number[]]> = [];
 const settleCaps: unknown[] = [];
 const lookups: number[] = [];
+/** Stands for lib/settlement/legacy.ts's uncached reads (its identity is what the route must pass). */
+const UNCACHED_DEPS = vi.hoisted(() => ({ feeTable: async () => ({}), catalogue: async () => [] }));
 vi.mock("@/lib/settlement/legacy", () => ({
+  uncachedLegacyDeps: UNCACHED_DEPS,
   submissionForRow: async (orderId: string, id: number) => {
     lookups.push(id);
     if (state.lookupThrowsOn === id) throw new Error("database blip");
@@ -100,9 +103,11 @@ vi.mock("@/lib/settlement/ledger", () => ({
 // The preview's admission read (manual-dry). Its own behaviour is proven in
 // tests/prepareAdmission.test.ts; here it only answers.
 const prepareCalls: Array<[any, number[]]> = [];
+const prepareDeps: unknown[] = [];
 vi.mock("@/lib/settlement/admission", () => ({
-  prepareAdmission: async (source: any, requested: number[]) => {
+  prepareAdmission: async (source: any, requested: number[], deps?: unknown) => {
     prepareCalls.push([source, requested]);
+    prepareDeps.push(deps);
     if (state.prepareThrowsOn && source.submissionId === state.prepareThrowsOn) throw new Error("shopify timeout");
     return (
       state.prepared[source.submissionId] ?? {
@@ -199,6 +204,7 @@ beforeEach(() => {
   state.prepareThrowsOn = null;
   state.existingOps = {};
   prepareCalls.length = 0;
+  prepareDeps.length = 0;
   http.calls = 0;
   settled.length = 0;
   alerts.length = 0;
@@ -764,5 +770,14 @@ describe("auto-approve cron — manual-dry (?dry=1) writes and sends nothing (D2
     expect(JSON.parse(text).orders[0].submissions[0].newOps).toEqual([
       { kind: "process_refund", members: [10011], amountCents: 4500, currency: "EUR", after: null, scopeKey: "money:sub-1001:10011", notification: "notifies" },
     ]);
+  });
+});
+
+describe("auto-approve cron — manual-dry reads legacy fees uncached (review F4)", () => {
+  it("every admission read of the preview gets the uncached legacy deps", async () => {
+    const res = await call({ authorization: "Bearer s3cret" }, "?dry=1");
+    expect(res.status).toBe(200);
+    expect(prepareDeps.length).toBeGreaterThan(0);
+    expect(prepareDeps.every((d) => d === UNCACHED_DEPS)).toBe(true);
   });
 });

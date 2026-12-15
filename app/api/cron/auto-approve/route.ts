@@ -5,6 +5,7 @@ import {
   readAmphoraReturns,
 } from "@/lib/server/amphoraListing";
 import { previewAutoApprove } from "@/lib/server/autoApprovePreview";
+import { autoApproveConfig } from "@/lib/server/autoApproveConfig";
 import {
   getOrdersWithUnsettledReturns,
   getReturnStatusesByIds,
@@ -12,7 +13,7 @@ import {
 } from "@/db/queries";
 import { matchConflictAlert, matchReturnsToOrderIds } from "@/lib/amphoraReturnMatch";
 import { decideAutoApprove, type GateLine } from "@/lib/autoApproveGate";
-import { submissionForRow } from "@/lib/settlement/legacy";
+import { submissionForRow, uncachedLegacyDeps } from "@/lib/settlement/legacy";
 import { systemTarget } from "@/lib/server/identity";
 import { submissionOfRow } from "@/lib/settlement/ledger";
 import { settleSubmission } from "@/lib/settlement/settle";
@@ -57,22 +58,6 @@ export const dynamic = "force-dynamic";
  *  yet run is finished by /api/cron/settlement-recovery. */
 const BUDGET_MS = 40_000;
 
-/**
- * Read a non-negative integer from the environment.
- *
- * The empty string is checked BEFORE `Number()`, because `Number("")` is 0 and
- * `0 >= 0` passes — so a variable added in the Vercel dashboard and left blank
- * would silently mean "grace period: none", and a return marked RECEIVED sixty
- * seconds ago would settle. Blank is not a number; it is an absent value, and
- * an absent value takes the default.
- */
-function intEnv(name: string, fallback: number): number {
-  const value = (process.env[name] ?? "").trim();
-  if (value === "") return fallback;
-  const raw = Number(value);
-  return Number.isFinite(raw) && raw >= 0 ? raw : fallback;
-}
-
 export async function GET(req: Request) {
   if (!verifyCronRequest(req)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -89,8 +74,7 @@ export async function GET(req: Request) {
         ? "armed"
         : "unarmed";
   const dry = mode !== "armed";
-  const cap = intEnv("AUTO_APPROVE_MAX_PER_RUN", 25);
-  const graceDays = intEnv("AUTO_APPROVE_GRACE_DAYS", 2);
+  const { cap, graceDays } = autoApproveConfig();
 
   // Every page, or nothing (plan 2026-12-14): a return listed only on page 2
   // is owed exactly like one on page 1.
@@ -182,6 +166,8 @@ export async function GET(req: Request) {
       now: new Date(),
       graceDays,
       cap,
+      // Uncached (review F4): a cold fee cache must not be WRITTEN by a dry run.
+      deps: uncachedLegacyDeps,
     });
     return NextResponse.json({
       mode,

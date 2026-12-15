@@ -22,7 +22,7 @@ import { and, eq, sql } from "drizzle-orm";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
-import { getFeeTable } from "@/db/fees";
+import { getFeeTable, readFeeTable } from "@/db/fees";
 import { getProducts } from "@/db/queries";
 import { orders, productsOrder } from "@/db/schema";
 import type { Product } from "@/types";
@@ -45,6 +45,18 @@ export type SubmissionLookup = { ok: true; submissionId: string } | { ok: false;
 type Order = typeof orders.$inferSelect;
 
 export const appDeps: LegacyDeps = { feeTable: getFeeTable, catalogue: getProducts as () => Promise<Product[]> };
+
+/**
+ * The same reads with NO cache in between (plan 2026-12-14, D2; review F4):
+ * `getFeeTable` is Next's `unstable_cache`, and a miss WRITES the shared
+ * cache. A preview (`?dry=1`, the reconciliation) must write nothing and must
+ * read the fees as they stand, so it reads `readFeeTable` directly.
+ * `getProducts` is not cached.
+ */
+export const uncachedLegacyDeps: LegacyDeps = {
+  feeTable: readFeeTable,
+  catalogue: getProducts as () => Promise<Product[]>,
+};
 
 /**
  * Two statements, one transaction: lock the rows, then insert only if no

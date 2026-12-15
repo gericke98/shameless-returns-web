@@ -71,6 +71,7 @@ function sources(over: Partial<ReconcileSources> & { pages?: ListedReturn[][]; o
     acceptedAlerts: async () => new Map(),
     preview: async (input) => emptyPreview(input.orders),
     now: () => NOW,
+    config: { cap: 25, graceDays: 2 },
     ...over,
   };
 }
@@ -307,7 +308,7 @@ describe("scripts/reconcile-amphora-listing.ts (smoke, every source mocked)", ()
       getReturnStatusesByIds: async () => ({}),
       getProducts: async () => [],
     }));
-    vi.doMock("@/db/fees", () => ({ readFeeTable: async () => ({}) }));
+    vi.doMock("@/db/fees", () => ({ readFeeTable: async () => ({}), getFeeTable: async () => ({}) }));
     vi.doMock("@/lib/server/autoApprovePreview", () => ({ previewAutoApprove: async () => emptyPreview([]) }));
     vi.doMock("@/lib/server/amphoraListing", async (importOriginal) => ({
       ...(await importOriginal<any>()),
@@ -318,14 +319,18 @@ describe("scripts/reconcile-amphora-listing.ts (smoke, every source mocked)", ()
     }));
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     process.exitCode = undefined;
+    // Review F3: zero is a value the cron honours (no grace, cap 0); the report must say so.
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "0");
+    vi.stubEnv("AUTO_APPROVE_GRACE_DAYS", "0");
 
     await (await import("../scripts/reconcile-amphora-listing")).done;
+    vi.unstubAllEnvs();
 
     expect(dirs).toEqual([{ path: expect.stringMatching(/\/\.reconcile$/), opts: { recursive: true, mode: 0o700 } }]);
     expect(written).toHaveLength(1);
     expect(written[0].path).toMatch(/\/\.reconcile\/amphora-listing-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.json$/);
     expect(written[0].opts).toEqual({ mode: 0o600 });
-    expect(JSON.parse(written[0].data)).toMatchObject({ status: "INCOMPLETE", matchSets: null });
+    expect(JSON.parse(written[0].data)).toMatchObject({ status: "INCOMPLETE", matchSets: null, config: { cap: 0, graceDays: 0 } });
     expect(process.exitCode).toBe(1);
     process.exitCode = undefined;
     log.mockRestore();

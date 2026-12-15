@@ -19,6 +19,7 @@ import { describeListingFailure, type ListedReturn, type ListingRead } from "./a
 import type { PreviewOrder, PreviewReport } from "./autoApprovePreview";
 import { dueStage } from "./receiptShortfallSweep";
 import type { ShortfallRow } from "@/db/receiptShortfalls";
+import type { AutoApproveConfig } from "./autoApproveConfig";
 
 /** An order row as the sync and the sweep read it (getOrderByIdFresh / getOrdersWithUnsettledReturns). */
 export type ReconcileOrder = PreviewOrder & {
@@ -51,6 +52,8 @@ export type ReconcileSources = {
     now: Date;
   }) => Promise<PreviewReport>;
   now: () => Date;
+  /** The effective cap and grace, resolved by the cron's own resolver (lib/server/autoApproveConfig.ts). */
+  config: AutoApproveConfig;
 };
 
 export type SourceRead = {
@@ -136,6 +139,8 @@ export type ReconciliationReport = {
   incompleteBecause: string[];
   generatedAt: string;
   commit: string;
+  /** The cap and grace the preview used: the ones an armed run would use now. */
+  config: AutoApproveConfig;
   sources: SourceRead[];
   matchSets: MatchSetDiff | null;
   autoApprove: PreviewReport | null;
@@ -454,6 +459,7 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     incompleteBecause: incomplete,
     generatedAt: sources.now().toISOString(),
     commit,
+    config: sources.config,
     sources: reads,
     matchSets: null,
     autoApprove: null,

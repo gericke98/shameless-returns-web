@@ -31,30 +31,23 @@ import { describeErrorWithStack } from "@/lib/describeError";
 const R = React as any;
 if (typeof R.cache !== "function") R.cache = (fn: any) => fn;
 
-const intEnv = (name: string, fallback: number) => {
-  const n = Number.parseInt(process.env[name] ?? "", 10);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
-};
-
 async function main() {
   const { inArray } = await import("drizzle-orm");
   const { default: db } = await import("@/db/drizzle");
   const { opsAlerts, receiptShortfalls } = await import("@/db/schema");
   const queries = await import("@/db/queries");
-  const { readFeeTable } = await import("@/db/fees");
+  const { uncachedLegacyDeps } = await import("@/lib/settlement/legacy");
+  const { autoApproveConfig } = await import("@/lib/server/autoApproveConfig");
   const { readAmphoraReturns, LISTING_BUDGET_MS } = await import("@/lib/server/amphoraListing");
   const { previewAutoApprove } = await import("@/lib/server/autoApprovePreview");
   const { runReconciliation } = await import("@/lib/server/amphoraReconciliation");
   type ReconcileOrder = import("@/lib/server/amphoraReconciliation").ReconcileOrder;
 
-  // The same knobs the cron reads.
-  const cap = intEnv("AUTO_APPROVE_MAX_PER_RUN", 25);
-  const graceDays = intEnv("AUTO_APPROVE_GRACE_DAYS", 2);
-  // Legacy terms and fees read uncached: readFeeTable, not getFeeTable.
-  const deps: import("@/lib/settlement/legacyTerms").LegacyDeps = {
-    feeTable: readFeeTable,
-    catalogue: queries.getProducts as import("@/lib/settlement/legacyTerms").LegacyDeps["catalogue"],
-  };
+  // The same knobs the cron reads, through the cron's own resolver (review F3).
+  const config = autoApproveConfig();
+  const { cap, graceDays } = config;
+  // Legacy terms and fees read uncached: readFeeTable, not getFeeTable (review F4).
+  const deps = uncachedLegacyDeps;
 
   const commit = (() => {
     try {
@@ -90,6 +83,7 @@ async function main() {
       },
       preview: (input) => previewAutoApprove({ ...input, graceDays, cap, deps }),
       now: () => new Date(),
+      config,
     },
     commit
   );

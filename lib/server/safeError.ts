@@ -1,3 +1,4 @@
+import "server-only";
 // The only shape an error takes inside a preview or reconciliation report
 // (review F9). `describeError` deliberately includes HTTP response bodies and
 // messages, which can carry customer details; a report holds none of that.

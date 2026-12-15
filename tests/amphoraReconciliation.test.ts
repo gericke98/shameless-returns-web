@@ -151,14 +151,14 @@ describe("reconciliation — completeness", () => {
         orders: [order("100"), order("200")],
         preview: async (input) => {
           const p = emptyPreview(input.orders.slice(0, 1));
-          p.orders[0].error = "shopify timeout";
+          p.orders[0].error = { source: "preview:order", class: "Error", status: null };
           return p;
         },
       }),
       "abc"
     );
     expect(report.status).toBe("INCOMPLETE");
-    expect(report.incompleteBecause).toEqual(["order 200 not accounted for in the preview", "order 100: shopify timeout"]);
+    expect(report.incompleteBecause).toEqual(["order 200 not accounted for in the preview", "order 100: preview:order: Error"]);
   });
 
   it("a Shopify read failure, or Amphora stock unreadable inside admission, makes it INCOMPLETE", async () => {
@@ -178,7 +178,7 @@ describe("reconciliation — completeness", () => {
       "abc"
     );
     expect(report.incompleteBecause).toEqual([
-      "shopify:return-statuses: HTTP error! status: 502",
+      "shopify:return-statuses: Error",
       "admission evidence unreadable: amphora-stock amphora-http:503 (order 100)",
     ]);
     expect(report.sources.find((s) => s.source === "admission:amphora-stock")!.complete).toBe(false);
@@ -240,6 +240,29 @@ describe("reconciliation — completeness", () => {
       "shopify:return-statuses: 1 of 2 asked not returned (gid://shopify/Return/200)",
     ]);
     expect(report.sources.find((s) => s.source === "shopify:variant-skus")!.complete).toBe(false);
+  });
+});
+
+describe("reconciliation — errors never carry response bodies or messages (review F9)", () => {
+  it("a source that throws an HTTP error with customer data in its body and message reports only source, class and status", async () => {
+    const leaky = Object.assign(new Error("lookup failed for ana@example.test"), {
+      name: "AxiosError",
+      response: { status: 500, data: { customer: { email: "ana@example.test", address: "Calle Secreta 1" } } },
+    });
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const report = await runReconciliation(
+      sources({
+        orders: [order("100")],
+        shopifyReturnStatuses: async () => { throw leaky; },
+        preview: async () => { throw leaky; },
+      }),
+      "abc"
+    );
+    err.mockRestore();
+    const text = JSON.stringify(report);
+    expect(text).not.toContain("ana@example.test");
+    expect(text).not.toContain("Calle Secreta");
+    expect(report.incompleteBecause).toEqual(["shopify:return-statuses: AxiosError (HTTP 500)", "auto-approve preview: AxiosError (HTTP 500)"]);
   });
 });
 

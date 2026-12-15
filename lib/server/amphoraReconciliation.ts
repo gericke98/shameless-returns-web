@@ -15,6 +15,7 @@ import { matchReturnsToOrderIds, type MatchConflict, type ReturnMatch } from "@/
 import { isInternationalOrder } from "@/lib/countries";
 import { observeReturnReceipt, type ObservedLine } from "@/lib/receiptObservation";
 import { describeError } from "@/lib/describeError";
+import { describeSafeError, safeErrorOf, type SafeError } from "./safeError";
 import { describeListingFailure, type ListedReturn, type ListingRead } from "./amphoraListing";
 import type { PreviewOrder, PreviewReport } from "./autoApprovePreview";
 import { dueStage } from "./receiptShortfallSweep";
@@ -121,7 +122,7 @@ export type ShortfallSimulation = {
   /** Stage progression: what advanceShortfallStages would move, from the accepted outbox rows. */
   stageAdvances: Array<{ id: string; from: number; to: number }>;
   alertsDue: Array<{ dedupeKey: string; orderId: string; sku: string; stage: 1 | 2 }>;
-  errors: Array<{ orderId: string; error: string }>;
+  errors: Array<{ orderId: string; error: SafeError }>;
 };
 
 export type SettlementNotification = {
@@ -390,7 +391,8 @@ export function simulateShortfalls(input: {
           break;
       }
     } catch (error) {
-      out.errors.push({ orderId, error: describeError(error) });
+      console.error(`[reconcile] shortfall simulation for order ${orderId} failed:`, describeError(error));
+      out.errors.push({ orderId, error: safeErrorOf("shortfall:observe", error) });
     }
   }
 
@@ -452,8 +454,11 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
       reads.push({ source, startedAt, finishedAt: new Date().toISOString(), complete: true, detail: null });
       return { ok: true, value };
     } catch (error) {
-      reads.push({ source, startedAt, finishedAt: new Date().toISOString(), complete: false, detail: describeError(error) });
-      incomplete.push(`${source}: ${describeError(error)}`);
+      // The report holds the safe shape only (review F9); the detail goes to the log.
+      console.error(`[reconcile] ${source} failed:`, describeError(error));
+      const safe = describeSafeError(safeErrorOf(source, error));
+      reads.push({ source, startedAt, finishedAt: new Date().toISOString(), complete: false, detail: safe });
+      incomplete.push(safe);
       return { ok: false };
     }
   }
@@ -473,14 +478,28 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     ...over,
   });
 
-  const listingRead = await read("amphora-listing", async () => {
-    const l = await sources.listing();
-    if (!l.ok) throw new Error(describeListingFailure(l.failure));
-    return l;
-  });
+  // The listing's failure text is the reader's own (no record body, R5), so it is kept.
+  const listingStarted = new Date().toISOString();
+  let listingRead: ListingRead;
+  try {
+    listingRead = await sources.listing();
+  } catch (error) {
+    console.error("[reconcile] amphora-listing threw:", describeError(error));
+    listingRead = { ok: false, failure: null as never };
+    const safe = describeSafeError(safeErrorOf("amphora-listing", error));
+    reads.push({ source: "amphora-listing", startedAt: listingStarted, finishedAt: new Date().toISOString(), complete: false, detail: safe });
+    incomplete.push(safe);
+  }
+  if (!listingRead.ok && listingRead.failure) {
+    const detail = describeListingFailure(listingRead.failure);
+    reads.push({ source: "amphora-listing", startedAt: listingStarted, finishedAt: new Date().toISOString(), complete: false, detail });
+    incomplete.push(`amphora-listing: ${detail}`);
+  } else if (listingRead.ok) {
+    reads.push({ source: "amphora-listing", startedAt: listingStarted, finishedAt: new Date().toISOString(), complete: true, detail: null });
+  }
   const tListing = Date.now();
   if (!listingRead.ok) return report({ timingsMs: { listing: tListing - t0, dbBatch: 0, decisions: 0, total: Date.now() - t0 } });
-  const listing = listingRead.value;
+  const listing = listingRead;
   const { matches, conflicts } = matchReturnsToOrderIds(listing.records);
   const matchByOrderId = new Map(matches.map((m) => [m.orderId, m]));
 
@@ -541,13 +560,14 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
   try {
     autoApprove = await sources.preview({ orders: outstanding, amphoraByOrderId: matchByOrderId, shopifyReturnStatus, skusById, now });
   } catch (error) {
-    incomplete.push(`auto-approve preview: ${describeError(error)}`);
+    console.error("[reconcile] auto-approve preview failed:", describeError(error));
+    incomplete.push(describeSafeError(safeErrorOf("auto-approve preview", error)));
   }
   if (autoApprove) {
     // Every outstanding order accounted for, none errored.
     const seen = new Set(autoApprove.orders.map((o) => o.orderId));
     for (const id of Array.from(outstandingIds)) if (!seen.has(id)) incomplete.push(`order ${id} not accounted for in the preview`);
-    for (const o of autoApprove.orders) if (o.error) incomplete.push(`order ${o.orderId}: ${o.error}`);
+    for (const o of autoApprove.orders) if (o.error) incomplete.push(`order ${o.orderId}: ${describeSafeError(o.error)}`);
     // Admission's own reads (Shopify return and paying order, Amphora stock),
     // from the typed gaps of EVERY outcome: the uncapped plan and the capped
     // forecast alike (review F1). Never from a hold reason's text.
@@ -588,7 +608,7 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     accepted: acceptedRead.ok ? acceptedRead.value : new Map(),
     now,
   });
-  for (const e of shortfalls.errors) incomplete.push(`shortfall ${e.orderId}: ${e.error}`);
+  for (const e of shortfalls.errors) incomplete.push(`shortfall ${e.orderId}: ${describeSafeError(e.error)}`);
   const tDone = Date.now();
 
   return report({

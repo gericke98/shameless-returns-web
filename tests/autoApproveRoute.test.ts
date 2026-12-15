@@ -24,6 +24,7 @@ const state = {
   /** What the preview's admission read answers, per submission (manual-dry). */
   prepared: {} as Record<string, any>,
   prepareThrowsOn: null as string | null,
+  prepareThrowsWith: null as unknown,
   existingOps: {} as Record<string, any[]>,
   orders: [] as any[],
   shopifyStatuses: {} as Record<string, string>,
@@ -108,7 +109,7 @@ vi.mock("@/lib/settlement/admission", () => ({
   prepareAdmission: async (source: any, requested: number[], deps?: unknown) => {
     prepareCalls.push([source, requested]);
     prepareDeps.push(deps);
-    if (state.prepareThrowsOn && source.submissionId === state.prepareThrowsOn) throw new Error("shopify timeout");
+    if (state.prepareThrowsOn && source.submissionId === state.prepareThrowsOn) throw state.prepareThrowsWith ?? new Error("shopify timeout");
     return (
       state.prepared[source.submissionId] ?? {
         kind: "plan", submissionId: source.submissionId, seenSeq: 0, requested, expanded: requested, basket: requested,
@@ -202,6 +203,7 @@ beforeEach(() => {
   state.lookupThrowsOn = null;
   state.prepared = {};
   state.prepareThrowsOn = null;
+  state.prepareThrowsWith = null;
   state.existingOps = {};
   prepareCalls.length = 0;
   prepareDeps.length = 0;
@@ -696,7 +698,7 @@ describe("auto-approve cron — manual-dry (?dry=1) writes and sends nothing (D2
 
     const body = await (await dryCall()).json();
 
-    expect(body.orders[0]).toMatchObject({ order: "#1001", error: "shopify timeout" });
+    expect(body.orders[0]).toMatchObject({ order: "#1001", error: { source: "preview:order", class: "Error", status: null } });
     expect(alerts).toEqual([]);
     expect(queued).toEqual([]);
     expect(settleCalls).toEqual([]);
@@ -779,5 +781,21 @@ describe("auto-approve cron — manual-dry reads legacy fees uncached (review F4
     expect(res.status).toBe(200);
     expect(prepareDeps.length).toBeGreaterThan(0);
     expect(prepareDeps.every((d) => d === UNCACHED_DEPS)).toBe(true);
+  });
+});
+
+describe("auto-approve cron — manual-dry errors are redacted (review F9)", () => {
+  it("a throw whose message and HTTP body carry customer data shows only source, class and status", async () => {
+    state.prepareThrowsOn = "sub-1001";
+    state.prepareThrowsWith = Object.assign(new Error("Shopify said no for ana@example.test"), {
+      name: "AxiosError",
+      response: { status: 502, data: { customer: { email: "ana@example.test", phone: "+34600111222" } } },
+    });
+
+    const text = await (await call({ authorization: "Bearer s3cret" }, "?dry=1")).text();
+
+    expect(text).not.toContain("ana@example.test");
+    expect(text).not.toContain("+34600111222");
+    expect(JSON.parse(text).orders[0].error).toEqual({ source: "preview:order", class: "AxiosError", status: 502 });
   });
 });

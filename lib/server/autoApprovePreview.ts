@@ -20,6 +20,7 @@ import { operationsOf, submissionsOfRows, type NewOperation } from "@/lib/settle
 import type { EvidenceGap, LegacyDeps } from "@/lib/settlement/legacyTerms";
 import type { OpKind, Operation } from "@/lib/settlement/types";
 import { describeError } from "@/lib/describeError";
+import { safeErrorOf, type SafeError } from "./safeError";
 
 export type PreviewOrder = {
   id: string | number;
@@ -86,7 +87,7 @@ export type OrderPreview = {
   /** Uncapped: every gate-eligible line, as admission would plan it. */
   submissions: SubmissionPreview[];
   /** Set when the preview of this order threw; nothing was sent or written. */
-  error: string | null;
+  error: SafeError | null;
 };
 
 export type CappedForecast = {
@@ -319,7 +320,9 @@ export async function previewAutoApprove(input: {
       }
     } catch (error) {
       // One order's failure is reported, never alerted or retried here.
-      preview.error = describeError(error);
+      // The report gets the safe shape only (review F9); the detail goes to the log.
+      console.error(`[auto-approve preview] order ${orderId} failed:`, describeError(error));
+      preview.error = safeErrorOf("preview:order", error);
     }
   }
 
@@ -342,7 +345,8 @@ export async function previewAutoApprove(input: {
         forecast.lines += admittedLines(submission);
       }
     } catch (error) {
-      order.error = order.error ?? describeError(error);
+      console.error(`[auto-approve preview] forecast for order ${order.orderId} failed:`, describeError(error));
+      order.error = order.error ?? safeErrorOf("preview:forecast", error);
     }
   }
 

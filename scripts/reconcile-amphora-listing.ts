@@ -45,12 +45,16 @@ async function main() {
   const { readAmphoraReturns, LISTING_BUDGET_MS } = await import("@/lib/server/amphoraListing");
   const { previewAutoApprove } = await import("@/lib/server/autoApprovePreview");
   const { runReconciliation } = await import("@/lib/server/amphoraReconciliation");
+  type ReconcileOrder = import("@/lib/server/amphoraReconciliation").ReconcileOrder;
 
   // The same knobs the cron reads.
   const cap = intEnv("AUTO_APPROVE_MAX_PER_RUN", 25);
   const graceDays = intEnv("AUTO_APPROVE_GRACE_DAYS", 2);
   // Legacy terms and fees read uncached: readFeeTable, not getFeeTable.
-  const deps = { feeTable: readFeeTable, catalogue: queries.getProducts as any };
+  const deps: import("@/lib/settlement/legacyTerms").LegacyDeps = {
+    feeTable: readFeeTable,
+    catalogue: queries.getProducts as import("@/lib/settlement/legacyTerms").LegacyDeps["catalogue"],
+  };
 
   const commit = (() => {
     try {
@@ -64,9 +68,9 @@ async function main() {
     {
       listing: () =>
         readAmphoraReturns({ kind: "all" }, { caller: "reconcile-amphora-listing", deadline: Date.now() + LISTING_BUDGET_MS }),
-      outstandingOrders: () => queries.getOrdersWithUnsettledReturns() as any,
+      outstandingOrders: () => queries.getOrdersWithUnsettledReturns(),
       ordersByIds: async (ids) => {
-        const out = new Map<string, any>();
+        const out = new Map<string, ReconcileOrder>();
         for (const id of ids) {
           const order = await queries.getOrderByIdFresh(id);
           if (order) out.set(id, order);
@@ -84,7 +88,7 @@ async function main() {
           .where(inArray(opsAlerts.dedupeKey, keys));
         return new Map(rows.filter((r) => r.at).map((r) => [r.key, r.at as Date]));
       },
-      preview: (input) => previewAutoApprove({ ...input, orders: input.orders as any, graceDays, cap, deps }),
+      preview: (input) => previewAutoApprove({ ...input, graceDays, cap, deps }),
       now: () => new Date(),
     },
     commit

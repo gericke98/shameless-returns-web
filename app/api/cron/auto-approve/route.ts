@@ -175,7 +175,7 @@ export async function GET(req: Request) {
     // written or sent, on a conflict, a throw or anything else.
     const readsDoneAt = Date.now();
     const preview = await previewAutoApprove({
-      orders: orders as any,
+      orders,
       amphoraByOrderId,
       shopifyReturnStatus,
       skusById,

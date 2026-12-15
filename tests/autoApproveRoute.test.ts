@@ -29,6 +29,8 @@ const state = {
   /** Submissions other than `sub-<order>` touching the rows, by state. */
   otherSubmissions: {} as Record<string, string>,
   ownerThrowsOn: null as number | null,
+  /** Rows belong to no accepted submission: admission is asked about a prospective legacy one. */
+  unowned: false,
   /** The kind of the one operation the mocked admission plans (a refund, or a credit's card). */
   prepareKind: "process_refund" as "process_refund" | "gift_card",
   orders: [] as any[],
@@ -104,6 +106,7 @@ vi.mock("@/lib/settlement/legacy", () => ({
 vi.mock("@/lib/settlement/ledger", () => ({
   submissionOfRow: async (id: number) => {
     if (state.ownerThrowsOn === id) throw new Error(`row ${id} belongs to 2 accepted submissions`);
+    if (state.unowned) return null;
     return `sub-${rowOrder[id]}`;
   },
   // Every operation touching the rows: the order's own submission's, plus
@@ -126,9 +129,9 @@ vi.mock("@/lib/settlement/admission", () => ({
     if (state.prepareThrowsOn && source.submissionId === state.prepareThrowsOn) throw state.prepareThrowsWith ?? new Error("shopify timeout");
     return (
       state.prepared[source.submissionId] ?? {
-        kind: "plan", submissionId: source.submissionId, seenSeq: 0, requested, expanded: requested, basket: requested,
+        kind: "plan", submissionId: source.submissionId ?? null, seenSeq: 0, requested, expanded: requested, basket: requested,
         existing: [], stockSimulated: false, reverseFulfillment: [],
-        ops: [{ id: "op-1", kind: state.prepareKind, scope_key: `money:${source.submissionId}:${requested[0]}`, members: requested,
+        ops: [{ id: "op-1", kind: state.prepareKind, scope_key: `money:${source.submissionId ?? "new"}:${requested[0]}`, members: requested,
           after: null, amount_cents: 4500 * requested.length, currency: "EUR",
           request: state.prepareKind === "gift_card"
             ? { kind: "gift_card", variables: { input: { initialValue: "1.00" } }, check: {} }
@@ -223,6 +226,7 @@ beforeEach(() => {
   state.existingOps = {};
   state.otherSubmissions = {};
   state.ownerThrowsOn = null;
+  state.unowned = false;
   state.prepareKind = "process_refund";
   prepareCalls.length = 0;
   prepareDeps.length = 0;
@@ -771,7 +775,8 @@ describe("auto-approve cron — manual-dry (?dry=1) writes and sends nothing (D2
         historical: false,
         ops: [{ id: "op-9", kind: "gift_card", members: [10011], amountCents: 5175, currency: "EUR", after: null,
           scopeKey: "credit:sub-1001:10011", notification: "shopify-default", state: "dispatched",
-          dispatchedAt: "2026-12-01T10:00:00.000Z", effectRef: null, runnable: false }],
+          dispatchedAt: "2026-12-01T10:00:00.000Z", effectRef: null, runnable: false,
+          correlationKey: "sub-1001|gift_card|10011|5175|EUR" }],
       },
     ]);
   });
@@ -791,7 +796,8 @@ describe("auto-approve cron — manual-dry (?dry=1) writes and sends nothing (D2
     expect(text).not.toContain("variables");
     expect(text).not.toContain("gid://shopify/Return/1"); // the planned op's request body
     expect(JSON.parse(text).orders[0].submissions[0].newOps).toEqual([
-      { kind: "process_refund", members: [10011], amountCents: 4500, currency: "EUR", after: null, scopeKey: "money:sub-1001:10011", notification: "notifies" },
+      { kind: "process_refund", members: [10011], amountCents: 4500, currency: "EUR", after: null, scopeKey: "money:sub-1001:10011", notification: "notifies",
+        correlationKey: "sub-1001|process_refund|10011|4500|EUR" },
     ]);
   });
 });
@@ -908,5 +914,32 @@ describe("auto-approve cron — the capped forecast is admitted membership plus 
     expect(body.forecast.contingent).toEqual([{ order: "#1001", orderId: "1001", rows: [{ row: 10013, requiresFreedLines: 1 }] }]);
     // The uncapped plan still shows the whole basket.
     expect(body.orders[0].submissions[0].newOps[0]).toMatchObject({ members: [10011, 10012, 10013], amountCents: 13500 });
+  });
+});
+
+describe("auto-approve cron — planned and existing operations share a correlation key (review F10)", () => {
+  const dryCall = async () => call({ authorization: "Bearer s3cret" }, "?dry=1");
+
+  it("a planned operation and the one a run would persist for it carry the same key; ids are never invented", async () => {
+    state.existingOps["sub-1001"] = [
+      { id: "6b1f-persisted", submissionId: "sub-1001", kind: "process_refund", scopeKey: "money:sub-1001:10011", members: [10011], after: null,
+        amountCents: 4500, currency: "EUR", state: "done", dispatchedAt: null, effectRef: null, request: { kind: "process_refund" },
+        attempt: 1, leaseGen: 1, owner: null, leaseUntil: null, evidence: null, error: null },
+    ];
+
+    const body = await (await dryCall()).json();
+
+    const planned = body.orders[0].submissions[0].newOps[0];
+    const existing = body.orders[0].existing[0].ops[0];
+    expect(planned.correlationKey).toBe("sub-1001|process_refund|10011|4500|EUR");
+    expect(existing.correlationKey).toBe(planned.correlationKey);
+    expect(planned).not.toHaveProperty("id");
+  });
+
+  it("a prospective legacy submission's key names the order, since it has no submission id yet", async () => {
+    state.unowned = true;
+    const body = await (await dryCall()).json();
+    expect(body.orders[0].submissions[0]).toMatchObject({ source: "prospective-legacy", submissionId: null });
+    expect(body.orders[0].submissions[0].newOps[0].correlationKey).toBe("prospective:1001|process_refund|10011|4500|EUR");
   });
 });

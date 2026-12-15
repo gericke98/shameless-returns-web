@@ -186,3 +186,16 @@ export function matchConflictAlert(conflict: MatchConflict): {
     ].join("\n"),
   };
 }
+
+/**
+ * The conflicts auto-approve reports (review F10): any conflict involving a
+ * record we created, and one among Amphora's own records only when its order
+ * is owed a settlement this run. Shared by the cron route and the
+ * reconciliation, so the report shows the route's own selection.
+ */
+export function autoApproveReportableConflicts(
+  conflicts: readonly MatchConflict[],
+  owedOrderIds: ReadonlySet<string>
+): MatchConflict[] {
+  return conflicts.filter((c) => c.createdByUs || (c.orderId !== null && owedOrderIds.has(c.orderId)));
+}

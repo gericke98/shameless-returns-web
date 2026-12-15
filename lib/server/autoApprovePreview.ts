@@ -47,7 +47,20 @@ export type PreviewOp = {
   after: string | null;
   scopeKey: string;
   notification: NotificationIntent;
+  /**
+   * How a planned operation is matched to the one a run persists (review F10):
+   * `<submission>|<kind>|<sorted members>|<amount cents>|<currency>`. Planned
+   * ids cannot be compared — settlement mints a random id at admission. A
+   * prospective legacy submission has no id yet: its owner part is
+   * `prospective:<order id>`.
+   */
+  correlationKey: string;
 };
+
+/** The correlation key of an operation, planned or persisted. */
+export function correlationKeyOf(owner: string, kind: string, members: readonly number[], amountCents: number | null, currency: string | null): string {
+  return [owner, kind, [...members].sort((a, b) => a - b).join(","), amountCents ?? "", currency ?? ""].join("|");
+}
 
 export type ExistingOp = PreviewOp & {
   id: string;
@@ -168,7 +181,7 @@ export function notificationIntentOf(kind: OpKind, request: unknown): Notificati
   }
 }
 
-function sanitizeNew(ops: NewOperation[]): PreviewOp[] {
+function sanitizeNew(ops: NewOperation[], owner: string): PreviewOp[] {
   const scopeOf = new Map(ops.map((o) => [o.id, o.scope_key]));
   return ops.map((o) => ({
     kind: o.kind,
@@ -178,6 +191,7 @@ function sanitizeNew(ops: NewOperation[]): PreviewOp[] {
     after: o.after ? scopeOf.get(o.after) ?? "(existing operation)" : null,
     scopeKey: o.scope_key,
     notification: notificationIntentOf(o.kind, o.request),
+    correlationKey: correlationKeyOf(owner, o.kind, o.members, o.amount_cents, o.currency),
   }));
 }
 
@@ -216,14 +230,17 @@ function sanitizeExisting(ops: Array<Operation & { submissionState: string }>, n
     dispatchedAt: o.dispatchedAt ? o.dispatchedAt.toISOString() : null,
     effectRef: o.effectRef,
     runnable: runnableNow(o, o.submissionState, now),
+    correlationKey: correlationKeyOf(o.submissionId, o.kind, o.members, o.amountCents, o.currency),
   }));
 }
 
 function submissionPreview(
   source: SubmissionPreview["source"],
+  orderId: string,
   p: PreparedAdmission,
   readWindow: SubmissionPreview["readWindow"]
 ): SubmissionPreview {
+  const owner = p.submissionId ?? `prospective:${orderId}`;
   const base = {
     source,
     submissionId: p.submissionId,
@@ -253,11 +270,16 @@ function submissionPreview(
     heldReason: null,
     stockShort: null,
     stockSimulated: p.stockSimulated,
-    newOps: sanitizeNew(p.ops),
+    newOps: sanitizeNew(p.ops, owner),
   };
 }
 
-type Ask = (source: SubmissionPreview["source"], key: string, run: () => Promise<PreparedAdmission>) => Promise<SubmissionPreview>;
+type Ask = (
+  source: SubmissionPreview["source"],
+  orderId: string,
+  key: string,
+  run: () => Promise<PreparedAdmission>
+) => Promise<SubmissionPreview>;
 
 /**
  * What admission would do for `rows` of one order: grouped by the accepted
@@ -282,14 +304,14 @@ async function admissionsFor(
   }
   for (const [submissionId, ids] of Array.from(bySubmission)) {
     out.push(
-      await ask("persisted", `p:${submissionId}:${ids.join(",")}`, () =>
+      await ask("persisted", orderId, `p:${submissionId}:${ids.join(",")}`, () =>
         prepareAdmission({ kind: "persisted", submissionId }, ids, deps)
       )
     );
   }
   while (prospective.length) {
     const ids = prospective;
-    const preview = await ask("prospective-legacy", `l:${orderId}:${ids.join(",")}`, () =>
+    const preview = await ask("prospective-legacy", orderId, `l:${orderId}:${ids.join(",")}`, () =>
       prepareAdmission({ kind: "prospective-legacy", orderId, rowIds: ids }, ids, deps)
     );
     out.push(preview);
@@ -317,12 +339,12 @@ export async function previewAutoApprove(input: {
   // One admission read per (source, requested set): the capped forecast reuses
   // the uncapped answer when it asks for the same lines.
   const cache = new Map<string, SubmissionPreview>();
-  const ask: Ask = async (source, key, run) => {
+  const ask: Ask = async (source, orderId, key, run) => {
     const hit = cache.get(key);
     if (hit) return hit;
     const startedAt = new Date().toISOString();
     const prepared = await run();
-    const preview = submissionPreview(source, prepared, { startedAt, finishedAt: new Date().toISOString() });
+    const preview = submissionPreview(source, orderId, prepared, { startedAt, finishedAt: new Date().toISOString() });
     cache.set(key, preview);
     return preview;
   };

@@ -11,7 +11,13 @@ import "server-only";
 // The report is INCOMPLETE when any source was incomplete or any order is not
 // accounted for. An INCOMPLETE report cannot approve a deploy.
 import { decideWebhookActions, type WebhookEmail } from "@/lib/amphoraWebhook";
-import { matchReturnsToOrderIds, type MatchConflict, type ReturnMatch } from "@/lib/amphoraReturnMatch";
+import {
+  autoApproveReportableConflicts,
+  matchConflictAlert,
+  matchReturnsToOrderIds,
+  type MatchConflict,
+  type ReturnMatch,
+} from "@/lib/amphoraReturnMatch";
 import { isInternationalOrder } from "@/lib/countries";
 import { observeReturnReceipt, type ObservedLine } from "@/lib/receiptObservation";
 import { describeError } from "@/lib/describeError";
@@ -133,6 +139,8 @@ export type SettlementNotification = {
   notification: string;
   source: "planned" | "existing";
   state: string | null;
+  /** Matches a planned request to the persisted one after a run (see `operationIdentity`). */
+  correlationKey: string;
 };
 
 export type ReconciliationReport = {
@@ -148,8 +156,47 @@ export type ReconciliationReport = {
   sync: SyncSizing | null;
   shortfalls: ShortfallSimulation | null;
   settlementNotifications: SettlementNotification[];
-  timingsMs: { listing: number; dbBatch: number; decisions: number; total: number };
+  /**
+   * The conflicts the auto-approve route would report for this listing (its
+   * own selection, lib/amphoraReturnMatch.ts) — distinct from the sync's
+   * conflict alerts, which select by a different ownership rule.
+   */
+  autoApproveConflicts: Array<{ kind: MatchConflict["kind"]; amphoraId: string; orderId: string | null; dedupeKey: string }>;
+  /** Wall-clock per phase, each measured around exactly the reads or decisions it names (review F10). */
+  timingsMs: Timings;
+  /** What the timings measured, so none is read as a measurement it did not take. */
+  timingNotes: typeof TIMING_NOTES;
+  /**
+   * How a planned operation is matched to the persisted one after a run
+   * (review F10): by `correlationKey`, never by id — the planner mints random
+   * ids at admission, so a planned id cannot be known before the run.
+   */
+  operationIdentity: typeof OPERATION_IDENTITY;
 };
+
+export type Timings = {
+  listing: number;
+  /** db:outstanding-orders, db:receipt-shortfalls, db:orders-by-id, db:ops-alerts. */
+  db: number;
+  /** shopify:variant-skus and shopify:return-statuses (one batched read each). */
+  shopifyBatch: number;
+  /** The auto-approve preview: the gate, ledger reads and admission's Shopify and stock reads. */
+  preview: number;
+  /** The sync sizing and the shortfall simulation (decisions over data already read). */
+  syncAndShortfall: number;
+  total: number;
+};
+
+const TIMING_NOTES = {
+  db: "db:orders-by-id is the existing per-order reader, one query per id run sequentially; it is NOT the batched read F-D will use, so it sizes nothing about F-D",
+  preview: "includes admission's own reads (Shopify return and paying order, Amphora stock), not only decisions",
+} as const;
+
+const OPERATION_IDENTITY = {
+  plannedIds: "not knowable before the run: settlement mints a random id per operation at admission",
+  correlationKey: "submission id | kind | sorted members | amount cents | currency, on planned and existing operations alike",
+  prospectiveLimit: "a prospective legacy submission has no id until admission records it, so its key starts 'prospective:<order id>' and is matched after the run by order, kind, members, amount and currency",
+} as const;
 
 /** Admission's own sources (lib/settlement/legacyTerms.ts EvidenceGap). */
 const ADMISSION_SOURCES = ["shopify-return", "shopify-paying-order", "amphora-stock"] as const;
@@ -431,12 +478,12 @@ export function settlementNotifications(preview: PreviewReport): SettlementNotif
   for (const order of preview.orders) {
     for (const s of order.submissions) {
       for (const op of s.newOps) {
-        out.push({ order: order.order, submissionId: s.submissionId, kind: op.kind, members: op.members, notification: op.notification, source: "planned", state: null });
+        out.push({ order: order.order, submissionId: s.submissionId, kind: op.kind, members: op.members, notification: op.notification, source: "planned", state: null, correlationKey: op.correlationKey });
       }
     }
     for (const e of order.existing) {
       for (const op of e.ops) {
-        out.push({ order: order.order, submissionId: e.submissionId, kind: op.kind, members: op.members, notification: op.notification, source: "existing", state: op.state });
+        out.push({ order: order.order, submissionId: e.submissionId, kind: op.kind, members: op.members, notification: op.notification, source: "existing", state: op.state, correlationKey: op.correlationKey });
       }
     }
   }
@@ -474,7 +521,10 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     sync: null,
     shortfalls: null,
     settlementNotifications: [],
-    timingsMs: { listing: 0, dbBatch: 0, decisions: 0, total: Date.now() - t0 },
+    autoApproveConflicts: [],
+    timingsMs: { listing: 0, db: 0, shopifyBatch: 0, preview: 0, syncAndShortfall: 0, total: Date.now() - t0 },
+    timingNotes: TIMING_NOTES,
+    operationIdentity: OPERATION_IDENTITY,
     ...over,
   });
 
@@ -498,7 +548,9 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     reads.push({ source: "amphora-listing", startedAt: listingStarted, finishedAt: new Date().toISOString(), complete: true, detail: null });
   }
   const tListing = Date.now();
-  if (!listingRead.ok) return report({ timingsMs: { listing: tListing - t0, dbBatch: 0, decisions: 0, total: Date.now() - t0 } });
+  if (!listingRead.ok) {
+    return report({ timingsMs: { listing: tListing - t0, db: 0, shopifyBatch: 0, preview: 0, syncAndShortfall: 0, total: Date.now() - t0 } });
+  }
   const listing = listingRead;
   const { matches, conflicts } = matchReturnsToOrderIds(listing.records);
   const matchByOrderId = new Map(matches.map((m) => [m.orderId, m]));
@@ -526,6 +578,7 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
   for (const id of openCaseOrderIds) {
     if (!outstandingIds.has(id) && !byId.has(id)) incomplete.push(`open shortfall case on order ${id}: order not readable`);
   }
+  const tDb = Date.now();
   const confirmed = (o: ReconcileOrder) => (o.products ?? []).filter((p) => p.confirmed === true);
   // Every identity asked of a batched Shopify read must come back, or is
   // counted missing (review F1): the helpers drop what Shopify did not return.
@@ -553,7 +606,7 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
   };
   missing("shopify:variant-skus", askedVariants, skusById, skusRead.ok);
   missing("shopify:return-statuses", askedReturns, shopifyReturnStatus, statusesRead.ok);
-  const tDb = Date.now();
+  const tShopify = Date.now();
 
   const now = sources.now();
   let autoApprove: PreviewReport | null = null;
@@ -597,6 +650,7 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     }
   }
 
+  const tPreview = Date.now();
   const sync = sizeSync(matches, conflicts, byId, unreadable, now);
   for (const e of sync.errors) incomplete.push(`sync ${e.amphoraReturnId}: ${e.error}`);
   const shortfalls = simulateShortfalls({
@@ -617,6 +671,19 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     sync,
     shortfalls,
     settlementNotifications: autoApprove ? settlementNotifications(autoApprove) : [],
-    timingsMs: { listing: tListing - t0, dbBatch: tDb - tListing, decisions: tDone - tDb, total: tDone - t0 },
+    autoApproveConflicts: autoApproveReportableConflicts(conflicts, outstandingIds).map((c) => ({
+      kind: c.kind,
+      amphoraId: c.amphoraId,
+      orderId: c.orderId,
+      dedupeKey: matchConflictAlert(c).dedupeKey,
+    })),
+    timingsMs: {
+      listing: tListing - t0,
+      db: tDb - tListing,
+      shopifyBatch: tShopify - tDb,
+      preview: tPreview - tShopify,
+      syncAndShortfall: tDone - tPreview,
+      total: tDone - t0,
+    },
   });
 }

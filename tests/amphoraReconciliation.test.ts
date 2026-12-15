@@ -145,7 +145,9 @@ describe("reconciliation — completeness", () => {
       "admission:amphora-stock",
     ]);
     for (const s of report.sources) expect(Date.parse(s.finishedAt)).toBeGreaterThanOrEqual(Date.parse(s.startedAt));
-    expect(report.timingsMs).toEqual(expect.objectContaining({ listing: expect.any(Number), dbBatch: expect.any(Number), decisions: expect.any(Number) }));
+    expect(Object.keys(report.timingsMs)).toEqual(["listing", "db", "shopifyBatch", "preview", "syncAndShortfall", "total"]);
+    expect(report.timingNotes.db).toMatch(/one query per id run sequentially/);
+    expect(report.operationIdentity.plannedIds).toMatch(/random id/);
   });
 
   it("an order the preview did not account for, or one that errored, makes it INCOMPLETE", async () => {
@@ -243,6 +245,26 @@ describe("reconciliation — completeness", () => {
       "shopify:return-statuses: 1 of 2 asked not returned (gid://shopify/Return/200)",
     ]);
     expect(report.sources.find((s) => s.source === "shopify:variant-skus")!.complete).toBe(false);
+  });
+});
+
+describe("reconciliation — the auto-approve route's own conflict selection (review F10)", () => {
+  it("lists a conflict on an owed order, and not one on an order nobody owes", async () => {
+    const report = await runReconciliation(
+      sources({
+        // Two records Amphora made itself (no external_id) for each order:
+        // reported only where the order is owed a settlement.
+        pages: [[
+          ret("100", { external_id: null }), ret("100", { id: "RET 1002", external_id: null }),
+          ret("300", { external_id: null }), ret("300", { id: "RET 3002", external_id: null }),
+        ]],
+        orders: [order("100")],
+      }),
+      "abc"
+    );
+    expect(report.autoApproveConflicts).toEqual([
+      { kind: "ambiguous-order", amphoraId: "SHP 100", orderId: "100", dedupeKey: "match-conflict:SHP 100" },
+    ]);
   });
 });
 
@@ -359,11 +381,13 @@ describe("reconciliation — settlement notification intent", () => {
         preview: async (input) => {
           const p = emptyPreview(input.orders);
           p.orders[0].submissions = [outcome({
-            newOps: [{ kind: "process_refund", members: [1000], amountCents: 4500, currency: "EUR", after: null, scopeKey: "money:s1:1000", notification: "notifies" }],
+            newOps: [{ kind: "process_refund", members: [1000], amountCents: 4500, currency: "EUR", after: null, scopeKey: "money:s1:1000", notification: "notifies",
+              correlationKey: "s1|process_refund|1000|4500|EUR" }],
           })];
           p.orders[0].existing = [{ submissionId: "s1", submissionState: "accepted", historical: false, ops: [{
             id: "op-1", kind: "exchange_order", members: [1001], amountCents: 0, currency: "EUR", after: null, scopeKey: "exchange:s1:1001",
             notification: "notifies", state: "done", dispatchedAt: null, effectRef: "gid://shopify/Order/1", runnable: false,
+            correlationKey: "s1|exchange_order|1001|0|EUR",
           }] }];
           return p;
         },
@@ -371,8 +395,10 @@ describe("reconciliation — settlement notification intent", () => {
       "abc"
     );
     expect(report.settlementNotifications).toEqual([
-      { order: "#100", submissionId: "s1", kind: "process_refund", members: [1000], notification: "notifies", source: "planned", state: null },
-      { order: "#100", submissionId: "s1", kind: "exchange_order", members: [1001], notification: "notifies", source: "existing", state: "done" },
+      { order: "#100", submissionId: "s1", kind: "process_refund", members: [1000], notification: "notifies", source: "planned", state: null,
+        correlationKey: "s1|process_refund|1000|4500|EUR" },
+      { order: "#100", submissionId: "s1", kind: "exchange_order", members: [1001], notification: "notifies", source: "existing", state: "done",
+        correlationKey: "s1|exchange_order|1001|0|EUR" },
     ]);
   });
 });

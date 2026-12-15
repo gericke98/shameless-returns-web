@@ -11,7 +11,7 @@ import {
   getReturnStatusesByIds,
   getVariantSkusByIds,
 } from "@/db/queries";
-import { matchConflictAlert, matchReturnsToOrderIds } from "@/lib/amphoraReturnMatch";
+import { matchConflictAlert, matchReturnsToOrderIds, autoApproveReportableConflicts } from "@/lib/amphoraReturnMatch";
 import { decideAutoApprove, type GateLine } from "@/lib/autoApproveGate";
 import { submissionForRow, uncachedLegacyDeps } from "@/lib/settlement/legacy";
 import { systemTarget } from "@/lib/server/identity";
@@ -115,8 +115,7 @@ export async function GET(req: Request) {
   const orders = await getOrdersWithUnsettledReturns();
   // Report what is ours: any conflict involving a record we created, and one
   // among Amphora's own records only when this run would otherwise settle it.
-  const owedIds = new Set(orders.map((o: any) => String(o.id)));
-  const reportable = conflicts.filter((c) => c.createdByUs || (c.orderId !== null && owedIds.has(c.orderId)));
+  const reportable = autoApproveReportableConflicts(conflicts, new Set(orders.map((o: any) => String(o.id))));
   // A manual dry run queues nothing: it lists what it WOULD have alerted.
   const { failed: alertsNotQueued } =
     mode === "manual-dry" ? { failed: 0 } : await enqueueOpsAlerts(reportable.map(matchConflictAlert));

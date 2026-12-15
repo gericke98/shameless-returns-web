@@ -548,6 +548,21 @@ describe("parseProtectedList — the --protected file (review F2)", () => {
     expect(parseProtectedList([e])).toEqual([e]);
   });
 
+  it("canonicalizes ids at the boundary: an upper-case file entry is judged protected against the database's lower-case ids (Codex section 5)", async () => {
+    const { parseProtectedList, judgeProtection } = await import("@/lib/server/protectedSubmissions");
+    const sub = "6fb5aa4c-0000-4000-8000-00000000000a";
+    const hold = "11111111-0000-4000-8000-00000000000b";
+    const [entry] = parseProtectedList([{ submissionId: sub.toUpperCase(), expectedHoldId: hold.toUpperCase() }]);
+    expect(entry).toEqual({ submissionId: sub, expectedHoldId: hold });
+    const verdict = judgeProtection(entry, {
+      submission: { id: sub, orderId: "900", state: "accepted", holder: "manual" },
+      hold: { id: hold, submissionId: sub, cause: "operator", resolution: "manual", resolvedAt: "2026-12-01T00:00:00Z", takenAt: "2026-12-01T00:00:00Z" },
+      lines: [{ productsorderId: 1, refunded: true }],
+      admission: { kind: "held", holdId: hold, reason: `resolved-by-hand:${hold}` },
+    });
+    expect(verdict.problems).toEqual([]);
+  });
+
   it("refuses an empty list, a non-uuid id, an unknown key and a submission listed twice", async () => {
     const { parseProtectedList } = await import("@/lib/server/protectedSubmissions");
     const id = "6fb5aa4c-0000-4000-8000-000000000001";

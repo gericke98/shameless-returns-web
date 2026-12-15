@@ -22,10 +22,13 @@ import { z } from "zod";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** A UUID in its canonical (lower-case) form, fixed at the input boundary so every comparison downstream is exact. */
+const CanonicalUuid = z.string().regex(UUID).transform((id) => id.toLowerCase());
+
 /** One entry of the --protected file. `expectedHoldId: null` = not known yet (the report cannot be complete). */
 export const ProtectedEntrySchema = z.strictObject({
-  submissionId: z.string().regex(UUID),
-  expectedHoldId: z.string().regex(UUID).nullable(),
+  submissionId: CanonicalUuid,
+  expectedHoldId: CanonicalUuid.nullable(),
 });
 export type ProtectedEntry = z.infer<typeof ProtectedEntrySchema>;
 
@@ -97,7 +100,7 @@ export function rosterProblems(v: RosterVerdict): string[] {
 
 export function parseProtectedList(json: unknown): ProtectedEntry[] {
   const list = z.array(ProtectedEntrySchema).min(1).parse(json);
-  const ids = list.map((e) => e.submissionId.toLowerCase());
+  const ids = list.map((e) => e.submissionId);
   if (new Set(ids).size !== ids.length) throw new Error("--protected lists a submission twice");
   return list;
 }

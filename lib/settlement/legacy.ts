@@ -23,9 +23,8 @@ import type { VerifiedOrderId } from "@/lib/server/identity";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
 import { getFeeTable, readFeeTable } from "@/db/fees";
-import { getProducts } from "@/db/queries";
+import { readVariantFacts } from "@/db/queries";
 import { orders, productsOrder } from "@/db/schema";
-import type { Product } from "@/types";
 import { approvalsOf, standingReconciliations, submissionOfRow, type ApprovalBasis } from "./ledger";
 import {
   approvedTerms,
@@ -44,19 +43,16 @@ export type SubmissionLookup = { ok: true; submissionId: string } | { ok: false;
 
 type Order = typeof orders.$inferSelect;
 
-export const appDeps: LegacyDeps = { feeTable: getFeeTable, catalogue: getProducts as () => Promise<Product[]> };
+export const appDeps: LegacyDeps = { feeTable: getFeeTable, variantFacts: readVariantFacts };
 
 /**
  * The same reads with NO cache in between (plan 2026-12-14, D2; review F4):
  * `getFeeTable` is Next's `unstable_cache`, and a miss WRITES the shared
  * cache. A preview (`?dry=1`, the reconciliation) must write nothing and must
  * read the fees as they stand, so it reads `readFeeTable` directly.
- * `getProducts` is not cached.
+ * `readVariantFacts` is not cached.
  */
-export const uncachedLegacyDeps: LegacyDeps = {
-  feeTable: readFeeTable,
-  catalogue: getProducts as () => Promise<Product[]>,
-};
+export const uncachedLegacyDeps: LegacyDeps = { feeTable: readFeeTable, variantFacts: readVariantFacts };
 
 /**
  * Two statements, one transaction: lock the rows, then insert only if no
@@ -139,11 +135,11 @@ export async function legacyBasketFor(orderId: string, productsorderId: number):
 async function recordLegacySubmissionFor(orderId: VerifiedOrderId, productsorderId: number): Promise<SubmissionLookup> {
   const found = await legacyBasketFor(orderId, productsorderId);
   if (!found.ok) return found;
-  const { order, basket, all } = found;
+  const { order, basket } = found;
 
   // The fees as they stand — the read the preview and the reconciliation make
   // (uncachedLegacyDeps), so what they forecast is what gets recorded.
-  const built = await legacyTerms(order, basket, all, uncachedLegacyDeps);
+  const built = await legacyTerms(order, basket, uncachedLegacyDeps);
   if (!built.ok) return built;
   await insertAccepted(orderId, order, built.terms);
 

@@ -140,7 +140,7 @@ async function main() {
   const { orders: ordersTable } = await import("@/db/schema");
   const { eq } = await import("drizzle-orm");
   const { readFeeTable } = await import("@/db/fees");
-  const { getProducts } = await import("@/db/queries");
+  const { readVariantFacts } = await import("@/db/queries");
   const { resolveRootOrderId } = await import("@/lib/replacementOrigin");
   const rec = await import("@/lib/settlement/reconcile");
   const reads = await import("@/lib/settlement/reconcileReads");
@@ -149,7 +149,7 @@ async function main() {
   const { recordReconciliation, reconciliationRecord, reconciliationCoverage } = await import(
     "@/lib/settlement/reconcileLedger"
   );
-  const deps = { feeTable: readFeeTable, catalogue: getProducts as any };
+  const deps = { feeTable: readFeeTable, variantFacts: readVariantFacts };
 
   const scopes = await reads.readScopes();
   if (!scopes.ok) throw new Error(`cannot read the app's scopes: ${scopes.error}`);
@@ -308,7 +308,7 @@ async function main() {
     if (!order) return { ok: false as const, held: "no-order" };
     const all = await rowsOfOrder(order.id);
     const ids = new Set(members.map((m) => m.line.productsorderId));
-    return legacyTerms(order, all.filter((r) => ids.has(r.id)), all, deps);
+    return legacyTerms(order, all.filter((r) => ids.has(r.id)), deps);
   };
 
   // Today's fee for the return, a REFERENCE only: the fee in force on the

@@ -290,7 +290,7 @@ async function prepareProspective(
   // From here on the agreement's membership is known: only the asked rows of this basket.
   const inBasket = asked.filter((id) => basket.includes(id));
   const reads: EvidenceRead[] = [];
-  const built = await legacyTerms(found.order, found.basket, found.all, deps, (r) => {
+  const built = await legacyTerms(found.order, found.basket, deps, (r) => {
     reads.push(r);
     options.observe?.(r);
   });

@@ -476,7 +476,7 @@ describe("an approved payment is the amount Santi stated (D1/D2, 30 Oct)", () =>
     const rows = await db.select().from(productsOrder);
     const [order] = await db.select().from(orders);
     const never = async () => { throw new Error("valued a foreign return"); };
-    expect(await legacyTerms(order, rows, rows, { feeTable: never as any, catalogue: never as any })).toEqual({
+    expect(await legacyTerms(order, rows, { feeTable: never as any, variantFacts: never as any })).toEqual({
       ok: false,
       held: "return-of-other-order:gid://shopify/Order/11700404060486",
     });

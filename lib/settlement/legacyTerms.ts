@@ -3,18 +3,19 @@
 // legacy.ts (admission, and Santi's approved lines, S3 D1/D2 = A) and
 // lib/settlement/reconcileLedger.ts (the reconciliation's records, S3 R1).
 //
-// Imports nothing request-bound: the fee table and the catalogue come in as
-// `deps`, so a script outside Next can build the same terms.
+// Imports nothing request-bound: the fee table and the variant-facts reader
+// come in as `deps`, so a script outside Next can build the same terms.
 //
 // NOT "use server".
 import { randomUUID } from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
 import type { orders, productsOrder } from "@/db/schema";
 import { buildAgreement, type Agreement } from "@/lib/agreement";
-import { lineTotalCents, valueSelection } from "@/lib/basket";
+import { factIdsFor, lineTotalCents, valueSelection } from "@/lib/basket";
 import { feeLegsForOrder } from "@/lib/feeLegs";
 import { resolveFee, type FeeTable } from "@/lib/fees";
-import type { OrderItem, Product } from "@/types";
+import { VariantFactsUnreadable, type VariantFacts } from "@/lib/variantFacts";
+import type { OrderItem } from "@/types";
 import { readReturnFacts } from "./facts";
 import { returnOwnerProblem } from "./returnOwnership";
 import { stockFailureReason, type StockFailure } from "@/lib/stockCoverage";
@@ -128,11 +129,12 @@ export function describeGap(g: EvidenceGap): string {
     : `${g.source} ${g.id}`;
 }
 
-/** Where the legacy terms read the fee table and the catalogue from. The app
- *  passes its cached readers; a script outside Next passes uncached ones. */
+/** Where the legacy terms read the fee table and the exact variants' facts
+ *  from (db/queries.ts `readVariantFacts`). The app passes its cached
+ *  readers; a script outside Next passes uncached ones. */
 export type LegacyDeps = {
   feeTable: () => Promise<FeeTable>;
-  catalogue: () => Promise<Product[]>;
+  variantFacts: (ids: string[]) => Promise<VariantFacts>;
 };
 
 /** One submission line, as `submission_lines` stores it. */
@@ -156,13 +158,17 @@ export type LegacyTerms = { agreement: Agreement; lines: LegacyLine[]; tender: "
 
 /**
  * The legacy agreement for `basket` — rows of ONE Shopify return, one tender —
- * from the current rows, the fee table and the catalogue: the arithmetic the
- * portal shows, once per basket.
+ * from the current rows, the fee table and each row's exact variant facts:
+ * the arithmetic the portal shows, once per basket.
+ *
+ * A row that cannot be valued from its own facts is refused before anything
+ * is inserted, `held: unpriceable:<reason>` (rev 3 R7), through the same
+ * admission boundary every caller shares (settleRow, auto-approve,
+ * cancellation). Nothing is guessed for a legacy basket either.
  */
 export async function legacyTerms(
   order: Order,
   basket: Row[],
-  all: Row[],
   deps: LegacyDeps,
   /** Told of the evidence read this makes (a preview's source timings); nothing else changes. */
   observe?: (read: EvidenceRead) => void
@@ -189,8 +195,15 @@ export async function legacyTerms(
   if (foreign) return { ok: false, held: foreign };
   const fulfillmentOf = ret.value.fulfillmentByReturnLine;
 
-  const catalogue = await deps.catalogue();
-  const valued = valueSelection(basket as unknown as OrderItem[], all as unknown as OrderItem[], catalogue);
+  let facts: VariantFacts;
+  try {
+    facts = await deps.variantFacts(factIdsFor(basket as unknown as OrderItem[]));
+  } catch (error) {
+    if (error instanceof VariantFactsUnreadable) return { ok: false, held: "shopify-unreadable:variant-facts" };
+    throw error;
+  }
+  const valued = valueSelection(basket as unknown as OrderItem[], facts);
+  if (valued.kind === "incomplete") return { ok: false, held: `unpriceable:${valued.failures[0].failure.reason}` };
   const legs = feeLegsForOrder(await deps.feeTable(), order);
   const fee = resolveFee(legs, valued);
   const agreement = buildAgreement({
@@ -317,6 +330,7 @@ async function explicitTerms(
     const fli = ret.value.fulfillmentByReturnLine.get(String(r.return_line_item_id));
     if (!fli) return { ok: false, held: `return-line-missing:${r.id}` };
     const returned = lineTotalCents(r.price, r.quantity);
+    if (returned === null) return { ok: false, held: `invalid-input:${r.id}` };
     const v = valueOf(r, returned);
     if ("held" in v) return { ok: false, held: v.held };
     lines.push({

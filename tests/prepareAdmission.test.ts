@@ -187,6 +187,7 @@ describe("prepareAdmission — persisted source", () => {
       expanded: null,
       basket: [1],
       unreadable: null,
+      holdId,
     });
   });
 
@@ -341,7 +342,7 @@ describe("prepareAdmission — exact membership on every refusal (review F7)", (
         feeTable: async () => ({}),
         catalogue: async () => [],
       })
-    ).toEqual({ kind: "held", reason: "reconciliation-done", submissionId: null, requested: [41], expanded: null, basket: [], unreadable: null });
+    ).toEqual({ kind: "held", reason: "reconciliation-done", submissionId: null, requested: [41], expanded: null, basket: [], unreadable: null, holdId: null });
   });
 
   it("a persisted refusal after expansion keeps the expanded membership (the exchange sibling)", async () => {
@@ -445,5 +446,72 @@ describe("operationsTouchingRows — every operation on the rows, whatever the b
     await reconciled(s.orderId, [1]);
     const { operationsTouchingRows } = await ledger();
     expect(await operationsTouchingRows([99])).toEqual([]);
+  });
+});
+
+describe("protected submissions — read by their own ids, even when the outstanding query drops them (review F2)", () => {
+  const deps = { feeTable: async () => ({}), catalogue: async () => [] };
+  async function settledByHand(lines = [line(1)]) {
+    const s = await seeded({ lines });
+    const holds = await import("@/lib/settlement/holdResolution");
+    const opened = await holds.openHold(sys, s.id, { by: "santi", evidence: "paid by hand" }, { write: true });
+    if (!opened.ok) throw new Error(opened.reason);
+    const [{ id: holdId }] = await q(`SELECT id FROM settlement_holds WHERE submission_id=$1`, [s.id]);
+    return { s, holdId: String(holdId), holds };
+  }
+  const finish = async (holds: any, holdId: string) => {
+    expect((await holds.resolveHold(sys, holdId, { verb: "take", by: "santi", evidence: "x" }, { write: true })).ok).toBe(true);
+    expect((await holds.resolveHold(sys, holdId, { verb: "done", by: "santi", evidence: "refunded in Shopify" }, { write: true })).ok).toBe(true);
+  };
+  const judge = async (entry: { submissionId: string; expectedHoldId: string | null }) => {
+    const { judgeProtection } = await import("@/lib/server/protectedSubmissions");
+    const { readProtectedEvidence } = await import("@/lib/server/protectedSubmissionsRead");
+    return judgeProtection(entry, await readProtectedEvidence(entry, deps));
+  };
+
+  it("a hand-settled submission whose order the outstanding query no longer returns is shown, and protected", async () => {
+    const { s, holdId, holds } = await settledByHand();
+    await finish(holds, holdId);
+
+    const { getOrdersWithUnsettledReturns } = await import("@/db/queries");
+    expect((await getOrdersWithUnsettledReturns()).map((o) => o.id)).not.toContain(s.orderId);
+
+    const verdict = await judge({ submissionId: s.id, expectedHoldId: holdId });
+    expect(verdict.problems).toEqual([]);
+    expect(verdict.evidence).toMatchObject({
+      submission: { id: s.id, orderId: s.orderId, state: "accepted" },
+      hold: { id: holdId, submissionId: s.id, resolution: "manual", resolvedAt: expect.any(String) },
+      lines: [{ productsorderId: 1, refunded: true }],
+      admission: { kind: "held", holdId },
+    });
+  });
+
+  it("a hold still open (taken, not done) is not protection", async () => {
+    const { s, holdId, holds } = await settledByHand();
+    expect((await holds.resolveHold(sys, holdId, { verb: "take", by: "santi", evidence: "x" }, { write: true })).ok).toBe(true);
+    expect((await judge({ submissionId: s.id, expectedHoldId: holdId })).problems).toEqual([
+      "hold not resolved by hand (resolution none)",
+      "lines not marked refunded: 1",
+    ]);
+  });
+
+  it("a hold id that is not the submission's, a missing hold, or no hold id given is never protection", async () => {
+    const a = await settledByHand([line(1)]);
+    await finish(a.holds, a.holdId);
+    const other = await seeded({ orderId: "200", lines: [line(2)] });
+    expect((await judge({ submissionId: other.id, expectedHoldId: a.holdId })).problems).toEqual(
+      expect.arrayContaining([`hold belongs to submission ${a.s.id}`])
+    );
+    expect((await judge({ submissionId: a.s.id, expectedHoldId: "00000000-0000-4000-8000-000000000000" })).problems).toEqual([
+      "expected hold not found",
+      `admission refuses on hold ${a.holdId}, not the expected one`,
+    ]);
+    expect((await judge({ submissionId: a.s.id, expectedHoldId: null })).problems).toEqual([
+      "expected hold id not given",
+      `admission refuses on hold ${a.holdId}, not the expected one`,
+    ]);
+    expect((await judge({ submissionId: "00000000-0000-4000-8000-000000000001", expectedHoldId: a.holdId })).problems).toEqual(
+      expect.arrayContaining(["submission not found", `hold belongs to submission ${a.s.id}`])
+    );
   });
 });

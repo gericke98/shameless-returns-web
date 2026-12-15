@@ -21,6 +21,7 @@ import {
 import { isInternationalOrder } from "@/lib/countries";
 import { observeReturnReceipt, type ObservedLine } from "@/lib/receiptObservation";
 import { describeError } from "@/lib/describeError";
+import { judgeProtection, type ProtectedEntry, type ProtectedEvidence, type ProtectedVerdict } from "./protectedSubmissions";
 import { describeSafeError, safeErrorOf, type SafeError } from "./safeError";
 import { describeListingFailure, type ListedReturn, type ListingRead } from "./amphoraListing";
 import type { PreviewOrder, PreviewReport } from "./autoApprovePreview";
@@ -59,6 +60,14 @@ export type ReconcileSources = {
     now: Date;
   }) => Promise<PreviewReport>;
   now: () => Date;
+  /**
+   * The hand-settled submissions to show as protected (review F2): the
+   * --protected file, or null when none was given (the report cannot be
+   * complete without it). Each is read by its own ids, independent of
+   * `outstandingOrders`.
+   */
+  protectedList: ProtectedEntry[] | null;
+  readProtected: (entry: ProtectedEntry) => Promise<ProtectedEvidence>;
   /** The effective cap and grace, resolved by the cron's own resolver (lib/server/autoApproveConfig.ts). */
   config: AutoApproveConfig;
 };
@@ -156,6 +165,8 @@ export type ReconciliationReport = {
   sync: SyncSizing | null;
   shortfalls: ShortfallSimulation | null;
   settlementNotifications: SettlementNotification[];
+  /** Each hand-settled submission from --protected, with what was read and any problem (review F2). */
+  protected: ProtectedVerdict[];
   /**
    * The conflicts the auto-approve route would report for this listing (its
    * own selection, lib/amphoraReturnMatch.ts) — distinct from the sync's
@@ -494,6 +505,7 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
   const t0 = Date.now();
   const reads: SourceRead[] = [];
   const incomplete: string[] = [];
+  const protectedVerdicts: ProtectedVerdict[] = [];
   async function read<T>(source: string, run: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false }> {
     const startedAt = new Date().toISOString();
     try {
@@ -521,6 +533,7 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     sync: null,
     shortfalls: null,
     settlementNotifications: [],
+    protected: protectedVerdicts,
     autoApproveConflicts: [],
     timingsMs: { listing: 0, db: 0, shopifyBatch: 0, preview: 0, syncAndShortfall: 0, total: Date.now() - t0 },
     timingNotes: TIMING_NOTES,
@@ -650,6 +663,18 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     }
   }
 
+  // Hand-settled submissions, each read by its own ids (review F2).
+  if (sources.protectedList === null) {
+    incomplete.push("no --protected list given: the hand-settled submissions are not shown");
+  } else {
+    for (const entry of sources.protectedList) {
+      const evidence = await read(`db:protected-submission ${entry.submissionId}`, () => sources.readProtected(entry));
+      if (!evidence.ok) continue;
+      const verdict = judgeProtection(entry, evidence.value);
+      protectedVerdicts.push(verdict);
+      for (const p of verdict.problems) incomplete.push(`protected submission ${entry.submissionId}: ${p}`);
+    }
+  }
   const tPreview = Date.now();
   const sync = sizeSync(matches, conflicts, byId, unreadable, now);
   for (const e of sync.errors) incomplete.push(`sync ${e.amphoraReturnId}: ${e.error}`);

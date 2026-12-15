@@ -82,6 +82,8 @@ function sources(over: Partial<ReconcileSources> & { pages?: ListedReturn[][]; o
     preview: async (input) => emptyPreview(input.orders),
     now: () => NOW,
     config: { cap: 25, graceDays: 2 },
+    protectedList: [],
+    readProtected: async () => { throw new Error("no protected entry expected"); },
     ...over,
   };
 }
@@ -268,6 +270,57 @@ describe("reconciliation — the auto-approve route's own conflict selection (re
   });
 });
 
+describe("reconciliation — hand-settled submissions from --protected (review F2)", () => {
+  const SUB = "6fb5aa4c-0000-4000-8000-000000000001";
+  const HOLD = "11111111-0000-4000-8000-000000000002";
+  const good = {
+    submission: { id: SUB, orderId: "900", state: "accepted", holder: "manual" },
+    hold: { id: HOLD, submissionId: SUB, cause: "manual", resolution: "manual" as const, resolvedAt: "2026-12-14T10:00:00.000Z", takenAt: "2026-12-14T09:00:00.000Z" },
+    lines: [{ productsorderId: 9001, refunded: true }],
+    admission: { kind: "held", holdId: HOLD, reason: `resolved-by-hand:${HOLD}` },
+  };
+
+  it("without a --protected list the report is INCOMPLETE", async () => {
+    const report = await runReconciliation(sources({ protectedList: null }), "abc");
+    expect(report.status).toBe("INCOMPLETE");
+    expect(report.incompleteBecause).toEqual(["no --protected list given: the hand-settled submissions are not shown"]);
+  });
+
+  it("a protected submission absent from the outstanding orders is read by its own ids and shown", async () => {
+    const asked: string[] = [];
+    const report = await runReconciliation(
+      sources({
+        orders: [], // the hand settlement marked its rows refunded: the outstanding query no longer returns it
+        protectedList: [{ submissionId: SUB, expectedHoldId: HOLD }],
+        readProtected: async (e) => { asked.push(e.submissionId); return good; },
+      }),
+      "abc"
+    );
+    expect(asked).toEqual([SUB]);
+    expect(report.status).toBe("COMPLETE");
+    expect(report.protected).toEqual([{ submissionId: SUB, expectedHoldId: HOLD, evidence: good, problems: [] }]);
+    expect(report.sources.map((r) => r.source)).toContain(`db:protected-submission ${SUB}`);
+  });
+
+  it("unexpected evidence (an open hold) or a failed read makes it INCOMPLETE", async () => {
+    const open = { ...good, hold: { ...good.hold, resolution: null, resolvedAt: null } };
+    const report = await runReconciliation(
+      sources({
+        protectedList: [{ submissionId: SUB, expectedHoldId: HOLD }, { submissionId: "22222222-0000-4000-8000-000000000003", expectedHoldId: HOLD }],
+        readProtected: async (e) => {
+          if (e.submissionId !== SUB) throw new Error("connection reset");
+          return open;
+        },
+      }),
+      "abc"
+    );
+    expect(report.incompleteBecause).toEqual([
+      `protected submission ${SUB}: hold not resolved by hand (resolution none)`,
+      "db:protected-submission 22222222-0000-4000-8000-000000000003: Error",
+    ]);
+  });
+});
+
 describe("reconciliation — errors never carry response bodies or messages (review F9)", () => {
   it("a source that throws an HTTP error with customer data in its body and message reports only source, class and status", async () => {
     const leaky = Object.assign(new Error("lookup failed for ana@example.test"), {
@@ -450,5 +503,22 @@ describe("scripts/reconcile-amphora-listing.ts (smoke, every source mocked)", ()
     expect(process.exitCode).toBe(1);
     process.exitCode = undefined;
     log.mockRestore();
+  });
+});
+
+describe("parseProtectedList — the --protected file (review F2)", () => {
+  it("accepts {submissionId, expectedHoldId} entries, hold id null when not known yet", async () => {
+    const { parseProtectedList } = await import("@/lib/server/protectedSubmissions");
+    const e = { submissionId: "6fb5aa4c-0000-4000-8000-000000000001", expectedHoldId: null };
+    expect(parseProtectedList([e])).toEqual([e]);
+  });
+
+  it("refuses an empty list, a non-uuid id, an unknown key and a submission listed twice", async () => {
+    const { parseProtectedList } = await import("@/lib/server/protectedSubmissions");
+    const id = "6fb5aa4c-0000-4000-8000-000000000001";
+    expect(() => parseProtectedList([])).toThrow();
+    expect(() => parseProtectedList([{ submissionId: "6fb5aa4c", expectedHoldId: null }])).toThrow();
+    expect(() => parseProtectedList([{ submissionId: id, expectedHoldId: null, name: "Jessica" }])).toThrow();
+    expect(() => parseProtectedList([{ submissionId: id, expectedHoldId: null }, { submissionId: id.toUpperCase(), expectedHoldId: null }])).toThrow(/twice/);
   });
 });

@@ -108,6 +108,8 @@ export type PreparedAdmission =
       basket: number[];
       /** Set when the refusal is a source that could not be read, not a decision (review F1). */
       unreadable: EvidenceGap | null;
+      /** The hold that refuses it (blocking, or resolved by hand), by id (review F2); null for any other refusal. */
+      holdId: string | null;
     }
   | {
       kind: "stock-short";
@@ -154,7 +156,12 @@ export async function prepareAdmission(
   if (source.kind === "prospective-legacy") return prepareProspective(source, asked, deps);
 
   const submissionId = source.submissionId;
-  const held = (reason: string, basket: number[] = [], expanded: number[] | null = null): PreparedAdmission => ({
+  const held = (
+    reason: string,
+    basket: number[] = [],
+    expanded: number[] | null = null,
+    holdId: string | null = null
+  ): PreparedAdmission => ({
     kind: "held",
     reason,
     submissionId,
@@ -162,19 +169,21 @@ export async function prepareAdmission(
     expanded,
     basket,
     unreadable: null,
+    holdId,
   });
   const loaded = await loadSubmission(submissionId);
   if (!loaded) return held("no-submission");
   const { submission, lines } = loaded;
   const basket = lines.map((l) => l.productsorderId);
-  const heldIn = (reason: string, expanded: number[] | null = null) => held(reason, basket, expanded);
+  const heldIn = (reason: string, expanded: number[] | null = null, holdId: string | null = null) =>
+    held(reason, basket, expanded, holdId);
   if (submission.state !== "accepted") return heldIn(`not-accepted:${submission.state}`);
   if (submission.holder === "cancellation") return heldIn("cancelling");
   // FX §#7 / A2: a hold blocks everything of the submission; one settled by
   // hand blocks it forever.
   const hold = await holdOf(submissionId);
   if (hold) {
-    return heldIn(hold.resolution === "manual" ? `resolved-by-hand:${hold.id}` : `${hold.cause}:${hold.id}`);
+    return heldIn(hold.resolution === "manual" ? `resolved-by-hand:${hold.id}` : `${hold.cause}:${hold.id}`, null, hold.id);
   }
   if (submission.holder === "manual") return heldIn("taken-by-hand");
 
@@ -222,12 +231,12 @@ async function prepareProspective(
 ): Promise<PreparedAdmission> {
   const first = source.rowIds[0];
   if (first === undefined) {
-    return { kind: "held", reason: "nothing-requested", submissionId: null, requested: [], expanded: null, basket: [], unreadable: null };
+    return { kind: "held", reason: "nothing-requested", submissionId: null, requested: [], expanded: null, basket: [], unreadable: null, holdId: null };
   }
   const found = await legacyBasketFor(source.orderId, first);
   // No basket yet: the refusal is about the row the basket was looked up from, and only it.
   if (!found.ok) {
-    return { kind: "held", reason: found.held, submissionId: null, requested: [first], expanded: null, basket: [], unreadable: null };
+    return { kind: "held", reason: found.held, submissionId: null, requested: [first], expanded: null, basket: [], unreadable: null, holdId: null };
   }
   const basket = found.basket.map((r) => r.id).sort((a, b) => a - b);
   // From here on the agreement's membership is known: only the asked rows of this basket.
@@ -242,6 +251,7 @@ async function prepareProspective(
       expanded: null,
       basket,
       unreadable: built.unreadable ?? null,
+      holdId: null,
     };
   }
 
@@ -318,6 +328,7 @@ async function planFromAgreement(input: {
     expanded: admitIds,
     basket: input.basket,
     unreadable,
+    holdId: null,
   });
   const rows = new Map(
     input.rowList.map((r) => [r.id, { returnId: r.return_id ?? null, transactionId: r.transaction_id ?? null }])

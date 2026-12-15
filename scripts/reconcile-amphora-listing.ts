@@ -7,7 +7,13 @@
  *   .reconcile/amphora-listing-<UTC stamp>.json   (gitignored, mode 0600 —
  *                                                   it holds order ids)
  *
- *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/reconcile-amphora-listing.ts
+ *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/reconcile-amphora-listing.ts \
+ *     --protected <path>
+ *
+ * --protected names a JSON file listing the submissions settled BY HAND:
+ *   [{ "submissionId": "<uuid>", "expectedHoldId": "<uuid>" | null }, ...]
+ * Each is read by its own ids and must show its hand-resolved hold (review
+ * F2). Without the file the report is INCOMPLETE.
  *
  * The report (lib/server/amphoraReconciliation.ts):
  *   1. page-1-only vs full match sets from ONE traversal; conflicts added/withdrawn;
@@ -22,7 +28,7 @@
  */
 import "dotenv/config";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import React from "react";
 import { describeErrorWithStack } from "@/lib/describeError";
@@ -41,6 +47,12 @@ async function main() {
   const { readAmphoraReturns, LISTING_BUDGET_MS } = await import("@/lib/server/amphoraListing");
   const { previewAutoApprove } = await import("@/lib/server/autoApprovePreview");
   const { runReconciliation } = await import("@/lib/server/amphoraReconciliation");
+  const { parseProtectedList } = await import("@/lib/server/protectedSubmissions");
+  const { readProtectedEvidence } = await import("@/lib/server/protectedSubmissionsRead");
+
+  // The hand-settled submissions to show (review F2); a malformed file stops the run.
+  const at = process.argv.indexOf("--protected");
+  const protectedList = at === -1 ? null : parseProtectedList(JSON.parse(readFileSync(process.argv[at + 1], "utf8")));
   type ReconcileOrder = import("@/lib/server/amphoraReconciliation").ReconcileOrder;
 
   // The same knobs the cron reads, through the cron's own resolver (review F3).
@@ -84,6 +96,8 @@ async function main() {
       preview: (input) => previewAutoApprove({ ...input, graceDays, cap, deps }),
       now: () => new Date(),
       config,
+      protectedList,
+      readProtected: (entry) => readProtectedEvidence(entry, deps),
     },
     commit
   );

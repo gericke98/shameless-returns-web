@@ -522,3 +522,61 @@ describe("parseProtectedList — the --protected file (review F2)", () => {
     expect(() => parseProtectedList([{ submissionId: id, expectedHoldId: null }, { submissionId: id.toUpperCase(), expectedHoldId: null }])).toThrow(/twice/);
   });
 });
+
+describe("reconciliation — source inventory: every source is read, and each one's failure is propagated (review section 4)", () => {
+  const SUB = "6fb5aa4c-0000-4000-8000-000000000001";
+  const HOLD = "11111111-0000-4000-8000-000000000002";
+  const evidence = {
+    submission: { id: SUB, orderId: "900", state: "accepted", holder: "manual" },
+    hold: { id: HOLD, submissionId: SUB, cause: "manual", resolution: "manual" as const, resolvedAt: "2026-12-14T10:00:00.000Z", takenAt: null },
+    lines: [{ productsorderId: 9001, refunded: true }],
+    admission: { kind: "held", holdId: HOLD, reason: "x" },
+  };
+  const SOURCES = [
+    ["listing", "amphora-listing: Error"],
+    ["outstandingOrders", "db:outstanding-orders: Error"],
+    ["shortfallRows", "db:receipt-shortfalls: Error"],
+    ["ordersByIds", "db:orders-by-id: Error"],
+    ["acceptedAlerts", "db:ops-alerts: Error"],
+    ["variantSkus", "shopify:variant-skus: Error"],
+    ["shopifyReturnStatuses", "shopify:return-statuses: Error"],
+    ["preview", "auto-approve preview: Error"],
+    ["readProtected", `db:protected-submission ${SUB}: Error`],
+  ] as const;
+  const counted = () => {
+    const n: Record<string, number> = {};
+    const base = sources({
+      pages: [[ret("100")]],
+      orders: [order("100")],
+      protectedList: [{ submissionId: SUB, expectedHoldId: HOLD }],
+      readProtected: async () => evidence,
+    });
+    const wrapped: any = { ...base };
+    for (const [key] of SOURCES) {
+      const fn = (base as any)[key];
+      wrapped[key] = (...args: unknown[]) => {
+        n[key] = (n[key] ?? 0) + 1;
+        return fn(...args);
+      };
+    }
+    return { n, wrapped: wrapped as ReconcileSources };
+  };
+
+  it("a COMPLETE run read every source", async () => {
+    const { n, wrapped } = counted();
+    const report = await runReconciliation(wrapped, "abc");
+    expect(report.status).toBe("COMPLETE");
+    for (const [key] of SOURCES) expect([key, n[key] ?? 0]).toEqual([key, expect.any(Number)]);
+    expect(SOURCES.filter(([key]) => !n[key]).map(([key]) => key)).toEqual([]);
+  });
+
+  it.each(SOURCES)("a failing %s makes the report INCOMPLETE, naming it", async (key, why) => {
+    const { wrapped } = counted();
+    (wrapped as any)[key] = async () => { throw new Error("boom with ana@example.test"); };
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const report = await runReconciliation(wrapped, "abc");
+    expect(report.status).toBe("INCOMPLETE");
+    expect(report.incompleteBecause).toContain(why);
+    expect(JSON.stringify(report)).not.toContain("ana@example.test");
+  });
+});

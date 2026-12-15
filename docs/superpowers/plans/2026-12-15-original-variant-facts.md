@@ -385,3 +385,64 @@ These notes record decisions made while building. They do not change the design.
    - A line resolves to its ONE accepted owner, using approval membership and reconciliation evidence.
    - Two accepted owners, or sources that disagree, give the explicit state `ambiguous`. It shows no amount and reuses
      the existing "amount unavailable" copy, so there is no new customer text.
+
+## Rev 4 — Santi's decisions built before the production go (15 Dec 2026)
+
+Santi decided (15 Dec): **P-B = A** ("use the discount applied"), **D3 = A** (expire), **D4 = A** (nothing admitted
+without evidence or approved terms). D3 is rollout work at cutover (R9 list + Stripe expire, Santi's go). This
+revision builds P-B A's no-stacking rule and D4 A's enforcement. HEAVY tier (money): this plan → Codex plan review
+(≤2 rounds) → build → one Codex code review.
+
+### W1. D4 = A: legacy admission never computes terms
+
+Census (15 Dec, prod, read-only SQL): **76 rows, 72 baskets, 65 orders** are confirmed, unrefunded, mapped to a
+Shopify return line, in no accepted submission and no standing reconciliation; submitted 9 Sep – 15 Oct 2026.
+Today `submissionForRow` records an accepted `legacy` submission for them from `legacyTerms` (fresh arithmetic) and
+the ledger pays it.
+
+- `recordLegacySubmissionFor` (`lib/settlement/legacy.ts`) keeps `admissionBasketOf`'s DB-only holds (same
+  precedence as today), then returns the typed refusal **`held: legacy-unapproved`**. It calls neither
+  `legacyTerms` nor Shopify, and inserts nothing. `insertAccepted` and `appDeps` are deleted (no dead path).
+- The only ways a legacy row gets a submission stay the two explicit ones: `recordApprovedLegacySubmission`
+  (Santi's stated amount, `settlement_approvals`) and the reconciliation's `recordedTerms` (evidence). Both
+  unchanged.
+- Callers, unchanged code, new outcome:
+  - settleRow → `not-settleable` (logged `held:legacy-unapproved`);
+  - auto-approve armed → held + alert, as for any held reason; **dry run** logs `WOULD hold … legacy-unapproved`
+    instead of "legacy submission to record", so `?dry=1` tells the truth;
+  - cancellation → `needs-support` ("row N belongs to no submission (legacy-unapproved)"). The customer gets the
+    existing support copy; no new text.
+- `legacyTerms` stays for the census, `legacyTermsCompare` and `reconcileLedger`.
+- Tests: admission through all three callers returns `legacy-unapproved` and writes no row; an approved legacy
+  submission still settles; a reconciled row is still `reconciliation-*`. Revert-to-prove: put the
+  `legacyTerms`+insert back → the "writes nothing" test fails.
+- Rebase note: the Amphora branch's auto-approve forecast counts a row with no submission as "legacy to record";
+  after rebase the forecast must say held `legacy-unapproved`. Checked in the whole-branch review.
+
+### W2. P-B = A: the customer's own discount, never stacked on a new sale
+
+Today (`lib/replacementPricing.ts`): depth = paid unit ÷ the original's CURRENT price; replacement = its CURRENT
+price × depth. When the replacement is on a sale of its own today, both discounts apply; when the original is on a
+sale today, the customer's depth is measured against the sale price and shrinks.
+
+Rule (different product only; same product stays "exactly the returned line total"):
+- **list(v) = max(price, compareAtPrice)**: compareAtPrice ignored when null, unparseable or ≤ price.
+- **depth = min(1, paid unit ÷ list(original))**; refuse `no-depth` when list(original) is 0 or paid is 0 (as now).
+- **unit = min(price(replacement), round2(list(replacement) × depth))**: your discount carried, or today's price if
+  that is lower, never both. × quantity, as now.
+- With no compareAtPrice on either side this equals today's formula exactly: #313055 stays €26.60.
+
+Build:
+- `VariantFact` (found) gains `compareAtCents: number | null` through the one mapper `toVariantFact`;
+  `compareAtPrice` added to `VARIANT_FACTS_QUERY` and `PRODUCT_FIELDS` (a scalar: no extra cost points).
+- `replacementCents` is the only caller-facing change; the client and server already share it
+  (`lib/basket.ts:191`), so the picker, summary and agreement move together.
+- Tests (pure): no sale anywhere = old result; replacement on sale today → min wins (no stacking); original on sale
+  today → depth measured against list; compareAt ≤ price ignored; quantity 2; #313055 €26.60.
+  Revert-to-prove: drop the `min` → the stacking test fails; measure depth against price → the original-on-sale
+  test fails.
+- Case 3 (an original's list price changed since purchase) cannot be fixed without price history; named, not
+  built.
+
+### Not in this revision
+D3 expiry (cutover), P-A audit (read-only), credentialed Shopify smoke test (needs Santi's key), merge after Amphora.

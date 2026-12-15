@@ -7,6 +7,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // whose own id is "SHP <id>". Anything short of a complete, validated read is
 // `ok: false`; it never turns into "no records".
 //
+// Since plan 2026-12-14 (C2) it is an adapter over the complete reader
+// (lib/server/amphoraListing.ts, tests/amphoraListing.test.ts) with this
+// result contract unchanged: a record that fails the reader's schema refuses.
+//
 // Not the name-filtered helper (`getAmphoraReturnsByOrderName`): names are not
 // ids, `order_names` lags behind writes (#313313), and that helper turns an
 // unknown body into [].
@@ -21,7 +25,7 @@ vi.mock("axios", async (importOriginal) => {
   return { default: { ...actual, request: http.request } };
 });
 
-import { amphoraReturnsBoundTo, nextAmphoraPage, readAmphoraReturnsSince } from "@/lib/server/amphora";
+import { amphoraReturnsBoundTo, nextAmphoraPage, readAmphoraReturnsSince } from "@/lib/server/amphoraListing";
 
 const BASE = "https://api.amphora.test/prod-integrations-api";
 const ORDER = "13586298732870";
@@ -31,6 +35,7 @@ const rec = (id: string, over: Record<string, unknown> = {}) => ({
   external_id: null,
   internal_status: "PENDING",
   name: "#999",
+  items: [],
   ...over,
 });
 const page = (records: unknown[], next?: string | null) => ({
@@ -88,7 +93,7 @@ describe("readAmphoraReturnsSince", () => {
     http.request
       .mockResolvedValueOnce(page([rec("SHP 1")], `${BASE}/Shameless/returns?cursor=2`))
       .mockRejectedValueOnce(new Error("socket hang up"));
-    expect(await readAmphoraReturnsSince(SINCE)).toMatchObject({ ok: false, reason: expect.stringMatching(/page 2.*socket hang up/) });
+    expect(await readAmphoraReturnsSince(SINCE)).toMatchObject({ ok: false, reason: expect.stringMatching(/page 2: http no status/) });
   });
 
   it("completion is ONLY an explicit next_url: null — a missing or empty next_url is unreadable, on any page", async () => {
@@ -122,7 +127,7 @@ describe("readAmphoraReturnsSince", () => {
   it("incomplete pagination is unreadable: a repeated cursor, another host, an unknown next_url shape", async () => {
     const again = `${BASE}/Shameless/returns?cursor=2`;
     http.request.mockResolvedValueOnce(page([rec("SHP 1")], again)).mockResolvedValueOnce(page([rec("SHP 2")], again));
-    expect(await readAmphoraReturnsSince(SINCE)).toMatchObject({ ok: false, reason: expect.stringMatching(/repeated/) });
+    expect(await readAmphoraReturnsSince(SINCE)).toMatchObject({ ok: false, reason: expect.stringMatching(/cursor: next_url repeats/) });
 
     http.request.mockReset();
     http.request.mockResolvedValueOnce(page([rec("SHP 1")], "https://elsewhere.test/returns?cursor=2"));
@@ -131,7 +136,7 @@ describe("readAmphoraReturnsSince", () => {
 
     http.request.mockReset();
     http.request.mockResolvedValueOnce(page([rec("SHP 1")], "returns?cursor=2"));
-    expect(await readAmphoraReturnsSince(SINCE)).toMatchObject({ ok: false, reason: expect.stringMatching(/unknown shape/) });
+    expect(await readAmphoraReturnsSince(SINCE)).toMatchObject({ ok: false, reason: expect.stringMatching(/cursor: next_url is neither/) });
   });
 
   it("no Amphora keys in this environment is unreadable, and nothing is sent", async () => {
@@ -145,11 +150,11 @@ describe("readAmphoraReturnsSince", () => {
     }
   });
 
-  it("nextAmphoraPage: null/absent ends, a path resolves under the base, anything else throws", () => {
-    expect(nextAmphoraPage(BASE, null)).toBeNull();
-    expect(nextAmphoraPage(BASE, undefined)).toBeNull();
-    expect(nextAmphoraPage(BASE, "/Shameless/returns?cursor=2")).toBe(`${BASE}/Shameless/returns?cursor=2`);
-    expect(() => nextAmphoraPage(BASE, "returns?cursor=2")).toThrow(/unknown shape/);
-    expect(() => nextAmphoraPage(BASE, "https://evil.test/x")).toThrow(/leaves/);
+  it("nextAmphoraPage: a path resolves under the base, an https URL at the listing path is kept, anything else is refused", () => {
+    const cfg = { base: BASE, tenant: "Shameless" };
+    expect(nextAmphoraPage(cfg, "/Shameless/returns?cursor=2")).toEqual({ ok: true, url: `${BASE}/Shameless/returns?cursor=2` });
+    expect(nextAmphoraPage(cfg, `${BASE}/Shameless/returns?cursor=2`)).toEqual({ ok: true, url: `${BASE}/Shameless/returns?cursor=2` });
+    expect(nextAmphoraPage(cfg, "returns?cursor=2")).toMatchObject({ ok: false });
+    expect(nextAmphoraPage(cfg, "https://evil.test/x")).toMatchObject({ ok: false, detail: expect.stringMatching(/leaves/) });
   });
 });

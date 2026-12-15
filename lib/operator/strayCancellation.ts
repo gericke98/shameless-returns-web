@@ -28,7 +28,7 @@
 import { sql } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
-import type { AmphoraReturnsListing, ListedAmphoraReturn } from "@/lib/server/amphora";
+import type { AmphoraReturnsListing, ListedAmphoraReturn } from "@/lib/server/amphoraListing";
 import type { OrderReturnsRead } from "./shopifyOrderReturns";
 import {
   allDbChecksHold,

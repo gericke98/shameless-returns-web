@@ -56,7 +56,7 @@ import { describeErrorWithStack } from "@/lib/describeError";
 async function main() {
   const { runStrayCommand } = await import("@/lib/operator/strayCommand");
   const { readOrderReturns } = await import("@/lib/operator/shopifyOrderReturns");
-  const { readAmphoraReturnsSince } = await import("@/lib/server/amphora");
+  const { readAmphoraReturnsSince } = await import("@/lib/server/amphoraListing");
   // Its write capability, minted here (F1 spec §11, G2): the operator running it.
   const { systemTarget } = await import("@/lib/server/identity");
   const out = await runStrayCommand(process.argv.slice(2), {

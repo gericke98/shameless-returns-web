@@ -1,3 +1,4 @@
+import "server-only";
 // Review F2: the submissions settled BY HAND that the reconciliation must show
 // as protected (plan 2026-12-14, Rev 4 rollout step 1). Each is read on its
 // own: by its submission id and its expected hold id, never through the

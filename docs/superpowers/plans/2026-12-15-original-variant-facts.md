@@ -446,3 +446,59 @@ Build:
 
 ### Not in this revision
 D3 expiry (cutover), P-A audit (read-only), credentialed Shopify smoke test (needs Santi's key), merge after Amphora.
+
+## Rev 4.1 — Codex plan round 1 (`codex_plan_r4.out`): NOT READY; amendments taken, two questions for Santi
+
+Codex: the D4 refusal is FOUNDATION and buildable alone; no second automatic legacy-payment path exists
+(audit table in its output). Taken into the build:
+
+1. **D4 structurally read-only.** `submissionForRow` = ownership → existing accepted submission (`submissionOfRow`) →
+   `admissionBasketOf` DB holds in today's order (`already-refunded` before `reconciliation-*`, `not-in-basket` for a
+   null action) → `held: legacy-unapproved`. Delete `insertAccepted`, `appDeps`, the recording body and any SQL helper
+   left without a consumer. Split the write contract: `legacySubmissionCtes(…,"accepted")` accepts only
+   `ApprovedLegacyTerms` (from `approvedTerms`); `recordedTerms` → `RecordedLegacyTerms` for `"reconciled"`;
+   `legacyValuedTerms`/`legacyTerms` return `ValuedLegacyTerms`, diagnostic only, which no writer accepts (type-level).
+   Correct consumer list: census (`legacyValuedTerms`), `legacyTermsCompare`, `reconcileLedger` (supplied terms),
+   `scripts/reconcile-legacy.ts` (reference fee).
+2. **Cron, both modes.** `submissionForRow` no longer writes, so dry and armed call the same lookup. A held row is
+   classified before it consumes cap and is never counted `settled`. Armed: `legacy-unapproved` raises its own alert
+   (order, return, rows; "no approved terms or evidence", never "the customer is still owed"), deduplicated with a
+   stable key per Shopify return through the existing durable alert path; dry raises nothing.
+3. **Exact arithmetic.** Rational integer maths from the paid unit's decimal string; round half-up once per unit, ×
+   quantity (€2.01 × 50% → 101 c). No float, no epsilon.
+4. **compareAtPrice tri-state** in `VariantFact`: none | cents | unreadable. Unreadable fails closed with a typed
+   reason only for a different-product valuation; refunds and same-product swaps never read it. Threaded through
+   `PRODUCT_FIELDS`, `Product` type, `VARIANT_FACTS_QUERY`, both `toVariantFact` call sites, `offerFacts`; a direct
+   fact (incl. a direct null) overrides the offer fact whole. A different-product replacement priced €0 refuses
+   `replacement-no-price` (a €0 garment is a catalogue error, never free goods). Original price 0 with a positive
+   compare-at is valued against the list.
+5. **Payable display = the real charge.** `shownTotalEuros` shows −`stripeChargeCents` when net < 0, so a waived
+   1–49 c shortfall shows the free path the server will take (`lib/agreement.ts:85-87,131-134`). Accounting net
+   unchanged. No new copy.
+6. **Tests** as Codex's matrix (D4: priceable and unpriceable baskets refuse alike with zero Shopify/fee reads;
+   approved legacy still pays; precedence; mixed cancellation takes no claims; dry = armed classification; a held
+   first row cannot eat an accepted row's cap. P-B: sale on either/both/neither side, min each way, equality,
+   compare-at null/equal/lower/unreadable, zero prices, €2.01, fractional units, real reader projections, stale offer
+   overridden by direct null, rendered parity, a sale changing between show and submit → `terms-changed` (free and
+   paid), payout-required transition, tariff sign crossing, 49/50 c boundary, later return of a replacement).
+   Revert-to-prove split: drop `min` → "today's sale is cheaper" fails; depth on selling price → "carried discount
+   wins with original on sale" fails.
+7. **Inventory at cutover:** accepted `legacy` submissions with no approval and an unsettled line = **0** (prod
+   read-only, 15 Dec: 19 legacy submissions, every line settled). Record the effective `X-Shopify-API-Version` and
+   requested/actual query cost of both readers in the credentialed smoke test.
+
+**Open, for Santi (Codex round 1 found them; round 2 waits for his answers):**
+- **Q1. What the customer's discount is measured against.** Shopify keeps no history of a variant's regular
+  (compare-at) price, so today's regular price is the only source. A later change to the original's regular price
+  makes the carried discount wrong either way. A: today's regular price, as an explicit business rule (today's
+  code already does this with the selling price). B: capture each garment's regular price at purchase going forward
+  (new orders only; old orders stay on A).
+- **Q2. How a held legacy basket gets resolved.** After D4 nothing pays the 76 rows (56 refunds, 21 exchanges; ~51
+  never shipped back), and no operator path exists either: `reconcile-legacy --approve-file` only reaches lines
+  already marked settled, approvals carry money but never a replacement order, and there is no "mark settled"
+  button any more. A: build an operator command that records Santi's terms for one pending basket (refund amount,
+  or exchange to be fulfilled by the ledger) as an accepted legacy submission with approval rows. B: settle by hand
+  and record the evidence with a reconciliation command for pending lines.
+- **Named, not built (W3):** a later exchange of a replacement carries a discount computed from its funded value,
+  which includes shipping paid (`db/replacementLines.ts:157-176`). The discount basis and the refundable value need
+  to be separate facts. Pre-existing since PR #43; a follow-up.

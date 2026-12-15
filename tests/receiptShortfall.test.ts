@@ -116,3 +116,48 @@ describe("shortfallsBySku", () => {
     expect(shortfallsBySku([line()], [item("A", "0")]).status).toBe("short");
   });
 });
+
+// Plan 2026-12-14, R9: while something is still owed, the warehouse's item
+// list must be readable as a whole. A received item with no SKU used to be
+// dropped from the pool, turning missing supply into zero: `short` on
+// evidence the warehouse never gave. Now it is `unknown` (hold, no case).
+describe("receipt evidence (R9)", () => {
+  it("a received item with a null SKU makes the verdict unknown, never short", () => {
+    const v = shortfallsBySku([line()], [{ sku: null, quantity_received: "1" }]);
+    expect(v).toEqual({ status: "unknown", reason: "received-item-without-sku" });
+  });
+
+  it("a blank SKU beside a readable one is unknown too", () => {
+    expect(shortfallsBySku([line()], [item("A", "0"), { sku: "  ", quantity_received: "1" }])).toEqual({
+      status: "unknown",
+      reason: "received-item-without-sku",
+    });
+  });
+
+  it("an empty item list is unknown, never short", () => {
+    expect(shortfallsBySku([line()], [])).toEqual({ status: "unknown", reason: "no-received-items" });
+    expect(shortfallsBySku([line()], undefined)).toEqual({ status: "unknown", reason: "no-received-items" });
+  });
+
+  it("nothing owed needs no count evidence", () => {
+    expect(shortfallsBySku([line({ refunded: true })], [])).toEqual({ status: "ok" });
+  });
+
+  it("observeReturnReceipt: a null SKU holds as unknown; settled and Shopify-closed are unchanged", async () => {
+    const { observeReturnReceipt } = await import("@/lib/receiptObservation");
+    const ret = {
+      internal_status: "RECEIVED",
+      time_processed: "2026-10-17T09:05:00",
+      items: [{ sku: null, quantity_received: "0" }],
+    };
+    const l = { ...line(), return_id: "gid://shopify/Return/1" };
+    expect(observeReturnReceipt({ lines: [l], amphora: ret, shopifyReturnStatus: { "gid://shopify/Return/1": "OPEN" } })).toEqual({
+      kind: "unknown",
+      reason: "received-item-without-sku",
+    });
+    expect(observeReturnReceipt({ lines: [{ ...l, refunded: true }], amphora: ret, shopifyReturnStatus: {} })).toEqual({ kind: "settled" });
+    expect(
+      observeReturnReceipt({ lines: [l], amphora: ret, shopifyReturnStatus: { "gid://shopify/Return/1": "CLOSED" } })
+    ).toEqual({ kind: "closed-in-shopify" });
+  });
+});

@@ -43,7 +43,7 @@ export function pricedBasket(
       })),
       ...opts.order,
     } as unknown as PricedBasket["order"],
-    facts: {},
+    facts: new Map(),
     valuation: {
       kind: "complete",
       hasItems: lines.length > 0,

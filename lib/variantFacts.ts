@@ -30,23 +30,34 @@ export type VariantFact =
     }
   /** A valid id Shopify answered with null: the variant does not exist. */
   | { readonly kind: "absent"; readonly variantGid: string }
-  /** Not a variant id at all; never sent to Shopify, never dropped. */
+  /** A supplied id that is not a variant id ("", "  ", "abc", a product GID):
+   *  never sent to Shopify, never dropped. `id` is exactly what was supplied. */
   | { readonly kind: "invalid"; readonly id: string };
 
-/** Facts keyed by `factKey`: the canonical variant GID, or the raw id when it is invalid. */
-export type VariantFacts = Readonly<Record<string, VariantFact>>;
+/**
+ * Facts keyed by `factKey`: the canonical variant GID, or the raw supplied id
+ * when it is invalid. A Map, not an object: an invalid key such as
+ * "__proto__" or "toString" is an ordinary entry, never a prototype lookup,
+ * and a Map crosses the server → client component boundary as itself.
+ */
+export type VariantFacts = ReadonlyMap<string, VariantFact>;
 
-/** The key a variant's fact is stored under: its canonical GID, else the raw trimmed id. */
+/**
+ * The key a variant's fact is stored under: its canonical GID, else the raw
+ * id exactly as supplied (so "" and "  " stay explicit, distinct entries).
+ * Null only when no id was supplied at all (null/undefined): a missing
+ * selection, which the caller names — it is not a malformed id.
+ */
 export function factKey(id: string | number | null | undefined): string | null {
-  const raw = String(id ?? "").trim();
-  if (!raw) return null;
-  return variantGid(raw) ?? raw;
+  if (id === null || id === undefined) return null;
+  const raw = String(id);
+  return variantGid(raw.trim()) ?? raw;
 }
 
-/** The fact for `id`, or undefined when none was read for it. */
+/** The fact for `id`, or undefined when none was read for it (or no id was supplied). */
 export function factOf(facts: VariantFacts, id: string | number | null | undefined): VariantFact | undefined {
   const key = factKey(id);
-  return key === null ? undefined : facts[key];
+  return key === null ? undefined : facts.get(key);
 }
 
 /**
@@ -117,8 +128,8 @@ export function toVariantFact(node: {
  * and status (db/queries.ts PRODUCT_FIELDS), so the picker can price every
  * size without a second read (rev 3 R3).
  */
-export function offerFacts(products: readonly Product[]): Record<string, VariantFact> {
-  const out: Record<string, VariantFact> = {};
+export function offerFacts(products: readonly Product[]): Map<string, VariantFact> {
+  const out = new Map<string, VariantFact>();
   for (const product of products) {
     for (const edge of product.variants?.edges ?? []) {
       const fact = toVariantFact({
@@ -129,7 +140,7 @@ export function offerFacts(products: readonly Product[]): Record<string, Variant
         productTitle: product.title,
         grams: edge.node.grams,
       });
-      if (fact) out[fact.variantGid] = fact;
+      if (fact) out.set(fact.variantGid, fact);
     }
   }
   return out;
@@ -137,7 +148,7 @@ export function offerFacts(products: readonly Product[]): Record<string, Variant
 
 /** The offer projection with every directly-read fact on top: a direct read is the authority for its id (R3). */
 export function withDirectFacts(offer: VariantFacts, direct: VariantFacts): VariantFacts {
-  return { ...offer, ...direct };
+  return new Map([...offer, ...direct]);
 }
 
 /**

@@ -28,8 +28,8 @@ export const absent = (variant: string | number): VariantFact => ({ kind: "absen
 
 /** Facts keyed the way readVariantFacts keys them. */
 export function factsOf(...facts: VariantFact[]): VariantFacts {
-  const out: Record<string, VariantFact> = {};
-  for (const f of facts) out[f.kind === "invalid" ? f.id : f.variantGid] = f;
+  const out = new Map<string, VariantFact>();
+  for (const f of facts) out.set(f.kind === "invalid" ? f.id : f.variantGid, f);
   return out;
 }
 

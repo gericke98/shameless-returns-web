@@ -69,8 +69,12 @@ export function selectedLines<T extends Pick<OrderItem, "action" | "confirmed">>
 export function factIdsFor(lines: ReadonlyArray<Pick<OrderItem, "variant_id" | "new_variant_id" | "action">>): string[] {
   const ids: string[] = [];
   for (const line of lines) {
-    if (line.variant_id) ids.push(String(line.variant_id));
-    if (line.action === "CAMBIO" && line.new_variant_id) ids.push(String(line.new_variant_id));
+    // Every SUPPLIED id is read, blank ones included, so a malformed stored id
+    // comes back as an explicit `invalid` fact instead of vanishing.
+    if (line.variant_id !== null && line.variant_id !== undefined) ids.push(String(line.variant_id));
+    if (line.action === "CAMBIO" && line.new_variant_id !== null && line.new_variant_id !== undefined) {
+      ids.push(String(line.new_variant_id));
+    }
   }
   return ids;
 }
@@ -159,6 +163,9 @@ export function valueLine(item: OrderItem, facts: VariantFacts): LineValuation {
   const returnedCents = Math.round(paidUnit * quantity * 100);
 
   const originalId = factKey(item.variant_id);
+  // A stored order line always names its variant: none is malformed stored
+  // identity, not a missing fact.
+  if (originalId === null) return refuse({ reason: "invalid-input", role: "original", variantId: null });
   const original = factOf(facts, item.variant_id);
   if (original?.kind === "invalid") return refuse({ reason: "invalid-input", role: "original", variantId: originalId });
   if (!original || original.kind === "absent") {

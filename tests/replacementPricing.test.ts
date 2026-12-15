@@ -7,7 +7,7 @@
 // resolved, and the paid price for an unknown replacement. Each of those is
 // now a typed refusal, asserted below.
 import { describe, expect, it } from "vitest";
-import { valueLine, valueBasket } from "@/lib/basket";
+import { factIdsFor, valueLine, valueBasket } from "@/lib/basket";
 import { absent, fact, factsOf, orderLine, vgid, CASE_313055, case313055Facts } from "./support/facts";
 
 const cents = (r: ReturnType<typeof valueLine>) => (r.ok ? r.line.replacementCents : r.failure.reason);
@@ -111,9 +111,48 @@ describe("a needed fact that is missing is refused, never guessed", () => {
     expect(r).toMatchObject({ ok: false, failure: { reason: "replacement-absent", role: "replacement", variantId: vgid(21) } });
   });
 
-  it("an exchange with no replacement chosen → replacement-absent (was: priced as paid)", () => {
+  it("an exchange with no replacement chosen → replacement-unselected, a missing selection (was: priced as paid)", () => {
     const line = orderLine({ productId: 1, variant: 11, replacement: null, price: "26.60" });
-    expect(cents(valueLine(line, factsOf(fact(11, 1))))).toBe("replacement-absent");
+    expect(valueLine(line, factsOf(fact(11, 1)))).toMatchObject({
+      ok: false,
+      failure: { reason: "replacement-unselected", role: "replacement", variantId: null },
+    });
+  });
+
+  it("a blank or whitespace stored replacement id is malformed identity → invalid-input with the raw id", () => {
+    for (const raw of ["", "   "]) {
+      const line = { ...orderLine({ productId: 1, variant: 11, price: "26.60" }), new_variant_id: raw } as any;
+      const facts = factsOf(fact(11, 1), { kind: "invalid", id: raw });
+      expect(valueLine(line, facts)).toMatchObject({
+        ok: false,
+        failure: { reason: "invalid-input", role: "replacement", variantId: raw },
+      });
+    }
+  });
+
+  it("an original with no stored variant id is malformed identity → invalid-input, not original-absent", () => {
+    const line = { ...orderLine({ productId: 1, variant: 11, action: null, price: "26.60" }), variant_id: null } as any;
+    expect(valueLine(line, factsOf(fact(11, 1)))).toMatchObject({
+      ok: false,
+      failure: { reason: "invalid-input", role: "original", variantId: null },
+    });
+  });
+
+  it("a blank stored original id is read explicitly and refused as invalid-input", () => {
+    for (const raw of ["", " "]) {
+      const line = { ...orderLine({ productId: 1, variant: 11, action: null, price: "26.60" }), variant_id: raw } as any;
+      expect(factIdsFor([line])).toEqual([raw]);
+      expect(valueLine(line, factsOf({ kind: "invalid", id: raw }))).toMatchObject({
+        ok: false,
+        failure: { reason: "invalid-input", role: "original", variantId: raw },
+      });
+    }
+  });
+
+  it("the ids read for an exchange include a blank replacement id, never a missing one", () => {
+    const base = orderLine({ productId: 1, variant: 11, price: "26.60" });
+    expect(factIdsFor([{ ...base, new_variant_id: "" } as any])).toEqual(["11", ""]);
+    expect(factIdsFor([{ ...base, new_variant_id: null } as any])).toEqual(["11"]);
   });
 
   it("a replacement whose product left ACTIVE → replacement-not-offerable (reselection)", () => {

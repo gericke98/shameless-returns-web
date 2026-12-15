@@ -18,6 +18,8 @@ export type UnpriceableReason =
   | "original-absent"
   | "original-no-price"
   | "replacement-absent"
+  /** An exchange with no replacement chosen: a missing selection, not a malformed id. */
+  | "replacement-unselected"
   | "replacement-not-offerable"
   | "replacement-no-price"
   | "ownership-mismatch"
@@ -74,6 +76,7 @@ export function replacementCents(input: {
     },
   });
 
+  if (input.replacementId === null) return fail("replacement-unselected");
   if (replacement?.kind === "invalid") return fail("invalid-input");
   if (!replacement || replacement.kind === "absent") return fail("replacement-absent");
   if (!isOfferedProduct({ productStatus: replacement.status })) return fail("replacement-not-offerable");

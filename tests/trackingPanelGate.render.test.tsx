@@ -63,7 +63,7 @@ function renderOrder(over: Record<string, any>) {
       order={order as any}
       id={order.id}
       allProducts={[]}
-      facts={{}}
+      facts={new Map()}
       confirmedAmounts={{}}
     />
   );

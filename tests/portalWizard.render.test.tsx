@@ -337,7 +337,7 @@ describe("the portal wizard", () => {
     render(
       <FeesProvider table={TABLE} order={ORDER}>
         <ClientOrder name="Ana" items={[item("50.00")]} order={ORDER} id={ORDER_ID} allProducts={[]}
-          facts={{}} confirmedAmounts={{}} statusPanel={null} />
+          facts={new Map()} confirmedAmounts={{}} statusPanel={null} />
       </FeesProvider>
     );
     expect(screen.getAllByText(en.valuation.lineUnpriceable).length).toBeGreaterThan(0);

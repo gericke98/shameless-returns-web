@@ -747,7 +747,8 @@ const VARIANT_FACTS_QUERY = `
 /**
  * What Shopify says now about each exact variant in `ids` (bare or GID): the
  * facts a valuation reads (lib/variantFacts.ts). Every id is accounted for:
- *   - not a variant id → `invalid` (never sent, never dropped);
+ *   - not a variant id ("", "  ", "abc", "__proto__") → `invalid`, keyed by
+ *     the id exactly as supplied (never sent, never dropped);
  *   - a null node → `absent`;
  *   - otherwise `found`, matched by the GID Shopify returned.
  * Throws `VariantFactsUnreadable` on an HTTP or GraphQL failure in any batch,
@@ -755,15 +756,17 @@ const VARIANT_FACTS_QUERY = `
  * an answer that does not account for every requested id: a partial map is
  * never returned, so nothing downstream can mistake a failed read for a fact.
  */
-export async function readVariantFacts(ids: readonly (string | number | null | undefined)[]): Promise<Record<string, VariantFact>> {
-  const out: Record<string, VariantFact> = {};
+export async function readVariantFacts(ids: readonly (string | number | null | undefined)[]): Promise<Map<string, VariantFact>> {
+  const out = new Map<string, VariantFact>();
   const wanted = new Set<string>();
   for (const id of ids) {
+    // null/undefined: no id supplied, nothing to read (the valuation names a
+    // missing selection itself). Anything supplied is accounted for.
     const key = factKey(id);
     if (key === null) continue;
     const gid = variantGid(key);
     if (gid) wanted.add(gid);
-    else out[key] = { kind: "invalid", id: key };
+    else out.set(key, { kind: "invalid", id: key });
   }
   if (wanted.size === 0) return out;
 
@@ -795,9 +798,9 @@ export async function readVariantFacts(ids: readonly (string | number | null | u
       if (!asked.has(fact.variantGid)) throw new VariantFactsUnreadable(`node ${fact.variantGid} was never requested`);
       if (seen.has(fact.variantGid)) throw new VariantFactsUnreadable(`node ${fact.variantGid} returned twice`);
       seen.add(fact.variantGid);
-      out[fact.variantGid] = fact;
+      out.set(fact.variantGid, fact);
     }
-    for (const gid of requested) if (!seen.has(gid)) out[gid] = { kind: "absent", variantGid: gid };
+    for (const gid of requested) if (!seen.has(gid)) out.set(gid, { kind: "absent", variantGid: gid });
   }
   return out;
 }

@@ -97,7 +97,7 @@ describe("one line never depends on another (sibling independence, #313055)", ()
   });
 
   it("an unpriceable sibling refuses its own line; the Garnet keeps its value", () => {
-    const facts = factsOf(...Object.values(case313055Facts()).filter((f) => f.kind === "found" && f.variantGid.endsWith(String(c.hoodie.variant)) === false));
+    const facts = factsOf(...[...case313055Facts().values()].filter((f) => f.kind === "found" && f.variantGid.endsWith(String(c.hoodie.variant)) === false));
     const b = valueBasket([garnet, hoodie()], facts);
     expect(b.kind).toBe("incomplete");
     expect(b.results.find((r) => r.id === 1)).toMatchObject({ ok: true, line: { replacementCents: 2660 } });
@@ -132,6 +132,6 @@ describe("valueSelection values exactly the lines it is given", () => {
     expect(b.lines).toHaveLength(1);
   });
   it("an empty selection is complete with no items and weighs nothing", () => {
-    expect(valueSelection([], {})).toMatchObject({ kind: "complete", hasItems: false, grams: 0, netCents: 0 });
+    expect(valueSelection([], new Map())).toMatchObject({ kind: "complete", hasItems: false, grams: 0, netCents: 0 });
   });
 });

@@ -9,12 +9,12 @@ import { valueLine, type LineValuation } from "@/lib/basket";
 import type { ConfirmedAmount } from "@/lib/confirmedAmounts";
 
 /**
- * A replacement that is gone or no longer offered can simply be chosen again
+ * A replacement that is gone, no longer offered or not chosen can simply be chosen again
  * (D1); any other missing fact needs a person, so the customer is asked to
  * write in. Refunds included: the copy names the item, not an exchange.
  */
 export function unpriceableNote(t: Dictionary, reason: UnpriceableReason): string {
-  return reason === "replacement-absent" || reason === "replacement-not-offerable"
+  return reason === "replacement-absent" || reason === "replacement-not-offerable" || reason === "replacement-unselected"
     ? t.valuation.lineReselect
     : t.valuation.lineUnpriceable;
 }

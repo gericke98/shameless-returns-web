@@ -17,7 +17,7 @@ export function wizardWrapper(opts: {
       <PortalWizardProvider
         items={opts.items ?? []}
         allProducts={opts.allProducts ?? []}
-        facts={opts.facts ?? {}}
+        facts={opts.facts ?? new Map()}
         confirmedAmounts={opts.confirmedAmounts ?? {}}
       >
         {children}

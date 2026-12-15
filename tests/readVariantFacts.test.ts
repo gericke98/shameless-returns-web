@@ -52,7 +52,7 @@ describe("readVariantFacts", () => {
     });
     vi.stubGlobal("fetch", shop.fetch);
     const facts = await (await reader())(["1", V(2)]);
-    expect(facts[V(1)]).toEqual({
+    expect(facts.get(V(1))!).toEqual({
       kind: "found",
       variantGid: V(1),
       productGid: P(10),
@@ -61,14 +61,14 @@ describe("readVariantFacts", () => {
       grams: 900,
       productTitle: "Product 10",
     });
-    expect(facts[V(2)]).toMatchObject({ kind: "found", status: "ARCHIVED", priceCents: 7200, grams: 400 });
+    expect(facts.get(V(2))!).toMatchObject({ kind: "found", status: "ARCHIVED", priceCents: 7200, grams: 400 });
   });
 
   it("bare ids and GIDs collapse to one canonical id, asked once", async () => {
     const shop = fakeShopifyNodes({ [V(7)]: variant(7, 70) });
     vi.stubGlobal("fetch", shop.fetch);
     const facts = await (await reader())(["7", V(7), `gid://shopify/ProductVariant/${V(7)}`]);
-    expect(Object.keys(facts)).toEqual([V(7)]);
+    expect([...facts.keys()]).toEqual([V(7)]);
     expect(shop.calls).toEqual([[V(7)]]);
   });
 
@@ -76,14 +76,26 @@ describe("readVariantFacts", () => {
     const shop = fakeShopifyNodes({ [V(1)]: variant(1, 10) });
     vi.stubGlobal("fetch", shop.fetch);
     const facts = await (await reader())(["1", "gid://shopify/Product/5", "abc"]);
-    expect(facts["gid://shopify/Product/5"]).toEqual({ kind: "invalid", id: "gid://shopify/Product/5" });
-    expect(facts["abc"]).toEqual({ kind: "invalid", id: "abc" });
+    expect(facts.get("gid://shopify/Product/5")!).toEqual({ kind: "invalid", id: "gid://shopify/Product/5" });
+    expect(facts.get("abc")!).toEqual({ kind: "invalid", id: "abc" });
     expect(shop.calls).toEqual([[V(1)]]);
+  });
+
+  it("blank, whitespace and reserved-name ids stay explicit `invalid` entries; null is no id at all", async () => {
+    const shop = fakeShopifyNodes({});
+    vi.stubGlobal("fetch", shop.fetch);
+    const facts = await (await reader())(["", "   ", null, undefined, "__proto__", "toString", "constructor"]);
+    expect([...facts.keys()]).toEqual(["", "   ", "__proto__", "toString", "constructor"]);
+    for (const id of ["", "   ", "__proto__", "toString", "constructor"]) {
+      expect(facts.get(id)).toEqual({ kind: "invalid", id });
+    }
+    // Nothing was sent to Shopify: none of these is a variant id.
+    expect(shop.calls).toEqual([]);
   });
 
   it("a null node is `absent`", async () => {
     vi.stubGlobal("fetch", fakeShopifyNodes({}).fetch);
-    expect((await (await reader())(["404"]))[V(404)]).toEqual({ kind: "absent", variantGid: V(404) });
+    expect((await (await reader())(["404"])).get(V(404))).toEqual({ kind: "absent", variantGid: V(404) });
   });
 
   it("matches by the returned GID, not by position (reordered nodes)", async () => {
@@ -96,8 +108,8 @@ describe("readVariantFacts", () => {
       return new Response(JSON.stringify({ data: { nodes } }));
     });
     const facts = await (await reader())(["1", "2"]);
-    expect(facts[V(1)]).toMatchObject({ priceCents: 1000, productGid: P(1), grams: null });
-    expect(facts[V(2)]).toMatchObject({ priceCents: 2000, productGid: P(2) });
+    expect(facts.get(V(1))!).toMatchObject({ priceCents: 1000, productGid: P(1), grams: null });
+    expect(facts.get(V(2))!).toMatchObject({ priceCents: 2000, productGid: P(2) });
   });
 
   it("price and weight are each nullable on their own", async () => {
@@ -110,9 +122,9 @@ describe("readVariantFacts", () => {
       }).fetch
     );
     const facts = await (await reader())(["1", "2", "3"]);
-    expect(facts[V(1)]).toMatchObject({ priceCents: null, grams: 400 });
-    expect(facts[V(2)]).toMatchObject({ priceCents: 5500, grams: null });
-    expect(facts[V(3)]).toMatchObject({ grams: null });
+    expect(facts.get(V(1))!).toMatchObject({ priceCents: null, grams: 400 });
+    expect(facts.get(V(2))!).toMatchObject({ priceCents: 5500, grams: null });
+    expect(facts.get(V(3))!).toMatchObject({ grams: null });
   });
 
   it("converts every unit Shopify can report", async () => {
@@ -125,9 +137,9 @@ describe("readVariantFacts", () => {
       }).fetch
     );
     const facts: any = await (await reader())(["1", "2", "3"]);
-    expect(facts[V(1)].grams).toBe(900);
-    expect(facts[V(2)].grams).toBeCloseTo(453.59237);
-    expect(facts[V(3)].grams).toBeCloseTo(28.349523125);
+    expect(facts.get(V(1))!.grams).toBe(900);
+    expect(facts.get(V(2))!.grams).toBeCloseTo(453.59237);
+    expect(facts.get(V(3))!.grams).toBeCloseTo(28.349523125);
   });
 
   it("batches within the cost limit and resolves ids beyond any catalogue page", async () => {
@@ -141,7 +153,7 @@ describe("readVariantFacts", () => {
     vi.stubGlobal("fetch", shop.fetch);
     const facts = await (await reader())(ids);
     expect(shop.calls.map((c) => c.length)).toEqual([100, 100, 60]);
-    expect(facts[V(260)]).toMatchObject({ kind: "found", productGid: P(1260) });
+    expect(facts.get(V(260))!).toMatchObject({ kind: "found", productGid: P(1260) });
   });
 
   it("a failure in a second batch throws; no partial map", async () => {

@@ -25,7 +25,7 @@ vi.mock("@/db/drizzle", async () =>
 
 const RETURN = "gid://shopify/Return/9";
 const shopify = {
-  facts: {} as VariantFacts,
+  facts: new Map() as VariantFacts,
   down: false,
   reads: [] as string[][],
 };

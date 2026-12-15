@@ -222,3 +222,21 @@ describe("auto-approve manual-dry — the whole chain writes and sends nothing (
     expect(calls.alertOps).toBe(0);
   });
 });
+
+describe("the armed legacy recording reads the fees the preview reads (Codex: fee source parity)", () => {
+  it("submissionForRow builds the legacy terms from readFeeTable, never the cached getFeeTable", async () => {
+    await q(`INSERT INTO orders (id, order_number, shipping_country, email) VALUES ('300', '#300', 'Spain', 'c@example.test')`);
+    await q(
+      `INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price, quantity,
+         changed, action, confirmed, refunded, return_id, return_line_item_id, transaction_id, credit)
+       VALUES (31, '300', '7031', 'p', 't', 'M', 'v', '50.00', 1, false, 'DEVOLUCIÓN', true, false, 'gid://shopify/Return/2',
+               'gid://shopify/ReturnLineItem/31', 'gid://shopify/OrderTransaction/7', true)`
+    );
+    returns["gid://shopify/Return/2"] = { orderId: "300", lines: [{ po: 31, rli: "gid://shopify/ReturnLineItem/31" }] };
+    const { submissionForRow } = await import("@/lib/settlement/legacy");
+    const { vid } = await import("./support/verified");
+    expect(await submissionForRow(vid("300"), 31)).toMatchObject({ ok: true });
+    expect(calls.readFeeTable).toBeGreaterThan(0);
+    expect(calls.getFeeTable).toBe(0);
+  });
+});

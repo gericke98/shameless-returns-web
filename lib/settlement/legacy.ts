@@ -141,7 +141,9 @@ async function recordLegacySubmissionFor(orderId: VerifiedOrderId, productsorder
   if (!found.ok) return found;
   const { order, basket, all } = found;
 
-  const built = await legacyTerms(order, basket, all, appDeps);
+  // The fees as they stand — the read the preview and the reconciliation make
+  // (uncachedLegacyDeps), so what they forecast is what gets recorded.
+  const built = await legacyTerms(order, basket, all, uncachedLegacyDeps);
   if (!built.ok) return built;
   await insertAccepted(orderId, order, built.terms);
 

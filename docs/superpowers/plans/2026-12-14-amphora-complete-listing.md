@@ -125,6 +125,39 @@ Rollout (replaces the Rollout section's steps 1–4):
    the LEDGER: the operation ids, members and outcomes must match the capped forecast. Emergency stop: set the env var to
    `false` and redeploy (about 2 min); operations already admitted stay with recovery.
 
+## Rev 5 — code review fixes (15 Dec 2026). These override the Rev 4 items they name.
+
+Codex's code review (`/private/tmp/claude-501/s/682004537387/scratchpad/codex_code_fix.out`) found mechanisms judged
+PATCH. Each is fixed at its source, on this branch, one commit each:
+
+- **Evidence gaps are typed (P0-1).** Every admission outcome carries `gaps: EvidenceGap[]` —
+  `{source: shopify-return | shopify-paying-order | db-payment-root, id, gap: missing | unreadable}` or an
+  `amphora-stock` failure. An absent Shopify return, an absent paying order and a failed database read of the payment
+  root are gaps, so the reconciliation is INCOMPLETE. A PROVEN invalid root (an `exchange_of` cycle) is a decision
+  (held, no gap). The armed refusals are unchanged (`root-unresolvable` stays the armed reason for both).
+- **Protected roster (P0-2, Santi's decision).** The authoritative roster is every operator hold (cause `operator`,
+  the kind `scripts/resolve-hold.ts` creates) opened at or after `2026-11-25T17:39:24Z`, read from the database by its
+  own query. `--protected` must equal it exactly, by full submission id. Missing, unexpected and unresolved (a roster
+  hold that is not done by hand) ids are reported, and any difference makes the report INCOMPLETE. No identity is
+  inferred from names or prefixes. Rollout step 1's list above is therefore checked against the roster, not trusted.
+- **Capped forecast (P1).** The forecast uses the armed run's own capacity rules (`lib/autoApproveCap.ts`, shared
+  with the route). `admissions` gives each order's requested slice and admission's expanded membership. `contingent`
+  lists only the rows that a rejection of earlier counted lines can reach (`requiresFreedLines ≤ freeableBefore`). An
+  expansion that is already admitted is never contingent.
+- **Existing operations (P1).** The preview uses settlement's own readiness predicate (`lib/settlement/readiness.ts`,
+  extracted from settle.ts). It classifies operations as ready, after-predecessor, dependency-blocked or not-runnable.
+- **Prospective stock (P1).** A preview simulates the demand that would-be legacy submissions add once recorded, in
+  acceptance order. The uncapped walk and the capped forecast each keep their own copy, and a contingent step sees only
+  the demand recorded before its order. Each outcome discloses `simulatedEarlier`.
+- **Stock failures (F9).** These are structured where they arise: kind, variant or SKU id, and status only. The error
+  text goes only to the log, never to a preview, a report or an identity.
+- **Source timings (P2).** Each source reports `required`, `attempted`, its real call windows (null when not
+  attempted) and the calls made. Protected reads have their own phase.
+- **Shortfall simulation (P2).** Cases are keyed by (return, SKU) in a nested map, the table's conflict target. A case
+  seen short again moves to the order that saw it, as the upsert does.
+- **Fee parity.** The armed legacy recording (`recordLegacySubmissionFor`) reads `readFeeTable`, uncached, as the
+  preview and the reconciliation do.
+
 ## What is wrong (verified by both reviews)
 
 - `getAmphoraReturns()` (`lib/server/amphora.ts:314-320`) makes one `GET /returns` call. Page 1 = 380 records (to

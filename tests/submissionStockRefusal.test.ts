@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const basketLines = vi.hoisted(() => ({ value: [] as any[] }));
 const proposeSubmission = vi.hoisted(() => vi.fn());
 const openDemand = vi.hoisted(() => ({ value: [] as any[] }));
-const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, reason: null as string | null, reads: 0 }));
+const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, failure: null as import("@/lib/stockCoverage").StockFailure | null, reads: 0 }));
 
 vi.mock("@/lib/server/amphoraStock", async () => (await import("./support/amphoraStockMock")).amphoraStockModule(stock));
 vi.mock("@/lib/settlement/ledger", () => ({ openExchangeDemand: async () => openDemand.value }));
@@ -80,7 +80,7 @@ describe("submit refuses a replacement Amphora cannot cover", () => {
 
   it("Amphora unreadable → stock-unreadable, nothing proposed", async () => {
     basketLines.value = [exchange(1)];
-    stock.reason = "amphora-transport:timeout";
+    stock.failure = { kind: "amphora-transport", class: "ECONNABORTED" };
     expect(await proposeCurrentSelection(vid("o1"), null, "CORREOS")).toEqual({ ok: false, reason: "stock-unreadable" });
     expect(proposeSubmission).not.toHaveBeenCalled();
   });

@@ -37,7 +37,7 @@ import { planAdmission, type PayingOrder, type ReturnFacts } from "./plan";
 import { appDeps, legacyBasketFor } from "./legacy";
 import { legacyTerms, type EvidenceGap, type LegacyDeps } from "./legacyTerms";
 import type { Operation } from "./types";
-import type { Assessment } from "@/lib/stockCoverage";
+import { stockFailureReason, type Assessment } from "@/lib/stockCoverage";
 import type { WriteCapability } from "@/lib/server/identity";
 
 export type AdmitOutcome =
@@ -399,7 +399,12 @@ async function planFromAgreement(input: {
   if (exchange && exchange.request.kind === "exchange_order") {
     const coverage = await input.coverage(exchange.request.check.lines);
     if (coverage.kind === "unreadable") {
-      return held(`stock-unreadable:${coverage.reason}`, { source: "amphora-stock", id: coverage.reason, gap: "unreadable" });
+      return held(`stock-unreadable:${stockFailureReason(coverage.failure)}`, {
+        source: "amphora-stock",
+        variants: Array.from(new Set(exchange.request.check.lines.map((l) => l.variantGid))).sort(),
+        gap: "unreadable",
+        failure: coverage.failure,
+      });
     }
     if (coverage.kind === "short") {
       return {

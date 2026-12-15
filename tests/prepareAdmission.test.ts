@@ -34,7 +34,7 @@ vi.mock("@/lib/settlement/shopify", async (importOriginal) => {
   };
 });
 vi.mock("@/lib/server/opsAlertOutbox", () => ({ enqueueOpsAlerts: async () => ({ failed: 0 }) }));
-const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, reason: null as string | null, reads: 0 }));
+const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, failure: null as import("@/lib/stockCoverage").StockFailure | null, reads: 0 }));
 vi.mock("@/lib/server/amphoraStock", async () => (await import("./support/amphoraStockMock")).amphoraStockModule(stock));
 
 const q = async (sql: string, params: any[] = []) => (await env.pg.query<any>(sql, params)).rows;
@@ -347,7 +347,7 @@ describe("prepareAdmission — exact membership on every refusal (review F7)", (
 
   it("a persisted refusal after expansion keeps the expanded membership (the exchange sibling)", async () => {
     const s = await seeded();
-    stock.reason = "amphora-http:503";
+    stock.failure = { kind: "amphora-http", status: 503 };
     const { prepareAdmission } = await admission();
     expect(await prepareAdmission({ kind: "persisted", submissionId: s.id }, [2])).toMatchObject({
       kind: "held",
@@ -387,10 +387,15 @@ describe("prepareAdmission — evidence it could not get is typed (review F1)", 
 
   it("Amphora stock that cannot be read is an `unreadable` amphora-stock gap", async () => {
     const s = await seeded();
-    stock.reason = "amphora-http:503";
+    stock.failure = { kind: "amphora-http", status: 503 };
     const { prepareAdmission } = await admission();
     const prepared = await prepareAdmission({ kind: "persisted", submissionId: s.id }, [1]);
-    expect(prepared.kind === "held" && prepared.unreadable).toEqual({ source: "amphora-stock", id: "amphora-http:503", gap: "unreadable" });
+    expect(prepared.kind === "held" && prepared.unreadable).toEqual({
+      source: "amphora-stock",
+      variants: [V],
+      gap: "unreadable",
+      failure: { kind: "amphora-http", status: 503 },
+    });
   });
 
   it("a decision is not a gap: a cancelled submission refuses with unreadable null", async () => {

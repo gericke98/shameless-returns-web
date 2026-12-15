@@ -1,15 +1,16 @@
 // The Amphora stock reader, mocked at its module boundary
 // (`@/lib/server/amphoraStock`), the way other tests mock Shopify at
 // lib/settlement/shopify.ts. Each variant gid is its own SKU; `stock.available`
-// maps a SKU (= variant gid) to Amphora's `available_quantity`, `stock.reason`
-// makes every read unreadable. Default: plenty of everything.
+// maps a SKU (= variant gid) to Amphora's `available_quantity`, `stock.failure`
+// makes every read unreadable with that structured failure. Default: plenty
+// of everything.
 //
-//   const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, reason: null as string | null, reads: 0 }));
+//   const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, failure: null as StockFailure | null, reads: 0 }));
 //   vi.mock("@/lib/server/amphoraStock", async () => (await import("./support/amphoraStockMock")).amphoraStockModule(stock));
-import type { StockRead } from "@/lib/stockCoverage";
+import type { StockFailure, StockRead } from "@/lib/stockCoverage";
 import { variantGid } from "@/lib/shopifyIds";
 
-export type StockWorld = { available: Record<string, number>; reason: string | null; reads: number };
+export type StockWorld = { available: Record<string, number>; failure: StockFailure | null; reads: number };
 
 export const PLENTY = 1000;
 
@@ -18,11 +19,11 @@ export function amphoraStockModule(world: StockWorld) {
     SHOPIFY_WAREHOUSE_ID: "10",
     readAvailable: async (need: readonly string[], demand: readonly string[] = []): Promise<StockRead> => {
       world.reads++;
-      if (world.reason) return { ok: false, reason: world.reason };
+      if (world.failure) return { ok: false, failure: world.failure };
       const skuOf = new Map<string, string>();
       for (const id of [...need, ...demand]) {
         const gid = variantGid(id);
-        if (!gid) return { ok: false, reason: `bad-variant:${id}` };
+        if (!gid) return { ok: false, failure: { kind: "bad-variant", variant: String(id) } };
         skuOf.set(gid, gid);
       }
       const bySku = new Map(
@@ -38,6 +39,6 @@ export function amphoraStockModule(world: StockWorld) {
 
 export function resetStock(world: StockWorld) {
   world.available = {};
-  world.reason = null;
+  world.failure = null;
   world.reads = 0;
 }

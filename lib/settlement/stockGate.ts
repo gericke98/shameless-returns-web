@@ -25,7 +25,7 @@ export async function exchangeCoverage(
   // (ledger.earlierExchangeDemand). drizzle/0014 makes it total; a missing one
   // is not "earliest".
   const earlier = await earlierExchangeDemand(submissionId);
-  if (!earlier) return { kind: "unreadable", reason: "no-accepted-at" };
+  if (!earlier) return { kind: "unreadable", failure: { kind: "no-accepted-at", submissionId } };
   const read = await readAvailable(
     lines.map((l) => l.variantGid),
     earlier.map((e) => e.variantGid)
@@ -60,7 +60,7 @@ export async function lineCoverage(line: DemandLine, siblings: readonly DemandLi
     [line.variantGid],
     [...siblings.map((l) => l.variantGid), ...earlier.map((e) => e.variantGid)]
   );
-  if (!read.ok) return { kind: "unreadable", reason: read.reason };
+  if (!read.ok) return { kind: "unreadable", failure: read.failure };
   const skuOf = (gid: string) => read.skuOf.get(variantGid(gid) ?? "");
   const sku = skuOf(line.variantGid);
   const basket = [line, ...siblings.filter((l) => skuOf(l.variantGid) === sku)];

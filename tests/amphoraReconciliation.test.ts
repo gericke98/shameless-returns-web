@@ -177,7 +177,7 @@ describe("reconciliation — completeness", () => {
           const p = emptyPreview(input.orders);
           p.orders[0].submissions = [outcome({
             outcome: "held", expanded: [1000], heldReason: "stock-unreadable:amphora-http:503",
-            unreadable: { source: "amphora-stock", id: "amphora-http:503", gap: "unreadable" },
+            unreadable: { source: "amphora-stock", variants: ["gid://shopify/ProductVariant/7"], gap: "unreadable", failure: { kind: "amphora-http", status: 503 } },
           })];
           return p;
         },
@@ -186,7 +186,7 @@ describe("reconciliation — completeness", () => {
     );
     expect(report.incompleteBecause).toEqual([
       "shopify:return-statuses: Error",
-      "admission evidence unreadable: amphora-stock amphora-http:503 (order 100)",
+      "admission evidence unreadable: amphora-stock amphora-http:503 for gid://shopify/ProductVariant/7 (order 100)",
     ]);
     expect(report.sources.find((s) => s.source === "admission:amphora-stock")!.complete).toBe(false);
   });

@@ -75,7 +75,7 @@ describe("readAvailable", () => {
   it("is unreadable, reaching nobody, when this environment has no Amphora keys (F2a)", async () => {
     delete process.env.AMPHORA_API_KEY;
     const read = await (await reader())([V1]);
-    expect(read).toEqual({ ok: false, reason: "amphora-not-configured" });
+    expect(read).toEqual({ ok: false, failure: { kind: "amphora-not-configured" } });
     expect(world.calls).toHaveLength(0);
   });
 
@@ -95,27 +95,48 @@ describe("readAvailable", () => {
     expect(read.ok && read.bySku.get("SKU-1")?.available).toBe(2);
   });
 
-  // Each unreadable case is a reason, never 0 and never "enough".
+  // Each unreadable case is a structured failure, never 0 and never "enough".
   it.each([
-    ["Amphora answers non-2xx", () => (world.error = { response: { status: 503 } }), "amphora-http:503"],
-    ["no answer at all", () => (world.error = new Error("ECONNRESET")), "amphora-transport:ECONNRESET"],
-    ["a body without inventory_levels", () => (world.body = { nope: [] }), "amphora-body"],
-    ["the SKU read fails", () => (world.skusThrow = true), "shopify-skus:GraphQL query failed"],
-    ["the variant has no SKU", () => (world.skus = {}), `no-sku:${V1}`],
-    ["no row at the warehouse", () => (world.rows = [row("SKU-1", 4, { location_id: "11" })]), "not-at-amphora:SKU-1"],
-    ["two rows for one SKU", () => (world.rows = [row("SKU-1", 1), row("SKU-1", 1, { product_id: "other" })]), "ambiguous:SKU-1"],
-    ["not an ITEM", () => (world.rows = [row("SKU-1", 4, { product_type: "VIRTUAL" })]), "not-item:SKU-1"],
-    ["a non-integer count", () => (world.rows = [row("SKU-1", "4")]), "bad-count:SKU-1"],
-    ["a negative count", () => (world.rows = [row("SKU-1", -1)]), "bad-count:SKU-1"],
-  ])("%s → unreadable", async (_name, arrange, reason) => {
+    ["Amphora answers non-2xx", () => (world.error = { response: { status: 503 } }), { kind: "amphora-http", status: 503 }],
+    ["no answer at all", () => (world.error = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" })), { kind: "amphora-transport", class: "ECONNRESET" }],
+    ["a body without inventory_levels", () => (world.body = { nope: [] }), { kind: "amphora-body" }],
+    ["the SKU read fails", () => (world.skusThrow = true), { kind: "shopify-skus", class: "Error", status: null }],
+    ["the variant has no SKU", () => (world.skus = {}), { kind: "no-sku", variant: V1 }],
+    ["no row at the warehouse", () => (world.rows = [row("SKU-1", 4, { location_id: "11" })]), { kind: "not-at-amphora", sku: "SKU-1" }],
+    ["two rows for one SKU", () => (world.rows = [row("SKU-1", 1), row("SKU-1", 1, { product_id: "other" })]), { kind: "ambiguous", sku: "SKU-1" }],
+    ["not an ITEM", () => (world.rows = [row("SKU-1", 4, { product_type: "VIRTUAL" })]), { kind: "not-item", sku: "SKU-1" }],
+    ["a non-integer count", () => (world.rows = [row("SKU-1", "4")]), { kind: "bad-count", sku: "SKU-1" }],
+    ["a negative count", () => (world.rows = [row("SKU-1", -1)]), { kind: "bad-count", sku: "SKU-1" }],
+  ])("%s → unreadable", async (_name, arrange, failure) => {
     arrange();
-    expect(await (await reader())([V1])).toEqual({ ok: false, reason });
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await (await reader())([V1])).toEqual({ ok: false, failure });
+    err.mockRestore();
+  });
+
+  it("review F9: an error's message and response body never reach the failure — only its class and status", async () => {
+    const leak = "ana@example.test, Calle Secreta 1";
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    world.error = Object.assign(new Error(`timeout reading for ${leak}`), { name: "AxiosError" });
+    const transport = await (await reader())([V1]);
+    world.error = { response: { status: 500, data: { customer: leak } }, message: leak };
+    const http = await (await reader())([V1]);
+    world.error = null;
+    world.skusThrow = true;
+    const skus = await (await reader())([V1]);
+    err.mockRestore();
+    expect([transport, http, skus]).toEqual([
+      { ok: false, failure: { kind: "amphora-transport", class: "AxiosError" } },
+      { ok: false, failure: { kind: "amphora-http", status: 500 } },
+      { ok: false, failure: { kind: "shopify-skus", class: "Error", status: null } },
+    ]);
+    expect(JSON.stringify([transport, http, skus])).not.toContain("ana@example.test");
   });
 
   it("a malformed variant id is refused before any read", async () => {
     expect(await (await reader())(["gid://shopify/Product/1"])).toEqual({
       ok: false,
-      reason: "bad-variant:gid://shopify/Product/1",
+      failure: { kind: "bad-variant", variant: "gid://shopify/Product/1" },
     });
     expect(world.calls).toHaveLength(0);
   });
@@ -125,7 +146,7 @@ describe("readAvailable", () => {
     const read = await (await reader())([V1], [V2]);
     expect(read.ok && read.skuOf.get(V2)).toBe("SKU-2");
     world.skus = { "1": "SKU-1" };
-    expect(await (await reader())([V1], [V2])).toEqual({ ok: false, reason: `no-sku:${V2}` });
+    expect(await (await reader())([V1], [V2])).toEqual({ ok: false, failure: { kind: "no-sku", variant: V2 } });
   });
 });
 
@@ -157,9 +178,9 @@ describe("need / covers / assess", () => {
   });
 
   it("an unreadable read is unreadable, never zero", () => {
-    expect(assess({ ok: false, reason: "amphora-http:500" }, [{ variantGid: V1, quantity: 1 }], [])).toEqual({
+    expect(assess({ ok: false, failure: { kind: "amphora-http", status: 500 } }, [{ variantGid: V1, quantity: 1 }], [])).toEqual({
       kind: "unreadable",
-      reason: "amphora-http:500",
+      failure: { kind: "amphora-http", status: 500 },
     });
   });
 
@@ -170,7 +191,7 @@ describe("need / covers / assess", () => {
     });
     expect(need([{ variantGid: "gid://shopify/ProductVariant/9", quantity: 1 }], skuOf)).toEqual({
       ok: false,
-      reason: "no-sku:gid://shopify/ProductVariant/9",
+      failure: { kind: "no-sku", variant: "gid://shopify/ProductVariant/9" },
     });
   });
 

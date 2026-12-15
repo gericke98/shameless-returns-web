@@ -16,6 +16,7 @@ import { resolveFee, type FeeTable } from "@/lib/fees";
 import type { OrderItem, Product } from "@/types";
 import { readReturnFacts } from "./facts";
 import { returnOwnerProblem } from "./returnOwnership";
+import { stockFailureReason, type StockFailure } from "@/lib/stockCoverage";
 
 type Row = typeof productsOrder.$inferSelect;
 
@@ -35,12 +36,28 @@ export const idListOf = (ids: number[]) =>
  * knows it is incomplete without reading a hold reason's text. `unreadable`:
  * the read failed; `missing`: it answered, without the thing asked for.
  */
-export type EvidenceGap = {
-  source: "shopify-return" | "shopify-paying-order" | "amphora-stock";
-  /** The identity asked for: a Shopify gid or order id, or the stock read's reason. */
-  id: string;
-  gap: "unreadable" | "missing";
-};
+export type EvidenceGap =
+  | {
+      source: "shopify-return" | "shopify-paying-order";
+      /** The identity asked for: a Shopify return gid or order id. */
+      id: string;
+      gap: "unreadable" | "missing";
+    }
+  | {
+      source: "amphora-stock";
+      /** The replacement variants the stock check asked about (review F9: identity, never failure text). */
+      variants: string[];
+      gap: "unreadable";
+      /** Why, as a closed classification with safe metadata only. */
+      failure: StockFailure;
+    };
+
+/** A gap as one report line, from its structured fields only (never an error's text). */
+export function describeGap(g: EvidenceGap): string {
+  return g.source === "amphora-stock"
+    ? `amphora-stock ${stockFailureReason(g.failure)} for ${g.variants.join(", ")}`
+    : `${g.source} ${g.id}`;
+}
 
 /** Where the legacy terms read the fee table and the catalogue from. The app
  *  passes its cached readers; a script outside Next passes uncached ones. */

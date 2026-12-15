@@ -45,7 +45,7 @@ vi.mock("@/lib/server/opsAlertOutbox", () => ({
   },
 }));
 // Amphora covers every replacement here (A1 reads it before every orderCreate).
-const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, reason: null as string | null, reads: 0 }));
+const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, failure: null as import("@/lib/stockCoverage").StockFailure | null, reads: 0 }));
 vi.mock("@/lib/server/amphoraStock", async () => (await import("./support/amphoraStockMock")).amphoraStockModule(stock));
 
 const ledger = () => import("@/lib/settlement/ledger");

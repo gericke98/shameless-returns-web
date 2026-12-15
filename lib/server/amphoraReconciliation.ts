@@ -28,6 +28,7 @@ import type { PreviewOrder, PreviewReport } from "./autoApprovePreview";
 import { dueStage } from "./receiptShortfallSweep";
 import type { ShortfallRow } from "@/db/receiptShortfalls";
 import type { AutoApproveConfig } from "./autoApproveConfig";
+import { describeGap } from "@/lib/settlement/legacyTerms";
 
 /** An order row as the sync and the sweep read it (getOrderByIdFresh / getOrdersWithUnsettledReturns). */
 export type ReconcileOrder = PreviewOrder & {
@@ -656,10 +657,11 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     for (const { order, s } of outcomes) {
       const g = s.unreadable;
       if (!g) continue;
-      const key = `${order}|${g.source}|${g.id}|${g.gap}`;
+      // One line per (order, gap), keyed by the gap's structured identity.
+      const key = JSON.stringify([order, g]);
       if (seenGap.has(key)) continue;
       seenGap.add(key);
-      incomplete.push(`admission evidence ${g.gap}: ${g.source} ${g.id} (order ${order})`);
+      incomplete.push(`admission evidence ${g.gap}: ${describeGap(g)} (order ${order})`);
     }
   }
 

@@ -217,6 +217,8 @@ export const FormProduct = ({
     })) || [];
 
   const showNewProduct = action === ACTIONS.CHANGE && motivo !== "";
+  // An exchange is confirmed only on a size the customer chose (no default).
+  const needsSize = action === ACTIONS.CHANGE && !variantId;
 
   // The preview's price is the chosen SIZE's own, valued from the facts
   // exactly as the submit will value it (V3, R3). No size chosen, no price:
@@ -377,8 +379,8 @@ export const FormProduct = ({
                           }`}
                           onClick={() => {
                             if (hasStock) {
-                              // This product, at whatever size is offered first.
-                              setIntent({ kind: "auto", productId: p.id });
+                              // This product; the customer chooses the size.
+                              setIntent({ kind: "product", productId: p.id });
                               setIsDropdownOpen(false);
                             }
                           }}
@@ -471,7 +473,7 @@ export const FormProduct = ({
 
         <button
           type="submit"
-          disabled={isSubmitting}
+          disabled={isSubmitting || needsSize}
           className="bg-white text-black border border-black py-3 rounded-full hover:bg-gray-100 focus:bg-gray-100 transition-colors flex items-center justify-center w-full mt-8 font-bold"
         >
           {t.dialog.confirm}

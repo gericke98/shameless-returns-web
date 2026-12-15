@@ -85,7 +85,18 @@ export function PortalWizardProvider({
   const [state, dispatch] = useReducer(wizardReducer, "CORREOS", initialWizard);
   const legs = useFeeLegs();
 
-  const facts = useMemo(() => withDirectFacts(offerFacts(allProducts), directFacts), [allProducts, directFacts]);
+  // Every product that supplies picker options goes through the one fact
+  // mapper: the offer list AND each line's original garment as the page
+  // loaded it (`newp`, which may be outside the offer list's pages), so every
+  // size the picker offers is priced. Direct reads take precedence (R3).
+  const facts = useMemo(
+    () =>
+      withDirectFacts(
+        offerFacts([...allProducts, ...items.flatMap((item) => (item.newp ? [item.newp] : []))]),
+        directFacts
+      ),
+    [allProducts, items, directFacts]
+  );
   const valuation = useMemo(() => valueBasket(items, facts), [items, facts]);
   const terms = useMemo(
     () => (valuation.kind === "complete" ? selectionTerms(valuation, legs, state.method, state.payout) : null),

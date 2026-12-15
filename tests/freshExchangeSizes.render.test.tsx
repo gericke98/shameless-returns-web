@@ -8,7 +8,7 @@
 // forgets one hands the dialog the same broken shape it would in production.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { en } from "@/lib/i18n/en";
 import { wizardWrapper } from "./support/wizard";
 import { fakeShopifyFetch } from "./support/shopifyFake";
@@ -68,13 +68,14 @@ const orderProduct = {
 } as never;
 
 beforeEach(() => {
-  process.env.SHOPIFY_SHOP_URL = "https://shop.invalid";
-  process.env.SHOPIFY_ADMIN_TOKEN = "placeholder";
+  vi.stubEnv("SHOPIFY_SHOP_URL", "https://shop.invalid");
+  vi.stubEnv("SHOPIFY_ADMIN_TOKEN", "placeholder");
   vi.stubGlobal("fetch", fakeShopifyFetch(SHOPIFY));
 });
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 
 describe("a fresh same-product exchange", () => {
@@ -97,5 +98,40 @@ describe("a fresh same-product exchange", () => {
 
     const option = (size: string) => screen.getByRole("option", { name: size }) as HTMLOptionElement;
     expect([option("S").disabled, option("M").disabled, option("L").disabled]).toEqual([false, true, false]);
+  });
+
+  it("prices each size of a garment outside the offer list from its own facts, and nothing before a size is chosen", async () => {
+    const { getProduct } = await import("@/db/queries");
+    const { FormProduct } = await import("@/app/[id]/components/dialogForm");
+    const product = await getProduct("15296978026822");
+    // The page hands the wizard each line with the product it loaded (`newp`);
+    // the offer list (allProducts) does not have this garment.
+    const lineWithProduct = { ...(orderProduct as object), newp: product } as never;
+
+    const { container } = render(
+      <FormProduct
+        product={product}
+        orderProduct={orderProduct}
+        changed={false}
+        setChanged={() => {}}
+        onSuccess={() => {}}
+        allProducts={[]}
+      />,
+      { wrapper: wizardWrapper({ items: [lineWithProduct] }) }
+    );
+
+    const text = () => container.textContent ?? "";
+    // No size chosen: no price, and no "choose again" note either.
+    expect(text()).not.toMatch(/€\d/);
+    expect(text()).not.toContain(en.valuation.lineReselect);
+
+    const select = container.querySelector('[name="newSize"]') as HTMLSelectElement;
+    for (const size of ["S", "L"]) {
+      const option = [...select.options].find((o) => o.textContent === size)!;
+      fireEvent.change(select, { target: { value: option.value } });
+      // A same-product size: exactly the returned line total, from the facts.
+      expect(text()).toContain("€55.00");
+      expect(text()).not.toContain(en.valuation.lineReselect);
+    }
   });
 });

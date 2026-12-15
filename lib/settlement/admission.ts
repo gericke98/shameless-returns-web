@@ -26,9 +26,18 @@ import {
   loadSubmission,
   operationsOf,
   standingReconciliations,
+  type Approval,
+  type NewOperation,
+  type ShortfallDetail,
+  type SubmissionForAdmission,
+  type SubmissionLineRow,
 } from "./ledger";
-import { exchangeCoverage } from "./stockGate";
+import { acceptCoverage, exchangeCoverage } from "./stockGate";
 import { planAdmission, type PayingOrder, type ReturnFacts } from "./plan";
+import { appDeps, legacyBasketFor } from "./legacy";
+import { legacyTerms, type LegacyDeps } from "./legacyTerms";
+import type { Operation } from "./types";
+import type { Assessment } from "@/lib/stockCoverage";
 import type { WriteCapability } from "@/lib/server/identity";
 
 export type AdmitOutcome =
@@ -65,123 +74,341 @@ export function expandAdmission(
   return Array.from(set).sort((a, b) => a - b);
 }
 
+/**
+ * Where the agreement being admitted comes from (plan 2026-12-14, D3):
+ *   · `persisted` — an accepted submission in the ledger, the only source
+ *     `admit` writes from;
+ *   · `prospective-legacy` — rows confirmed before submissions existed, as
+ *     the legacy submission `submissionForRow` WOULD record for them. Built in
+ *     memory with the same checks (lib/settlement/legacy.ts `legacyBasketFor`,
+ *     `legacyTerms`); nothing is inserted. Read-only previews only.
+ */
+export type AgreementSource =
+  | { kind: "persisted"; submissionId: string }
+  | { kind: "prospective-legacy"; orderId: string; rowIds: readonly number[] };
+
+/** What admission would do, decided on the evidence read now, before any write. */
+export type PreparedAdmission =
+  | {
+      kind: "held";
+      reason: string;
+      /** The submission, when one exists. */
+      submissionId: string | null;
+      requested: number[];
+      /** Prospective: the rows the would-be legacy submission holds (its basket). */
+      basket: number[];
+    }
+  | {
+      kind: "stock-short";
+      submissionId: string | null;
+      seenSeq: number;
+      /** The hold that would be proposed: Amphora cannot cover the replacement. */
+      short: ShortfallDetail;
+      requested: number[];
+      expanded: number[];
+      basket: number[];
+      /** True for a prospective source: the stock check simulates acceptance now. */
+      stockSimulated: boolean;
+    }
+  | {
+      kind: "plan";
+      submissionId: string | null;
+      /** The admission fence the writes would be conditioned on. */
+      seenSeq: number;
+      ops: NewOperation[];
+      reverseFulfillment: Array<{ productsorder_id: number; rfo: string }>;
+      requested: number[];
+      /** The lines admitted: requested plus the exchange siblings `expandAdmission` adds. */
+      expanded: number[];
+      basket: number[];
+      /** The operations the ledger already holds for the submission. */
+      existing: Operation[];
+      stockSimulated: boolean;
+    };
+
+type OrderRow = typeof orders.$inferSelect;
+
+/**
+ * The read part of admission: every check, every Shopify and Amphora read and
+ * the plan `admit` would write, stopping before the writes. `admit` is this
+ * plus `insertHold`/`insertAdmission`, so a preview and an armed run decide
+ * the same thing on the same evidence.
+ */
+export async function prepareAdmission(
+  source: AgreementSource,
+  requested: readonly number[],
+  deps: LegacyDeps = appDeps
+): Promise<PreparedAdmission> {
+  const asked = Array.from(new Set(requested)).sort((a, b) => a - b);
+  if (source.kind === "prospective-legacy") return prepareProspective(source, asked, deps);
+
+  const submissionId = source.submissionId;
+  const held = (reason: string, basket: number[] = []): PreparedAdmission => ({
+    kind: "held",
+    reason,
+    submissionId,
+    requested: asked,
+    basket,
+  });
+  const loaded = await loadSubmission(submissionId);
+  if (!loaded) return held("no-submission");
+  const { submission, lines } = loaded;
+  const basket = lines.map((l) => l.productsorderId);
+  const heldIn = (reason: string) => held(reason, basket);
+  if (submission.state !== "accepted") return heldIn(`not-accepted:${submission.state}`);
+  if (submission.holder === "cancellation") return heldIn("cancelling");
+  // FX §#7 / A2: a hold blocks everything of the submission; one settled by
+  // hand blocks it forever.
+  const hold = await holdOf(submissionId);
+  if (hold) {
+    return heldIn(hold.resolution === "manual" ? `resolved-by-hand:${hold.id}` : `${hold.cause}:${hold.id}`);
+  }
+  if (submission.holder === "manual") return heldIn("taken-by-hand");
+
+  // Santi's approvals recorded with this submission (drizzle/0010).
+  const approved = await approvalsOf(submissionId);
+  const admitIds = expandAdmission(lines, asked, new Set(approved.keys()));
+  // S3: the reconciliation found this line paid before the ledger, or left
+  // it for a human. Either way no new obligation may be planned for it.
+  const reconciled = await standingReconciliations(
+    admitIds,
+    new Map(Array.from(approved, ([po, a]) => [po, a.basis]))
+  );
+  if (reconciled.size > 0) {
+    const [po, rec] = Array.from(reconciled)[0];
+    return heldIn(`reconciliation-${rec.state}:${po}`);
+  }
+  const existing = await operationsOf(submissionId);
+
+  const [order] = await db.select().from(orders).where(eq(orders.id, submission.orderId));
+  if (!order) return heldIn("no-order");
+  const rowList = admitIds.length
+    ? await db.select().from(productsOrder).where(inArray(productsOrder.id, lines.map((l) => l.productsorderId)))
+    : [];
+  return planFromAgreement({
+    submissionId,
+    submission,
+    lines,
+    asked,
+    admitIds,
+    approved,
+    existing,
+    order,
+    rowList,
+    basket,
+    coverage: (check) => exchangeCoverage(submission.id, check),
+    stockSimulated: false,
+  });
+}
+
+/** The legacy submission `submissionForRow` would record, built in memory (D3). */
+async function prepareProspective(
+  source: { orderId: string; rowIds: readonly number[] },
+  asked: number[],
+  deps: LegacyDeps
+): Promise<PreparedAdmission> {
+  const held = (reason: string, basket: number[] = []): PreparedAdmission => ({
+    kind: "held",
+    reason,
+    submissionId: null,
+    requested: asked,
+    basket,
+  });
+  const first = source.rowIds[0];
+  if (first === undefined) return held("nothing-requested");
+  const found = await legacyBasketFor(source.orderId, first);
+  if (!found.ok) return held(found.held);
+  const basket = found.basket.map((r) => r.id).sort((a, b) => a - b);
+  const built = await legacyTerms(found.order, found.basket, found.all, deps);
+  if (!built.ok) return held(built.held, basket);
+
+  const a = built.terms.agreement;
+  // The submission as legacySubmissionCtes would insert it: accepted,
+  // provenance legacy, the column defaults for currency and the fence.
+  const submission: SubmissionForAdmission = {
+    id: `prospective-legacy:${source.orderId}:${basket.join(",")}`,
+    orderId: found.order.id,
+    state: "accepted",
+    tender: built.terms.tender,
+    currency: "EUR",
+    residualCents: a.residualCents,
+    holder: null,
+    admissionSeq: 0,
+    provenance: "legacy",
+  };
+  const lines: SubmissionLineRow[] = built.terms.lines.map((l) => ({
+    productsorderId: l.productsorder_id,
+    shopifyLineItemId: l.shopify_line_item_id,
+    quantity: l.quantity,
+    action: l.action,
+    newVariantId: l.new_variant_id,
+    payCents: l.pay_cents,
+    stripeFundedCents: l.stripe_funded_cents,
+    returnedCents: l.returned_cents,
+    fulfillmentLineItemId: l.fulfillment_line_item_id,
+    returnLineItemId: l.return_line_item_id,
+    reverseFulfillmentLineItemId: null,
+    settledAt: null,
+  }));
+  // Only the requested rows of this basket; the caller asks again for the rest.
+  const inBasket = asked.filter((id) => basket.includes(id));
+  const admitIds = expandAdmission(lines, inBasket, new Set());
+  return planFromAgreement({
+    submissionId: null,
+    submission,
+    lines,
+    asked: inBasket,
+    admitIds,
+    approved: new Map(),
+    existing: [],
+    order: found.order,
+    rowList: found.all,
+    basket,
+    // Acceptance-time semantics (stockGate.ts acceptCoverage): the would-be
+    // submission is the newest, so every open accepted promise is earlier.
+    coverage: (check) => acceptCoverage(check),
+    stockSimulated: true,
+  });
+}
+
+async function planFromAgreement(input: {
+  /** The persisted submission's id; null for a prospective one (nothing to name). */
+  submissionId: string | null;
+  submission: SubmissionForAdmission;
+  lines: SubmissionLineRow[];
+  asked: number[];
+  admitIds: number[];
+  approved: ReadonlyMap<number, Approval>;
+  existing: Operation[];
+  order: OrderRow;
+  rowList: Array<typeof productsOrder.$inferSelect>;
+  basket: number[];
+  coverage: (lines: Array<{ variantGid: string; quantity: number }>) => Promise<Assessment>;
+  stockSimulated: boolean;
+}): Promise<PreparedAdmission> {
+  const { submission, lines, admitIds, approved, existing, order } = input;
+  const submissionId = input.submissionId;
+  const held = (reason: string): PreparedAdmission => ({
+    kind: "held",
+    reason,
+    submissionId,
+    requested: input.asked,
+    basket: input.basket,
+  });
+  const rows = new Map(
+    input.rowList.map((r) => [r.id, { returnId: r.return_id ?? null, transactionId: r.transaction_id ?? null }])
+  );
+
+  const returns = new Map<string, ReturnFacts>();
+  for (const returnId of Array.from(new Set(admitIds.map((id) => rows.get(id)?.returnId).filter(Boolean))) as string[]) {
+    const facts = await readReturnFacts(returnId);
+    if (!facts.ok) return held(`shopify-unreadable:${returnId}`);
+    if (facts.value) returns.set(returnId, facts.value);
+  }
+
+  // The payment a refund outside a returnProcess goes against: the root's
+  // largest settled payment for a replacement order (as refundSourceFor
+  // resolves it), the rows' stored parent for an ordinary one. An approved
+  // legacy payment is always outside a returnProcess (lib/settlement/plan.ts).
+  let paying: PayingOrder | null = null;
+  const isReplacement = !!order.exchangeOf;
+  const needsPaying =
+    submission.tender === "refund" &&
+    (isReplacement || submission.residualCents > 0 || admitIds.some((id) => approved.has(id)));
+  if (needsPaying) {
+    let payingOrderId = order.id;
+    let parent: string | null = null;
+    if (isReplacement) {
+      try {
+        payingOrderId = await rootOrderIdOf(order.id);
+      } catch {
+        return held("root-unresolvable");
+      }
+    } else {
+      const parents = new Set(
+        lines.map((l) => rows.get(l.productsorderId)?.transactionId).filter(Boolean) as string[]
+      );
+      if (parents.size !== 1) return held(`refund-parents:${parents.size}`);
+      parent = Array.from(parents)[0];
+    }
+    const read = await readPayingOrder(payingOrderId, parent);
+    if (!read.ok) return held(`shopify-unreadable:order-${payingOrderId}`);
+    paying = read.value;
+  }
+
+  const plan = planAdmission({
+    submission,
+    lines,
+    admit: admitIds,
+    existing: existing.map((o) => ({ id: o.id, kind: o.kind, scopeKey: o.scopeKey, members: o.members })),
+    rows,
+    returns,
+    isReplacement,
+    paying,
+    approved,
+    order: order as any,
+    newId: randomUUID,
+    newGiftCardCode,
+  });
+  if (!plan.ok) return held(plan.held);
+
+  // FX §#4 (d): the replacement order is about to be planned — Amphora must
+  // cover exactly the lines it freezes, net of earlier-accepted promises.
+  const exchange = plan.ops.find((o) => o.kind === "exchange_order");
+  if (exchange && exchange.request.kind === "exchange_order") {
+    const coverage = await input.coverage(exchange.request.check.lines);
+    if (coverage.kind === "unreadable") return held(`stock-unreadable:${coverage.reason}`);
+    if (coverage.kind === "short") {
+      return {
+        kind: "stock-short",
+        submissionId,
+        seenSeq: submission.admissionSeq,
+        short: coverage.short,
+        requested: input.asked,
+        expanded: admitIds,
+        basket: input.basket,
+        stockSimulated: input.stockSimulated,
+      };
+    }
+  }
+
+  return {
+    kind: "plan",
+    submissionId,
+    seenSeq: submission.admissionSeq,
+    ops: plan.ops,
+    reverseFulfillment: plan.reverseFulfillment,
+    requested: input.asked,
+    expanded: admitIds,
+    basket: input.basket,
+    existing,
+    stockSimulated: input.stockSimulated,
+  };
+}
+
 export async function admit(cap: WriteCapability, submissionId: string, requested: readonly number[]): Promise<AdmitOutcome> {
   // One retry on a lost admission_seq race; a cancellation is final.
   for (let round = 0; round < 2; round += 1) {
-    const loaded = await loadSubmission(submissionId);
-    if (!loaded) return { ok: false, held: "no-submission" };
-    const { submission, lines } = loaded;
-    if (submission.state !== "accepted") return { ok: false, held: `not-accepted:${submission.state}` };
-    if (submission.holder === "cancellation") return { ok: false, held: "cancelling" };
-    // FX §#7 / A2: a hold blocks everything of the submission; one settled by
-    // hand blocks it forever.
-    const hold = await holdOf(submissionId);
-    if (hold) {
-      return { ok: false, held: hold.resolution === "manual" ? `resolved-by-hand:${hold.id}` : `${hold.cause}:${hold.id}` };
-    }
-    if (submission.holder === "manual") return { ok: false, held: "taken-by-hand" };
-
-    // Santi's approvals recorded with this submission (drizzle/0010).
-    const approved = await approvalsOf(submissionId);
-    const admitIds = expandAdmission(lines, requested, new Set(approved.keys()));
-    // S3: the reconciliation found this line paid before the ledger, or left
-    // it for a human. Either way no new obligation may be planned for it.
-    const reconciled = await standingReconciliations(
-      admitIds,
-      new Map(Array.from(approved, ([po, a]) => [po, a.basis]))
-    );
-    if (reconciled.size > 0) {
-      const [po, rec] = Array.from(reconciled)[0];
-      return { ok: false, held: `reconciliation-${rec.state}:${po}` };
-    }
-    const existing = await operationsOf(submissionId);
-
-    const [order] = await db.select().from(orders).where(eq(orders.id, submission.orderId));
-    if (!order) return { ok: false, held: "no-order" };
-    const rowList = admitIds.length
-      ? await db.select().from(productsOrder).where(inArray(productsOrder.id, lines.map((l) => l.productsorderId)))
-      : [];
-    const rows = new Map(
-      rowList.map((r) => [r.id, { returnId: r.return_id ?? null, transactionId: r.transaction_id ?? null }])
-    );
-
-    const returns = new Map<string, ReturnFacts>();
-    for (const returnId of Array.from(new Set(admitIds.map((id) => rows.get(id)?.returnId).filter(Boolean))) as string[]) {
-      const facts = await readReturnFacts(returnId);
-      if (!facts.ok) return { ok: false, held: `shopify-unreadable:${returnId}` };
-      if (facts.value) returns.set(returnId, facts.value);
-    }
-
-    // The payment a refund outside a returnProcess goes against: the root's
-    // largest settled payment for a replacement order (as refundSourceFor
-    // resolves it), the rows' stored parent for an ordinary one. An approved
-    // legacy payment is always outside a returnProcess (lib/settlement/plan.ts).
-    let paying: PayingOrder | null = null;
-    const isReplacement = !!order.exchangeOf;
-    const needsPaying =
-      submission.tender === "refund" &&
-      (isReplacement || submission.residualCents > 0 || admitIds.some((id) => approved.has(id)));
-    if (needsPaying) {
-      let payingOrderId = order.id;
-      let parent: string | null = null;
-      if (isReplacement) {
-        try {
-          payingOrderId = await rootOrderIdOf(order.id);
-        } catch {
-          return { ok: false, held: "root-unresolvable" };
-        }
-      } else {
-        const parents = new Set(
-          lines.map((l) => rows.get(l.productsorderId)?.transactionId).filter(Boolean) as string[]
-        );
-        if (parents.size !== 1) return { ok: false, held: `refund-parents:${parents.size}` };
-        parent = Array.from(parents)[0];
-      }
-      const read = await readPayingOrder(payingOrderId, parent);
-      if (!read.ok) return { ok: false, held: `shopify-unreadable:order-${payingOrderId}` };
-      paying = read.value;
-    }
-
-    const plan = planAdmission({
-      submission,
-      lines,
-      admit: admitIds,
-      existing: existing.map((o) => ({ id: o.id, kind: o.kind, scopeKey: o.scopeKey, members: o.members })),
-      rows,
-      returns,
-      isReplacement,
-      paying,
-      approved,
-      order: order as any,
-      newId: randomUUID,
-      newGiftCardCode,
-    });
-    if (!plan.ok) return { ok: false, held: plan.held };
-
-    // FX §#4 (d): the replacement order is about to be planned — Amphora must
-    // cover exactly the lines it freezes, net of earlier-accepted promises.
-    const exchange = plan.ops.find((o) => o.kind === "exchange_order");
-    if (exchange && exchange.request.kind === "exchange_order") {
-      const coverage = await exchangeCoverage(submission.id, exchange.request.check.lines);
-      if (coverage.kind === "unreadable") return { ok: false, held: `stock-unreadable:${coverage.reason}` };
-      if (coverage.kind === "short") {
-        const recorded = await insertHold(cap, {
-          submissionId,
-          seenSeq: submission.admissionSeq,
-          short: coverage.short,
-        });
-        if (recorded.held) return { ok: false, held: `stock-short:${recorded.holdId}` };
-        continue; // the fence moved: read again
-      }
+    const prepared = await prepareAdmission({ kind: "persisted", submissionId }, requested);
+    if (prepared.kind === "held") return { ok: false, held: prepared.reason };
+    if (prepared.kind === "stock-short") {
+      // FX §#4 (d): short → a hold and its alert on the admission fence.
+      const recorded = await insertHold(cap, {
+        submissionId,
+        seenSeq: prepared.seenSeq,
+        short: prepared.short,
+      });
+      if (recorded.held) return { ok: false, held: `stock-short:${recorded.holdId}` };
+      continue; // the fence moved: read again
     }
 
     const written = await insertAdmission(cap, {
       submissionId,
-      seenSeq: submission.admissionSeq,
-      ops: plan.ops,
-      reverseFulfillment: plan.reverseFulfillment,
+      seenSeq: prepared.seenSeq,
+      ops: prepared.ops,
+      reverseFulfillment: prepared.reverseFulfillment,
     });
-    if (written.admitted) return { ok: true, admitted: admitIds };
+    if (written.admitted) return { ok: true, admitted: prepared.expanded };
   }
   const after = await loadSubmission(submissionId);
   if (after?.submission.holder === "cancellation") return { ok: false, held: "cancelling" };

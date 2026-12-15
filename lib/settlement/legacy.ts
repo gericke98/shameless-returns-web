@@ -44,7 +44,7 @@ export type SubmissionLookup = { ok: true; submissionId: string } | { ok: false;
 
 type Order = typeof orders.$inferSelect;
 
-const appDeps: LegacyDeps = { feeTable: getFeeTable, catalogue: getProducts as () => Promise<Product[]> };
+export const appDeps: LegacyDeps = { feeTable: getFeeTable, catalogue: getProducts as () => Promise<Product[]> };
 
 /**
  * Two statements, one transaction: lock the rows, then insert only if no
@@ -82,7 +82,19 @@ export async function submissionForRow(orderId: VerifiedOrderId, productsorderId
   return recordLegacySubmissionFor(orderId, productsorderId);
 }
 
-async function recordLegacySubmissionFor(orderId: VerifiedOrderId, productsorderId: number): Promise<SubmissionLookup> {
+type Row = typeof productsOrder.$inferSelect;
+
+/** The parcel a row would be recorded in: its order, the basket, and every row of the order. */
+export type LegacyBasket = { ok: true; order: Order; basket: Row[]; all: Row[] } | { ok: false; held: string };
+
+/**
+ * The eligibility and basket checks of a legacy submission for one row, read
+ * only: nothing is inserted. Shared by `recordLegacySubmissionFor` (which then
+ * records it) and admission's prospective preview (lib/settlement/admission.ts
+ * `prepareAdmission`, plan 2026-12-14 D3), so the preview cannot drift from
+ * what would be recorded.
+ */
+export async function legacyBasketFor(orderId: string, productsorderId: number): Promise<LegacyBasket> {
   const [row] = await db
     .select()
     .from(productsOrder)
@@ -109,6 +121,13 @@ async function recordLegacySubmissionFor(orderId: VerifiedOrderId, productsorder
     if (!reconciled.has(r.id) && !(await submissionOfRow(r.id))) basket.push(r);
   }
   if (!basket.some((r) => r.id === row.id)) return { ok: false, held: "not-in-basket" };
+  return { ok: true, order, basket, all };
+}
+
+async function recordLegacySubmissionFor(orderId: VerifiedOrderId, productsorderId: number): Promise<SubmissionLookup> {
+  const found = await legacyBasketFor(orderId, productsorderId);
+  if (!found.ok) return found;
+  const { order, basket, all } = found;
 
   const built = await legacyTerms(order, basket, all, appDeps);
   if (!built.ok) return built;

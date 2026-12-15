@@ -1,0 +1,179 @@
+// V1 / R1: the exact-variant reader. Shopify is faked with a GraphQL-aware
+// fake that answers ONLY the fields the query selects (tests/support/
+// shopifyFake.ts), so a reader that forgets a field sees it missing, as in
+// production.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { fakeShopifyNodes } from "./support/shopifyFake";
+
+vi.mock("react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react")>();
+  return { ...actual, cache: (fn: unknown) => fn };
+});
+vi.mock("@/db/drizzle", async () =>
+  (await import("./support/drizzleMock")).drizzleModule({ default: {}, transact: async () => [], readQuery: async () => ({ rows: [] }) })
+);
+
+const V = (n: number | string) => `gid://shopify/ProductVariant/${n}`;
+const P = (n: number | string) => `gid://shopify/Product/${n}`;
+
+/** A ProductVariant as Shopify holds it, with more fields than any query selects. */
+function variant(n: number, product: number, opts: { status?: string; price?: string | null; weight?: { value: number; unit: string } | null } = {}) {
+  return {
+    id: V(n),
+    title: `size ${n}`,
+    sku: `SKU-${n}`,
+    price: opts.price === undefined ? "55.00" : opts.price,
+    inventoryQuantity: 3,
+    product: { id: P(product), status: opts.status ?? "ACTIVE", title: `Product ${product}`, vendor: "Shameless" },
+    inventoryItem: {
+      measurement: { weight: opts.weight === undefined ? { value: 400, unit: "GRAMS" } : opts.weight },
+    },
+  };
+}
+
+beforeEach(() => {
+  vi.stubEnv("SHOPIFY_SHOP_URL", "https://shop.invalid");
+  vi.stubEnv("SHOPIFY_ADMIN_TOKEN", "placeholder");
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+async function reader() {
+  return (await import("@/db/queries")).readVariantFacts;
+}
+
+describe("readVariantFacts", () => {
+  it("resolves DRAFT and ARCHIVED variants, with price, product, status and grams", async () => {
+    const shop = fakeShopifyNodes({
+      [V(1)]: variant(1, 10, { status: "DRAFT", weight: { value: 0.9, unit: "KILOGRAMS" } }),
+      [V(2)]: variant(2, 20, { status: "ARCHIVED", price: "72.00" }),
+    });
+    vi.stubGlobal("fetch", shop.fetch);
+    const facts = await (await reader())(["1", V(2)]);
+    expect(facts[V(1)]).toEqual({
+      kind: "found",
+      variantGid: V(1),
+      productGid: P(10),
+      status: "DRAFT",
+      priceCents: 5500,
+      grams: 900,
+      productTitle: "Product 10",
+    });
+    expect(facts[V(2)]).toMatchObject({ kind: "found", status: "ARCHIVED", priceCents: 7200, grams: 400 });
+  });
+
+  it("bare ids and GIDs collapse to one canonical id, asked once", async () => {
+    const shop = fakeShopifyNodes({ [V(7)]: variant(7, 70) });
+    vi.stubGlobal("fetch", shop.fetch);
+    const facts = await (await reader())(["7", V(7), `gid://shopify/ProductVariant/${V(7)}`]);
+    expect(Object.keys(facts)).toEqual([V(7)]);
+    expect(shop.calls).toEqual([[V(7)]]);
+  });
+
+  it("an id that is not a variant id is `invalid`, never sent and never dropped", async () => {
+    const shop = fakeShopifyNodes({ [V(1)]: variant(1, 10) });
+    vi.stubGlobal("fetch", shop.fetch);
+    const facts = await (await reader())(["1", "gid://shopify/Product/5", "abc"]);
+    expect(facts["gid://shopify/Product/5"]).toEqual({ kind: "invalid", id: "gid://shopify/Product/5" });
+    expect(facts["abc"]).toEqual({ kind: "invalid", id: "abc" });
+    expect(shop.calls).toEqual([[V(1)]]);
+  });
+
+  it("a null node is `absent`", async () => {
+    vi.stubGlobal("fetch", fakeShopifyNodes({}).fetch);
+    expect((await (await reader())(["404"]))[V(404)]).toEqual({ kind: "absent", variantGid: V(404) });
+  });
+
+  it("matches by the returned GID, not by position (reordered nodes)", async () => {
+    vi.stubGlobal("fetch", async (_u: unknown, init?: { body?: string }) => {
+      const { variables } = JSON.parse(String(init?.body));
+      const nodes = [...variables.ids].reverse().map((id: string) =>
+        id === V(1) ? { id: V(1), price: "10.00", product: { id: P(1), status: "ACTIVE", title: "a" }, inventoryItem: null }
+                    : { id: V(2), price: "20.00", product: { id: P(2), status: "ACTIVE", title: "b" }, inventoryItem: null }
+      );
+      return new Response(JSON.stringify({ data: { nodes } }));
+    });
+    const facts = await (await reader())(["1", "2"]);
+    expect(facts[V(1)]).toMatchObject({ priceCents: 1000, productGid: P(1), grams: null });
+    expect(facts[V(2)]).toMatchObject({ priceCents: 2000, productGid: P(2) });
+  });
+
+  it("price and weight are each nullable on their own", async () => {
+    vi.stubGlobal(
+      "fetch",
+      fakeShopifyNodes({
+        [V(1)]: variant(1, 10, { price: null }),
+        [V(2)]: variant(2, 20, { weight: null }),
+        [V(3)]: variant(3, 30, { weight: { value: 1, unit: "STONES" } }),
+      }).fetch
+    );
+    const facts = await (await reader())(["1", "2", "3"]);
+    expect(facts[V(1)]).toMatchObject({ priceCents: null, grams: 400 });
+    expect(facts[V(2)]).toMatchObject({ priceCents: 5500, grams: null });
+    expect(facts[V(3)]).toMatchObject({ grams: null });
+  });
+
+  it("converts every unit Shopify can report", async () => {
+    vi.stubGlobal(
+      "fetch",
+      fakeShopifyNodes({
+        [V(1)]: variant(1, 1, { weight: { value: 900, unit: "GRAMS" } }),
+        [V(2)]: variant(2, 1, { weight: { value: 1, unit: "POUNDS" } }),
+        [V(3)]: variant(3, 1, { weight: { value: 1, unit: "OUNCES" } }),
+      }).fetch
+    );
+    const facts: any = await (await reader())(["1", "2", "3"]);
+    expect(facts[V(1)].grams).toBe(900);
+    expect(facts[V(2)].grams).toBeCloseTo(453.59237);
+    expect(facts[V(3)].grams).toBeCloseTo(28.349523125);
+  });
+
+  it("batches within the cost limit and resolves ids beyond any catalogue page", async () => {
+    const byGid: Record<string, unknown> = {};
+    const ids: string[] = [];
+    for (let n = 1; n <= 260; n++) {
+      byGid[V(n)] = variant(n, 1000 + n);
+      ids.push(String(n));
+    }
+    const shop = fakeShopifyNodes(byGid);
+    vi.stubGlobal("fetch", shop.fetch);
+    const facts = await (await reader())(ids);
+    expect(shop.calls.map((c) => c.length)).toEqual([100, 100, 60]);
+    expect(facts[V(260)]).toMatchObject({ kind: "found", productGid: P(1260) });
+  });
+
+  it("a failure in a second batch throws; no partial map", async () => {
+    const byGid: Record<string, unknown> = {};
+    const ids = Array.from({ length: 150 }, (_, i) => {
+      byGid[V(i + 1)] = variant(i + 1, 1);
+      return String(i + 1);
+    });
+    const shop = fakeShopifyNodes(byGid);
+    let call = 0;
+    vi.stubGlobal("fetch", async (u: unknown, init?: { body?: string }) =>
+      ++call === 2 ? new Response("boom", { status: 502 }) : shop.fetch(u, init)
+    );
+    const { VariantFactsUnreadable } = await import("@/lib/variantFacts");
+    await expect((await reader())(ids)).rejects.toBeInstanceOf(VariantFactsUnreadable);
+  });
+
+  it("a GraphQL error throws", async () => {
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ errors: [{ message: "Access denied" }] })));
+    await expect((await reader())(["1"])).rejects.toThrow(/unreadable/);
+  });
+
+  it.each([
+    ["a node never requested", (ids: string[]) => [...ids.map(() => null), null].slice(0, ids.length - 1).concat([variant(99, 1)])],
+    ["a duplicate GID", (ids: string[]) => ids.map(() => variant(1, 1))],
+    ["a malformed node", (ids: string[]) => ids.map(() => ({ id: V(1), price: "1.00" }))],
+    ["an incomplete list", (ids: string[]) => ids.slice(1).map(() => null)],
+  ])("%s makes the whole read unreadable", async (_name, nodesFor) => {
+    vi.stubGlobal("fetch", async (_u: unknown, init?: { body?: string }) => {
+      const { variables } = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ data: { nodes: nodesFor(variables.ids) } }));
+    });
+    await expect((await reader())(["1", "2"])).rejects.toThrow(/unreadable/);
+  });
+});

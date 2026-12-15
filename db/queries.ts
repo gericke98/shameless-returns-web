@@ -12,6 +12,8 @@ import { pickRefundTransaction } from "@/lib/refundTransaction";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { shopifyEnv } from "@/lib/server/serviceEnv";
 import { describeError, describeErrorWithStack } from "@/lib/describeError";
+import { factKey, toGrams, toVariantFact, VariantFactsUnreadable, type VariantFact } from "@/lib/variantFacts";
+import { variantGid } from "@/lib/shopifyIds";
 
 // The shop to call and the headers to call it with. Refuses with
 // `ServiceNotConfigured` when this environment holds no Shopify keys.
@@ -567,7 +569,8 @@ function toProduct(node: any): Product {
   return node as Product;
 }
 
-export async function getProduct(id: string): Promise<Product> {
+/** The product as Shopify reports it now; null when Shopify has no such product (deleted). */
+export async function getProduct(id: string): Promise<Product | null> {
   const session = createSession();
   const shopifyGraphQLUrl = `${session.shopUrl}/admin/api/graphql.json`;
 
@@ -600,7 +603,9 @@ export async function getProduct(id: string): Promise<Product> {
       throw new Error("GraphQL query failed");
     }
 
-    return toProduct(data.product);
+    // A deleted product is `null`, not an error: the page shows the line
+    // without it and its valuation refuses it (original-absent).
+    return data?.product ? toProduct(data.product) : null;
   } catch (error) {
     console.error("Error fetching product:", describeErrorWithStack(error));
     throw error;
@@ -629,9 +634,6 @@ export async function getVariantsByIds(variantIds: string[]): Promise<Record<str
     return {};
   }
 
-  const session = createSession();
-  const shopifyGraphQLUrl = `${session.shopUrl}/admin/api/2025-01/graphql.json`;
-
   const query = `
     query getVariants($ids: [ID!]!) {
       nodes(ids: $ids) {
@@ -651,45 +653,153 @@ export async function getVariantsByIds(variantIds: string[]): Promise<Record<str
   `;
 
   try {
-    const response = await fetch(shopifyGraphQLUrl, {
-      method: "POST",
-      headers: session.headers,
-      body: JSON.stringify({
-        query,
-        variables: { ids: uniqueIds },
-      }),
-    });
-
-    if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`);
-    }
-
-    const { data, errors } = await response.json();
-    if (errors) {
-      console.error("GraphQL Errors:", errors);
-      throw new Error("GraphQL query failed");
-    }
-
-    const variants = data?.nodes ?? [];
     const variantInfoById: Record<string, VariantInfo> = {};
-
-    for (const node of variants) {
-      if (!node?.id || !node?.product?.title) continue;
-      variantInfoById[node.id] = {
-        productTitle: node.product.title,
-        variantTitle: node.title,
-        productId: String(node.product.id ?? ""),
-        productStatus: node.product.status ?? null,
-        inventoryQuantity: typeof node.inventoryQuantity === "number" ? node.inventoryQuantity : null,
-        availableForSale: node.availableForSale === true,
-      };
+    // ProductVariant + product: 2 points a node, so a full 250-id batch costs 500.
+    for (const { nodes } of await shopifyNodes(query, uniqueIds, 250)) {
+      for (const node of nodes) {
+        if (!node?.id || !node?.product?.title) continue;
+        variantInfoById[node.id] = {
+          productTitle: node.product.title,
+          variantTitle: node.title,
+          productId: String(node.product.id ?? ""),
+          productStatus: node.product.status ?? null,
+          inventoryQuantity: typeof node.inventoryQuantity === "number" ? node.inventoryQuantity : null,
+          availableForSale: node.availableForSale === true,
+        };
+      }
     }
-
     return variantInfoById;
   } catch (error) {
     console.error("Error fetching variants:", describeErrorWithStack(error));
     throw error;
   }
+}
+
+/**
+ * The shared `nodes(ids:)` transport: one pinned API version, batches of at
+ * most `batchSize` ids (Shopify refuses an input array over 250, and a single
+ * query may not cost more than 1000 points), and a throw — never a partial
+ * answer — on an HTTP or GraphQL failure in ANY batch. Each batch comes back
+ * with the ids it asked for, so a caller can match nodes by the GID Shopify
+ * returned rather than by position.
+ */
+async function shopifyNodes(
+  query: string,
+  ids: readonly string[],
+  batchSize: number
+): Promise<Array<{ requested: string[]; nodes: any[] }>> {
+  const session = createSession();
+  const shopifyGraphQLUrl = `${session.shopUrl}/admin/api/2025-01/graphql.json`;
+  const batches: Array<{ requested: string[]; nodes: any[] }> = [];
+  for (let i = 0; i < ids.length; i += batchSize) {
+    const requested = ids.slice(i, i + batchSize);
+    const response = await fetch(shopifyGraphQLUrl, {
+      method: "POST",
+      headers: session.headers,
+      body: JSON.stringify({ query, variables: { ids: requested } }),
+    });
+    if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+    const { data, errors } = await response.json();
+    if (errors) {
+      console.error("GraphQL Errors:", errors);
+      throw new Error("GraphQL query failed");
+    }
+    if (!Array.isArray(data?.nodes)) throw new Error("GraphQL response carries no nodes list");
+    batches.push({ requested, nodes: data.nodes });
+  }
+  return batches;
+}
+
+/**
+ * Ids per `readVariantFacts` request. Each node selects five objects
+ * (ProductVariant, product, inventoryItem, measurement, weight), one point
+ * each, so 250 ids would request 1250 points — over Shopify's 1000-point
+ * single-query limit (shopify.dev/docs/api/usage/limits). 100 requests 500.
+ */
+export const VARIANT_FACTS_BATCH = 100;
+
+const VARIANT_FACTS_QUERY = `
+    query variantFacts($ids: [ID!]!) {
+      nodes(ids: $ids) {
+        ... on ProductVariant {
+          id
+          price
+          product {
+            id
+            status
+            title
+          }
+          # ProductVariant.weight is deprecated; the weight lives on the
+          # inventory item (needs read_inventory as well as read_products).
+          inventoryItem {
+            measurement {
+              weight {
+                value
+                unit
+              }
+            }
+          }
+        }
+      }
+    }
+  `;
+
+/**
+ * What Shopify says now about each exact variant in `ids` (bare or GID): the
+ * facts a valuation reads (lib/variantFacts.ts). Every id is accounted for:
+ *   - not a variant id → `invalid` (never sent, never dropped);
+ *   - a null node → `absent`;
+ *   - otherwise `found`, matched by the GID Shopify returned.
+ * Throws `VariantFactsUnreadable` on an HTTP or GraphQL failure in any batch,
+ * a node for an id never asked for, the same GID twice, a malformed node, or
+ * an answer that does not account for every requested id: a partial map is
+ * never returned, so nothing downstream can mistake a failed read for a fact.
+ */
+export async function readVariantFacts(ids: readonly (string | number | null | undefined)[]): Promise<Record<string, VariantFact>> {
+  const out: Record<string, VariantFact> = {};
+  const wanted = new Set<string>();
+  for (const id of ids) {
+    const key = factKey(id);
+    if (key === null) continue;
+    const gid = variantGid(key);
+    if (gid) wanted.add(gid);
+    else out[key] = { kind: "invalid", id: key };
+  }
+  if (wanted.size === 0) return out;
+
+  let batches: Array<{ requested: string[]; nodes: any[] }>;
+  try {
+    batches = await shopifyNodes(VARIANT_FACTS_QUERY, Array.from(wanted), VARIANT_FACTS_BATCH);
+  } catch (error) {
+    throw new VariantFactsUnreadable(describeError(error));
+  }
+  for (const { requested, nodes } of batches) {
+    // One entry per id asked, null for a variant that does not exist.
+    // Anything else is not an answer to this question.
+    if (nodes.length !== requested.length) {
+      throw new VariantFactsUnreadable(`asked for ${requested.length} ids, got ${nodes.length} nodes`);
+    }
+    const asked = new Set(requested);
+    const seen = new Set<string>();
+    for (const node of nodes) {
+      if (node === null) continue;
+      const fact = toVariantFact({
+        id: node?.id,
+        price: node?.price,
+        productId: node?.product?.id,
+        status: node?.product?.status,
+        productTitle: node?.product?.title,
+        grams: toGrams(node?.inventoryItem?.measurement?.weight),
+      });
+      if (!fact) throw new VariantFactsUnreadable(`malformed node ${JSON.stringify(node)}`);
+      if (!asked.has(fact.variantGid)) throw new VariantFactsUnreadable(`node ${fact.variantGid} was never requested`);
+      if (seen.has(fact.variantGid)) throw new VariantFactsUnreadable(`node ${fact.variantGid} returned twice`);
+      seen.add(fact.variantGid);
+      out[fact.variantGid] = fact;
+    }
+    for (const gid of requested) if (!seen.has(gid)) out[gid] = { kind: "absent", variantGid: gid };
+  }
+  return out;
 }
 
 /**
@@ -705,8 +815,6 @@ export async function getVariantSkusByIds(
     .filter(Boolean);
   if (numericIds.length === 0) return {};
 
-  const session = createSession();
-  const shopifyGraphQLUrl = `${session.shopUrl}/admin/api/2025-01/graphql.json`;
   const gids = numericIds.map((id) => `gid://shopify/ProductVariant/${id}`);
   const query = `
     query getVariantSkus($ids: [ID!]!) {
@@ -721,19 +829,8 @@ export async function getVariantSkusByIds(
     // `nodes` is capped by Shopify's cost limits; 40 keeps us well inside it.
     // The auto-approve cron resolves every pending line of a whole sweep in one
     // call, so this list is a backlog, not a handful.
-    for (let i = 0; i < gids.length; i += 40) {
-      const response = await fetch(shopifyGraphQLUrl, {
-        method: "POST",
-        headers: session.headers,
-        body: JSON.stringify({ query, variables: { ids: gids.slice(i, i + 40) } }),
-      });
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-      const { data, errors } = await response.json();
-      if (errors) {
-        console.error("GraphQL Errors:", errors);
-        throw new Error("GraphQL query failed");
-      }
-      for (const node of data?.nodes ?? []) {
+    for (const { nodes } of await shopifyNodes(query, gids, 40)) {
+      for (const node of nodes) {
         if (!node?.id || !node?.sku) continue;
         const numeric = String(node.id).replace(/^gid:\/\/shopify\/ProductVariant\//, "");
         skusById[numeric] = node.sku;
@@ -743,32 +840,6 @@ export async function getVariantSkusByIds(
   } catch (error) {
     console.error("Error fetching variant SKUs:", describeErrorWithStack(error));
     throw error;
-  }
-}
-
-/**
- * Normalise a Shopify `Weight` to grams.
- *
- * The whole catalogue is currently in GRAMS, but the field carries its own
- * unit and a merchant can change it in the Shopify admin at any time. Reading
- * `value` directly would then silently divide a parcel's weight by 1000 and
- * quietly undercharge every heavy return, so the unit is honoured rather than
- * assumed. An unrecognised unit returns null — the same "unknown" the callers
- * already handle — instead of a wrong number.
- */
-function toGrams(weight: { value: number; unit: string } | null | undefined) {
-  if (!weight || typeof weight.value !== "number") return null;
-  switch (weight.unit) {
-    case "GRAMS":
-      return weight.value;
-    case "KILOGRAMS":
-      return weight.value * 1000;
-    case "POUNDS":
-      return weight.value * 453.59237;
-    case "OUNCES":
-      return weight.value * 28.349523125;
-    default:
-      return null;
   }
 }
 

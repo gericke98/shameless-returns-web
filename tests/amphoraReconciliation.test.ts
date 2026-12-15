@@ -9,7 +9,7 @@ vi.mock("@/db/drizzle", () => ({ default: {}, writeDb: () => { throw new Error("
 vi.mock("@/lib/server/opsAlertOutbox", () => ({ enqueueOpsAlerts: () => { throw new Error("no alerts"); } }));
 vi.mock("@/db/queries", () => ({}));
 
-import { runReconciliation, type ReconcileSources, type ReconcileOrder } from "@/lib/server/amphoraReconciliation";
+import { runReconciliation, simulateShortfalls, type ReconcileSources, type ReconcileOrder } from "@/lib/server/amphoraReconciliation";
 import type { ListedReturn } from "@/lib/server/amphoraListing";
 import type { PreviewReport, SubmissionPreview } from "@/lib/server/autoApprovePreview";
 
@@ -434,7 +434,7 @@ describe("reconciliation — receipt shortfalls simulated, with stage progressio
     expect(s.stageAdvances).toEqual([{ id: "row-1", from: 0, to: 1 }]);
     expect(s.alertsDue).toEqual([
       { dedupeKey: "shortfall:row-1:open0:stage2", orderId: "100", sku: "SKU100", stage: 2 },
-      { dedupeKey: "shortfall:(new RET 2001|SKU200):open0:stage1", orderId: "200", sku: "SKU200", stage: 1 },
+      { dedupeKey: 'shortfall:(new ["RET 2001","SKU200"]):open0:stage1', orderId: "200", sku: "SKU200", stage: 1 },
     ]);
   });
 
@@ -748,5 +748,47 @@ describe("reconciliation — a gap only in a contingent forecast outcome still m
       "abc"
     );
     expect(report.incompleteBecause).toEqual(["admission evidence missing: shopify-return gid://shopify/Return/100 (order 100)"]);
+  });
+});
+
+describe("reconciliation — the shortfall simulation keeps the table's own identity (Codex P2)", () => {
+  const row = (over: Record<string, unknown>) => ({
+    id: "row-1", amphoraReturnId: "RET 1001", orderId: "100", sku: "SKU100", shopifyReturnIds: [],
+    declaredQty: 1, receivedQty: 0, firstSeenAt: new Date("2026-12-01"), lastSeenAt: new Date("2026-12-01"),
+    resolvedAt: null, alertStage: 0, firstAlertAcceptedAt: null, reopenCount: 0, ...over,
+  }) as any;
+  const match = (orderId: string, r: ListedReturn) => ({ amphoraReturnId: r.id, orderId, ret: r, viaExternalId: true });
+  const short = (orderId: string, id: string, sku: string) =>
+    ret(orderId, { id, items: [{ sku, product_id: null, quantity: "1", quantity_received: "0" }] });
+
+  it("(return 'A|B', SKU 'C') and (return 'A', SKU 'B|C') are two cases, never one", () => {
+    const sim = simulateShortfalls({
+      orders: [order("100")],
+      matchByOrderId: new Map([["100", match("100", short("100", "A|B", "C"))]]),
+      skusById: { "100": "C" },
+      shopifyReturnStatus: { "gid://shopify/Return/100": "OPEN" },
+      rows: [row({ id: "row-9", amphoraReturnId: "A", sku: "B|C", orderId: "900" })],
+      accepted: new Map(),
+      now: new Date("2026-12-14T12:00:00Z"),
+    });
+    expect(sim.wouldOpen).toEqual([{ amphoraReturnId: "A|B", orderId: "100", sku: "C", declared: 1, received: 0 }]);
+    expect(sim.stillOpen).toEqual([]);
+  });
+
+  it("a case seen short from another order moves to that order, as the upsert's order_id = excluded.order_id does", () => {
+    const sim = simulateShortfalls({
+      // Order 100 now owns the return; order 900, the case's old owner, is settled afterwards.
+      orders: [order("100"), order("900", { products: [{ id: 9000, variant_id: "900", quantity: 1, return_id: "gid://shopify/Return/900", refunded: true, confirmed: true }] })],
+      matchByOrderId: new Map([["100", match("100", short("100", "RET 1001", "SKU100"))]]),
+      skusById: { "100": "SKU100", "900": "SKU900" },
+      shopifyReturnStatus: { "gid://shopify/Return/100": "OPEN", "gid://shopify/Return/900": "OPEN" },
+      rows: [row({ orderId: "900" })],
+      accepted: new Map(),
+      now: new Date("2026-12-14T12:00:00Z"),
+    });
+    expect(sim.stillOpen).toEqual([{ id: "row-1", amphoraReturnId: "RET 1001", orderId: "100", sku: "SKU100" }]);
+    // Settling order 900 no longer owns the case, so it does not resolve it.
+    expect(sim.wouldResolve).toEqual([]);
+    expect(sim.alertsDue).toEqual([{ dedupeKey: "shortfall:row-1:open0:stage1", orderId: "100", sku: "SKU100", stage: 1 }]);
   });
 });

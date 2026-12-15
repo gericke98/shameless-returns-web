@@ -144,7 +144,6 @@ export type SyncSizing = {
 };
 
 type SimRow = {
-  key: string;
   id: string | null;
   amphoraReturnId: string;
   orderId: string;
@@ -256,7 +255,8 @@ const TOP_LEVEL_SOURCES = [
 
 const matchKeys = (matches: Array<ReturnMatch<unknown>>) =>
   new Map(matches.map((m) => [m.orderId, m.amphoraReturnId]));
-const conflictId = (c: ConflictKey) => `${c.kind}|${c.amphoraId}|${c.orderId ?? ""}`;
+/** An injective encoding of the conflict tuple (a joined string could collapse two). */
+const conflictId = (c: ConflictKey) => JSON.stringify([c.kind, c.amphoraId, c.orderId]);
 const conflictKey = (c: MatchConflict): ConflictKey => ({ kind: c.kind, amphoraId: c.amphoraId, orderId: c.orderId });
 
 /** Page 1 alone vs every page, from ONE traversal. */
@@ -377,7 +377,7 @@ export function sizeSync(
     });
     out.byMilestone[to] = (out.byMilestone[to] ?? 0) + 1;
     for (const kind of actions.emails) {
-      const k = `${match.amphoraReturnId}|${to}|${kind}`;
+      const k = JSON.stringify([match.amphoraReturnId, to, kind]);
       if (counted.has(k)) continue;
       counted.add(k);
       out.emailsByKind[kind] += 1;
@@ -415,22 +415,27 @@ export function simulateShortfalls(input: {
     alertsDue: [],
     errors: [],
   };
-  const sim = new Map<string, SimRow>(
-    input.rows.map((r) => [
-      `${r.amphoraReturnId}|${r.sku}`,
-      {
-        key: `${r.amphoraReturnId}|${r.sku}`,
-        id: r.id,
-        amphoraReturnId: r.amphoraReturnId,
-        orderId: r.orderId,
-        sku: r.sku,
-        reopenCount: r.reopenCount,
-        alertStage: r.alertStage,
-        firstAlertAcceptedAt: r.firstAlertAcceptedAt ? new Date(r.firstAlertAcceptedAt) : null,
-        open: r.resolvedAt === null,
-      },
-    ])
-  );
+  // The table's own identity, (amphora_return_id, sku) — db/receiptShortfalls.ts
+  // recordShortfall's conflict target — as a nested map, never a joined string.
+  const sim = new Map<string, Map<string, SimRow>>();
+  const put = (row: SimRow) => {
+    const bySku = sim.get(row.amphoraReturnId) ?? new Map<string, SimRow>();
+    bySku.set(row.sku, row);
+    sim.set(row.amphoraReturnId, bySku);
+  };
+  const allRows = () => Array.from(sim.values()).flatMap((bySku) => Array.from(bySku.values()));
+  for (const r of input.rows) {
+    put({
+      id: r.id,
+      amphoraReturnId: r.amphoraReturnId,
+      orderId: r.orderId,
+      sku: r.sku,
+      reopenCount: r.reopenCount,
+      alertStage: r.alertStage,
+      firstAlertAcceptedAt: r.firstAlertAcceptedAt ? new Date(r.firstAlertAcceptedAt) : null,
+      open: r.resolvedAt === null,
+    });
+  }
   const resolve = (row: SimRow, why: string) => {
     if (!row.open) return;
     row.open = false;
@@ -453,8 +458,8 @@ export function simulateShortfalls(input: {
       const match = input.matchByOrderId.get(orderId) ?? null;
       const observation = observeReturnReceipt({ lines, amphora: match?.ret ?? null, shopifyReturnStatus: input.shopifyReturnStatus });
       out.observed[observation.kind] = (out.observed[observation.kind] ?? 0) + 1;
-      const ofOrder = Array.from(sim.values()).filter((r) => r.orderId === orderId);
-      const ofReturn = (id: string) => Array.from(sim.values()).filter((r) => r.amphoraReturnId === id);
+      const ofOrder = allRows().filter((r) => r.orderId === orderId);
+      const ofReturn = (id: string) => Array.from(sim.get(id)?.values() ?? []);
       switch (observation.kind) {
         case "settled":
         case "closed-in-shopify":
@@ -466,21 +471,23 @@ export function simulateShortfalls(input: {
         case "short": {
           const shortSkus = new Set(observation.skus.map((s) => s.sku));
           for (const s of observation.skus) {
-            const key = `${match!.amphoraReturnId}|${s.sku}`;
-            const row = sim.get(key);
+            const row = sim.get(match!.amphoraReturnId)?.get(s.sku);
             if (!row) {
-              sim.set(key, {
-                key, id: null, amphoraReturnId: match!.amphoraReturnId, orderId, sku: s.sku,
+              put({
+                id: null, amphoraReturnId: match!.amphoraReturnId, orderId, sku: s.sku,
                 reopenCount: 0, alertStage: 0, firstAlertAcceptedAt: null, open: true,
               });
               out.wouldOpen.push({ amphoraReturnId: match!.amphoraReturnId, orderId, sku: s.sku, declared: s.declared, received: s.received });
             } else if (!row.open) {
+              // The upsert sets order_id = excluded.order_id on every conflict.
+              row.orderId = orderId;
               row.open = true;
               row.reopenCount += 1;
               row.alertStage = 0;
               row.firstAlertAcceptedAt = null;
               out.wouldReopen.push({ id: row.id!, amphoraReturnId: row.amphoraReturnId, orderId, sku: s.sku, reopenCount: row.reopenCount });
             } else {
+              row.orderId = orderId;
               out.stillOpen.push({ id: row.id!, amphoraReturnId: row.amphoraReturnId, orderId, sku: s.sku });
             }
           }
@@ -497,7 +504,7 @@ export function simulateShortfalls(input: {
   }
 
   // advanceShortfallStages, then dueStage, on the simulated rows.
-  for (const row of Array.from(sim.values())) {
+  for (const row of allRows()) {
     if (!row.open || !row.id) continue;
     const first = input.accepted.get(stageKey(row.id, row.reopenCount, 1));
     if (row.alertStage === 0 && row.firstAlertAcceptedAt === null && first) {
@@ -510,12 +517,12 @@ export function simulateShortfalls(input: {
       row.alertStage = 2;
     }
   }
-  for (const row of Array.from(sim.values())) {
+  for (const row of allRows()) {
     if (!row.open) continue;
     const stage = dueStage({ alertStage: row.alertStage, firstAlertAcceptedAt: row.firstAlertAcceptedAt }, input.now);
     if (stage) {
       out.alertsDue.push({
-        dedupeKey: row.id ? stageKey(row.id, row.reopenCount, stage) : `shortfall:(new ${row.key}):open0:stage${stage}`,
+        dedupeKey: row.id ? stageKey(row.id, row.reopenCount, stage) : `shortfall:(new ${JSON.stringify([row.amphoraReturnId, row.sku])}):open0:stage${stage}`,
         orderId: row.orderId,
         sku: row.sku,
         stage,

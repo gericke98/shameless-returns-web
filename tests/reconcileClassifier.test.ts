@@ -322,6 +322,14 @@ describe("R2: the approval a line admits — never an amount", () => {
     expect(lineValues(line(), exchangePaid(3000))).toEqual({ returnedCents: 5000, replacementCents: 3000 });
     expect(approvalBasisOf(line(), exchangePaid(3000))).toEqual({ ok: true, basis: "swap", capCents: 2000 });
   });
+  it("the invalid-input guard refuses only an invalid line; valid amounts keep exactly their values", () => {
+    const unpaid = { productsorderId: 1, lane: "refund" as const, cls: "unpaid" as const, reason: "none", returnStatus: "CLOSED" };
+    for (const bad of [{ price: "abc" }, { price: "" }, { quantity: 0 }, { quantity: 1.5 }]) {
+      expect(approvalBasisOf(line(bad as Partial<LineFacts>), unpaid)).toEqual({ ok: false, reason: "line price or quantity is invalid" });
+    }
+    expect(approvalBasisOf(line({ price: "15.505", quantity: 2 }), unpaid)).toEqual({ ok: true, basis: "unpaid", capCents: 3101 });
+    expect(approvalBasisOf(line(), exchangePaid(3000))).toEqual({ ok: true, basis: "swap", capCents: 2000 });
+  });
   it("an equal or dearer replacement owes nothing", () => {
     expect(approvalBasisOf(line(), exchangePaid(5000)).ok).toBe(false);
     expect(approvalBasisOf(line(), exchangePaid(6200)).ok).toBe(false);

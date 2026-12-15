@@ -92,17 +92,19 @@ export async function submissionForRow(orderId: VerifiedOrderId, productsorderId
 
 type Row = typeof productsOrder.$inferSelect;
 
-/** The parcel a row would be recorded in: its order, the basket, and every row of the order. */
-export type LegacyBasket = { ok: true; order: Order; basket: Row[]; all: Row[] } | { ok: false; held: string };
+/** Admission's basket for one row, or the hold admission gives it. */
+export type AdmissionBasket = { ok: true; order: Order; basket: Row[]; all: Row[] } | { ok: false; held: string };
 
 /**
- * The eligibility and basket checks of a legacy submission for one row, read
- * only: nothing is inserted. Shared by `recordLegacySubmissionFor` (which then
- * records it) and admission's prospective preview (lib/settlement/admission.ts
- * `prepareAdmission`, plan 2026-12-14 D3), so the preview cannot drift from
- * what would be recorded.
+ * Admission's population and grouping for one row of `orderId`, read-only:
+ * the row must be confirmed on a Shopify return line and not refunded, and
+ * its basket is that Shopify return's confirmed, unsettled rows that are in
+ * no accepted submission and no standing reconciliation record (S3). `all` is
+ * every row of the order. Shared by admission (`recordLegacySubmissionFor`)
+ * and the D4 census (lib/settlement/legacyCensus.ts), so both see the same
+ * baskets and the same holds.
  */
-export async function legacyBasketFor(orderId: string, productsorderId: number): Promise<LegacyBasket> {
+export async function admissionBasketOf(orderId: string, productsorderId: number): Promise<AdmissionBasket> {
   const [row] = await db
     .select()
     .from(productsOrder)
@@ -133,15 +135,13 @@ export async function legacyBasketFor(orderId: string, productsorderId: number):
 }
 
 async function recordLegacySubmissionFor(orderId: VerifiedOrderId, productsorderId: number): Promise<SubmissionLookup> {
-  const found = await legacyBasketFor(orderId, productsorderId);
+  const found = await admissionBasketOf(orderId, productsorderId);
   if (!found.ok) return found;
-  const { order, basket } = found;
-
   // The fees as they stand — the read the preview and the reconciliation make
   // (uncachedLegacyDeps), so what they forecast is what gets recorded.
-  const built = await legacyTerms(order, basket, uncachedLegacyDeps);
-  if (!built.ok) return built;
-  await insertAccepted(orderId, order, built.terms);
+  const built = await legacyTerms(found.order, found.basket, uncachedLegacyDeps);
+  if (!built.ok) return { ok: false, held: built.held };
+  await insertAccepted(orderId, found.order, built.terms);
 
   const recorded = await submissionOfRow(productsorderId);
   return recorded ? { ok: true, submissionId: recorded } : { ok: false, held: "legacy-not-recorded" };

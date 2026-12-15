@@ -15,6 +15,7 @@ import { factIdsFor, lineTotalCents, valueSelection } from "@/lib/basket";
 import { feeLegsForOrder } from "@/lib/feeLegs";
 import { resolveFee, type FeeTable } from "@/lib/fees";
 import { VariantFactsUnreadable, type VariantFacts } from "@/lib/variantFacts";
+import type { LineFailure } from "@/lib/replacementPricing";
 import type { OrderItem } from "@/types";
 import { readReturnFacts } from "./facts";
 import { returnOwnerProblem } from "./returnOwnership";
@@ -157,22 +158,33 @@ export type LegacyLine = {
 export type LegacyTerms = { agreement: Agreement; lines: LegacyLine[]; tender: "refund" | "credit" };
 
 /**
- * The legacy agreement for `basket` — rows of ONE Shopify return, one tender —
- * from the current rows, the fee table and each row's exact variant facts:
- * the arithmetic the portal shows, once per basket.
- *
- * A row that cannot be valued from its own facts is refused before anything
- * is inserted, `held: unpriceable:<reason>` (rev 3 R7), through the same
- * admission boundary every caller shares (settleRow, auto-approve,
- * cancellation). Nothing is guessed for a legacy basket either.
+ * A legacy refusal. `failures` is every line the valuation refused (rev 3 R7,
+ * D4 census): admission holds on the first; the census lists them all.
  */
-export async function legacyTerms(
-  order: Order,
+export type LegacyHold = {
+  ok: false;
+  held: string;
+  /** The return read that came back without its evidence (admission's forecast, review F1). */
+  unreadable?: EvidenceGap;
+  failures?: ReadonlyArray<{ readonly id: number; readonly failure: LineFailure }>;
+};
+
+/** A basket admission may value: one tender, and every line's fulfillment line item from its own return. */
+export type LegacyEligible = { tender: "refund" | "credit"; fulfillmentOf: ReadonlyMap<string, string> };
+
+/**
+ * Admission's eligibility contract for `basket`, read-only (one Shopify read
+ * of the return): rows of ONE Shopify return, every line complete, ONE
+ * tender, the return belongs to the rows' own order, and it names every
+ * line's fulfillment line item. Shared by admission (`legacyTerms`), the
+ * explicit terms below and the D4 census (lib/settlement/legacyCensus.ts),
+ * so a basket is eligible, or held for the same reason, everywhere.
+ */
+export async function legacyEligibility(
   basket: Row[],
-  deps: LegacyDeps,
-  /** Told of the evidence read this makes (a preview's source timings); nothing else changes. */
+  /** Told of the return read this makes (a preview's source timings); nothing else changes. */
   observe?: (read: EvidenceRead) => void
-): Promise<{ ok: true; terms: LegacyTerms } | { ok: false; held: string; unreadable?: EvidenceGap }> {
+): Promise<{ ok: true; value: LegacyEligible } | LegacyHold> {
   if (basket.length === 0) return { ok: false, held: "empty-basket" };
   const returns = new Set(basket.map((r) => r.return_id));
   if (returns.size !== 1 || !basket[0].return_id) return { ok: false, held: "legacy-not-one-return" };
@@ -193,8 +205,30 @@ export async function legacyTerms(
   }
   const foreign = ownerProblem(basket, ret.value.orderGid);
   if (foreign) return { ok: false, held: foreign };
-  const fulfillmentOf = ret.value.fulfillmentByReturnLine;
+  for (const r of basket) {
+    if (!ret.value.fulfillmentByReturnLine.get(String(r.return_line_item_id))) {
+      return { ok: false, held: `return-line-missing:${r.id}` };
+    }
+  }
+  return { ok: true, value: { tender, fulfillmentOf: ret.value.fulfillmentByReturnLine } };
+}
 
+/**
+ * The legacy agreement for an ELIGIBLE basket (`legacyEligibility`), from the
+ * current rows, the fee table and each row's exact variant facts: the
+ * arithmetic the portal shows, once per basket. `grams` is the parcel the
+ * fee was resolved for.
+ *
+ * A row that cannot be valued from its own facts is refused before anything
+ * is inserted, `held: unpriceable:<reason>` (rev 3 R7), with every failing
+ * line in `failures`. Nothing is guessed for a legacy basket either.
+ */
+export async function legacyValuedTerms(
+  order: Order,
+  basket: Row[],
+  eligible: LegacyEligible,
+  deps: LegacyDeps
+): Promise<{ ok: true; terms: LegacyTerms; grams: number } | LegacyHold> {
   let facts: VariantFacts;
   try {
     facts = await deps.variantFacts(factIdsFor(basket as unknown as OrderItem[]));
@@ -203,7 +237,9 @@ export async function legacyTerms(
     throw error;
   }
   const valued = valueSelection(basket as unknown as OrderItem[], facts);
-  if (valued.kind === "incomplete") return { ok: false, held: `unpriceable:${valued.failures[0].failure.reason}` };
+  if (valued.kind === "incomplete") {
+    return { ok: false, held: `unpriceable:${valued.failures[0].failure.reason}`, failures: valued.failures };
+  }
   const legs = feeLegsForOrder(await deps.feeTable(), order);
   const fee = resolveFee(legs, valued);
   const agreement = buildAgreement({
@@ -212,19 +248,16 @@ export async function legacyTerms(
     outboundLegCents: fee.outboundLegCents,
     feeCents: fee.feeCents,
     selfBooked: order.returnMethod === "SELF",
-    tender,
+    tender: eligible.tender,
   });
 
   const byId = new Map(basket.map((r) => [r.id, r]));
-  const lines: LegacyLine[] = [];
-  for (const line of agreement.lines) {
+  const lines: LegacyLine[] = agreement.lines.map((line) => {
     const r = byId.get(line.id)!;
-    const fli = fulfillmentOf.get(String(r.return_line_item_id));
-    if (!fli) return { ok: false, held: `return-line-missing:${r.id}` };
-    lines.push({
+    return {
       productsorder_id: r.id,
       shopify_line_item_id: r.lineItemId,
-      fulfillment_line_item_id: fli,
+      fulfillment_line_item_id: eligible.fulfillmentOf.get(String(r.return_line_item_id))!,
       return_line_item_id: r.return_line_item_id,
       quantity: line.quantity,
       action: line.action,
@@ -235,9 +268,27 @@ export async function legacyTerms(
       replacement_cents: line.replacementCents,
       pay_cents: line.payCents,
       stripe_funded_cents: line.stripeFundedCents,
-    });
-  }
-  return { ok: true, terms: { agreement, lines, tender } };
+    };
+  });
+  return { ok: true, terms: { agreement, lines, tender: eligible.tender }, grams: valued.grams };
+}
+
+/**
+ * The legacy agreement for `basket`: admission's eligibility, then its
+ * valuation (`legacyEligibility`, `legacyValuedTerms`). The refusal is
+ * through the same admission boundary every caller shares (settleRow,
+ * auto-approve, cancellation).
+ */
+export async function legacyTerms(
+  order: Order,
+  basket: Row[],
+  deps: LegacyDeps,
+  /** Told of the evidence read this makes (a preview's source timings); nothing else changes. */
+  observe?: (read: EvidenceRead) => void
+): Promise<{ ok: true; terms: LegacyTerms; grams: number } | LegacyHold> {
+  const eligible = await legacyEligibility(basket, observe);
+  if (!eligible.ok) return eligible;
+  return legacyValuedTerms(order, basket, eligible.value, deps);
 }
 
 /** No accepted submission covers any of these rows (by their return line item). */
@@ -311,24 +362,13 @@ async function explicitTerms(
   valueOf: (r: Row, returned: number) => { replacement: number; pay: number } | { held: string },
   owed: (net: number) => number
 ): Promise<{ ok: true; terms: LegacyTerms } | { ok: false; held: string }> {
-  if (basket.length === 0) return { ok: false, held: "empty-basket" };
-  const returns = new Set(basket.map((r) => r.return_id));
-  if (returns.size !== 1 || !basket[0].return_id) return { ok: false, held: "legacy-not-one-return" };
-  if (basket.some((r) => !r.action || !r.return_line_item_id)) return { ok: false, held: "legacy-incomplete-line" };
-  const credits = new Set(basket.map((r) => r.credit === true));
-  if (credits.size !== 1) return { ok: false, held: "legacy-mixed-tender" };
-  const tender = basket[0].credit === true ? "credit" : "refund";
-
-  const returnId = String(basket[0].return_id);
-  const ret = await readReturnFacts(returnId);
-  if (!ret.ok || !ret.value) return { ok: false, held: `shopify-unreadable:${returnId}` };
-  const foreign = ownerProblem(basket, ret.value.orderGid);
-  if (foreign) return { ok: false, held: foreign };
+  const eligible = await legacyEligibility(basket);
+  if (!eligible.ok) return eligible;
+  const { tender, fulfillmentOf } = eligible.value;
 
   const lines: LegacyLine[] = [];
   for (const r of basket) {
-    const fli = ret.value.fulfillmentByReturnLine.get(String(r.return_line_item_id));
-    if (!fli) return { ok: false, held: `return-line-missing:${r.id}` };
+    const fli = fulfillmentOf.get(String(r.return_line_item_id))!;
     const returned = lineTotalCents(r.price, r.quantity);
     if (returned === null) return { ok: false, held: `invalid-input:${r.id}` };
     const v = valueOf(r, returned);

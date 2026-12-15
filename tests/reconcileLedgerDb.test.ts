@@ -841,6 +841,43 @@ describe("no historical figure is rebuilt (Codex #5)", () => {
     expect([agreement.chargedFeeCents, agreement.netCents, agreement.owedCents, agreement.stripeChargeCents]).toEqual([0, 3101, 0, 0]);
   });
 
+  it("explicit terms keep valid stated amounts exactly; the invalid-input guard refuses only an invalid row", async () => {
+    answers.SettlementAdmissionReturn = () => ({
+      data: {
+        return: {
+          id: RETURN,
+          status: "CLOSED",
+          exchangeLineItems: { nodes: [] },
+          returnLineItems: {
+            pageInfo: { hasNextPage: false },
+            nodes: [{ id: "gid://shopify/ReturnLineItem/50", quantity: 2, processedQuantity: 2, fulfillmentLineItem: { id: "gid://shopify/FulfillmentLineItem/50" } }],
+          },
+          reverseFulfillmentOrders: { pageInfo: { hasNextPage: false }, nodes: [] },
+          order: { id: "gid://shopify/Order/100", customer: { id: CUSTOMER }, totalPriceSet: null },
+        },
+      },
+    });
+    await seedRow(50);
+    await q(`UPDATE productsorder SET price = '15.505', quantity = 2 WHERE id = 50`);
+    const { db } = env;
+    const { productsOrder } = await import("@/db/schema");
+    const { approvedTerms, recordedTerms } = await import("@/lib/settlement/legacyTerms");
+    const rows = await db.select().from(productsOrder);
+
+    const approved = await approvedTerms(rows as any, [{ productsorderId: 50, amountCents: 1200 }]);
+    expect(approved.ok).toBe(true);
+    const a = (approved as any).terms;
+    expect(a.lines.map((l: any) => [l.returned_cents, l.replacement_cents, l.pay_cents])).toEqual([[3101, 1901, 1200]]);
+    expect([a.agreement.returnedValueCents, a.agreement.netCents, a.agreement.owedCents]).toEqual([3101, 1200, 1200]);
+    const recorded = await recordedTerms(rows as any);
+    expect((recorded as any).terms.lines.map((l: any) => l.returned_cents)).toEqual([3101]);
+
+    await q(`UPDATE productsorder SET price = 'n/a' WHERE id = 50`);
+    const invalid = await db.select().from(productsOrder);
+    expect(await approvedTerms(invalid as any, [{ productsorderId: 50, amountCents: 1200 }])).toEqual({ ok: false, held: "invalid-input:50" });
+    expect(await recordedTerms(invalid as any)).toEqual({ ok: false, held: "invalid-input:50" });
+  });
+
   it("an exchange recorded with no funding read writes no replacement line (never the terms' figure)", async () => {
     await seedRow(49, { action: "CAMBIO", newVariant: "42" });
     const c = {

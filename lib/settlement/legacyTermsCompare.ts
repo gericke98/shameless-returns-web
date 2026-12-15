@@ -1,7 +1,9 @@
 // Rev 3 R7 / rev 3.1 #5: before the deploy, every legacy basket that legacy
 // admission would still value (confirmed rows with no submission) is shown
-// with its terms under the OLD code and under V2, side by side. Read-only;
-// pure, so scripts/compare-legacy-terms.ts only does the reads.
+// with its terms under the OLD code and under V2, side by side. Read-only and
+// pure: the V2 side is admission's own result for the basket
+// (lib/settlement/legacyTerms.ts `legacyValuedTerms`), computed by the census
+// (lib/settlement/legacyCensus.ts) over the basket admission itself builds.
 //
 // The OLD model is reproduced here, labelled historical, for this comparison
 // only (as lib/exchangeOverchargeAudit.ts keeps its own): the ACTIVE offer
@@ -12,12 +14,12 @@
 //
 // NOT "use server".
 import { buildAgreement, type Agreement, type Tender } from "@/lib/agreement";
-import { lineTotalCents, valueSelection, type ValuedLine } from "@/lib/basket";
+import type { ValuedLine } from "@/lib/basket";
 import { feeLegsForOrder } from "@/lib/feeLegs";
 import { resolveFee, type FeeTable } from "@/lib/fees";
 import type { OrderAddressFields } from "@/lib/deliveryAddress";
 import { variantGid } from "@/lib/shopifyIds";
-import type { VariantFacts } from "@/lib/variantFacts";
+import type { LegacyHold, LegacyTerms } from "./legacyTerms";
 // The weight the old code assumed for a variant it could not weigh: historical, never a money input.
 import { HISTORICAL_FALLBACK_ITEM_GRAMS } from "@/lib/exchangeOverchargeAudit";
 import type { OrderItem, Product } from "@/types";
@@ -40,8 +42,8 @@ export type TermsView = {
 
 export type BasketComparison = {
   old: TermsView & { bases: Record<number, HistoricalBasis> };
-  /** V2's terms, or the typed hold admission refuses the basket with. */
-  current: { ok: true; terms: TermsView } | { ok: false; held: string };
+  /** V2's terms, or the typed hold admission refuses the basket with and EVERY failing line (D4). */
+  current: { ok: true; terms: TermsView } | { ok: false; held: string; failures: string[] };
   /** Any shown field differs, or V2 holds it. Equal terms still go to D4 (rev 3.1 #5). */
   differs: boolean;
 };
@@ -156,30 +158,34 @@ export function historicalValuation(basket: readonly OrderItem[], all: readonly 
   };
 }
 
+/** One refused line as the census lists it: `<productsorder id>:<role>:<reason>[:<variant>]`. */
+export function failureLabel(f: NonNullable<LegacyHold["failures"]>[number]): string {
+  const { role, reason, variantId } = f.failure;
+  return [f.id, role, reason, ...(variantId === null ? [] : [variantId])].join(":");
+}
+
 /**
- * One legacy basket — rows of ONE Shopify return, one tender — under the old
- * code and under V2. `all` is every row of the order (the old median's
- * population); `facts` are the basket's exact variants (readVariantFacts).
+ * One ELIGIBLE legacy basket — the rows admission itself groups, one Shopify
+ * return, one tender — under the old code and under V2. `all` is every row
+ * of the order (the old median's population); `current` is admission's own
+ * result for the same basket (`legacyValuedTerms`).
  */
 export function compareLegacyBasket(input: {
   order: Order;
   basket: readonly OrderItem[];
   all: readonly OrderItem[];
   catalogue: readonly Product[];
-  facts: VariantFacts;
   feeTable: FeeTable;
   tender: Tender;
+  current: { ok: true; terms: LegacyTerms; grams: number } | LegacyHold;
 }): BasketComparison {
   const { order, basket, feeTable, tender } = input;
   const old = historicalValuation(basket, input.all, input.catalogue);
   const oldView = { ...viewOf(termsOf(order, feeTable, tender, old), old.grams), bases: old.bases };
 
-  let current: BasketComparison["current"];
-  const invalid = basket.find((r) => lineTotalCents(r.price, r.quantity) === null);
-  const valued = valueSelection(basket, input.facts);
-  if (invalid) current = { ok: false, held: `invalid-input:${invalid.id}` };
-  else if (valued.kind === "incomplete") current = { ok: false, held: `unpriceable:${valued.failures[0].failure.reason}` };
-  else current = { ok: true, terms: viewOf(termsOf(order, feeTable, tender, valued), valued.grams) };
+  const current: BasketComparison["current"] = input.current.ok
+    ? { ok: true, terms: viewOf(input.current.terms.agreement, input.current.grams) }
+    : { ok: false, held: input.current.held, failures: (input.current.failures ?? []).map(failureLabel) };
 
   const strip = ({ bases: _b, ...rest }: typeof oldView) => rest;
   const differs = !current.ok || JSON.stringify(strip(oldView)) !== JSON.stringify(current.terms);

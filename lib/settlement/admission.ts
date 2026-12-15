@@ -34,7 +34,7 @@ import {
 } from "./ledger";
 import { acceptCoverage, exchangeCoverage } from "./stockGate";
 import { planAdmission, type PayingOrder, type ReturnFacts } from "./plan";
-import { appDeps, legacyBasketFor } from "./legacy";
+import { appDeps, admissionBasketOf } from "./legacy";
 import { legacyTerms, observed, returnEvidence, type EvidenceGap, type EvidenceRead, type LegacyDeps } from "./legacyTerms";
 import type { Operation } from "./types";
 import { stockFailureReason, type Assessment, type DemandLine } from "@/lib/stockCoverage";
@@ -80,7 +80,7 @@ export function expandAdmission(
  *     `admit` writes from;
  *   · `prospective-legacy` — rows confirmed before submissions existed, as
  *     the legacy submission `submissionForRow` WOULD record for them. Built in
- *     memory with the same checks (lib/settlement/legacy.ts `legacyBasketFor`,
+ *     memory with the same checks (lib/settlement/legacy.ts `admissionBasketOf`,
  *     `legacyTerms`); nothing is inserted. Read-only previews only.
  */
 export type AgreementSource =
@@ -281,7 +281,7 @@ async function prepareProspective(
   if (first === undefined) {
     return { kind: "held", reason: "nothing-requested", submissionId: null, requested: [], expanded: null, basket: [], gaps: [], reads: [], acceptedDemand: [], stockSimulated: false, holdId: null };
   }
-  const found = await legacyBasketFor(source.orderId, first);
+  const found = await admissionBasketOf(source.orderId, first);
   // No basket yet: the refusal is about the row the basket was looked up from, and only it.
   if (!found.ok) {
     return { kind: "held", reason: found.held, submissionId: null, requested: [first], expanded: null, basket: [], gaps: [], reads: [], acceptedDemand: [], stockSimulated: false, holdId: null };

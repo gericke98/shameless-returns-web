@@ -202,6 +202,7 @@ describe("prepareAdmission — persisted source", () => {
       basket: [1],
       gaps: [],
       reads: [],
+      acceptedDemand: [],
       holdId,
     });
   });
@@ -246,6 +247,7 @@ describe("prepareAdmission — persisted source", () => {
         { source: "shopify-return", asked: ["gid://shopify/Return/1"], startedAt: expect.any(String), finishedAt: expect.any(String) },
         { source: "amphora-stock", asked: [V], startedAt: expect.any(String), finishedAt: expect.any(String) },
       ],
+      acceptedDemand: [],
     });
     expect(await writes()).toEqual(before);
   });
@@ -362,7 +364,7 @@ describe("prepareAdmission — exact membership on every refusal (review F7)", (
         feeTable: async () => ({}),
         catalogue: async () => [],
       })
-    ).toEqual({ kind: "held", reason: "reconciliation-done", submissionId: null, requested: [41], expanded: null, basket: [], gaps: [], reads: [], holdId: null });
+    ).toEqual({ kind: "held", reason: "reconciliation-done", submissionId: null, requested: [41], expanded: null, basket: [], gaps: [], reads: [], acceptedDemand: [], holdId: null });
   });
 
   it("a persisted refusal after expansion keeps the expanded membership (the exchange sibling)", async () => {
@@ -674,5 +676,105 @@ describe("readOperatorHoldRoster — the authoritative roster, from settlement_h
     expect(await readOperatorHoldRoster()).toEqual([
       { holdId: String(aHold), submissionId: a.id, createdAt: expect.any(String), resolution: null, resolvedAt: null },
     ]);
+  });
+});
+
+describe("Codex P1 — a prospective exchange's stock check sees the demand the simulated run already accepted", () => {
+  const deps = { feeTable: async () => ({}), catalogue: async () => [] };
+  /** One confirmed pre-S1 exchange row (CAMBIO for V) per order, each on its own Shopify return, no submission. */
+  async function legacyExchange(orderId: string, po: number) {
+    await q(`INSERT INTO orders (id, order_number, shipping_name, shipping_address1, shipping_zip, shipping_city, shipping_province,
+         shipping_country, shipping_phone, email)
+       VALUES ($1, $2, 'Ana', 'Calle 1', '28001', 'Madrid', 'Madrid', 'Spain', '600000000', 'c@example.com')`, [orderId, `#${orderId}`]);
+    await q(
+      `INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price, quantity,
+         changed, action, new_variant_id, confirmed, return_id, return_line_item_id, transaction_id, credit)
+       VALUES ($1, $2, $3, 'p', 't', 'M', 'v', '50.00', 1, false, 'CAMBIO', $4, true, $5, $6, 'gid://shopify/OrderTransaction/7', false)`,
+      [po, orderId, String(7000 + po), V, `gid://shopify/Return/${orderId}`, `gid://shopify/ReturnLineItem/${po}`]
+    );
+  }
+  const rowOf: Record<string, { orderId: string; po: number }> = {};
+  function shopifyReturns() {
+    answers.SettlementAdmissionReturn = (variables: { id: string }) => {
+      const { orderId, po } = rowOf[variables.id];
+      return {
+        data: {
+          return: {
+            id: variables.id,
+            status: "OPEN",
+            exchangeLineItems: { nodes: [] },
+            returnLineItems: {
+              pageInfo: { hasNextPage: false },
+              nodes: [{ id: `gid://shopify/ReturnLineItem/${po}`, quantity: 1, processedQuantity: 0, fulfillmentLineItem: { id: `gid://shopify/FulfillmentLineItem/${po}` } }],
+            },
+            reverseFulfillmentOrders: {
+              pageInfo: { hasNextPage: false },
+              nodes: [{ lineItems: { pageInfo: { hasNextPage: false }, nodes: [{ id: `gid://shopify/ReverseFulfillmentOrderLineItem/${po}`, totalQuantity: 1, fulfillmentLineItem: { id: `gid://shopify/FulfillmentLineItem/${po}` } }] } }],
+            },
+            order: { id: `gid://shopify/Order/${orderId}`, customer: { id: "gid://shopify/Customer/9" }, totalPriceSet: null },
+          },
+        },
+      };
+    };
+  }
+  const received = (orderId: string) => ({
+    amphoraReturnId: `RET ${orderId}`, orderId, viaExternalId: true,
+    ret: {
+      id: `RET ${orderId}`, order_id: `SHP ${orderId}`, name: `#${orderId}`, external_id: orderId, internal_status: "RECEIVED",
+      time: null, time_approved: null, time_received: "2026-08-17T12:56:05", time_processed: null, time_carrier_delivered: null,
+      carrier: null, carrier_number: null, carrier_url: null, items: [{ sku: "SKU-V", product_id: null, quantity: "1", quantity_received: "1" }],
+    } as any,
+  });
+  async function preview(cap: number) {
+    const { previewAutoApprove } = await import("@/lib/server/autoApprovePreview");
+    const orders = [
+      { id: "300", orderNumber: "#300", products: [{ id: 31, variant_id: "v", quantity: 1, return_id: "gid://shopify/Return/300", refunded: false, confirmed: true }] },
+      { id: "400", orderNumber: "#400", products: [{ id: 41, variant_id: "v", quantity: 1, return_id: "gid://shopify/Return/400", refunded: false, confirmed: true }] },
+    ];
+    return previewAutoApprove({
+      orders,
+      amphoraByOrderId: new Map([["300", received("300")], ["400", received("400")]]),
+      shopifyReturnStatus: { "gid://shopify/Return/300": "OPEN", "gid://shopify/Return/400": "OPEN" },
+      skusById: { v: "SKU-V" },
+      now: new Date("2026-12-14T12:00:00Z"),
+      graceDays: 0,
+      cap,
+      deps,
+    });
+  }
+  beforeEach(async () => {
+    await legacyExchange("300", 31);
+    await legacyExchange("400", 41);
+    rowOf["gid://shopify/Return/300"] = { orderId: "300", po: 31 };
+    rowOf["gid://shopify/Return/400"] = { orderId: "400", po: 41 };
+    shopifyReturns();
+    stock.available[V] = 1;
+  });
+
+  it("uncapped: the second exchange for the last unit is short, because the first one's recorded submission promised it", async () => {
+    const report = await preview(25);
+    const [first, second] = report.orders.map((o) => o.submissions[0]);
+    expect(first).toMatchObject({ outcome: "plan", simulatedEarlier: [], acceptedDemand: [{ variantGid: V, quantity: 1 }] });
+    expect(second).toMatchObject({ outcome: "stock-short", stockSimulated: true, simulatedEarlier: ["prospective:300:31"] });
+    expect(second.stockShort).toEqual([expect.objectContaining({ need: 1, available: 1, earlier: 1 })]);
+    // Each alone would plan: only the simulated acceptance order makes the second short.
+    const { prepareAdmission } = await admission();
+    expect(await prepareAdmission({ kind: "prospective-legacy", orderId: "400", rowIds: [41] }, [41], deps)).toMatchObject({ kind: "plan" });
+  });
+
+  it("capped: the forecast simulates its own acceptance order — with cap 1 only the first is admitted, and it alone holds the unit", async () => {
+    const report = await preview(1);
+    expect(report.forecast.admissions.map((a) => [a.orderId, a.submission.outcome, a.submission.simulatedEarlier])).toEqual([
+      ["300", "plan", []],
+    ]);
+    // The uncapped walk's demand does not leak into the capped one, nor the reverse.
+    expect(report.orders[1].submissions[0]).toMatchObject({ outcome: "stock-short", simulatedEarlier: ["prospective:300:31"] });
+  });
+
+  it("capped: a contingent step sees only the demand recorded before its order", async () => {
+    // Order 300's exchange is rejected-able (freeable), so order 400's row is contingent on it — and still short, since 300 stays recorded.
+    const report = await preview(1);
+    expect(report.forecast.contingent.map((c) => [c.orderId, c.row, c.requiresFreedLines])).toEqual([["400", 41, 1]]);
+    expect(report.forecast.contingent[0].submissions[0]).toMatchObject({ outcome: "stock-short", simulatedEarlier: ["prospective:300:31"] });
   });
 });

@@ -22,6 +22,7 @@ import type { OpKind, Operation } from "@/lib/settlement/types";
 import { readinessOf, type Readiness } from "@/lib/settlement/readiness";
 import { admitUnderCap, capReached } from "@/lib/autoApproveCap";
 import { describeError } from "@/lib/describeError";
+import type { DemandLine } from "@/lib/stockCoverage";
 import { safeErrorOf, type SafeError } from "./safeError";
 
 export type PreviewOrder = {
@@ -110,6 +111,15 @@ export type SubmissionPreview = {
   gaps: EvidenceGap[];
   /** Every evidence read admission made for this outcome (Shopify, the payment root, Amphora stock), each with its own measured window (Codex P2). */
   reads: EvidenceRead[];
+  /**
+   * Prospective only (Codex P1): the would-be legacy submissions the simulated
+   * run recorded before this one, in its acceptance order, whose replacement
+   * demand this stock check counted as already promised. Each is
+   * `prospective:<order id>:<its requested rows>`.
+   */
+  simulatedEarlier: string[];
+  /** The replacement demand this submission adds once recorded (admission's `acceptedDemand`). */
+  acceptedDemand: DemandLine[];
 };
 
 export type OrderPreview = {
@@ -267,7 +277,12 @@ function sanitizeExisting(ops: Array<Operation & { submissionState: string }>, n
   }));
 }
 
-function submissionPreview(source: SubmissionPreview["source"], orderId: string, p: PreparedAdmission): SubmissionPreview {
+function submissionPreview(
+  source: SubmissionPreview["source"],
+  orderId: string,
+  p: PreparedAdmission,
+  simulatedEarlier: string[]
+): SubmissionPreview {
   const owner = p.submissionId ?? `prospective:${orderId}`;
   const base = {
     source,
@@ -276,6 +291,8 @@ function submissionPreview(source: SubmissionPreview["source"], orderId: string,
     basket: p.basket,
     reads: p.reads,
     gaps: p.gaps,
+    simulatedEarlier,
+    acceptedDemand: p.acceptedDemand,
   };
   if (p.kind === "held") {
     return { ...base, expanded: p.expanded, outcome: "held", heldReason: p.reason, stockShort: null, stockSimulated: false, newOps: [] };
@@ -306,8 +323,22 @@ type Ask = (
   source: SubmissionPreview["source"],
   orderId: string,
   key: string,
+  simulatedEarlier: string[],
   run: () => Promise<PreparedAdmission>
 ) => Promise<SubmissionPreview>;
+
+/**
+ * One simulated run's would-be legacy submissions (Codex P1). The armed run
+ * records each prospective basket (`submissionForRow`) before it settles the
+ * next, so its replacement demand is open — counted by every later stock check
+ * — from then on, whatever admission decides for it. The ledger does not hold
+ * a preview's, so each simulated run carries them explicitly, in acceptance
+ * order: the uncapped walk and the capped forecast each their own.
+ */
+type Scenario = { demand: DemandLine[]; recorded: string[] };
+
+const newScenario = (): Scenario => ({ demand: [], recorded: [] });
+const snapshotOf = (s: Scenario): Scenario => ({ demand: [...s.demand], recorded: [...s.recorded] });
 
 /**
  * What admission would do for `rows` of one order: grouped by the accepted
@@ -320,7 +351,8 @@ async function admissionsFor(
   rows: number[],
   submissionOf: ReadonlyMap<number, string>,
   ask: Ask,
-  deps: LegacyDeps | undefined
+  deps: LegacyDeps | undefined,
+  scenario: Scenario
 ): Promise<SubmissionPreview[]> {
   const out: SubmissionPreview[] = [];
   const bySubmission = new Map<string, number[]>();
@@ -332,17 +364,28 @@ async function admissionsFor(
   }
   for (const [submissionId, ids] of Array.from(bySubmission)) {
     out.push(
-      await ask("persisted", orderId, `p:${submissionId}:${ids.join(",")}`, () =>
+      await ask("persisted", orderId, `p:${submissionId}:${ids.join(",")}`, [], () =>
         prepareAdmission({ kind: "persisted", submissionId }, ids, deps)
       )
     );
   }
   while (prospective.length) {
     const ids = prospective;
-    const preview = await ask("prospective-legacy", orderId, `l:${orderId}:${ids.join(",")}`, () =>
-      prepareAdmission({ kind: "prospective-legacy", orderId, rowIds: ids }, ids, deps)
+    const earlier = [...scenario.recorded];
+    const simulatedDemand = [...scenario.demand];
+    const preview = await ask(
+      "prospective-legacy",
+      orderId,
+      // The answer depends on the demand simulated before it, so that is part of the key.
+      `l:${orderId}:${ids.join(",")}|${JSON.stringify(earlier)}`,
+      earlier,
+      () => prepareAdmission({ kind: "prospective-legacy", orderId, rowIds: ids }, ids, deps, { simulatedDemand })
     );
     out.push(preview);
+    if (preview.acceptedDemand.length) {
+      scenario.demand.push(...preview.acceptedDemand);
+      scenario.recorded.push(`prospective:${orderId}:${preview.requested.join(",")}`);
+    }
     // Admission names the rows its outcome is about; the rest are another
     // agreement's, asked next. Always at least the first row, so this ends.
     const covered = new Set([ids[0], ...preview.requested]);
@@ -410,15 +453,16 @@ export async function previewAutoApprove(input: {
   // One admission read per (source, requested set): the capped forecast reuses
   // the uncapped answer when it asks for the same lines.
   const cache = new Map<string, SubmissionPreview>();
-  const ask: Ask = async (source, orderId, key, run) => {
+  const ask: Ask = async (source, orderId, key, simulatedEarlier, run) => {
     const hit = cache.get(key);
     if (hit) return hit;
-    const preview = submissionPreview(source, orderId, await run());
+    const preview = submissionPreview(source, orderId, await run(), simulatedEarlier);
     cache.set(key, preview);
     return preview;
   };
 
   const orders: OrderPreview[] = [];
+  const uncapped = newScenario();
   const verdicts = new Map<string, number[]>();
   const submissionOfByOrder = new Map<string, Map<number, string>>();
   for (const order of input.orders) {
@@ -471,7 +515,7 @@ export async function previewAutoApprove(input: {
           if (owner) submissionOf.set(id, owner);
         }
         submissionOfByOrder.set(orderId, submissionOf);
-        preview.submissions = await admissionsFor(orderId, ids, submissionOf, ask, input.deps);
+        preview.submissions = await admissionsFor(orderId, ids, submissionOf, ask, input.deps, uncapped);
       }
     } catch (error) {
       // One order's failure is reported, never alerted or retried here.
@@ -494,18 +538,22 @@ export async function previewAutoApprove(input: {
   };
   /** Counted lines earlier admissions could free by a rejected effect. */
   let freeable = 0;
+  const capped = newScenario();
   for (const order of orders) {
     if (order.error || !order.gate.settle) continue;
     const ids = verdicts.get(order.orderId) ?? [];
     const submissionOf = submissionOfByOrder.get(order.orderId) ?? new Map<number, string>();
     const countedOnEntry = forecast.lines;
     const freeableOnEntry = freeable;
+    // A contingent step replaces this order's admitted slice, so it sees only
+    // the demand recorded before the order.
+    const onEntry = snapshotOf(capped);
     const { take, cut } = capReached(input.cap, countedOnEntry) ? { take: [] as number[], cut: ids.length > 0 } : admitUnderCap(ids, input.cap, countedOnEntry);
     if (cut) forecast.capped = true;
     try {
       const admitted = new Set<number>();
       if (take.length) {
-        for (const submission of await admissionsFor(order.orderId, take, submissionOf, ask, input.deps)) {
+        for (const submission of await admissionsFor(order.orderId, take, submissionOf, ask, input.deps, capped)) {
           const counted = countedOnSuccess(submission, order.existing);
           const existingExecution = executionOf(submission, order.existing);
           forecast.admissions.push({ order: order.order, orderId: order.orderId, requested: take, submission, ...counted, existingExecution });
@@ -528,7 +576,7 @@ export async function previewAutoApprove(input: {
           requiresFreedLines,
           freeableBefore: freeableOnEntry,
           requested,
-          submissions: await admissionsFor(order.orderId, requested, submissionOf, ask, input.deps),
+          submissions: await admissionsFor(order.orderId, requested, submissionOf, ask, input.deps, snapshotOf(onEntry)),
         });
       }
     } catch (error) {

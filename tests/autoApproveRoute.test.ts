@@ -130,7 +130,7 @@ vi.mock("@/lib/settlement/admission", () => ({
     return (
       state.prepared[source.submissionId] ?? {
         kind: "plan", submissionId: source.submissionId ?? null, seenSeq: 0, requested, expanded: requested, basket: requested,
-        existing: [], stockSimulated: false, reverseFulfillment: [],
+        existing: [], stockSimulated: false, reverseFulfillment: [], gaps: [], reads: [], acceptedDemand: [],
         ops: [{ id: "op-1", kind: state.prepareKind, scope_key: `money:${source.submissionId ?? "new"}:${requested[0]}`, members: requested,
           after: null, amount_cents: 4500 * requested.length, currency: "EUR",
           request: state.prepareKind === "gift_card"
@@ -957,7 +957,7 @@ describe("auto-approve cron — contingent rows only where a prior transition ca
     // Asking #1001 for row 10011 expands to its exchange sibling 10013.
     state.prepared["sub-1001"] = {
       kind: "plan", submissionId: "sub-1001", seenSeq: 0, requested: [10011], expanded: [10011, 10013], basket: [10011, 10012, 10013],
-      existing: [], stockSimulated: false, reverseFulfillment: [], gaps: [], reads: [],
+      existing: [], stockSimulated: false, reverseFulfillment: [], gaps: [], reads: [], acceptedDemand: [],
       ops: [{ id: "op-x", kind: "exchange_order", scope_key: "exchange:sub-1001", members: [10011, 10013], after: null, amount_cents: 0, currency: "EUR",
         request: { kind: "exchange_order", variables: { options: {} }, check: {} } }],
     };
@@ -977,7 +977,7 @@ describe("auto-approve cron — contingent rows only where a prior transition ca
 
   it("nothing is contingent behind admissions that cannot be rejected (a held outcome frees nothing)", async () => {
     threeEligibleOrders();
-    state.prepared["sub-1001"] = { kind: "held", reason: "taken-by-hand", submissionId: "sub-1001", requested: [10011], expanded: null, basket: [10011], gaps: [], reads: [], holdId: null };
+    state.prepared["sub-1001"] = { kind: "held", reason: "taken-by-hand", submissionId: "sub-1001", requested: [10011], expanded: null, basket: [10011], gaps: [], reads: [], acceptedDemand: [], holdId: null };
     process.env.AUTO_APPROVE_MAX_PER_RUN = "1";
 
     const body = await (await dryCall()).json();

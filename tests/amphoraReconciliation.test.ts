@@ -62,7 +62,7 @@ const WINDOW = { startedAt: "2026-12-14T12:00:01.000Z", finishedAt: "2026-12-14T
 /** A preview outcome; typed evidence gaps go in `gaps`, admission's measured reads in `reads`. */
 const outcome = (over: Partial<SubmissionPreview>): SubmissionPreview => ({
   source: "persisted", submissionId: "s1", requested: [1000], expanded: [1000], basket: [1000], outcome: "plan",
-  heldReason: null, stockShort: null, stockSimulated: false, newOps: [], gaps: [], reads: [], ...over,
+  heldReason: null, stockShort: null, stockSimulated: false, newOps: [], gaps: [], reads: [], simulatedEarlier: [], acceptedDemand: [], ...over,
 });
 
 function sources(over: Partial<ReconcileSources> & { pages?: ListedReturn[][]; orders?: ReconcileOrder[] } = {}): ReconcileSources {

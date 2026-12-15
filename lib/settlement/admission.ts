@@ -39,7 +39,7 @@ import { planAdmission, type PayingOrder, type ReturnFacts } from "./plan";
 import { appDeps, legacyBasketFor } from "./legacy";
 import { legacyTerms, observed, type EvidenceGap, type EvidenceRead, type LegacyDeps } from "./legacyTerms";
 import type { Operation } from "./types";
-import { stockFailureReason, type Assessment } from "@/lib/stockCoverage";
+import { stockFailureReason, type Assessment, type DemandLine } from "@/lib/stockCoverage";
 import type { WriteCapability } from "@/lib/server/identity";
 
 export type AdmitOutcome =
@@ -112,6 +112,8 @@ export type PreparedAdmission =
       gaps: EvidenceGap[];
       /** Every evidence read admission made for this outcome, with its real window (Codex P2). */
       reads: EvidenceRead[];
+      /** See `plan`. */
+      acceptedDemand: DemandLine[];
       /** The hold that refuses it (blocking, or resolved by hand), by id (review F2); null for any other refusal. */
       holdId: string | null;
     }
@@ -128,6 +130,7 @@ export type PreparedAdmission =
       stockSimulated: boolean;
       gaps: EvidenceGap[];
       reads: EvidenceRead[];
+      acceptedDemand: DemandLine[];
     }
   | {
       kind: "plan";
@@ -146,6 +149,14 @@ export type PreparedAdmission =
       /** Required reads that answered without their evidence even though a plan was made. */
       gaps: EvidenceGap[];
       reads: EvidenceRead[];
+      /**
+       * Prospective only: the open replacement demand the legacy submission
+       * adds once `submissionForRow` records it — whatever admission then
+       * decides (an accepted submission's demand stays open while it is held).
+       * Empty for a persisted source (already in the ledger) and for a basket
+       * that would not be recorded.
+       */
+      acceptedDemand: DemandLine[];
     };
 
 type OrderRow = typeof orders.$inferSelect;
@@ -156,13 +167,24 @@ type OrderRow = typeof orders.$inferSelect;
  * plus `insertHold`/`insertAdmission`, so a preview and an armed run decide
  * the same thing on the same evidence.
  */
+export type PrepareOptions = {
+  /**
+   * A preview's simulation of the armed run (Codex P1): the replacement demand
+   * of prospective legacy submissions the simulated run accepted before this
+   * one, in its acceptance order. The ledger does not hold them, so a
+   * prospective stock check would otherwise reuse the units they promise.
+   */
+  simulatedDemand?: readonly DemandLine[];
+};
+
 export async function prepareAdmission(
   source: AgreementSource,
   requested: readonly number[],
-  deps: LegacyDeps = appDeps
+  deps: LegacyDeps = appDeps,
+  options: PrepareOptions = {}
 ): Promise<PreparedAdmission> {
   const asked = Array.from(new Set(requested)).sort((a, b) => a - b);
-  if (source.kind === "prospective-legacy") return prepareProspective(source, asked, deps);
+  if (source.kind === "prospective-legacy") return prepareProspective(source, asked, deps, options);
 
   const submissionId = source.submissionId;
   const held = (
@@ -179,6 +201,7 @@ export async function prepareAdmission(
     basket,
     gaps: [],
     reads: [],
+    acceptedDemand: [],
     holdId,
   });
   const loaded = await loadSubmission(submissionId);
@@ -231,6 +254,7 @@ export async function prepareAdmission(
     coverage: (check) => exchangeCoverage(submission.id, check),
     stockSimulated: false,
     reads: [],
+    acceptedDemand: [],
   });
 }
 
@@ -238,16 +262,17 @@ export async function prepareAdmission(
 async function prepareProspective(
   source: { orderId: string; rowIds: readonly number[] },
   asked: number[],
-  deps: LegacyDeps
+  deps: LegacyDeps,
+  options: PrepareOptions
 ): Promise<PreparedAdmission> {
   const first = source.rowIds[0];
   if (first === undefined) {
-    return { kind: "held", reason: "nothing-requested", submissionId: null, requested: [], expanded: null, basket: [], gaps: [], reads: [], holdId: null };
+    return { kind: "held", reason: "nothing-requested", submissionId: null, requested: [], expanded: null, basket: [], gaps: [], reads: [], acceptedDemand: [], holdId: null };
   }
   const found = await legacyBasketFor(source.orderId, first);
   // No basket yet: the refusal is about the row the basket was looked up from, and only it.
   if (!found.ok) {
-    return { kind: "held", reason: found.held, submissionId: null, requested: [first], expanded: null, basket: [], gaps: [], reads: [], holdId: null };
+    return { kind: "held", reason: found.held, submissionId: null, requested: [first], expanded: null, basket: [], gaps: [], reads: [], acceptedDemand: [], holdId: null };
   }
   const basket = found.basket.map((r) => r.id).sort((a, b) => a - b);
   // From here on the agreement's membership is known: only the asked rows of this basket.
@@ -264,6 +289,7 @@ async function prepareProspective(
       basket,
       gaps: built.unreadable ? [built.unreadable] : [],
       reads,
+      acceptedDemand: [],
       holdId: null,
     };
   }
@@ -311,9 +337,13 @@ async function prepareProspective(
     basket,
     // Acceptance-time semantics (stockGate.ts acceptCoverage): the would-be
     // submission is the newest, so every open accepted promise is earlier.
-    coverage: (check) => acceptCoverage(check),
+    coverage: (check) => acceptCoverage(check, options.simulatedDemand ?? []),
     stockSimulated: true,
     reads,
+    // What `openDemandWhere` (ledger.ts) will count for it once recorded: its CAMBIO lines.
+    acceptedDemand: built.terms.lines
+      .filter((l) => l.action === "CAMBIO")
+      .map((l) => ({ variantGid: String(l.new_variant_id), quantity: l.quantity })),
   });
 }
 
@@ -333,6 +363,7 @@ async function planFromAgreement(input: {
   stockSimulated: boolean;
   /** Evidence reads already made for this agreement (a prospective one's legacy terms). */
   reads: EvidenceRead[];
+  acceptedDemand: DemandLine[];
 }): Promise<PreparedAdmission> {
   const { submission, lines, admitIds, approved, existing, order } = input;
   const submissionId = input.submissionId;
@@ -350,6 +381,7 @@ async function planFromAgreement(input: {
     basket: input.basket,
     gaps: gap ? [...gaps, gap] : [...gaps],
     reads: [...reads],
+    acceptedDemand: input.acceptedDemand,
     holdId: null,
   });
   const rows = new Map(
@@ -451,6 +483,7 @@ async function planFromAgreement(input: {
         stockSimulated: input.stockSimulated,
         gaps,
         reads,
+        acceptedDemand: input.acceptedDemand,
       };
     }
   }
@@ -468,6 +501,7 @@ async function planFromAgreement(input: {
     stockSimulated: input.stockSimulated,
     gaps,
     reads,
+    acceptedDemand: input.acceptedDemand,
   };
 }
 

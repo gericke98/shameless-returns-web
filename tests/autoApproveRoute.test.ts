@@ -775,7 +775,7 @@ describe("auto-approve cron — manual-dry (?dry=1) writes and sends nothing (D2
         historical: false,
         ops: [{ id: "op-9", kind: "gift_card", members: [10011], amountCents: 5175, currency: "EUR", after: null,
           scopeKey: "credit:sub-1001:10011", notification: "shopify-default", state: "dispatched",
-          dispatchedAt: "2026-12-01T10:00:00.000Z", effectRef: null, runnable: false,
+          dispatchedAt: "2026-12-01T10:00:00.000Z", effectRef: null, readiness: "not-runnable",
           correlationKey: "sub-1001|gift_card|10011|5175|EUR" }],
       },
     ]);
@@ -843,11 +843,11 @@ describe("auto-approve cron — manual-dry existing operations and ownership (re
 
     expect(body.orders[0].existing).toEqual([
       expect.objectContaining({ submissionId: "rec-1", submissionState: "reconciled", historical: true,
-        ops: [expect.objectContaining({ id: "op-r", runnable: false })] }),
+        ops: [expect.objectContaining({ id: "op-r", readiness: "not-runnable" })] }),
     ]);
   });
 
-  it("an accepted submission's pending, rejected and expired-claimed operations are runnable; a live claim is not", async () => {
+  it("an accepted submission's pending, rejected and expired-claimed operations are ready; a live claim and a done one are not runnable", async () => {
     state.existingOps["sub-1001"] = [
       op({ id: "a", scopeKey: "a", state: "pending" }),
       op({ id: "b", scopeKey: "b", state: "rejected" }),
@@ -858,8 +858,34 @@ describe("auto-approve cron — manual-dry existing operations and ownership (re
 
     const body = await (await dryCall()).json();
 
-    expect(body.orders[0].existing[0].ops.map((o: any) => [o.id, o.runnable])).toEqual([
-      ["a", true], ["b", true], ["c", true], ["d", false], ["e", false],
+    expect(body.orders[0].existing[0].ops.map((o: any) => [o.id, o.readiness])).toEqual([
+      ["a", "ready"], ["b", "ready"], ["c", "ready"], ["d", "not-runnable"], ["e", "not-runnable"],
+    ]);
+  });
+
+  it("Codex P1: a pending refund behind an exchange is ready only once the exchange is done — the production predicate, not the state alone", async () => {
+    state.existingOps["sub-1001"] = [
+      // Behind an exchange still pending: runs only if the exchange succeeds first.
+      op({ id: "x1", scopeKey: "exchange:1", kind: "exchange_order", state: "pending" }),
+      op({ id: "r1", scopeKey: "money:1", state: "pending", after: "x1" }),
+      // Behind an exchange that is unresolved: this run cannot finish it.
+      op({ id: "x2", scopeKey: "exchange:2", kind: "exchange_order", state: "unresolved" }),
+      op({ id: "r2", scopeKey: "money:2", state: "pending", after: "x2" }),
+      // Behind a done exchange: ready now.
+      op({ id: "x3", scopeKey: "exchange:3", kind: "exchange_order", state: "done" }),
+      op({ id: "r3", scopeKey: "money:3", state: "rejected", after: "x3" }),
+    ];
+
+    const body = await (await dryCall()).json();
+
+    expect(body.orders[0].existing[0].ops.map((o: any) => [o.id, o.readiness])).toEqual([
+      ["x1", "ready"], ["r1", "after-predecessor"],
+      ["x2", "not-runnable"], ["r2", "dependency-blocked"],
+      ["x3", "not-runnable"], ["r3", "ready"],
+    ]);
+    const exec = body.forecast.admissions[0].existingExecution;
+    expect([exec.ready, exec.afterPredecessor, exec.dependencyBlocked].map((l: any[]) => l.map((o) => o.id))).toEqual([
+      ["x1", "r3"], ["r1"], ["r2"],
     ]);
   });
 
@@ -887,7 +913,7 @@ describe("auto-approve cron — the capped forecast is admitted membership plus 
 
     const body = await (await dryCall()).json();
 
-    expect(body.forecast.admissions.map((a: any) => [a.order, a.countsLines, a.existingRunnable.map((o: any) => o.id)])).toEqual([
+    expect(body.forecast.admissions.map((a: any) => [a.order, a.countsLines, a.existingExecution.ready.map((o: any) => o.id)])).toEqual([
       ["#1001", 1, ["op-r"]],
     ]);
     expect(body.forecast.contingent).toEqual([

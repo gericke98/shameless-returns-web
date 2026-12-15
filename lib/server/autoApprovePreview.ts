@@ -19,6 +19,7 @@ import { prepareAdmission, type PreparedAdmission } from "@/lib/settlement/admis
 import { operationsTouchingRows, submissionOfRow, type NewOperation } from "@/lib/settlement/ledger";
 import type { EvidenceGap, EvidenceRead, LegacyDeps } from "@/lib/settlement/legacyTerms";
 import type { OpKind, Operation } from "@/lib/settlement/types";
+import { readinessOf, type Readiness } from "@/lib/settlement/readiness";
 import { describeError } from "@/lib/describeError";
 import { safeErrorOf, type SafeError } from "./safeError";
 
@@ -68,14 +69,19 @@ export type ExistingOp = PreviewOp & {
   dispatchedAt: string | null;
   effectRef: string | null;
   /**
-   * Whether a settlement run would execute it (lib/settlement/settle.ts
-   * `runnable`): an ACCEPTED submission's pending or rejected operation, or an
-   * expired claim that never dispatched. Dependencies still apply.
+   * Whether a settlement run would execute it — the production predicate
+   * (lib/settlement/readiness.ts, the one settleSubmission uses), including its
+   * dependency: `ready` runs now; `after-predecessor` runs only if its
+   * predecessor succeeds in the same run; `dependency-blocked` waits on a
+   * predecessor this run cannot finish; `not-runnable` cannot be claimed, and
+   * neither can any operation of a submission that is not ACCEPTED.
    */
-  runnable: boolean;
+  readiness: Readiness;
 };
 
 /** The operations of one submission that touch the order's rows (review F6). */
+export type ExistingExecution = { ready: ExistingOp[]; afterPredecessor: ExistingOp[]; dependencyBlocked: ExistingOp[] };
+
 export type ExistingGroup = {
   submissionId: string;
   submissionState: string;
@@ -137,8 +143,14 @@ export type CappedForecast = {
     submission: SubmissionPreview;
     /** Lines this admission counts against the cap if its effects succeed. */
     countsLines: number;
-    /** Operations already in the ledger for this submission that the run would execute too. */
-    existingRunnable: ExistingOp[];
+    /**
+     * Operations already in the ledger for this submission, by what the run
+     * would do with them (the production readiness predicate): run now, run
+     * only after a predecessor succeeds, or not run because a predecessor
+     * cannot finish. Admission passed its hold and holder checks to plan, so
+     * no submission-level restriction applies on top.
+     */
+    existingExecution: ExistingExecution;
   }>;
   /** Lines the admitted membership counts when every effect succeeds. */
   lines: number;
@@ -195,12 +207,6 @@ function sanitizeNew(ops: NewOperation[], owner: string): PreviewOp[] {
   }));
 }
 
-function runnableNow(o: Operation, submissionState: string, now: Date): boolean {
-  if (submissionState !== "accepted") return false;
-  if (o.state === "pending" || o.state === "rejected") return true;
-  return o.state === "claimed" && !o.dispatchedAt && !!o.leaseUntil && o.leaseUntil.getTime() < now.getTime();
-}
-
 function existingGroups(
   ops: Array<Operation & { submissionState: string }>,
   now: Date
@@ -217,6 +223,8 @@ function existingGroups(
 
 function sanitizeExisting(ops: Array<Operation & { submissionState: string }>, now: Date): ExistingOp[] {
   const scopeOf = new Map(ops.map((o) => [o.id, o.scopeKey]));
+  // One submission's operations: its dependencies are among them.
+  const readiness = readinessOf(ops, now.getTime());
   return ops.map((o) => ({
     id: o.id,
     kind: o.kind,
@@ -229,7 +237,9 @@ function sanitizeExisting(ops: Array<Operation & { submissionState: string }>, n
     state: o.state,
     dispatchedAt: o.dispatchedAt ? o.dispatchedAt.toISOString() : null,
     effectRef: o.effectRef,
-    runnable: runnableNow(o, o.submissionState, now),
+    // Only an ACCEPTED submission's operations are ever claimed (a reconciled
+    // or cancelled one's are records).
+    readiness: o.submissionState === "accepted" ? readiness.get(o.id)! : "not-runnable",
     correlationKey: correlationKeyOf(o.submissionId, o.kind, o.members, o.amountCents, o.currency),
   }));
 }
@@ -433,11 +443,16 @@ export async function previewAutoApprove(input: {
       const admissions = await admissionsFor(order.orderId, fits, submissionOfByOrder.get(order.orderId) ?? new Map(), ask, input.deps);
       for (const submission of admissions) {
         const countsLines = admittedLines(submission);
-        const existingRunnable =
+        const mine =
           submission.outcome === "plan" && submission.submissionId
-            ? order.existing.filter((g) => g.submissionId === submission.submissionId).flatMap((g) => g.ops.filter((o) => o.runnable))
+            ? order.existing.filter((g) => g.submissionId === submission.submissionId).flatMap((g) => g.ops)
             : [];
-        forecast.admissions.push({ order: order.order, orderId: order.orderId, submission, countsLines, existingRunnable });
+        const existingExecution: ExistingExecution = {
+          ready: mine.filter((o) => o.readiness === "ready"),
+          afterPredecessor: mine.filter((o) => o.readiness === "after-predecessor"),
+          dependencyBlocked: mine.filter((o) => o.readiness === "dependency-blocked"),
+        };
+        forecast.admissions.push({ order: order.order, orderId: order.orderId, submission, countsLines, existingExecution });
         forecast.lines += countsLines;
       }
     } catch (error) {

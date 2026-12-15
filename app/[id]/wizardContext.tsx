@@ -23,7 +23,7 @@ import {
 import type { ReturnMethod } from "@/lib/returnMethods";
 import { selectionTerms, type SelectionTerms } from "@/lib/selectionTerms";
 import type { OrderItem, Product } from "@/types";
-import { useFeeLegs } from "./feesContext";
+import { useDeliveryDraft, useFeeLegs } from "./feesContext";
 
 export type PortalWizard = {
   /** The step to render — derived, so it can never be past a missing payout. */
@@ -58,8 +58,13 @@ export type PortalWizard = {
   choosePayout(payout: Tender): void;
   chooseMethod(method: ReturnMethod): void;
   payoutRefused(): void;
-  /** The server's terms differ from the ones on screen: confirm again. */
-  termsChanged(): void;
+  /**
+   * The server's terms differ from the ones on screen (`terms-changed`): adopt
+   * its method, drop the in-progress delivery draft so the fee legs come from
+   * the stored (revalidated) order, void the payout, and confirm again. The
+   * selection itself arrives as refreshed props from the same revalidation.
+   */
+  termsChanged(terms: ShownTerms): void;
   /** True after a `terms-changed` refusal, until the selection is edited: say why the customer must confirm again. */
   readonly termsNotice: boolean;
 };
@@ -71,19 +76,29 @@ export function PortalWizardProvider({
   allProducts,
   facts: directFacts,
   confirmedAmounts,
+  defaultMethod,
   children,
 }: {
   items: OrderItem[];
   allProducts: Product[];
+  /** Our lane for this order (CORREOS or AMPHORA), resolved by the server at page load. */
+  defaultMethod: ReturnMethod;
   /** Read by the page, after its access check: every original and saved replacement. */
   facts: VariantFacts;
   confirmedAmounts: Readonly<Record<number, ConfirmedAmount>>;
   children: React.ReactNode;
 }) {
-  // "CORREOS" is what the submit sent before self-booking existed; the server
-  // re-derives the real lane and honours only an explicit "SELF".
-  const [state, dispatch] = useReducer(wizardReducer, "CORREOS", initialWizard);
+  // Our lane comes from the server (page.tsx `defaultMethodFor`), so the terms
+  // on screen bind the method it will actually book (rev 3 R5).
+  const [state, dispatch] = useReducer(wizardReducer, defaultMethod, initialWizard);
+  // A page reload with a new address can resolve another lane: follow it.
+  const [laneFrom, setLaneFrom] = useState(defaultMethod);
+  if (laneFrom !== defaultMethod) {
+    setLaneFrom(defaultMethod);
+    dispatch({ type: "laneResolved", lane: defaultMethod });
+  }
   const legs = useFeeLegs();
+  const { setDraft } = useDeliveryDraft();
 
   // Every product that supplies picker options goes through the one fact
   // mapper: the offer list AND each line's original garment as the page
@@ -150,10 +165,15 @@ export function PortalWizardProvider({
     []
   );
   const payoutRefused = useCallback(() => dispatch({ type: "payoutRefused" }), []);
-  const termsChanged = useCallback(() => {
-    dispatch({ type: "termsChanged" });
-    setTermsNotice(true);
-  }, []);
+  const termsChanged = useCallback(
+    (serverTerms: ShownTerms) => {
+      dispatch({ type: "termsChanged", terms: serverTerms });
+      // The draft is what was being TYPED; the server priced the stored order.
+      setDraft(null);
+      setTermsNotice(true);
+    },
+    [setDraft]
+  );
 
   const value = useMemo<PortalWizard>(
     () => ({

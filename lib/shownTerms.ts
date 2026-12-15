@@ -26,12 +26,12 @@ export type ShownLine = {
 
 export type ShownTerms = {
   /**
-   * The return method as the customer sees and chooses it: whether they book
-   * the courier themselves. Which carrier we book for them (Correos or
-   * Amphora) is the server's decision from the address and is never shown as
-   * a choice, so it is not part of what they agree to.
+   * The fully resolved return method: SELF (they book the courier), or the
+   * lane we book for them (CORREOS or AMPHORA), which the server resolves
+   * from the order's address and hands the page at load. The whole method is
+   * bound, so a lane the server would not book is a difference to confirm.
    */
-  readonly selfBooked: boolean;
+  readonly method: ReturnMethod;
   readonly tender: "refund" | "credit";
   readonly returnLegCents: number;
   readonly outboundLegCents: number;
@@ -66,7 +66,7 @@ export function shownTermsOf(
     }))
     .sort((a, b) => a.productsorderId - b.productsorderId);
   return {
-    selfBooked: method === "SELF",
+    method,
     tender: agreement.tender,
     returnLegCents: agreement.returnLegCents,
     outboundLegCents: agreement.outboundLegCents,
@@ -80,7 +80,7 @@ export function shownTermsOf(
 /** Field by field, in a fixed order: equal only when every amount and the whole selection agree. */
 export function sameTerms(a: ShownTerms, b: ShownTerms): boolean {
   const scalar = (t: ShownTerms) =>
-    [t.selfBooked, t.tender, t.returnLegCents, t.outboundLegCents, t.feeCents, t.payoutCents, t.netCents].join("|");
+    [t.method, t.tender, t.returnLegCents, t.outboundLegCents, t.feeCents, t.payoutCents, t.netCents].join("|");
   const line = (l: ShownLine) =>
     [l.productsorderId, l.action, l.quantity, l.replacementVariantGid ?? "", l.returnedCents, l.replacementCents].join("|");
   if (scalar(a) !== scalar(b) || a.lines.length !== b.lines.length) return false;

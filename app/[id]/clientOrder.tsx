@@ -17,6 +17,7 @@ export const ClientOrder = (props: ClientOrderProps) => (
     allProducts={props.allProducts}
     facts={props.facts}
     confirmedAmounts={props.confirmedAmounts}
+    defaultMethod={props.defaultMethod}
   >
     <ClientOrderShell {...props} />
   </PortalWizardProvider>

@@ -34,7 +34,7 @@ const methodSchema = z.enum(["CORREOS", "AMPHORA", "SELF"]);
 
 /** What the customer was shown when they pressed submit (lib/shownTerms.ts). It can only block. */
 const shownTermsSchema = z.strictObject({
-  selfBooked: z.boolean(),
+  method: methodSchema,
   tender: z.enum(["refund", "credit"]),
   returnLegCents: cents,
   outboundLegCents: cents,

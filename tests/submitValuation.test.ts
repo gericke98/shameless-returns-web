@@ -218,7 +218,7 @@ function offerList() {
  * reads of every original and saved replacement on top, then the same
  * valuation, selectionTerms and shownTermsOf the server uses.
  */
-async function portalTerms(isCredit: boolean | null, method: "CORREOS" | "SELF" = "CORREOS") {
+async function portalTerms(isCredit: boolean | null, method: "CORREOS" | "AMPHORA" | "SELF" = "CORREOS") {
   const { readVariantFacts } = await import("@/db/queries");
   const { factIdsFor, valueBasket } = await import("@/lib/basket");
   const { offerFacts, withDirectFacts } = await import("@/lib/variantFacts");
@@ -532,10 +532,30 @@ describe("terms the customer has not seen are never accepted (R5, rev 3.1 #3)", 
 describe("SELF is decided from the same snapshot the agreement is built from", () => {
   it("a self-booked exchange pays the outbound leg only, from the one valuation", async () => {
     const { shown } = await portalTerms(null, "SELF");
-    expect(shown).toMatchObject({ selfBooked: true, feeCents: 350, netCents: -350 });
+    expect(shown).toMatchObject({ method: "SELF", feeCents: 350, netCents: -350 });
     expect(await submit(shown, null, "SELF")).toEqual({ ok: true, value: { navigate: "https://stripe.test/1" } });
     expect(methodWrites).toEqual(["SELF"]);
     expect(sessions[0].line_items.map((li: any) => li.price_data.unit_amount)).toEqual([350]);
+  });
+
+  it("the whole method is bound: terms shown for CORREOS on an order the server books with AMPHORA are refused", async () => {
+    const country = order.shippingCountry;
+    order.shippingCountry = "France"; // international, and Amphora is enabled: the server's lane is AMPHORA
+    try {
+      const { shown } = await portalTerms(null, "CORREOS"); // a page that did not carry the server's lane
+      const result = await submit(shown);
+      expect(result).toMatchObject({ ok: false, reason: "terms-changed", detail: { terms: { method: "AMPHORA" } } });
+      // Every amount agrees: only the method differs.
+      const terms = (result as any).detail.terms;
+      expect({ ...terms, method: "CORREOS" }).toEqual(shown);
+      expect(sessions).toHaveLength(0);
+      expect(await submissions()).toEqual([]);
+      // The page's own lane (app/[id]/page.tsx) is the server's: those terms go through.
+      const { shown: amphora } = await portalTerms(null, "AMPHORA");
+      expect(await submit(amphora)).toMatchObject({ ok: true });
+    } finally {
+      order.shippingCountry = country;
+    }
   });
 
   it("SELF could not be persisted: the server books its own lane, so terms shown for SELF are refused", async () => {
@@ -545,7 +565,7 @@ describe("SELF is decided from the same snapshot the agreement is built from", (
     expect(result).toMatchObject({
       ok: false,
       reason: "terms-changed",
-      detail: { terms: { selfBooked: false, feeCents: 850 } },
+      detail: { terms: { method: "CORREOS", feeCents: 850 } },
     });
     expect(sessions).toHaveLength(0);
     expect(await submissions()).toEqual([]);

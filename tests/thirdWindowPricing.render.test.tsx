@@ -144,7 +144,7 @@ describe("ThirdWindow total agrees with valueBasket", () => {
 
     render(
       <FeesProvider table={EMPTY_TABLE} order={ORDER}>
-        <PortalWizardProvider items={ITEMS} allProducts={CATALOGUE} facts={new Map()} confirmedAmounts={{}}>
+        <PortalWizardProvider items={ITEMS} allProducts={CATALOGUE} facts={new Map()} confirmedAmounts={{}} defaultMethod="CORREOS">
           <ThirdWindow />
         </PortalWizardProvider>
       </FeesProvider>

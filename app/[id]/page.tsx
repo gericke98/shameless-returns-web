@@ -1,4 +1,5 @@
 import { getOrderById, getProduct, getProducts, readVariantFacts } from "@/db/queries";
+import { defaultMethodFor } from "@/lib/returnMethods";
 import { factIdsFor } from "@/lib/basket";
 import { readConfirmedAmounts } from "@/lib/server/confirmedAmounts";
 import { ClientOrder } from "./clientOrder";
@@ -90,6 +91,10 @@ export default async function OrderPage(props: OrderPageProps) {
     : {};
 
   const feeTable = await getFeeTable();
+  // Our lane for this order, resolved here as submit resolves it
+  // (lib/server/handlers/customer/submitReturn.ts `decideMethod`), so the
+  // terms the customer confirms bind the method that will be booked (R5).
+  const defaultMethod = defaultMethodFor(orderData.shippingCountry, process.env.AMPHORA_INTL_RETURNS_ENABLED === "true");
 
   const locale = await requestLocale();
 
@@ -128,6 +133,7 @@ export default async function OrderPage(props: OrderPageProps) {
           allProducts={allProducts}
           facts={facts}
           confirmedAmounts={confirmedAmounts}
+          defaultMethod={defaultMethod}
           statusPanel={statusPanel}
         />
       </FeesProvider>

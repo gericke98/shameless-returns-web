@@ -86,7 +86,7 @@ function mount(items: (typeof productsOrder.$inferSelect)[]) {
   return render(
     <LocaleProvider locale="en">
       <FeesProvider table={TABLE} order={ORDER}>
-        <PortalWizardProvider items={items as any} allProducts={[]} facts={new Map()} confirmedAmounts={{}}>
+        <PortalWizardProvider items={items as any} allProducts={[]} facts={new Map()} confirmedAmounts={{}} defaultMethod="CORREOS">
         <SecondWindowForm
           order={ORDER as any}
           items={items}

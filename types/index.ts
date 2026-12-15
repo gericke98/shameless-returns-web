@@ -322,6 +322,8 @@ export type ClientOrderProps = {
   facts: VariantFacts;
   /** What each confirmed line persisted, by productsorder id (R6). */
   confirmedAmounts: Readonly<Record<number, ConfirmedAmount>>;
+  /** Our lane for this order (CORREOS or AMPHORA), resolved by the server (lib/returnMethods.ts defaultMethodFor). */
+  defaultMethod: ReturnMethod;
   /**
    * Rendered at the top of the wizard card, inside the page chrome.
    *

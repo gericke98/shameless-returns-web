@@ -65,6 +65,7 @@ function renderOrder(over: Record<string, any>) {
       allProducts={[]}
       facts={new Map()}
       confirmedAmounts={{}}
+      defaultMethod="CORREOS"
     />
   );
 }

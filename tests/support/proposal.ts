@@ -75,7 +75,7 @@ export function shownFor(loaded: PricedBasket, isCredit: boolean | null, method:
 
 /** Terms of a well-formed shape, for tests where what was shown does not matter (the comparison is mocked away or never reached). */
 export const SOME_SHOWN_TERMS: ShownTerms = {
-  selfBooked: false,
+  method: "CORREOS",
   tender: "refund",
   returnLegCents: 500,
   outboundLegCents: 0,

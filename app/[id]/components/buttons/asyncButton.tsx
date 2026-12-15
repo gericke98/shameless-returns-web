@@ -41,8 +41,8 @@ export const AsyncButton = ({
   disabled: boolean;
   /** The server refused for a missing payout: send the customer to choose one. */
   onPayoutRefused: () => void;
-  /** The server's terms differ from the ones on screen: void the old choice. */
-  onTermsChanged: () => void;
+  /** The server's terms differ from the ones on screen: adopt them and confirm again. */
+  onTermsChanged: (terms: ShownTerms) => void;
 }) => {
   const t = useT();
   const [isPending, startTransition] = useTransition();
@@ -90,10 +90,13 @@ export const AsyncButton = ({
           }
           if (result.reason === "payout-required") return onPayoutRefused();
           if (result.reason === "terms-changed") {
-            // The page is revalidated with the server's selection; the wizard
-            // voids the old choice and says why (ClientOrder), and the customer
-            // confirms the new terms with this same button.
-            return onTermsChanged();
+            // The page is revalidated with the server's selection, and the
+            // server's terms come back with the refusal: the wizard adopts
+            // them (method, fee inputs, payout) and says why (ClientOrder),
+            // and the customer confirms the new terms with this same button.
+            const detail = (result as { detail?: { terms?: ShownTerms } }).detail;
+            if (detail?.terms) return onTermsChanged(detail.terms);
+            return setMessage(t.action.termsChanged);
           }
           if (result.reason === "unpriceable") return setMessage(t.action.unpriceable);
           if (result.reason === "facts-unreadable") return setMessage(t.action.factsUnreadable);

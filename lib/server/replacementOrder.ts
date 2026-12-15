@@ -4,7 +4,8 @@ import "server-only";
 // settlement ledger's `replacement_lines` only (db/replacementLines.ts).
 import { getOrderByIdFresh, getOrderTransactions } from "@/db/queries";
 import { alertOps } from "@/lib/server/opsAlert";
-import { resolveRootOrderId } from "@/lib/replacementOrigin";
+import { ExchangeCycleError, resolveRootOrderId } from "@/lib/replacementOrigin";
+import { describeError } from "@/lib/describeError";
 import { pickRefundTransaction } from "@/lib/refundTransaction";
 import { replacementFundingOf, unitPriceOf } from "@/db/replacementLines";
 import { fundingCommand } from "@/lib/settlement/fundingCommand";
@@ -95,6 +96,27 @@ export async function rootOrderIdOf(orderId: string): Promise<string> {
     const row = await getOrderByIdFresh(id);
     return (row as any)?.exchangeOf ?? null;
   });
+}
+
+/**
+ * The payment root as evidence (Codex P2): resolved; a PROVEN invalid
+ * relationship (the stored `exchange_of` links form a cycle) — complete
+ * evidence of a relationship that cannot pay; or unreadable — a database read
+ * of a link failed, evidence not obtained. Never throws.
+ */
+export type PaymentRoot =
+  | { kind: "resolved"; orderId: string }
+  | { kind: "proven-invalid"; relationship: "exchange-cycle"; atOrderId: string }
+  | { kind: "unreadable" };
+
+export async function readPaymentRoot(orderId: string): Promise<PaymentRoot> {
+  try {
+    return { kind: "resolved", orderId: await rootOrderIdOf(orderId) };
+  } catch (error) {
+    if (error instanceof ExchangeCycleError) return { kind: "proven-invalid", relationship: "exchange-cycle", atOrderId: error.orderId };
+    console.error(`[payment root] order ${orderId} unreadable:`, describeError(error));
+    return { kind: "unreadable" };
+  }
 }
 
 /**

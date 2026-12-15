@@ -223,7 +223,7 @@ describe("reconciliation — completeness", () => {
         preview: async (input) => {
           const p = emptyPreview(input.orders);
           p.orders[0].gate = { settle: true, lines: [1000] };
-          const call = { callId: "call-1", source: "shopify-return" as const, asked: ["gid://shopify/Return/100"], ...WINDOW, outcome: "answered" as const };
+          const call = { callId: "call-1", source: "shopify-return" as const, asked: ["gid://shopify/Return/100"], ...WINDOW, outcome: "answered" as const, evidence: "complete" as const };
           p.orders[0].submissions = [outcome({
             outcome: "held", heldReason: "(any text)",
             gaps: [{ source: "shopify-return", id: "gid://shopify/Return/100", gap: "unreadable" }],
@@ -635,7 +635,7 @@ describe("reconciliation — source inventory: every source is read, and each on
 
 describe("reconciliation — source timings are the calls actually made (Codex P2)", () => {
   const call = (callId: string, source: "shopify-return" | "amphora-stock", asked: string, startedAt: string, finishedAt: string) =>
-    ({ callId, source, asked: [asked], startedAt, finishedAt, outcome: "answered" as const });
+    ({ callId, source, asked: [asked], startedAt, finishedAt, outcome: "answered" as const, evidence: "complete" as const });
   const a = call("call-a", "shopify-return", "gid://shopify/Return/100", "2026-12-14T12:00:01.000Z", "2026-12-14T12:00:02.000Z");
   const b = call("call-b", "amphora-stock", "gid://shopify/ProductVariant/7", "2026-12-14T12:00:03.000Z", "2026-12-14T12:00:05.000Z");
   const c = call("call-c", "shopify-return", "gid://shopify/Return/200", "2026-12-14T12:00:04.000Z", "2026-12-14T12:00:06.000Z");

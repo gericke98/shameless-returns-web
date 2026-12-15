@@ -167,7 +167,10 @@ PATCH. Each is fixed at its source, on this branch, one commit each:
   carries an explicit `callId`, minted when it starts, and its outcome (`answered` or `threw`). The call is recorded
   in the preview's `evidenceCalls` journal when it ends, whether or not the preparation that made it succeeds.
   The reconciliation aggregates by `callId`, never by object identity, so a serialized preview reports the same
-  calls.
+  calls. How a call ended (`outcome`) is kept apart from whether it obtained its evidence (`evidence`). Each source
+  classifies its own answer, and source completeness comes from that classification. The payment-root reader
+  (`readPaymentRoot`) returns resolved, proven-invalid (an `exchange_of` cycle, which is complete evidence) or
+  unreadable (a failed DB read, which is not). The armed refusal stays `root-unresolvable` in both cases.
 - **Shortfall simulation (P2).** Cases are keyed by (return, SKU) in a nested map, the table's conflict target. A case
   seen short again moves to the order that saw it, as the upsert does.
 - **Fee parity.** The armed legacy recording (`recordLegacySubmissionFor`) reads `readFeeTable`, uncached, as the

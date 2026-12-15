@@ -78,9 +78,18 @@ export type EvidenceRead = {
   asked: string[];
   startedAt: string;
   finishedAt: string;
-  /** Whether the call returned (whatever it answered) or threw. */
+  /** How the call ENDED: it returned (whatever it answered) or threw. */
   outcome: "answered" | "threw";
+  /**
+   * Whether it obtained its evidence — separate from how it ended (Codex P2):
+   * classified by the source from what it answered (a proven invalid
+   * relationship is complete evidence; an unreadable or missing answer is
+   * not). A call that threw obtained nothing.
+   */
+  evidence: "complete" | "incomplete";
 };
+
+export type EvidenceClassifier<T> = (value: T) => EvidenceRead["evidence"];
 
 /**
  * Runs one evidence read and reports it to `observe` when it ends, whether it
@@ -91,19 +100,26 @@ export async function observed<T>(
   observe: ((read: EvidenceRead) => void) | undefined,
   source: EvidenceSource,
   asked: string[],
-  run: () => Promise<T>
+  run: () => Promise<T>,
+  classify: EvidenceClassifier<T>
 ): Promise<T> {
   const callId = randomUUID();
   const startedAt = new Date().toISOString();
   let outcome: EvidenceRead["outcome"] = "threw";
+  let evidence: EvidenceRead["evidence"] = "incomplete";
   try {
     const value = await run();
     outcome = "answered";
+    evidence = classify(value);
     return value;
   } finally {
-    observe?.({ callId, source, asked, startedAt, finishedAt: new Date().toISOString(), outcome });
+    observe?.({ callId, source, asked, startedAt, finishedAt: new Date().toISOString(), outcome, evidence });
   }
 }
+
+/** A Shopify return read is complete evidence only when Shopify answered WITH the return. */
+export const returnEvidence: EvidenceClassifier<Awaited<ReturnType<typeof readReturnFacts>>> = (r) =>
+  r.ok && r.value ? "complete" : "incomplete";
 
 /** A gap as one report line, from its structured fields only (never an error's text). */
 export function describeGap(g: EvidenceGap): string {
@@ -161,7 +177,7 @@ export async function legacyTerms(
 
   // Fulfillment line items from the return itself, by its return line item.
   const returnId = String(basket[0].return_id);
-  const ret = await observed(observe, "shopify-return", [returnId], () => readReturnFacts(returnId));
+  const ret = await observed(observe, "shopify-return", [returnId], () => readReturnFacts(returnId), returnEvidence);
   if (!ret.ok || !ret.value) {
     return {
       ok: false,

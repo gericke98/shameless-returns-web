@@ -703,7 +703,10 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     const measured = Array.from(byCall.values());
     for (const source of ADMISSION_SOURCES) {
       const calls = measured.filter((r) => r.source === source);
-      const threw = calls.filter((c) => c.outcome === "threw");
+      // Completeness is the evidence each call obtained, as its source
+      // classified it — not how the call ended (Codex P2): a proven invalid
+      // payment root is complete evidence; a failed read is not.
+      const incompleteCalls = calls.filter((c) => c.evidence !== "complete");
       const gaps = outcomes.filter((o) => o.s.gaps.some((g) => g.source === source));
       reads.push({
         source: `admission:${source}`,
@@ -712,10 +715,10 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
         calls: calls.length,
         startedAt: calls.length ? calls.map((c) => c.startedAt).sort()[0] : null,
         finishedAt: calls.length ? calls.map((c) => c.finishedAt).sort().reverse()[0] : null,
-        complete: gaps.length === 0 && threw.length === 0,
+        complete: gaps.length === 0 && incompleteCalls.length === 0,
         detail: [
           gaps.length ? `${gaps.length} outcome(s) without this evidence` : null,
-          threw.length ? `${threw.length} call(s) threw` : null,
+          incompleteCalls.length ? `${incompleteCalls.length} call(s) without complete evidence` : null,
         ].filter(Boolean).join("; ") || (calls.length ? null : "no admission needed it"),
       });
     }

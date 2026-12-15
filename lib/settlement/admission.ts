@@ -16,9 +16,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
 import db from "@/db/drizzle";
 import { orders, productsOrder } from "@/db/schema";
-import { rootOrderIdOf } from "@/lib/server/replacementOrder";
-import { ExchangeCycleError } from "@/lib/replacementOrigin";
-import { describeError } from "@/lib/describeError";
+import { readPaymentRoot } from "@/lib/server/replacementOrder";
 import { readPayingOrder, readReturnFacts } from "./facts";
 import {
   approvalsOf,
@@ -37,7 +35,7 @@ import {
 import { acceptCoverage, exchangeCoverage } from "./stockGate";
 import { planAdmission, type PayingOrder, type ReturnFacts } from "./plan";
 import { appDeps, legacyBasketFor } from "./legacy";
-import { legacyTerms, observed, type EvidenceGap, type EvidenceRead, type LegacyDeps } from "./legacyTerms";
+import { legacyTerms, observed, returnEvidence, type EvidenceGap, type EvidenceRead, type LegacyDeps } from "./legacyTerms";
 import type { Operation } from "./types";
 import { stockFailureReason, type Assessment, type DemandLine } from "@/lib/stockCoverage";
 import type { WriteCapability } from "@/lib/server/identity";
@@ -415,7 +413,7 @@ async function planFromAgreement(input: {
 
   const returns = new Map<string, ReturnFacts>();
   for (const returnId of Array.from(new Set(admitIds.map((id) => rows.get(id)?.returnId).filter(Boolean))) as string[]) {
-    const facts = await observed(observe, "shopify-return", [returnId], () => readReturnFacts(returnId));
+    const facts = await observed(observe, "shopify-return", [returnId], () => readReturnFacts(returnId), returnEvidence);
     if (!facts.ok) return held(`shopify-unreadable:${returnId}`, { source: "shopify-return", id: returnId, gap: "unreadable" });
     // Shopify answered without the return: the plan refuses it (as before);
     // the evidence is missing, and says so.
@@ -436,16 +434,17 @@ async function planFromAgreement(input: {
     let payingOrderId = order.id;
     let parent: string | null = null;
     if (isReplacement) {
-      try {
-        payingOrderId = await observed(observe, "db-payment-root", [String(order.id)], () => rootOrderIdOf(order.id));
-      } catch (error) {
-        // A cycle is a proven invalid relationship: a decision, no gap. Any
-        // other throw is the database read of a link failing: evidence not
-        // read. The armed refusal is the same hold either way.
-        if (error instanceof ExchangeCycleError) return held("root-unresolvable");
-        console.error(`[admission] payment root of order ${order.id} unreadable:`, describeError(error));
+      // A cycle is a proven invalid relationship: complete evidence, a
+      // decision, no gap. A failed database read of a link is evidence not
+      // read. The armed refusal is the same hold either way.
+      const root = await observed(observe, "db-payment-root", [String(order.id)], () => readPaymentRoot(order.id), (r) =>
+        r.kind === "unreadable" ? "incomplete" : "complete"
+      );
+      if (root.kind === "proven-invalid") return held("root-unresolvable");
+      if (root.kind === "unreadable") {
         return held("root-unresolvable", { source: "db-payment-root", id: String(order.id), gap: "unreadable" });
       }
+      payingOrderId = root.orderId;
     } else {
       const parents = new Set(
         lines.map((l) => rows.get(l.productsorderId)?.transactionId).filter(Boolean) as string[]
@@ -453,7 +452,9 @@ async function planFromAgreement(input: {
       if (parents.size !== 1) return held(`refund-parents:${parents.size}`);
       parent = Array.from(parents)[0];
     }
-    const read = await observed(observe, "shopify-paying-order", [String(payingOrderId)], () => readPayingOrder(payingOrderId, parent));
+    const read = await observed(observe, "shopify-paying-order", [String(payingOrderId)], () => readPayingOrder(payingOrderId, parent), (r) =>
+      r.ok && r.value ? "complete" : "incomplete"
+    );
     if (!read.ok) {
       return held(`shopify-unreadable:order-${payingOrderId}`, {
         source: "shopify-paying-order",
@@ -487,7 +488,9 @@ async function planFromAgreement(input: {
   if (exchange && exchange.request.kind === "exchange_order") {
     const lines = exchange.request.check.lines;
     const asked = Array.from(new Set(lines.map((l) => l.variantGid))).sort();
-    const coverage = await observed(observe, "amphora-stock", asked, () => input.coverage(lines));
+    const coverage = await observed(observe, "amphora-stock", asked, () => input.coverage(lines), (c) =>
+      c.kind === "unreadable" ? "incomplete" : "complete"
+    );
     if (coverage.kind === "unreadable") {
       return held(
         `stock-unreadable:${stockFailureReason(coverage.failure)}`,

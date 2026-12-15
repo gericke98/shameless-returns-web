@@ -13,7 +13,6 @@ const ret = (id: number, cents: number, quantity = 1): ValuedLine => ({
   quantity,
   returnedCents: cents,
   replacementCents: 0,
-  degraded: false,
 });
 const swap = (id: number, cents: number, replacement: number): ValuedLine => ({
   id,
@@ -21,7 +20,6 @@ const swap = (id: number, cents: number, replacement: number): ValuedLine => ({
   quantity: 1,
   returnedCents: cents,
   replacementCents: replacement,
-  degraded: false,
 });
 const fee = { returnLegCents: 500, outboundLegCents: 0, feeCents: 500, selfBooked: false };
 

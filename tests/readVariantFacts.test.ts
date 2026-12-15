@@ -164,11 +164,11 @@ describe("readVariantFacts", () => {
     await expect((await reader())(["1"])).rejects.toThrow(/unreadable/);
   });
 
-  it.each([
-    ["a node never requested", (ids: string[]) => [...ids.map(() => null), null].slice(0, ids.length - 1).concat([variant(99, 1)])],
-    ["a duplicate GID", (ids: string[]) => ids.map(() => variant(1, 1))],
-    ["a malformed node", (ids: string[]) => ids.map(() => ({ id: V(1), price: "1.00" }))],
-    ["an incomplete list", (ids: string[]) => ids.slice(1).map(() => null)],
+  it.each<[string, (ids: string[]) => unknown[]]>([
+    ["a node never requested", (ids) => [...ids.slice(1).map((): unknown => null), variant(99, 1)]],
+    ["a duplicate GID", (ids) => ids.map(() => variant(1, 1))],
+    ["a malformed node", (ids) => ids.map(() => ({ id: V(1), price: "1.00" }))],
+    ["an incomplete list", (ids) => ids.slice(1).map(() => null)],
   ])("%s makes the whole read unreadable", async (_name, nodesFor) => {
     vi.stubGlobal("fetch", async (_u: unknown, init?: { body?: string }) => {
       const { variables } = JSON.parse(String(init?.body));

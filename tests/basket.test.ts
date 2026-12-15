@@ -1,250 +1,137 @@
+// The basket valuation (lib/basket.ts) over the exact variants' own facts.
+//
+// Rewritten 2026-12-15 (plan 2026-12-15-original-variant-facts, rev 3 R10):
+// the old file asserted that a variant missing from the ACTIVE catalogue
+// weighed 500 g and that its basket was merely "degraded". A missing weight
+// is now `weight-absent`, the basket is `incomplete`, and it carries no money.
 import { describe, expect, it } from "vitest";
-import { FALLBACK_ITEM_GRAMS, valueBasket } from "@/lib/basket";
-import type { OrderItem, Product } from "@/types";
+import { valueBasket, valueSelection, type BasketValuation } from "@/lib/basket";
+import { buildAgreement } from "@/lib/agreement";
+import { resolveFee, sameZone, UNBOUNDED_MAX_GRAMS } from "@/lib/fees";
+import { absent, fact, factsOf, orderLine, CASE_313055, case313055Facts } from "./support/facts";
 
-const vgid = (n: string) => `gid://shopify/ProductVariant/${n}`;
+const complete = (b: BasketValuation) => {
+  if (b.kind !== "complete") throw new Error(`incomplete: ${JSON.stringify(b.failures)}`);
+  return b;
+};
 
-function product(id: string, variants: { id: string; price: string }[]): Product {
-  return {
-    id: `gid://shopify/Product/${id}`,
-    title: `P${id}`,
-    status: "ACTIVE",
-    handle: `p${id}`,
-    description: "",
-    images: { edges: [] },
-    image: { src: "" },
-    variants: {
-      edges: variants.map((v) => ({
-        node: {
-          id: vgid(v.id),
-          price: v.price,
-          title: v.id,
-          inventoryQuantity: 5,
-          grams: 400,
-        },
-      })),
-    },
+describe("parcel weight: every selected ORIGINAL's own grams × quantity", () => {
+  it("a DRAFT 900 g garment × 2 weighs 1800 g, for a refund too", () => {
+    const facts = factsOf(fact(11, 1, { status: "DRAFT", grams: 900 }));
+    const refund = orderLine({ productId: 1, variant: 11, price: "30.00", quantity: 2, action: "DEVOLUCIÓN" });
+    expect(complete(valueBasket([refund], facts)).grams).toBe(1800);
+  });
+
+  it("weighs the originals, never the replacements", () => {
+    const facts = factsOf(fact(11, 1, { grams: 300 }), fact(21, 2, { grams: 2000 }));
+    const swap = orderLine({ productId: 1, variant: 11, replacement: 21, price: "30.00" });
+    expect(complete(valueBasket([swap], facts)).grams).toBe(300);
+  });
+
+  it("a missing weight is weight-absent: no grams, no total, no fee (was: 500 g)", () => {
+    const facts = factsOf(fact(11, 1, { grams: null }));
+    const refund = orderLine({ id: 7, productId: 1, variant: 11, price: "30.00", action: "DEVOLUCIÓN" });
+    const basket = valueBasket([refund], facts);
+    expect(basket).toMatchObject({ kind: "incomplete", failures: [{ id: 7, failure: { reason: "weight-absent" } }] });
+    expect("grams" in basket).toBe(false);
+    expect("netCents" in basket).toBe(false);
+  });
+
+  it("a zero or negative weight is weight-absent too", () => {
+    for (const grams of [0, -5]) {
+      const facts = factsOf(fact(11, 1, { grams }));
+      const b = valueBasket([orderLine({ productId: 1, variant: 11, price: "30.00", action: "DEVOLUCIÓN" })], facts);
+      expect(b.kind).toBe("incomplete");
+    }
+  });
+
+  it("an original absent from Shopify is refused for a refund too", () => {
+    const b = valueBasket([orderLine({ productId: 1, variant: 11, price: "30.00", action: "DEVOLUCIÓN" })], factsOf(absent(11)));
+    expect(b).toMatchObject({ kind: "incomplete", failures: [{ failure: { reason: "original-absent" } }] });
+  });
+
+  it("the 1000/1001 g tariff boundary is decided by the real weight", () => {
+    const bands = [
+      { maxGrams: 1000, returnFeeCents: 500, exchangeFeeCents: 850 },
+      { maxGrams: UNBOUNDED_MAX_GRAMS, returnFeeCents: 900, exchangeFeeCents: 1300 },
+    ];
+    const at = (grams: number) =>
+      resolveFee(
+        sameZone(bands),
+        complete(valueBasket([orderLine({ productId: 1, variant: 11, price: "30.00", quantity: 2, action: "DEVOLUCIÓN" })], factsOf(fact(11, 1, { grams: grams / 2 }))))
+      ).feeCents;
+    expect([at(1000), at(1002)]).toEqual([500, 900]);
+  });
+});
+
+describe("a missing price leaves a refund and a proven same-product swap available", () => {
+  const facts = factsOf(fact(11, 1, { price: null, grams: 400 }), fact(12, 1, { price: null }));
+  it("a refund", () => {
+    const b = complete(valueBasket([orderLine({ productId: 1, variant: 11, price: "30.00", action: "DEVOLUCIÓN" })], facts));
+    expect([b.netCents, b.grams]).toEqual([3000, 400]);
+  });
+  it("a same-product swap", () => {
+    const b = complete(valueBasket([orderLine({ productId: 1, variant: 11, replacement: 12, price: "30.00" })], facts));
+    expect(b.netCents).toBe(0);
+  });
+});
+
+describe("one line never depends on another (sibling independence, #313055)", () => {
+  const c = CASE_313055;
+  const garnet = orderLine({ id: 1, productId: c.garnet.product, variant: c.garnet.variant, price: c.garnet.paid, replacement: c.orange.variant });
+  const hoodie = (o: { price?: string; action?: string | null; confirmed?: boolean } = {}) =>
+    orderLine({ id: 2, productId: c.hoodie.product, variant: c.hoodie.variant, price: o.price ?? c.hoodie.paid, action: o.action === undefined ? "DEVOLUCIÓN" : o.action, confirmed: o.confirmed });
+  const garnetValue = (items: ReturnType<typeof orderLine>[]) => {
+    const r = complete(valueBasket(items, case313055Facts())).results.find((x) => x.id === 1)!;
+    return r.ok ? r.line : null;
   };
-}
 
-const CATALOGUE = [
-  product("15296978026822", [
-    { id: "55598268973382", price: "55.00" },
-    { id: "55598268940614", price: "55.00" },
-  ]),
-  product("14958568177990", [
-    { id: "54623384437062", price: "69.00" },
-    { id: "54623384404294", price: "69.00" },
-  ]),
-];
-
-/** Only the fields valueBasket reads; the rest of the row is irrelevant. */
-const line = (o: Partial<OrderItem>) =>
-  ({
-    action: "CAMBIO",
-    confirmed: false,
-    quantity: 1,
-    ...o,
-  }) as OrderItem;
-
-describe("valueBasket — order #311749", () => {
-  it("owes nothing for two same-product size swaps at different sale depths", () => {
-    const items = [
-      line({
-        productId: "15296978026822",
-        variant_id: "55598268973382",
-        new_variant_id: vgid("55598268940614"),
-        price: "42.75",
-      }),
-      line({
-        productId: "14958568177990",
-        variant_id: "54623384437062",
-        new_variant_id: vgid("54623384404294"),
-        price: "47.03",
-      }),
-    ];
-
-    const basket = valueBasket(items, CATALOGUE);
-
-    expect(basket.returnPrice).toBeCloseTo(89.78, 2);
-    expect(basket.exchangePrice).toBeCloseTo(89.78, 2);
-    // The bug charged EUR 6.60 here.
-    expect(basket.netAmount).toBeCloseTo(0, 2);
-    expect(basket.degraded).toBe(false);
+  it("removing, reordering, repricing or confirming the hoodie leaves the Garnet identical", () => {
+    const alone = garnetValue([garnet]);
+    expect(alone).toEqual({ id: 1, action: "CAMBIO", quantity: 1, returnedCents: 2660, replacementCents: 2660 });
+    expect(garnetValue([garnet, hoodie()])).toEqual(alone);
+    expect(garnetValue([hoodie(), garnet])).toEqual(alone);
+    expect(garnetValue([garnet, hoodie({ price: "10.00" })])).toEqual(alone);
+    expect(garnetValue([garnet, hoodie({ confirmed: true })])).toEqual(alone);
+    expect(garnetValue([garnet, hoodie({ action: null })])).toEqual(alone);
   });
 
-  it("charges only what was paid for a same-product swap, even at a different list price", () => {
-    // F1: in the #311749 fixture both sizes list at the SAME price, so
-    // lineRatio * listNow happens to equal the same-product short-circuit's
-    // paid price. That coincidence must not be what proves the rule. Here
-    // the target size lists HIGHER than the bought size, so this only
-    // passes if the same-product short-circuit itself is firing.
-    const items = [
-      line({
-        productId: "15296978026822",
-        variant_id: "55598268973382",
-        new_variant_id: vgid("55598268940614"),
-        price: "42.75",
-      }),
-    ];
-    const catalogue = [
-      product("15296978026822", [
-        { id: "55598268973382", price: "55.00" }, // bought at 42.75
-        { id: "55598268940614", price: "80.00" }, // target lists much higher
-      ]),
-    ];
-
-    const basket = valueBasket(items, catalogue);
-
-    expect(basket.exchangePrice).toBeCloseTo(42.75, 2);
-    expect(basket.netAmount).toBeCloseTo(0, 2);
-  });
-
-  it("still weighs the ORIGINAL garments, not the replacements", () => {
-    const items = [
-      line({
-        productId: "15296978026822",
-        variant_id: "55598268973382",
-        new_variant_id: vgid("55598268940614"),
-        price: "42.75",
-      }),
-    ];
-    expect(valueBasket(items, CATALOGUE).grams).toBe(400);
-  });
-
-  it("matches a bare order-line id against a GID catalogue id", () => {
-    const items = [
-      line({
-        productId: "15296978026822",
-        variant_id: "55598268973382", // BARE
-        new_variant_id: vgid("55598268940614"), // GID
-        price: "42.75",
-      }),
-    ];
-    const b = valueBasket(items, CATALOGUE); // catalogue ids are GIDs
-    expect(b.grams).toBe(400); // not FALLBACK_ITEM_GRAMS
-    expect(b.netAmount).toBeCloseTo(0, 2);
-  });
-
-  it("resolves a bare order-line id against the GID catalogue for a CROSS-PRODUCT exchange", () => {
-    // F2: the same-product short-circuit compares GID to GID (productOf() is
-    // keyed the same way on both sides in that path) and so cannot expose a
-    // bare/GID mismatch. A cross-product line forces the price through
-    // lineRatio(), which reads the ORIGINAL variant back out of the
-    // catalogue by the line's BARE variant_id — that lookup is the one a
-    // strict key silently breaks.
-    const items = [
-      line({
-        productId: "15296978026822",
-        variant_id: "55598268973382", // BARE — original variant, lists 55.00
-        new_variant_id: vgid("54623384437062"), // different product, lists 69.00
-        price: "27.50",
-      }),
-    ];
-
-    const basket = valueBasket(items, CATALOGUE);
-
-    // ratio = 27.50 / 55.00 = 0.5; 69.00 * 0.5 = 34.50
-    expect(basket.exchangePrice).toBeCloseTo(34.5, 2);
-    expect(basket.netAmount).toBeCloseTo(27.5 - 34.5, 2);
+  it("an unpriceable sibling refuses its own line; the Garnet keeps its value", () => {
+    const facts = factsOf(...Object.values(case313055Facts()).filter((f) => f.kind === "found" && f.variantGid.endsWith(String(c.hoodie.variant)) === false));
+    const b = valueBasket([garnet, hoodie()], facts);
+    expect(b.kind).toBe("incomplete");
+    expect(b.results.find((r) => r.id === 1)).toMatchObject({ ok: true, line: { replacementCents: 2660 } });
+    expect(b.results.find((r) => r.id === 2)).toMatchObject({ ok: false, failure: { reason: "original-absent" } });
   });
 });
 
-describe("parcelGrams resolves BARE productsorder variant ids", () => {
-  it("uses the catalogue weight, not the fallback", () => {
-    const items = [
-      line({
-        productId: "15296978026822",
-        variant_id: "55598268973382", // BARE, as productsorder stores it
-        new_variant_id: null,
-        action: "DEVOLUCIÓN",
-        price: "42.75",
-      }),
-    ];
-    // 400g comes from the catalogue fixture. Before the fix this returned
-    // FALLBACK_ITEM_GRAMS, because a bare id never matched a GID key.
-    expect(valueBasket(items, CATALOGUE).grams).toBe(400);
-    expect(valueBasket(items, CATALOGUE).grams).not.toBe(FALLBACK_ITEM_GRAMS);
-  });
-
-  it("multiplies by quantity", () => {
-    const items = [
-      line({
-        productId: "15296978026822",
-        variant_id: "55598268973382",
-        new_variant_id: null,
-        action: "DEVOLUCIÓN",
-        quantity: 3,
-        price: "42.75",
-      }),
-    ];
-    expect(valueBasket(items, CATALOGUE).grams).toBe(1200);
-  });
-
-  it("still falls back for a variant that is genuinely gone", () => {
-    const items = [
-      line({
-        productId: "99999999",
-        variant_id: "88888888",
-        new_variant_id: null,
-        action: "DEVOLUCIÓN",
-        price: "10.00",
-      }),
-    ];
-    expect(valueBasket(items, CATALOGUE).grams).toBe(FALLBACK_ITEM_GRAMS);
-  });
-});
-
-describe("valueBasket degradation reporting", () => {
-  it("flags a basket whose original variant has left the catalogue", () => {
-    const items = [
-      line({
-        productId: "99999999",
-        variant_id: "88888888",
-        new_variant_id: vgid("54623384404294"),
-        price: "40.00",
-      }),
-    ];
-    expect(valueBasket(items, CATALOGUE).degraded).toBe(true);
-  });
-});
-
-describe("valueBasket prices line TOTALS, so quantity 2 costs twice quantity 1", () => {
-  // Shopify returns `quantity` units of a line; the money must be for the same
-  // number. valueBasket used to count one unit per line.
+describe("line totals: quantity 2 costs twice quantity 1", () => {
+  const facts = factsOf(fact(11, 1, { price: "59.90" }), fact(31, 3, { price: "55.00" }), fact(41, 4, { price: "69.00" }));
   const basketWith = (quantity: number) => [
-    line({ id: 1, action: "DEVOLUCIÓN", variant_id: "x", price: "29.95", quantity } as any),
-    line({
-      id: 2,
-      productId: "15296978026822",
-      variant_id: "55598268973382",
-      // A cross-product swap, priced from the catalogue, not the paid price.
-      new_variant_id: vgid("54623384404294"),
-      price: "42.75",
-      quantity,
-    } as any),
+    orderLine({ id: 1, productId: 1, variant: 11, action: "DEVOLUCIÓN", price: "29.95", quantity }),
+    orderLine({ id: 2, productId: 3, variant: 31, replacement: 41, price: "42.75", quantity }),
   ];
 
-  it("doubles every line's money, and the agreement built on it", async () => {
-    const { buildAgreement } = await import("@/lib/agreement");
-    const one = valueBasket(basketWith(1), CATALOGUE);
-    const two = valueBasket(basketWith(2), CATALOGUE);
-
+  it("doubles every line's money, and the agreement built on it", () => {
+    const one = complete(valueBasket(basketWith(1), facts));
+    const two = complete(valueBasket(basketWith(2), facts));
     expect(two.lines.map((l) => l.returnedCents)).toEqual([5990, 8550]);
     expect(two.lines[1].replacementCents).toBe(2 * one.lines[1].replacementCents);
     expect(two.lines[1].replacementCents).toBeGreaterThan(0);
 
-    const agreement = buildAgreement({
-      lines: two.lines,
-      returnLegCents: 500,
-      outboundLegCents: 350,
-      feeCents: 850,
-      selfBooked: false,
-      tender: "refund",
-    });
+    const agreement = buildAgreement({ lines: two.lines, returnLegCents: 500, outboundLegCents: 350, feeCents: 850, selfBooked: false, tender: "refund" });
     expect(agreement.returnedValueCents).toBe(5990 + 8550);
-    expect(agreement.replacementValueCents).toBe(two.lines[1].replacementCents);
     expect(agreement.netCents).toBe(5990 + 8550 - two.lines[1].replacementCents - 850);
-    expect(two.netCents).toBe(5990 + 8550 - two.lines[1].replacementCents);
+  });
+});
+
+describe("valueSelection values exactly the lines it is given", () => {
+  it("ignores lines it was not handed", () => {
+    const facts = factsOf(fact(11, 1));
+    const b = complete(valueSelection([orderLine({ productId: 1, variant: 11, price: "30.00", action: "DEVOLUCIÓN" })], facts));
+    expect(b.lines).toHaveLength(1);
+  });
+  it("an empty selection is complete with no items and weighs nothing", () => {
+    expect(valueSelection([], {})).toMatchObject({ kind: "complete", hasItems: false, grams: 0, netCents: 0 });
   });
 });

@@ -25,7 +25,6 @@ const line = (id: number, action: "DEVOLUCIÓN" | "CAMBIO", cents: number, repl 
   quantity: 1,
   returnedCents: cents,
   replacementCents: repl,
-  degraded: false,
 });
 const meta = (id: number, newVariantId: string | null = null) => ({
   productsorderId: id,

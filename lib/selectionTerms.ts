@@ -7,12 +7,13 @@
 // `calculatePrices`, which ignored the return method, while the server asked
 // `buildAgreement` with it, so "Lo envío yo" could turn "nothing comes back"
 // into "money comes back" on one side only (#312875 class).
-import type { valueBasket } from "@/lib/basket";
+import type { CompleteBasket } from "@/lib/basket";
 import { buildAgreement, type Agreement, type Tender } from "@/lib/agreement";
 import { resolveFee, type FeeLegs } from "@/lib/fees";
 import type { ReturnMethod } from "@/lib/returnMethods";
 
-export type ValuedBasket = ReturnType<typeof valueBasket>;
+/** Only a complete valuation carries money: an incomplete one has no terms at all. */
+export type ValuedBasket = CompleteBasket;
 
 export type SelectionTerms = {
   /** resolveFee's answer: both legs, before the self-booked subtraction. */

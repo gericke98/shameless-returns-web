@@ -205,7 +205,7 @@ async function paidFor(selfBooked: boolean, tender: "refund" | "credit") {
   const { planAdmission } = await import("@/lib/settlement/plan");
   const { line, planInput, submission } = await import("./support/planFixtures");
   const agreement = buildAgreement({
-    lines: [{ id: 1, action: "DEVOLUCIÓN", quantity: 1, returnedCents: 5000, replacementCents: 0, degraded: false }],
+    lines: [{ id: 1, action: "DEVOLUCIÓN", quantity: 1, returnedCents: 5000, replacementCents: 0 }],
     returnLegCents: 650,
     outboundLegCents: 0,
     feeCents: 650,

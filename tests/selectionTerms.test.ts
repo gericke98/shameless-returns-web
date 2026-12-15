@@ -12,6 +12,8 @@ function basket(lines: ValuedLine[]): ValuedBasket {
   const returned = lines.reduce((s, l) => s + l.returnedCents, 0);
   const replacement = lines.reduce((s, l) => s + l.replacementCents, 0);
   return {
+    kind: "complete",
+    results: [],
     returnPrice: returned / 100,
     exchangePrice: replacement / 100,
     netAmount: (returned - replacement) / 100,
@@ -19,14 +21,13 @@ function basket(lines: ValuedLine[]): ValuedBasket {
     lines,
     hasItems: lines.length > 0,
     grams: 400,
-    degraded: false,
   };
 }
 const ret = (cents: number): ValuedLine => ({
-  id: 1, action: "DEVOLUCIÓN", quantity: 1, returnedCents: cents, replacementCents: 0, degraded: false,
+  id: 1, action: "DEVOLUCIÓN", quantity: 1, returnedCents: cents, replacementCents: 0,
 });
 const swap = (cents: number, replacement: number): ValuedLine => ({
-  id: 2, action: "CAMBIO", quantity: 1, returnedCents: cents, replacementCents: replacement, degraded: false,
+  id: 2, action: "CAMBIO", quantity: 1, returnedCents: cents, replacementCents: replacement,
 });
 
 describe("selectionTerms", () => {

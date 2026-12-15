@@ -71,10 +71,12 @@ beforeEach(() => {
   out = [];
   err = [];
   process.exitCode = undefined;
-  process.env.AMPHORA_API_KEY = "amphora-key";
-  process.env.AMPHORA_TENANT_ID = "Shameless";
-  process.env.AMPHORA_COMPANY_API_URL = "https://api.amphora.test/prod-integrations-api";
-  process.env.DATABASE_URL = "postgres://synthetic/none";
+  // Stubbed, not assigned: the suite runs in one process, and a DATABASE_URL
+  // left behind here broke tests/neonDriverShape.test.ts in every later run.
+  vi.stubEnv("AMPHORA_API_KEY", "amphora-key");
+  vi.stubEnv("AMPHORA_TENANT_ID", "Shameless");
+  vi.stubEnv("AMPHORA_COMPANY_API_URL", "https://api.amphora.test/prod-integrations-api");
+  vi.stubEnv("DATABASE_URL", "postgres://synthetic/none");
   vi.spyOn(console, "log").mockImplementation((...a) => void out.push(a.join(" ")));
   vi.spyOn(console, "error").mockImplementation((...a) => void err.push(a.join(" ")));
   vi.stubGlobal("fetch", async (url: string, init: any) => {
@@ -87,6 +89,7 @@ afterEach(() => {
   process.argv = argv;
   process.exitCode = undefined;
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 

@@ -1,0 +1,128 @@
+/**
+ * The read-only reconciliation before the complete-listing deploy (plan
+ * 2026-12-14, "Reconciliation"). It READS: the database by SELECT, Shopify
+ * through the existing read helpers, Amphora through the complete reader and
+ * the stock reader. It writes nothing anywhere except its report:
+ *
+ *   .reconcile/amphora-listing-<UTC stamp>.json   (gitignored, mode 0600 —
+ *                                                   it holds order ids)
+ *
+ *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/reconcile-amphora-listing.ts
+ *
+ * The report (lib/server/amphoraReconciliation.ts):
+ *   1. page-1-only vs full match sets from ONE traversal; conflicts added/withdrawn;
+ *   2. the auto-approve preview (D4) for every outstanding order, with the capped forecast;
+ *   3. amphora-sync sizing for F-D: status changes and emails by return, milestone and kind;
+ *   4. receipt shortfalls: open / reopen / resolve, stage progression and alerts due;
+ *   5. the Shopify notifications settlement would cause;
+ *   6. the measured times.
+ * Every source is listed with its read time. INCOMPLETE (exit 1) when any
+ * source is incomplete or an order is not accounted for: such a report cannot
+ * approve a deploy. Output is diagnostic only.
+ */
+import "dotenv/config";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import React from "react";
+import { describeErrorWithStack } from "@/lib/describeError";
+
+// db/queries.ts wraps some exports in React's request-scoped cache(), absent outside Next.
+const R = React as any;
+if (typeof R.cache !== "function") R.cache = (fn: any) => fn;
+
+const intEnv = (name: string, fallback: number) => {
+  const n = Number.parseInt(process.env[name] ?? "", 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+
+async function main() {
+  const { inArray } = await import("drizzle-orm");
+  const { default: db } = await import("@/db/drizzle");
+  const { opsAlerts, receiptShortfalls } = await import("@/db/schema");
+  const queries = await import("@/db/queries");
+  const { readFeeTable } = await import("@/db/fees");
+  const { readAmphoraReturns, LISTING_BUDGET_MS } = await import("@/lib/server/amphoraListing");
+  const { previewAutoApprove } = await import("@/lib/server/autoApprovePreview");
+  const { runReconciliation } = await import("@/lib/server/amphoraReconciliation");
+
+  // The same knobs the cron reads.
+  const cap = intEnv("AUTO_APPROVE_MAX_PER_RUN", 25);
+  const graceDays = intEnv("AUTO_APPROVE_GRACE_DAYS", 2);
+  // Legacy terms and fees read uncached: readFeeTable, not getFeeTable.
+  const deps = { feeTable: readFeeTable, catalogue: queries.getProducts as any };
+
+  const commit = (() => {
+    try {
+      return execFileSync("/usr/bin/git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    } catch {
+      return "(unknown)";
+    }
+  })();
+
+  const report = await runReconciliation(
+    {
+      listing: () =>
+        readAmphoraReturns({ kind: "all" }, { caller: "reconcile-amphora-listing", deadline: Date.now() + LISTING_BUDGET_MS }),
+      outstandingOrders: () => queries.getOrdersWithUnsettledReturns() as any,
+      ordersByIds: async (ids) => {
+        const out = new Map<string, any>();
+        for (const id of ids) {
+          const order = await queries.getOrderByIdFresh(id);
+          if (order) out.set(id, order);
+        }
+        return out;
+      },
+      variantSkus: queries.getVariantSkusByIds,
+      shopifyReturnStatuses: queries.getReturnStatusesByIds,
+      shortfallRows: () => db.select().from(receiptShortfalls),
+      acceptedAlerts: async (keys) => {
+        if (keys.length === 0) return new Map();
+        const rows = await db
+          .select({ key: opsAlerts.dedupeKey, at: opsAlerts.acceptedAt })
+          .from(opsAlerts)
+          .where(inArray(opsAlerts.dedupeKey, keys));
+        return new Map(rows.filter((r) => r.at).map((r) => [r.key, r.at as Date]));
+      },
+      preview: (input) => previewAutoApprove({ ...input, orders: input.orders as any, graceDays, cap, deps }),
+      now: () => new Date(),
+    },
+    commit
+  );
+
+  const dir = join(process.cwd(), ".reconcile");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stamp = report.generatedAt.replace(/[:.]/g, "-");
+  const file = join(dir, `amphora-listing-${stamp}.json`);
+  writeFileSync(file, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+
+  console.log(`${report.status} — ${file}`);
+  for (const why of report.incompleteBecause) console.log(`  incomplete: ${why}`);
+  if (report.matchSets) {
+    const m = report.matchSets;
+    console.log(
+      `  listing: ${m.full.pages} page(s), ${m.full.records} records; matches page 1 ${m.page1.matches} → all ${m.full.matches} ` +
+        `(+${m.added.length} added, ${m.changed.length} changed, ${m.withdrawn.length} withdrawn); ` +
+        `conflicts +${m.conflictsAdded.length} / -${m.conflictsWithdrawn.length}`
+    );
+  }
+  if (report.autoApprove) {
+    const t = report.autoApprove.totals;
+    console.log(`  auto-approve: ${t.evaluated} evaluated, ${t.gateYes} gate-yes, ${t.plannedLines} lines planned, ${t.forecastLines} in the capped forecast`);
+  }
+  if (report.sync) {
+    console.log(`  sync: ${report.sync.changes.length} status change(s); emails ${JSON.stringify(report.sync.emailsByKind)}`);
+  }
+  if (report.shortfalls) {
+    const s = report.shortfalls;
+    console.log(`  shortfalls: ${s.wouldOpen.length} open, ${s.wouldReopen.length} reopen, ${s.wouldResolve.length} resolve, ${s.alertsDue.length} alert(s) due`);
+  }
+  console.log(`  times (ms): ${JSON.stringify(report.timingsMs)}`);
+  if (report.status !== "COMPLETE") process.exitCode = 1;
+}
+
+/** Settles when the run is over; the smoke test awaits it. */
+export const done = main().catch((error) => {
+  console.error("reconcile-amphora-listing failed:", describeErrorWithStack(error));
+  process.exitCode = 2;
+});

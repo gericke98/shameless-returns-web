@@ -1,0 +1,330 @@
+import { describe, expect, it, vi } from "vitest";
+
+// Plan 2026-12-14, "Reconciliation": the report's logic with every source
+// mocked. Never run against production here; fixtures are synthetic.
+
+vi.mock("server-only", () => ({}));
+// The sweep module (for dueStage) imports the DB and the outbox; nothing here may reach them.
+vi.mock("@/db/drizzle", () => ({ default: {}, writeDb: () => { throw new Error("no writes"); } }));
+vi.mock("@/lib/server/opsAlertOutbox", () => ({ enqueueOpsAlerts: () => { throw new Error("no alerts"); } }));
+vi.mock("@/db/queries", () => ({}));
+
+import { runReconciliation, type ReconcileSources, type ReconcileOrder } from "@/lib/server/amphoraReconciliation";
+import type { ListedReturn } from "@/lib/server/amphoraListing";
+import type { PreviewReport } from "@/lib/server/autoApprovePreview";
+
+const NOW = new Date("2026-12-14T12:00:00Z");
+
+const ret = (orderId: string, over: Partial<ListedReturn> = {}): ListedReturn => ({
+  id: `RET ${orderId}1`,
+  order_id: `SHP ${orderId}`,
+  external_id: orderId,
+  internal_status: "RECEIVED",
+  name: `#${orderId}`,
+  carrier: "UPS",
+  carrier_number: `1Z${orderId}`,
+  carrier_url: null,
+  time: "2026-12-01T09:00:00",
+  time_processed: "2026-12-05T09:00:00",
+  items: [{ sku: `SKU${orderId}`, product_id: null, quantity: "1", quantity_received: "1" }],
+  ...over,
+});
+
+const order = (id: string, over: Partial<ReconcileOrder> = {}): ReconcileOrder => ({
+  id,
+  orderNumber: `#${id}`,
+  shippingCountry: "France",
+  returnStatus: "TRAVELLING",
+  locator: `1Z${id}`,
+  lastTrackingKey: null,
+  lastTrackingLocator: null,
+  returnMethod: "COLLECTION",
+  products: [{ id: Number(id) * 10, variant_id: `${id}`, quantity: 1, return_id: `gid://shopify/Return/${id}`, refunded: false, confirmed: true }],
+  ...over,
+});
+
+const emptyPreview = (orders: ReconcileOrder[]): PreviewReport => ({
+  orders: orders.map((o) => ({
+    order: String(o.orderNumber), orderId: String(o.id), gate: { settle: false, reason: "no-amphora-record" },
+    amphoraReturnId: null, existing: [], submissions: [], error: null,
+  })),
+  forecast: { cap: 25, capped: false, admissions: [], lines: 0 },
+  totals: { evaluated: orders.length, gateYes: 0, plannedLines: 0, forecastLines: 0, held: {}, errors: 0 },
+});
+
+function sources(over: Partial<ReconcileSources> & { pages?: ListedReturn[][]; orders?: ReconcileOrder[] } = {}): ReconcileSources {
+  const pages = over.pages ?? [[]];
+  const records = pages.flat();
+  const pageOf = new Map<string, number>();
+  pages.forEach((p, i) => p.forEach((r) => pageOf.has(r.id) || pageOf.set(r.id, i + 1)));
+  const orders = over.orders ?? [];
+  return {
+    listing: async () => ({ ok: true, records, pages: pages.length, rawCount: records.length, duplicates: 0, pageOf }),
+    outstandingOrders: async () => orders,
+    ordersByIds: async (ids) => new Map(orders.filter((o) => ids.includes(String(o.id))).map((o) => [String(o.id), o])),
+    variantSkus: async (ids) => Object.fromEntries(ids.map((id) => [id, `SKU${id}`])),
+    shopifyReturnStatuses: async (ids) => Object.fromEntries(ids.map((id) => [id, "OPEN"])),
+    shortfallRows: async () => [],
+    acceptedAlerts: async () => new Map(),
+    preview: async (input) => emptyPreview(input.orders),
+    now: () => NOW,
+    ...over,
+  };
+}
+
+describe("reconciliation — page 1 vs every page, from one traversal", () => {
+  it("lists a page-2 match as added and a page-2 contradiction as a withdrawn match plus an added conflict", async () => {
+    const report = await runReconciliation(
+      sources({
+        pages: [
+          [ret("100"), ret("200")],
+          [ret("300"), ret("9", { id: "RET 92", order_id: "SHP 9", external_id: "200" })],
+        ],
+      }),
+      "abc123"
+    );
+
+    expect(report.matchSets).toMatchObject({
+      page1: { records: 2, matches: 2, conflicts: 0 },
+      full: { records: 4, pages: 2, matches: 2 },
+      added: [{ orderId: "300", amphoraReturnId: "RET 3001" }],
+      changed: [],
+      withdrawn: [{ orderId: "200", amphoraReturnId: "RET 2001" }],
+    });
+    expect(report.matchSets!.conflictsAdded.map((c) => c.amphoraId)).toEqual(["RET 92"]);
+    expect(report.matchSets!.conflictsWithdrawn).toEqual([]);
+    expect(report.commit).toBe("abc123");
+  });
+
+  it("an unreadable listing makes the report INCOMPLETE with no sections", async () => {
+    const report = await runReconciliation(
+      sources({
+        listing: async () => ({
+          ok: false,
+          failure: { kind: "http", status: 503, code: null, path: "/returns", page: 2, detail: "503", tenant: "Shameless", caller: "reconcile-amphora-listing" } as any,
+        }),
+      }),
+      "abc"
+    );
+    expect(report.status).toBe("INCOMPLETE");
+    expect(report.incompleteBecause[0]).toMatch(/^amphora-listing: GET \/returns page 2/);
+    expect(report.matchSets).toBeNull();
+    expect(report.autoApprove).toBeNull();
+    expect(report.sources.map((s) => [s.source, s.complete])).toEqual([["amphora-listing", false]]);
+  });
+});
+
+describe("reconciliation — completeness", () => {
+  it("COMPLETE lists every source with its read time", async () => {
+    const report = await runReconciliation(sources({ pages: [[ret("100")]], orders: [order("100")] }), "abc");
+    expect(report.status).toBe("COMPLETE");
+    expect(report.sources.map((s) => s.source)).toEqual([
+      "amphora-listing",
+      "db:outstanding-orders",
+      "db:receipt-shortfalls",
+      "db:orders-by-id",
+      "db:ops-alerts",
+      "shopify:variant-skus",
+      "shopify:return-statuses",
+      "amphora-stock (inside admission)",
+      "shopify:admission-reads (inside admission)",
+    ]);
+    for (const s of report.sources) expect(Date.parse(s.finishedAt)).toBeGreaterThanOrEqual(Date.parse(s.startedAt));
+    expect(report.timingsMs).toEqual(expect.objectContaining({ listing: expect.any(Number), dbBatch: expect.any(Number), decisions: expect.any(Number) }));
+  });
+
+  it("an order the preview did not account for, or one that errored, makes it INCOMPLETE", async () => {
+    const report = await runReconciliation(
+      sources({
+        orders: [order("100"), order("200")],
+        preview: async (input) => {
+          const p = emptyPreview(input.orders.slice(0, 1));
+          p.orders[0].error = "shopify timeout";
+          return p;
+        },
+      }),
+      "abc"
+    );
+    expect(report.status).toBe("INCOMPLETE");
+    expect(report.incompleteBecause).toEqual(["order 200 not accounted for in the preview", "order 100: shopify timeout"]);
+  });
+
+  it("a Shopify read failure, or Amphora stock unreadable inside admission, makes it INCOMPLETE", async () => {
+    const report = await runReconciliation(
+      sources({
+        orders: [order("100")],
+        shopifyReturnStatuses: async () => { throw new Error("HTTP error! status: 502"); },
+        preview: async (input) => {
+          const p = emptyPreview(input.orders);
+          p.orders[0].submissions = [{
+            source: "persisted", submissionId: "s1", requested: [1000], expanded: [], basket: [1000], outcome: "held",
+            heldReason: "stock-unreadable:amphora-http:503", stockShort: null, stockSimulated: false, newOps: [],
+          }];
+          return p;
+        },
+      }),
+      "abc"
+    );
+    expect(report.incompleteBecause).toEqual([
+      "shopify:return-statuses: HTTP error! status: 502",
+      "amphora stock unreadable for 100: stock-unreadable:amphora-http:503",
+    ]);
+    expect(report.sources.find((s) => s.source === "amphora-stock (inside admission)")!.complete).toBe(false);
+  });
+});
+
+describe("reconciliation — amphora-sync sizing (informational, for F-D)", () => {
+  it("applies the sync's ownership checks, then counts decideWebhookActions by return, milestone and kind", async () => {
+    const report = await runReconciliation(
+      sources({
+        pages: [[
+          ret("100"),                                                   // ours, TRAVELLING → RECEIVED
+          ret("200"),                                                   // domestic: skipped
+          ret("300", { external_id: null }),                            // orphan with no confirmed line: skipped
+          ret("400", { internal_status: "APROVED", carrier_number: "1ZNEW" }), // carrier arrives
+          ret("500"),                                                   // no order row; ours → unknown-order alert
+        ]],
+        orders: [
+          order("100"),
+          order("200", { shippingCountry: "Spain" }),
+          order("300", { products: [{ id: 3000, variant_id: "300", quantity: 1, confirmed: false }] }),
+          order("400", { locator: null, returnStatus: "PENDING" }),
+        ],
+      }),
+      "abc"
+    );
+    const sync = report.sync!;
+    expect(sync.skipped).toEqual({ noOrder: 1, domestic: 1, unknownCountry: 0, orphanNoConfirmedLine: 1 });
+    expect(sync.unknownOrderAlerts).toEqual(["RET 5001"]);
+    expect(sync.changes.map((c) => [c.orderId, c.from, c.to, c.emails])).toEqual([
+      ["100", "TRAVELLING", "RECEIVED", ["returnReceived"]],
+      ["400", "PENDING", "APROVED", ["collectionScheduled"]],
+    ]);
+    expect(sync.emailsByKind).toEqual({ collectionScheduled: 1, returnReceived: 1, trackingInTransit: 0, trackingProblem: 0 });
+    expect(sync.byMilestone).toEqual({ RECEIVED: 1, APROVED: 1 });
+  });
+});
+
+describe("reconciliation — receipt shortfalls simulated, with stage progression", () => {
+  const shortRet = (id: string) => ret(id, { items: [{ sku: `SKU${id}`, product_id: null, quantity: "1", quantity_received: "0" }] });
+  const row = (over: Record<string, unknown>) => ({
+    id: "row-1", amphoraReturnId: "RET 1001", orderId: "100", sku: "SKU100", shopifyReturnIds: [],
+    declaredQty: 1, receivedQty: 0, firstSeenAt: new Date("2026-12-01"), lastSeenAt: new Date("2026-12-01"),
+    resolvedAt: null, alertStage: 0, firstAlertAcceptedAt: null, reopenCount: 0, ...over,
+  }) as any;
+
+  it("opens a new case and owes its stage-1 alert; an accepted stage-1 alert 8 days old advances and owes stage 2", async () => {
+    const report = await runReconciliation(
+      sources({
+        pages: [[shortRet("100"), shortRet("200")]],
+        orders: [order("100"), order("200")],
+        shortfallRows: async () => [row({})],
+        acceptedAlerts: async (keys) => {
+          expect(keys).toContain("shortfall:row-1:open0:stage1");
+          return new Map([["shortfall:row-1:open0:stage1", new Date("2026-12-06T00:00:00Z")]]);
+        },
+      }),
+      "abc"
+    );
+    const s = report.shortfalls!;
+    expect(s.wouldOpen).toEqual([{ amphoraReturnId: "RET 2001", orderId: "200", sku: "SKU200", declared: 1, received: 0 }]);
+    expect(s.stillOpen).toEqual([{ id: "row-1", amphoraReturnId: "RET 1001", orderId: "100", sku: "SKU100" }]);
+    expect(s.stageAdvances).toEqual([{ id: "row-1", from: 0, to: 1 }]);
+    expect(s.alertsDue).toEqual([
+      { dedupeKey: "shortfall:row-1:open0:stage2", orderId: "100", sku: "SKU100", stage: 2 },
+      { dedupeKey: "shortfall:(new RET 2001|SKU200):open0:stage1", orderId: "200", sku: "SKU200", stage: 1 },
+    ]);
+  });
+
+  it("reopens a resolved case seen short again, and resolves an open case whose count is now right", async () => {
+    const report = await runReconciliation(
+      sources({
+        pages: [[shortRet("100"), ret("200")]],
+        orders: [order("100"), order("200")],
+        shortfallRows: async () => [
+          row({ resolvedAt: new Date("2026-12-10"), alertStage: 1, reopenCount: 0 }),
+          row({ id: "row-2", amphoraReturnId: "RET 2001", orderId: "200", sku: "SKU200" }),
+        ],
+      }),
+      "abc"
+    );
+    const s = report.shortfalls!;
+    expect(s.wouldReopen).toEqual([{ id: "row-1", amphoraReturnId: "RET 1001", orderId: "100", sku: "SKU100", reopenCount: 1 }]);
+    expect(s.wouldResolve).toEqual([{ id: "row-2", amphoraReturnId: "RET 2001", orderId: "200", sku: "SKU200", why: "count-corrected" }]);
+    expect(s.alertsDue.map((a) => a.dedupeKey)).toEqual(["shortfall:row-1:open1:stage1"]);
+  });
+});
+
+describe("reconciliation — settlement notification intent", () => {
+  it("lists planned and existing requests with their notification intent", async () => {
+    const report = await runReconciliation(
+      sources({
+        orders: [order("100")],
+        preview: async (input) => {
+          const p = emptyPreview(input.orders);
+          p.orders[0].submissions = [{
+            source: "persisted", submissionId: "s1", requested: [1000], expanded: [1000], basket: [1000], outcome: "plan",
+            heldReason: null, stockShort: null, stockSimulated: false,
+            newOps: [{ kind: "process_refund", members: [1000], amountCents: 4500, currency: "EUR", after: null, scopeKey: "money:s1:1000", notification: "notifies" }],
+          }];
+          p.orders[0].existing = [{ submissionId: "s1", ops: [{
+            id: "op-1", kind: "exchange_order", members: [1001], amountCents: 0, currency: "EUR", after: null, scopeKey: "exchange:s1:1001",
+            notification: "notifies", state: "done", dispatchedAt: null, effectRef: "gid://shopify/Order/1",
+          }] }];
+          return p;
+        },
+      }),
+      "abc"
+    );
+    expect(report.settlementNotifications).toEqual([
+      { order: "#100", submissionId: "s1", kind: "process_refund", members: [1000], notification: "notifies", source: "planned", state: null },
+      { order: "#100", submissionId: "s1", kind: "exchange_order", members: [1001], notification: "notifies", source: "existing", state: "done" },
+    ]);
+  });
+});
+
+describe("scripts/reconcile-amphora-listing.ts (smoke, every source mocked)", () => {
+  it("writes one report under .reconcile/ with mode 0600, and exits 1 when INCOMPLETE", async () => {
+    vi.resetModules();
+    const written: Array<{ path: string; data: string; opts: any }> = [];
+    const dirs: Array<{ path: string; opts: any }> = [];
+    vi.doMock("node:fs", async (importOriginal) => ({
+      ...(await importOriginal<any>()),
+      mkdirSync: (path: string, opts: any) => void dirs.push({ path, opts }),
+      writeFileSync: (path: string, data: string, opts: any) => void written.push({ path, data, opts }),
+    }));
+    vi.doMock("dotenv/config", () => ({}));
+    vi.doMock("@/db/drizzle", () => ({
+      default: { select: () => ({ from: () => ({ where: async () => [], then: (r: any) => r([]) }) }) },
+    }));
+    vi.doMock("@/db/queries", () => ({
+      getOrdersWithUnsettledReturns: async () => [],
+      getOrderByIdFresh: async () => null,
+      getVariantSkusByIds: async () => ({}),
+      getReturnStatusesByIds: async () => ({}),
+      getProducts: async () => [],
+    }));
+    vi.doMock("@/db/fees", () => ({ readFeeTable: async () => ({}) }));
+    vi.doMock("@/lib/server/autoApprovePreview", () => ({ previewAutoApprove: async () => emptyPreview([]) }));
+    vi.doMock("@/lib/server/amphoraListing", async (importOriginal) => ({
+      ...(await importOriginal<any>()),
+      readAmphoraReturns: async () => ({
+        ok: false,
+        failure: { kind: "deadline", page: 2, detail: "budget spent", tenant: "Shameless", caller: "reconcile-amphora-listing" },
+      }),
+    }));
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    process.exitCode = undefined;
+
+    await (await import("../scripts/reconcile-amphora-listing")).done;
+
+    expect(dirs).toEqual([{ path: expect.stringMatching(/\/\.reconcile$/), opts: { recursive: true, mode: 0o700 } }]);
+    expect(written).toHaveLength(1);
+    expect(written[0].path).toMatch(/\/\.reconcile\/amphora-listing-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.json$/);
+    expect(written[0].opts).toEqual({ mode: 0o600 });
+    expect(JSON.parse(written[0].data)).toMatchObject({ status: "INCOMPLETE", matchSets: null });
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+    log.mockRestore();
+  });
+});

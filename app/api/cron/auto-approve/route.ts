@@ -13,6 +13,7 @@ import {
 } from "@/db/queries";
 import { matchConflictAlert, matchReturnsToOrderIds, autoApproveReportableConflicts } from "@/lib/amphoraReturnMatch";
 import { decideAutoApprove, type GateLine } from "@/lib/autoApproveGate";
+import { admitUnderCap, capReached, countsAgainstCap } from "@/lib/autoApproveCap";
 import { submissionForRow, uncachedLegacyDeps } from "@/lib/settlement/legacy";
 import { systemTarget } from "@/lib/server/identity";
 import { submissionOfRow } from "@/lib/settlement/ledger";
@@ -192,8 +193,9 @@ export async function GET(req: Request) {
   let budgetExhausted = false;
   const startedAt = Date.now();
 
+  // The capacity rules are shared with the preview's capped forecast (lib/autoApproveCap.ts).
   for (const order of orders as any[]) {
-    if (settledCount >= cap) {
+    if (capReached(cap, settledCount)) {
       capped = true;
       break;
     }
@@ -238,8 +240,9 @@ export async function GET(req: Request) {
       // when armed: a dry run writes nothing.
       const bySubmission = new Map<string, number[]>();
       const lineIds = verdict.lines.map((line) => Number(line.id));
-      if (lineIds.length > cap - settledCount) capped = true;
-      for (const id of lineIds.slice(0, Math.max(0, cap - settledCount))) {
+      const { take, cut } = admitUnderCap(lineIds, cap, settledCount);
+      if (cut) capped = true;
+      for (const id of take) {
         if (dry) {
           const existing = await submissionOfRow(id);
           settledCount += 1;
@@ -267,7 +270,7 @@ export async function GET(req: Request) {
           deadline: startedAt + BUDGET_MS,
         });
         for (const line of report.lines) {
-          if (line.status.startsWith("held:")) {
+          if (!countsAgainstCap(line.status)) {
             held.push({ order: label, reason: line.status });
             continue;
           }

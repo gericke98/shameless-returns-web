@@ -913,17 +913,18 @@ describe("auto-approve cron — the capped forecast is admitted membership plus 
 
     const body = await (await dryCall()).json();
 
-    expect(body.forecast.admissions.map((a: any) => [a.order, a.countsLines, a.existingExecution.ready.map((o: any) => o.id)])).toEqual([
-      ["#1001", 1, ["op-r"]],
+    expect(body.forecast.admissions.map((a: any) => [a.order, a.requested, a.countsLines, a.freeableLines, a.existingExecution.ready.map((o: any) => o.id)])).toEqual([
+      ["#1001", [10011], 1, 1, ["op-r"]],
     ]);
-    expect(body.forecast.contingent).toEqual([
-      { order: "#1002", orderId: "1002", rows: [{ row: 10022, requiresFreedLines: 1 }] },
-      { order: "#1003", orderId: "1003", rows: [{ row: 10033, requiresFreedLines: 1 }] },
+    // #1001's one counted line can be freed by a rejection, which opens one line of capacity at a later order.
+    expect(body.forecast.contingent.map((c: any) => [c.order, c.row, c.requiresFreedLines, c.freeableBefore, c.requested, c.submissions.map((x: any) => x.expanded)])).toEqual([
+      ["#1002", 10022, 1, 1, [10022], [[10022]]],
+      ["#1003", 10033, 1, 1, [10033], [[10033]]],
     ]);
     expect(body.forecast.basis).toMatch(/assumes every effect succeeds/);
   });
 
-  it("a multi-line credit submission crossing the cap: the card covers exactly the rows that fit, the rest are contingent", async () => {
+  it("Codex P1: a multi-line credit submission crossing the cap — the card covers exactly the rows that fit; the third row is NOT contingent (the run sliced the order before settling, and nothing earlier can free a line)", async () => {
     state.orders = [order("1001", ["v1", "v2", "v3"])];
     state.skus = { v1: "SKU1", v2: "SKU2", v3: "SKU3" };
     state.shopifyStatuses = { "gid://shopify/Return/v1": "OPEN", "gid://shopify/Return/v2": "OPEN", "gid://shopify/Return/v3": "OPEN" };
@@ -937,9 +938,56 @@ describe("auto-approve cron — the capped forecast is admitted membership plus 
     expect(body.forecast.admissions[0].submission.newOps.map((o: any) => [o.kind, o.members, o.amountCents])).toEqual([
       ["gift_card", [10011, 10012], 9000],
     ]);
-    expect(body.forecast.contingent).toEqual([{ order: "#1001", orderId: "1001", rows: [{ row: 10013, requiresFreedLines: 1 }] }]);
+    expect(body.forecast.contingent).toEqual([]);
+    expect(body.forecast.capped).toBe(true);
     // The uncapped plan still shows the whole basket.
     expect(body.orders[0].submissions[0].newOps[0]).toMatchObject({ members: [10011, 10012, 10013], amountCents: 13500 });
+  });
+});
+
+describe("auto-approve cron — contingent rows only where a prior transition can reach them (Codex P1)", () => {
+  const dryCall = async () => call({ authorization: "Bearer s3cret" }, "?dry=1");
+
+  it("an exchange sibling admission already expanded to is not contingent; a row one freed line reaches is, with its regrouped outcome", async () => {
+    // #1000 (one line) then #1001 (three lines); cap 2. #1001 is entered with capacity 1.
+    state.orders = [order("1000", ["v1"]), order("1001", ["v1", "v2", "v3"])];
+    state.skus = { v1: "SKU1", v2: "SKU2", v3: "SKU3" };
+    state.shopifyStatuses = { "gid://shopify/Return/v1": "OPEN", "gid://shopify/Return/v2": "OPEN", "gid://shopify/Return/v3": "OPEN" };
+    state.returns = [amphoraReturn("1000", ["SKU1"]), amphoraReturn("1001", ["SKU1", "SKU2", "SKU3"])];
+    // Asking #1001 for row 10011 expands to its exchange sibling 10013.
+    state.prepared["sub-1001"] = {
+      kind: "plan", submissionId: "sub-1001", seenSeq: 0, requested: [10011], expanded: [10011, 10013], basket: [10011, 10012, 10013],
+      existing: [], stockSimulated: false, reverseFulfillment: [], gaps: [], reads: [],
+      ops: [{ id: "op-x", kind: "exchange_order", scope_key: "exchange:sub-1001", members: [10011, 10013], after: null, amount_cents: 0, currency: "EUR",
+        request: { kind: "exchange_order", variables: { options: {} }, check: {} } }],
+    };
+    process.env.AUTO_APPROVE_MAX_PER_RUN = "2";
+
+    const body = await (await dryCall()).json();
+
+    expect(body.forecast.admissions.map((a: any) => [a.order, a.requested, a.submission.expanded, a.countsLines, a.freeableLines])).toEqual([
+      ["#1000", [10001], [10001], 1, 1],
+      ["#1001", [10011], [10011, 10013], 2, 2],
+    ]);
+    // 10012 needs one line freed and #1000 can free one; 10013 was already admitted with 10011.
+    expect(body.forecast.contingent.map((c: any) => [c.order, c.row, c.requiresFreedLines, c.freeableBefore, c.requested])).toEqual([
+      ["#1001", 10012, 1, 1, [10011, 10012]],
+    ]);
+  });
+
+  it("nothing is contingent behind admissions that cannot be rejected (a held outcome frees nothing)", async () => {
+    threeEligibleOrders();
+    state.prepared["sub-1001"] = { kind: "held", reason: "taken-by-hand", submissionId: "sub-1001", requested: [10011], expanded: null, basket: [10011], gaps: [], reads: [], holdId: null };
+    process.env.AUTO_APPROVE_MAX_PER_RUN = "1";
+
+    const body = await (await dryCall()).json();
+
+    // #1001 counts nothing, so #1002 is admitted; #1002's line could be rejected, freeing room for #1003.
+    expect(body.forecast.admissions.map((a: any) => [a.order, a.countsLines, a.freeableLines])).toEqual([
+      ["#1001", 0, 0],
+      ["#1002", 1, 1],
+    ]);
+    expect(body.forecast.contingent.map((c: any) => [c.order, c.row, c.requiresFreedLines])).toEqual([["#1003", 10033, 1]]);
   });
 });
 

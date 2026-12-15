@@ -53,8 +53,11 @@ const okShopify = (returns: Array<{ id: string; status: string; lines: Array<str
 });
 const okAmphora = (records: Array<{ id: string; order_id: string; external_id: string | null; internal_status: string }> = []): AmphoraReturnsListing => ({
   ok: true,
-  // A validated listing record always carries `items` (lib/server/amphoraListing.ts).
-  records: records.map((r) => ({ items: [], ...r })),
+  // A validated listing record carries every key R6 requires (lib/server/amphoraListing.ts).
+  records: records.map((r) => ({
+    name: null, time: null, time_approved: null, time_received: null, time_processed: null,
+    time_carrier_delivered: null, carrier: null, carrier_number: null, carrier_url: null, items: [], ...r,
+  })),
   pages: 1,
   createdAfter: "2026-11-19T09:00:00",
 });

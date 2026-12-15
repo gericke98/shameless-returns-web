@@ -29,20 +29,32 @@ const order = (over: { refunded?: boolean[] } = {}) => ({
       return_id: "gid://shopify/Return/1" },
   ],
 });
-const amphora = (received: { a: string; b: string }, over: Record<string, unknown> = {}) => ({
-  id: `RET 179000000000000001`,
-  order_id: `SHP ${ORDER_ID}`,
-  external_id: ORDER_ID,
-  name: "#312246",
-  internal_status: "RECEIVED",
-  time_received: "2026-10-17T09:00:00",
-  time_processed: "2026-10-17T09:05:00",
-  items: [
-    { sku: "20240800", quantity: "1", quantity_received: received.a },
-    { sku: "20252901", quantity: "1", quantity_received: received.b },
-  ],
-  ...over,
-});
+/** A synthetic listing record with every key R6 requires (required-nullable ones as null). */
+const amphora = (received: { a: string; b: string }, over: Record<string, unknown> = {}) => {
+  const { items, ...rest } = over as { items?: Array<Record<string, unknown>> };
+  return {
+    id: `RET 179000000000000001`,
+    order_id: `SHP ${ORDER_ID}`,
+    external_id: ORDER_ID,
+    name: "#312246",
+    internal_status: "RECEIVED",
+    time: null,
+    time_approved: null,
+    time_received: "2026-10-17T09:00:00",
+    time_processed: "2026-10-17T09:05:00",
+    time_carrier_delivered: null,
+    carrier: null,
+    carrier_number: null,
+    carrier_url: null,
+    items: (
+      items ?? [
+        { sku: "20240800", quantity: "1", quantity_received: received.a },
+        { sku: "20252901", quantity: "1", quantity_received: received.b },
+      ]
+    ).map((i) => ({ sku: null, product_id: null, ...i })),
+    ...rest,
+  };
+};
 
 const world = {
   returns: [] as any[],

@@ -171,12 +171,18 @@ function order(id: string, variantIds: string[]) {
     })),
   };
 }
+/** A synthetic listing record with every key R6 requires (required-nullable ones as null). */
 function amphoraReturn(orderId: string, skus: string[], over: any = {}) {
+  const { items, ...rest } = over;
   return {
     id: `SHP ${orderId}`, order_id: `SHP ${orderId}`, name: `#${orderId}`, external_id: orderId,
-    internal_status: "RECEIVED", time_received: RECEIVED_LONG_AGO,
-    items: skus.map((sku) => ({ sku, quantity: "1", quantity_received: "1" })),
-    ...over,
+    internal_status: "RECEIVED",
+    time: null, time_approved: null, time_received: RECEIVED_LONG_AGO, time_processed: null, time_carrier_delivered: null,
+    carrier: null, carrier_number: null, carrier_url: null,
+    items: (items ?? skus.map((sku: string) => ({ sku, quantity: "1", quantity_received: "1" }))).map((i: any) => ({
+      sku: null, product_id: null, ...i,
+    })),
+    ...rest,
   };
 }
 

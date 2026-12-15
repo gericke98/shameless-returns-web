@@ -302,8 +302,8 @@ describe("reader — records (R6)", () => {
   it('"0" and 0 counts survive, kept distinct as sent; unknown fields survive at every level', async () => {
     const r = rec("RET 1", {
       items: [
-        { sku: "1", quantity: "1", quantity_received: "0", extra: { nested: [1] } },
-        { sku: "2", quantity: 1, quantity_received: 0 },
+        { sku: "1", product_id: null, quantity: "1", quantity_received: "0", extra: { nested: [1] } },
+        { sku: "2", product_id: null, quantity: 1, quantity_received: 0 },
       ],
       surprise: { deep: { deeper: true } },
     });
@@ -395,6 +395,86 @@ describe("cancel-stray adapter (C2)", () => {
     expect(await readAmphoraReturnsSince(new Date("2026-11-01T00:00:00Z"))).toEqual({
       ok: false,
       reason: expect.stringMatching(/^GET \/returns page 2: unknown shape at return_orders\.0\.id \[cancel-stray, tenant Shameless\]$/),
+    });
+  });
+});
+
+// ── Review F8 (Codex 2026-12-14): required-nullable keys, the approved id
+// grammar, raw-copy dedupe; test gap 2: a deadline that expires DURING parsing.
+
+describe("reader — required-nullable keys (R6)", () => {
+  const recordKeys = ["name", "time", "time_approved", "time_received", "time_processed", "time_carrier_delivered", "carrier", "carrier_number", "carrier_url"];
+  it.each(recordKeys)("a record without the key %s is a shape failure; with it null, it reads", async (key) => {
+    const missing: Record<string, unknown> = rec("RET 1");
+    delete missing[key];
+    http.request.mockResolvedValueOnce(page([missing], null));
+    expect(await readAmphoraReturns({ kind: "all" }, opts())).toEqual({
+      ok: false,
+      failure: expect.objectContaining({ kind: "shape", paths: [`return_orders.0.${key}`] }),
+    });
+    http.request.mockResolvedValueOnce(page([rec("RET 1", { [key]: null })], null));
+    expect((await readAmphoraReturns({ kind: "all" }, opts())).ok).toBe(true);
+  });
+
+  it.each(["sku", "product_id"])("an item without the key %s is a shape failure", async (key) => {
+    const item: Record<string, unknown> = { sku: "1", product_id: "p1", quantity: "1", quantity_received: "1" };
+    delete item[key];
+    http.request.mockResolvedValueOnce(page([rec("RET 1", { items: [item] })], null));
+    expect(await readAmphoraReturns({ kind: "all" }, opts())).toEqual({
+      ok: false,
+      failure: expect.objectContaining({ kind: "shape", paths: [`return_orders.0.items.0.${key}`] }),
+    });
+  });
+
+  it.each([["a line feed", "RET 1\n2"], ["a carriage return", "RET 1\r2"], ["a line separator", "RET 1 2"]])(
+    "an id with %s inside is a shape failure (the approved /^\\S(.*\\S)?$/)",
+    async (_, id) => {
+      http.request.mockResolvedValueOnce(page([rec(id)], null));
+      expect(await readAmphoraReturns({ kind: "all" }, opts())).toEqual({
+        ok: false,
+        failure: expect.objectContaining({ kind: "shape", paths: ["return_orders.0.id"] }),
+      });
+    }
+  );
+});
+
+describe("reader — dedupe on the raw record (R7)", () => {
+  // JSON.parse makes `__proto__` an own data key, as axios does for a body.
+  const withProto = (value: unknown) => JSON.parse(JSON.stringify({ ...rec("RET 1") }).replace(/^\{/, `{"__proto__":${JSON.stringify(value)},`));
+
+  it("two copies that differ only in an own __proto__ key are inconsistent, never collapsed", async () => {
+    http.request.mockResolvedValueOnce(page([withProto({ a: 1 }), withProto({ a: 2 })], null));
+    expect(await readAmphoraReturns({ kind: "all" }, opts())).toEqual({
+      ok: false,
+      failure: expect.objectContaining({ kind: "inconsistent", returnId: "RET 1", paths: ["__proto__.a"] }),
+    });
+  });
+
+  it("the record returned is the raw one, every own key included", async () => {
+    http.request.mockResolvedValueOnce(page([withProto({ a: 1 })], null));
+    const read = await readAmphoraReturns({ kind: "all" }, opts());
+    expect(read.ok && Object.prototype.hasOwnProperty.call(read.records[0], "__proto__")).toBe(true);
+  });
+});
+
+describe("reader — deadline during parsing (R4)", () => {
+  it("a clock that passes the deadline while the page's records are validated refuses the page", async () => {
+    let t = NOW;
+    vi.spyOn(Date, "now").mockImplementation(() => t);
+    const slow = rec("RET 1");
+    // Validating this record takes the run past its deadline: the request
+    // itself returned in time.
+    Object.defineProperty(slow, "internal_status", {
+      enumerable: true,
+      get() {
+        t = NOW + 30_000;
+        return "PENDING";
+      },
+    });
+    http.request.mockResolvedValueOnce(page([slow], null));
+    expect(await readAmphoraReturns({ kind: "all" }, opts({ deadline: NOW + 25_000 }))).toMatchObject({
+      ok: false,
+      failure: { kind: "deadline", page: 1 },
     });
   });
 });

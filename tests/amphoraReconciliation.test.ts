@@ -25,7 +25,10 @@ const ret = (orderId: string, over: Partial<ListedReturn> = {}): ListedReturn =>
   carrier_number: `1Z${orderId}`,
   carrier_url: null,
   time: "2026-12-01T09:00:00",
+  time_approved: null,
+  time_received: null,
   time_processed: "2026-12-05T09:00:00",
+  time_carrier_delivered: null,
   items: [{ sku: `SKU${orderId}`, product_id: null, quantity: "1", quantity_received: "1" }],
   ...over,
 });

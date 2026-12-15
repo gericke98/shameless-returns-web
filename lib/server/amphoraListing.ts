@@ -103,8 +103,8 @@ function queryParams(query: ReturnsQuery): Record<string, string> | null {
 
 // ── Record schema (R6) ───────────────────────────────────────────────────────
 
-/** Non-blank, no surrounding whitespace: a record whose id needs trimming is refused, not trimmed. */
-const ID_SHAPE = /^\S(?:[\s\S]*\S)?$/;
+/** The approved grammar (R6): non-blank, no surrounding whitespace, no line break anywhere. A record whose id needs trimming is refused, not trimmed. */
+const ID_SHAPE = /^\S(.*\S)?$/;
 const StableId = z.string().regex(ID_SHAPE);
 
 const STAMP =
@@ -129,7 +129,8 @@ export function isAmphoraInstant(stamp: string): boolean {
 }
 
 const Stamp = z.string().refine(isAmphoraInstant, { message: "not an Amphora timestamp" });
-const OptionalStamp = Stamp.nullable().optional();
+/** Required-nullable: the key must be present; its value is a timestamp or null. */
+const NullableStamp = Stamp.nullable();
 
 /** A count: a non-negative safe integer, or a string of at most 15 digits that converts to one. The original form is kept. */
 const Count = z.union([
@@ -140,9 +141,11 @@ const Count = z.union([
     .refine((s) => Number.isSafeInteger(Number(s)), { message: "not a safe integer" }),
 ]);
 
+// `string | null` fields are REQUIRED-nullable (R6): an absent key is a shape
+// failure, an explicit null is a value.
 const ListedItem = z.looseObject({
-  sku: z.string().nullable().optional(),
-  product_id: z.string().nullable().optional(),
+  sku: z.string().nullable(),
+  product_id: z.string().nullable(),
   quantity: Count,
   quantity_received: Count,
 });
@@ -159,15 +162,15 @@ export const ListedReturnSchema = z.looseObject({
   /** Ours: the Shopify order id, set by every return this app creates. Null on Amphora's own. */
   external_id: StableId.nullable(),
   internal_status: z.string().regex(/\S/),
-  name: z.string().nullable().optional(),
-  time: OptionalStamp,
-  time_approved: OptionalStamp,
-  time_received: OptionalStamp,
-  time_processed: OptionalStamp,
-  time_carrier_delivered: OptionalStamp,
-  carrier: z.string().nullable().optional(),
-  carrier_number: z.string().nullable().optional(),
-  carrier_url: z.string().nullable().optional(),
+  name: z.string().nullable(),
+  time: NullableStamp,
+  time_approved: NullableStamp,
+  time_received: NullableStamp,
+  time_processed: NullableStamp,
+  time_carrier_delivered: NullableStamp,
+  carrier: z.string().nullable(),
+  carrier_number: z.string().nullable(),
+  carrier_url: z.string().nullable(),
   items: z.array(ListedItem),
 });
 
@@ -241,7 +244,9 @@ function differingPaths(a: unknown, b: unknown, at = ""): string[] {
   const keys = new Set([...Object.keys(a as object), ...Object.keys(b as object)]);
   const out: string[] = [];
   for (const k of Array.from(keys)) {
-    out.push(...differingPaths((a as any)[k], (b as any)[k], at ? `${at}.${k}` : k));
+    // Own properties only: a raw JSON key named `__proto__` is data, not the prototype.
+    const own = (o: unknown) => (Object.prototype.hasOwnProperty.call(o, k) ? (o as any)[k] : undefined);
+    out.push(...differingPaths(own(a), own(b), at ? `${at}.${k}` : k));
   }
   return out;
 }
@@ -376,25 +381,30 @@ export async function readAmphoraReturns(query: ReturnsQuery, opts: ReadOptions)
       return fail({ kind: "shape", page, paths, detail: `page shape: ${paths.join(", ")}`, tenant, caller });
     }
     for (let i = 0; i < parsed.data.return_orders.length; i += 1) {
-      const rec = ListedReturnSchema.safeParse(parsed.data.return_orders[i]);
+      // The record as Amphora sent it. The schema only VALIDATES it: zod's
+      // parsed copy drops an own `__proto__` key, so the copy kept, compared
+      // and returned is the raw one, every field included (R7).
+      const raw = parsed.data.return_orders[i];
+      const rec = ListedReturnSchema.safeParse(raw);
       if (!rec.success) {
         const paths = rec.error.issues.map((issue) => ["return_orders", i, ...issue.path].join("."));
         return fail({ kind: "shape", page, paths, detail: `record shape: ${paths.join(", ")}`, tenant, caller });
       }
+      const record = raw as ListedReturn;
       rawCount += 1;
-      const prior = kept.get(rec.data.id);
+      const prior = kept.get(record.id);
       if (!prior) {
-        kept.set(rec.data.id, { record: rec.data, page });
-        records.push(rec.data);
-      } else if (isDeepStrictEqual(prior.record, rec.data)) {
+        kept.set(record.id, { record, page });
+        records.push(record);
+      } else if (isDeepStrictEqual(prior.record, record)) {
         duplicates += 1;
       } else {
         return fail({
           kind: "inconsistent",
           page,
-          returnId: rec.data.id,
+          returnId: record.id,
           pages: [prior.page, page],
-          paths: differingPaths(prior.record, rec.data),
+          paths: differingPaths(prior.record, record),
           detail: `two different records share an id`,
           tenant,
           caller,

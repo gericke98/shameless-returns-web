@@ -38,7 +38,7 @@ export type GateAmphoraReturn = {
   internal_status: string;
   time_received?: string | null;
   items?: Array<{
-    sku: string | null;
+    sku?: string | null;
     quantity: number | string;
     quantity_received: number | string;
   }>;

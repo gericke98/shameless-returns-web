@@ -17,6 +17,14 @@ const RECEIVED_LONG_AGO = "2026-08-17T12:56:05";
 
 const state = {
   returns: [] as any[],
+  pages: null as any[][] | null,
+  pageFails: null as number | null,
+  /** A row whose submission lookup throws (an evaluation error before any payout). */
+  lookupThrowsOn: null as number | null,
+  /** What the preview's admission read answers, per submission (manual-dry). */
+  prepared: {} as Record<string, any>,
+  prepareThrowsOn: null as string | null,
+  existingOps: {} as Record<string, any[]>,
   orders: [] as any[],
   shopifyStatuses: {} as Record<string, string>,
   skus: {} as Record<string, string>,
@@ -38,7 +46,30 @@ const alertBodies: string[] = [];
 /** The clock the route reads. Advanced only by the settle mock below. */
 const clock = { t: 0 };
 
-vi.mock("@/lib/server/amphora", () => ({ getAmphoraReturns: async () => state.returns }));
+// Amphora is mocked at the HTTP layer UNDER the complete reader
+// (lib/server/amphoraListing.ts): the route reads every page for real.
+// `state.pages`, when set, is the listing page by page; otherwise one page of
+// `state.returns`. `state.pageFails` makes that page's request fail.
+process.env.AMPHORA_API_KEY = "amphora-key";
+process.env.AMPHORA_TENANT_ID = "Shameless";
+process.env.AMPHORA_COMPANY_API_URL = "https://api.amphora.test/prod-integrations-api";
+const LIST = "https://api.amphora.test/prod-integrations-api/Shameless/returns";
+const http = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("axios", async (importOriginal) => {
+  const actual = (await importOriginal<any>()).default;
+  return {
+    default: {
+      ...actual,
+      request: async (config: any) => {
+        http.calls += 1;
+        const pages: any[][] = state.pages ?? [state.returns];
+        const n = config.url === LIST ? 1 : Number(new URL(config.url).searchParams.get("page"));
+        if (state.pageFails === n) throw Object.assign(new Error("Request failed with status code 503"), { response: { status: 503 } });
+        return { data: { return_orders: pages[n - 1], next_url: n < pages.length ? `${LIST}?page=${n + 1}` : null } };
+      },
+    },
+  };
+});
 vi.mock("@/db/queries", () => ({
   getOrdersWithUnsettledReturns: async () => state.orders,
   getReturnStatusesByIds: async () => state.shopifyStatuses,
@@ -55,6 +86,7 @@ const lookups: number[] = [];
 vi.mock("@/lib/settlement/legacy", () => ({
   submissionForRow: async (orderId: string, id: number) => {
     lookups.push(id);
+    if (state.lookupThrowsOn === id) throw new Error("database blip");
     // The cron mints the order the row was selected under (F1 §10).
     if (String(orderId) !== String(rowOrder[id])) return { ok: false, held: "no-such-line" };
     return { ok: true, submissionId: `sub-${rowOrder[id]}` };
@@ -62,6 +94,26 @@ vi.mock("@/lib/settlement/legacy", () => ({
 }));
 vi.mock("@/lib/settlement/ledger", () => ({
   submissionOfRow: async (id: number) => `sub-${rowOrder[id]}`,
+  submissionsOfRows: async (ids: number[]) => new Map(ids.map((id) => [id, `sub-${rowOrder[id]}`])),
+  operationsOf: async (submissionId: string) => state.existingOps[submissionId] ?? [],
+}));
+// The preview's admission read (manual-dry). Its own behaviour is proven in
+// tests/prepareAdmission.test.ts; here it only answers.
+const prepareCalls: Array<[any, number[]]> = [];
+vi.mock("@/lib/settlement/admission", () => ({
+  prepareAdmission: async (source: any, requested: number[]) => {
+    prepareCalls.push([source, requested]);
+    if (state.prepareThrowsOn && source.submissionId === state.prepareThrowsOn) throw new Error("shopify timeout");
+    return (
+      state.prepared[source.submissionId] ?? {
+        kind: "plan", submissionId: source.submissionId, seenSeq: 0, requested, expanded: requested, basket: requested,
+        existing: [], stockSimulated: false, reverseFulfillment: [],
+        ops: [{ id: "op-1", kind: "process_refund", scope_key: `money:${source.submissionId}:${requested[0]}`, members: requested,
+          after: null, amount_cents: 4500, currency: "EUR",
+          request: { kind: "process_refund", variables: { input: { notifyCustomer: true, returnId: "gid://shopify/Return/1" } }, check: {} } }],
+      }
+    );
+  },
 }));
 vi.mock("@/lib/settlement/settle", () => ({
   settleSubmission: async (cap: unknown, submissionId: string, ids: number[]) => {
@@ -134,6 +186,14 @@ async function call(headers: Record<string, string> = {}, query = "") {
 }
 
 beforeEach(() => {
+  state.pages = null;
+  state.pageFails = null;
+  state.lookupThrowsOn = null;
+  state.prepared = {};
+  state.prepareThrowsOn = null;
+  state.existingOps = {};
+  prepareCalls.length = 0;
+  http.calls = 0;
   settled.length = 0;
   alerts.length = 0;
   queued.length = 0;
@@ -395,11 +455,12 @@ describe("auto-approve cron — resilience", () => {
   });
 
   it("does not claim money moved when the throw came before any payout", async () => {
-    // A malformed Amphora payload makes the verdict itself throw — strictly
-    // before `settleReturnLine` is ever entered. Alerting "money may have
-    // moved" here sends whoever is on call chasing a refund that never
+    // The submission lookup throws — strictly before `settleSubmission` is
+    // ever entered. (A malformed Amphora payload no longer reaches the gate:
+    // the complete reader refuses the whole listing.) Alerting "money may
+    // have moved" here sends whoever is on call chasing a refund that never
     // happened; this repo has already done that once.
-    state.returns = [amphoraReturn("1001", [], { items: {} })];
+    state.lookupThrowsOn = 10011;
 
     const body = await (await call({ authorization: "Bearer s3cret" })).json();
 
@@ -531,5 +592,171 @@ describe("auto-approve cron — which Amphora record the gate reads", () => {
 
     expect(settled).toEqual(["v1"]);
     expect(body.conflicts).toBe(0);
+  });
+});
+
+// ── Plan 2026-12-14: the complete listing, wired (T "Wiring") ────────────────
+
+describe("auto-approve cron — every Amphora page", () => {
+  it("REVERT-TO-PROVE: an eligible order that exists only on page 2 reaches settleSubmission exactly once", async () => {
+    state.pages = [[amphoraReturn("999", ["SKU9"], { id: "SHP 999", order_id: "SHP 999", external_id: null })], [amphoraReturn("1001", ["SKU1"])]];
+
+    const body = await (await call({ authorization: "Bearer s3cret" })).json();
+
+    expect(http.calls).toBe(2);
+    expect(settleCalls).toEqual([["sub-1001", [10011]]]);
+    expect(body.settled).toBe(1);
+  });
+
+  it("REVERT-TO-PROVE (dedupe): the cursor's inclusive boundary repeats our record on page 2 — it still settles once, with no conflict", async () => {
+    const boundary = amphoraReturn("1001", ["SKU1"], { id: "RET 179000000000000001" });
+    state.pages = [[boundary], [JSON.parse(JSON.stringify(boundary))]];
+
+    const body = await (await call({ authorization: "Bearer s3cret" })).json();
+
+    expect(body.conflicts).toBe(0);
+    expect(queued).toEqual([]);
+    expect(settleCalls).toEqual([["sub-1001", [10011]]]);
+  });
+
+  it("REVERT-TO-PROVE (schema): a received count that is not a count (\"0x1\") refuses the whole run instead of paying", async () => {
+    // Number("0x1") is 1: without the record schema the gate would read one
+    // garment received and pay. The reader refuses the listing instead.
+    state.returns = [amphoraReturn("1001", ["SKU1"], { items: [{ sku: "SKU1", quantity: "1", quantity_received: "0x1" }] })];
+
+    const res = await call({ authorization: "Bearer s3cret" });
+
+    expect(res.status).toBe(502);
+    expect(await res.json()).toMatchObject({ failure: "shape", mode: "armed" });
+    expect(settleCalls).toEqual([]);
+  });
+
+  it("a record on page 2 that contradicts makes an otherwise eligible order from page 1 NOT settle", async () => {
+    state.pages = [
+      [amphoraReturn("1001", ["SKU1"], { id: "RET 179000000000000001" })],
+      [amphoraReturn("5", ["SKU1"], { id: "RET 179000000000000002", order_id: "SHP 5", external_id: "1001" })],
+    ];
+
+    const body = await (await call({ authorization: "Bearer s3cret" })).json();
+
+    expect(settleCalls).toEqual([]);
+    expect(body.held).toContainEqual({ order: "#1001", reason: "no-amphora-record" });
+    expect(queued.map((a) => a.dedupeKey)).toEqual(["match-conflict:RET 179000000000000002"]);
+  });
+
+  it.each(["armed", "unarmed"] as const)(
+    "%s: a failed page 2 does zero listing-dependent work and queues exactly one keyed alert",
+    async (mode) => {
+      if (mode === "unarmed") delete process.env.AUTO_APPROVE_ENABLED;
+      state.pages = [[amphoraReturn("1001", ["SKU1"])], [amphoraReturn("1002", ["SKU2"])]];
+      state.pageFails = 2;
+
+      const res = await call({ authorization: "Bearer s3cret" });
+
+      expect(res.status).toBe(502);
+      expect(await res.json()).toEqual({ error: "Amphora listing unreadable", failure: "http", mode, alertsNotQueued: 0 });
+      expect(settleCalls).toEqual([]);
+      expect(lookups).toEqual([]);
+      expect(alerts).toEqual([]);
+      expect(queued.map((a) => a.dedupeKey)).toEqual([`amphora-listing:auto-approve:http:${new Date().toISOString().slice(0, 10)}`]);
+    }
+  );
+});
+
+describe("auto-approve cron — manual-dry (?dry=1) writes and sends nothing (D2) and shows the real decisions (D4)", () => {
+  const dryCall = async () => call({ authorization: "Bearer s3cret" }, "?dry=1");
+
+  it("on a conflict: lists what it would alert, queues nothing", async () => {
+    state.returns = [amphoraReturn("1001", ["SKU1"]), amphoraReturn("1001", ["SKU1"], { id: "RET 179000000000000001" })];
+
+    const body = await (await dryCall()).json();
+
+    expect(body.mode).toBe("manual-dry");
+    expect(body.conflictsWouldAlert).toEqual([{ kind: "ambiguous-order", amphoraId: "SHP 1001", dedupeKey: "match-conflict:SHP 1001" }]);
+    expect(queued).toEqual([]);
+    expect(alerts).toEqual([]);
+    expect(lookups).toEqual([]);
+    expect(settleCalls).toEqual([]);
+  });
+
+  it("on a throw: reports the order's error, alerts nothing", async () => {
+    state.prepareThrowsOn = "sub-1001";
+
+    const body = await (await dryCall()).json();
+
+    expect(body.orders[0]).toMatchObject({ order: "#1001", error: "shopify timeout" });
+    expect(alerts).toEqual([]);
+    expect(queued).toEqual([]);
+    expect(settleCalls).toEqual([]);
+  });
+
+  it("on a listing failure: 502, nothing queued", async () => {
+    state.pages = [[amphoraReturn("1001", ["SKU1"])], []];
+    state.pageFails = 2;
+
+    const res = await dryCall();
+
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ error: "Amphora listing unreadable", failure: "http", mode: "manual-dry", alertsNotQueued: 0 });
+    expect(queued).toEqual([]);
+    expect(alerts).toEqual([]);
+  });
+
+  it("evaluates every outstanding order past the cap, and labels the capped forecast beside the uncapped plan", async () => {
+    threeEligibleOrders();
+    process.env.AUTO_APPROVE_MAX_PER_RUN = "2";
+
+    const body = await (await dryCall()).json();
+
+    expect(body.orders.map((o: any) => [o.order, o.gate.settle, o.submissions.length])).toEqual([
+      ["#1001", true, 1],
+      ["#1002", true, 1],
+      ["#1003", true, 1],
+    ]);
+    expect(body.totals).toMatchObject({ evaluated: 3, gateYes: 3, plannedLines: 3, forecastLines: 2 });
+    expect(body.forecast).toMatchObject({ cap: 2, capped: true, lines: 2 });
+    expect(body.forecast.admissions.map((a: any) => a.order)).toEqual(["#1001", "#1002"]);
+    expect(body.timingsMs).toEqual(expect.objectContaining({ listing: expect.any(Number), decisions: expect.any(Number) }));
+  });
+
+  it("reports existing ledger operations even when the gate refuses the order", async () => {
+    state.shopifyStatuses = { "gid://shopify/Return/v1": "CLOSED" };
+    state.existingOps["sub-1001"] = [
+      { id: "op-9", submissionId: "sub-1001", kind: "gift_card", scopeKey: "credit:sub-1001:10011", members: [10011], after: null,
+        amountCents: 5175, currency: "EUR", state: "dispatched", dispatchedAt: new Date("2026-12-01T10:00:00Z"), effectRef: null,
+        request: { kind: "gift_card", variables: { input: { code: "SECRETCODE1234", customerId: "gid://shopify/Customer/9" } }, check: { code: "SECRETCODE1234" } },
+        attempt: 1, leaseGen: 1, owner: null, leaseUntil: null, evidence: { raw: "x" }, error: null },
+    ];
+
+    const body = await (await dryCall()).json();
+
+    expect(body.orders[0].gate).toEqual({ settle: false, reason: "shopify-not-open:CLOSED" });
+    expect(body.orders[0].existing).toEqual([
+      {
+        submissionId: "sub-1001",
+        ops: [{ id: "op-9", kind: "gift_card", members: [10011], amountCents: 5175, currency: "EUR", after: null,
+          scopeKey: "credit:sub-1001:10011", notification: "shopify-default", state: "dispatched",
+          dispatchedAt: "2026-12-01T10:00:00.000Z", effectRef: null }],
+      },
+    ]);
+  });
+
+  it("is redacted: no gift-card code, no raw Shopify request body, no customer details", async () => {
+    state.existingOps["sub-1001"] = [
+      { id: "op-9", submissionId: "sub-1001", kind: "gift_card", scopeKey: "credit:sub-1001:10011", members: [10011], after: null,
+        amountCents: 5175, currency: "EUR", state: "done", dispatchedAt: null, effectRef: "gid://shopify/GiftCard/5",
+        request: { kind: "gift_card", variables: { input: { code: "SECRETCODE1234", note: "c@example.com" } }, check: { code: "SECRETCODE1234" } },
+        attempt: 1, leaseGen: 1, owner: null, leaseUntil: null, evidence: { email: "c@example.com" }, error: null },
+    ];
+
+    const text = await (await dryCall()).text();
+
+    expect(text).not.toContain("SECRETCODE1234");
+    expect(text).not.toContain("c@example.com");
+    expect(text).not.toContain("variables");
+    expect(text).not.toContain("gid://shopify/Return/1"); // the planned op's request body
+    expect(JSON.parse(text).orders[0].submissions[0].newOps).toEqual([
+      { kind: "process_refund", members: [10011], amountCents: 4500, currency: "EUR", after: null, scopeKey: "money:sub-1001:10011", notification: "notifies" },
+    ]);
   });
 });

@@ -1,0 +1,357 @@
+import "server-only";
+// The auto-approve preview (plan 2026-12-14, D3/D4): what an armed run WOULD
+// admit, decided by the real gate and the real admission reads, writing and
+// sending nothing. Used by `?dry=1` (manual-dry) and by the read-only
+// reconciliation script, so the two cannot disagree.
+//
+// Every outstanding order is evaluated: neither the cap nor the budget cuts a
+// preview short. The cap is simulated separately as the "capped forecast",
+// because it changes what is admitted together (one store-credit card per
+// admission, exchange siblings), not just how much.
+//
+// The output is sanitized: no gift-card codes, no raw Shopify request bodies,
+// no customer details. Ops are described by kind, members, amount, currency,
+// dependency and notification intent.
+import { decideAutoApprove, type GateLine } from "@/lib/autoApproveGate";
+import type { ReturnMatch } from "@/lib/amphoraReturnMatch";
+import type { ListedReturn } from "./amphoraListing";
+import { prepareAdmission, type PreparedAdmission } from "@/lib/settlement/admission";
+import { operationsOf, submissionsOfRows, type NewOperation } from "@/lib/settlement/ledger";
+import type { LegacyDeps } from "@/lib/settlement/legacyTerms";
+import type { OpKind, Operation } from "@/lib/settlement/types";
+import { describeError } from "@/lib/describeError";
+
+export type PreviewOrder = {
+  id: string | number;
+  orderNumber?: string | null;
+  products: Array<{
+    id: number | string;
+    variant_id: string | number;
+    quantity: number | string;
+    return_id?: string | null;
+    refunded?: boolean | null;
+    confirmed?: boolean | null;
+  }>;
+};
+
+/** Whether an operation, as frozen, asks Shopify to email the customer. */
+export type NotificationIntent = "notifies" | "silent" | "shopify-default";
+
+export type PreviewOp = {
+  kind: OpKind;
+  members: number[];
+  amountCents: number;
+  currency: string;
+  /** The scope key of the op this one waits for, when any. */
+  after: string | null;
+  scopeKey: string;
+  notification: NotificationIntent;
+};
+
+export type ExistingOp = PreviewOp & {
+  id: string;
+  state: string;
+  dispatchedAt: string | null;
+  effectRef: string | null;
+};
+
+export type SubmissionPreview = {
+  source: "persisted" | "prospective-legacy";
+  submissionId: string | null;
+  requested: number[];
+  expanded: number[];
+  basket: number[];
+  outcome: "plan" | "held" | "stock-short";
+  heldReason: string | null;
+  /** The hold that would be proposed (stock-short). */
+  stockShort: Array<{ sku: string; need: number; available: number; earlier: number }> | null;
+  /** True when the stock check simulated acceptance now (a prospective legacy submission). */
+  stockSimulated: boolean;
+  newOps: PreviewOp[];
+};
+
+export type OrderPreview = {
+  order: string;
+  orderId: string;
+  gate: { settle: true; lines: number[] } | { settle: false; reason: string };
+  amphoraReturnId: string | null;
+  /** Operations the ledger already holds for any submission of the order's lines — listed whatever the gate says. */
+  existing: Array<{ submissionId: string; ops: ExistingOp[] }>;
+  /** Uncapped: every gate-eligible line, as admission would plan it. */
+  submissions: SubmissionPreview[];
+  /** Set when the preview of this order threw; nothing was sent or written. */
+  error: string | null;
+};
+
+export type CappedForecast = {
+  cap: number;
+  capped: boolean;
+  /** Lines the capped run would admit, by order and submission. */
+  admissions: Array<{ order: string; submission: SubmissionPreview }>;
+  lines: number;
+};
+
+export type PreviewReport = {
+  orders: OrderPreview[];
+  forecast: CappedForecast;
+  totals: {
+    evaluated: number;
+    gateYes: number;
+    plannedLines: number;
+    forecastLines: number;
+    held: Record<string, number>;
+    errors: number;
+  };
+};
+
+export function notificationIntentOf(kind: OpKind, request: unknown): NotificationIntent {
+  const r = request as any;
+  switch (kind) {
+    case "process_refund":
+    case "process_goods":
+      return r?.variables?.input?.notifyCustomer === true ? "notifies" : "silent";
+    case "root_refund":
+      return r?.variables?.input?.notify === true ? "notifies" : "silent";
+    case "exchange_order":
+      return r?.variables?.options?.sendReceipt === true || r?.variables?.options?.sendFulfillmentReceipt === true
+        ? "notifies"
+        : "silent";
+    default:
+      // A gift card carries no notify flag: Shopify decides whether it emails.
+      return "shopify-default";
+  }
+}
+
+function sanitizeNew(ops: NewOperation[]): PreviewOp[] {
+  const scopeOf = new Map(ops.map((o) => [o.id, o.scope_key]));
+  return ops.map((o) => ({
+    kind: o.kind,
+    members: [...o.members].sort((a, b) => a - b),
+    amountCents: o.amount_cents,
+    currency: o.currency,
+    after: o.after ? scopeOf.get(o.after) ?? "(existing operation)" : null,
+    scopeKey: o.scope_key,
+    notification: notificationIntentOf(o.kind, o.request),
+  }));
+}
+
+function sanitizeExisting(ops: Operation[]): ExistingOp[] {
+  const scopeOf = new Map(ops.map((o) => [o.id, o.scopeKey]));
+  return ops.map((o) => ({
+    id: o.id,
+    kind: o.kind,
+    members: [...o.members].sort((a, b) => a - b),
+    amountCents: o.amountCents,
+    currency: o.currency,
+    after: o.after ? scopeOf.get(o.after) ?? "(unknown)" : null,
+    scopeKey: o.scopeKey,
+    notification: notificationIntentOf(o.kind, o.request),
+    state: o.state,
+    dispatchedAt: o.dispatchedAt ? o.dispatchedAt.toISOString() : null,
+    effectRef: o.effectRef,
+  }));
+}
+
+function submissionPreview(source: SubmissionPreview["source"], p: PreparedAdmission): SubmissionPreview {
+  const base = {
+    source,
+    submissionId: p.submissionId,
+    requested: p.requested,
+    basket: p.basket,
+  };
+  if (p.kind === "held") {
+    return { ...base, expanded: [], outcome: "held", heldReason: p.reason, stockShort: null, stockSimulated: false, newOps: [] };
+  }
+  if (p.kind === "stock-short") {
+    return {
+      ...base,
+      expanded: p.expanded,
+      outcome: "stock-short",
+      heldReason: null,
+      stockShort: p.short,
+      stockSimulated: p.stockSimulated,
+      newOps: [],
+    };
+  }
+  return {
+    ...base,
+    expanded: p.expanded,
+    outcome: "plan",
+    heldReason: null,
+    stockShort: null,
+    stockSimulated: p.stockSimulated,
+    newOps: sanitizeNew(p.ops),
+  };
+}
+
+type Ask = (source: SubmissionPreview["source"], key: string, run: () => Promise<PreparedAdmission>) => Promise<SubmissionPreview>;
+
+/**
+ * What admission would do for `rows` of one order: grouped by the accepted
+ * submission each row belongs to, and, for rows with none, by the legacy
+ * basket `submissionForRow` would record (one prospective agreement per
+ * basket) — the same grouping the armed run makes.
+ */
+async function admissionsFor(
+  orderId: string,
+  rows: number[],
+  submissionOf: ReadonlyMap<number, string>,
+  ask: Ask,
+  deps: LegacyDeps | undefined
+): Promise<SubmissionPreview[]> {
+  const out: SubmissionPreview[] = [];
+  const bySubmission = new Map<string, number[]>();
+  let prospective: number[] = [];
+  for (const id of rows) {
+    const s = submissionOf.get(id);
+    if (s) bySubmission.set(s, [...(bySubmission.get(s) ?? []), id]);
+    else prospective.push(id);
+  }
+  for (const [submissionId, ids] of Array.from(bySubmission)) {
+    out.push(
+      await ask("persisted", `p:${submissionId}:${ids.join(",")}`, () =>
+        prepareAdmission({ kind: "persisted", submissionId }, ids, deps)
+      )
+    );
+  }
+  while (prospective.length) {
+    const ids = prospective;
+    const preview = await ask("prospective-legacy", `l:${orderId}:${ids.join(",")}`, () =>
+      prepareAdmission({ kind: "prospective-legacy", orderId, rowIds: ids }, ids, deps)
+    );
+    out.push(preview);
+    const covered = new Set(preview.basket.length ? ids.filter((id) => preview.basket.includes(id)) : [ids[0]]);
+    if (covered.size === 0) covered.add(ids[0]);
+    prospective = ids.filter((id) => !covered.has(id));
+  }
+  return out;
+}
+
+const admittedLines = (s: SubmissionPreview) => (s.outcome === "plan" ? s.expanded.length : 0);
+
+export async function previewAutoApprove(input: {
+  orders: PreviewOrder[];
+  amphoraByOrderId: ReadonlyMap<string, ReturnMatch<ListedReturn>>;
+  shopifyReturnStatus: Record<string, string | undefined>;
+  skusById: Record<string, string>;
+  now: Date;
+  graceDays: number;
+  cap: number;
+  /** Where legacy terms read fees and the catalogue; the app's cached readers by default. */
+  deps?: LegacyDeps;
+}): Promise<PreviewReport> {
+  // One admission read per (source, requested set): the capped forecast reuses
+  // the uncapped answer when it asks for the same lines.
+  const cache = new Map<string, SubmissionPreview>();
+  const ask: Ask = async (source, key, run) => {
+    const hit = cache.get(key);
+    if (hit) return hit;
+    const preview = submissionPreview(source, await run());
+    cache.set(key, preview);
+    return preview;
+  };
+
+  const orders: OrderPreview[] = [];
+  const verdicts = new Map<string, number[]>();
+  const submissionOfByOrder = new Map<string, Map<number, string>>();
+  for (const order of input.orders) {
+    const orderId = String(order.id);
+    const label = order.orderNumber ?? orderId;
+    const match = input.amphoraByOrderId.get(orderId) ?? null;
+    const preview: OrderPreview = {
+      order: label,
+      orderId,
+      gate: { settle: false, reason: "not-evaluated" },
+      amphoraReturnId: match?.amphoraReturnId ?? null,
+      existing: [],
+      submissions: [],
+      error: null,
+    };
+    orders.push(preview);
+    try {
+      const lines: GateLine[] = order.products.map((p) => ({
+        id: String(p.id),
+        variant_id: String(p.variant_id),
+        quantity: Number(p.quantity),
+        return_id: p.return_id ?? null,
+        refunded: p.refunded ?? false,
+        confirmed: p.confirmed ?? false,
+        sku: input.skusById[String(p.variant_id)] ?? null,
+      }));
+      const verdict = decideAutoApprove({
+        lines,
+        amphora: match?.ret ?? null,
+        shopifyReturnStatus: input.shopifyReturnStatus,
+        now: input.now,
+        graceDays: input.graceDays,
+      });
+      preview.gate = verdict.settle
+        ? { settle: true, lines: verdict.lines.map((l) => Number(l.id)) }
+        : { settle: false, reason: verdict.reason };
+
+      // Existing operations, whatever the gate or admission says.
+      const submissionOf = await submissionsOfRows(order.products.map((p) => Number(p.id)));
+      submissionOfByOrder.set(orderId, submissionOf);
+      for (const submissionId of Array.from(new Set(submissionOf.values()))) {
+        const ops = await operationsOf(submissionId);
+        if (ops.length) preview.existing.push({ submissionId, ops: sanitizeExisting(ops) });
+      }
+
+      if (verdict.settle) {
+        const ids = verdict.lines.map((l) => Number(l.id));
+        verdicts.set(orderId, ids);
+        preview.submissions = await admissionsFor(orderId, ids, submissionOf, ask, input.deps);
+      }
+    } catch (error) {
+      // One order's failure is reported, never alerted or retried here.
+      preview.error = describeError(error);
+    }
+  }
+
+  // The capped forecast: the armed run's walk, oldest order first, stopping
+  // at the cap and admitting only the lines that still fit.
+  const forecast: CappedForecast = { cap: input.cap, capped: false, admissions: [], lines: 0 };
+  for (const order of orders) {
+    if (order.error || !order.gate.settle) continue;
+    if (forecast.lines >= input.cap) {
+      forecast.capped = true;
+      break;
+    }
+    const ids = verdicts.get(order.orderId) ?? [];
+    const fits = ids.slice(0, Math.max(0, input.cap - forecast.lines));
+    if (fits.length < ids.length) forecast.capped = true;
+    try {
+      const admissions = await admissionsFor(order.orderId, fits, submissionOfByOrder.get(order.orderId) ?? new Map(), ask, input.deps);
+      for (const submission of admissions) {
+        forecast.admissions.push({ order: order.order, submission });
+        forecast.lines += admittedLines(submission);
+      }
+    } catch (error) {
+      order.error = order.error ?? describeError(error);
+    }
+  }
+
+  const held: Record<string, number> = {};
+  for (const o of orders) {
+    const reasons = !o.gate.settle
+      ? [o.gate.reason]
+      : o.submissions.filter((s) => s.outcome !== "plan").map((s) => s.heldReason ?? s.outcome);
+    for (const r of reasons) {
+      const key = r.split(":")[0];
+      held[key] = (held[key] ?? 0) + 1;
+    }
+  }
+
+  return {
+    orders,
+    forecast,
+    totals: {
+      evaluated: orders.length,
+      gateYes: orders.filter((o) => o.gate.settle).length,
+      plannedLines: orders.reduce((n, o) => n + o.submissions.reduce((m, s) => m + admittedLines(s), 0), 0),
+      forecastLines: forecast.lines,
+      held,
+      errors: orders.filter((o) => o.error).length,
+    },
+  };
+}

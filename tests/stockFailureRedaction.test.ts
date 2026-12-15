@@ -143,12 +143,12 @@ describe("review F9 — a stock failure reaches the preview and the report as st
     expect(text).not.toContain("Calle Secreta");
     const [submission] = body.orders[0].submissions;
     expect(submission).toMatchObject({ outcome: "held", heldReason: "stock-unreadable:amphora-http:500" });
-    expect(submission.unreadable).toEqual({
+    expect(submission.gaps).toEqual([{
       source: "amphora-stock",
       variants: [V],
       gap: "unreadable",
       failure: { kind: "amphora-http", status: 500 },
-    });
+    }]);
   });
 
   it("a transport failure (no HTTP answer) is its class only, through to the reconciliation report", async () => {

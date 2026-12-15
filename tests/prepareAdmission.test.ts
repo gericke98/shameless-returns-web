@@ -34,11 +34,24 @@ vi.mock("@/lib/settlement/shopify", async (importOriginal) => {
   };
 });
 vi.mock("@/lib/server/opsAlertOutbox", () => ({ enqueueOpsAlerts: async () => ({ failed: 0 }) }));
+// The payment-root resolver reads links with getOrderByIdFresh; a test can make that read fail.
+const dbReads = vi.hoisted(() => ({ failOrderLookup: false }));
+vi.mock("@/db/queries", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/db/queries")>();
+  return {
+    ...actual,
+    getOrderByIdFresh: async (id: string) => {
+      if (dbReads.failOrderLookup) throw Object.assign(new Error("Connection terminated"), { code: "ECONNRESET" });
+      return actual.getOrderByIdFresh(id);
+    },
+  };
+});
 const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, failure: null as import("@/lib/stockCoverage").StockFailure | null, reads: 0 }));
 vi.mock("@/lib/server/amphoraStock", async () => (await import("./support/amphoraStockMock")).amphoraStockModule(stock));
 
 const q = async (sql: string, params: any[] = []) => (await env.pg.query<any>(sql, params)).rows;
 const admission = () => import("@/lib/settlement/admission");
+const admit = async (...args: Parameters<typeof import("@/lib/settlement/admission").admit>) => (await admission()).admit(...args);
 
 const V = "gid://shopify/ProductVariant/11";
 const exchangeLine = (po = 1, over: Partial<SubmissionLineRow> = {}) =>
@@ -82,9 +95,9 @@ function shopifyReturn(lines: Array<{ returnLineItemId: string | null; fulfillme
   });
 }
 
-async function seeded(opts: { orderId?: string; lines?: SubmissionLineRow[]; tender?: "refund" | "credit" } = {}) {
+async function seeded(opts: { orderId?: string; lines?: SubmissionLineRow[]; tender?: "refund" | "credit"; residualCents?: number } = {}) {
   const lines = opts.lines ?? [exchangeLine(1), line(2)];
-  const s = await seedSubmission(env.pg, { orderId: opts.orderId, lines, tender: opts.tender });
+  const s = await seedSubmission(env.pg, { orderId: opts.orderId, lines, tender: opts.tender, residualCents: opts.residualCents });
   await q(
     `UPDATE orders SET shipping_name='Ana', shipping_address1='Calle 1', shipping_zip='28001', shipping_city='Madrid',
        shipping_province='Madrid', shipping_country='Spain', shipping_phone='600000000', email='c@example.com'
@@ -126,6 +139,7 @@ const shapeOf = (ops: Array<{ id: string; kind: string; scope_key: string; membe
 beforeAll(() => env.ready);
 beforeEach(async () => {
   await env.reset();
+  dbReads.failOrderLookup = false;
   for (const k of Object.keys(answers)) delete answers[k];
   (await import("./support/amphoraStockMock")).resetStock(stock);
 });
@@ -186,7 +200,7 @@ describe("prepareAdmission — persisted source", () => {
       requested: [1],
       expanded: null,
       basket: [1],
-      unreadable: null,
+      gaps: [],
       holdId,
     });
   });
@@ -226,6 +240,7 @@ describe("prepareAdmission — persisted source", () => {
       expanded: [1],
       basket: [1, 2],
       stockSimulated: false,
+      gaps: [],
     });
     expect(await writes()).toEqual(before);
   });
@@ -342,7 +357,7 @@ describe("prepareAdmission — exact membership on every refusal (review F7)", (
         feeTable: async () => ({}),
         catalogue: async () => [],
       })
-    ).toEqual({ kind: "held", reason: "reconciliation-done", submissionId: null, requested: [41], expanded: null, basket: [], unreadable: null, holdId: null });
+    ).toEqual({ kind: "held", reason: "reconciliation-done", submissionId: null, requested: [41], expanded: null, basket: [], gaps: [], holdId: null });
   });
 
   it("a persisted refusal after expansion keeps the expanded membership (the exchange sibling)", async () => {
@@ -378,11 +393,11 @@ describe("prepareAdmission — evidence it could not get is typed (review F1)", 
     const { prepareAdmission } = await admission();
     const prepared = await prepareAdmission({ kind: "persisted", submissionId: s.id }, [1]);
     expect(prepared).toMatchObject({ kind: "held", requested: [1] });
-    expect(prepared.kind === "held" && prepared.unreadable).toEqual({
+    expect(prepared.kind === "held" && prepared.gaps).toEqual([{
       source: "shopify-return",
       id: expect.stringMatching(/^gid:\/\/shopify\/Return\//),
       gap: "unreadable",
-    });
+    }]);
   });
 
   it("Amphora stock that cannot be read is an `unreadable` amphora-stock gap", async () => {
@@ -390,19 +405,19 @@ describe("prepareAdmission — evidence it could not get is typed (review F1)", 
     stock.failure = { kind: "amphora-http", status: 503 };
     const { prepareAdmission } = await admission();
     const prepared = await prepareAdmission({ kind: "persisted", submissionId: s.id }, [1]);
-    expect(prepared.kind === "held" && prepared.unreadable).toEqual({
+    expect(prepared.kind === "held" && prepared.gaps).toEqual([{
       source: "amphora-stock",
       variants: [V],
       gap: "unreadable",
       failure: { kind: "amphora-http", status: 503 },
-    });
+    }]);
   });
 
   it("a decision is not a gap: a cancelled submission refuses with unreadable null", async () => {
     const s = await seeded();
     await q(`UPDATE return_submissions SET holder = 'cancellation' WHERE id = $1`, [s.id]);
     const { prepareAdmission } = await admission();
-    expect(await prepareAdmission({ kind: "persisted", submissionId: s.id }, [1])).toMatchObject({ kind: "held", unreadable: null });
+    expect(await prepareAdmission({ kind: "persisted", submissionId: s.id }, [1])).toMatchObject({ kind: "held", gaps: [] });
   });
 });
 
@@ -518,5 +533,87 @@ describe("protected submissions — read by their own ids, even when the outstan
     expect((await judge({ submissionId: "00000000-0000-4000-8000-000000000001", expectedHoldId: a.holdId })).problems).toEqual(
       expect.arrayContaining(["submission not found", `hold belongs to submission ${a.s.id}`])
     );
+  });
+});
+
+describe("Codex P0-1 — every required read's missing evidence reaches the reconciliation, which is then not COMPLETE", () => {
+  const deps = { feeTable: async () => ({}), catalogue: async () => [] };
+  const listed = (orderId: string) => ({
+    id: `RET ${orderId}1`, order_id: `SHP ${orderId}`, name: `#${orderId}`, external_id: orderId,
+    internal_status: "RECEIVED",
+    time: null, time_approved: null, time_received: "2026-08-17T12:56:05", time_processed: null, time_carrier_delivered: null,
+    carrier: null, carrier_number: null, carrier_url: null, items: [{ sku: "SKU-V", product_id: null, quantity: "1", quantity_received: "1" }],
+  });
+  /** The real reconciliation over the real preview (real prepareAdmission on PGlite); only Amphora's listing and Shopify's batch reads are stubbed. */
+  async function reconcile(orderId: string) {
+    const { runReconciliation } = await import("@/lib/server/amphoraReconciliation");
+    const { previewAutoApprove } = await import("@/lib/server/autoApprovePreview");
+    const { getOrdersWithUnsettledReturns } = await import("@/db/queries");
+    const record = listed(orderId) as any;
+    return runReconciliation(
+      {
+        listing: async () => ({ ok: true, records: [record], pages: 1, rawCount: 1, duplicates: 0, pageOf: new Map([[record.id, 1]]) }),
+        outstandingOrders: async () => (await getOrdersWithUnsettledReturns()) as any,
+        ordersByIds: async () => new Map(),
+        variantSkus: async (ids) => Object.fromEntries(ids.map((id) => [id, "SKU-V"])),
+        shopifyReturnStatuses: async (ids) => Object.fromEntries(ids.map((id) => [id, "OPEN"])),
+        shortfallRows: async () => [],
+        acceptedAlerts: async () => new Map(),
+        preview: (input) => previewAutoApprove({ ...input, graceDays: 0, cap: 25, deps }),
+        now: () => new Date("2026-12-14T12:00:00Z"),
+        config: { cap: 25, graceDays: 0 },
+        protectedList: [],
+        readProtected: async () => { throw new Error("none"); },
+      },
+      "abc"
+    );
+  }
+  const admissionGaps = (report: Awaited<ReturnType<typeof reconcile>>) => report.incompleteBecause.filter((w) => w.startsWith("admission evidence"));
+
+  it("a Shopify return that answered 'none' is a missing gap; the armed run still refuses", async () => {
+    const s = await seeded({ lines: [line(1)] });
+    answers.SettlementAdmissionReturn = () => ({ data: { return: null } });
+    const report = await reconcile(s.orderId);
+    expect(report.status).toBe("INCOMPLETE");
+    expect(admissionGaps(report)).toEqual(["admission evidence missing: shopify-return gid://shopify/Return/1 (order 100)"]);
+    expect(await admit(sys, s.id, [1])).toEqual({ ok: false, held: "shopify-unreadable:gid://shopify/Return/1" });
+  });
+
+  it("a paying order Shopify answered 'none' for is a missing gap; the armed run still refuses", async () => {
+    const s = await seeded({ lines: [line(1)], residualCents: 500 });
+    answers.SettlementAdmissionPayingOrder = () => ({ data: { order: null } });
+    const report = await reconcile(s.orderId);
+    expect(report.status).toBe("INCOMPLETE");
+    expect(admissionGaps(report)).toEqual(["admission evidence missing: shopify-paying-order 100 (order 100)"]);
+    expect(await admit(sys, s.id, [1])).toEqual({ ok: false, held: "no-refund-transaction" });
+  });
+
+  it("a failed database read of the payment root is an unreadable gap — the armed refusal is unchanged", async () => {
+    const s = await seeded({ lines: [line(1)] });
+    await q(`INSERT INTO orders (id, order_number) VALUES ('50', '#50')`);
+    await q(`UPDATE orders SET exchange_of = '50' WHERE id = $1`, [s.orderId]);
+    dbReads.failOrderLookup = true;
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const report = await reconcile(s.orderId);
+    expect(report.status).toBe("INCOMPLETE");
+    expect(admissionGaps(report)).toEqual(["admission evidence unreadable: db-payment-root 100 (order 100)"]);
+    expect(await admit(sys, s.id, [1])).toEqual({ ok: false, held: "root-unresolvable" });
+    err.mockRestore();
+  });
+
+  it("a PROVEN invalid payment root (an exchange_of cycle) is a decision: held, and no gap", async () => {
+    const s = await seeded({ lines: [line(1)] });
+    await q(`INSERT INTO orders (id, order_number, exchange_of) VALUES ('50', '#50', $1)`, [s.orderId]);
+    await q(`UPDATE orders SET exchange_of = '50' WHERE id = $1`, [s.orderId]);
+    const { prepareAdmission } = await admission();
+    expect(await prepareAdmission({ kind: "persisted", submissionId: s.id }, [1], deps)).toMatchObject({
+      kind: "held",
+      reason: "root-unresolvable",
+      gaps: [],
+    });
+    const report = await reconcile(s.orderId);
+    expect(admissionGaps(report)).toEqual([]);
+    expect(report.autoApprove!.orders[0].submissions[0]).toMatchObject({ outcome: "held", heldReason: "root-unresolvable", gaps: [] });
+    expect(await admit(sys, s.id, [1])).toEqual({ ok: false, held: "root-unresolvable" });
   });
 });

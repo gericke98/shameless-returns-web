@@ -17,6 +17,8 @@ import { eq, inArray } from "drizzle-orm";
 import db from "@/db/drizzle";
 import { orders, productsOrder } from "@/db/schema";
 import { rootOrderIdOf } from "@/lib/server/replacementOrder";
+import { ExchangeCycleError } from "@/lib/replacementOrigin";
+import { describeError } from "@/lib/describeError";
 import { readPayingOrder, readReturnFacts } from "./facts";
 import {
   approvalsOf,
@@ -106,8 +108,8 @@ export type PreparedAdmission =
       expanded: number[] | null;
       /** Prospective: the rows the would-be legacy submission holds (its basket). */
       basket: number[];
-      /** Set when the refusal is a source that could not be read, not a decision (review F1). */
-      unreadable: EvidenceGap | null;
+      /** Every required read that came back without its evidence (review F1, Codex P0-1). */
+      gaps: EvidenceGap[];
       /** The hold that refuses it (blocking, or resolved by hand), by id (review F2); null for any other refusal. */
       holdId: string | null;
     }
@@ -122,6 +124,7 @@ export type PreparedAdmission =
       basket: number[];
       /** True for a prospective source: the stock check simulates acceptance now. */
       stockSimulated: boolean;
+      gaps: EvidenceGap[];
     }
   | {
       kind: "plan";
@@ -137,6 +140,8 @@ export type PreparedAdmission =
       /** The operations the ledger already holds for the submission. */
       existing: Operation[];
       stockSimulated: boolean;
+      /** Required reads that answered without their evidence even though a plan was made. */
+      gaps: EvidenceGap[];
     };
 
 type OrderRow = typeof orders.$inferSelect;
@@ -168,7 +173,7 @@ export async function prepareAdmission(
     requested: asked,
     expanded,
     basket,
-    unreadable: null,
+    gaps: [],
     holdId,
   });
   const loaded = await loadSubmission(submissionId);
@@ -231,12 +236,12 @@ async function prepareProspective(
 ): Promise<PreparedAdmission> {
   const first = source.rowIds[0];
   if (first === undefined) {
-    return { kind: "held", reason: "nothing-requested", submissionId: null, requested: [], expanded: null, basket: [], unreadable: null, holdId: null };
+    return { kind: "held", reason: "nothing-requested", submissionId: null, requested: [], expanded: null, basket: [], gaps: [], holdId: null };
   }
   const found = await legacyBasketFor(source.orderId, first);
   // No basket yet: the refusal is about the row the basket was looked up from, and only it.
   if (!found.ok) {
-    return { kind: "held", reason: found.held, submissionId: null, requested: [first], expanded: null, basket: [], unreadable: null, holdId: null };
+    return { kind: "held", reason: found.held, submissionId: null, requested: [first], expanded: null, basket: [], gaps: [], holdId: null };
   }
   const basket = found.basket.map((r) => r.id).sort((a, b) => a - b);
   // From here on the agreement's membership is known: only the asked rows of this basket.
@@ -250,7 +255,7 @@ async function prepareProspective(
       requested: inBasket,
       expanded: null,
       basket,
-      unreadable: built.unreadable ?? null,
+      gaps: built.unreadable ? [built.unreadable] : [],
       holdId: null,
     };
   }
@@ -320,14 +325,16 @@ async function planFromAgreement(input: {
 }): Promise<PreparedAdmission> {
   const { submission, lines, admitIds, approved, existing, order } = input;
   const submissionId = input.submissionId;
-  const held = (reason: string, unreadable: EvidenceGap | null = null): PreparedAdmission => ({
+  // Every required read's missing evidence, whatever admission then decides.
+  const gaps: EvidenceGap[] = [];
+  const held = (reason: string, gap: EvidenceGap | null = null): PreparedAdmission => ({
     kind: "held",
     reason,
     submissionId,
     requested: input.asked,
     expanded: admitIds,
     basket: input.basket,
-    unreadable,
+    gaps: gap ? [...gaps, gap] : [...gaps],
     holdId: null,
   });
   const rows = new Map(
@@ -338,7 +345,10 @@ async function planFromAgreement(input: {
   for (const returnId of Array.from(new Set(admitIds.map((id) => rows.get(id)?.returnId).filter(Boolean))) as string[]) {
     const facts = await readReturnFacts(returnId);
     if (!facts.ok) return held(`shopify-unreadable:${returnId}`, { source: "shopify-return", id: returnId, gap: "unreadable" });
+    // Shopify answered without the return: the plan refuses it (as before);
+    // the evidence is missing, and says so.
     if (facts.value) returns.set(returnId, facts.value);
+    else gaps.push({ source: "shopify-return", id: returnId, gap: "missing" });
   }
 
   // The payment a refund outside a returnProcess goes against: the root's
@@ -356,8 +366,13 @@ async function planFromAgreement(input: {
     if (isReplacement) {
       try {
         payingOrderId = await rootOrderIdOf(order.id);
-      } catch {
-        return held("root-unresolvable");
+      } catch (error) {
+        // A cycle is a proven invalid relationship: a decision, no gap. Any
+        // other throw is the database read of a link failing: evidence not
+        // read. The armed refusal is the same hold either way.
+        if (error instanceof ExchangeCycleError) return held("root-unresolvable");
+        console.error(`[admission] payment root of order ${order.id} unreadable:`, describeError(error));
+        return held("root-unresolvable", { source: "db-payment-root", id: String(order.id), gap: "unreadable" });
       }
     } else {
       const parents = new Set(
@@ -375,6 +390,7 @@ async function planFromAgreement(input: {
       });
     }
     paying = read.value;
+    if (!paying) gaps.push({ source: "shopify-paying-order", id: String(payingOrderId), gap: "missing" });
   }
 
   const plan = planAdmission({
@@ -416,6 +432,7 @@ async function planFromAgreement(input: {
         expanded: admitIds,
         basket: input.basket,
         stockSimulated: input.stockSimulated,
+        gaps,
       };
     }
   }
@@ -431,6 +448,7 @@ async function planFromAgreement(input: {
     basket: input.basket,
     existing,
     stockSimulated: input.stockSimulated,
+    gaps,
   };
 }
 

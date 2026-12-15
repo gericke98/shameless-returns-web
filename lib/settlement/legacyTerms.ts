@@ -35,11 +35,16 @@ export const idListOf = (ids: number[]) =>
  * Evidence admission needed and did not get (review F1): typed, so a preview
  * knows it is incomplete without reading a hold reason's text. `unreadable`:
  * the read failed; `missing`: it answered, without the thing asked for.
+ * Every required read reports one (Codex P0-1): a Shopify return or paying
+ * order that answered "none" is `missing`; a database read that failed while
+ * resolving a replacement order's payment root is `db-payment-root`
+ * `unreadable` — distinct from a PROVEN invalid relationship (a cycle), which
+ * is a decision and carries no gap.
  */
 export type EvidenceGap =
   | {
-      source: "shopify-return" | "shopify-paying-order";
-      /** The identity asked for: a Shopify return gid or order id. */
+      source: "shopify-return" | "shopify-paying-order" | "db-payment-root";
+      /** The identity asked for: a Shopify return gid, or an order id. */
       id: string;
       gap: "unreadable" | "missing";
     }

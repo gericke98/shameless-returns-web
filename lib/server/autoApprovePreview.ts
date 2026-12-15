@@ -99,8 +99,8 @@ export type SubmissionPreview = {
   /** True when the stock check simulated acceptance now (a prospective legacy submission). */
   stockSimulated: boolean;
   newOps: PreviewOp[];
-  /** Evidence admission could not get (review F1): typed, never read from `heldReason`. */
-  unreadable: EvidenceGap | null;
+  /** Every required read that came back without its evidence (review F1, Codex P0-1): typed, never read from `heldReason`. */
+  gaps: EvidenceGap[];
   /** When admission's own reads (Shopify, Amphora stock) for this outcome ran. */
   readWindow: { startedAt: string; finishedAt: string };
 };
@@ -247,7 +247,7 @@ function submissionPreview(
     requested: p.requested,
     basket: p.basket,
     readWindow,
-    unreadable: p.kind === "held" ? p.unreadable : null,
+    gaps: p.gaps,
   };
   if (p.kind === "held") {
     return { ...base, expanded: p.expanded, outcome: "held", heldReason: p.reason, stockShort: null, stockSimulated: false, newOps: [] };

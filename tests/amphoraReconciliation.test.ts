@@ -62,7 +62,7 @@ const WINDOW = { startedAt: "2026-12-14T12:00:01.000Z", finishedAt: "2026-12-14T
 /** A preview outcome; typed evidence gaps go in `unreadable`. */
 const outcome = (over: Partial<SubmissionPreview>): SubmissionPreview => ({
   source: "persisted", submissionId: "s1", requested: [1000], expanded: [1000], basket: [1000], outcome: "plan",
-  heldReason: null, stockShort: null, stockSimulated: false, newOps: [], unreadable: null, readWindow: WINDOW, ...over,
+  heldReason: null, stockShort: null, stockSimulated: false, newOps: [], gaps: [], readWindow: WINDOW, ...over,
 });
 
 function sources(over: Partial<ReconcileSources> & { pages?: ListedReturn[][]; orders?: ReconcileOrder[] } = {}): ReconcileSources {
@@ -144,6 +144,7 @@ describe("reconciliation — completeness", () => {
       "shopify:return-statuses",
       "admission:shopify-return",
       "admission:shopify-paying-order",
+      "admission:db-payment-root",
       "admission:amphora-stock",
     ]);
     for (const s of report.sources) expect(Date.parse(s.finishedAt)).toBeGreaterThanOrEqual(Date.parse(s.startedAt));
@@ -177,7 +178,7 @@ describe("reconciliation — completeness", () => {
           const p = emptyPreview(input.orders);
           p.orders[0].submissions = [outcome({
             outcome: "held", expanded: [1000], heldReason: "stock-unreadable:amphora-http:503",
-            unreadable: { source: "amphora-stock", variants: ["gid://shopify/ProductVariant/7"], gap: "unreadable", failure: { kind: "amphora-http", status: 503 } },
+            gaps: [{ source: "amphora-stock", variants: ["gid://shopify/ProductVariant/7"], gap: "unreadable", failure: { kind: "amphora-http", status: 503 } }],
           })];
           return p;
         },
@@ -200,7 +201,7 @@ describe("reconciliation — completeness", () => {
           p.orders[0].gate = { settle: true, lines: [1000] };
           p.orders[0].submissions = [outcome({
             outcome: "held", heldReason: "(any text)",
-            unreadable: { source: "shopify-return", id: "gid://shopify/Return/100", gap: "unreadable" },
+            gaps: [{ source: "shopify-return", id: "gid://shopify/Return/100", gap: "unreadable" }],
           })];
           return p;
         },
@@ -222,7 +223,7 @@ describe("reconciliation — completeness", () => {
           const p = emptyPreview(input.orders);
           p.forecast.admissions = [{ order: "#100", orderId: "100", countsLines: 0, existingRunnable: [], submission: outcome({
             outcome: "held", heldReason: "x",
-            unreadable: { source: "shopify-paying-order", id: "100", gap: "unreadable" },
+            gaps: [{ source: "shopify-paying-order", id: "100", gap: "unreadable" }],
           }) }];
           return p;
         },

@@ -211,7 +211,7 @@ const OPERATION_IDENTITY = {
 } as const;
 
 /** Admission's own sources (lib/settlement/legacyTerms.ts EvidenceGap). */
-const ADMISSION_SOURCES = ["shopify-return", "shopify-paying-order", "amphora-stock"] as const;
+const ADMISSION_SOURCES = ["shopify-return", "shopify-paying-order", "db-payment-root", "amphora-stock"] as const;
 
 const matchKeys = (matches: Array<ReturnMatch<unknown>>) =>
   new Map(matches.map((m) => [m.orderId, m.amphoraReturnId]));
@@ -644,7 +644,7 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     ];
     for (const source of ADMISSION_SOURCES) {
       const windows = outcomes.map((o) => o.s.readWindow);
-      const gaps = outcomes.filter((o) => o.s.unreadable?.source === source);
+      const gaps = outcomes.filter((o) => o.s.gaps.some((g) => g.source === source));
       reads.push({
         source: `admission:${source}`,
         startedAt: windows.length ? windows.map((w) => w.startedAt).sort()[0] : new Date().toISOString(),
@@ -655,13 +655,13 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     }
     const seenGap = new Set<string>();
     for (const { order, s } of outcomes) {
-      const g = s.unreadable;
-      if (!g) continue;
-      // One line per (order, gap), keyed by the gap's structured identity.
-      const key = JSON.stringify([order, g]);
-      if (seenGap.has(key)) continue;
-      seenGap.add(key);
-      incomplete.push(`admission evidence ${g.gap}: ${describeGap(g)} (order ${order})`);
+      for (const g of s.gaps) {
+        // One line per (order, gap), keyed by the gap's structured identity.
+        const key = JSON.stringify([order, g]);
+        if (seenGap.has(key)) continue;
+        seenGap.add(key);
+        incomplete.push(`admission evidence ${g.gap}: ${describeGap(g)} (order ${order})`);
+      }
     }
   }
 

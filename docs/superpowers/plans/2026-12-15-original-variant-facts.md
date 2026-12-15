@@ -356,3 +356,32 @@ above differ, Rev 3.1 wins.
      rollout work.)
 7. **R10 revert-to-prove (a).** Restoring the ACTIVE-catalogue wiring AND the median together reproduces 3701.
    Restoring only the wiring must give `incomplete` for the Garnet line.
+
+## Rev 3.2 — build notes (Codex code review 2, `codex_price_code2.out`)
+
+These notes record decisions made while building. They do not change the design.
+
+1. **Hold precedence: structural before valuation.** All legacy entry points (admission via `legacyTerms`,
+   `approvedTerms`, `recordedTerms` and the D4 census) share `legacyEligibility`. Every structural check runs for the
+   WHOLE basket before any line is valued:
+   1. `empty-basket` → `legacy-not-one-return` → `legacy-incomplete-line` → `legacy-mixed-tender` (the rows alone);
+   2. `shopify-unreadable:<return>` → the return's owner (the one read of the return);
+   3. `return-line-missing:<id>` for every line;
+   4. only then valuation: `shopify-unreadable:variant-facts` → `unpriceable:<reason>` (admission and census), or,
+      per line in basket order, `invalid-input:<id>` → `not-approved:<id>` (explicit terms).
+
+   So a basket that fails both ways is held for its structure, and the variant-facts reader is not called.
+   `tests/legacyHoldPrecedence.test.ts` pins the four combined failures:
+   - missing return line + unpriceable;
+   - missing return line + unreadable facts;
+   - invalid explicit amount + missing return line;
+   - missing approval + missing return line.
+2. **The displayed amount comes only from `LineAmountView`.**
+   - Title, image and product membership describe the replacement; they never decide whether the money is shown.
+   - A confirmed exchange with persisted replacement cents always shows them.
+   - A same-product exchange is shown as one compact `<variant> - €x` line under the single product title.
+3. **A confirmed line's owner is resolved, not ranked.**
+   - The display projection keeps each submission's id.
+   - A line resolves to its ONE accepted owner, using approval membership and reconciliation evidence.
+   - Two accepted owners, or sources that disagree, give the explicit state `ambiguous`. It shows no amount and reuses
+     the existing "amount unavailable" copy, so there is no new customer text.

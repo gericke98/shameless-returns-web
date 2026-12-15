@@ -179,6 +179,19 @@ export type LegacyEligible = { tender: "refund" | "credit"; fulfillmentOf: Reado
  * line's fulfillment line item. Shared by admission (`legacyTerms`), the
  * explicit terms below and the D4 census (lib/settlement/legacyCensus.ts),
  * so a basket is eligible, or held for the same reason, everywhere.
+ *
+ * Hold precedence (plan Rev 3.2): every STRUCTURAL check here runs, for the
+ * whole basket, before any VALUATION check runs for any line. In order:
+ *   1. empty-basket → legacy-not-one-return → legacy-incomplete-line →
+ *      legacy-mixed-tender (the rows alone);
+ *   2. shopify-unreadable:<return> → the return's owner (the return read);
+ *   3. return-line-missing:<id>, for every line;
+ * then, only for an eligible basket, valuation: legacyValuedTerms holds
+ *   4. shopify-unreadable:variant-facts → unpriceable:<reason>,
+ * and explicitTerms holds, per line in basket order,
+ *   5. invalid-input:<id> → the caller's own hold (not-approved:<id>).
+ * So a basket that fails both ways is held for its structure, and the facts
+ * reader is never called (tests/legacyHoldPrecedence.test.ts).
  */
 export async function legacyEligibility(
   basket: Row[],
@@ -356,6 +369,8 @@ export function legacySubmissionCtes(
  * today's catalogue or fee table (Codex #5: a historical figure is never
  * reconstructed). Each line's replacement and pay come from `valueOf`; the
  * fee is 0 and nothing is Stripe-funded. returned − replacement − fee = net.
+ * Eligibility (every structural hold, return-line-missing included) is
+ * decided for the whole basket before any line's amount is read (Rev 3.2).
  */
 async function explicitTerms(
   basket: Row[],

@@ -186,6 +186,7 @@ describe("prepareAdmission — persisted source", () => {
       requested: [1],
       expanded: null,
       basket: [1],
+      unreadable: null,
     });
   });
 
@@ -340,7 +341,7 @@ describe("prepareAdmission — exact membership on every refusal (review F7)", (
         feeTable: async () => ({}),
         catalogue: async () => [],
       })
-    ).toEqual({ kind: "held", reason: "reconciliation-done", submissionId: null, requested: [41], expanded: null, basket: [] });
+    ).toEqual({ kind: "held", reason: "reconciliation-done", submissionId: null, requested: [41], expanded: null, basket: [], unreadable: null });
   });
 
   it("a persisted refusal after expansion keeps the expanded membership (the exchange sibling)", async () => {
@@ -366,5 +367,35 @@ describe("prepareAdmission — exact membership on every refusal (review F7)", (
       requested: [2],
       expanded: null,
     });
+  });
+});
+
+describe("prepareAdmission — evidence it could not get is typed (review F1)", () => {
+  it("a Shopify return that cannot be read is an `unreadable` gap naming the return", async () => {
+    const s = await seeded({ lines: [line(1)] });
+    delete answers.SettlementAdmissionReturn; // the transport times out
+    const { prepareAdmission } = await admission();
+    const prepared = await prepareAdmission({ kind: "persisted", submissionId: s.id }, [1]);
+    expect(prepared).toMatchObject({ kind: "held", requested: [1] });
+    expect(prepared.kind === "held" && prepared.unreadable).toEqual({
+      source: "shopify-return",
+      id: expect.stringMatching(/^gid:\/\/shopify\/Return\//),
+      gap: "unreadable",
+    });
+  });
+
+  it("Amphora stock that cannot be read is an `unreadable` amphora-stock gap", async () => {
+    const s = await seeded();
+    stock.reason = "amphora-http:503";
+    const { prepareAdmission } = await admission();
+    const prepared = await prepareAdmission({ kind: "persisted", submissionId: s.id }, [1]);
+    expect(prepared.kind === "held" && prepared.unreadable).toEqual({ source: "amphora-stock", id: "amphora-http:503", gap: "unreadable" });
+  });
+
+  it("a decision is not a gap: a cancelled submission refuses with unreadable null", async () => {
+    const s = await seeded();
+    await q(`UPDATE return_submissions SET holder = 'cancellation' WHERE id = $1`, [s.id]);
+    const { prepareAdmission } = await admission();
+    expect(await prepareAdmission({ kind: "persisted", submissionId: s.id }, [1])).toMatchObject({ kind: "held", unreadable: null });
   });
 });

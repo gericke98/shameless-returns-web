@@ -11,7 +11,7 @@ vi.mock("@/db/queries", () => ({}));
 
 import { runReconciliation, type ReconcileSources, type ReconcileOrder } from "@/lib/server/amphoraReconciliation";
 import type { ListedReturn } from "@/lib/server/amphoraListing";
-import type { PreviewReport } from "@/lib/server/autoApprovePreview";
+import type { PreviewReport, SubmissionPreview } from "@/lib/server/autoApprovePreview";
 
 const NOW = new Date("2026-12-14T12:00:00Z");
 
@@ -53,6 +53,13 @@ const emptyPreview = (orders: ReconcileOrder[]): PreviewReport => ({
   })),
   forecast: { cap: 25, capped: false, admissions: [], lines: 0 },
   totals: { evaluated: orders.length, gateYes: 0, plannedLines: 0, forecastLines: 0, held: {}, errors: 0 },
+});
+
+const WINDOW = { startedAt: "2026-12-14T12:00:01.000Z", finishedAt: "2026-12-14T12:00:02.000Z" };
+/** A preview outcome; typed evidence gaps go in `unreadable`. */
+const outcome = (over: Partial<SubmissionPreview>): SubmissionPreview => ({
+  source: "persisted", submissionId: "s1", requested: [1000], expanded: [1000], basket: [1000], outcome: "plan",
+  heldReason: null, stockShort: null, stockSimulated: false, newOps: [], unreadable: null, readWindow: WINDOW, ...over,
 });
 
 function sources(over: Partial<ReconcileSources> & { pages?: ListedReturn[][]; orders?: ReconcileOrder[] } = {}): ReconcileSources {
@@ -130,8 +137,9 @@ describe("reconciliation — completeness", () => {
       "db:ops-alerts",
       "shopify:variant-skus",
       "shopify:return-statuses",
-      "amphora-stock (inside admission)",
-      "shopify:admission-reads (inside admission)",
+      "admission:shopify-return",
+      "admission:shopify-paying-order",
+      "admission:amphora-stock",
     ]);
     for (const s of report.sources) expect(Date.parse(s.finishedAt)).toBeGreaterThanOrEqual(Date.parse(s.startedAt));
     expect(report.timingsMs).toEqual(expect.objectContaining({ listing: expect.any(Number), dbBatch: expect.any(Number), decisions: expect.any(Number) }));
@@ -160,10 +168,10 @@ describe("reconciliation — completeness", () => {
         shopifyReturnStatuses: async () => { throw new Error("HTTP error! status: 502"); },
         preview: async (input) => {
           const p = emptyPreview(input.orders);
-          p.orders[0].submissions = [{
-            source: "persisted", submissionId: "s1", requested: [1000], expanded: [], basket: [1000], outcome: "held",
-            heldReason: "stock-unreadable:amphora-http:503", stockShort: null, stockSimulated: false, newOps: [],
-          }];
+          p.orders[0].submissions = [outcome({
+            outcome: "held", expanded: [1000], heldReason: "stock-unreadable:amphora-http:503",
+            unreadable: { source: "amphora-stock", id: "amphora-http:503", gap: "unreadable" },
+          })];
           return p;
         },
       }),
@@ -171,9 +179,67 @@ describe("reconciliation — completeness", () => {
     );
     expect(report.incompleteBecause).toEqual([
       "shopify:return-statuses: HTTP error! status: 502",
-      "amphora stock unreadable for 100: stock-unreadable:amphora-http:503",
+      "admission evidence unreadable: amphora-stock amphora-http:503 (order 100)",
     ]);
-    expect(report.sources.find((s) => s.source === "amphora-stock (inside admission)")!.complete).toBe(false);
+    expect(report.sources.find((s) => s.source === "admission:amphora-stock")!.complete).toBe(false);
+  });
+
+  it("review F1: a Shopify return admission could not read is INCOMPLETE — from the typed gap, whatever the reason text says", async () => {
+    const report = await runReconciliation(
+      sources({
+        orders: [order("100")],
+        preview: async (input) => {
+          const p = emptyPreview(input.orders);
+          p.orders[0].gate = { settle: true, lines: [1000] };
+          p.orders[0].submissions = [outcome({
+            outcome: "held", heldReason: "(any text)",
+            unreadable: { source: "shopify-return", id: "gid://shopify/Return/100", gap: "unreadable" },
+          })];
+          return p;
+        },
+      }),
+      "abc"
+    );
+    expect(report.status).toBe("INCOMPLETE");
+    expect(report.incompleteBecause).toEqual(["admission evidence unreadable: shopify-return gid://shopify/Return/100 (order 100)"]);
+    expect(report.sources.find((s) => s.source === "admission:shopify-return")).toMatchObject({
+      complete: false, startedAt: WINDOW.startedAt, finishedAt: WINDOW.finishedAt,
+    });
+  });
+
+  it("review F1: a gap only in the capped forecast still makes it INCOMPLETE", async () => {
+    const report = await runReconciliation(
+      sources({
+        orders: [order("100")],
+        preview: async (input) => {
+          const p = emptyPreview(input.orders);
+          p.forecast.admissions = [{ order: "#100", orderId: "100", submission: outcome({
+            outcome: "held", heldReason: "x",
+            unreadable: { source: "shopify-paying-order", id: "100", gap: "unreadable" },
+          }) }];
+          return p;
+        },
+      }),
+      "abc"
+    );
+    expect(report.incompleteBecause).toEqual(["admission evidence unreadable: shopify-paying-order 100 (order 100)"]);
+  });
+
+  it("review F1: every Shopify id asked of a batch read must come back, or the report is INCOMPLETE", async () => {
+    const report = await runReconciliation(
+      sources({
+        orders: [order("100"), order("200")],
+        variantSkus: async () => ({ "100": "SKU100" }),
+        shopifyReturnStatuses: async () => ({ "gid://shopify/Return/100": "OPEN" }),
+      }),
+      "abc"
+    );
+    expect(report.status).toBe("INCOMPLETE");
+    expect(report.incompleteBecause).toEqual([
+      "shopify:variant-skus: 1 of 2 asked not returned (200)",
+      "shopify:return-statuses: 1 of 2 asked not returned (gid://shopify/Return/200)",
+    ]);
+    expect(report.sources.find((s) => s.source === "shopify:variant-skus")!.complete).toBe(false);
   });
 });
 
@@ -266,11 +332,9 @@ describe("reconciliation — settlement notification intent", () => {
         orders: [order("100")],
         preview: async (input) => {
           const p = emptyPreview(input.orders);
-          p.orders[0].submissions = [{
-            source: "persisted", submissionId: "s1", requested: [1000], expanded: [1000], basket: [1000], outcome: "plan",
-            heldReason: null, stockShort: null, stockSimulated: false,
+          p.orders[0].submissions = [outcome({
             newOps: [{ kind: "process_refund", members: [1000], amountCents: 4500, currency: "EUR", after: null, scopeKey: "money:s1:1000", notification: "notifies" }],
-          }];
+          })];
           p.orders[0].existing = [{ submissionId: "s1", ops: [{
             id: "op-1", kind: "exchange_order", members: [1001], amountCents: 0, currency: "EUR", after: null, scopeKey: "exchange:s1:1001",
             notification: "notifies", state: "done", dispatchedAt: null, effectRef: "gid://shopify/Order/1",

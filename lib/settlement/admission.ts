@@ -35,7 +35,7 @@ import {
 import { acceptCoverage, exchangeCoverage } from "./stockGate";
 import { planAdmission, type PayingOrder, type ReturnFacts } from "./plan";
 import { appDeps, legacyBasketFor } from "./legacy";
-import { legacyTerms, type LegacyDeps } from "./legacyTerms";
+import { legacyTerms, type EvidenceGap, type LegacyDeps } from "./legacyTerms";
 import type { Operation } from "./types";
 import type { Assessment } from "@/lib/stockCoverage";
 import type { WriteCapability } from "@/lib/server/identity";
@@ -106,6 +106,8 @@ export type PreparedAdmission =
       expanded: number[] | null;
       /** Prospective: the rows the would-be legacy submission holds (its basket). */
       basket: number[];
+      /** Set when the refusal is a source that could not be read, not a decision (review F1). */
+      unreadable: EvidenceGap | null;
     }
   | {
       kind: "stock-short";
@@ -159,6 +161,7 @@ export async function prepareAdmission(
     requested: asked,
     expanded,
     basket,
+    unreadable: null,
   });
   const loaded = await loadSubmission(submissionId);
   if (!loaded) return held("no-submission");
@@ -219,19 +222,27 @@ async function prepareProspective(
 ): Promise<PreparedAdmission> {
   const first = source.rowIds[0];
   if (first === undefined) {
-    return { kind: "held", reason: "nothing-requested", submissionId: null, requested: [], expanded: null, basket: [] };
+    return { kind: "held", reason: "nothing-requested", submissionId: null, requested: [], expanded: null, basket: [], unreadable: null };
   }
   const found = await legacyBasketFor(source.orderId, first);
   // No basket yet: the refusal is about the row the basket was looked up from, and only it.
   if (!found.ok) {
-    return { kind: "held", reason: found.held, submissionId: null, requested: [first], expanded: null, basket: [] };
+    return { kind: "held", reason: found.held, submissionId: null, requested: [first], expanded: null, basket: [], unreadable: null };
   }
   const basket = found.basket.map((r) => r.id).sort((a, b) => a - b);
   // From here on the agreement's membership is known: only the asked rows of this basket.
   const inBasket = asked.filter((id) => basket.includes(id));
   const built = await legacyTerms(found.order, found.basket, found.all, deps);
   if (!built.ok) {
-    return { kind: "held", reason: built.held, submissionId: null, requested: inBasket, expanded: null, basket };
+    return {
+      kind: "held",
+      reason: built.held,
+      submissionId: null,
+      requested: inBasket,
+      expanded: null,
+      basket,
+      unreadable: built.unreadable ?? null,
+    };
   }
 
   const a = built.terms.agreement;
@@ -299,13 +310,14 @@ async function planFromAgreement(input: {
 }): Promise<PreparedAdmission> {
   const { submission, lines, admitIds, approved, existing, order } = input;
   const submissionId = input.submissionId;
-  const held = (reason: string): PreparedAdmission => ({
+  const held = (reason: string, unreadable: EvidenceGap | null = null): PreparedAdmission => ({
     kind: "held",
     reason,
     submissionId,
     requested: input.asked,
     expanded: admitIds,
     basket: input.basket,
+    unreadable,
   });
   const rows = new Map(
     input.rowList.map((r) => [r.id, { returnId: r.return_id ?? null, transactionId: r.transaction_id ?? null }])
@@ -314,7 +326,7 @@ async function planFromAgreement(input: {
   const returns = new Map<string, ReturnFacts>();
   for (const returnId of Array.from(new Set(admitIds.map((id) => rows.get(id)?.returnId).filter(Boolean))) as string[]) {
     const facts = await readReturnFacts(returnId);
-    if (!facts.ok) return held(`shopify-unreadable:${returnId}`);
+    if (!facts.ok) return held(`shopify-unreadable:${returnId}`, { source: "shopify-return", id: returnId, gap: "unreadable" });
     if (facts.value) returns.set(returnId, facts.value);
   }
 
@@ -344,7 +356,13 @@ async function planFromAgreement(input: {
       parent = Array.from(parents)[0];
     }
     const read = await readPayingOrder(payingOrderId, parent);
-    if (!read.ok) return held(`shopify-unreadable:order-${payingOrderId}`);
+    if (!read.ok) {
+      return held(`shopify-unreadable:order-${payingOrderId}`, {
+        source: "shopify-paying-order",
+        id: String(payingOrderId),
+        gap: "unreadable",
+      });
+    }
     paying = read.value;
   }
 
@@ -369,7 +387,9 @@ async function planFromAgreement(input: {
   const exchange = plan.ops.find((o) => o.kind === "exchange_order");
   if (exchange && exchange.request.kind === "exchange_order") {
     const coverage = await input.coverage(exchange.request.check.lines);
-    if (coverage.kind === "unreadable") return held(`stock-unreadable:${coverage.reason}`);
+    if (coverage.kind === "unreadable") {
+      return held(`stock-unreadable:${coverage.reason}`, { source: "amphora-stock", id: coverage.reason, gap: "unreadable" });
+    }
     if (coverage.kind === "short") {
       return {
         kind: "stock-short",

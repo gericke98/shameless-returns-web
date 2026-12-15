@@ -150,6 +150,9 @@ export type ReconciliationReport = {
   timingsMs: { listing: number; dbBatch: number; decisions: number; total: number };
 };
 
+/** Admission's own sources (lib/settlement/legacyTerms.ts EvidenceGap). */
+const ADMISSION_SOURCES = ["shopify-return", "shopify-paying-order", "amphora-stock"] as const;
+
 const matchKeys = (matches: Array<ReturnMatch<unknown>>) =>
   new Map(matches.map((m) => [m.orderId, m.amphoraReturnId]));
 const conflictId = (c: ConflictKey) => `${c.kind}|${c.amphoraId}|${c.orderId ?? ""}`;
@@ -505,45 +508,73 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     if (!outstandingIds.has(id) && !byId.has(id)) incomplete.push(`open shortfall case on order ${id}: order not readable`);
   }
   const confirmed = (o: ReconcileOrder) => (o.products ?? []).filter((p) => p.confirmed === true);
-  const skusRead = await read("shopify:variant-skus", () =>
-    sources.variantSkus(shortfallOrders.flatMap((o) => confirmed(o).map((p) => String(p.variant_id))))
+  // Every identity asked of a batched Shopify read must come back, or is
+  // counted missing (review F1): the helpers drop what Shopify did not return.
+  const askedVariants = Array.from(
+    new Set(shortfallOrders.flatMap((o) => confirmed(o).map((p) => String(p.variant_id).replace(/^gid:\/\/shopify\/ProductVariant\//, ""))))
   );
-  const statusesRead = await read("shopify:return-statuses", () =>
-    sources.shopifyReturnStatuses(
-      shortfallOrders.flatMap((o) => confirmed(o).filter((p) => !p.refunded && p.return_id).map((p) => p.return_id!))
-    )
+  const askedReturns = Array.from(
+    new Set(shortfallOrders.flatMap((o) => confirmed(o).filter((p) => !p.refunded && p.return_id).map((p) => p.return_id!)))
   );
+  const skusRead = await read("shopify:variant-skus", () => sources.variantSkus(askedVariants));
+  const statusesRead = await read("shopify:return-statuses", () => sources.shopifyReturnStatuses(askedReturns));
   const skusById = skusRead.ok ? skusRead.value : {};
   const shopifyReturnStatus = statusesRead.ok ? statusesRead.value : {};
+  const missing = (source: string, asked: string[], got: Record<string, string>, ok: boolean) => {
+    if (!ok) return;
+    const absent = asked.filter((id) => !(id in got));
+    if (absent.length) {
+      incomplete.push(`${source}: ${absent.length} of ${asked.length} asked not returned (${absent.join(", ")})`);
+      const entry = reads.find((r) => r.source === source);
+      if (entry) {
+        entry.complete = false;
+        entry.detail = `${absent.length} missing`;
+      }
+    }
+  };
+  missing("shopify:variant-skus", askedVariants, skusById, skusRead.ok);
+  missing("shopify:return-statuses", askedReturns, shopifyReturnStatus, statusesRead.ok);
   const tDb = Date.now();
 
   const now = sources.now();
-  const previewStarted = new Date().toISOString();
   let autoApprove: PreviewReport | null = null;
   try {
     autoApprove = await sources.preview({ orders: outstanding, amphoraByOrderId: matchByOrderId, shopifyReturnStatus, skusById, now });
   } catch (error) {
     incomplete.push(`auto-approve preview: ${describeError(error)}`);
   }
-  const previewFinished = new Date().toISOString();
   if (autoApprove) {
     // Every outstanding order accounted for, none errored.
     const seen = new Set(autoApprove.orders.map((o) => o.orderId));
     for (const id of Array.from(outstandingIds)) if (!seen.has(id)) incomplete.push(`order ${id} not accounted for in the preview`);
     for (const o of autoApprove.orders) if (o.error) incomplete.push(`order ${o.orderId}: ${o.error}`);
-    // Shopify admission reads and Amphora stock are read inside admission.
-    const stockFailures = autoApprove.orders.flatMap((o) =>
-      o.submissions.filter((s) => s.heldReason?.startsWith("stock-unreadable")).map((s) => `${o.orderId}: ${s.heldReason}`)
-    );
-    reads.push({
-      source: "amphora-stock (inside admission)",
-      startedAt: previewStarted,
-      finishedAt: previewFinished,
-      complete: stockFailures.length === 0,
-      detail: stockFailures.length ? stockFailures.join("; ") : null,
-    });
-    for (const f of stockFailures) incomplete.push(`amphora stock unreadable for ${f}`);
-    reads.push({ source: "shopify:admission-reads (inside admission)", startedAt: previewStarted, finishedAt: previewFinished, complete: true, detail: null });
+    // Admission's own reads (Shopify return and paying order, Amphora stock),
+    // from the typed gaps of EVERY outcome: the uncapped plan and the capped
+    // forecast alike (review F1). Never from a hold reason's text.
+    const outcomes = [
+      ...autoApprove.orders.flatMap((o) => o.submissions.map((s) => ({ order: o.orderId, s }))),
+      ...autoApprove.forecast.admissions.map((a) => ({ order: a.orderId, s: a.submission })),
+    ];
+    for (const source of ADMISSION_SOURCES) {
+      const windows = outcomes.map((o) => o.s.readWindow);
+      const gaps = outcomes.filter((o) => o.s.unreadable?.source === source);
+      reads.push({
+        source: `admission:${source}`,
+        startedAt: windows.length ? windows.map((w) => w.startedAt).sort()[0] : new Date().toISOString(),
+        finishedAt: windows.length ? windows.map((w) => w.finishedAt).sort().reverse()[0] : new Date().toISOString(),
+        complete: gaps.length === 0,
+        detail: gaps.length ? `${gaps.length} outcome(s) without this evidence` : null,
+      });
+    }
+    const seenGap = new Set<string>();
+    for (const { order, s } of outcomes) {
+      const g = s.unreadable;
+      if (!g) continue;
+      const key = `${order}|${g.source}|${g.id}|${g.gap}`;
+      if (seenGap.has(key)) continue;
+      seenGap.add(key);
+      incomplete.push(`admission evidence ${g.gap}: ${g.source} ${g.id} (order ${order})`);
+    }
   }
 
   const sync = sizeSync(matches, conflicts, byId, unreadable, now);

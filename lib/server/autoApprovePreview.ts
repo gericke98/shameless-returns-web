@@ -17,7 +17,7 @@ import type { ReturnMatch } from "@/lib/amphoraReturnMatch";
 import type { ListedReturn } from "./amphoraListing";
 import { prepareAdmission, type PreparedAdmission } from "@/lib/settlement/admission";
 import { operationsOf, submissionsOfRows, type NewOperation } from "@/lib/settlement/ledger";
-import type { LegacyDeps } from "@/lib/settlement/legacyTerms";
+import type { EvidenceGap, LegacyDeps } from "@/lib/settlement/legacyTerms";
 import type { OpKind, Operation } from "@/lib/settlement/types";
 import { describeError } from "@/lib/describeError";
 
@@ -70,6 +70,10 @@ export type SubmissionPreview = {
   /** True when the stock check simulated acceptance now (a prospective legacy submission). */
   stockSimulated: boolean;
   newOps: PreviewOp[];
+  /** Evidence admission could not get (review F1): typed, never read from `heldReason`. */
+  unreadable: EvidenceGap | null;
+  /** When admission's own reads (Shopify, Amphora stock) for this outcome ran. */
+  readWindow: { startedAt: string; finishedAt: string };
 };
 
 export type OrderPreview = {
@@ -89,7 +93,7 @@ export type CappedForecast = {
   cap: number;
   capped: boolean;
   /** Lines the capped run would admit, by order and submission. */
-  admissions: Array<{ order: string; submission: SubmissionPreview }>;
+  admissions: Array<{ order: string; orderId: string; submission: SubmissionPreview }>;
   lines: number;
 };
 
@@ -154,12 +158,18 @@ function sanitizeExisting(ops: Operation[]): ExistingOp[] {
   }));
 }
 
-function submissionPreview(source: SubmissionPreview["source"], p: PreparedAdmission): SubmissionPreview {
+function submissionPreview(
+  source: SubmissionPreview["source"],
+  p: PreparedAdmission,
+  readWindow: SubmissionPreview["readWindow"]
+): SubmissionPreview {
   const base = {
     source,
     submissionId: p.submissionId,
     requested: p.requested,
     basket: p.basket,
+    readWindow,
+    unreadable: p.kind === "held" ? p.unreadable : null,
   };
   if (p.kind === "held") {
     return { ...base, expanded: p.expanded, outcome: "held", heldReason: p.reason, stockShort: null, stockSimulated: false, newOps: [] };
@@ -249,7 +259,9 @@ export async function previewAutoApprove(input: {
   const ask: Ask = async (source, key, run) => {
     const hit = cache.get(key);
     if (hit) return hit;
-    const preview = submissionPreview(source, await run());
+    const startedAt = new Date().toISOString();
+    const prepared = await run();
+    const preview = submissionPreview(source, prepared, { startedAt, finishedAt: new Date().toISOString() });
     cache.set(key, preview);
     return preview;
   };
@@ -326,7 +338,7 @@ export async function previewAutoApprove(input: {
     try {
       const admissions = await admissionsFor(order.orderId, fits, submissionOfByOrder.get(order.orderId) ?? new Map(), ask, input.deps);
       for (const submission of admissions) {
-        forecast.admissions.push({ order: order.order, submission });
+        forecast.admissions.push({ order: order.order, orderId: order.orderId, submission });
         forecast.lines += admittedLines(submission);
       }
     } catch (error) {

@@ -30,6 +30,18 @@ type Order = typeof orders.$inferSelect;
 export const idListOf = (ids: number[]) =>
   sql`(SELECT (jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))::int)`;
 
+/**
+ * Evidence admission needed and did not get (review F1): typed, so a preview
+ * knows it is incomplete without reading a hold reason's text. `unreadable`:
+ * the read failed; `missing`: it answered, without the thing asked for.
+ */
+export type EvidenceGap = {
+  source: "shopify-return" | "shopify-paying-order" | "amphora-stock";
+  /** The identity asked for: a Shopify gid or order id, or the stock read's reason. */
+  id: string;
+  gap: "unreadable" | "missing";
+};
+
 /** Where the legacy terms read the fee table and the catalogue from. The app
  *  passes its cached readers; a script outside Next passes uncached ones. */
 export type LegacyDeps = {
@@ -66,7 +78,7 @@ export async function legacyTerms(
   basket: Row[],
   all: Row[],
   deps: LegacyDeps
-): Promise<{ ok: true; terms: LegacyTerms } | { ok: false; held: string }> {
+): Promise<{ ok: true; terms: LegacyTerms } | { ok: false; held: string; unreadable?: EvidenceGap }> {
   if (basket.length === 0) return { ok: false, held: "empty-basket" };
   const returns = new Set(basket.map((r) => r.return_id));
   if (returns.size !== 1 || !basket[0].return_id) return { ok: false, held: "legacy-not-one-return" };
@@ -78,7 +90,13 @@ export async function legacyTerms(
   // Fulfillment line items from the return itself, by its return line item.
   const returnId = String(basket[0].return_id);
   const ret = await readReturnFacts(returnId);
-  if (!ret.ok || !ret.value) return { ok: false, held: `shopify-unreadable:${returnId}` };
+  if (!ret.ok || !ret.value) {
+    return {
+      ok: false,
+      held: `shopify-unreadable:${returnId}`,
+      unreadable: { source: "shopify-return", id: returnId, gap: ret.ok ? "missing" : "unreadable" },
+    };
+  }
   const foreign = ownerProblem(basket, ret.value.orderGid);
   if (foreign) return { ok: false, held: foreign };
   const fulfillmentOf = ret.value.fulfillmentByReturnLine;

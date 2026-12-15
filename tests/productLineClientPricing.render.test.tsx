@@ -9,7 +9,7 @@
 // replacement's raw catalogue list price.
 
 import { describe, expect, it, vi } from "vitest";
-import { render, cleanup } from "@testing-library/react";
+import { render, cleanup, fireEvent } from "@testing-library/react";
 import { afterEach } from "vitest";
 import { ProductLineClient } from "@/app/[id]/components/productLineClient";
 import { en } from "@/lib/i18n/en";
@@ -158,5 +158,89 @@ describe("ProductLineClient — what a line shows when it has no live price", ()
     expect(text).toContain(en.valuation.lineUnpriceable);
     expect(text).not.toContain("€53.63");
     expect(text).not.toContain("€69.00");
+  });
+});
+
+describe("ProductLineClient — a confirmed line's amounts come from the record, not the catalogue (rev 3.1 #2)", () => {
+  /** Both card instances: the list card, and the dialog's card once it is opened. */
+  const both = (
+    line: Record<string, unknown>,
+    opts: { amounts?: Record<number, ConfirmedAmount>; allProducts?: Product[]; product?: Product | null } = {}
+  ) => {
+    const allProducts = opts.allProducts ?? ALL_PRODUCTS;
+    const view = render(
+      <ProductLineClient
+        orderProduct={line as never}
+        product={opts.product === undefined ? ORIGINAL : opts.product}
+        allProducts={allProducts}
+      />,
+      { wrapper: wizardWrapper({ items: [line as never], allProducts, confirmedAmounts: opts.amounts ?? {} }) }
+    );
+    const listCard = view.container.textContent ?? "";
+    fireEvent.click(view.container.querySelector("button")!);
+    // The dialog's own card (ProductInfo), not its picker form below it.
+    const dialogCard = document.querySelector('[role="dialog"] .gap-1.items-start');
+    expect(dialogCard).not.toBeNull();
+    return { listCard, dialogCard: dialogCard!.textContent ?? "" };
+  };
+
+  const confirmed = (o: Record<string, unknown>) => ({ ...(orderProduct as object), confirmed: true, ...o });
+
+  it("a confirmed refund shows its persisted returned total, not the stored unit price", () => {
+    const line = confirmed({ action: "DEVOLUCION", changed: false, new_variant_id: null, new_variant_title: null });
+    const { listCard, dialogCard } = both(line, { amounts: { 1: { kind: "agreed", returnedCents: 4000, replacementCents: 0 } } });
+    for (const text of [listCard, dialogCard]) {
+      expect(text).toContain("€40.00");
+      expect(text).not.toContain("€42.75");
+    }
+  });
+
+  it("a quantity-two line stored at the unrounded unit 15.505 shows the agreed line total €31.01", () => {
+    const line = confirmed({ action: "DEVOLUCION", changed: false, price: "15.505", quantity: 2, new_variant_id: null, new_variant_title: null });
+    const { listCard, dialogCard } = both(line, { amounts: { 1: { kind: "agreed", returnedCents: 3101, replacementCents: 0 } } });
+    for (const text of [listCard, dialogCard]) {
+      expect(text).toContain("€31.01");
+      expect(text).not.toContain("€15.51");
+    }
+  });
+
+  it("a replacement no longer in Shopify still shows its agreed amount on both cards", () => {
+    const { listCard, dialogCard } = both(confirmed({}), {
+      amounts: { 1: { kind: "agreed", returnedCents: 4275, replacementCents: 4999 } },
+      allProducts: [ORIGINAL],
+    });
+    for (const text of [listCard, dialogCard]) {
+      expect(text).toContain("€42.75");
+      expect(text).toContain("€49.99");
+    }
+  });
+
+  it("stored and agreed amounts that diverge: the card shows the agreed ones", () => {
+    const line = confirmed({ price: "99.00" });
+    const { listCard, dialogCard } = both(line, { amounts: { 1: { kind: "agreed", returnedCents: 4275, replacementCents: 3000 } } });
+    for (const text of [listCard, dialogCard]) {
+      expect(text).toContain("€42.75");
+      expect(text).toContain("€30.00");
+      expect(text).not.toContain("€99.00");
+      expect(text).not.toContain("€53.63");
+    }
+  });
+
+  it("an unavailable or operator-settled row shows its status and NO amount, not even the stored price", () => {
+    for (const amounts of [{}, { 1: { kind: "operator-settled" } }] as Record<number, ConfirmedAmount>[]) {
+      const { listCard, dialogCard } = both(confirmed({}), { amounts });
+      for (const text of [listCard, dialogCard]) {
+        expect(text).not.toMatch(/€\d/);
+      }
+      cleanup();
+    }
+  });
+
+  it("a product getProduct could not load falls back to the line's stored title", () => {
+    const { listCard } = both(confirmed({ title: "Garnet Crewneck" }), {
+      product: null,
+      amounts: { 1: { kind: "agreed", returnedCents: 4275, replacementCents: 4999 } },
+    });
+    expect(listCard).toContain("Garnet Crewneck");
   });
 });

@@ -22,17 +22,27 @@ export type ConfirmedSubmissionRow = {
   provenance: string;
   returnedCents: number;
   replacementCents: number;
+  /** Santi's approval (settlement_approvals) names this line in this submission. */
+  approved: boolean;
 };
 
-/** Per productsorder id; a row with no entry is "unavailable". A portal agreement wins over a settlement record. */
+const RANK: Record<ConfirmedAmount["kind"], number> = { unavailable: 0, "operator-settled": 1, agreed: 2 };
+
+function amountOf(r: ConfirmedSubmissionRow): ConfirmedAmount {
+  if (r.state === "accepted" && r.provenance === "agreed") {
+    return { kind: "agreed", returnedCents: r.returnedCents, replacementCents: r.replacementCents };
+  }
+  if (r.state === "reconciled" || r.approved) return { kind: "operator-settled" };
+  return { kind: "unavailable" };
+}
+
+/** Per productsorder id; a row with no entry is "unavailable". A portal agreement wins, then an operator's settlement. */
 export function confirmedAmountsOf(rows: readonly ConfirmedSubmissionRow[]): Record<number, ConfirmedAmount> {
   const out: Record<number, ConfirmedAmount> = {};
   for (const r of rows) {
-    if (r.state === "accepted" && r.provenance === "agreed") {
-      out[r.productsorderId] = { kind: "agreed", returnedCents: r.returnedCents, replacementCents: r.replacementCents };
-    } else if (out[r.productsorderId]?.kind !== "agreed") {
-      out[r.productsorderId] = { kind: "operator-settled" };
-    }
+    const next = amountOf(r);
+    const held = out[r.productsorderId];
+    if (!held || RANK[next.kind] > RANK[held.kind]) out[r.productsorderId] = next;
   }
   return out;
 }

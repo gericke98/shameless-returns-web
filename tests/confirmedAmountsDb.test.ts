@@ -2,8 +2,9 @@
 // never a live revaluation. Joined by order, submission, productsorder id and
 // the row's CURRENT Shopify return line item, so a row cancelled and
 // confirmed again shows its current return's submission. Only a portal
-// agreement shows amounts; a settlement-built submission (legacy admission,
-// Santi's approved amounts, a reconciliation record) is "settled by operator".
+// agreement shows amounts. "Settled by operator" needs evidence a person
+// settled it: Santi's explicit approval of the line, or a reconciliation
+// record. Settlement's automatic legacy calculation is neither: unavailable.
 //
 // PGlite with the real settlement migrations.
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -64,7 +65,9 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  await env.pg.exec(`DELETE FROM submission_lines; DELETE FROM return_submissions; DELETE FROM productsorder`);
+  await env.pg.exec(
+    `DELETE FROM settlement_approvals; DELETE FROM submission_lines; DELETE FROM return_submissions; DELETE FROM productsorder`
+  );
 });
 
 async function read(orderId = "100") {
@@ -79,10 +82,39 @@ describe("readConfirmedAmounts", () => {
     expect(await read()).toEqual({ 1: { kind: "agreed", returnedCents: 5000, replacementCents: 2660 } });
   });
 
-  it("a legacy admission is settled by an operator: its replacement cents are never shown as the customer's quote", async () => {
+  it("an automatic legacy admission is no operator's decision and no quote: unavailable", async () => {
     await row(1, RL(1));
     await submission(1, RL(1), { state: "accepted", provenance: "legacy" });
+    expect(await read()).toEqual({ 1: { kind: "unavailable" } });
+  });
+
+  it("a legacy submission whose line Santi explicitly approved is settled by an operator", async () => {
+    await row(1, RL(1));
+    const id = await submission(1, RL(1), { state: "accepted", provenance: "legacy" });
+    await q(
+      `INSERT INTO settlement_approvals (productsorder_id, submission_id, basis, amount_cents, cap_cents, approved_by)
+       VALUES (1, $1, 'unpaid', 500, 500, 'santi')`,
+      [id]
+    );
     expect(await read()).toEqual({ 1: { kind: "operator-settled" } });
+  });
+
+  it("an approval of ANOTHER line in the same submission does not make this one operator-settled", async () => {
+    await row(1, RL(1));
+    await row(2, RL(2));
+    const id = await submission(1, RL(1), { state: "accepted", provenance: "legacy" });
+    await q(
+      `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action,
+         new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, return_line_item_id)
+       VALUES ($1, 2, '702', 1, 'CAMBIO', 'gid://shopify/ProductVariant/42', 5000, 4000, 500, 0, $2)`,
+      [id, RL(2)]
+    );
+    await q(
+      `INSERT INTO settlement_approvals (productsorder_id, submission_id, basis, amount_cents, cap_cents, approved_by)
+       VALUES (2, $1, 'unpaid', 500, 500, 'santi')`,
+      [id]
+    );
+    expect(await read()).toEqual({ 1: { kind: "unavailable" }, 2: { kind: "operator-settled" } });
   });
 
   it("a reconciliation record is settled by an operator too", async () => {

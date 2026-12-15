@@ -99,28 +99,32 @@ const ReasonNote = ({ reason }: { reason: string }) => {
   );
 };
 
+/** The replacement a card shows beside its line; null when there is none to show. */
+type ReplacementView = {
+  /** The replacement product's title; null when it is no longer in Shopify. */
+  readonly title: string | null;
+  readonly imageSrc: string | null;
+  readonly cents: number | null;
+};
+
 const ProductInfo = ({
   title,
   variant,
-  price,
   action,
   reason,
   confirmed,
   changed,
   newVariant,
-  newProduct,
-  newTitle,
-  newPriceCents,
+  returnedCents,
+  replacement,
   amountNote,
   isNewProduct,
   t,
   locale,
-}: ProductInfoProps & {
-  newProduct?: Product | null;
-  /** The replacement's product title: the offer list's, or its direct facts' (R6). */
-  newTitle?: string | null;
-  /** This line's replacement amount (lib/valuationDisplay lineAmountView); null when there is none to show. */
-  newPriceCents?: number | null;
+}: Omit<ProductInfoProps, "price"> & {
+  /** The line's returned value (lib/valuationDisplay lineAmountView); null when none may be shown. */
+  returnedCents: number | null;
+  replacement: ReplacementView | null;
   /** Why there is no amount: unpriceable, settled by an operator, or not on record. */
   amountNote?: string | null;
   isNewProduct: boolean;
@@ -139,9 +143,11 @@ const ProductInfo = ({
       newVariant={newVariant}
       isNewProduct={isNewProduct}
     />
-    <span className="text-sm text-left font-normal leading-tight text-black">
-      {formatEuros(Number(price), locale)}
-    </span>
+    {returnedCents != null && (
+      <span className="text-sm text-left font-normal leading-tight text-black">
+        {formatEuros(returnedCents / 100, locale)}
+      </span>
+    )}
     {action && (
       <div className="flex flex-col justify-center gap-1 w-full">
         <ActionBadge action={action} t={t} />
@@ -153,22 +159,22 @@ const ProductInfo = ({
         {t.productLine.alreadyModified}
       </span>
     )}
-    {changed && newTitle && isNewProduct && (
+    {replacement && (
       <div className="mt-2 w-full flex items-center gap-2 p-2 bg-gray-50 rounded-md">
         <div className="relative w-8 h-8">
           <Image
-            src={newProduct?.image?.src || "/placeholder.jpg"}
-            alt={newTitle}
+            src={replacement.imageSrc || "/placeholder.jpg"}
+            alt={replacement.title ?? newVariant ?? ""}
             fill
             sizes="32px"
             className="object-cover rounded-sm"
           />
         </div>
         <div className="flex flex-col">
-          <span className="text-xs font-medium">{newTitle}</span>
+          {replacement.title && <span className="text-xs font-medium">{replacement.title}</span>}
           <span className="text-xs text-gray-500">
             {newVariant}
-            {newPriceCents != null && ` - ${formatEuros(newPriceCents / 100, locale)}`}
+            {replacement.cents != null && ` - ${formatEuros(replacement.cents / 100, locale)}`}
           </span>
         </div>
       </div>
@@ -182,9 +188,10 @@ const ProductInfo = ({
 );
 
 /**
- * What this line's card shows: the replacement's display and the line's amount,
- * from the wizard's one valuation (or, for a confirmed line, its persisted
- * amount). Never priced here.
+ * What this line's card shows: the replacement's display and the line's
+ * amounts, from the wizard's one valuation (or, for a confirmed line, its
+ * persisted amounts). Never priced here, and a confirmed amount never depends
+ * on whether the catalogue still has the garment.
  */
 function useLineView(orderProduct: ProductLineProps["orderProduct"], allProducts: Product[]) {
   const t = useT();
@@ -196,11 +203,20 @@ function useLineView(orderProduct: ProductLineProps["orderProduct"], allProducts
     wizard.lineValuation(orderProduct.id),
     wizard.confirmedAmount(orderProduct.id)
   );
+  const isNewProduct = display.productGid !== null && display.productGid !== productGid(orderProduct.productId);
+  let replacement: ReplacementView | null = null;
+  if (orderProduct.action === "CAMBIO") {
+    if (isNewProduct && display.title) {
+      replacement = { title: display.title, imageSrc: display.product?.image?.src ?? null, cents: amount.replacementCents };
+    } else if (display.productGid === null && amount.replacementCents != null) {
+      // The replacement is gone from Shopify, but its amount is on record.
+      replacement = { title: null, imageSrc: null, cents: amount.replacementCents };
+    }
+  }
   return {
-    newProduct: display.product,
-    newTitle: display.title,
-    isNewProduct: display.productGid !== null && display.productGid !== productGid(orderProduct.productId),
-    newPriceCents: amount.replacementCents,
+    isNewProduct,
+    returnedCents: amount.returnedCents,
+    replacement,
     amountNote: amount.note,
   };
 }
@@ -241,7 +257,6 @@ const ProductDialog = ({
             <ProductInfo
               title={orderProduct.title}
               variant={orderProduct.variant_title}
-              price={orderProduct.price}
               action={orderProduct.action}
               reason={orderProduct.reason}
               confirmed={orderProduct.confirmed ?? false}
@@ -305,9 +320,8 @@ export const ProductLineClient = ({
             height={140}
           />
           <ProductInfo
-            title={product?.title ?? ""}
+            title={product?.title ?? orderProduct.title}
             variant={orderProduct.variant_title}
-            price={orderProduct.price}
             action={orderProduct.action}
             reason={orderProduct.reason}
             confirmed={orderProduct.confirmed ?? false}

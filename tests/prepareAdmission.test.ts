@@ -477,6 +477,62 @@ describe("operationsTouchingRows — every operation on the rows, whatever the b
   });
 });
 
+describe("operationsTouchingRows — the ledger's execution eligibility, read with claim's own SQL (Codex P1)", () => {
+  const ledger = () => import("@/lib/settlement/ledger");
+  async function op(submissionId: string, scope: string, kind: string, request: string, after: string | null = null) {
+    const [{ id }] = await q(
+      `INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request, state, after, amount_cents, currency)
+       VALUES (gen_random_uuid(), $1, $2, $3, '{1}', $4::jsonb, 'pending', $5, 0, 'EUR') RETURNING id`,
+      [submissionId, kind, scope, request, after]
+    );
+    return String(id);
+  }
+
+  it("a plain accepted submission is eligible: no blocking hold, no holder, no legacy shape", async () => {
+    const s = await seeded({ lines: [line(1)] });
+    await op(s.id, "money:a", "process_refund", '{"kind":"process_refund"}');
+    const [o] = await (await ledger()).operationsTouchingRows([1]);
+    expect(o.eligibility).toEqual({ blockingHolds: [], holder: null, legacyShape: false });
+  });
+
+  it("an open hold and a hold resolved by hand block; a released one does not; the holder is read", async () => {
+    const s = await seeded({ lines: [line(1)] });
+    await op(s.id, "money:a", "process_refund", '{"kind":"process_refund"}');
+    const holds = await import("@/lib/settlement/holdResolution");
+    const opened = await holds.openHold(sys, s.id, { by: "santi", evidence: "paid by hand" }, { write: true });
+    if (!opened.ok) throw new Error(opened.reason);
+    const [{ id: holdId }] = await q(`SELECT id FROM settlement_holds WHERE submission_id=$1`, [s.id]);
+    const read = async () => (await (await ledger()).operationsTouchingRows([1]))[0].eligibility;
+    expect(await read()).toMatchObject({ blockingHolds: [{ id: holdId, cause: "operator", resolution: null }] });
+    expect((await holds.resolveHold(sys, holdId, { verb: "take", by: "santi", evidence: "x" }, { write: true })).ok).toBe(true);
+    expect(await read()).toMatchObject({ holder: "manual" });
+    expect((await holds.resolveHold(sys, holdId, { verb: "done", by: "santi", evidence: "refunded" }, { write: true })).ok).toBe(true);
+    expect((await read()).blockingHolds).toEqual([{ id: holdId, cause: "operator", resolution: "manual" }]);
+  });
+
+  it("a released hold blocks nothing", async () => {
+    const s = await seeded({ lines: [line(1)] });
+    await op(s.id, "money:a", "process_refund", '{"kind":"process_refund"}');
+    const holds = await import("@/lib/settlement/holdResolution");
+    const opened = await holds.openHold(sys, s.id, { by: "santi", evidence: "check" }, { write: true });
+    if (!opened.ok) throw new Error(opened.reason);
+    const [{ id: holdId }] = await q(`SELECT id FROM settlement_holds WHERE submission_id=$1`, [s.id]);
+    expect((await holds.resolveHold(sys, holdId, { verb: "release", by: "santi", evidence: "fine" }, { write: true })).ok).toBe(true);
+    expect((await (await ledger()).operationsTouchingRows([1]))[0].eligibility).toEqual({ blockingHolds: [], holder: null, legacyShape: false });
+  });
+
+  it("legacy shapes are classified from the frozen request, as claim refuses them", async () => {
+    const s = await seeded({ lines: [line(1)] });
+    const oldExchange = await op(s.id, "exchange:a", "exchange_order", '{"kind":"exchange_order","variables":{"options":{}}}');
+    await op(s.id, "money:a", "process_refund", '{"kind":"process_refund"}'); // not gated on the exchange
+    await op(s.id, "money:b", "process_refund", '{"kind":"process_refund"}', oldExchange); // gated on it
+    const ops = await (await ledger()).operationsTouchingRows([1]);
+    expect(ops.map((o) => [o.scopeKey, o.eligibility.legacyShape])).toEqual([
+      ["exchange:a", true], ["money:a", true], ["money:b", false],
+    ]);
+  });
+});
+
 describe("protected submissions — read by their own ids, even when the outstanding query drops them (review F2)", () => {
   const deps = { feeTable: async () => ({}), catalogue: async () => [] };
   async function settledByHand(lines = [line(1)]) {

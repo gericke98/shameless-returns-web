@@ -19,7 +19,9 @@ import { prepareAdmission, type PreparedAdmission } from "@/lib/settlement/admis
 import { operationsTouchingRows, submissionOfRow, type NewOperation } from "@/lib/settlement/ledger";
 import type { EvidenceGap, EvidenceRead, LegacyDeps } from "@/lib/settlement/legacyTerms";
 import type { OpKind, Operation } from "@/lib/settlement/types";
-import { readinessOf, type Readiness } from "@/lib/settlement/readiness";
+import type { Readiness } from "@/lib/settlement/readiness";
+import { executionOf, type Execution, type ExecutionRefusal } from "@/lib/settlement/execution";
+import type { ExecutionEligibility } from "@/lib/settlement/ledger";
 import { admitUnderCap, capReached } from "@/lib/autoApproveCap";
 import { describeError } from "@/lib/describeError";
 import type { DemandLine } from "@/lib/stockCoverage";
@@ -71,18 +73,32 @@ export type ExistingOp = PreviewOp & {
   dispatchedAt: string | null;
   effectRef: string | null;
   /**
-   * Whether a settlement run would execute it — the production predicate
-   * (lib/settlement/readiness.ts, the one settleSubmission uses), including its
-   * dependency: `ready` runs now; `after-predecessor` runs only if its
-   * predecessor succeeds in the same run; `dependency-blocked` waits on a
-   * predecessor this run cannot finish; `not-runnable` cannot be claimed, and
-   * neither can any operation of a submission that is not ACCEPTED.
+   * Its dependency readiness — the production predicate (lib/settlement/
+   * readiness.ts, the one settleSubmission uses), from its own state and its
+   * predecessor's alone: `ready`, `after-predecessor`, `dependency-blocked`,
+   * `not-runnable` (its own state is not claimable).
    */
   readiness: Readiness;
+  /** The ledger's execution eligibility for it, as read with `claim`'s own SQL (Codex P1). */
+  eligibility: ExecutionEligibility;
+  /**
+   * Whether THIS run executes it: readiness combined with admission's and the
+   * ledger's refusals (lib/settlement/execution.ts). Distinct from `state`,
+   * the operation's own state.
+   */
+  execution: Execution;
+  /** Why a claimable operation is refused this run; null otherwise. */
+  refusal: ExecutionRefusal | null;
 };
 
-/** The operations of one submission that touch the order's rows (review F6). */
-export type ExistingExecution = { ready: ExistingOp[]; afterPredecessor: ExistingOp[]; dependencyBlocked: ExistingOp[] };
+/** The operations of one submission that touch the order's rows (review F6), by what this run does with them. */
+export type ExistingExecution = {
+  ready: ExistingOp[];
+  afterPredecessor: ExistingOp[];
+  dependencyBlocked: ExistingOp[];
+  /** Claimable, but admission or the ledger refuses it this run (`refusal` says why). */
+  refused: ExistingOp[];
+};
 
 export type ExistingGroup = {
   submissionId: string;
@@ -221,11 +237,10 @@ function sanitizeNew(ops: NewOperation[], owner: string): PreviewOp[] {
   }));
 }
 
-function existingGroups(
-  ops: Array<Operation & { submissionState: string }>,
-  now: Date
-): ExistingGroup[] {
-  const bySubmission = new Map<string, Array<Operation & { submissionState: string }>>();
+type LedgerOp = Operation & { submissionState: string; eligibility: ExecutionEligibility };
+
+function existingGroups(ops: LedgerOp[], now: Date): ExistingGroup[] {
+  const bySubmission = new Map<string, LedgerOp[]>();
   for (const o of ops) bySubmission.set(o.submissionId, [...(bySubmission.get(o.submissionId) ?? []), o]);
   return Array.from(bySubmission, ([submissionId, group]) => ({
     submissionId,
@@ -235,10 +250,10 @@ function existingGroups(
   }));
 }
 
-function sanitizeExisting(ops: Array<Operation & { submissionState: string }>, now: Date): ExistingOp[] {
+function sanitizeExisting(ops: LedgerOp[], now: Date): ExistingOp[] {
   const scopeOf = new Map(ops.map((o) => [o.id, o.scopeKey]));
-  // One submission's operations: its dependencies are among them.
-  const readiness = readinessOf(ops, now.getTime());
+  // One submission's operations, in ledger order: its dependencies are among them.
+  const verdicts = executionOf(ops, ops[0]?.submissionState ?? "", now.getTime());
   return ops.map((o) => ({
     id: o.id,
     kind: o.kind,
@@ -251,9 +266,10 @@ function sanitizeExisting(ops: Array<Operation & { submissionState: string }>, n
     state: o.state,
     dispatchedAt: o.dispatchedAt ? o.dispatchedAt.toISOString() : null,
     effectRef: o.effectRef,
-    // Only an ACCEPTED submission's operations are ever claimed (a reconciled
-    // or cancelled one's are records).
-    readiness: o.submissionState === "accepted" ? readiness.get(o.id)! : "not-runnable",
+    readiness: verdicts.get(o.id)!.readiness,
+    eligibility: o.eligibility,
+    execution: verdicts.get(o.id)!.execution,
+    refusal: verdicts.get(o.id)!.refusal,
     correlationKey: correlationKeyOf(o.submissionId, o.kind, o.members, o.amountCents, o.currency),
   }));
 }
@@ -383,12 +399,13 @@ function existingOpsOf(submission: SubmissionPreview, existing: ExistingGroup[])
     : [];
 }
 
-function executionOf(submission: SubmissionPreview, existing: ExistingGroup[]): ExistingExecution {
+function existingExecutionOf(submission: SubmissionPreview, existing: ExistingGroup[]): ExistingExecution {
   const mine = existingOpsOf(submission, existing);
   return {
-    ready: mine.filter((o) => o.readiness === "ready"),
-    afterPredecessor: mine.filter((o) => o.readiness === "after-predecessor"),
-    dependencyBlocked: mine.filter((o) => o.readiness === "dependency-blocked"),
+    ready: mine.filter((o) => o.execution === "runs-now"),
+    afterPredecessor: mine.filter((o) => o.execution === "runs-after-predecessor"),
+    dependencyBlocked: mine.filter((o) => o.execution === "waits-on-predecessor"),
+    refused: mine.filter((o) => o.execution === "refused"),
   };
 }
 
@@ -401,7 +418,7 @@ function executionOf(submission: SubmissionPreview, existing: ExistingGroup[]): 
  */
 function countedOnSuccess(submission: SubmissionPreview, existing: ExistingGroup[]): number {
   if (submission.outcome !== "plan") return 0;
-  const runsNow = (o: ExistingOp) => o.readiness === "ready" || o.readiness === "after-predecessor";
+  const runsNow = (o: ExistingOp) => o.execution === "runs-now" || o.execution === "runs-after-predecessor";
   const ops = existingOpsOf(submission, existing);
   let countsLines = 0;
   for (const line of submission.expanded ?? []) {
@@ -526,7 +543,7 @@ export async function previewAutoApprove(input: {
       if (take.length) {
         for (const submission of await admissionsFor(order.orderId, take, submissionOf, ask, input.deps, capped)) {
           const countsLines = countedOnSuccess(submission, order.existing);
-          const existingExecution = executionOf(submission, order.existing);
+          const existingExecution = existingExecutionOf(submission, order.existing);
           forecast.admissions.push({ order: order.order, orderId: order.orderId, requested: take, submission, countsLines, existingExecution });
           forecast.lines += countsLines;
           // An exchange expansion reaches rows beyond the slice.

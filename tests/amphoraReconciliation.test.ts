@@ -245,7 +245,7 @@ describe("reconciliation — completeness", () => {
         orders: [order("100")],
         preview: async (input) => {
           const p = emptyPreview(input.orders);
-          p.forecast.admissions = [{ order: "#100", orderId: "100", requested: [1000], countsLines: 0, existingExecution: { ready: [], afterPredecessor: [], dependencyBlocked: [] }, submission: outcome({
+          p.forecast.admissions = [{ order: "#100", orderId: "100", requested: [1000], countsLines: 0, existingExecution: { ready: [], afterPredecessor: [], dependencyBlocked: [], refused: [] }, submission: outcome({
             outcome: "held", heldReason: "x",
             gaps: [{ source: "shopify-paying-order", id: "100", gap: "unreadable" }],
           }) }];
@@ -471,6 +471,7 @@ describe("reconciliation — settlement notification intent", () => {
           p.orders[0].existing = [{ submissionId: "s1", submissionState: "accepted", historical: false, ops: [{
             id: "op-1", kind: "exchange_order", members: [1001], amountCents: 0, currency: "EUR", after: null, scopeKey: "exchange:s1:1001",
             notification: "notifies", state: "done", dispatchedAt: null, effectRef: "gid://shopify/Order/1", readiness: "not-runnable",
+            eligibility: { blockingHolds: [], holder: null, legacyShape: false }, execution: "not-claimable", refusal: null,
             correlationKey: "s1|exchange_order|1001|0|EUR",
           }] }];
           return p;
@@ -627,7 +628,7 @@ describe("reconciliation — source timings are the calls actually made (Codex P
           const shared = outcome({ reads: [a, b] });
           p.orders[0].submissions = [shared];
           p.orders[1].submissions = [outcome({ reads: [c] })];
-          p.forecast.admissions = [{ order: "#100", orderId: "100", countsLines: 1, existingExecution: { ready: [], afterPredecessor: [], dependencyBlocked: [] }, submission: shared } as any];
+          p.forecast.admissions = [{ order: "#100", orderId: "100", countsLines: 1, existingExecution: { ready: [], afterPredecessor: [], dependencyBlocked: [], refused: [] }, submission: shared } as any];
           return p;
         },
       }),

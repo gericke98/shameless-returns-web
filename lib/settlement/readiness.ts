@@ -38,29 +38,32 @@ export function claimableState(o: Op, nowMs: number): boolean {
  */
 export type Readiness = "ready" | "after-predecessor" | "dependency-blocked" | "not-runnable";
 
-export function readinessOf(ops: readonly Op[], nowMs: number): Map<string, Readiness> {
+/**
+ * The pass of a settlement each op can first run in, with its readiness
+ * (`pass` is null unless ready or after-predecessor). `readinessOf` is this
+ * without the pass; the preview's execution simulation
+ * (lib/settlement/execution.ts) also needs the order a run claims them in.
+ */
+export function scheduleOf(ops: readonly Op[], nowMs: number): Map<string, { readiness: Readiness; pass: number | null }> {
   const byId = new Map(ops.map((o) => [o.id, o]));
-  const out = new Map<string, Readiness>();
-  const depthOf = new Map<string, number>(); // the pass a claimable op can first run in
+  const out = new Map<string, { readiness: Readiness; pass: number | null }>();
   for (const o of ops) {
-    if (!claimableState(o, nowMs)) out.set(o.id, "not-runnable");
-    else if (!o.after || byId.get(o.after)?.state === "done") {
-      out.set(o.id, "ready");
-      depthOf.set(o.id, 0);
-    }
+    if (!claimableState(o, nowMs)) out.set(o.id, { readiness: "not-runnable", pass: null });
+    else if (!o.after || byId.get(o.after)?.state === "done") out.set(o.id, { readiness: "ready", pass: 0 });
   }
   // Each pass promotes ops whose predecessor can run one pass earlier.
   for (let pass = 1; pass < SETTLE_PASSES; pass += 1) {
     for (const o of ops) {
       if (out.has(o.id) || !o.after) continue;
-      if (depthOf.get(o.after) === pass - 1) {
-        out.set(o.id, "after-predecessor");
-        depthOf.set(o.id, pass);
-      }
+      if (out.get(o.after)?.pass === pass - 1) out.set(o.id, { readiness: "after-predecessor", pass });
     }
   }
-  for (const o of ops) if (!out.has(o.id)) out.set(o.id, "dependency-blocked");
+  for (const o of ops) if (!out.has(o.id)) out.set(o.id, { readiness: "dependency-blocked", pass: null });
   return out;
+}
+
+export function readinessOf(ops: readonly Op[], nowMs: number): Map<string, Readiness> {
+  return new Map(Array.from(scheduleOf(ops, nowMs), ([id, s]) => [id, s.readiness]));
 }
 
 /** Ops ready to run now, dependencies first: what one settle pass runs. */

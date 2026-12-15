@@ -28,6 +28,8 @@ const state = {
   existingOps: {} as Record<string, any[]>,
   /** Submissions other than `sub-<order>` touching the rows, by state. */
   otherSubmissions: {} as Record<string, string>,
+  /** The ledger's execution eligibility per submission (lib/settlement/ledger.ts ExecutionEligibility). */
+  eligibility: {} as Record<string, any>,
   ownerThrowsOn: null as number | null,
   /** Rows belong to no accepted submission: admission is asked about a prospective legacy one. */
   unowned: false,
@@ -117,7 +119,10 @@ vi.mock("@/lib/settlement/ledger", () => ({
   operationsTouchingRows: async (ids: number[]) => {
     const subs = new Set([...ids.map((id) => `sub-${rowOrder[id]}`), ...Object.keys(state.otherSubmissions)]);
     return Array.from(subs).flatMap((sub) =>
-      (state.existingOps[sub] ?? []).map((o) => ({ submissionState: state.otherSubmissions[sub] ?? "accepted", submissionProvenance: null, ...o }))
+      (state.existingOps[sub] ?? []).map((o) => ({
+        submissionState: state.otherSubmissions[sub] ?? "accepted", submissionProvenance: null,
+        eligibility: state.eligibility[sub] ?? { blockingHolds: [], holder: null, legacyShape: false }, ...o,
+      }))
     );
   },
 }));
@@ -228,6 +233,7 @@ beforeEach(() => {
   state.prepareThrowsWith = null;
   state.existingOps = {};
   state.otherSubmissions = {};
+  state.eligibility = {};
   state.ownerThrowsOn = null;
   state.unowned = false;
   state.prepareKind = "process_refund";
@@ -781,6 +787,7 @@ describe("auto-approve cron — manual-dry (?dry=1) writes and sends nothing (D2
         ops: [{ id: "op-9", kind: "gift_card", members: [10011], amountCents: 5175, currency: "EUR", after: null,
           scopeKey: "credit:sub-1001:10011", notification: "shopify-default", state: "dispatched",
           dispatchedAt: "2026-12-01T10:00:00.000Z", effectRef: null, readiness: "not-runnable",
+          eligibility: { blockingHolds: [], holder: null, legacyShape: false }, execution: "not-claimable", refusal: null,
           correlationKey: "sub-1001|gift_card|10011|5175|EUR" }],
       },
     ]);
@@ -840,7 +847,7 @@ describe("auto-approve cron — manual-dry existing operations and ownership (re
     attempt: 1, leaseGen: 1, owner: null, leaseUntil: null, evidence: null, error: null, ...over,
   });
 
-  it("shows a reconciled submission's operation on the order's rows, marked historical and not runnable", async () => {
+  it("shows a reconciled submission's operation on the order's rows, marked historical and refused (its own state stays pending)", async () => {
     state.otherSubmissions = { "rec-1": "reconciled" };
     state.existingOps["rec-1"] = [op({ id: "op-r", submissionId: "rec-1", scopeKey: "money:rec-1:10011", state: "pending" })];
 
@@ -848,7 +855,8 @@ describe("auto-approve cron — manual-dry existing operations and ownership (re
 
     expect(body.orders[0].existing).toEqual([
       expect.objectContaining({ submissionId: "rec-1", submissionState: "reconciled", historical: true,
-        ops: [expect.objectContaining({ id: "op-r", readiness: "not-runnable" })] }),
+        ops: [expect.objectContaining({ id: "op-r", state: "pending", readiness: "ready", execution: "refused",
+          refusal: { kind: "not-accepted", submissionState: "reconciled" } })] }),
     ]);
   });
 
@@ -891,6 +899,48 @@ describe("auto-approve cron — manual-dry existing operations and ownership (re
     const exec = body.forecast.admissions[0].existingExecution;
     expect([exec.ready, exec.afterPredecessor, exec.dependencyBlocked].map((l: any[]) => l.map((o) => o.id))).toEqual([
       ["x1", "r3"], ["r1"], ["r2"],
+    ]);
+  });
+
+  it("Codex P1: a blocking hold or a manual holder refuses every claimable operation this run; readiness and the op's own state are kept apart", async () => {
+    state.existingOps["sub-1001"] = [op({ id: "a", scopeKey: "money:a", state: "pending" }), op({ id: "d", scopeKey: "money:d", state: "done" })];
+    state.eligibility["sub-1001"] = { blockingHolds: [{ id: "hold-1", cause: "operator", resolution: "manual" }], holder: null, legacyShape: false };
+
+    let body = await (await dryCall()).json();
+    expect(body.orders[0].existing[0].ops.map((o: any) => [o.id, o.state, o.readiness, o.execution, o.refusal])).toEqual([
+      ["a", "pending", "ready", "refused", { kind: "blocking-hold", holdIds: ["hold-1"] }],
+      ["d", "done", "not-runnable", "not-claimable", null],
+    ]);
+    expect(body.forecast.admissions[0].existingExecution.ready).toEqual([]);
+    expect(body.forecast.admissions[0].existingExecution.refused.map((o: any) => o.id)).toEqual(["a"]);
+
+    state.eligibility["sub-1001"] = { blockingHolds: [], holder: "manual", legacyShape: false };
+    body = await (await dryCall()).json();
+    expect(body.orders[0].existing[0].ops[0]).toMatchObject({ id: "a", execution: "refused", refusal: { kind: "taken-by-hand" } });
+  });
+
+  it("Codex P1: a legacy-shape operation is refused and the hold it opens refuses every later claim; earlier ones still run", async () => {
+    const legacy = { blockingHolds: [], holder: null, legacyShape: true };
+    state.existingOps["sub-1001"] = [
+      op({ id: "a", scopeKey: "money:a", state: "pending" }),
+      op({ id: "x", scopeKey: "money:x", state: "pending", eligibility: legacy }),
+      op({ id: "b", scopeKey: "money:b", state: "pending" }),
+      op({ id: "c", scopeKey: "money:c", state: "pending", after: "a" }),
+      op({ id: "e", scopeKey: "money:e", state: "pending", after: "x" }),
+    ];
+
+    const body = await (await dryCall()).json();
+
+    expect(body.orders[0].existing[0].ops.map((o: any) => [o.id, o.readiness, o.execution, o.refusal])).toEqual([
+      ["a", "ready", "runs-now", null],
+      ["x", "ready", "refused", { kind: "legacy-shape" }],
+      ["b", "ready", "refused", { kind: "legacy-plan-hold", openedBy: "x" }],
+      ["c", "after-predecessor", "refused", { kind: "legacy-plan-hold", openedBy: "x" }],
+      ["e", "after-predecessor", "waits-on-predecessor", null],
+    ]);
+    const exec = body.forecast.admissions[0].existingExecution;
+    expect([exec.ready, exec.afterPredecessor, exec.dependencyBlocked, exec.refused].map((l: any[]) => l.map((o) => o.id))).toEqual([
+      ["a"], [], ["e"], ["x", "b", "c"],
     ]);
   });
 

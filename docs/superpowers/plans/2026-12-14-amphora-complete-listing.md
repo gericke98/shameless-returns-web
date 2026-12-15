@@ -150,8 +150,13 @@ PATCH. Each is fixed at its source, on this branch, one commit each:
   the run. Codex showed two counterexamples where the contingent rows were unreachable or mis-stocked. Rollout step 4
   already checks the first armed run from the ledger by correlation key, so nothing about reachability needs
   predicting.
-- **Existing operations (P1).** The preview uses settlement's own readiness predicate (`lib/settlement/readiness.ts`,
-  extracted from settle.ts). It classifies operations as ready, after-predecessor, dependency-blocked or not-runnable.
+- **Existing operations (P1; coordinator decision 2).** The ledger read gives each operation its execution
+  eligibility as structured data: the submission's blocking holds (open, or resolved by hand), its holder, and
+  whether the frozen request has a legacy shape. These are read with `claim`'s own SQL predicates. The preview
+  combines that data with settlement's dependency readiness (`lib/settlement/readiness.ts`; production's
+  predicate is unchanged) in `lib/settlement/execution.ts`. That module follows the run's claim order: the first
+  legacy-shape claim opens a `legacy-plan` hold, which refuses every later claim. An operation's own `state`, its
+  dependency `readiness` and this run's `execution` (with any `refusal`) are reported separately.
 - **Prospective stock (P1).** A preview simulates the demand that would-be legacy submissions add once recorded, in
   acceptance order. The uncapped walk and the capped baseline walk each keep their own copy. Each outcome discloses
   `simulatedEarlier`. A prospective outcome held because its stock read failed still reports `stockSimulated: true`.

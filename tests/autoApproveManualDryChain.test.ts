@@ -239,3 +239,30 @@ describe("the armed legacy recording reads the fees the preview reads (Codex: fe
     expect(calls.getFeeTable).toBe(0);
   });
 });
+
+describe("a multi-line credit submission crossing the cap: the real planner's capped forecast is what the armed run writes (Codex)", () => {
+  it("cap 2 of 3 credit lines: forecast and armed ledger hold the same operations, the card covering exactly rows 1 and 2", async () => {
+    const lines = [line(1, { payCents: 1000 }), line(2, { payCents: 2000 }), line(3, { payCents: 4000 })];
+    const s = await seedSubmission(env.pg, { orderId: "100", lines, tender: "credit" });
+    returns["gid://shopify/Return/1"] = { orderId: "100", lines: lines.map((l) => ({ po: l.productsorderId, rli: String(l.returnLineItemId) })) };
+    calls.listing = [listed("100", 3)];
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "2");
+    const { GET } = await import("@/app/api/cron/auto-approve/route");
+    const auth = { headers: { authorization: "Bearer s3cret" } };
+
+    // The forecast, from the real planner on the real ledger.
+    const dry = await (await GET(new Request("https://x.test/api/cron/auto-approve?dry=1", auth))).json();
+    expect(dry.forecast).toMatchObject({ cap: 2, capped: true, lines: 2, contingent: [] });
+    expect(dry.forecast.admissions.map((a: any) => [a.requested, a.submission.submissionId, a.submission.expanded])).toEqual([[[1, 2], s.id, [1, 2]]]);
+    const forecastOps = dry.forecast.admissions.flatMap((a: any) => a.submission.newOps);
+    expect(forecastOps.filter((o: any) => o.kind === "gift_card").map((o: any) => [o.members, o.amountCents])).toEqual([[[1, 2], 3000]]);
+
+    // The armed run, with the same cap, writes exactly those operations.
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await GET(new Request("https://x.test/api/cron/auto-approve", auth));
+    const { correlationKeyOf } = await import("@/lib/server/autoApprovePreview");
+    const written = await q(`SELECT submission_id, kind, members, amount_cents, currency FROM settlement_operations`);
+    const writtenKeys = written.map((o: any) => correlationKeyOf(o.submission_id, o.kind, o.members.map(Number), Number(o.amount_cents), o.currency)).sort();
+    expect(writtenKeys).toEqual(forecastOps.map((o: any) => o.correlationKey).sort());
+  });
+});

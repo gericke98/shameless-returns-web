@@ -184,6 +184,7 @@ describe("prepareAdmission — persisted source", () => {
       reason: `resolved-by-hand:${holdId}`,
       submissionId: s.id,
       requested: [1],
+      expanded: null,
       basket: [1],
     });
   });
@@ -302,5 +303,68 @@ describe("prepareAdmission — prospective legacy source", () => {
     const prepared = await prepareAdmission({ kind: "prospective-legacy", orderId: "300", rowIds: [32] }, [32], deps);
     expect(prepared).toMatchObject({ kind: "stock-short", submissionId: null, stockSimulated: true, expanded: [31, 32] });
     expect(await writes()).toEqual(before);
+  });
+});
+
+describe("prepareAdmission — exact membership on every refusal (review F7)", () => {
+  async function reconciledRow(orderId: string, po: number) {
+    const [{ id: rec }] = await q(
+      `INSERT INTO return_submissions (order_id, state, provenance, tender, return_method, return_leg_cents,
+         outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
+         stripe_charge_cents, waived_cents, owed_cents, residual_cents)
+       VALUES ($1, 'reconciled', 'legacy', 'refund', 'LEGACY', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) RETURNING id`,
+      [orderId]
+    );
+    await q(
+      `INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request, state)
+       VALUES (gen_random_uuid(), $1, 'process_refund', $2, $3, '{"kind":"reconciliation"}'::jsonb, 'done')`,
+      [rec, `money:${rec}:${po}`, `{${po}}`]
+    );
+  }
+
+  it("a prospective refusal before the basket is known names only the row it was looked up from", async () => {
+    // Rows 41 and 42 sit on DIFFERENT Shopify returns of one order; 41 was paid before the ledger.
+    await q(`INSERT INTO orders (id, order_number, shipping_country, email) VALUES ('400', '#400', 'Spain', 'c@example.com')`);
+    for (const [po, ret] of [[41, 1], [42, 2]] as const) {
+      await q(
+        `INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price, quantity,
+           changed, action, confirmed, return_id, return_line_item_id, transaction_id)
+         VALUES ($1, '400', $2, 'p', 't', 'M', 'v', '50.00', 1, false, 'DEVOLUCIÓN', true, $3, $4, 'gid://shopify/OrderTransaction/7')`,
+        [po, String(7000 + po), `gid://shopify/Return/${ret}`, `gid://shopify/ReturnLineItem/${po}`]
+      );
+    }
+    await reconciledRow("400", 41);
+    const { prepareAdmission } = await admission();
+    expect(
+      await prepareAdmission({ kind: "prospective-legacy", orderId: "400", rowIds: [41, 42] }, [41, 42], {
+        feeTable: async () => ({}),
+        catalogue: async () => [],
+      })
+    ).toEqual({ kind: "held", reason: "reconciliation-done", submissionId: null, requested: [41], expanded: null, basket: [] });
+  });
+
+  it("a persisted refusal after expansion keeps the expanded membership (the exchange sibling)", async () => {
+    const s = await seeded();
+    stock.reason = "amphora-http:503";
+    const { prepareAdmission } = await admission();
+    expect(await prepareAdmission({ kind: "persisted", submissionId: s.id }, [2])).toMatchObject({
+      kind: "held",
+      reason: "stock-unreadable:amphora-http:503",
+      requested: [2],
+      expanded: [1, 2],
+      basket: [1, 2],
+    });
+  });
+
+  it("a persisted refusal before expansion says so (expanded null)", async () => {
+    const s = await seeded();
+    await q(`UPDATE return_submissions SET holder = 'cancellation' WHERE id = $1`, [s.id]);
+    const { prepareAdmission } = await admission();
+    expect(await prepareAdmission({ kind: "persisted", submissionId: s.id }, [2])).toMatchObject({
+      kind: "held",
+      reason: "cancelling",
+      requested: [2],
+      expanded: null,
+    });
   });
 });

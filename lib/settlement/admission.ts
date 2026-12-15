@@ -94,7 +94,16 @@ export type PreparedAdmission =
       reason: string;
       /** The submission, when one exists. */
       submissionId: string | null;
+      /**
+       * Exactly the rows this refusal is about (review F7): the rows asked OF
+       * THIS agreement. For a prospective source that is the asked rows inside
+       * the basket, or only the row the basket was looked up from when the
+       * refusal came before any basket was known — never rows of another
+       * Shopify return.
+       */
       requested: number[];
+      /** The lines admission had expanded to before refusing; null when it refused before expanding. */
+      expanded: number[] | null;
       /** Prospective: the rows the would-be legacy submission holds (its basket). */
       basket: number[];
     }
@@ -143,18 +152,19 @@ export async function prepareAdmission(
   if (source.kind === "prospective-legacy") return prepareProspective(source, asked, deps);
 
   const submissionId = source.submissionId;
-  const held = (reason: string, basket: number[] = []): PreparedAdmission => ({
+  const held = (reason: string, basket: number[] = [], expanded: number[] | null = null): PreparedAdmission => ({
     kind: "held",
     reason,
     submissionId,
     requested: asked,
+    expanded,
     basket,
   });
   const loaded = await loadSubmission(submissionId);
   if (!loaded) return held("no-submission");
   const { submission, lines } = loaded;
   const basket = lines.map((l) => l.productsorderId);
-  const heldIn = (reason: string) => held(reason, basket);
+  const heldIn = (reason: string, expanded: number[] | null = null) => held(reason, basket, expanded);
   if (submission.state !== "accepted") return heldIn(`not-accepted:${submission.state}`);
   if (submission.holder === "cancellation") return heldIn("cancelling");
   // FX §#7 / A2: a hold blocks everything of the submission; one settled by
@@ -176,12 +186,12 @@ export async function prepareAdmission(
   );
   if (reconciled.size > 0) {
     const [po, rec] = Array.from(reconciled)[0];
-    return heldIn(`reconciliation-${rec.state}:${po}`);
+    return heldIn(`reconciliation-${rec.state}:${po}`, admitIds);
   }
   const existing = await operationsOf(submissionId);
 
   const [order] = await db.select().from(orders).where(eq(orders.id, submission.orderId));
-  if (!order) return heldIn("no-order");
+  if (!order) return heldIn("no-order", admitIds);
   const rowList = admitIds.length
     ? await db.select().from(productsOrder).where(inArray(productsOrder.id, lines.map((l) => l.productsorderId)))
     : [];
@@ -207,20 +217,22 @@ async function prepareProspective(
   asked: number[],
   deps: LegacyDeps
 ): Promise<PreparedAdmission> {
-  const held = (reason: string, basket: number[] = []): PreparedAdmission => ({
-    kind: "held",
-    reason,
-    submissionId: null,
-    requested: asked,
-    basket,
-  });
   const first = source.rowIds[0];
-  if (first === undefined) return held("nothing-requested");
+  if (first === undefined) {
+    return { kind: "held", reason: "nothing-requested", submissionId: null, requested: [], expanded: null, basket: [] };
+  }
   const found = await legacyBasketFor(source.orderId, first);
-  if (!found.ok) return held(found.held);
+  // No basket yet: the refusal is about the row the basket was looked up from, and only it.
+  if (!found.ok) {
+    return { kind: "held", reason: found.held, submissionId: null, requested: [first], expanded: null, basket: [] };
+  }
   const basket = found.basket.map((r) => r.id).sort((a, b) => a - b);
+  // From here on the agreement's membership is known: only the asked rows of this basket.
+  const inBasket = asked.filter((id) => basket.includes(id));
   const built = await legacyTerms(found.order, found.basket, found.all, deps);
-  if (!built.ok) return held(built.held, basket);
+  if (!built.ok) {
+    return { kind: "held", reason: built.held, submissionId: null, requested: inBasket, expanded: null, basket };
+  }
 
   const a = built.terms.agreement;
   // The submission as legacySubmissionCtes would insert it: accepted,
@@ -251,7 +263,6 @@ async function prepareProspective(
     settledAt: null,
   }));
   // Only the requested rows of this basket; the caller asks again for the rest.
-  const inBasket = asked.filter((id) => basket.includes(id));
   const admitIds = expandAdmission(lines, inBasket, new Set());
   return planFromAgreement({
     submissionId: null,
@@ -293,6 +304,7 @@ async function planFromAgreement(input: {
     reason,
     submissionId,
     requested: input.asked,
+    expanded: admitIds,
     basket: input.basket,
   });
   const rows = new Map(

@@ -58,8 +58,10 @@ export type ExistingOp = PreviewOp & {
 export type SubmissionPreview = {
   source: "persisted" | "prospective-legacy";
   submissionId: string | null;
+  /** Exactly the rows this outcome is about (admission's own membership, review F7). */
   requested: number[];
-  expanded: number[];
+  /** The lines admission expanded to; null when it refused before expanding. */
+  expanded: number[] | null;
   basket: number[];
   outcome: "plan" | "held" | "stock-short";
   heldReason: string | null;
@@ -160,7 +162,7 @@ function submissionPreview(source: SubmissionPreview["source"], p: PreparedAdmis
     basket: p.basket,
   };
   if (p.kind === "held") {
-    return { ...base, expanded: [], outcome: "held", heldReason: p.reason, stockShort: null, stockSimulated: false, newOps: [] };
+    return { ...base, expanded: p.expanded, outcome: "held", heldReason: p.reason, stockShort: null, stockSimulated: false, newOps: [] };
   }
   if (p.kind === "stock-short") {
     return {
@@ -220,14 +222,15 @@ async function admissionsFor(
       prepareAdmission({ kind: "prospective-legacy", orderId, rowIds: ids }, ids, deps)
     );
     out.push(preview);
-    const covered = new Set(preview.basket.length ? ids.filter((id) => preview.basket.includes(id)) : [ids[0]]);
-    if (covered.size === 0) covered.add(ids[0]);
+    // Admission names the rows its outcome is about; the rest are another
+    // agreement's, asked next. Always at least the first row, so this ends.
+    const covered = new Set([ids[0], ...preview.requested]);
     prospective = ids.filter((id) => !covered.has(id));
   }
   return out;
 }
 
-const admittedLines = (s: SubmissionPreview) => (s.outcome === "plan" ? s.expanded.length : 0);
+const admittedLines = (s: SubmissionPreview) => (s.outcome === "plan" ? (s.expanded ?? []).length : 0);
 
 export async function previewAutoApprove(input: {
   orders: PreviewOrder[];

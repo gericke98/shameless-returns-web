@@ -37,7 +37,7 @@ import {
 import { acceptCoverage, exchangeCoverage } from "./stockGate";
 import { planAdmission, type PayingOrder, type ReturnFacts } from "./plan";
 import { appDeps, legacyBasketFor } from "./legacy";
-import { legacyTerms, type EvidenceGap, type LegacyDeps } from "./legacyTerms";
+import { legacyTerms, observed, type EvidenceGap, type EvidenceRead, type LegacyDeps } from "./legacyTerms";
 import type { Operation } from "./types";
 import { stockFailureReason, type Assessment } from "@/lib/stockCoverage";
 import type { WriteCapability } from "@/lib/server/identity";
@@ -110,6 +110,8 @@ export type PreparedAdmission =
       basket: number[];
       /** Every required read that came back without its evidence (review F1, Codex P0-1). */
       gaps: EvidenceGap[];
+      /** Every evidence read admission made for this outcome, with its real window (Codex P2). */
+      reads: EvidenceRead[];
       /** The hold that refuses it (blocking, or resolved by hand), by id (review F2); null for any other refusal. */
       holdId: string | null;
     }
@@ -125,6 +127,7 @@ export type PreparedAdmission =
       /** True for a prospective source: the stock check simulates acceptance now. */
       stockSimulated: boolean;
       gaps: EvidenceGap[];
+      reads: EvidenceRead[];
     }
   | {
       kind: "plan";
@@ -142,6 +145,7 @@ export type PreparedAdmission =
       stockSimulated: boolean;
       /** Required reads that answered without their evidence even though a plan was made. */
       gaps: EvidenceGap[];
+      reads: EvidenceRead[];
     };
 
 type OrderRow = typeof orders.$inferSelect;
@@ -174,6 +178,7 @@ export async function prepareAdmission(
     expanded,
     basket,
     gaps: [],
+    reads: [],
     holdId,
   });
   const loaded = await loadSubmission(submissionId);
@@ -225,6 +230,7 @@ export async function prepareAdmission(
     basket,
     coverage: (check) => exchangeCoverage(submission.id, check),
     stockSimulated: false,
+    reads: [],
   });
 }
 
@@ -236,17 +242,18 @@ async function prepareProspective(
 ): Promise<PreparedAdmission> {
   const first = source.rowIds[0];
   if (first === undefined) {
-    return { kind: "held", reason: "nothing-requested", submissionId: null, requested: [], expanded: null, basket: [], gaps: [], holdId: null };
+    return { kind: "held", reason: "nothing-requested", submissionId: null, requested: [], expanded: null, basket: [], gaps: [], reads: [], holdId: null };
   }
   const found = await legacyBasketFor(source.orderId, first);
   // No basket yet: the refusal is about the row the basket was looked up from, and only it.
   if (!found.ok) {
-    return { kind: "held", reason: found.held, submissionId: null, requested: [first], expanded: null, basket: [], gaps: [], holdId: null };
+    return { kind: "held", reason: found.held, submissionId: null, requested: [first], expanded: null, basket: [], gaps: [], reads: [], holdId: null };
   }
   const basket = found.basket.map((r) => r.id).sort((a, b) => a - b);
   // From here on the agreement's membership is known: only the asked rows of this basket.
   const inBasket = asked.filter((id) => basket.includes(id));
-  const built = await legacyTerms(found.order, found.basket, found.all, deps);
+  const reads: EvidenceRead[] = [];
+  const built = await legacyTerms(found.order, found.basket, found.all, deps, (r) => reads.push(r));
   if (!built.ok) {
     return {
       kind: "held",
@@ -256,6 +263,7 @@ async function prepareProspective(
       expanded: null,
       basket,
       gaps: built.unreadable ? [built.unreadable] : [],
+      reads,
       holdId: null,
     };
   }
@@ -305,6 +313,7 @@ async function prepareProspective(
     // submission is the newest, so every open accepted promise is earlier.
     coverage: (check) => acceptCoverage(check),
     stockSimulated: true,
+    reads,
   });
 }
 
@@ -322,11 +331,16 @@ async function planFromAgreement(input: {
   basket: number[];
   coverage: (lines: Array<{ variantGid: string; quantity: number }>) => Promise<Assessment>;
   stockSimulated: boolean;
+  /** Evidence reads already made for this agreement (a prospective one's legacy terms). */
+  reads: EvidenceRead[];
 }): Promise<PreparedAdmission> {
   const { submission, lines, admitIds, approved, existing, order } = input;
   const submissionId = input.submissionId;
-  // Every required read's missing evidence, whatever admission then decides.
+  // Every required read's missing evidence, whatever admission then decides,
+  // and every read's real window.
   const gaps: EvidenceGap[] = [];
+  const reads: EvidenceRead[] = [...input.reads];
+  const observe = (r: EvidenceRead) => reads.push(r);
   const held = (reason: string, gap: EvidenceGap | null = null): PreparedAdmission => ({
     kind: "held",
     reason,
@@ -335,6 +349,7 @@ async function planFromAgreement(input: {
     expanded: admitIds,
     basket: input.basket,
     gaps: gap ? [...gaps, gap] : [...gaps],
+    reads: [...reads],
     holdId: null,
   });
   const rows = new Map(
@@ -343,7 +358,7 @@ async function planFromAgreement(input: {
 
   const returns = new Map<string, ReturnFacts>();
   for (const returnId of Array.from(new Set(admitIds.map((id) => rows.get(id)?.returnId).filter(Boolean))) as string[]) {
-    const facts = await readReturnFacts(returnId);
+    const facts = await observed(observe, "shopify-return", [returnId], () => readReturnFacts(returnId));
     if (!facts.ok) return held(`shopify-unreadable:${returnId}`, { source: "shopify-return", id: returnId, gap: "unreadable" });
     // Shopify answered without the return: the plan refuses it (as before);
     // the evidence is missing, and says so.
@@ -365,7 +380,7 @@ async function planFromAgreement(input: {
     let parent: string | null = null;
     if (isReplacement) {
       try {
-        payingOrderId = await rootOrderIdOf(order.id);
+        payingOrderId = await observed(observe, "db-payment-root", [String(order.id)], () => rootOrderIdOf(order.id));
       } catch (error) {
         // A cycle is a proven invalid relationship: a decision, no gap. Any
         // other throw is the database read of a link failing: evidence not
@@ -381,7 +396,7 @@ async function planFromAgreement(input: {
       if (parents.size !== 1) return held(`refund-parents:${parents.size}`);
       parent = Array.from(parents)[0];
     }
-    const read = await readPayingOrder(payingOrderId, parent);
+    const read = await observed(observe, "shopify-paying-order", [String(payingOrderId)], () => readPayingOrder(payingOrderId, parent));
     if (!read.ok) {
       return held(`shopify-unreadable:order-${payingOrderId}`, {
         source: "shopify-paying-order",
@@ -413,11 +428,13 @@ async function planFromAgreement(input: {
   // cover exactly the lines it freezes, net of earlier-accepted promises.
   const exchange = plan.ops.find((o) => o.kind === "exchange_order");
   if (exchange && exchange.request.kind === "exchange_order") {
-    const coverage = await input.coverage(exchange.request.check.lines);
+    const lines = exchange.request.check.lines;
+    const asked = Array.from(new Set(lines.map((l) => l.variantGid))).sort();
+    const coverage = await observed(observe, "amphora-stock", asked, () => input.coverage(lines));
     if (coverage.kind === "unreadable") {
       return held(`stock-unreadable:${stockFailureReason(coverage.failure)}`, {
         source: "amphora-stock",
-        variants: Array.from(new Set(exchange.request.check.lines.map((l) => l.variantGid))).sort(),
+        variants: asked,
         gap: "unreadable",
         failure: coverage.failure,
       });
@@ -433,6 +450,7 @@ async function planFromAgreement(input: {
         basket: input.basket,
         stockSimulated: input.stockSimulated,
         gaps,
+        reads,
       };
     }
   }
@@ -449,6 +467,7 @@ async function planFromAgreement(input: {
     existing,
     stockSimulated: input.stockSimulated,
     gaps,
+    reads,
   };
 }
 

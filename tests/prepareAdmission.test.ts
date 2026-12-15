@@ -201,6 +201,7 @@ describe("prepareAdmission — persisted source", () => {
       expanded: null,
       basket: [1],
       gaps: [],
+      reads: [],
       holdId,
     });
   });
@@ -241,6 +242,10 @@ describe("prepareAdmission — persisted source", () => {
       basket: [1, 2],
       stockSimulated: false,
       gaps: [],
+      reads: [
+        { source: "shopify-return", asked: ["gid://shopify/Return/1"], startedAt: expect.any(String), finishedAt: expect.any(String) },
+        { source: "amphora-stock", asked: [V], startedAt: expect.any(String), finishedAt: expect.any(String) },
+      ],
     });
     expect(await writes()).toEqual(before);
   });
@@ -357,7 +362,7 @@ describe("prepareAdmission — exact membership on every refusal (review F7)", (
         feeTable: async () => ({}),
         catalogue: async () => [],
       })
-    ).toEqual({ kind: "held", reason: "reconciliation-done", submissionId: null, requested: [41], expanded: null, basket: [], gaps: [], holdId: null });
+    ).toEqual({ kind: "held", reason: "reconciliation-done", submissionId: null, requested: [41], expanded: null, basket: [], gaps: [], reads: [], holdId: null });
   });
 
   it("a persisted refusal after expansion keeps the expanded membership (the exchange sibling)", async () => {
@@ -615,5 +620,33 @@ describe("Codex P0-1 — every required read's missing evidence reaches the reco
     expect(admissionGaps(report)).toEqual([]);
     expect(report.autoApprove!.orders[0].submissions[0]).toMatchObject({ outcome: "held", heldReason: "root-unresolvable", gaps: [] });
     expect(await admit(sys, s.id, [1])).toEqual({ ok: false, held: "root-unresolvable" });
+  });
+});
+
+describe("Codex P2 — admission reports every evidence read it actually made, each with its own window", () => {
+  it("a refund on a replacement order: the return, the payment root, the paying order — in order, windows nested in the call", async () => {
+    const s = await seeded({ lines: [line(1)] });
+    await q(`INSERT INTO orders (id, order_number) VALUES ('50', '#50')`);
+    await q(`UPDATE orders SET exchange_of = '50' WHERE id = $1`, [s.orderId]);
+    answers.SettlementAdmissionPayingOrder = () => ({ data: { order: null } });
+    const { prepareAdmission } = await admission();
+    const t0 = new Date().toISOString();
+    const prepared = await prepareAdmission({ kind: "persisted", submissionId: s.id }, [1]);
+    const t1 = new Date().toISOString();
+    expect(prepared.reads.map((r) => [r.source, r.asked])).toEqual([
+      ["shopify-return", ["gid://shopify/Return/1"]],
+      ["db-payment-root", [s.orderId]],
+      ["shopify-paying-order", ["50"]],
+    ]);
+    for (const r of prepared.reads) {
+      expect(r.startedAt >= t0 && r.finishedAt <= t1 && r.startedAt <= r.finishedAt).toBe(true);
+    }
+  });
+
+  it("a refusal before any read reports none", async () => {
+    const s = await seeded();
+    await q(`UPDATE return_submissions SET holder = 'cancellation' WHERE id = $1`, [s.id]);
+    const { prepareAdmission } = await admission();
+    expect((await prepareAdmission({ kind: "persisted", submissionId: s.id }, [1])).reads).toEqual([]);
   });
 });

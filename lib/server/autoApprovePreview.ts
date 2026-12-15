@@ -17,7 +17,7 @@ import type { ReturnMatch } from "@/lib/amphoraReturnMatch";
 import type { ListedReturn } from "./amphoraListing";
 import { prepareAdmission, type PreparedAdmission } from "@/lib/settlement/admission";
 import { operationsTouchingRows, submissionOfRow, type NewOperation } from "@/lib/settlement/ledger";
-import type { EvidenceGap, LegacyDeps } from "@/lib/settlement/legacyTerms";
+import type { EvidenceGap, EvidenceRead, LegacyDeps } from "@/lib/settlement/legacyTerms";
 import type { OpKind, Operation } from "@/lib/settlement/types";
 import { describeError } from "@/lib/describeError";
 import { safeErrorOf, type SafeError } from "./safeError";
@@ -101,8 +101,8 @@ export type SubmissionPreview = {
   newOps: PreviewOp[];
   /** Every required read that came back without its evidence (review F1, Codex P0-1): typed, never read from `heldReason`. */
   gaps: EvidenceGap[];
-  /** When admission's own reads (Shopify, Amphora stock) for this outcome ran. */
-  readWindow: { startedAt: string; finishedAt: string };
+  /** Every evidence read admission made for this outcome (Shopify, the payment root, Amphora stock), each with its own measured window (Codex P2). */
+  reads: EvidenceRead[];
 };
 
 export type OrderPreview = {
@@ -234,19 +234,14 @@ function sanitizeExisting(ops: Array<Operation & { submissionState: string }>, n
   }));
 }
 
-function submissionPreview(
-  source: SubmissionPreview["source"],
-  orderId: string,
-  p: PreparedAdmission,
-  readWindow: SubmissionPreview["readWindow"]
-): SubmissionPreview {
+function submissionPreview(source: SubmissionPreview["source"], orderId: string, p: PreparedAdmission): SubmissionPreview {
   const owner = p.submissionId ?? `prospective:${orderId}`;
   const base = {
     source,
     submissionId: p.submissionId,
     requested: p.requested,
     basket: p.basket,
-    readWindow,
+    reads: p.reads,
     gaps: p.gaps,
   };
   if (p.kind === "held") {
@@ -342,9 +337,7 @@ export async function previewAutoApprove(input: {
   const ask: Ask = async (source, orderId, key, run) => {
     const hit = cache.get(key);
     if (hit) return hit;
-    const startedAt = new Date().toISOString();
-    const prepared = await run();
-    const preview = submissionPreview(source, orderId, prepared, { startedAt, finishedAt: new Date().toISOString() });
+    const preview = submissionPreview(source, orderId, await run());
     cache.set(key, preview);
     return preview;
   };

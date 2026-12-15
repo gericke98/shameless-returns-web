@@ -57,6 +57,37 @@ export type EvidenceGap =
       failure: StockFailure;
     };
 
+/** The sources admission reads its evidence from. */
+export type EvidenceSource = EvidenceGap["source"];
+
+/**
+ * One read admission actually made (Codex P2): which source, the identities
+ * asked, and the wall-clock window measured around that call — never a window
+ * of anything else, and never one made up when no read happened.
+ */
+export type EvidenceRead = {
+  source: EvidenceSource;
+  /** A Shopify return gid, an order id, or the replacement variants a stock check asked about. */
+  asked: string[];
+  startedAt: string;
+  finishedAt: string;
+};
+
+/** Runs one evidence read and reports its real window to `observe`. */
+export async function observed<T>(
+  observe: ((read: EvidenceRead) => void) | undefined,
+  source: EvidenceSource,
+  asked: string[],
+  run: () => Promise<T>
+): Promise<T> {
+  const startedAt = new Date().toISOString();
+  try {
+    return await run();
+  } finally {
+    observe?.({ source, asked, startedAt, finishedAt: new Date().toISOString() });
+  }
+}
+
 /** A gap as one report line, from its structured fields only (never an error's text). */
 export function describeGap(g: EvidenceGap): string {
   return g.source === "amphora-stock"
@@ -99,7 +130,9 @@ export async function legacyTerms(
   order: Order,
   basket: Row[],
   all: Row[],
-  deps: LegacyDeps
+  deps: LegacyDeps,
+  /** Told of the evidence read this makes (a preview's source timings); nothing else changes. */
+  observe?: (read: EvidenceRead) => void
 ): Promise<{ ok: true; terms: LegacyTerms } | { ok: false; held: string; unreadable?: EvidenceGap }> {
   if (basket.length === 0) return { ok: false, held: "empty-basket" };
   const returns = new Set(basket.map((r) => r.return_id));
@@ -111,7 +144,7 @@ export async function legacyTerms(
 
   // Fulfillment line items from the return itself, by its return line item.
   const returnId = String(basket[0].return_id);
-  const ret = await readReturnFacts(returnId);
+  const ret = await observed(observe, "shopify-return", [returnId], () => readReturnFacts(returnId));
   if (!ret.ok || !ret.value) {
     return {
       ok: false,

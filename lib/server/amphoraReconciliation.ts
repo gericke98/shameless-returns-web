@@ -28,7 +28,7 @@ import type { PreviewOrder, PreviewReport } from "./autoApprovePreview";
 import { dueStage } from "./receiptShortfallSweep";
 import type { ShortfallRow } from "@/db/receiptShortfalls";
 import type { AutoApproveConfig } from "./autoApproveConfig";
-import { describeGap } from "@/lib/settlement/legacyTerms";
+import { describeGap, type EvidenceSource } from "@/lib/settlement/legacyTerms";
 
 /** An order row as the sync and the sweep read it (getOrderByIdFresh / getOrdersWithUnsettledReturns). */
 export type ReconcileOrder = PreviewOrder & {
@@ -73,10 +73,22 @@ export type ReconcileSources = {
   config: AutoApproveConfig;
 };
 
+/**
+ * One source of the report (Codex P2): whether the run needed it, whether it
+ * actually read it, and the real window of those calls. A source never read
+ * has null times — no window is ever made up.
+ */
 export type SourceRead = {
   source: string;
-  startedAt: string;
-  finishedAt: string;
+  /** The report needs this source's evidence. An admission source is required when some admission read it. */
+  required: boolean;
+  /** At least one call to the source was made. */
+  attempted: boolean;
+  /** The number of calls measured (admission sources: one per evidence read). */
+  calls: number;
+  /** The earliest start and latest finish of those calls; null when none was made. */
+  startedAt: string | null;
+  finishedAt: string | null;
   complete: boolean;
   detail: string | null;
 };
@@ -192,8 +204,10 @@ export type Timings = {
   db: number;
   /** shopify:variant-skus and shopify:return-statuses (one batched read each). */
   shopifyBatch: number;
-  /** The auto-approve preview: the gate, ledger reads and admission's Shopify and stock reads. */
+  /** The auto-approve preview: the gate, ledger reads and admission's own reads (each listed under sources as admission:<source>). */
   preview: number;
+  /** The hand-settled submissions, each read by its own ids (db:protected-submission <id>). */
+  protected: number;
   /** The sync sizing and the shortfall simulation (decisions over data already read). */
   syncAndShortfall: number;
   total: number;
@@ -201,7 +215,8 @@ export type Timings = {
 
 const TIMING_NOTES = {
   db: "db:orders-by-id is the existing per-order reader, one query per id run sequentially; it is NOT the batched read F-D will use, so it sizes nothing about F-D",
-  preview: "includes admission's own reads (Shopify return and paying order, Amphora stock), not only decisions",
+  preview: "includes admission's own reads (Shopify return and paying order, the payment root, Amphora stock), not only decisions; each admission source's measured calls are under sources as admission:<source>",
+  protected: "only the --protected reads, after the preview, so neither phase includes the other",
 } as const;
 
 const OPERATION_IDENTITY = {
@@ -211,7 +226,17 @@ const OPERATION_IDENTITY = {
 } as const;
 
 /** Admission's own sources (lib/settlement/legacyTerms.ts EvidenceGap). */
-const ADMISSION_SOURCES = ["shopify-return", "shopify-paying-order", "db-payment-root", "amphora-stock"] as const;
+const ADMISSION_SOURCES: readonly EvidenceSource[] = ["shopify-return", "shopify-paying-order", "db-payment-root", "amphora-stock"];
+
+/** The top-level sources, in the order the run reads them. */
+const TOP_LEVEL_SOURCES = [
+  "db:outstanding-orders",
+  "db:receipt-shortfalls",
+  "db:orders-by-id",
+  "db:ops-alerts",
+  "shopify:variant-skus",
+  "shopify:return-statuses",
+] as const;
 
 const matchKeys = (matches: Array<ReturnMatch<unknown>>) =>
   new Map(matches.map((m) => [m.orderId, m.amphoraReturnId]));
@@ -511,13 +536,13 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     const startedAt = new Date().toISOString();
     try {
       const value = await run();
-      reads.push({ source, startedAt, finishedAt: new Date().toISOString(), complete: true, detail: null });
+      reads.push({ source, required: true, attempted: true, calls: 1, startedAt, finishedAt: new Date().toISOString(), complete: true, detail: null });
       return { ok: true, value };
     } catch (error) {
       // The report holds the safe shape only (review F9); the detail goes to the log.
       console.error(`[reconcile] ${source} failed:`, describeError(error));
       const safe = describeSafeError(safeErrorOf(source, error));
-      reads.push({ source, startedAt, finishedAt: new Date().toISOString(), complete: false, detail: safe });
+      reads.push({ source, required: true, attempted: true, calls: 1, startedAt, finishedAt: new Date().toISOString(), complete: false, detail: safe });
       incomplete.push(safe);
       return { ok: false };
     }
@@ -536,7 +561,7 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     settlementNotifications: [],
     protected: protectedVerdicts,
     autoApproveConflicts: [],
-    timingsMs: { listing: 0, db: 0, shopifyBatch: 0, preview: 0, syncAndShortfall: 0, total: Date.now() - t0 },
+    timingsMs: { listing: 0, db: 0, shopifyBatch: 0, preview: 0, protected: 0, syncAndShortfall: 0, total: Date.now() - t0 },
     timingNotes: TIMING_NOTES,
     operationIdentity: OPERATION_IDENTITY,
     ...over,
@@ -551,19 +576,23 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     console.error("[reconcile] amphora-listing threw:", describeError(error));
     listingRead = { ok: false, failure: null as never };
     const safe = describeSafeError(safeErrorOf("amphora-listing", error));
-    reads.push({ source: "amphora-listing", startedAt: listingStarted, finishedAt: new Date().toISOString(), complete: false, detail: safe });
+    reads.push({ source: "amphora-listing", required: true, attempted: true, calls: 1, startedAt: listingStarted, finishedAt: new Date().toISOString(), complete: false, detail: safe });
     incomplete.push(safe);
   }
   if (!listingRead.ok && listingRead.failure) {
     const detail = describeListingFailure(listingRead.failure);
-    reads.push({ source: "amphora-listing", startedAt: listingStarted, finishedAt: new Date().toISOString(), complete: false, detail });
+    reads.push({ source: "amphora-listing", required: true, attempted: true, calls: 1, startedAt: listingStarted, finishedAt: new Date().toISOString(), complete: false, detail });
     incomplete.push(`amphora-listing: ${detail}`);
   } else if (listingRead.ok) {
-    reads.push({ source: "amphora-listing", startedAt: listingStarted, finishedAt: new Date().toISOString(), complete: true, detail: null });
+    reads.push({ source: "amphora-listing", required: true, attempted: true, calls: 1, startedAt: listingStarted, finishedAt: new Date().toISOString(), complete: true, detail: null });
   }
   const tListing = Date.now();
   if (!listingRead.ok) {
-    return report({ timingsMs: { listing: tListing - t0, db: 0, shopifyBatch: 0, preview: 0, syncAndShortfall: 0, total: Date.now() - t0 } });
+    // Every other source was needed and never read: listed as such, with no times.
+    for (const source of [...TOP_LEVEL_SOURCES, ...ADMISSION_SOURCES.map((a) => `admission:${a}`)]) {
+      reads.push({ source, required: true, attempted: false, calls: 0, startedAt: null, finishedAt: null, complete: false, detail: "not read: the listing failed" });
+    }
+    return report({ timingsMs: { listing: tListing - t0, db: 0, shopifyBatch: 0, preview: 0, protected: 0, syncAndShortfall: 0, total: Date.now() - t0 } });
   }
   const listing = listingRead;
   const { matches, conflicts } = matchReturnsToOrderIds(listing.records);
@@ -642,15 +671,22 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
       ...autoApprove.orders.flatMap((o) => o.submissions.map((s) => ({ order: o.orderId, s }))),
       ...autoApprove.forecast.admissions.map((a) => ({ order: a.orderId, s: a.submission })),
     ];
+    // Each admission source from the reads admission actually made (Codex
+    // P2): the forecast reuses the uncapped outcome's reads when it asks the
+    // same thing, so each measured call is counted once.
+    const measured = Array.from(new Set(outcomes.flatMap((o) => o.s.reads)));
     for (const source of ADMISSION_SOURCES) {
-      const windows = outcomes.map((o) => o.s.readWindow);
+      const calls = measured.filter((r) => r.source === source);
       const gaps = outcomes.filter((o) => o.s.gaps.some((g) => g.source === source));
       reads.push({
         source: `admission:${source}`,
-        startedAt: windows.length ? windows.map((w) => w.startedAt).sort()[0] : new Date().toISOString(),
-        finishedAt: windows.length ? windows.map((w) => w.finishedAt).sort().reverse()[0] : new Date().toISOString(),
+        required: calls.length > 0,
+        attempted: calls.length > 0,
+        calls: calls.length,
+        startedAt: calls.length ? calls.map((c) => c.startedAt).sort()[0] : null,
+        finishedAt: calls.length ? calls.map((c) => c.finishedAt).sort().reverse()[0] : null,
         complete: gaps.length === 0,
-        detail: gaps.length ? `${gaps.length} outcome(s) without this evidence` : null,
+        detail: gaps.length ? `${gaps.length} outcome(s) without this evidence` : calls.length ? null : "no admission needed it",
       });
     }
     const seenGap = new Set<string>();
@@ -665,7 +701,9 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     }
   }
 
-  // Hand-settled submissions, each read by its own ids (review F2).
+  const tPreview = Date.now();
+
+  // Hand-settled submissions, each read by its own ids (review F2), in their own phase.
   if (sources.protectedList === null) {
     incomplete.push("no --protected list given: the hand-settled submissions are not shown");
   } else {
@@ -677,7 +715,7 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
       for (const p of verdict.problems) incomplete.push(`protected submission ${entry.submissionId}: ${p}`);
     }
   }
-  const tPreview = Date.now();
+  const tProtected = Date.now();
   const sync = sizeSync(matches, conflicts, byId, unreadable, now);
   for (const e of sync.errors) incomplete.push(`sync ${e.amphoraReturnId}: ${e.error}`);
   const shortfalls = simulateShortfalls({
@@ -709,7 +747,8 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
       db: tDb - tListing,
       shopifyBatch: tShopify - tDb,
       preview: tPreview - tShopify,
-      syncAndShortfall: tDone - tPreview,
+      protected: tProtected - tPreview,
+      syncAndShortfall: tDone - tProtected,
       total: tDone - t0,
     },
   });

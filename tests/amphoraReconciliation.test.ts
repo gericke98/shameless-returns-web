@@ -59,10 +59,10 @@ const emptyPreview = (orders: ReconcileOrder[]): PreviewReport => ({
 });
 
 const WINDOW = { startedAt: "2026-12-14T12:00:01.000Z", finishedAt: "2026-12-14T12:00:02.000Z" };
-/** A preview outcome; typed evidence gaps go in `unreadable`. */
+/** A preview outcome; typed evidence gaps go in `gaps`, admission's measured reads in `reads`. */
 const outcome = (over: Partial<SubmissionPreview>): SubmissionPreview => ({
   source: "persisted", submissionId: "s1", requested: [1000], expanded: [1000], basket: [1000], outcome: "plan",
-  heldReason: null, stockShort: null, stockSimulated: false, newOps: [], gaps: [], readWindow: WINDOW, ...over,
+  heldReason: null, stockShort: null, stockSimulated: false, newOps: [], gaps: [], reads: [], ...over,
 });
 
 function sources(over: Partial<ReconcileSources> & { pages?: ListedReturn[][]; orders?: ReconcileOrder[] } = {}): ReconcileSources {
@@ -126,12 +126,25 @@ describe("reconciliation — page 1 vs every page, from one traversal", () => {
     expect(report.incompleteBecause[0]).toMatch(/^amphora-listing: GET \/returns page 2/);
     expect(report.matchSets).toBeNull();
     expect(report.autoApprove).toBeNull();
-    expect(report.sources.map((s) => [s.source, s.complete])).toEqual([["amphora-listing", false]]);
+    expect(report.sources.map((s) => [s.source, s.attempted, s.complete])).toEqual([
+      ["amphora-listing", true, false],
+      ["db:outstanding-orders", false, false],
+      ["db:receipt-shortfalls", false, false],
+      ["db:orders-by-id", false, false],
+      ["db:ops-alerts", false, false],
+      ["shopify:variant-skus", false, false],
+      ["shopify:return-statuses", false, false],
+      ["admission:shopify-return", false, false],
+      ["admission:shopify-paying-order", false, false],
+      ["admission:db-payment-root", false, false],
+      ["admission:amphora-stock", false, false],
+    ]);
+    expect(report.sources.filter((s) => !s.attempted).every((s) => s.startedAt === null && s.finishedAt === null)).toBe(true);
   });
 });
 
 describe("reconciliation — completeness", () => {
-  it("COMPLETE lists every source with its read time", async () => {
+  it("COMPLETE lists every source; one no admission read has no times at all (Codex P2: never fabricated)", async () => {
     const report = await runReconciliation(sources({ pages: [[ret("100")]], orders: [order("100")] }), "abc");
     expect(report.status).toBe("COMPLETE");
     expect(report.sources.map((s) => s.source)).toEqual([
@@ -147,8 +160,15 @@ describe("reconciliation — completeness", () => {
       "admission:db-payment-root",
       "admission:amphora-stock",
     ]);
-    for (const s of report.sources) expect(Date.parse(s.finishedAt)).toBeGreaterThanOrEqual(Date.parse(s.startedAt));
-    expect(Object.keys(report.timingsMs)).toEqual(["listing", "db", "shopifyBatch", "preview", "syncAndShortfall", "total"]);
+    for (const s of report.sources.filter((x) => !x.source.startsWith("admission:"))) {
+      expect([s.source, s.required, s.attempted, s.calls]).toEqual([s.source, true, true, 1]);
+      expect(Date.parse(s.finishedAt!)).toBeGreaterThanOrEqual(Date.parse(s.startedAt!));
+    }
+    // The stub preview made no admission read: nothing required, nothing attempted, no window.
+    for (const s of report.sources.filter((x) => x.source.startsWith("admission:"))) {
+      expect(s).toEqual({ source: s.source, required: false, attempted: false, calls: 0, startedAt: null, finishedAt: null, complete: true, detail: "no admission needed it" });
+    }
+    expect(Object.keys(report.timingsMs)).toEqual(["listing", "db", "shopifyBatch", "preview", "protected", "syncAndShortfall", "total"]);
     expect(report.timingNotes.db).toMatch(/one query per id run sequentially/);
     expect(report.operationIdentity.plannedIds).toMatch(/random id/);
   });
@@ -202,6 +222,7 @@ describe("reconciliation — completeness", () => {
           p.orders[0].submissions = [outcome({
             outcome: "held", heldReason: "(any text)",
             gaps: [{ source: "shopify-return", id: "gid://shopify/Return/100", gap: "unreadable" }],
+            reads: [{ source: "shopify-return", asked: ["gid://shopify/Return/100"], ...WINDOW }],
           })];
           return p;
         },
@@ -211,7 +232,7 @@ describe("reconciliation — completeness", () => {
     expect(report.status).toBe("INCOMPLETE");
     expect(report.incompleteBecause).toEqual(["admission evidence unreadable: shopify-return gid://shopify/Return/100 (order 100)"]);
     expect(report.sources.find((s) => s.source === "admission:shopify-return")).toMatchObject({
-      complete: false, startedAt: WINDOW.startedAt, finishedAt: WINDOW.finishedAt,
+      required: true, attempted: true, calls: 1, complete: false, startedAt: WINDOW.startedAt, finishedAt: WINDOW.finishedAt,
     });
   });
 
@@ -579,5 +600,63 @@ describe("reconciliation — source inventory: every source is read, and each on
     expect(report.status).toBe("INCOMPLETE");
     expect(report.incompleteBecause).toContain(why);
     expect(JSON.stringify(report)).not.toContain("ana@example.test");
+  });
+});
+
+describe("reconciliation — source timings are the calls actually made (Codex P2)", () => {
+  it("each admission source aggregates its own measured calls, once each even when the forecast reuses an outcome", async () => {
+    const a = { source: "shopify-return" as const, asked: ["gid://shopify/Return/100"], startedAt: "2026-12-14T12:00:01.000Z", finishedAt: "2026-12-14T12:00:02.000Z" };
+    const b = { source: "amphora-stock" as const, asked: ["gid://shopify/ProductVariant/7"], startedAt: "2026-12-14T12:00:03.000Z", finishedAt: "2026-12-14T12:00:05.000Z" };
+    const c = { source: "shopify-return" as const, asked: ["gid://shopify/Return/200"], startedAt: "2026-12-14T12:00:04.000Z", finishedAt: "2026-12-14T12:00:06.000Z" };
+    const report = await runReconciliation(
+      sources({
+        orders: [order("100"), order("200")],
+        preview: async (input) => {
+          const p = emptyPreview(input.orders);
+          const shared = outcome({ reads: [a, b] });
+          p.orders[0].submissions = [shared];
+          p.orders[1].submissions = [outcome({ reads: [c] })];
+          p.forecast.admissions = [{ order: "#100", orderId: "100", countsLines: 1, existingRunnable: [], submission: shared } as any];
+          return p;
+        },
+      }),
+      "abc"
+    );
+    const by = (name: string) => report.sources.find((s) => s.source === name)!;
+    expect(by("admission:shopify-return")).toMatchObject({ required: true, attempted: true, calls: 2, startedAt: a.startedAt, finishedAt: c.finishedAt, complete: true });
+    expect(by("admission:amphora-stock")).toMatchObject({ calls: 1, startedAt: b.startedAt, finishedAt: b.finishedAt });
+    expect(by("admission:shopify-paying-order")).toMatchObject({ required: false, attempted: false, calls: 0, startedAt: null, finishedAt: null });
+  });
+
+  it("the protected reads are their own phase, outside the preview's", async () => {
+    let previewDone = 0;
+    let protectedStarted = 0;
+    const SUB = "6fb5aa4c-0000-4000-8000-000000000001";
+    const HOLD = "11111111-0000-4000-8000-000000000002";
+    const report = await runReconciliation(
+      sources({
+        preview: async (input) => {
+          const p = emptyPreview(input.orders);
+          previewDone = Date.now();
+          return p;
+        },
+        protectedList: [{ submissionId: SUB, expectedHoldId: HOLD }],
+        readProtected: async () => {
+          protectedStarted = Date.now();
+          await new Promise((r) => setTimeout(r, 25));
+          return {
+            submission: { id: SUB, orderId: "900", state: "accepted", holder: "manual" },
+            hold: { id: HOLD, submissionId: SUB, cause: "operator", resolution: "manual" as const, resolvedAt: "2026-12-14T10:00:00.000Z", takenAt: null },
+            lines: [{ productsorderId: 9001, refunded: true }],
+            admission: { kind: "held", holdId: HOLD, reason: "x" },
+          };
+        },
+      }),
+      "abc"
+    );
+    expect(protectedStarted).toBeGreaterThanOrEqual(previewDone);
+    expect(report.timingsMs.protected).toBeGreaterThanOrEqual(20);
+    expect(report.timingsMs.preview).toBeLessThan(20);
+    expect(report.timingNotes.protected).toMatch(/after the preview/);
   });
 });

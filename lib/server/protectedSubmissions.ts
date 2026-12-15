@@ -9,6 +9,14 @@ import "server-only";
 // reasons or the outstanding set. This module is pure: the reader is
 // lib/server/protectedSubmissionsRead.ts. Missing or unexpected evidence makes the
 // report INCOMPLETE; nothing here decides anything on a reason's text.
+//
+// Coverage (Codex P0-2): the file is checked against an AUTHORITATIVE roster
+// read from the database independently of it — every operator hold
+// (`cause = 'operator'`, the kind scripts/resolve-hold.ts --open creates)
+// opened at or after ROSTER_SINCE. The file must name exactly those
+// submissions, by full submission id; anything missing, unexpected or
+// unresolved makes the report INCOMPLETE. Never inferred from names or id
+// prefixes.
 
 import { z } from "zod";
 
@@ -20,6 +28,72 @@ export const ProtectedEntrySchema = z.strictObject({
   expectedHoldId: z.string().regex(UUID).nullable(),
 });
 export type ProtectedEntry = z.infer<typeof ProtectedEntrySchema>;
+
+/**
+ * The rollout roster starts where Amphora's page 1 ended (plan 2026-12-14:
+ * page 1 ran to 2026-11-25T17:39:24Z): every operator hold opened since is a
+ * hand settlement this deploy must show as protected. Decided by the
+ * coordinator, 15 Dec 2026.
+ */
+export const ROSTER_SINCE = "2026-11-25T17:39:24Z";
+
+/** One operator hold of the roster, as the database stores it. */
+export type RosterHold = {
+  holdId: string;
+  submissionId: string;
+  createdAt: string;
+  resolution: "release" | "manual" | null;
+  resolvedAt: string | null;
+};
+
+export type RosterVerdict = {
+  since: string;
+  roster: RosterHold[];
+  /** Roster submissions the --protected file does not name. */
+  missing: string[];
+  /** --protected submissions with no operator hold in the roster. */
+  unexpected: string[];
+  /** Roster submissions whose operator hold is still open, or was released rather than settled by hand. */
+  unresolved: Array<{ submissionId: string; holdId: string; resolution: "release" | "manual" | null }>;
+  /** --protected entries whose expected hold is not that submission's roster hold. */
+  wrongHold: Array<{ submissionId: string; expectedHoldId: string; rosterHoldIds: string[] }>;
+};
+
+const idOf = (id: string) => id.toLowerCase(); // a UUID's canonical (lower-case) form, not a prefix or a name
+
+/** Set equality of the file against the roster, by full submission id. */
+export function judgeRoster(roster: RosterHold[], list: ProtectedEntry[]): RosterVerdict {
+  const bySubmission = new Map<string, RosterHold[]>();
+  for (const h of roster) bySubmission.set(idOf(h.submissionId), [...(bySubmission.get(idOf(h.submissionId)) ?? []), h]);
+  const listed = new Map(list.map((e) => [idOf(e.submissionId), e]));
+  const missing = Array.from(bySubmission.keys()).filter((id) => !listed.has(id)).sort();
+  const unexpected = Array.from(listed.keys()).filter((id) => !bySubmission.has(id)).sort();
+  const unresolved: RosterVerdict["unresolved"] = [];
+  for (const [submissionId, holds] of Array.from(bySubmission)) {
+    for (const h of holds) {
+      if (h.resolution !== "manual" || h.resolvedAt === null) unresolved.push({ submissionId, holdId: h.holdId, resolution: h.resolution });
+    }
+  }
+  const wrongHold: RosterVerdict["wrongHold"] = [];
+  for (const [submissionId, entry] of Array.from(listed)) {
+    const holds = bySubmission.get(submissionId);
+    if (!holds || entry.expectedHoldId === null) continue;
+    if (!holds.some((h) => idOf(h.holdId) === idOf(entry.expectedHoldId!))) {
+      wrongHold.push({ submissionId, expectedHoldId: entry.expectedHoldId, rosterHoldIds: holds.map((h) => h.holdId) });
+    }
+  }
+  return { since: ROSTER_SINCE, roster, missing, unexpected, unresolved, wrongHold };
+}
+
+/** Every difference, one report line each. */
+export function rosterProblems(v: RosterVerdict): string[] {
+  return [
+    ...v.missing.map((id) => `protected roster: operator hold on submission ${id} (since ${v.since}) is missing from --protected`),
+    ...v.unexpected.map((id) => `protected roster: --protected names submission ${id}, which has no operator hold since ${v.since}`),
+    ...v.unresolved.map((u) => `protected roster: operator hold ${u.holdId} on submission ${u.submissionId} is not settled by hand (resolution ${u.resolution ?? "none"})`),
+    ...v.wrongHold.map((w) => `protected roster: --protected expects hold ${w.expectedHoldId} on submission ${w.submissionId}; its operator hold(s): ${w.rosterHoldIds.join(", ")}`),
+  ];
+}
 
 export function parseProtectedList(json: unknown): ProtectedEntry[] {
   const list = z.array(ProtectedEntrySchema).min(1).parse(json);

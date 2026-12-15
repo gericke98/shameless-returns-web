@@ -569,6 +569,7 @@ describe("Codex P0-1 — every required read's missing evidence reaches the reco
         config: { cap: 25, graceDays: 0 },
         protectedList: [],
         readProtected: async () => { throw new Error("none"); },
+        operatorHoldRoster: async () => [],
       },
       "abc"
     );
@@ -648,5 +649,30 @@ describe("Codex P2 — admission reports every evidence read it actually made, e
     await q(`UPDATE return_submissions SET holder = 'cancellation' WHERE id = $1`, [s.id]);
     const { prepareAdmission } = await admission();
     expect((await prepareAdmission({ kind: "persisted", submissionId: s.id }, [1])).reads).toEqual([]);
+  });
+});
+
+describe("readOperatorHoldRoster — the authoritative roster, from settlement_holds alone (Codex P0-2)", () => {
+  it("every operator hold opened at or after 2026-11-25T17:39:24Z, by full ids — not other causes, not older ones", async () => {
+    const holds = await import("@/lib/settlement/holdResolution");
+    const a = await seeded({ orderId: "100", lines: [line(1)] });
+    const b = await seeded({ orderId: "200", lines: [line(2)] });
+    const c = await seeded({ orderId: "300", lines: [exchangeLine(3)] });
+    for (const s of [a, b]) {
+      const opened = await holds.openHold(sys, s.id, { by: "santi", evidence: "paid by hand" }, { write: true });
+      if (!opened.ok) throw new Error(opened.reason);
+    }
+    // b's operator hold predates the roster; c's hold is a stock shortfall, not an operator's.
+    await q(`UPDATE settlement_holds SET created_at = '2026-11-25T17:39:23Z' WHERE submission_id = $1`, [b.id]);
+    stock.available[V] = 0;
+    shopifyReturn([{ ...exchangeLine(3), productsorderId: 3 }], "300");
+    expect(await admit(sys, c.id, [3])).toMatchObject({ ok: false });
+    const [{ id: aHold }] = await q(`SELECT id FROM settlement_holds WHERE submission_id = $1`, [a.id]);
+    expect((await q(`SELECT cause FROM settlement_holds WHERE submission_id = $1`, [c.id])).map((r) => r.cause)).toEqual(["stock-short"]);
+
+    const { readOperatorHoldRoster } = await import("@/lib/server/protectedSubmissionsRead");
+    expect(await readOperatorHoldRoster()).toEqual([
+      { holdId: String(aHold), submissionId: a.id, createdAt: expect.any(String), resolution: null, resolvedAt: null },
+    ]);
   });
 });

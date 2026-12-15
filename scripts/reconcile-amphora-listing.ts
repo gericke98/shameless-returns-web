@@ -13,7 +13,10 @@
  * --protected names a JSON file listing the submissions settled BY HAND:
  *   [{ "submissionId": "<uuid>", "expectedHoldId": "<uuid>" | null }, ...]
  * Each is read by its own ids and must show its hand-resolved hold (review
- * F2). Without the file the report is INCOMPLETE.
+ * F2). Without the file the report is INCOMPLETE. The file must name EXACTLY
+ * the submissions of every operator hold opened since 2026-11-25T17:39:24Z,
+ * read from the database on its own (Codex P0-2): any missing, unexpected or
+ * unresolved one makes the report INCOMPLETE.
  *
  * The report (lib/server/amphoraReconciliation.ts):
  *   1. page-1-only vs full match sets from ONE traversal; conflicts added/withdrawn;
@@ -48,7 +51,7 @@ async function main() {
   const { previewAutoApprove } = await import("@/lib/server/autoApprovePreview");
   const { runReconciliation } = await import("@/lib/server/amphoraReconciliation");
   const { parseProtectedList } = await import("@/lib/server/protectedSubmissions");
-  const { readProtectedEvidence } = await import("@/lib/server/protectedSubmissionsRead");
+  const { readProtectedEvidence, readOperatorHoldRoster } = await import("@/lib/server/protectedSubmissionsRead");
 
   // The hand-settled submissions to show (review F2); a malformed file stops the run.
   const at = process.argv.indexOf("--protected");
@@ -98,6 +101,7 @@ async function main() {
       config,
       protectedList,
       readProtected: (entry) => readProtectedEvidence(entry, deps),
+    operatorHoldRoster: readOperatorHoldRoster,
     },
     commit
   );

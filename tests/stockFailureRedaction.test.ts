@@ -173,6 +173,7 @@ describe("review F9 — a stock failure reaches the preview and the report as st
         config: { cap: 25, graceDays: 0 },
         protectedList: [],
         readProtected: async () => { throw new Error("none"); },
+        operatorHoldRoster: async () => [],
       },
       "abc"
     );

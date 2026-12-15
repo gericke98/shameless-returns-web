@@ -21,7 +21,16 @@ import {
 import { isInternationalOrder } from "@/lib/countries";
 import { observeReturnReceipt, type ObservedLine } from "@/lib/receiptObservation";
 import { describeError } from "@/lib/describeError";
-import { judgeProtection, type ProtectedEntry, type ProtectedEvidence, type ProtectedVerdict } from "./protectedSubmissions";
+import {
+  judgeProtection,
+  judgeRoster,
+  rosterProblems,
+  type ProtectedEntry,
+  type ProtectedEvidence,
+  type ProtectedVerdict,
+  type RosterHold,
+  type RosterVerdict,
+} from "./protectedSubmissions";
 import { describeSafeError, safeErrorOf, type SafeError } from "./safeError";
 import { describeListingFailure, type ListedReturn, type ListingRead } from "./amphoraListing";
 import type { PreviewOrder, PreviewReport } from "./autoApprovePreview";
@@ -69,6 +78,11 @@ export type ReconcileSources = {
    */
   protectedList: ProtectedEntry[] | null;
   readProtected: (entry: ProtectedEntry) => Promise<ProtectedEvidence>;
+  /**
+   * The authoritative roster the file must equal (Codex P0-2): every operator
+   * hold opened since ROSTER_SINCE, read from the database on its own.
+   */
+  operatorHoldRoster: () => Promise<RosterHold[]>;
   /** The effective cap and grace, resolved by the cron's own resolver (lib/server/autoApproveConfig.ts). */
   config: AutoApproveConfig;
 };
@@ -180,6 +194,8 @@ export type ReconciliationReport = {
   settlementNotifications: SettlementNotification[];
   /** Each hand-settled submission from --protected, with what was read and any problem (review F2). */
   protected: ProtectedVerdict[];
+  /** The --protected file against the authoritative operator-hold roster (Codex P0-2); null when either was not read. */
+  protectedRoster: RosterVerdict | null;
   /**
    * The conflicts the auto-approve route would report for this listing (its
    * own selection, lib/amphoraReturnMatch.ts) — distinct from the sync's
@@ -560,6 +576,7 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
     shortfalls: null,
     settlementNotifications: [],
     protected: protectedVerdicts,
+    protectedRoster: null,
     autoApproveConflicts: [],
     timingsMs: { listing: 0, db: 0, shopifyBatch: 0, preview: 0, protected: 0, syncAndShortfall: 0, total: Date.now() - t0 },
     timingNotes: TIMING_NOTES,
@@ -589,7 +606,7 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
   const tListing = Date.now();
   if (!listingRead.ok) {
     // Every other source was needed and never read: listed as such, with no times.
-    for (const source of [...TOP_LEVEL_SOURCES, ...ADMISSION_SOURCES.map((a) => `admission:${a}`)]) {
+    for (const source of [...TOP_LEVEL_SOURCES, ...ADMISSION_SOURCES.map((a) => `admission:${a}`), "db:operator-hold-roster"]) {
       reads.push({ source, required: true, attempted: false, calls: 0, startedAt: null, finishedAt: null, complete: false, detail: "not read: the listing failed" });
     }
     return report({ timingsMs: { listing: tListing - t0, db: 0, shopifyBatch: 0, preview: 0, protected: 0, syncAndShortfall: 0, total: Date.now() - t0 } });
@@ -703,10 +720,17 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
 
   const tPreview = Date.now();
 
-  // Hand-settled submissions, each read by its own ids (review F2), in their own phase.
+  // Hand-settled submissions, each read by its own ids (review F2), in their own
+  // phase — and the file proven to cover the roster exactly (Codex P0-2).
+  const rosterRead = await read("db:operator-hold-roster", sources.operatorHoldRoster);
+  let protectedRoster: RosterVerdict | null = null;
   if (sources.protectedList === null) {
     incomplete.push("no --protected list given: the hand-settled submissions are not shown");
   } else {
+    if (rosterRead.ok) {
+      protectedRoster = judgeRoster(rosterRead.value, sources.protectedList);
+      incomplete.push(...rosterProblems(protectedRoster));
+    }
     for (const entry of sources.protectedList) {
       const evidence = await read(`db:protected-submission ${entry.submissionId}`, () => sources.readProtected(entry));
       if (!evidence.ok) continue;
@@ -731,6 +755,7 @@ export async function runReconciliation(sources: ReconcileSources, commit: strin
   const tDone = Date.now();
 
   return report({
+    protectedRoster,
     matchSets: diffMatchSets(listing),
     autoApprove,
     sync,

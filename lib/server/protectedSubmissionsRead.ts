@@ -8,7 +8,29 @@ import { readQuery } from "@/db/drizzle";
 import { getHold, loadSubmission } from "@/lib/settlement/ledger";
 import { prepareAdmission } from "@/lib/settlement/admission";
 import type { LegacyDeps } from "@/lib/settlement/legacyTerms";
-import type { ProtectedEntry, ProtectedEvidence } from "./protectedSubmissions";
+import { ROSTER_SINCE, type ProtectedEntry, type ProtectedEvidence, type RosterHold } from "./protectedSubmissions";
+
+/**
+ * The authoritative roster (Codex P0-2): every operator hold opened at or
+ * after ROSTER_SINCE, read straight from settlement_holds — independent of
+ * the --protected file and of the outstanding-order query.
+ */
+export async function readOperatorHoldRoster(): Promise<RosterHold[]> {
+  const rows = (
+    await readQuery(sql`
+      SELECT id::text AS id, submission_id::text AS submission_id, created_at, resolution, resolved_at
+        FROM settlement_holds
+       WHERE cause = 'operator' AND created_at >= ${ROSTER_SINCE}::timestamptz
+       ORDER BY created_at, id`)
+  ).rows as Array<{ id: string; submission_id: string; created_at: Date | string; resolution: "release" | "manual" | null; resolved_at: Date | string | null }>;
+  return rows.map((r) => ({
+    holdId: String(r.id),
+    submissionId: String(r.submission_id),
+    createdAt: new Date(r.created_at).toISOString(),
+    resolution: r.resolution ?? null,
+    resolvedAt: r.resolved_at ? new Date(r.resolved_at).toISOString() : null,
+  }));
+}
 
 export async function readProtectedEvidence(entry: ProtectedEntry, deps: LegacyDeps): Promise<ProtectedEvidence> {
   const loaded = await loadSubmission(entry.submissionId);

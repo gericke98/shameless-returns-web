@@ -84,6 +84,7 @@ function sources(over: Partial<ReconcileSources> & { pages?: ListedReturn[][]; o
     config: { cap: 25, graceDays: 2 },
     protectedList: [],
     readProtected: async () => { throw new Error("no protected entry expected"); },
+    operatorHoldRoster: async () => [],
     ...over,
   };
 }
@@ -138,6 +139,7 @@ describe("reconciliation — page 1 vs every page, from one traversal", () => {
       ["admission:shopify-paying-order", false, false],
       ["admission:db-payment-root", false, false],
       ["admission:amphora-stock", false, false],
+      ["db:operator-hold-roster", false, false],
     ]);
     expect(report.sources.filter((s) => !s.attempted).every((s) => s.startedAt === null && s.finishedAt === null)).toBe(true);
   });
@@ -159,6 +161,7 @@ describe("reconciliation — completeness", () => {
       "admission:shopify-paying-order",
       "admission:db-payment-root",
       "admission:amphora-stock",
+      "db:operator-hold-roster",
     ]);
     for (const s of report.sources.filter((x) => !x.source.startsWith("admission:"))) {
       expect([s.source, s.required, s.attempted, s.calls]).toEqual([s.source, true, true, 1]);
@@ -292,6 +295,10 @@ describe("reconciliation — the auto-approve route's own conflict selection (re
   });
 });
 
+const rosterHold = (submissionId: string, holdId: string, over: Record<string, unknown> = {}) => ({
+  holdId, submissionId, createdAt: "2026-12-01T10:00:00.000Z", resolution: "manual" as const, resolvedAt: "2026-12-02T10:00:00.000Z", ...over,
+});
+
 describe("reconciliation — hand-settled submissions from --protected (review F2)", () => {
   const SUB = "6fb5aa4c-0000-4000-8000-000000000001";
   const HOLD = "11111111-0000-4000-8000-000000000002";
@@ -315,6 +322,7 @@ describe("reconciliation — hand-settled submissions from --protected (review F
         orders: [], // the hand settlement marked its rows refunded: the outstanding query no longer returns it
         protectedList: [{ submissionId: SUB, expectedHoldId: HOLD }],
         readProtected: async (e) => { asked.push(e.submissionId); return good; },
+        operatorHoldRoster: async () => [rosterHold(SUB, HOLD)],
       }),
       "abc"
     );
@@ -329,6 +337,7 @@ describe("reconciliation — hand-settled submissions from --protected (review F
     const report = await runReconciliation(
       sources({
         protectedList: [{ submissionId: SUB, expectedHoldId: HOLD }, { submissionId: "22222222-0000-4000-8000-000000000003", expectedHoldId: HOLD }],
+        operatorHoldRoster: async () => [rosterHold(SUB, HOLD), rosterHold("22222222-0000-4000-8000-000000000003", HOLD)],
         readProtected: async (e) => {
           if (e.submissionId !== SUB) throw new Error("connection reset");
           return open;
@@ -564,6 +573,7 @@ describe("reconciliation — source inventory: every source is read, and each on
     ["shopifyReturnStatuses", "shopify:return-statuses: Error"],
     ["preview", "auto-approve preview: Error"],
     ["readProtected", `db:protected-submission ${SUB}: Error`],
+    ["operatorHoldRoster", "db:operator-hold-roster: Error"],
   ] as const;
   const counted = () => {
     const n: Record<string, number> = {};
@@ -572,6 +582,7 @@ describe("reconciliation — source inventory: every source is read, and each on
       orders: [order("100")],
       protectedList: [{ submissionId: SUB, expectedHoldId: HOLD }],
       readProtected: async () => evidence,
+      operatorHoldRoster: async () => [rosterHold(SUB, HOLD)],
     });
     const wrapped: any = { ...base };
     for (const [key] of SOURCES) {
@@ -658,5 +669,65 @@ describe("reconciliation — source timings are the calls actually made (Codex P
     expect(report.timingsMs.protected).toBeGreaterThanOrEqual(20);
     expect(report.timingsMs.preview).toBeLessThan(20);
     expect(report.timingNotes.protected).toMatch(/after the preview/);
+  });
+});
+
+describe("reconciliation — the --protected file must equal the operator-hold roster (Codex P0-2)", () => {
+  const A = { sub: "6fb5aa4c-0000-4000-8000-000000000001", hold: "11111111-0000-4000-8000-00000000000a" };
+  const B = { sub: "448ab590-0000-4000-8000-000000000002", hold: "11111111-0000-4000-8000-00000000000b" };
+  const C = { sub: "52bf2921-0000-4000-8000-000000000003", hold: "11111111-0000-4000-8000-00000000000c" };
+  const evidenceOf = (sub: string, hold: string) => ({
+    submission: { id: sub, orderId: "900", state: "accepted", holder: "manual" },
+    hold: { id: hold, submissionId: sub, cause: "operator", resolution: "manual" as const, resolvedAt: "2026-12-02T10:00:00.000Z", takenAt: "2026-12-02T09:00:00.000Z" },
+    lines: [{ productsorderId: 9001, refunded: true }],
+    admission: { kind: "held", holdId: hold, reason: `resolved-by-hand:${hold}` },
+  });
+  const run = (list: Array<{ submissionId: string; expectedHoldId: string | null }>, roster: ReturnType<typeof rosterHold>[]) =>
+    runReconciliation(
+      sources({
+        protectedList: list,
+        readProtected: async (e) => evidenceOf(e.submissionId, e.expectedHoldId ?? "00000000-0000-4000-8000-000000000000"),
+        operatorHoldRoster: async () => roster,
+      }),
+      "abc"
+    );
+
+  it("a partial file — every listed entry correctly protected — is NOT COMPLETE: the roster names one more", async () => {
+    const report = await run([{ submissionId: A.sub, expectedHoldId: A.hold }], [rosterHold(A.sub, A.hold), rosterHold(B.sub, B.hold)]);
+    expect(report.protected.every((v) => v.problems.length === 0)).toBe(true);
+    expect(report.status).toBe("INCOMPLETE");
+    expect(report.incompleteBecause).toEqual([
+      `protected roster: operator hold on submission ${B.sub} (since 2026-11-25T17:39:24Z) is missing from --protected`,
+    ]);
+    expect(report.protectedRoster).toMatchObject({ since: "2026-11-25T17:39:24Z", missing: [B.sub], unexpected: [], unresolved: [], wrongHold: [] });
+  });
+
+  it("an unexpected entry, an unresolved roster hold and an entry naming another hold are each reported", async () => {
+    const report = await run(
+      [
+        { submissionId: A.sub, expectedHoldId: A.hold },
+        { submissionId: B.sub, expectedHoldId: "11111111-0000-4000-8000-0000000000ff" },
+        { submissionId: C.sub, expectedHoldId: C.hold },
+      ],
+      [rosterHold(A.sub, A.hold, { resolution: null, resolvedAt: null }), rosterHold(B.sub, B.hold)]
+    );
+    expect(report.status).toBe("INCOMPLETE");
+    expect(report.incompleteBecause.filter((w) => w.startsWith("protected roster:"))).toEqual([
+      `protected roster: --protected names submission ${C.sub}, which has no operator hold since 2026-11-25T17:39:24Z`,
+      `protected roster: operator hold ${A.hold} on submission ${A.sub} is not settled by hand (resolution none)`,
+      `protected roster: --protected expects hold 11111111-0000-4000-8000-0000000000ff on submission ${B.sub}; its operator hold(s): ${B.hold}`,
+    ]);
+  });
+
+  it("the exact roster, every hold settled by hand, is COMPLETE; identity is the full id, never a prefix", async () => {
+    const full = await run(
+      [{ submissionId: A.sub, expectedHoldId: A.hold }, { submissionId: B.sub.toUpperCase(), expectedHoldId: B.hold }],
+      [rosterHold(A.sub, A.hold), rosterHold(B.sub, B.hold)]
+    );
+    expect(full.status).toBe("COMPLETE");
+    // Same 8-character prefix, different submission: not the roster's.
+    const lookalike = "448ab590-ffff-4fff-8fff-ffffffffffff";
+    const prefix = await run([{ submissionId: A.sub, expectedHoldId: A.hold }, { submissionId: lookalike, expectedHoldId: B.hold }], [rosterHold(A.sub, A.hold), rosterHold(B.sub, B.hold)]);
+    expect(prefix.protectedRoster).toMatchObject({ missing: [B.sub], unexpected: [lookalike] });
   });
 });

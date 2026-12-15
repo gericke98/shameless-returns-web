@@ -603,9 +603,9 @@ describe("auto-approve cron — every Amphora page", () => {
 
     const body = await (await call({ authorization: "Bearer s3cret" })).json();
 
-    expect(http.calls).toBe(2);
     expect(settleCalls).toEqual([["sub-1001", [10011]]]);
     expect(body.settled).toBe(1);
+    expect(http.calls).toBe(2);
   });
 
   it("REVERT-TO-PROVE (dedupe): the cursor's inclusive boundary repeats our record on page 2 — it still settles once, with no conflict", async () => {
@@ -626,9 +626,9 @@ describe("auto-approve cron — every Amphora page", () => {
 
     const res = await call({ authorization: "Bearer s3cret" });
 
+    expect(settleCalls).toEqual([]);
     expect(res.status).toBe(502);
     expect(await res.json()).toMatchObject({ failure: "shape", mode: "armed" });
-    expect(settleCalls).toEqual([]);
   });
 
   it("a record on page 2 that contradicts makes an otherwise eligible order from page 1 NOT settle", async () => {

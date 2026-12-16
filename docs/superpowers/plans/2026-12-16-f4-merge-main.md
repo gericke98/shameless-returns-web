@@ -152,3 +152,113 @@ FOUNDATION; keeping two paths would be the PATCH.
 - **S-A:** the dry run's admission: A, split prepare/commit (recommended), or B, gate only.
 - **S-B:** the de/it/nl/fr text for F4's 12 keys and the self-ship steps. I draft it, Santi approves.
 - **S-C:** change-method after the 15-day window: no window check (recommended), or refuse.
+
+---
+
+## Rev 2 (16 Dec, after Codex plan review round 1: NOT READY, 13 required changes)
+
+Codex's review is saved as `2026-12-16-f4-merge-main/codex_plan_r1.md`.
+- AGREED as written: M6, M9, M12.
+- AGREED with my recommendations: S-A = A (expanded), S-C = no window check.
+
+Several findings are defects in the F4 stack itself, not in the merge. They are fixed here, because the cutover ships them.
+
+**R2-1 (P0-1, a cycle in the cutover sequence).** `lib/parcels/cutover.ts:662-682,741,786-788` checks payment schema (0020 `payment_id`, 0023 `submission_payments`), yet the script must run between 0018 and 0019. The cutover is split by real schema dependency:
+- (a) **registration binding**, plus its postconditions, runs after 0018 and before 0019;
+- (b) **payment ownership**, plus the payment-relation postconditions, is a separate step after 0023/0024.
+
+Each step reads only the schema that exists at its boundary, and states that boundary in its own header. No catching undefined tables, no column sniffing.
+
+The exact sequence is proven end to end on a Neon branch restored from prod (schema plus data, no customer contact): the R2-5 cutover integration.
+
+**R2-2 (P0-2, the cap).**
+- `admit` returns a typed result: `{submissionId, admittedLineIds, operationIds, disposition}`.
+- The cap counts committed admissions at commit time, before dispatch. A later rejection, hold or throw does not return capacity.
+- An uncertain commit (the connection is lost after COMMIT is sent) is read back from the ledger by `submissionId` before the next candidate.
+- The cap unit is "submissions admitted". M14's temporary value of 5 stays only as an operating limit.
+
+**R2-3 (P0-3 + P1-3, the dry run sees what armed would see; S-A = A, expanded).**
+- Observation is split into a pure `observe(evidence) → decision` and `persist(decision)`.
+- Dry: fetch evidence, `observe`, `prepare(admission, projected facts and coverage)`. Nothing is written.
+- Armed: fetch evidence, `observe`, `persist` (version-checked), then `prepare` and `commit` in one guarded transaction that revalidates the fact version.
+- The dry report gives per submission:
+  - evidence complete or incomplete (typed);
+  - the gate verdict;
+  - the prepare verdict;
+  - the prospective operations, with amount and currency;
+  - whether the cap is reached;
+  - any commit-dependent uncertainty.
+- The admission retry on a lost sequence race (`admission.ts:147-148,281-288,302-310`) becomes a typed `contention` outcome. There is no second attempt; the next scheduled run re-reads.
+- The gate's parsing of held strings (`autoApproveGate.ts:241-260`) is replaced by typed hold kinds.
+
+**R2-4 (P0-4, the roster check).** M4 is rebuilt to main's full invariant:
+1. read the operator roster on its own: cutoff 2026-11-25T17:39:24Z, cause operator;
+2. compare full submission and hold ids with the supplied list;
+3. read the hold, submission and lines;
+4. call R2-3's real `prepare` on those lines.
+
+The gate passes only when every protected submission is refused BY ITS EXPECTED HOLD, with manual resolution and refunded lines. A refusal for a different, earlier reason is reported as such and FAILS the gate: it does not prove the hold would have stopped the admission.
+
+**R2-5 (P0-5 + P1-5, the activation barrier).**
+- Recovery crons (settlement-recovery, lifecycle-recovery) execute admitted operations, refund obligations, cancellation commands and reserve requests whatever `AUTO_APPROVE_ENABLED` says. So the barrier is the cutover pause itself: nothing new is served until the inventory below is clean.
+- The order inside the pause, before resuming:
+  1. inventory every non-final settlement operation, refund obligation, cancellation command, lifecycle effect and reserve request;
+  2. give each one an owner. It is either expected (named in the cutover record) or held through the existing operator hold;
+  3. run the collection census (`scripts/collection.ts`), review it, get Santi's approval per apply, then apply and check postconditions;
+  4. run the stock-hold backfill dry, then `--write`;
+  5. resume.
+- No new flag; existing durable ownership is used.
+- The whole sequence runs first on the Neon branch (R2-1).
+
+**R2-6 (P0-6, provider identity).** Every reconciliation against Amphora returns one of four results:
+- `none`: complete read, zero matches;
+- `one(providerId)`;
+- `ambiguous(providerIds[])`;
+- `incomplete(failure)`.
+
+`ambiguous` and `incomplete` never confirm ownership and never authorize a release. The provider id is persisted on the effect or hold. This applies to `amphoraCreate.ts:134-138` (external_id) and `amphoraReserve.ts:35,95-100` (reservation reference), and matches `stockHolds/observe.ts:205-212`. First-match is removed.
+
+**R2-7 (M1 amended).**
+- The transport (`amphoraCall`: timeout, signal, maxRedirects) moves to its own module, so the listing core and the readers do not import each other.
+- The paged core takes a per-resource contract: the path, a read schema, the identity field and its expected cardinality.
+- It carries a total deadline from the caller, and derives each request's timeout from the time remaining. Budget exhausted and provider unreadable are distinct typed failures.
+
+**R2-8 (M5 + P1-4, typed failures end to end).**
+- Main's `readPaymentRoot` is kept, so a proved-invalid payment root differs from an unreadable one. The refusal is unchanged; the report and evidence differ.
+- Stock failures keep main's redaction through prepare, holds, operation reports and backfill.
+- Registration-read failures in the receipt sweep and sync are aggregated with registration ids, failure kind and the work committed. They are reported as complete, partial or unreadable, and alerted durably.
+
+**R2-9 (M7 amended).** The order-based reconciliation engine is deleted. Its purposes are rebuilt per submission as an F4 pre-arm report (`scripts/f4-prearm-report.ts`, read-only), which covers:
+- the candidates;
+- stored vs fresh facts (R2-3);
+- the protected roster (R2-4);
+- the outstanding operations and recovery exposure (R2-5);
+- reachability under the cap.
+
+Also removed: the read permission in `frozenColumnsGuard` for the deleted reader, and the ledger decorations that nothing uses.
+
+**R2-10 (M8 + M10 amended: ownership of language and replay).**
+- The email language is fixed per submission, not per order. `return_submissions.locale` (additive, set at submit from the request) feeds every email of that submission, including delayed lifecycle emails, the label resend and both Stripe payment texts. `orders.locale` stays only as the lookup default.
+- Replay equivalence: a replayed submit is judged by its STORED original request, never by the window at replay time.
+- A discarded proposal does not keep portal access past the window.
+
+**R2-11 (M11 amended).** The stray command runs on main pinned at the cutover sha, before 0017:
+- list;
+- dry and `--write` per order, with the output kept;
+- postconditions: no accepted SELF submission without a Shopify return, and no duplicate holders for 0017's index.
+
+`strayCancelMigration` is rewritten against the real ordered migrations through 0029.
+
+**R2-12 (P1-6 + M13, merge order and tests).**
+- The merge commit itself is coherent: the locale type migration, the transport export, the stock types and the obsolete pager tests all go in that commit, with tsc at 0. No aliases, casts or skipped tests.
+- Then one commit per R2 item, each with its gate green.
+- M13 adds every test in Codex's P1-7 table (`codex_plan_r1.md` §P1-7), including the dry/armed parity integration and the cutover integration on the Neon branch.
+
+**R2-13 (verification).** Before activation, check:
+- the 8 crons and their routes;
+- the merged dependency graph (`npm ls` clean);
+- the production env names the cutover code reads.
+
+`AUTO_APPROVE_MAX_PER_RUN` is re-read from Vercel at cutover; Codex rightly treats my "25" as a report, not evidence.
+
+**Open for Santi after Rev 2:** S-B only (the de/it/nl/fr text). S-A = A and S-C = no window check stand unless he says otherwise.

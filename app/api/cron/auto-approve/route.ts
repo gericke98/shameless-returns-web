@@ -1,9 +1,10 @@
 import { NextResponse } from "next/server";
 import { Budget } from "@/lib/budget";
 import { AmphoraUnreachable, ShopifyUnreachable, runAutoApprove } from "@/lib/settlement/autoApprove";
+import { capabilitiesFor, type AutoApproveMode } from "@/lib/settlement/autoApproveCapabilities";
+import { autoApproveConfig } from "@/lib/server/autoApproveConfig";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { systemTarget } from "@/lib/server/identity";
-import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
 
 /**
  * Settle the returns that are already sitting in the warehouse.
@@ -16,7 +17,12 @@ import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
  *
  * DRY BY DEFAULT. `AUTO_APPROVE_ENABLED` must be set to "true" before a single
  * euro moves, so deploying this route does nothing until someone deliberately
- * arms it.
+ * arms it. Three explicit modes (M2; lib/settlement/autoApproveCapabilities.ts):
+ *   · manual-dry (`?dry=1`): reads only — sends nothing, writes nothing,
+ *     including on failure; reports the real admission decisions;
+ *   · unarmed (the schedule while not armed): the same report, plus
+ *     operational alerts for a broken candidate or a refused run;
+ *   · armed: settles.
  */
 // 300 gives the run room; it is no longer what keeps a payout from happening
 // twice. Every external effect is an operation in the settlement ledger,
@@ -34,46 +40,6 @@ export const dynamic = "force-dynamic";
  */
 const BUDGET_MS = 60_000;
 
-/**
- * Read a non-negative integer from the environment.
- *
- * The empty string is checked BEFORE `Number()`, because `Number("")` is 0 and
- * `0 >= 0` passes — so a variable added in the Vercel dashboard and left blank
- * would silently mean "grace period: none", and a return marked RECEIVED sixty
- * seconds ago would settle. Blank is not a number; it is an absent value, and
- * an absent value takes the default.
- */
-/**
- * D9: a refused run is never silent. One durable alert per UTC day
- * (`auto-approve-refused:<date>`, the outbox dedupes the rest of that day's
- * runs), queued BEFORE the 502 is answered.
- */
-async function alertRefused(now: Date, provider: "Shopify" | "Amphora", detail: string): Promise<void> {
-  const day = now.toISOString().slice(0, 10);
-  await enqueueOpsAlerts([
-    {
-      dedupeKey: `auto-approve-refused:${day}`,
-      subject: `[returns] AUTO-APPROVE REFUSED ITS RUN — ${provider} unreadable (${day} UTC)`,
-      body: [
-        `The auto-approve run could not read ${provider}, so it refused to settle anything:`,
-        `without that read, paid cannot be told from unpaid.`,
-        ``,
-        `First refusal today: ${now.toISOString()}`,
-        `Error: ${detail}`,
-        ``,
-        `Nothing was paid or stamped. The next run reads again; this alert is sent once per UTC day.`,
-      ].join("\n"),
-    },
-  ]);
-}
-
-function intEnv(name: string, fallback: number): number {
-  const value = (process.env[name] ?? "").trim();
-  if (value === "") return fallback;
-  const raw = Number(value);
-  return Number.isFinite(raw) && raw >= 0 ? raw : fallback;
-}
-
 export async function GET(req: Request) {
   const budget = Budget.of(BUDGET_MS);
   if (!verifyCronRequest(req)) {
@@ -81,21 +47,28 @@ export async function GET(req: Request) {
   }
 
   const url = new URL(req.url);
-  // Armed only by an explicit env var. An operator who deploys and forgets gets
-  // a report, not a hundred payouts.
-  const dry =
-    url.searchParams.get("dry") === "1" || process.env.AUTO_APPROVE_ENABLED !== "true";
-  const cap = intEnv("AUTO_APPROVE_MAX_PER_RUN", 25);
-  const graceDays = intEnv("AUTO_APPROVE_GRACE_DAYS", 2);
+  // M2: three explicit modes, as main decides them. Armed only by an explicit
+  // env var — an operator who deploys and forgets gets a report, not a
+  // hundred payouts. Each mode's powers are its capabilities: a manual dry
+  // run is handed no alert and no writer at all.
+  const mode: AutoApproveMode =
+    url.searchParams.get("dry") === "1" ? "manual-dry" : process.env.AUTO_APPROVE_ENABLED === "true" ? "armed" : "unarmed";
+  const caps = capabilitiesFor(mode, () => ({
+    job: systemTarget("auto-approve"),
+    mintOrder: (orderId: string) => systemTarget(orderId, "auto-approve"),
+  }));
+
+  // D2-A: the knobs through the one reader; a set-but-invalid value refuses the run.
+  const knobs = autoApproveConfig();
+  if (!knobs.ok) {
+    const detail = knobs.invalid.map((k) => `${k.name}=${JSON.stringify(k.value)} is not ${k.rule}`).join("; ");
+    console.error(`[auto-approve] refused: ${detail}`);
+    if (caps.mode !== "manual-dry") await caps.alert.alertRefused(new Date(), "configuration", detail);
+    return NextResponse.json({ error: "Invalid configuration", invalid: knobs.invalid }, { status: 500 });
+  }
 
   try {
-    const report = await runAutoApprove(budget, {
-      dry,
-      cap,
-      graceDays,
-      job: systemTarget("auto-approve"),
-      mintOrder: (orderId) => systemTarget(orderId, "auto-approve"),
-    });
+    const report = await runAutoApprove(budget, caps, knobs.config);
     if (report.held.length) {
       console.warn(
         `[auto-approve] held ${report.held.length}: ` + report.held.map((h) => `${h.order} (${h.reason})`).join(", ")
@@ -106,16 +79,12 @@ export async function GET(req: Request) {
     }
     return NextResponse.json(report);
   } catch (error) {
-    if (error instanceof AmphoraUnreachable) {
-      console.error("[auto-approve] could not read Amphora returns:", error.message);
-      await alertRefused(new Date(), "Amphora", error.message);
-      return NextResponse.json({ error: "Amphora unreachable" }, { status: 502 });
-    }
-    if (error instanceof ShopifyUnreachable) {
+    if (error instanceof AmphoraUnreachable || error instanceof ShopifyUnreachable) {
+      const provider = error instanceof AmphoraUnreachable ? "Amphora" : "Shopify";
       // Without it paid cannot be told from unpaid. Refuse the run.
-      console.error("[auto-approve] could not read Shopify return statuses:", error.message);
-      await alertRefused(new Date(), "Shopify", error.message);
-      return NextResponse.json({ error: "Shopify unreachable" }, { status: 502 });
+      console.error(`[auto-approve] could not read ${provider}:`, error.message);
+      if (caps.mode !== "manual-dry") await caps.alert.alertRefused(new Date(), provider, error.message);
+      return NextResponse.json({ error: `${provider} unreachable`, mode: caps.mode }, { status: 502 });
     }
     throw error;
   }

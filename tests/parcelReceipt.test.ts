@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { sys } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
 import { pg16Available, startPg16 } from "./support/pg16";
-import { planFor, seedSubmission } from "./support/settlementSeed";
+import { planFor, seedSubmission, admissionIdentity } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 
 // F4-4a §4 / R3-1 on the real SQL: receipt is decided per (registration, SKU)
@@ -49,7 +49,7 @@ async function sharedParcel(pg: Q, received: number | null) {
 const admit = async (s: Awaited<ReturnType<typeof seedSubmission>>) => {
   const { insertAdmission } = await import("@/lib/settlement/ledger");
   const plan = planFor(s);
-  return insertAdmission(sys, {
+  return insertAdmission(sys, { ...admissionIdentity(),
     submissionId: s.id,
     rows: s.lines.map((l: any) => l.productsorderId),
     seenSeq: 0,

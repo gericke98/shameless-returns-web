@@ -1,7 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { sys } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
-import { planFor, seedSubmission } from "./support/settlementSeed";
+import { planFor, seedSubmission, admissionIdentity } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 
 // F4-3 §8 (R2-2, R2-5): the auto-approve run on the real SQL — per
@@ -36,6 +36,7 @@ const world = vi.hoisted(() => ({
   shopify: {} as Record<string, string>,
   shopifyThrows: false,
   amphoraThrows: false,
+  /** Every admission PREPARE (any mode). */
   settleCalls: [] as Array<{ submissionId: string; ids: number[] }>,
   alerts: [] as string[],
 }));
@@ -76,20 +77,23 @@ vi.mock("@/db/queries", async () => ({
 vi.mock("@/lib/server/opsAlert", () => ({ alertOps: async (subject: string) => void world.alerts.push(subject) }));
 
 const seeded = vi.hoisted(() => new Map<string, any>());
-vi.mock("@/lib/settlement/settle", () => ({
-  settleSubmission: async (_cap: unknown, submissionId: string, ids: number[]) => {
-    world.settleCalls.push({ submissionId, ids: [...ids] });
-    const s = seeded.get(submissionId);
-    const plan = planFor({ ...s, lines: s.lines.filter((l: any) => ids.includes(l.productsorderId)) });
-    const { insertAdmission } = await import("@/lib/settlement/ledger");
-    const seenSeq = Number((await env.pg.query<any>(`SELECT admission_seq FROM return_submissions WHERE id = $1`, [submissionId])).rows[0].admission_seq);
-    const written = await insertAdmission(sys, { submissionId, rows: ids, seenSeq, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
-    return {
-      submissionId,
-      lines: ids.map((id) => ({ productsorderId: id, status: written.admitted ? "paid" : "held:admission-refused" })),
-    };
-  },
-}));
+// Admission PREPARE from the seed fixture (as the real prepare would plan
+// it); the guarded COMMIT is the real one (insertAdmission and its record).
+// Operations are not run (`run` stays pending).
+vi.mock("@/lib/settlement/admission", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/settlement/admission")>();
+  return {
+    ...actual,
+    prepareAdmission: async (submissionId: string, ids: number[]) => {
+      world.settleCalls.push({ submissionId, ids: [...ids] });
+      const s = seeded.get(submissionId);
+      const plan = planFor({ ...s, lines: s.lines.filter((l: any) => ids.includes(l.productsorderId)) });
+      const seenSeq = Number((await env.pg.query<any>(`SELECT admission_seq FROM return_submissions WHERE id = $1`, [submissionId])).rows[0].admission_seq);
+      return { kind: "ready", submissionId, orderId: s.orderId, seenSeq, admitted: [...ids], rows: [...ids], reservedOnly: [], ops: plan.ops, reverseFulfillment: plan.reverseFulfillment };
+    },
+  };
+});
+vi.mock("@/lib/settlement/run", () => ({ run: async () => ({ status: "pending" }) }));
 
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
 const RETURN = "gid://shopify/Return/1";
@@ -168,7 +172,7 @@ describe("auto-approve — per submission", () => {
     // Line 1 was admitted on an earlier run; line 2 not yet.
     const plan = planFor({ ...a, lines: a.lines.filter((l: any) => l.productsorderId === 1) });
     const { insertAdmission } = await import("@/lib/settlement/ledger");
-    expect((await insertAdmission(sys, { submissionId: a.id, rows: [1], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment })).admitted).toBe(true);
+    expect((await insertAdmission(sys, { ...admissionIdentity(), submissionId: a.id, rows: [1], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment })).admitted).toBe(true);
 
     const run = await call();
     expect(run.body.admitted).toBe(1);
@@ -306,8 +310,10 @@ describe("auto-approve — dry by default, and a dry run writes nothing", () => 
       else process.env.AUTO_APPROVE_ENABLED = value;
       await received("100", [1]);
       const run = await call();
-      expect(run.body).toMatchObject({ dry: true, admitted: 1 });
-      expect(world.settleCalls).toEqual([]);
+      expect(run.body).toMatchObject({ mode: "unarmed", dry: true, admitted: 1 });
+      // Prepared (a read), never committed.
+      expect(await q(`SELECT count(*)::int AS n FROM settlement_admissions`)).toEqual([{ n: 0 }]);
+      expect(await q(`SELECT count(*)::int AS n FROM settlement_operations`)).toEqual([{ n: 0 }]);
     });
   }
 
@@ -316,9 +322,10 @@ describe("auto-approve — dry by default, and a dry run writes nothing", () => 
     const b = await received("101", [2]);
     await q(`UPDATE registration_links SET shopify_return_id = 'gid://shopify/Return/9' WHERE submission_id = $1`, [b.id]);
     const run = await call("/api/cron/auto-approve?dry=1");
-    expect(run.body.dry).toBe(true);
+    expect(run.body).toMatchObject({ mode: "manual-dry", dry: true });
     expect(heldOf(run.body, b.id)).toHaveLength(1);
-    expect(world.settleCalls).toEqual([]);
+    expect(world.settleCalls).toEqual([{ submissionId: a.id, ids: [1] }]);
+    expect(await q(`SELECT count(*)::int AS n FROM settlement_admissions`)).toEqual([{ n: 0 }]);
     expect(await checkedAt(a.id)).toBeNull();
     expect(await checkedAt(b.id)).toBeNull();
     expect(await investigations()).toEqual([]);

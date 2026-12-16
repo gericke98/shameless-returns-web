@@ -12,6 +12,7 @@
  * have re-refunded ~49 customers on its first run (see the design doc).
  */
 import type { InvestigationCause, ReceiptOutcome } from "@/lib/parcels/receipt";
+import type { AdmissionRefusal } from "@/lib/settlement/admission";
 
 /** The only statuses that mean "the warehouse has our garments".
  *
@@ -227,35 +228,61 @@ function beforeReceipt(input: GateInput, reason: string): GateVerdict {
 }
 
 /**
- * What an admission refusal (`settleSubmission`'s `held:<x>`, lib/settlement/
- * admission.ts) means for the run — typed like the gate's holds (F4-3 §8):
+ * What an admission refusal means for the run — typed like the gate's holds
+ * (F4-3 §8), and exhaustive over the refusal's KIND (F4 cutover R2-3, P1-3:
+ * no reason string is parsed):
  *   - waits: the budget ran out (nothing written), a cancellation holds the
- *     submission, a lost admission race, a stock read that failed this run,
- *     the submission left the accepted states — the next run looks again;
- *   - a settlement hold (FX: stock short, an operator's hold, settled by
- *     hand): its own durable record and alert own it (`resolve-hold`);
+ *     submission, a lost fence (contention), the run's cap, a stock read that
+ *     failed this run, the submission left the accepted states — the next
+ *     run looks again;
+ *   - F1: a newer observation landed between the gate and the locked
+ *     admission — observed and decided again next run;
+ *   - a settlement hold that owns its own record and alert (`resolve-hold`):
+ *     stock short, a hold resolved by hand, an operator taking it by hand;
  *   - a receipt refusal under the lock: the parcel's cause (short → shortfall);
  *   - a Shopify read that failed: `unreadable_shopify_read`;
  *   - anything else: `admission_refused` — a person decides.
  */
-export function admissionHold(held: string): Hold | { kind: "settlement-hold"; reason: string } {
-  const reason = `held:${held}`;
-  // F1: a newer observation landed between the gate and the locked admission
-  // (the refresh that moved it opened any investigation it owes) — observed
-  // and decided again next run.
-  if (held === "observation-changed") return { kind: "wait", wait: "observation-refused", reason };
-  if (held === "budget-exhausted" || held === "cancelling" || held === "admission-contended" || held.startsWith("not-accepted:") || held.startsWith("stock-unreadable:")) {
-    return { kind: "wait", wait: "admission-retry", reason };
+export function admissionHold(refusal: AdmissionRefusal, reason: string): Hold | { kind: "settlement-hold"; reason: string } {
+  switch (refusal.kind) {
+    case "observation-changed":
+      return { kind: "wait", wait: "observation-refused", reason };
+    case "budget-exhausted":
+    case "cancelling":
+    case "contention":
+    case "cap-reached":
+    case "not-accepted":
+    case "stock-unreadable":
+      return { kind: "wait", wait: "admission-retry", reason };
+    case "stock-short":
+    case "taken-by-hand":
+      return { kind: "settlement-hold", reason };
+    case "settlement-hold":
+      // A hold that blocks settlement and owns its record: short stock, or
+      // settled by hand. Any other open hold is a person's decision.
+      return refusal.resolution === "manual" || refusal.cause === "stock-short"
+        ? { kind: "settlement-hold", reason }
+        : investigation("admission_refused", reason);
+    case "receipt":
+      return refusal.outcome === "short" ? { kind: "shortfall", reason } : investigation(refusal.outcome as InvestigationCause, reason);
+    case "closed-without-reservation":
+      return investigation("closed_in_shopify_with_payable_lines", reason);
+    case "shopify-unreadable":
+      return investigation("unreadable_shopify_read", reason);
+    case "no-submission":
+    case "method-change":
+    case "collection-ask":
+    case "reconciliation":
+    case "disposed":
+    case "no-order":
+    case "root-unresolvable":
+    case "refund-parents":
+    case "plan":
+    case "reservation-missing":
+      return investigation("admission_refused", reason);
+    default: {
+      const never: never = refusal;
+      throw new Error(`admissionHold: unhandled refusal ${JSON.stringify(never)}`);
+    }
   }
-  if (held.startsWith("stock-short:") || held.startsWith("resolved-by-hand:") || held === "taken-by-hand") {
-    return { kind: "settlement-hold", reason };
-  }
-  const receipt = /^receipt:([a-z_]+):/.exec(held);
-  if (receipt) {
-    const outcome = receipt[1];
-    if (outcome === "short") return { kind: "shortfall", reason };
-    return investigation(outcome as InvestigationCause, reason);
-  }
-  if (held.startsWith("shopify-unreadable:")) return investigation("unreadable_shopify_read", reason);
-  return investigation("admission_refused", reason);
 }

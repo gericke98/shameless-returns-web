@@ -1,7 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { sys } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
-import { planFor, seedSubmission } from "./support/settlementSeed";
+import { planFor, seedSubmission, admissionIdentity } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import { configureShopify } from "./support/serviceEnv";
 import { Budget } from "@/lib/budget";
@@ -214,7 +214,7 @@ describe("F1 — the locked CAS (insertAdmission), each predicate", () => {
     const plan = planFor(s);
     const version = Number((await q(`SELECT fact_version FROM parcel_registrations WHERE id = $1`, [s.registrationId]))[0].fact_version);
     const admit = async (authority?: Array<{ registrationId: string; factVersion: number }>) =>
-      (await import("@/lib/settlement/ledger")).insertAdmission(sys, {
+      (await import("@/lib/settlement/ledger")).insertAdmission(sys, { ...admissionIdentity(),
         submissionId: s.id, seenSeq: 0, rows: [1], ops: plan.ops, reverseFulfillment: plan.reverseFulfillment, authority,
       });
     return { s, reg: s.registrationId!, version, admit };
@@ -222,20 +222,20 @@ describe("F1 — the locked CAS (insertAdmission), each predicate", () => {
 
   it("authority at the current version, no dispute → admitted", async () => {
     const { reg, version, admit } = await seeded();
-    expect(await admit([{ registrationId: reg, factVersion: version }])).toMatchObject({ admitted: true, observationChanged: false });
+    expect(await admit([{ registrationId: reg, factVersion: version }])).toMatchObject({ admitted: true });
   });
 
   it("authority at an older version → refused observation-changed, nothing written", async () => {
     const { reg, version, admit } = await seeded();
     await q(`UPDATE parcel_registrations SET fact_version = fact_version + 1 WHERE id = $1`, [reg]);
-    expect(await admit([{ registrationId: reg, factVersion: version }])).toMatchObject({ admitted: false, observationChanged: true });
+    expect(await admit([{ registrationId: reg, factVersion: version }])).toMatchObject({ admitted: false, guard: { kind: "observation-changed" } });
     expect(await count("settlement_operations")).toBe(0);
     expect(await count("receipt_reservations WHERE source <> 'historical'")).toBe(0);
   });
 
   it("authority that does not name the parcel → refused", async () => {
     const { admit } = await seeded();
-    expect(await admit([])).toMatchObject({ admitted: false, observationChanged: true });
+    expect(await admit([])).toMatchObject({ admitted: false, guard: { kind: "observation-changed" } });
   });
 
   it.each([
@@ -248,7 +248,7 @@ describe("F1 — the locked CAS (insertAdmission), each predicate", () => {
   ])("%s at the current version → refused", async (_name, statement) => {
     const { reg, version, admit } = await seeded();
     await q(statement, [reg]);
-    expect(await admit([{ registrationId: reg, factVersion: version }])).toMatchObject({ admitted: false, observationChanged: true });
+    expect(await admit([{ registrationId: reg, factVersion: version }])).toMatchObject({ admitted: false, guard: { kind: "observation-changed" } });
     expect(await count("settlement_operations")).toBe(0);
   });
 
@@ -258,7 +258,7 @@ describe("F1 — the locked CAS (insertAdmission), each predicate", () => {
       `INSERT INTO parcel_investigations (subject_key, registration_id, order_id, cause, detail, blocked_since) VALUES ('reg:' || $1, $1::uuid, '100', 'terminal_conflict', 'x', now())`,
       [reg]
     );
-    expect(await admit()).toMatchObject({ admitted: true, observationChanged: false });
+    expect(await admit()).toMatchObject({ admitted: true });
   });
 });
 

@@ -47,27 +47,43 @@ export const RECEIPT_OUTCOMES: readonly ReceiptOutcome[] = [
 ];
 
 /**
- * Per productsorder row in `pos`: its live parcel (if any), its SKU and its
- * outcome. One row per requested id.
+ * F4 cutover R2-3 / D3-A: a registration's facts as an observation WOULD
+ * write them (lib/parcels/refresh.ts `observe` → `projection`): the count
+ * and the status, null where the write leaves the stored value. A dry run
+ * decides coverage over this overlay with the SAME definition below; the
+ * stored path passes none.
  */
-export function coverageSql(pos: readonly number[]): SQL {
+export type CoverageOverlay = ReadonlyArray<{ registrationId: string; receivedItems: Record<string, number> | null; status: string | null }>;
+
+/**
+ * Per productsorder row in `pos`: its live parcel (if any), its SKU and its
+ * outcome. One row per requested id. `overlay` replaces a registration's
+ * stored count/status exactly as the observer's write would
+ * (COALESCE(new, stored)).
+ */
+export function coverageSql(pos: readonly number[], overlay: CoverageOverlay = []): SQL {
   const ids = sql`${`{${pos.map((p) => Number(p)).join(",")}}`}::int[]`;
   const warehouse = sql.raw(
     `ARRAY[${Array.from(WAREHOUSE_STATUSES).map((s) => `'${s}'`).join(", ")}]::text[]`
   );
+  const ov = JSON.stringify(
+    overlay.map((o) => ({ registration_id: o.registrationId, received_items: o.receivedItems, status: o.status }))
+  );
+  const items = sql`COALESCE(ov.received_items, r.received_items)`;
+  const status = sql`COALESCE(ov.status, r.status)`;
   return sql`
     SELECT w.po AS productsorder_id, l.registration_id, l.sku, l.quantity,
-           COALESCE((r.received_items ->> l.sku)::int, 0) AS received,
+           COALESCE((${items} ->> l.sku)::int, 0) AS received,
            CASE
              WHEN rv.productsorder_id IS NOT NULL THEN 'covered'
              WHEN l.registration_id IS NULL THEN 'no_registration_record'
-             WHEN r.received_items IS NULL AND r.amphora_return_id IS NULL
+             WHEN ${items} IS NULL AND r.amphora_return_id IS NULL
                   AND r.awaiting_registration_since IS NOT NULL THEN 'awaiting_registration'
-             WHEN r.received_items IS NULL AND r.amphora_return_id IS NULL THEN 'no_registration_record'
-             WHEN r.received_items IS NULL AND r.status IS NOT NULL
-                  AND NOT (upper(r.status) = ANY (${warehouse})) THEN 'not_in_warehouse'
-             WHEN r.received_items IS NULL THEN 'not_counted'
-             WHEN COALESCE((r.received_items ->> l.sku)::int, 0)
+             WHEN ${items} IS NULL AND r.amphora_return_id IS NULL THEN 'no_registration_record'
+             WHEN ${items} IS NULL AND ${status} IS NOT NULL
+                  AND NOT (upper(${status}) = ANY (${warehouse})) THEN 'not_in_warehouse'
+             WHEN ${items} IS NULL THEN 'not_counted'
+             WHEN COALESCE((${items} ->> l.sku)::int, 0)
                   - (SELECT COALESCE(sum(x.units), 0) FROM receipt_reservations x
                       WHERE x.registration_id = l.registration_id AND x.sku = l.sku)
                   >= (SELECT COALESCE(sum(d.quantity), 0) FROM parcel_lines d
@@ -81,7 +97,9 @@ export function coverageSql(pos: readonly number[]): SQL {
       FROM unnest(${ids}) AS w(po)
       LEFT JOIN receipt_reservations rv ON rv.productsorder_id = w.po
       LEFT JOIN parcel_lines l ON l.productsorder_id = w.po AND l.registration_state = 'live'
-      LEFT JOIN parcel_registrations r ON r.id = l.registration_id AND r.order_id = l.order_id`;
+      LEFT JOIN parcel_registrations r ON r.id = l.registration_id AND r.order_id = l.order_id
+      LEFT JOIN jsonb_to_recordset(${ov}::jsonb) AS ov(registration_id uuid, received_items jsonb, status text)
+             ON ov.registration_id = r.id`;
 }
 
 export type LineCoverage = {
@@ -93,17 +111,25 @@ export type LineCoverage = {
   outcome: ReceiptOutcome;
 };
 
+const toCoverage = (r: any): LineCoverage => ({
+  productsorderId: Number(r.productsorder_id),
+  registrationId: r.registration_id ? String(r.registration_id) : null,
+  sku: r.sku ?? null,
+  quantity: r.quantity === null || r.quantity === undefined ? null : Number(r.quantity),
+  received: Number(r.received ?? 0),
+  outcome: r.outcome as ReceiptOutcome,
+});
+
 /** The coverage of `pos` as of now (a read: the admission CAS re-decides under the lock). */
 export async function receiptCoverage(pos: readonly number[]): Promise<LineCoverage[]> {
   if (pos.length === 0) return [];
-  return rowsOf(await readQuery(coverageSql(pos))).map((r) => ({
-    productsorderId: Number(r.productsorder_id),
-    registrationId: r.registration_id ? String(r.registration_id) : null,
-    sku: r.sku ?? null,
-    quantity: r.quantity === null || r.quantity === undefined ? null : Number(r.quantity),
-    received: Number(r.received ?? 0),
-    outcome: r.outcome as ReceiptOutcome,
-  }));
+  return rowsOf(await readQuery(coverageSql(pos))).map(toCoverage);
+}
+
+/** R2-3: the coverage `pos` would have once these observations were written — a read, nothing written. */
+export async function projectedCoverage(pos: readonly number[], overlay: CoverageOverlay): Promise<LineCoverage[]> {
+  if (pos.length === 0) return [];
+  return rowsOf(await readQuery(coverageSql(pos, overlay))).map(toCoverage);
 }
 
 /** The reservation a row holds (its received units, taken once), or null. */
@@ -425,6 +451,37 @@ export async function storedFactsByIds(ids: readonly string[]): Promise<Map<stri
       },
     ])
   );
+}
+
+/**
+ * F4 cutover R2-3 / D3-A: the stored facts as an observation's write would
+ * leave them — the same rules as the observer's statement (lib/parcels/
+ * refresh.ts persistObservation): COALESCE for status, receipt time and
+ * count; the exception and the locator as decided; the disputes it opens
+ * join the open ones (the lowest cause is the one reported, as
+ * `storedFactsByIds` orders them). Pure.
+ */
+export type FactProjection = {
+  registrationId: string;
+  factVersion: number;
+  status: string | null;
+  statusException: { value: string | null } | null;
+  receivedAt: Date | null;
+  locator: string | null;
+  disputes: readonly InvestigationCause[];
+};
+
+export function projectStoredFacts(stored: StoredParcelFacts, p: FactProjection): StoredParcelFacts {
+  const disputes = [...(stored.disputed ? [stored.disputed] : []), ...p.disputes].sort();
+  return {
+    ...stored,
+    factVersion: p.factVersion,
+    status: p.status ?? stored.status,
+    statusException: p.statusException ? p.statusException.value : stored.statusException,
+    receivedAt: p.receivedAt ?? stored.receivedAt,
+    locator: p.locator,
+    disputed: disputes[0] ?? null,
+  };
 }
 
 const earliest = (stamps: unknown[]): Date | null => {

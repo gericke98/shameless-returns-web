@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { sql } from "drizzle-orm";
 import { pg16Available, startPg16 } from "./support/pg16";
-import { seedSubmission, planFor } from "./support/settlementSeed";
+import { seedSubmission, planFor, admissionIdentity } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import { sys, vid, vsub } from "./support/verified";
 import { heldByConfirmedCancel } from "./support/cancelCommand";
@@ -146,7 +146,7 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
     const out = await whileHeld(
       "return_submissions",
       s.id,
-      () => insertAdmission(sys, { submissionId: s.id, rows: [1], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment }),
+      () => insertAdmission(sys, { ...admissionIdentity(), submissionId: s.id, rows: [1], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment }),
       [["parcel_registrations", s.registrationId!]]
     );
     expect(out.waiting).toBe(true);
@@ -295,7 +295,7 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
       const plan = planFor(s);
       const writers = [
         () => observe(s.registrationId!, ret),
-        () => insertAdmission(sys, { submissionId: s.id, rows: [1], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment }),
+        () => insertAdmission(sys, { ...admissionIdentity(), submissionId: s.id, rows: [1], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment }),
         () =>
           terminalWrite(
             sys,

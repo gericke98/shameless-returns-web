@@ -394,7 +394,7 @@ describe("standing records hold every payer (D1/D2 = A)", () => {
        VALUES ('11111111-1111-1111-1111-111111111111', 'accepted', 8, '708', 1, 'DEVOLUCIÓN', 5000, 0, 5000, 0, 'gid://shopify/ReturnLineItem/8')`);
     await write([{ id: 8, c: paid(8) }]);
     const { admit } = await import("@/lib/settlement/admission");
-    expect(await admit(sys, "11111111-1111-1111-1111-111111111111", [8])).toEqual({ ok: false, held: "reconciliation-done:8" });
+    expect(await admit(sys, "11111111-1111-1111-1111-111111111111", [8])).toMatchObject({ ok: false, held: "reconciliation-done:8" });
   });
 });
 
@@ -595,7 +595,7 @@ describe("an approved payment is the amount Santi stated (D1/D2, 30 Oct)", () =>
        VALUES ('33333333-3333-3333-3333-333333333333', 'accepted', 24, '724', 1, 'DEVOLUCIÓN', 5000, 0, 5000, 0,
                'gid://shopify/FulfillmentLineItem/24', 'gid://shopify/ReturnLineItem/24')`);
     const { admit } = await import("@/lib/settlement/admission");
-    expect(await admit(sys, "33333333-3333-3333-3333-333333333333", [24])).toEqual({ ok: false, held: "return-not-open:CLOSED" });
+    expect(await admit(sys, "33333333-3333-3333-3333-333333333333", [24])).toMatchObject({ ok: false, held: "return-not-open:CLOSED" });
     expect(await q(`SELECT * FROM settlement_operations`)).toEqual([]);
   });
 

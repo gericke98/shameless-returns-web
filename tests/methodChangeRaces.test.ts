@@ -1,3 +1,4 @@
+import { admissionIdentity } from "./support/settlementSeed";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { pg16Available, startPg16 } from "./support/pg16";
 import { changeableSelf, pendingRecord, weekdayIn } from "./support/methodChangeFixture";
@@ -254,11 +255,11 @@ describe.skipIf(!pg16Available)("method change races under two connections (Post
     expect((await request(C1, submissionId, "deduct")).change.state).toBe("committed");
     expect((await q(`SELECT admission_seq FROM return_submissions WHERE id = $1`, [submissionId]))[0].admission_seq).toBe(stale.submission.admissionSeq + 1);
 
-    const resumed = await insertAdmission(systemTarget("test"), { submissionId, seenSeq: stale.submission.admissionSeq, rows, ops: [], reverseFulfillment: [] });
+    const resumed = await insertAdmission(systemTarget("test"), { ...admissionIdentity(), submissionId, seenSeq: stale.submission.admissionSeq, rows, ops: [], reverseFulfillment: [] });
     expect(resumed.admitted).toBe(false);
     expect(await q(`SELECT count(*)::int AS n FROM settlement_operations`)).toEqual([{ n: 0 }]);
     expect(await q(`SELECT holder FROM return_submissions WHERE id = $1`, [submissionId])).toEqual([{ holder: "method_change" }]);
-    expect(await admit(systemTarget("test"), submissionId, rows)).toEqual({ ok: false, held: "method-change" });
+    expect(await admit(systemTarget("test"), submissionId, rows)).toMatchObject({ ok: false, refusal: { kind: "method-change" }, held: "method-change" });
   });
 
   // cm-plan N1 R2-2: the parcel's UNIQUE is the one-ask guard — it holds even
@@ -291,8 +292,9 @@ describe.skipIf(!pg16Available)("method change races under two connections (Post
     await entered; // claimed (dispatched, committed) and inside Amphora
     const release = amphora.release!;
 
-    const cas = await insertAdmission(systemTarget("test"), { submissionId, seenSeq: before.submission.admissionSeq, rows: [], ops: [], reverseFulfillment: [] });
-    expect(cas).toMatchObject({ admitted: false, collectionAskHeld: true });
+    const rows = before.lines.map((l: any) => Number(l.productsorderId));
+    const cas = await insertAdmission(systemTarget("test"), { ...admissionIdentity(), submissionId, seenSeq: before.submission.admissionSeq, rows, ops: [], reverseFulfillment: [] });
+    expect(cas).toMatchObject({ admitted: false, guard: { kind: "collection-ask" } });
     expect(await q(`SELECT holder, admission_seq FROM return_submissions WHERE id = $1`, [submissionId])).toEqual([
       { holder: null, admission_seq: before.submission.admissionSeq },
     ]);
@@ -300,9 +302,11 @@ describe.skipIf(!pg16Available)("method change races under two connections (Post
     release();
     expect(((await sender) as any).status).toBe("confirmed");
     expect(await q(`SELECT state FROM collection_requests`)).toEqual([{ state: "asked" }]);
-    // Control: the same CAS, after the ask's recorded outcome, admits.
-    const after = await insertAdmission(systemTarget("test"), { submissionId, seenSeq: before.submission.admissionSeq, rows: [], ops: [], reverseFulfillment: [] });
-    expect(after).toMatchObject({ admitted: true, collectionAskHeld: false });
+    // Control: the same CAS, after the ask's recorded outcome, is no longer
+    // held by the ask — the next predicate decides (the goods are not
+    // received here; the guard names the predicate that refused, B3).
+    const after = await insertAdmission(systemTarget("test"), { ...admissionIdentity(), submissionId, seenSeq: before.submission.admissionSeq, rows, ops: [], reverseFulfillment: [] });
+    expect(after).toMatchObject({ admitted: false, guard: { kind: "receipt" } });
   });
 
   it("concurrent planners: two normal planners of one parcel — one request, one ask, one notice; the loser plans nothing and does not fail", async () => {

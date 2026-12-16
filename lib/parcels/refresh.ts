@@ -34,7 +34,7 @@ import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
 import { claimsNumber } from "@/lib/trackingAttemptStates";
 import { acceptTrackingNumber, canonicalTrackingNumber, sameTrackingNumber } from "@/lib/trackingNumber";
 import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, withFrozenMembers } from "./locks";
-import { investigationStatement, observeCount, type CountObservation } from "./receipt";
+import { investigationStatement, observeCount, type CountObservation, type InvestigationCause } from "./receipt";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -75,7 +75,8 @@ export type RefreshOutcome =
    */
   | { kind: "not-refreshable"; registrationId: string; reason: "missing" | "not-live" | "no-amphora-id"; why: string };
 
-type Stored = {
+/** A registration's stored facts, read before the provider call (the CAS's `fact_version`). */
+export type Stored = {
   id: string;
   orderId: string;
   amphoraReturnId: string | null;
@@ -142,18 +143,24 @@ async function storedFacts(ids: readonly string[]): Promise<Map<string, Stored>>
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * Refresh these registrations from Amphora: one by-id read per 50, each
- * registration's facts written by its own CAS. Never throws for one parcel's
- * failure — every id gets an outcome, in input order.
+ * F4 cutover R2-3 / D3-A: what one by-id Amphora read says about one
+ * registration, BEFORE anything is decided or written. `read` carries the
+ * stored facts (and their `fact_version`) read before the call and the
+ * record; every other kind is already the registration's refresh outcome.
  */
-export async function refreshRegistrations(
-  job: WriteCapability,
-  ids: readonly string[],
-  budget: Budget
-): Promise<RefreshOutcome[]> {
+export type Evidence =
+  | { kind: "read"; registrationId: string; orderId: string; stored: Stored; record: ListedReturn }
+  | Extract<RefreshOutcome, { kind: "absent" | "unreadable" | "not-refreshable" }>;
+
+/**
+ * Fetch the evidence for these registrations: one complete by-id read per
+ * 50 under the caller's budget. READ ONLY — a manual dry run calls this and
+ * nothing else of the observer. Every id gets an evidence, in input order.
+ */
+export async function fetchEvidence(ids: readonly string[], budget: Budget): Promise<Evidence[]> {
   const valid = ids.filter((id) => UUID.test(id));
   const stored = await storedFacts(valid);
-  const out = new Map<string, RefreshOutcome>();
+  const out = new Map<string, Evidence>();
   const readable: Stored[] = [];
   for (const id of ids) {
     const s = stored.get(id);
@@ -185,10 +192,26 @@ export async function refreshRegistrations(
         out.set(s.id, { kind: "absent", registrationId: s.id, orderId: s.orderId, amphoraReturnId: s.amphoraReturnId! });
         continue;
       }
-      out.set(s.id, await writeFacts(job, s, record));
+      out.set(s.id, { kind: "read", registrationId: s.id, orderId: s.orderId, stored: s, record });
     }
   }
   return ids.map((id) => out.get(id)!);
+}
+
+/**
+ * Refresh these registrations from Amphora: fetch the evidence, observe each
+ * read, persist each decision by its own CAS. Never throws for one parcel's
+ * failure — every id gets an outcome, in input order.
+ */
+export async function refreshRegistrations(
+  job: WriteCapability,
+  ids: readonly string[],
+  budget: Budget
+): Promise<RefreshOutcome[]> {
+  const evidence = await fetchEvidence(ids, budget);
+  const out: RefreshOutcome[] = [];
+  for (const e of evidence) out.push(e.kind === "read" ? await persistObservation(job, observe(e.stored, e.record)) : e);
+  return out;
 }
 
 /**
@@ -210,7 +233,7 @@ export async function writeObservedFacts(
   if (s.amphoraReturnId !== String(observed.record.id ?? "") || s.factVersion !== observed.factVersion) {
     return { kind: "stale-observation", registrationId, orderId: s.orderId };
   }
-  return writeFacts(job, s, observed.record);
+  return persistObservation(job, observe(s, observed.record));
 }
 
 /** The read-back's explicit order id ("SHP <n>"), trimmed; null when it names none. */
@@ -222,8 +245,22 @@ export async function refreshRegistration(job: WriteCapability, id: string, budg
   return outcome;
 }
 
-/** The CAS write of one read (step 3). */
-async function writeFacts(job: WriteCapability, s: Stored, record: ListedReturn): Promise<RefreshOutcome> {
+/**
+ * F4 cutover R2-3 / D3-A: everything one read decides about a registration —
+ * pure (no db, no network; the new attempt id and the clock are passed in).
+ * `persistObservation` writes exactly this; a dry run projects `projection`
+ * (the eligibility-relevant facts) without writing (lib/parcels/receipt.ts
+ * projectStoredFacts / projectedCoverage).
+ */
+export type Observation = ReturnType<typeof observe>;
+
+export function observe(
+  s: Stored,
+  record: ListedReturn,
+  ctx: { newId?: () => string; now?: () => Date } = {}
+) {
+  const newId = ctx.newId ?? (() => crypto.randomUUID());
+  const now = ctx.now ?? (() => new Date());
   const decision = decideFacts(
     {
       status: s.status,
@@ -259,25 +296,11 @@ async function writeFacts(job: WriteCapability, s: Stored, record: ListedReturn)
         ].join("\n"),
       }
     : null;
-  const conflict = decision.conflict
-    ? investigationStatement(
-        { orderId: s.orderId, registrationId: s.id, submissionId: null },
-        "terminal_conflict",
-        `${s.amphoraReturnId}: ${decision.conflict}`,
-        null,
-        sql`EXISTS (SELECT 1 FROM up)`
-      )
-    : null;
+  const conflictDetail = decision.conflict ? `${s.amphoraReturnId}: ${decision.conflict}` : null;
 
   // D1: an out-of-rank status is a human's, in the same statement as the write.
-  const providerStatus = decision.unranked
-    ? investigationStatement(
-        { orderId: s.orderId, registrationId: s.id, submissionId: null },
-        "provider_status",
-        `${s.amphoraReturnId}: Amphora status ${decision.unranked} is outside the status rank`,
-        null,
-        sql`EXISTS (SELECT 1 FROM up)`
-      )
+  const providerStatusDetail = decision.unranked
+    ? `${s.amphoraReturnId}: Amphora status ${decision.unranked} is outside the status rank`
     : null;
   // D7: no statement alert of its own — `provider_status` is an immediate
   // cause, so the investigation's stage-1 alert is the one email.
@@ -306,22 +329,9 @@ async function writeFacts(job: WriteCapability, s: Stored, record: ListedReturn)
   const mismatch =
     decision.countWritable && amphoraNumber !== "" && s.verifiedAttempt !== null && !sameTrackingNumber(s.verifiedAttempt.locator, amphoraNumber);
   const override = mismatch && s.liveShipments === 1 ? s.verifiedAttempt : null;
-  const overrideId = override ? crypto.randomUUID() : null;
+  const overrideId = override ? newId() : null;
   const overrideCarrier = String(record.carrier ?? "").trim() || UNKNOWN_CARRIER;
   const overrideUrl = String(record.carrier_url ?? "").trim();
-  // The identity of Amphora's locator: the number_key drizzle/0021 generates for it (R4-9).
-  const keyB = sql`${canonicalTrackingNumber(amphoraNumber)}::text`;
-  // Re-decided under the locks, bound to the attempt read before the call.
-  const overrideHolds = override
-    ? sql`(EXISTS (SELECT 1 FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id
-                    WHERE t.id = ${override.id}::uuid AND t.state = 'verified' AND t.number_key <> ${keyB}
-                      AND sh.registration_id = ${s.id} AND sh.order_id = ${s.orderId}
-                      AND sh.method = 'SELF' AND sh.cancelled_at IS NULL)
-           AND (SELECT count(*) FROM return_shipments x
-                 WHERE x.registration_id = ${s.id} AND x.order_id = ${s.orderId} AND x.cancelled_at IS NULL) = 1)`
-    : sql`false`;
-  const heldB = sql`EXISTS (SELECT 1 FROM tracking_attempts h
-                             WHERE h.carrier = ${overrideCarrier} AND h.number_key = ${keyB} AND ${claimsNumber(sql`h`)})`;
   const supersededAlert = override
     ? {
         dedupeKey: `self-tracking-superseded:${override.id}`,
@@ -399,10 +409,100 @@ async function writeFacts(job: WriteCapability, s: Stored, record: ListedReturn)
           carrier: record.carrier ?? null,
           carrierNumber: record.carrier_number ?? null,
           status: record.internal_status ?? null,
-          observedAt: new Date().toISOString(),
+          observedAt: now().toISOString(),
         }
       : null;
 
+  // The eligibility-relevant facts this read writes when its CAS lands — the
+  // same expressions the persist statement uses (COALESCE over the stored
+  // value), so a dry projection equals what armed stores.
+  const disputes: InvestigationCause[] = [];
+  if (conflictDetail) disputes.push("terminal_conflict");
+  if (providerStatusDetail) disputes.push("provider_status");
+  const projection = {
+    registrationId: s.id,
+    factVersion: s.factVersion + 1,
+    /** null: unchanged. */
+    status: decision.status ?? null,
+    statusException: exceptionWrite ? { value: decision.exception ?? null } : null,
+    providerStatus: providerStatusWrite ? { value: decision.providerStatus ?? null } : null,
+    /** null: unchanged. */
+    receivedAt: receivedAt === null ? null : new Date(receivedAt),
+    /** null: unchanged (a refused or unfinished count stores none). */
+    receivedItems: decision.countWritable && observation.kind === "counted" ? observation.items : null,
+    /** The parcel's carrier number after the write (an override replaces it; otherwise only a missing one is filled). */
+    locator: override ? amphoraNumber : s.locator ?? t?.locator ?? null,
+    /** Investigations the write opens that dispute the facts (FACT_DISPUTE_CAUSES). */
+    disputes,
+  };
+
+  return {
+    stored: s,
+    record,
+    decision,
+    observation,
+    items,
+    receivedAt,
+    exceptionWrite,
+    providerStatusWrite,
+    keys,
+    incidentAlert,
+    conflictDetail,
+    providerStatusDetail,
+    amphoraNumber,
+    override,
+    overrideId,
+    overrideCarrier,
+    overrideUrl,
+    supersededAlert,
+    overrideInUse,
+    sharedAlert,
+    refusedAlert,
+    carrierEvidence,
+    projection,
+  };
+}
+
+/** The CAS write of one observation (step 3): exactly what `observe` decided, only WHERE fact_version still matches. */
+export async function persistObservation(job: WriteCapability, o: Observation): Promise<RefreshOutcome> {
+  const {
+    stored: s, record, decision, observation, items, receivedAt, exceptionWrite, providerStatusWrite, keys, incidentAlert,
+    amphoraNumber, override, overrideId, overrideCarrier, overrideUrl, supersededAlert, overrideInUse, sharedAlert,
+    refusedAlert, carrierEvidence,
+  } = o;
+  const t = decision.tracking;
+  const conflict = o.conflictDetail
+    ? investigationStatement(
+        { orderId: s.orderId, registrationId: s.id, submissionId: null },
+        "terminal_conflict",
+        o.conflictDetail,
+        null,
+        sql`EXISTS (SELECT 1 FROM up)`
+      )
+    : null;
+  // D1: an out-of-rank status is a human's, in the same statement as the write.
+  const providerStatus = o.providerStatusDetail
+    ? investigationStatement(
+        { orderId: s.orderId, registrationId: s.id, submissionId: null },
+        "provider_status",
+        o.providerStatusDetail,
+        null,
+        sql`EXISTS (SELECT 1 FROM up)`
+      )
+    : null;
+  // The identity of Amphora's locator: the number_key drizzle/0021 generates for it (R4-9).
+  const keyB = sql`${canonicalTrackingNumber(amphoraNumber)}::text`;
+  // Re-decided under the locks, bound to the attempt read before the call.
+  const overrideHolds = override
+    ? sql`(EXISTS (SELECT 1 FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id
+                    WHERE t.id = ${override.id}::uuid AND t.state = 'verified' AND t.number_key <> ${keyB}
+                      AND sh.registration_id = ${s.id} AND sh.order_id = ${s.orderId}
+                      AND sh.method = 'SELF' AND sh.cancelled_at IS NULL)
+           AND (SELECT count(*) FROM return_shipments x
+                 WHERE x.registration_id = ${s.id} AND x.order_id = ${s.orderId} AND x.cancelled_at IS NULL) = 1)`
+    : sql`false`;
+  const heldB = sql`EXISTS (SELECT 1 FROM tracking_attempts h
+                             WHERE h.carrier = ${overrideCarrier} AND h.number_key = ${keyB} AND ${claimsNumber(sql`h`)})`;
   let results;
   try {
     results = await withFrozenMembers(

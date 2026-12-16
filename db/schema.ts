@@ -540,6 +540,23 @@ export const settlementOperations = pgTable("settlement_operations", {
 });
 
 /**
+ * One row per committed admission (drizzle/0031, F4 cutover D2-A): written by
+ * the admission's own guarded statement (lib/settlement/ledger.ts
+ * insertAdmission), immutable. `id` is chosen before the commit, so an
+ * uncertain commit is resolved by reading it back; `run_id` is what the
+ * auto-approve cap counts.
+ */
+export const settlementAdmissions = pgTable("settlement_admissions", {
+  id: uuid("id").primaryKey(),
+  runId: uuid("run_id").notNull(),
+  submissionId: uuid("submission_id").notNull(),
+  admissionSeq: integer("admission_seq").notNull(),
+  members: integer("members").array().notNull(),
+  operationIds: uuid("operation_ids").array().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/**
  * How each line of an exchange order WE created was funded (drizzle/0007).
  * Written in the same statement that marks its `exchange_order` op done.
  */

@@ -1,5 +1,4 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { sys } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
 import { planFor, seedSubmission } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
@@ -49,23 +48,21 @@ vi.mock("@/db/queries", async () => ({
 }));
 vi.mock("@/lib/server/opsAlert", () => ({ alertOps: async () => {} }));
 
-// Settlement: exactly the admission settleSubmission would write — the real
-// statement, with the seed's plan.
+// Admission: the PREPARE from the seed's plan; the real guarded commit
+// (insertAdmission, its reservations and operations). Operations not run.
 const seeded = vi.hoisted(() => new Map<string, any>());
-vi.mock("@/lib/settlement/settle", () => ({
-  settleSubmission: async (_cap: unknown, submissionId: string, ids: number[]) => {
-    const s = seeded.get(submissionId);
-    const plan = planFor(s);
-    const { insertAdmission } = await import("@/lib/settlement/ledger");
-    const written = await insertAdmission(sys, { submissionId, rows: ids, seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
-    return {
-      submissionId,
-      settled: written.admitted,
-      lines: ids.map((id) => ({ productsorderId: id, status: written.admitted ? "paid" : "held" })),
-      reason: written.admitted ? undefined : "admission-refused",
-    };
-  },
-}));
+vi.mock("@/lib/settlement/admission", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/settlement/admission")>();
+  return {
+    ...actual,
+    prepareAdmission: async (submissionId: string, ids: number[]) => {
+      const s = seeded.get(submissionId);
+      const plan = planFor(s);
+      return { kind: "ready", submissionId, orderId: s.orderId, seenSeq: 0, admitted: [...ids], rows: [...ids], reservedOnly: [], ops: plan.ops, reverseFulfillment: plan.reverseFulfillment };
+    },
+  };
+});
+vi.mock("@/lib/settlement/run", () => ({ run: async () => ({ status: "pending" }) }));
 
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
 

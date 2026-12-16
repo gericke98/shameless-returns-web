@@ -192,3 +192,8 @@ export async function bindPaidSubmission(
     [submissionId, cents, intent]
   );
 }
+
+/** D2-A (drizzle/0031): a fresh admission identity for a direct insertAdmission call. */
+export function admissionIdentity(runId: string = randomUUID()) {
+  return { admissionId: randomUUID(), runId };
+}

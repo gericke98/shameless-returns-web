@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { sys } from "./support/verified";
 import { pg16Available, startPg16 } from "./support/pg16";
-import { planFor, seedSubmission } from "./support/settlementSeed";
+import { planFor, seedSubmission, admissionIdentity } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import type { Agreement } from "@/lib/agreement";
 
@@ -71,7 +71,7 @@ describe.skipIf(!pg16Available)("R2-1: the agreement version fences settlement (
     await rewrite(seeded, cheaper(4500, 1100, 1));
 
     // The worker resumes with the sequence it loaded: refused, nothing written.
-    const resumed = await insertAdmission(sys, {
+    const resumed = await insertAdmission(sys, { ...admissionIdentity(),
       submissionId: seeded.id,
       seenSeq: stale.submission.admissionSeq,
       rows: [1],
@@ -86,7 +86,7 @@ describe.skipIf(!pg16Available)("R2-1: the agreement version fences settlement (
     const fresh = (await loadSubmission(seeded.id))!;
     expect(fresh.lines[0].payCents).toBe(3400);
     const plan = planFor({ ...seeded, lines: fresh.lines });
-    const admitted = await insertAdmission(sys, {
+    const admitted = await insertAdmission(sys, { ...admissionIdentity(),
       submissionId: seeded.id,
       seenSeq: fresh.submission.admissionSeq,
       rows: [1],
@@ -123,7 +123,7 @@ describe.skipIf(!pg16Available)("R2-1: the agreement version fences settlement (
     expect(await q(`SELECT admission_seq, owed_cents FROM return_submissions WHERE id = $1`, [seeded.id])).toEqual(before);
 
     const plan = planFor(seeded);
-    await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, rows: [1], ops: plan.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, seenSeq: 0, rows: [1], ops: plan.ops, reverseFulfillment: [] });
     await expect(rewrite(seeded, cheaper(4500, 1100, 1))).rejects.toThrow(/agreement-rewrite-refused:submission/);
     expect((await q(`SELECT pay_cents FROM submission_lines WHERE submission_id = $1`, [seeded.id]))[0].pay_cents).toBe(4500);
   });

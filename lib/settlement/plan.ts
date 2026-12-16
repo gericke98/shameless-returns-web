@@ -60,9 +60,19 @@ export type PlanInput = {
 
 export type Plan =
   | { ok: true; ops: NewOperation[]; reverseFulfillment: Array<{ productsorder_id: number; rfo: string }> }
-  | { ok: false; held: string };
+  | {
+      ok: false;
+      held: string;
+      /**
+       * F4 cutover R2-3 (P1-3): set when the refusal is a Shopify return the
+       * caller could not read — explicit data, so no consumer parses `held`
+       * to tell "unreadable" from "refused".
+       */
+      shopifyUnreadable?: string;
+    };
 
 const held = (reason: string): Plan => ({ ok: false, held: reason });
+const unreadable = (subject: string): Plan => ({ ok: false, held: `shopify-unreadable:${subject}`, shopifyUnreadable: subject });
 
 export const scopeKeys = {
   money: (s: string, po: number) => `money:${s}:${po}`,
@@ -147,7 +157,7 @@ export function planAdmission(input: PlanInput): Plan {
     const row = input.rows.get(po);
     if (!row?.returnId) return held(`no-return:${po}`);
     const ret = input.returns.get(row.returnId);
-    if (!ret) return held(`shopify-unreadable:${row.returnId}`);
+    if (!ret) return unreadable(row.returnId);
     // A row's return is identity only when it is this order's (returnOwnership).
     const foreign = returnOwnerProblem(input.order.id, ret.orderGid);
     if (foreign) return held(foreign);
@@ -332,7 +342,7 @@ export function planAdmission(input: PlanInput): Plan {
     const members = cambio.map((l) => l.productsorderId);
     // The customer the order is created for: the one on the return's order.
     const anyReturn = input.returns.get(input.rows.get(members[0])?.returnId ?? "");
-    if (!anyReturn) return held("shopify-unreadable:exchange");
+    if (!anyReturn) return unreadable("exchange");
     const exchangeClosed = notOpen(anyReturn, scopeKeys.exchange(s.id));
     if (exchangeClosed) return exchangeClosed;
     const built = buildExchangeOrderVariables({
@@ -392,7 +402,7 @@ export function planAdmission(input: PlanInput): Plan {
     // twice; otherwise its key names exactly the lines it pays.
     if (creditShares.length > 0 || completes) {
       const ret = creditShares[0]?.ret ?? residualReturn();
-      if (!ret) return held("shopify-unreadable:residual");
+      if (!ret) return unreadable("residual");
       if (completes) {
         const residualClosed = notOpen(ret, scopeKeys.residual(s.id));
         if (residualClosed) return residualClosed;
@@ -416,7 +426,7 @@ export function planAdmission(input: PlanInput): Plan {
     }
   } else if (completes) {
     const ret = residualReturn();
-    if (!ret) return held("shopify-unreadable:residual");
+    if (!ret) return unreadable("residual");
     const residualClosed = notOpen(ret, scopeKeys.residual(s.id));
     if (residualClosed) return residualClosed;
     const money = moneyOperation(

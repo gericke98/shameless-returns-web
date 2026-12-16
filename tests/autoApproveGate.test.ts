@@ -172,16 +172,25 @@ describe("decideAutoApprove — the parcel's receipt decides the goods (F4-4a)",
   });
 });
 
-describe("admissionHold — an admission refusal, typed", () => {
+describe("admissionHold — an admission refusal, typed by KIND (R2-3: no reason string is parsed)", () => {
+  const h = (r: any) => admissionHold(r, "held:x");
   it("passing refusals are waits; holds with their own record are settlement holds; the rest a person's", () => {
-    expect(admissionHold("budget-exhausted").kind).toBe("wait");
-    expect(admissionHold("cancelling").kind).toBe("wait");
-    expect(admissionHold("stock-unreadable:amphora-http:500").kind).toBe("wait");
-    expect(admissionHold("stock-short:SKU-1").kind).toBe("settlement-hold");
-    expect(admissionHold("receipt:short:12")).toMatchObject({ kind: "shortfall" });
-    expect(admissionHold("receipt:not_counted:12")).toMatchObject({ kind: "investigate", cause: "not_counted" });
-    expect(admissionHold("shopify-unreadable:timeout")).toMatchObject({ kind: "investigate", cause: "unreadable_shopify_read" });
-    expect(admissionHold("rejected:gift_card")).toMatchObject({ kind: "investigate", cause: "admission_refused" });
+    expect(h({ kind: "budget-exhausted" }).kind).toBe("wait");
+    expect(h({ kind: "cancelling" }).kind).toBe("wait");
+    expect(h({ kind: "contention" })).toMatchObject({ kind: "wait", wait: "admission-retry" });
+    expect(h({ kind: "cap-reached" })).toMatchObject({ kind: "wait", wait: "admission-retry" });
+    expect(h({ kind: "observation-changed" })).toMatchObject({ kind: "wait", wait: "observation-refused" });
+    expect(h({ kind: "stock-unreadable", failure: { kind: "amphora-http", status: 500 } }).kind).toBe("wait");
+    expect(h({ kind: "stock-short", holdId: "h" }).kind).toBe("settlement-hold");
+    expect(h({ kind: "settlement-hold", holdId: "h", cause: "operator", resolution: "manual" }).kind).toBe("settlement-hold");
+    expect(h({ kind: "settlement-hold", holdId: "h", cause: "operator", resolution: null })).toMatchObject({ kind: "investigate", cause: "admission_refused" });
+    expect(h({ kind: "receipt", outcome: "short", registrationId: "r", sku: "S", productsorderId: 12 })).toMatchObject({ kind: "shortfall" });
+    expect(h({ kind: "receipt", outcome: "not_counted", registrationId: "r", sku: "S", productsorderId: 12 })).toMatchObject({ kind: "investigate", cause: "not_counted" });
+    expect(h({ kind: "closed-without-reservation", registrationId: null, sku: null, productsorderId: 1 })).toMatchObject({ kind: "investigate", cause: "closed_in_shopify_with_payable_lines" });
+    expect(h({ kind: "shopify-unreadable", subject: "gid://shopify/Return/1" })).toMatchObject({ kind: "investigate", cause: "unreadable_shopify_read" });
+    // A plan refusal whose TEXT looks like an unreadable read is still a plan refusal: only the kind decides.
+    expect(h({ kind: "plan", reason: "shopify-unreadable:timeout" })).toMatchObject({ kind: "investigate", cause: "admission_refused" });
+    expect(h({ kind: "plan", reason: "rejected:gift_card" })).toMatchObject({ kind: "investigate", cause: "admission_refused" });
   });
 });
 

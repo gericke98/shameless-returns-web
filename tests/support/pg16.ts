@@ -22,6 +22,7 @@ import {
   COLLECTION_RESET,
   COMMAND_KEYS_RESET,
   STOCK_HOLDS_RESET,
+  ADMISSIONS_RESET,
 } from "./settlementDb";
 
 const BIN = process.env.PG16_BIN ?? "/opt/homebrew/opt/postgresql@16/bin";
@@ -85,6 +86,7 @@ export async function startPg16() {
 
   async function reset() {
     await pool.query(`
+      ${ADMISSIONS_RESET}
       DELETE FROM hold_draft_releases; DELETE FROM settlement_holds;
       DELETE FROM replacement_lines; DELETE FROM settlement_operations;
       ${METHOD_CHANGES_RESET_HEAD}

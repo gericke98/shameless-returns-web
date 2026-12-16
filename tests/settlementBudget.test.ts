@@ -2,7 +2,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { StockFailure } from "@/lib/stockCoverage";
 import { sys } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
-import { planFor, seedSubmission } from "./support/settlementSeed";
+import { planFor, seedSubmission, admissionIdentity } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import { configureShopify } from "./support/serviceEnv";
 import { Budget, BudgetExhausted } from "@/lib/budget";
@@ -76,7 +76,7 @@ describe("admission under the Budget", () => {
     const s = await seedSubmission(env.pg, { lines: [line(1)] });
     const { admit } = await import("@/lib/settlement/admission");
     const out = await admit(sys, s.id, [1], budget(0));
-    expect(out).toEqual({ ok: false, held: "budget-exhausted" });
+    expect(out).toMatchObject({ ok: false, held: "budget-exhausted" });
     expect(sent).toEqual([]);
     expect(await count("settlement_operations")).toBe(0);
     expect(await count("receipt_reservations WHERE source <> 'historical'")).toBe(0);
@@ -95,7 +95,7 @@ describe("operation dispatch under the Budget", () => {
     const s = await seedSubmission(env.pg, { lines: [line(1)] });
     const plan = planFor(s);
     const { insertAdmission } = await import("@/lib/settlement/ledger");
-    await insertAdmission(sys, { submissionId: s.id, rows: [1], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: s.id, rows: [1], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
     return plan.ops[0].id as string;
   }
 
@@ -119,7 +119,7 @@ describe("operation dispatch under the Budget", () => {
     const s = await seedSubmission(env.pg, { lines: [line(1), line(2)] });
     const plan = planFor(s);
     const { insertAdmission } = await import("@/lib/settlement/ledger");
-    await insertAdmission(sys, { submissionId: s.id, rows: [1, 2], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: s.id, rows: [1, 2], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
     const runnable = await q(`SELECT count(*)::int AS n FROM settlement_operations WHERE after IS NULL`);
     expect(runnable[0].n).toBeGreaterThan(0);
     // Driven through `runOutcome` the way settleSubmission's loop drives it.
@@ -144,7 +144,7 @@ describe("F6 — an exchange send re-asks the budget after its stock authorizati
     });
     const plan = planFor(s);
     const { insertAdmission } = await import("@/lib/settlement/ledger");
-    await insertAdmission(sys, { submissionId: s.id, rows: [1], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: s.id, rows: [1], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
     const [op] = await q(`SELECT id FROM settlement_operations WHERE kind = 'exchange_order'`);
     return String(op.id);
   }

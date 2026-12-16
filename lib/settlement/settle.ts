@@ -51,17 +51,9 @@ export async function settleSubmission(
    * `budget` (F4-3 R2-9): the caller's one Budget, through admission (Shopify
    * and stock reads) and every operation dispatch; once spent nothing new
    * starts — what was admitted and not run is recovery's.
-   */
-  /**
-   * `authority` (F1): the automatic gate's observation — the fact_version of
-   * every parcel it approved. Admission refuses `observation-changed` when the
-   * locked registration no longer matches it. Manual paths pass none and keep
-   * the stored-count rule.
-   */
-  /**
-   * `mintOrder` (exchange reservation plan R3-2): the caller's credential for
-   * the submission's order, to start the stock-hold releases admission
-   * inserted right after its commit (else lifecycle recovery starts them).
+   * `authority` (F1): an automatic gate's observation; manual paths pass none.
+   * `mintOrder` (R3-2): the caller's credential for the submission's order,
+   * to start the stock-hold releases admission inserted, after its commit.
    */
   options: {
     deadline?: number;
@@ -71,16 +63,30 @@ export async function settleSubmission(
     mintOrder?: (orderId: string) => VerifiedOrderId;
   } = {}
 ): Promise<SettleReport> {
-  const me = options.me ?? randomUUID();
-  const budget = options.budget;
-  const admitted = await admit(cap, submissionId, productsorderIds, budget, options.authority, options.mintOrder);
+  const admitted = await admit(cap, submissionId, productsorderIds, options.budget, options.authority, options.mintOrder);
   if (!admitted.ok) {
     return {
       submissionId,
       lines: productsorderIds.map((id) => ({ productsorderId: id, status: `held:${admitted.held}` as LineStatus })),
     };
   }
+  return executeAdmission(cap, submissionId, admitted.admitted, options);
+}
 
+/**
+ * Run a COMMITTED admission's operations in dependency order within the
+ * caller's budget, then report one status per admitted line from the ledger
+ * itself — never from what this call believes it did. Called only after the
+ * admission's commit is known (D2-A: the cap was counted at commit).
+ */
+export async function executeAdmission(
+  cap: WriteCapability,
+  submissionId: string,
+  admittedLines: readonly number[],
+  options: { deadline?: number; me?: string; budget?: Budget } = {}
+): Promise<SettleReport> {
+  const me = options.me ?? randomUUID();
+  const budget = options.budget;
   // Dependencies first: an op whose `after` just finished becomes runnable on
   // the next pass. Bounded by the op count, so a refusal cannot loop.
   const tried = new Set<string>();
@@ -113,7 +119,7 @@ export async function settleSubmission(
   const settled = new Map((loaded?.lines ?? []).map((l) => [l.productsorderId, l.settledAt]));
   return {
     submissionId,
-    lines: admitted.admitted.map((id) => ({
+    lines: admittedLines.map((id) => ({
       productsorderId: id,
       status: lineStatus(id, settled.get(id) ?? null, ops),
     })),

@@ -1,7 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { sys, vsub } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
-import { planFor, seedSubmission } from "./support/settlementSeed";
+import { planFor, seedSubmission, admissionIdentity } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import type { SubmissionLineRow } from "@/lib/settlement/ledger";
 import { configureShopify } from "./support/serviceEnv";
@@ -82,14 +82,14 @@ describe("resolve-hold --open", () => {
     expect(alert.body).toMatch(/refunded 40,55 by hand/);
 
     // Stock is there, so without the hold admission would plan the exchange.
-    expect(await admit(s.id, [1])).toEqual({ ok: false, held: `operator:${hold.id}` });
+    expect(await admit(s.id, [1])).toMatchObject({ ok: false, held: `operator:${hold.id}` });
     expect(await opsOf(s.id)).toHaveLength(0);
     expect(sent).toHaveLength(0);
 
     expect(await resolve(hold.id, "take")).toMatchObject({ ok: true, written: true });
     expect(await resolve(hold.id, "done", "refund 40,55 in Shopify 26 Nov; customer orders M himself")).toMatchObject({ ok: true });
     expect((await q(`SELECT refunded FROM productsorder`)).map((r) => r.refunded)).toEqual([true]);
-    expect(await admit(s.id, [1])).toEqual({ ok: false, held: `resolved-by-hand:${hold.id}` });
+    expect(await admit(s.id, [1])).toMatchObject({ ok: false, held: `resolved-by-hand:${hold.id}` });
     expect(sent).toHaveLength(0);
   });
 
@@ -97,7 +97,7 @@ describe("resolve-hold --open", () => {
     const s = await seedSubmission(env.pg, { lines: [exchangeLine(1), line(2)] });
     const plan = planFor(s);
     const { insertAdmission } = await import("@/lib/settlement/ledger");
-    await insertAdmission(sys, { submissionId: s.id, rows: s.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: s.id, rows: s.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
     stock.available[V] = 45;
 
     expect(await open(s.id)).toMatchObject({ ok: true, written: true });

@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
-import { bindPaidSubmission, bindSharedPayment, planFor, seedSubmission } from "./support/settlementSeed";
+import { bindPaidSubmission, bindSharedPayment, planFor, seedSubmission, admissionIdentity } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import { sys, vid } from "./support/verified";
 
@@ -263,7 +263,7 @@ describe("registration-ops cancel — Codex verification round", () => {
     await q(`UPDATE parcel_registrations SET status = 'RECEIVED', received_items = '{"SKU-1":2}', received_observed_at = now() WHERE id = $1`, [reg]);
     const { insertAdmission } = await import("@/lib/settlement/ledger");
     const plan = planFor(a);
-    expect(await insertAdmission(sys as any, { submissionId: a.id, rows: [1], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment }))
+    expect(await insertAdmission(sys as any, { ...admissionIdentity(), submissionId: a.id, rows: [1], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment }))
       .toMatchObject({ admitted: false });
   });
 

@@ -4,7 +4,7 @@
 // `orders`, `productsorder` and `return_labels` predate the hand-written migrations, so their
 // columns are generated from db/schema.ts (names and types only — no FKs, no
 // defaults beyond the primary key). Everything settlement owns comes from the
-// migration files themselves: 0004 (ops_alerts), 0006–0012, 0014, 0016, 0016a, 0017–0030 (0015 is
+// migration files themselves: 0004 (ops_alerts), 0006–0012, 0014, 0016, 0016a, 0017–0031 (0015 is
 // applied only by the test that proves it).
 import { readFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
@@ -56,7 +56,11 @@ export const MIGRATIONS = [
   "drizzle/0028_gateway_key_fences.sql",
   "drizzle/0029_amphora_stock_holds.sql",
   "drizzle/0030_email_language_and_command_payload.sql",
+  "drizzle/0031_settlement_admissions.sql",
 ];
+
+/** drizzle/0031: the admission records — immutable (trigger), so emptied by TRUNCATE before their submissions. */
+export const ADMISSIONS_RESET = `TRUNCATE settlement_admissions;`;
 
 /** drizzle/0029: the holds, emptied after the effects that name them, before their submissions. */
 export const STOCK_HOLDS_RESET = `DELETE FROM stock_hold_decisions; DELETE FROM amphora_stock_holds;`;
@@ -140,6 +144,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
   const withCollection = migrations.includes("drizzle/0027_collection_requests.sql");
   const withCommandKeys = migrations.includes("drizzle/0028_gateway_key_fences.sql");
   const withStockHolds = migrations.includes("drizzle/0029_amphora_stock_holds.sql");
+  const withAdmissions = migrations.includes("drizzle/0031_settlement_admissions.sql");
   const pg = new PGlite();
   const ready = (async () => {
     await pg.exec(createTableFromSchema(schema.orders));
@@ -160,6 +165,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
       DELETE FROM line_action_decisions; DELETE FROM settlement_approvals;
       DELETE FROM reconciliation_effect_decisions; DELETE FROM legacy_replacement_orders;
       DELETE FROM legacy_replacement_census; DELETE FROM replacement_funding_decisions; DELETE FROM reconciliation_voids;
+      ${withAdmissions ? ADMISSIONS_RESET : ""}
       DELETE FROM hold_draft_releases; DELETE FROM settlement_holds; DELETE FROM replacement_lines; DELETE FROM settlement_operations;
       ${withMethodChanges ? METHOD_CHANGES_RESET_HEAD : ""}
       ${withCancelCommands ? CANCEL_COMMANDS_RESET : ""}

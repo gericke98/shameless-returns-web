@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { vid, vsub, sys } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
-import { insertFrozenReleaseHold, planFor, seedSubmission } from "./support/settlementSeed";
+import { insertFrozenReleaseHold, planFor, seedSubmission, admissionIdentity } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import { giftCardObject, orderObject, refundObject, returnObject } from "./support/shopifyEvidence";
 import { configureShopify } from "./support/serviceEnv";
@@ -60,7 +60,7 @@ async function admitted(seedOpts: Parameters<typeof seedSubmission>[1] = {}, pla
   const seeded = await seedSubmission(env.pg, seedOpts);
   const plan = planFor(seeded, planOver);
   const { insertAdmission } = await ledger();
-  const result = await insertAdmission(sys, {
+  const result = await insertAdmission(sys, { ...admissionIdentity(),
     submissionId: seeded.id,
     rows: seeded.lines.map((l: any) => l.productsorderId),
     seenSeq: 0,
@@ -82,7 +82,12 @@ beforeEach(async () => {
 describe("admission — one statement", () => {
   it("takes the submission for settlement and writes every operation", async () => {
     const { seeded, plan, result } = await admitted();
-    expect(result).toEqual({ admitted: true, inserted: plan.ops.length, observationChanged: false, collectionAskHeld: false, releases: [] });
+    expect(result).toMatchObject({ admitted: true, admissionSeq: 1, releases: [], runAdmissions: 1 });
+    expect((result as any).operationIds).toHaveLength(plan.ops.length);
+    // D2-A: the admission's own record, written by the same statement.
+    expect(await q("SELECT submission_id, admission_seq, members, cardinality(operation_ids)::int AS n FROM settlement_admissions")).toEqual([
+      { submission_id: seeded.id, admission_seq: 1, members: [1], n: plan.ops.length },
+    ]);
     const s = (await q("SELECT * FROM return_submissions WHERE id=$1", [seeded.id]))[0];
     expect(s.holder).toBe("settlement");
     expect(s.admission_seq).toBe(1);
@@ -99,28 +104,30 @@ describe("admission — one statement", () => {
   it("writes nothing on a stale admission_seq — a concurrent admission won", async () => {
     const { seeded, plan } = await admitted();
     const { insertAdmission } = await ledger();
-    const again = await insertAdmission(sys, {
+    const again = await insertAdmission(sys, { ...admissionIdentity(),
       submissionId: seeded.id,
       rows: seeded.lines.map((l: any) => l.productsorderId),
       seenSeq: 0,
       ops: plan.ops.map((o) => ({ ...o, id: randomUUID(), scope_key: `${o.scope_key}:x` })),
       reverseFulfillment: [],
     });
-    expect(again).toEqual({ admitted: false, inserted: 0, observationChanged: false, collectionAskHeld: false, releases: [] });
+    // The fence alone moved: typed contention, no second attempt.
+    expect(again).toEqual({ admitted: false, guard: { kind: "contention" }, runAdmissions: 0 });
     expect(await q("SELECT id FROM settlement_operations")).toHaveLength(1);
+    expect(await q("SELECT id FROM settlement_admissions")).toHaveLength(1);
   });
 
   it("never writes an effect twice: the scope key is unique", async () => {
     const { seeded, plan } = await admitted();
     const { insertAdmission } = await ledger();
-    const again = await insertAdmission(sys, {
+    const again = await insertAdmission(sys, { ...admissionIdentity(),
       submissionId: seeded.id,
       rows: seeded.lines.map((l: any) => l.productsorderId),
       seenSeq: 1,
       ops: plan.ops.map((o) => ({ ...o, id: randomUUID() })),
       reverseFulfillment: [],
     });
-    expect(again).toEqual({ admitted: true, inserted: 0, observationChanged: false, collectionAskHeld: false, releases: [] });
+    expect(again).toMatchObject({ admitted: true, operationIds: [], releases: [] });
   });
 
   it("is refused while cancellation holds the submission", async () => {
@@ -130,8 +137,8 @@ describe("admission — one statement", () => {
     const { insertAdmission } = await ledger();
     const plan = planFor(seeded);
     expect(
-      await insertAdmission(sys, { submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] })
-    ).toEqual({ admitted: false, inserted: 0, observationChanged: false, collectionAskHeld: false, releases: [] });
+      await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] })
+    ).toEqual({ admitted: false, guard: { kind: "holder", holder: "cancellation" }, runAdmissions: 0 });
   });
 
   it("cancellation never claims a submission that has operations, whatever its holder says", async () => {
@@ -198,7 +205,7 @@ describe("ownership changes never touch the financial attempt (finding 1)", () =
     const seeded = await seedSubmission(env.pg, { residualCents: 1 });
     const plan = planFor(seeded);
     const { insertAdmission, getOperation, takeOver } = await ledger();
-    await insertAdmission(sys, { submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
     const op = plan.ops.find((o) => o.scope_key.startsWith("residual:"))! as any;
     expect(op.kind).toBe("root_refund");
     expect(await (await runner()).run(sys, op.id)).toBe("in-flight");
@@ -243,7 +250,7 @@ describe("ownership changes never touch the financial attempt (finding 1)", () =
     const seeded = await seedSubmission(env.pg, { residualCents: 1 });
     const plan = planFor(seeded);
     const { insertAdmission, claim } = await ledger();
-    await insertAdmission(sys, { submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
     const op = plan.ops.find((o) => o.scope_key.startsWith("residual:"))! as any;
     answers.SettlementRefundCreate = () => ({ data: { refundCreate: { refund: null, userErrors: [{ message: "no" }] } } });
     expect(await (await runner()).run(sys, op.id)).toBe("rejected");
@@ -289,7 +296,7 @@ describe("finalization", () => {
     const seeded = await seedSubmission(env.pg, { lines: [line(1), line(2)], residualCents: 1 });
     const plan = planFor(seeded);
     const { insertAdmission } = await ledger();
-    await insertAdmission(sys, { submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
     const residual = plan.ops.find((o) => o.scope_key.startsWith("residual:"))! as any;
     expect(residual.members).toEqual([1, 2]);
     for (const op of plan.ops.filter((o) => o.kind === "process_refund") as any[]) {
@@ -316,15 +323,15 @@ describe("finalization", () => {
     const seeded = await seedSubmission(env.pg, { lines: [line(1), line(2)], residualCents: 1 });
     const { insertAdmission } = await ledger();
     const first = planFor(seeded, { admit: [1] });
-    await insertAdmission(sys, { submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: first.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: first.ops, reverseFulfillment: [] });
     const second = planFor(seeded, {
       existing: first.ops.map((o) => ({ id: o.id, kind: o.kind, scopeKey: o.scope_key, members: o.members })),
     });
-    await insertAdmission(sys, { submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 1, ops: second.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 1, ops: second.ops, reverseFulfillment: [] });
     const third = planFor(seeded, {
       existing: [...first.ops, ...second.ops].map((o) => ({ id: o.id, kind: o.kind, scopeKey: o.scope_key, members: o.members })),
     });
-    await insertAdmission(sys, { submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 2, ops: third.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 2, ops: third.ops, reverseFulfillment: [] });
     expect(await q("SELECT amount_cents FROM settlement_operations WHERE scope_key LIKE 'residual:%'")).toEqual([
       { amount_cents: 1 },
     ]);

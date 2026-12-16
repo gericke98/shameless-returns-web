@@ -429,11 +429,50 @@ function observationStillHolds(rows: readonly number[], authority: ObservationAu
 }
 
 /**
+ * Why a guarded admission commit wrote nothing — each predicate of its CAS,
+ * read in the SAME statement (after the locks, one snapshot), so the caller
+ * gets the refusal as data, never by re-reading or retrying (plan R2-3,
+ * P1-3). `contention`: every ownership predicate held, only the submission's
+ * `admission_seq` moved since the caller prepared — someone else admitted or
+ * held it in between; the next scheduled run reads again.
+ */
+export type AdmissionGuard =
+  | { kind: "not-accepted"; state: string }
+  | { kind: "holder"; holder: string }
+  | { kind: "settlement-hold"; holdId: string; cause: HoldCause; resolution: "manual" | null }
+  | { kind: "disposed"; productsorderId: number; disposition: string }
+  | { kind: "observation-changed" }
+  | { kind: "collection-ask" }
+  | { kind: "receipt"; productsorderId: number; registrationId: string | null; sku: string | null; outcome: string }
+  | { kind: "reservation-missing"; productsorderId: number }
+  | { kind: "cap-reached"; runAdmissions: number }
+  | { kind: "contention" };
+
+export type InsertAdmissionResult =
+  | {
+      admitted: true;
+      admissionId: string;
+      admissionSeq: number;
+      /** The operations THIS commit inserted (settlement_admissions.operation_ids). */
+      operationIds: string[];
+      /** Exchange reservation plan R3-2: the Amphora stock-hold releases this admission inserted (start after commit). */
+      releases: string[];
+      /** Admissions committed under this run, this one included (the cap's authority). */
+      runAdmissions: number;
+    }
+  | { admitted: false; guard: AdmissionGuard; runAdmissions: number };
+
+/**
  * Take the submission for settlement and write every operation in ONE
- * statement. Zero rows from `s` means a concurrent admission (or hold) bumped
- * the sequence, a cancellation or an operator holds the submission, a hold
- * blocks it (FX §#7), or — F4-4a R3-1 — the receipt does not cover every row
- * of the expanded unit: nothing is written.
+ * statement — and, in that statement, the admission's own record
+ * (settlement_admissions, drizzle/0031): its id (chosen by the caller before
+ * the commit), its run, the rows it admitted and the operations it inserted.
+ * Zero rows from `s` means a concurrent admission (or hold) bumped the
+ * sequence, a cancellation or an operator holds the submission, a hold
+ * blocks it (FX §#7), the run's cap is reached (D2-A: counted HERE, from the
+ * admission records, before anything is dispatched), or — F4-4a R3-1 — the
+ * receipt does not cover every row of the expanded unit: nothing is written,
+ * and `guard` says which predicate refused.
  *
  * F4-4a: the statement runs after the R3-5 locks (submission, its shipments,
  * the live parcels of `rows` ORDER BY id — lib/parcels/locks.ts), so its
@@ -444,6 +483,12 @@ function observationStillHolds(rows: readonly number[], authority: ObservationAu
  * by the table's trigger. Two admissions of one parcel cannot both spend a unit.
  */
 export async function insertAdmission(cap: WriteCapability, input: {
+  /** D2-A: the admission's identity, chosen before the commit. */
+  admissionId: string;
+  /** D2-A: the run this admission belongs to (what the cap counts). */
+  runId: string;
+  /** The run's cap: refuse when `runId` already committed this many. Absent: no cap (manual paths). */
+  runCap?: number;
   submissionId: string;
   seenSeq: number;
   /** The EXPANDED admission unit (admission.ts expandAdmission): every row whose goods it admits. */
@@ -454,29 +499,44 @@ export async function insertAdmission(cap: WriteCapability, input: {
   reverseFulfillment: Array<{ productsorder_id: number; rfo: string }>;
   /** F1: an automatic admission's observation authority; absent for manual paths. */
   authority?: ObservationAuthority;
-}): Promise<{
-  admitted: boolean;
-  inserted: number;
-  observationChanged: boolean;
-  collectionAskHeld: boolean;
-  /** Exchange reservation plan R3-2: the Amphora stock-hold releases this admission inserted (start after commit). */
-  releases: string[];
-}> {
-  const ids = sql`${`{${input.rows.map((p) => Number(p)).join(",")}}`}::int[]`;
+}): Promise<InsertAdmissionResult> {
+  const intArray = (xs: readonly number[]) => sql`${`{${xs.map((p) => Number(p)).join(",")}}`}::int[]`;
+  const ids = intArray(input.rows);
+  const all = [...input.rows, ...(input.reservedOnly ?? [])];
+  const allIds = intArray(all);
+  const reservedOnly = intArray(input.reservedOnly ?? []);
+  const runCap = input.runCap ?? null;
   const results = await writeDb(cap).transact([
-    ...admissionLocks(input.submissionId, [...input.rows, ...(input.reservedOnly ?? [])]),
+    ...admissionLocks(input.submissionId, all),
     sql`
-    WITH observed AS (
-      SELECT ${observationStillHolds([...input.rows, ...(input.reservedOnly ?? [])], input.authority)} AS ok
-    ),
-    -- cm-plan N1 R2-3: a parcel of this submission has its collection ask in
-    -- flight (dispatched, or unknown until resolve-effect). Read here, under
-    -- the submission → shipments → parcels prefix the ask's claim also takes,
-    -- so no claim can land between this check and the write.
-    asking AS (
-      SELECT EXISTS (SELECT 1 FROM return_shipments ash
-                      WHERE ash.submission_id = ${input.submissionId} AND ash.registration_id IS NOT NULL
-                        AND ${collectionAskInFlight(sql`ash.registration_id`)}) AS held
+    WITH guard AS (
+      SELECT
+        rs.admission_seq = ${input.seenSeq} AS seq_ok,
+        ${settlementEligible(sql`rs`)} AS eligible,
+        rs.state,
+        rs.holder,
+        ${observationStillHolds(all, input.authority)} AS observed,
+        -- cm-plan N1 R2-3: a parcel of this submission has its collection ask in
+        -- flight (dispatched, or unknown until resolve-effect). Read here, under
+        -- the submission → shipments → parcels prefix the ask's claim also takes,
+        -- so no claim can land between this check and the write.
+        EXISTS (SELECT 1 FROM return_shipments ash
+                 WHERE ash.submission_id = rs.id AND ash.registration_id IS NOT NULL
+                   AND ${collectionAskInFlight(sql`ash.registration_id`)}) AS asking,
+        (SELECT json_build_object('id', bh.id, 'cause', bh.cause, 'resolution', bh.resolution)
+           FROM settlement_holds bh WHERE ${blockingHoldOf(sql`bh`, sql`rs.id`)}
+          ORDER BY (bh.resolved_at IS NULL) DESC, bh.created_at DESC LIMIT 1) AS hold,
+        (SELECT json_build_object('po', c.productsorder_id, 'registration', c.registration_id, 'sku', c.sku, 'outcome', c.outcome)
+           FROM (${coverageSql(input.rows)}) c WHERE c.outcome <> 'covered'
+          ORDER BY c.productsorder_id LIMIT 1) AS uncovered,
+        -- Codex F2: a disposed row is terminal — never admitted (disposeRow takes the same locks)
+        (SELECT json_build_object('po', d.productsorder_id, 'disposition', d.disposition)
+           FROM line_dispositions d WHERE d.productsorder_id = ANY (${allIds})
+          ORDER BY d.productsorder_id LIMIT 1) AS disposed,
+        (SELECT min(m.po) FROM unnest(${reservedOnly}) AS m(po)
+          WHERE NOT EXISTS (SELECT 1 FROM receipt_reservations x WHERE x.productsorder_id = m.po)) AS reservation_missing,
+        (SELECT count(*) FROM settlement_admissions sa WHERE sa.run_id = ${input.runId}::uuid)::int AS run_admissions
+        FROM return_submissions rs WHERE rs.id = ${input.submissionId}
     ),
     s AS (
       UPDATE return_submissions
@@ -487,16 +547,11 @@ export async function insertAdmission(cap: WriteCapability, input: {
          AND admission_seq = ${input.seenSeq}
          AND ${settlementEligible(sql`return_submissions`)}
          AND (holder IS NULL OR holder = 'settlement')
-         AND (SELECT ok FROM observed)
-         AND NOT (SELECT held FROM asking)
-         AND NOT ${blockingHold(sql`return_submissions.id`)}
-         AND NOT EXISTS (SELECT 1 FROM (${coverageSql(input.rows)}) c WHERE c.outcome <> 'covered')
-         -- Codex F2: a disposed row is terminal — never admitted (disposeRow takes the same locks)
-         AND NOT EXISTS (SELECT 1 FROM line_dispositions d
-                          WHERE d.productsorder_id = ANY (${sql`${`{${[...input.rows, ...(input.reservedOnly ?? [])].map(Number).join(",")}}`}::int[]`}))
-         AND NOT EXISTS (SELECT 1 FROM unnest(${sql`${`{${(input.reservedOnly ?? []).map(Number).join(",")}}`}::int[]`}) AS m(po)
-                          WHERE NOT EXISTS (SELECT 1 FROM receipt_reservations x WHERE x.productsorder_id = m.po))
-      RETURNING id
+         AND (SELECT observed AND NOT asking AND hold IS NULL AND uncovered IS NULL AND disposed IS NULL
+                     AND reservation_missing IS NULL
+                     AND (${runCap}::int IS NULL OR run_admissions < ${runCap}::int)
+                FROM guard)
+      RETURNING id, admission_seq
     ),
     resv AS (
       INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source)
@@ -524,7 +579,16 @@ export async function insertAdmission(cap: WriteCapability, input: {
           id uuid, kind text, scope_key text, members integer[], after uuid,
           request jsonb, amount_cents integer, currency text)
       ON CONFLICT (scope_key) DO NOTHING
-      RETURNING 1
+      RETURNING id
+    ),
+    -- D2-A: the admission's own record, in its own statement: it commits with
+    -- the CAS, the reservations and the operations, or not at all.
+    adm AS (
+      INSERT INTO settlement_admissions (id, run_id, submission_id, admission_seq, members, operation_ids)
+      SELECT ${input.admissionId}::uuid, ${input.runId}::uuid, s.id, s.admission_seq, ${allIds},
+             COALESCE((SELECT array_agg(ins.id ORDER BY ins.id) FROM ins), '{}'::uuid[])
+        FROM s
+      RETURNING id, admission_seq, operation_ids
     ),
     -- Exchange reservation plan R3-2: settlement ends the submission's Amphora
     -- stock holds, in the admission's own statement and locks (submission →
@@ -547,24 +611,106 @@ export async function insertAdmission(cap: WriteCapability, input: {
                      WHERE xo.submission_id = ${input.submissionId} AND xo.kind = 'exchange_order'),
                    ${input.ops.find((o) => o.kind === "exchange_order")?.id ?? null}::uuid)`
     )}
-    SELECT (SELECT count(*) FROM s)::int AS admitted,
-           (SELECT count(*) FROM ins)::int AS inserted,
-           (SELECT count(*) FROM rfo)::int AS frozen,
+    SELECT (SELECT count(*) FROM adm)::int AS admitted,
+           (SELECT admission_seq FROM adm) AS admission_seq,
+           (SELECT COALESCE(array_to_json(operation_ids), '[]'::json) FROM adm) AS operation_ids,
            (SELECT count(*) FROM resv)::int AS reserved,
-           (SELECT ok FROM observed) AS observed,
-           (SELECT held FROM asking) AS asking,
+           (SELECT count(*) FROM rfo)::int AS frozen,
+           (SELECT row_to_json(guard) FROM guard) AS guard,
            (SELECT COALESCE(json_agg(id), '[]'::json) FROM rel_e) AS releases
   `,
   ]);
   const row = (results[results.length - 1] ?? [])[0] ?? {};
+  const json = (v: any) => (typeof v === "string" ? JSON.parse(v) : v);
+  const guard = json(row.guard) as any;
+  if (!guard) throw new Error(`insertAdmission: submission ${input.submissionId} does not exist`);
+  const runAdmissions = Number(guard.run_admissions ?? 0);
+  if (Number(row.admitted) === 1) {
+    return {
+      admitted: true,
+      admissionId: input.admissionId,
+      admissionSeq: Number(row.admission_seq),
+      operationIds: (json(row.operation_ids) ?? []).map(String),
+      releases: (json(row.releases) ?? []).map(String),
+      runAdmissions: runAdmissions + 1,
+    };
+  }
+  return { admitted: false, guard: guardOf(guard, runCap), runAdmissions };
+}
+
+/**
+ * The refused predicate, in the order the CAS is read: the observation and
+ * the collection ask first (they are the facts the automatic gate decided
+ * from), then ownership (state, holder, hold, dispositions), the goods, the
+ * run's cap, and last the fence alone.
+ */
+function guardOf(g: any, runCap: number | null): AdmissionGuard {
+  if (g.observed === false) return { kind: "observation-changed" };
+  if (g.asking === true) return { kind: "collection-ask" };
+  if (g.eligible !== true) return { kind: "not-accepted", state: String(g.state) };
+  if (g.holder !== null && g.holder !== undefined && g.holder !== "settlement") return { kind: "holder", holder: String(g.holder) };
+  if (g.hold) {
+    const hold = typeof g.hold === "string" ? JSON.parse(g.hold) : g.hold;
+    return { kind: "settlement-hold", holdId: String(hold.id), cause: hold.cause, resolution: hold.resolution ?? null };
+  }
+  if (g.disposed) {
+    const d = typeof g.disposed === "string" ? JSON.parse(g.disposed) : g.disposed;
+    return { kind: "disposed", productsorderId: Number(d.po), disposition: String(d.disposition) };
+  }
+  if (g.uncovered) {
+    const c = typeof g.uncovered === "string" ? JSON.parse(g.uncovered) : g.uncovered;
+    return {
+      kind: "receipt",
+      productsorderId: Number(c.po),
+      registrationId: c.registration ? String(c.registration) : null,
+      sku: c.sku ?? null,
+      outcome: String(c.outcome),
+    };
+  }
+  if (g.reservation_missing !== null && g.reservation_missing !== undefined) {
+    return { kind: "reservation-missing", productsorderId: Number(g.reservation_missing) };
+  }
+  if (runCap !== null && Number(g.run_admissions) >= runCap) return { kind: "cap-reached", runAdmissions: Number(g.run_admissions) };
+  return { kind: "contention" };
+}
+
+/**
+ * D2-A: an admission whose commit answer was lost, read back by its own id —
+ * the only authority on whether THIS commit happened (never "some operation
+ * exists for the submission": an earlier or a competing admission would
+ * look the same). Null: no such admission committed.
+ */
+export async function admissionRecord(admissionId: string): Promise<{
+  admissionId: string;
+  runId: string;
+  submissionId: string;
+  admissionSeq: number;
+  members: number[];
+  operationIds: string[];
+} | null> {
+  const [row] = rowsOf(
+    await readQuery(sql`SELECT id, run_id, submission_id, admission_seq, members, operation_ids
+                          FROM settlement_admissions WHERE id = ${admissionId}::uuid`)
+  );
+  if (!row) return null;
   return {
-    admitted: Number(row.admitted) === 1,
-    inserted: Number(row.inserted ?? 0),
-    observationChanged: row.observed === false,
-    collectionAskHeld: row.asking === true,
-    releases: (typeof row.releases === "string" ? JSON.parse(row.releases) : row.releases ?? []).map(String),
+    admissionId: String(row.id),
+    runId: String(row.run_id),
+    submissionId: String(row.submission_id),
+    admissionSeq: Number(row.admission_seq),
+    members: (row.members ?? []).map(Number),
+    operationIds: (row.operation_ids ?? []).map(String),
   };
 }
+
+/** D2-A: how many admissions a run has committed — the cap's authority. */
+export async function runAdmissionCount(runId: string): Promise<number> {
+  const [row] = rowsOf(
+    await readQuery(sql`SELECT count(*)::int AS n FROM settlement_admissions WHERE run_id = ${runId}::uuid`)
+  );
+  return Number(row?.n ?? 0);
+}
+
 
 // ── FX §#7: holds, on the admission fence ─────────────────────────────────
 

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { sql } from "drizzle-orm";
 import { sys } from "./support/verified";
 import { pg16Available, startPg16 } from "./support/pg16";
-import { planFor, seedSubmission } from "./support/settlementSeed";
+import { planFor, seedSubmission, admissionIdentity } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 
 // Whole-branch review P2-5: settlement's admission releasing a hold, racing
@@ -80,11 +80,11 @@ describe.skipIf(!pg16Available)("stock-hold races on PostgreSQL 16 (P2-5)", () =
       const [admitted, sent] = await Promise.all([
         // Staggered by round, so both orders occur: the admission now, or after the reserve has a head start.
         new Promise((r) => setTimeout(r, (i % 3) * 8)).then(() =>
-          insertAdmission(sys, { submissionId: seeded.id, rows: [1, 2], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment })
+          insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: [1, 2], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment })
         ),
         runEffect(specOf(scope, { shipmentId: String(reserve.shipment_id), kind: "amphora_reserve", commandKey: String(reserve.command_key) })),
       ]);
-      expect(admitted.admitted).toBe(true);
+      if (!admitted.admitted) throw new Error(`not admitted: ${JSON.stringify(admitted.guard)}`);
       const [hold] = await q(`SELECT state, release_reason FROM amphora_stock_holds`);
       const [reserveNow] = await q(`SELECT state FROM shipment_effects WHERE kind = 'amphora_reserve'`);
       const releases = await q(`SELECT id FROM shipment_effects WHERE kind = 'amphora_reserve_release'`);

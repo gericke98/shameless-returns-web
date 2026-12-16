@@ -20,6 +20,16 @@ import "server-only";
 //              NEW / unseen ≥ 30 min     → unknown, alerted (ops decide);
 //            and any hold still missing Amphora's id gets it, so its release
 //            can run.
+//            Identity (F4 cutover B4, D6-A; lib/server/amphoraIdentity.ts):
+//            the read by our name is a correlation — none | one(id) |
+//            ambiguous(ids) | incomplete, never the first match — against
+//            the hold's binding. Amphora's id is bound once (never COALESCEd
+//            over another); one(B) against a bound A, several orders under
+//            our name, or an id another hold owns is a CONFLICT: recorded on
+//            the hold (`provider_identity_conflicts`) and alerted, and it
+//            moves no status and starts no release. A contested hold's
+//            release waits for a human (lib/lifecycle/providers/
+//            amphoraReserveRelease.ts releasePrerequisite).
 //   releases a release Amphora accepted but that does not read CANCELLED yet
 //            is read again (the engine's re-entry: confirmed on CANCELLED,
 //            else still dispatched); releases this pass made runnable are
@@ -40,6 +50,7 @@ import { holdReleaseStatement } from "./release";
 import { HOLD_EXPIRY_MARGIN_DAYS } from "./start";
 import { classifyReserveStatus } from "./status";
 import { stockHoldCommands } from "./commands";
+import { againstBinding, conflictInsert, correlateRecords, describeConflict, holdUncontested, type IdentityConflict } from "@/lib/server/amphoraIdentity";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -55,6 +66,8 @@ export type StockHoldReport = {
   /** Releases read again: confirmed now, or still awaiting CANCELLED. */
   releasesConfirmed: string[];
   releasesAwaiting: string[];
+  /** Holds whose Amphora evidence contradicts their binding (D6-A): recorded, nothing moved. */
+  conflicts: Array<{ hold: string; kind: IdentityConflict["kind"] }>;
   /** Amphora is not configured here: nothing was read. */
   notConfigured: boolean;
   failed: Array<{ hold: string; error: string }>;
@@ -78,12 +91,18 @@ const ownerOf = (r: any): Owner => ({
   shipmentId: String(r.shipment_id),
 });
 
-/** The hold's owning prefix, then the statements; the last statement's rows. */
-async function underLocks(deps: ObserverDeps, o: Owner, statements: SQL[]): Promise<any[]> {
+/** The hold's owning prefix, then the statements; each statement's rows. */
+async function underLocksEach(deps: ObserverDeps, o: Owner, statements: SQL[]): Promise<any[][]> {
   const job = deps.mint(o.orderId);
   const locks = lifecycleLockPrefix({ submissionId: o.submissionId, orderId: o.orderId }, o.shipmentId);
   const results = await writeDb(job).transact([...locks, ...statements]);
-  return rowsOf(results[results.length - 1]);
+  return results.slice(locks.length).map(rowsOf);
+}
+
+/** The hold's owning prefix, then the statements; the last statement's rows. */
+async function underLocks(deps: ObserverDeps, o: Owner, statements: SQL[]): Promise<any[]> {
+  const each = await underLocksEach(deps, o, statements);
+  return each[each.length - 1] ?? [];
 }
 
 async function startAll(deps: ObserverDeps, o: Owner, effectIds: string[], report: StockHoldReport) {
@@ -124,6 +143,7 @@ export async function observeStockHolds(deps: ObserverDeps, options: { deadline:
     releasesStarted: [],
     releasesConfirmed: [],
     releasesAwaiting: [],
+    conflicts: [],
     notConfigured: false,
     failed: [],
   };
@@ -206,19 +226,35 @@ export async function observeStockHolds(deps: ObserverDeps, options: { deadline:
       for (const r of batch) report.failed.push({ hold: String(r.id), error: error instanceof Error ? error.message : String(error) });
       continue;
     }
+    // Ids another hold already owns (exclusive ownership, drizzle/0032).
+    const ids = Array.from(new Set(orders.map((x) => String(x.id))));
+    const owners = new Map<string, string>(
+      ids.length
+        ? rowsOf(
+            await readQuery(sql`SELECT amphora_order_id, id FROM amphora_stock_holds
+                                 WHERE amphora_order_id IN (${sql.join(ids.map((i) => sql`${i}`), sql`, `)})`)
+          ).map((x) => [String(x.amphora_order_id), String(x.id)])
+        : []
+    );
     for (const r of batch) {
       const o = ownerOf(r);
-      const named = orders.filter((x) => x.name === r.amphora_name);
-      if (named.length > 1) {
-        report.failed.push({ hold: o.holdId, error: `Amphora holds ${named.length} orders named ${r.amphora_name}` });
-        continue;
-      }
-      const found = named[0] ?? null;
-      const status = found?.internal_status ? String(found.internal_status).toUpperCase() : null;
-      const amphoraId = found ? String(found.id) : null;
+      const name = String(r.amphora_name);
+      // The batch read was complete: each hold's correlation is none, one or ambiguous.
+      const seen = againstBinding(
+        r.amphora_order_id ? String(r.amphora_order_id) : null,
+        correlateRecords(orders, (x) => x.name === name, (x) => String(x.id)),
+        (id) => owners.has(id) && owners.get(id) !== o.holdId
+      );
       try {
+        if (seen.kind === "conflict") {
+          await recordConflict(deps, o, name, seen.conflict, report);
+          continue;
+        }
+        if (seen.kind === "incomplete") continue; // unreachable: the read above was complete
+        const amphoraId = seen.kind === "agrees" ? seen.providerId : null;
+        const status = seen.kind === "agrees" && seen.record.internal_status ? String(seen.record.internal_status).toUpperCase() : null;
         await observeOne(deps, o, r, amphoraId, status, Number(r.since_ms ?? 0), report);
-        // Amphora's id is known now: a release that waited for it may run.
+        // Amphora's id is known (and agrees) now: a release that waited for it may run.
         if (amphoraId) await startAll(deps, o, await waitingReleases(o), report);
       } catch (error) {
         report.failed.push({ hold: o.holdId, error: error instanceof Error ? error.message : String(error) });
@@ -249,6 +285,42 @@ export async function observeStockHolds(deps: ObserverDeps, options: { deadline:
   return report;
 }
 
+/**
+ * Contradictory evidence about one hold's Amphora order (D6-A): recorded on
+ * the hold, under its locks, while it is not released — and alerted. Nothing
+ * else moves.
+ */
+async function recordConflict(deps: ObserverDeps, o: Owner, name: string, conflict: IdentityConflict, report: StockHoldReport) {
+  const written = await underLocks(deps, o, [
+    conflictInsert({
+      subject: { stockHoldId: o.holdId },
+      resource: "orders",
+      correlationKey: name,
+      conflict,
+      source: "stock-hold-observe",
+      when: sql`EXISTS (SELECT 1 FROM amphora_stock_holds w WHERE w.id = ${o.holdId}::uuid AND w.state <> 'released')`,
+    }),
+  ]);
+  if (!written.length) return;
+  report.conflicts.push({ hold: o.holdId, kind: conflict.kind });
+  await enqueueOpsAlert({
+    dedupeKey: `stock-hold-identity-conflict:${o.holdId}:${conflict.kind}:${[...conflict.observedIds].sort().join(",")}`,
+    subject: `[returns] EXCHANGE HOLD IDENTITY CONFLICT AT AMPHORA — order ${o.orderId}`,
+    body: [
+      `Amphora's orders under our name contradict what we hold for an exchange's reservation:`,
+      `  ${describeConflict(conflict, name)}.`,
+      `Nothing was changed: no status moved, no release was started, and the hold's release waits for you.`,
+      ``,
+      `Order:       ${o.orderId}`,
+      `Submission:  ${o.submissionId}`,
+      `Stock hold:  ${o.holdId} (our name ${name}, bound to ${conflict.boundId ?? "nothing"})`,
+      ``,
+      `Check Amphora: which order (if any) is this hold's? Cancel the others there by hand, then decide it:`,
+      ...stockHoldCommands(o.holdId),
+    ].join("\n"),
+  });
+}
+
 /** One hold's read-back: what Amphora says, written under the hold's locks. */
 async function observeOne(
   deps: ObserverDeps,
@@ -259,39 +331,49 @@ async function observeOne(
   sinceMs: number,
   report: StockHoldReport
 ) {
-  const seen = sql`amphora_order_id = COALESCE(amphora_order_id, ${amphoraId}::text),
-                   amphora_status = COALESCE(${status}::text, amphora_status), observed_at = now()`;
+  // D6-A: Amphora's id is BOUND, never merged — written only while the hold is
+  // unbound or bound to this very id, no other hold owns it, and no conflict
+  // is recorded against the hold; every write below carries `agrees`.
+  const seen = amphoraId
+    ? sql`amphora_order_id = ${amphoraId}::text, amphora_status = COALESCE(${status}::text, amphora_status), observed_at = now()`
+    : sql`amphora_status = COALESCE(${status}::text, amphora_status), observed_at = now()`;
+  const agrees = sql`${holdUncontested(sql`amphora_stock_holds`)}
+    ${amphoraId
+      ? sql`AND (amphora_order_id IS NULL OR amphora_order_id = ${amphoraId}::text)
+            AND NOT EXISTS (SELECT 1 FROM amphora_stock_holds x WHERE x.amphora_order_id = ${amphoraId}::text AND x.id <> ${o.holdId}::uuid)`
+      : sql``}`;
   // P2-1: an `unknown` hold is classified exactly like a `requested` one (a
   // later read may show it reserved or EXCEPTION); any other only needed
   // Amphora's id (its release waits for it).
   const open = String(r.state) === "requested" || String(r.state) === "unknown";
   if (!open) {
     if (amphoraId) {
-      await underLocks(deps, o, [sql`UPDATE amphora_stock_holds SET ${seen} WHERE id = ${o.holdId} AND amphora_order_id IS NULL RETURNING id`]);
+      await underLocks(deps, o, [sql`UPDATE amphora_stock_holds SET ${seen} WHERE id = ${o.holdId} AND amphora_order_id IS NULL AND ${agrees} RETURNING id`]);
     }
     return;
   }
   const verdict = classifyReserveStatus(status, sinceMs);
   // Still early, or still not allocated for a hold already unknown: what was read is stored, nothing moves.
   if (verdict === "waiting" || (verdict === "unknown" && String(r.state) === "unknown")) {
-    if (amphoraId) await underLocks(deps, o, [sql`UPDATE amphora_stock_holds SET ${seen} WHERE id = ${o.holdId} AND state IN ('requested', 'unknown') RETURNING id`]);
+    if (amphoraId) await underLocks(deps, o, [sql`UPDATE amphora_stock_holds SET ${seen} WHERE id = ${o.holdId} AND state IN ('requested', 'unknown') AND ${agrees} RETURNING id`]);
     return;
   }
   if (verdict === "reserved") {
     const changed = await underLocks(deps, o, [
       sql`UPDATE amphora_stock_holds SET state = 'reserved', reserved_at = now(), ${seen}
-           WHERE id = ${o.holdId} AND state IN ('requested', 'unknown') RETURNING id`,
+           WHERE id = ${o.holdId} AND state IN ('requested', 'unknown') AND ${agrees} RETURNING id`,
     ]);
     if (changed.length) report.reserved.push(o.holdId);
     return;
   }
   if (verdict === "short") {
     // L1: an EXCEPTION reservation holds a backorder claim — released at once.
-    const effects = await underLocks(deps, o, [
+    const [changed, effects] = await underLocksEach(deps, o, [
       sql`UPDATE amphora_stock_holds SET state = 'short', short_at = now(), ${seen}
-           WHERE id = ${o.holdId} AND state IN ('requested', 'unknown') RETURNING id`,
+           WHERE id = ${o.holdId} AND state IN ('requested', 'unknown') AND ${agrees} RETURNING id`,
       holdReleaseStatement(sql`h.id = ${o.holdId} AND h.state = 'short'`, sql`'short'`),
     ]);
+    if (!changed.length) return; // contested or moved meanwhile: nothing released, nothing to tell
     report.short.push(o.holdId);
     await enqueueOpsAlert({
       dedupeKey: `stock-hold-short:${o.holdId}`,
@@ -314,7 +396,7 @@ async function observeOne(
   // unknown: never inferred — ops decide.
   const changed = await underLocks(deps, o, [
     sql`UPDATE amphora_stock_holds SET state = 'unknown', unknown_at = now(), ${seen}
-         WHERE id = ${o.holdId} AND state = 'requested' RETURNING id`,
+         WHERE id = ${o.holdId} AND state = 'requested' AND ${agrees} RETURNING id`,
   ]);
   if (!changed.length) return;
   report.unknown.push(o.holdId);

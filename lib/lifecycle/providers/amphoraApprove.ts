@@ -21,6 +21,7 @@ import { approveConfirmedStatement } from "@/lib/methodChange/outcomes";
 import { DOMESTIC_APPROVAL_KEY } from "@/lib/lifecycle/lanes";
 import { sameTrackingNumber } from "@/lib/trackingNumber";
 import { amphoraEvidence, classifyAmphoraError } from "./amphoraCreate";
+import { correlate, describeIncomplete } from "@/lib/server/amphoraIdentity";
 import { attemptNotifyKey } from "./notify";
 import { providerConfig } from "./config";
 import { describeBody, httpAnswerOf, PROVIDER_TIMEOUT_MS, rowsOf, type ProviderEffect } from "./common";
@@ -329,11 +330,23 @@ export function amphoraApproveEffect(
       }
     },
 
+    // B4 (D6-A): the read by the FROZEN id is typed — exactly that record
+    // (the reader refuses two records sharing an id), nothing, or incomplete —
+    // and the approval state is still checked on it (pinned to OUR number, or
+    // ranked APROVED or later for a change's collection).
     async reconcile(row): Promise<ReconcileOutcome> {
-      const read = await approvedWithOurs(row.request as AmphoraApproveRequest);
-      return read.ours
-        ? { kind: "confirmed", externalId: read.ret!.id, evidence: { ...amphoraEvidence(read.ret!), readBack: true } }
-        : { kind: "absent" };
+      const request = row.request as AmphoraApproveRequest;
+      const c = await correlate(
+        () => getAmphoraReturnsByIds([request.returnId], { caller: "lifecycle-amphora-approve", budget: Budget.of(PROVIDER_TIMEOUT_MS) }),
+        (r) => r.id === request.returnId,
+        (r) => String(r.id)
+      );
+      if (c.kind === "incomplete") return { kind: "incomplete", reason: describeIncomplete(c.failure) };
+      if (c.kind === "ambiguous") throw new Error(`a by-id read listed ${c.providerIds.length} records for ${request.returnId}`); // the reader forbids it
+      if (c.kind === "one" && approvedAsRequested(c.record, request)) {
+        return { kind: "confirmed", externalId: c.record.id, evidence: { ...amphoraEvidence(c.record), readBack: true } };
+      }
+      return { kind: "absent" };
     },
   };
 }

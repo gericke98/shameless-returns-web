@@ -139,8 +139,10 @@ export function resultStops(kind: EffectKind, planned: boolean, result: EffectRe
       // writer of that data wakes it. The run stops here, nothing is refused.
       return true;
     case "dispatched":
-      // R2-5: sent and accepted, its confirmation awaits a later read (only an
-      // unplanned stock-hold release answers this): the run stops here.
+      // R2-5: sent and accepted, its confirmation awaits a later read (an
+      // unplanned stock-hold release); or (B4, D6-A) a re-entry whose provider
+      // read was incomplete — nothing decided. The run stops here; recovery
+      // re-enters it (never a re-send).
       return true;
     case "rejected":
       return stopsLifecycle({

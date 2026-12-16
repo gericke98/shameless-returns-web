@@ -16,40 +16,63 @@ import "server-only";
 //
 // Prerequisite (Q3): the hold's Amphora order id is known — written by the
 // reserve's confirmation or the observer's read-back; until then it waits.
+//
+// Identity (F4 cutover B4, D6-A): the release acts only on a PROVEN owner —
+// the hold is bound (only ever from one agreeing read, or an operator's attach
+// checked the same way) and no identity conflict is recorded against it
+// (`provider_identity_conflicts`). Its read-back by our name is a correlation
+// against that stored id: CANCELLED confirms only on one(stored id); several
+// orders under our name, or one with another id, is a conflict recorded on the
+// hold (the effect unknown, never confirmed); an incomplete read decides nothing.
 import { sql } from "drizzle-orm";
 import { FatalError } from "workflow";
 import { readQuery } from "@/db/drizzle";
-import { Budget } from "@/lib/budget";
 import type { DispatchOutcome, LifecycleScope } from "@/lib/lifecycle/effects";
-import { cancelAmphoraOrder, getAmphoraOrdersByNames } from "@/lib/server/amphora";
+import { cancelAmphoraOrder } from "@/lib/server/amphora";
+import { describeConflict, describeIncomplete, holdUncontested, type IdentityConflict } from "@/lib/server/amphoraIdentity";
 import { CANCELLED_STATUS } from "@/lib/stockHolds/status";
 import { classifyAmphoraError } from "./amphoraCreate";
-import { holdOfEffect, orderNamed, type AmphoraOrderEvidence } from "./amphoraReserve";
+import { holdBinding, holdConflictRecord, holdOfEffect, observeHoldOrder, type AmphoraOrderEvidence } from "./amphoraReserve";
 import { providerConfig } from "./config";
 import { classifyTransportError, httpAnswerOf, PROVIDER_TIMEOUT_MS, rowsOf, type ProviderEffect } from "./common";
 
 export type AmphoraReleaseRequest = { holdId: string; amphoraName: string; amphoraOrderId: string };
 
-/** The hold's Amphora order id is known (over the claim's `e`). */
+/**
+ * The hold's Amphora order id is known and is the PROVEN owner: no identity
+ * conflict recorded against the hold (D6-A). Over the claim's `e`.
+ */
 export const releasePrerequisite = (e: ReturnType<typeof sql>) => sql`EXISTS (
-  SELECT 1 FROM amphora_stock_holds pg WHERE pg.id = ${e}.stock_hold_id AND pg.amphora_order_id IS NOT NULL)`;
+  SELECT 1 FROM amphora_stock_holds pg WHERE pg.id = ${e}.stock_hold_id AND pg.amphora_order_id IS NOT NULL
+     AND ${holdUncontested(sql`pg`)})`;
+
+/** What a read of our order shows, for the stored id. */
+type ReadBack =
+  | { kind: "status"; status: string | null }
+  | { kind: "none" }
+  | { kind: "conflict"; conflict: IdentityConflict; reason: string }
+  | { kind: "incomplete"; reason: string };
 
 export function amphoraReserveReleaseEffect(
   scope: LifecycleScope,
   shipmentId: string,
   commandKey: string
 ): ProviderEffect<AmphoraReleaseRequest> {
-  /** Our order as Amphora holds it now, read by OUR name and matched on its id. */
-  async function readOrder(request: AmphoraReleaseRequest): Promise<{ status: string | null } | null> {
-    const read = await getAmphoraOrdersByNames([request.amphoraName], {
-      caller: "lifecycle-amphora-reserve-release",
-      budget: Budget.of(PROVIDER_TIMEOUT_MS),
-    });
-    const found = orderNamed(read, request.amphoraName).find(
-      (o) => String(o.id) === request.amphoraOrderId
-    );
-    return found ? { status: found.internal_status ? String(found.internal_status).toUpperCase() : null } : null;
+  /** Our order as Amphora holds it now: a complete read by OUR name, correlated against the stored id. */
+  async function readOrder(request: AmphoraReleaseRequest): Promise<ReadBack> {
+    const seen = await observeHoldOrder(request.holdId, request.amphoraName, request.amphoraOrderId, "lifecycle-amphora-reserve-release");
+    switch (seen.kind) {
+      case "agrees":
+        return { kind: "status", status: seen.record.internal_status ? String(seen.record.internal_status).toUpperCase() : null };
+      case "none":
+        return { kind: "none" };
+      case "conflict":
+        return { kind: "conflict", conflict: seen.conflict, reason: describeConflict(seen.conflict, request.amphoraName) };
+      case "incomplete":
+        return { kind: "incomplete", reason: describeIncomplete(seen.failure) };
+    }
   }
+  const statusOf = (r: ReadBack) => (r.kind === "status" ? r.status : null);
 
   const cancelled = (request: AmphoraReleaseRequest, status: string | null): DispatchOutcome => ({
     kind: "confirmed",
@@ -72,6 +95,7 @@ export function amphoraReserveReleaseEffect(
       const [hold] = rowsOf(await readQuery(holdOfEffect(scope, shipmentId, "amphora_reserve_release", commandKey)));
       if (!hold) throw new FatalError(`amphora_reserve_release ${commandKey} names no hold of submission ${scope.submissionId}`);
       if (!hold.amphora_order_id) throw new Error(`hold ${hold.id}: its Amphora order id is not known yet`);
+      // The claim re-checks it (prerequisite.holds); refusing here sends nothing either.
       return { holdId: String(hold.id), amphoraName: String(hold.amphora_name), amphoraOrderId: String(hold.amphora_order_id) };
     },
 
@@ -82,33 +106,47 @@ export function amphoraReserveReleaseEffect(
         const answer = httpAnswerOf(error);
         // 400: "already cancelled or not cancellable" — Amphora's read decides which.
         if (answer?.status === 400) {
+          let now: ReadBack;
           try {
-            const now = await readOrder(request);
-            if (now?.status === CANCELLED_STATUS) return cancelled(request, now.status);
-            return { kind: "rejected", reason: `Amphora refused the cancel (status ${now?.status ?? "not found"})`, evidence: { status: now?.status ?? null } };
+            now = await readOrder(request);
           } catch (readError) {
             return { kind: "ambiguous", reason: `Amphora refused the cancel and could not be read: ${classifyTransportError(readError).reason}` };
           }
+          // A contradicted or unreadable identity is never decided here: the engine's reconcile records it.
+          if (now.kind === "conflict" || now.kind === "incomplete") {
+            return { kind: "ambiguous", reason: `Amphora refused the cancel; its read-back: ${now.reason}` };
+          }
+          if (statusOf(now) === CANCELLED_STATUS) return cancelled(request, CANCELLED_STATUS);
+          return { kind: "rejected", reason: `Amphora refused the cancel (status ${statusOf(now) ?? "not found"})`, evidence: { status: statusOf(now) } };
         }
         return classifyAmphoraError(error);
       }
       // Live check L2: a 200 is NOT the release — the order stays reserved for
       // up to ~60 s after it. Confirmed only when a GET reads CANCELLED; until
       // then the effect stays dispatched and the observer reads it again.
+      let now: ReadBack;
       try {
-        const now = await readOrder(request);
-        if (now?.status === CANCELLED_STATUS) return cancelled(request, now.status);
-        return { kind: "awaiting-confirmation", reason: `Amphora accepted the cancel; the order reads ${now?.status ?? "not found"}, not CANCELLED yet`, evidence: { status: now?.status ?? null } };
+        now = await readOrder(request);
       } catch (readError) {
         return { kind: "awaiting-confirmation", reason: `Amphora accepted the cancel; the read-back failed: ${classifyTransportError(readError).reason}` };
       }
+      if (now.kind === "conflict") return { kind: "ambiguous", reason: `Amphora accepted the cancel; its read-back: ${now.reason}` };
+      if (now.kind === "incomplete") return { kind: "awaiting-confirmation", reason: `Amphora accepted the cancel; ${now.reason}` };
+      if (statusOf(now) === CANCELLED_STATUS) return cancelled(request, CANCELLED_STATUS);
+      return {
+        kind: "awaiting-confirmation",
+        reason: `Amphora accepted the cancel; the order reads ${statusOf(now) ?? "not found"}, not CANCELLED yet`,
+        evidence: { status: statusOf(now) },
+      };
     },
 
     async reconcile(row) {
       const request = row.request as AmphoraReleaseRequest;
       const now = await readOrder(request);
-      return now?.status === CANCELLED_STATUS
-        ? { kind: "confirmed", externalId: request.amphoraOrderId, evidence: { status: now.status } satisfies AmphoraOrderEvidence }
+      if (now.kind === "conflict") return { kind: "conflict", conflict: now.conflict, reason: now.reason };
+      if (now.kind === "incomplete") return { kind: "incomplete", reason: now.reason };
+      return statusOf(now) === CANCELLED_STATUS
+        ? { kind: "confirmed", externalId: request.amphoraOrderId, evidence: { status: CANCELLED_STATUS } satisfies AmphoraOrderEvidence }
         : { kind: "absent" };
     },
 
@@ -117,9 +155,15 @@ export function amphoraReserveReleaseEffect(
         throw new FatalError(`the release cancels Amphora order ${request.amphoraOrderId}, not ${externalId}`);
       }
       const now = await readOrder(request);
-      if (now?.status !== CANCELLED_STATUS) throw new FatalError(`Amphora order ${externalId} reads ${now?.status ?? "not found"}, not CANCELLED`);
-      return { externalId, evidence: { status: now.status } satisfies AmphoraOrderEvidence };
+      if (now.kind === "incomplete") throw new Error(now.reason);
+      if (now.kind === "conflict") throw new FatalError(now.reason);
+      if (statusOf(now) !== CANCELLED_STATUS) throw new FatalError(`Amphora order ${externalId} reads ${statusOf(now) ?? "not found"}, not CANCELLED`);
+      return { externalId, evidence: { status: CANCELLED_STATUS } satisfies AmphoraOrderEvidence };
     },
+
+    // D6-A: the release confirms only for the hold's stored, uncontested id.
+    binding: (externalId, request) => holdBinding(request.holdId, request.amphoraName, externalId, "amphora-reserve-release"),
+    identityConflict: holdConflictRecord("amphora-reserve-release"),
 
     onConfirmed(outcome, guard, request) {
       const status = (outcome.evidence as AmphoraOrderEvidence | null)?.status ?? null;

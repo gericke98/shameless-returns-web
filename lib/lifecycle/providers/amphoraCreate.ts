@@ -9,6 +9,14 @@ import "server-only";
 // `external_id` is the SUBMISSION id: Amphora's correlation key back to us, so
 // a dispatch with no recorded outcome is read back (all pages) — the one
 // provider where re-entry can reconcile (R3).
+//
+// Identity (F4 cutover B4, D6-A; lib/server/amphoraIdentity.ts): the read-back
+// is a correlation — none | one(id) | ambiguous(ids) | incomplete, never the
+// first match — checked against the PARCEL's binding (`amphora_return_id`,
+// UNIQUE since drizzle/0018). Bound once: the confirmation binds only while the
+// parcel is unbound or bound to that very id, and the id is no other parcel's;
+// otherwise the conflict is recorded on the parcel and the effect is unknown.
+// An operator's adoption goes through the same read.
 import { sql } from "drizzle-orm";
 import { FatalError } from "workflow";
 import { readQuery } from "@/db/drizzle";
@@ -17,7 +25,6 @@ import type { DispatchOutcome, LifecycleScope } from "@/lib/lifecycle/effects";
 import {
   amphoraOrderIdFromShopifyId,
   buildCreateReturnBody,
-  getAmphoraReturnsByIds,
   getAmphoraReturnsByOrderName,
   postAmphoraReturnBody,
   type AmphoraReturn,
@@ -26,6 +33,7 @@ import { ServiceNotConfigured } from "@/lib/server/serviceEnv";
 import { planCollectionStatement } from "@/lib/collection/plan";
 import { collectible } from "@/lib/collection/predicates";
 import { opsAlertRowsInsert } from "@/db/opsAlertInsert";
+import { againstBinding, bindingConflictInsert, conflictInsert, correlate, describeConflict, describeIncomplete } from "@/lib/server/amphoraIdentity";
 import { providerConfig } from "./config";
 import { classifyTransportError, describeBody, httpAnswerOf, PROVIDER_TIMEOUT_MS, rowsOf, type ProviderEffect } from "./common";
 
@@ -77,6 +85,29 @@ export function classifyAmphoraError(error: unknown): DispatchOutcome {
 
 export function amphoraCreateEffect(scope: LifecycleScope, shipmentId: string): ProviderEffect<AmphoraCreateRequest> {
   const { submissionId, orderId } = scope;
+  /** The parcel this shipment travels in: the owner of the Amphora return's binding. */
+  const registration = sql`SELECT sh.registration_id FROM return_shipments sh
+                            WHERE sh.id = ${shipmentId} AND sh.submission_id = ${submissionId} AND sh.order_id = ${orderId}`;
+
+  /**
+   * Our return at Amphora, by OUR key (external_id = the submission id) on a
+   * complete read of the order's returns, against the parcel's binding.
+   */
+  async function observe(request: AmphoraCreateRequest) {
+    const c = await correlate(
+      () => getAmphoraReturnsByOrderName(request.orderName, readContext()),
+      (r) => r.external_id === submissionId,
+      (r) => String(r.id)
+    );
+    const [bound] = rowsOf(
+      await readQuery(sql`
+        SELECT r.amphora_return_id,
+               ${c.kind === "one" ? sql`EXISTS (SELECT 1 FROM parcel_registrations o WHERE o.amphora_return_id = ${c.providerId} AND o.id <> r.id)` : sql`false`} AS taken
+          FROM parcel_registrations r WHERE r.id = (${registration})`)
+    );
+    return againstBinding(bound?.amphora_return_id ? String(bound.amphora_return_id) : null, c, () => bound?.taken === true);
+  }
+
   return {
     async prepare() {
       const cfg = providerConfig("amphora_create"); // D3: refuses before anything is claimed
@@ -139,20 +170,69 @@ export function amphoraCreateEffect(scope: LifecycleScope, shipmentId: string): 
     },
 
     async reconcile(row) {
-      const request = row.request as AmphoraCreateRequest;
-      const all = await getAmphoraReturnsByOrderName(request.orderName, readContext());
-      const found = all.find((r) => r.external_id === submissionId);
-      return found ? { kind: "confirmed", externalId: String(found.id), evidence: amphoraEvidence(found) } : { kind: "absent" };
+      const seen = await observe(row.request as AmphoraCreateRequest);
+      switch (seen.kind) {
+        case "none":
+          return { kind: "absent" };
+        case "agrees":
+          return { kind: "confirmed", externalId: seen.providerId, evidence: amphoraEvidence(seen.record) };
+        case "conflict":
+          return { kind: "conflict", conflict: seen.conflict, reason: describeConflict(seen.conflict, submissionId) };
+        case "incomplete":
+          return { kind: "incomplete", reason: describeIncomplete(seen.failure) };
+      }
     },
 
-    async adopt(returnId) {
-      const found = (await getAmphoraReturnsByIds([returnId], readContext())).find((r) => r.id === returnId);
-      if (!found) throw new FatalError(`Amphora has no return ${returnId}`);
-      if (found.external_id !== submissionId) {
-        throw new FatalError(`Amphora return ${returnId} carries external_id ${found.external_id}, not submission ${submissionId}`);
+    /**
+     * An operator's `--confirmed <id>`: the SAME correlation read must show
+     * exactly that id under our key, agreeing with the parcel's binding — else
+     * the adoption is refused (a FatalError: the effect is unknown again). A
+     * failed read throws (Workflow retries the read).
+     */
+    async adopt(returnId, request) {
+      const seen = await observe(request);
+      if (seen.kind === "incomplete") throw new Error(describeIncomplete(seen.failure));
+      if (seen.kind === "none") throw new FatalError(`Amphora holds no return carrying external_id ${submissionId}`);
+      if (seen.kind === "conflict") throw new FatalError(describeConflict(seen.conflict, submissionId));
+      if (seen.providerId !== returnId) {
+        throw new FatalError(`Amphora's return carrying external_id ${submissionId} is ${seen.providerId}, not ${returnId}`);
       }
-      return { externalId: String(found.id), evidence: amphoraEvidence(found) };
+      return { externalId: seen.providerId, evidence: amphoraEvidence(seen.record) };
     },
+
+    // D6-A: the parcel is unbound or bound to exactly this id, and no other parcel holds it.
+    binding(externalId) {
+      const mismatch = sql`EXISTS (SELECT 1 FROM parcel_registrations b
+                                    WHERE b.id = (${registration}) AND b.amphora_return_id IS NOT NULL
+                                      AND b.amphora_return_id IS DISTINCT FROM ${externalId}::text)`;
+      const taken = sql`EXISTS (SELECT 1 FROM parcel_registrations b
+                                 WHERE b.amphora_return_id = ${externalId}::text AND b.id <> (${registration}))`;
+      return {
+        agrees: sql`(${externalId}::text IS NOT NULL AND NOT ${mismatch} AND NOT ${taken})`,
+        conflict: (when, effectId) =>
+          bindingConflictInsert({
+            subject: { registrationId: registration },
+            resource: "returns",
+            correlationKey: submissionId,
+            observedId: externalId ?? "(none)",
+            mismatch,
+            source: "amphora-create",
+            effectId,
+            when,
+          }),
+      };
+    },
+
+    identityConflict: (conflict, _request, effectId, when) =>
+      conflictInsert({
+        subject: { registrationId: registration },
+        resource: "returns",
+        correlationKey: submissionId,
+        conflict,
+        source: "amphora-create",
+        effectId,
+        when,
+      }),
 
     onConfirmed(outcome, guard) {
       const evidence = outcome.evidence as AmphoraReturnEvidence;

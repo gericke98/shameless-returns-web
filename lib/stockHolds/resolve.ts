@@ -11,6 +11,13 @@ import "server-only";
 //                       never read back: the operator names the order they
 //                       saw. The normal path follows — the observer reads it
 //                       by that id's name, its release (if any) may run.
+//                       F4 cutover B4 (D6-A): the SAME identity rule as every
+//                       automatic binding (lib/server/amphoraIdentity.ts) —
+//                       a complete read of Amphora's orders under our name
+//                       must show exactly that one id, no other hold may own
+//                       it, and no conflict may be recorded against the hold.
+//                       Several orders under our name, or one another hold
+//                       owns, is recorded as a conflict (on --write) and refused.
 //   nothing-at-amphora  Amphora holds NO order under our name (the reserve
 //                       never landed): the hold is released (not-reserved).
 //
@@ -22,6 +29,10 @@ import { sql } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { SystemTarget } from "@/lib/server/identity";
 import { lifecycleLockPrefix } from "@/lib/lifecycle/effects";
+import { Budget } from "@/lib/budget";
+import { getAmphoraOrdersByNames } from "@/lib/server/amphora";
+import { LISTING_BUDGET_MS } from "@/lib/server/amphoraListing";
+import { againstBinding, conflictInsert, correlate, describeConflict, describeIncomplete, holdUncontested } from "@/lib/server/amphoraIdentity";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -56,6 +67,10 @@ export async function resolveStockHold(
   if (d.verb !== "cancelled-by-hand" && hold.amphora_order_id) {
     return { ok: false, reason: `hold ${holdId} already names Amphora order ${hold.amphora_order_id}: use --cancelled-by-hand once it is cancelled there` };
   }
+  if (d.verb === "attach") {
+    const refusal = await attachRefusal(job, hold, d.amphoraOrderId, opts.write);
+    if (refusal) return { ok: false, reason: refusal };
+  }
   const summary = [
     `Hold ${holdId} (${hold.state}, our name ${hold.amphora_name}, Amphora order ${hold.amphora_order_id ?? "unknown"})`,
     `  order ${hold.order_id}, submission ${hold.submission_id}`,
@@ -73,6 +88,10 @@ export async function resolveStockHold(
         FROM amphora_stock_holds h
        WHERE h.id = ${holdId} AND h.state <> 'released'
          AND (${d.verb === "cancelled-by-hand"} OR h.amphora_order_id IS NULL)
+         ${d.verb === "attach"
+           ? sql`AND ${holdUncontested(sql`h`)}
+                 AND NOT EXISTS (SELECT 1 FROM amphora_stock_holds o WHERE o.amphora_order_id = ${d.amphoraOrderId} AND o.id <> h.id)`
+           : sql``}
       RETURNING hold_id
     )`;
   const ends = (reason: string) => sql`
@@ -107,4 +126,60 @@ export async function resolveStockHold(
   const decidedRows = Number(rowsOf(results[results.length - 1])[0]?.decided ?? 0);
   if (decidedRows !== 1) return { ok: false, reason: `hold ${holdId} changed while deciding; read it again` };
   return { ok: true, written: true, summary, decisionId };
+}
+
+/**
+ * D6-A for an operator's attach: null when Amphora's orders under the hold's
+ * name show exactly `amphoraOrderId`, agreeing with the hold (unbound, no
+ * conflict recorded) and owned by no other hold; else why not. Contradictory
+ * evidence is recorded on the hold when `write`.
+ */
+async function attachRefusal(job: SystemTarget, hold: any, amphoraOrderId: string, write: boolean): Promise<string | null> {
+  const holdId = String(hold.id);
+  const name = String(hold.amphora_name);
+  const [contested] = rowsOf(
+    await readQuery(sql`SELECT count(*)::int AS n FROM provider_identity_conflicts WHERE stock_hold_id = ${holdId}::uuid`)
+  );
+  if (Number(contested?.n ?? 0) > 0) {
+    return `hold ${holdId} has a recorded identity conflict at Amphora: decide it by hand (--cancelled-by-hand once cancelled there)`;
+  }
+  const c = await correlate(
+    () => getAmphoraOrdersByNames([name], { caller: "stock-hold-attach", budget: Budget.of(LISTING_BUDGET_MS) }),
+    (o) => o.name === name,
+    (o) => String(o.id)
+  );
+  let otherOwner: string | null = null;
+  if (c.kind === "one") {
+    const [row] = rowsOf(
+      await readQuery(sql`SELECT id FROM amphora_stock_holds WHERE amphora_order_id = ${c.providerId} AND id <> ${holdId}::uuid`)
+    );
+    otherOwner = row ? String(row.id) : null;
+  }
+  const seen = againstBinding(hold.amphora_order_id ? String(hold.amphora_order_id) : null, c, () => otherOwner !== null);
+  switch (seen.kind) {
+    case "incomplete":
+      return `Amphora could not be read completely, so the attach cannot be checked: ${describeIncomplete(seen.failure)}`;
+    case "none":
+      return `Amphora holds no order named ${name}: nothing to attach (--nothing-at-amphora if the reserve never landed)`;
+    case "conflict": {
+      if (write) {
+        const locks = lifecycleLockPrefix({ submissionId: String(hold.submission_id), orderId: String(hold.order_id) }, String(hold.shipment_id));
+        await writeDb(job).transact([
+          ...locks,
+          conflictInsert({
+            subject: { stockHoldId: holdId },
+            resource: "orders",
+            correlationKey: name,
+            conflict: seen.conflict,
+            source: "stock-hold-attach",
+            when: sql`EXISTS (SELECT 1 FROM amphora_stock_holds w WHERE w.id = ${holdId}::uuid AND w.state <> 'released')`,
+          }),
+        ]);
+      }
+      return `refused: ${describeConflict(seen.conflict, name)}`;
+    }
+    case "agrees":
+      if (seen.providerId !== amphoraOrderId) return `Amphora's order named ${name} is ${seen.providerId}, not ${amphoraOrderId}`;
+      return null;
+  }
 }

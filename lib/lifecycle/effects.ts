@@ -54,6 +54,7 @@ import { changeFailure } from "@/lib/methodChange/outcomes";
 import { askFailure, noticeSuppressedConsequence } from "@/lib/collection/outcomes";
 import { releaseRefused, reserveEnded, STOCK_HOLD_REFUSAL_NEXT } from "@/lib/stockHolds/outcomes";
 import { stockHoldRelease } from "@/lib/stockHolds/predicates";
+import type { IdentityConflict } from "@/lib/server/amphoraIdentity";
 
 /**
  * The owner an effect row names for its consequence: its method change
@@ -222,8 +223,28 @@ export type DispatchOutcome =
    */
   | { kind: "awaiting-confirmation"; reason: string; evidence?: unknown };
 
-/** Provider evidence found for a `dispatched` effect with no recorded outcome. */
-export type ReconcileOutcome = { kind: "confirmed"; externalId: string | null; evidence: unknown } | { kind: "absent" };
+/**
+ * Provider evidence read for a `dispatched` effect with no recorded outcome
+ * (F4 cutover B4, D6-A): a correlation read's four results
+ * (lib/server/amphoraIdentity.ts), checked against the owner's binding, cross
+ * this boundary typed — never collapsed into confirmed/absent:
+ *  - `confirmed`  one(id), agreeing with the binding, with the effect's own
+ *                 evidence verified (an approval's state, a release's CANCELLED);
+ *  - `absent`     a complete read shows nothing (or not the effect's evidence):
+ *                 re-entry makes it `unknown`, a human decides;
+ *  - `conflict`   contradictory evidence (several records under our key, or
+ *                 one that disagrees with the bound id or is another owner's):
+ *                 `unknown`, the conflict persisted on its owner
+ *                 (`identityConflict`) in the same transaction — never confirmed;
+ *  - `incomplete` the read failed: nothing is decided, nothing written but
+ *                 the reason; the row stays `dispatched` for a later read.
+ * None of these ever sends: re-entry never re-sends.
+ */
+export type ReconcileOutcome =
+  | { kind: "confirmed"; externalId: string | null; evidence: unknown }
+  | { kind: "absent" }
+  | { kind: "conflict"; conflict: IdentityConflict; reason: string }
+  | { kind: "incomplete"; reason: string };
 
 /**
  * What the lifecycle gets back. `unknown`, `rejected` and `withheld` are
@@ -242,6 +263,14 @@ export type EffectResult =
   | { status: "waiting"; reason: string }
   | { status: "superseded" }
   | { status: "unknown"; effectId: string };
+
+/**
+ * D6-A, at the confirmation that binds: `agrees` is the owner's binding
+ * agreeing with the id (over no alias: a self-contained predicate);
+ * `conflict(when, effectId)` the durable conflict row written instead when it
+ * does not (lib/server/amphoraIdentity.ts `bindingConflictInsert`).
+ */
+export type BindingCheck = { agrees: SQL; conflict: (when: SQL, effectId: string) => SQL };
 
 export type EffectSpec<Req> = {
   ref: EffectRef;
@@ -298,6 +327,23 @@ export type EffectSpec<Req> = {
    * NULL`); `onConfirmed` statements must still be idempotent.
    */
   adopt?: (externalId: string, request: Req) => Promise<{ externalId: string | null; evidence: unknown }>;
+  /**
+   * F4 cutover B4 (D6-A): for an effect whose confirmation BINDS a provider id
+   * to an owner (a parcel's Amphora return, a hold's Amphora order) — the
+   * predicate "the owner's binding agrees with `externalId`": unbound (and the
+   * id is no other owner's) or bound to exactly it. Evaluated in the
+   * confirmation's own transaction, after the locks: `onConfirmed` and the
+   * `confirmed` write carry it, and when it is false the effect becomes
+   * `unknown` with the conflict persisted (`identityConflict`) instead —
+   * never a merge, never a silently kept other id.
+   */
+  binding?: (externalId: string | null, request: Req) => BindingCheck;
+  /**
+   * The durable record of contradictory evidence on this effect's owner
+   * (drizzle/0032 `provider_identity_conflicts`), written only `when` holds.
+   * Required wherever `reconcile` can answer `conflict` or `binding` is given.
+   */
+  identityConflict?: (conflict: IdentityConflict, request: Req, effectId: string, when: SQL) => SQL;
 };
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -772,14 +818,24 @@ const holds = (effectId: string, token: string) =>
   sql`EXISTS (SELECT 1 FROM shipment_effects g
                WHERE g.id = ${effectId} AND g.claim_token = ${token} AND g.state IN (${CLAIMANT_STATES}))`;
 
+/**
+ * The claimant's `confirmed`, with its domain writes, in ONE transaction.
+ * D6-A: an effect whose confirmation binds a provider id (`spec.binding`)
+ * confirms only while the owner's binding agrees — evaluated after the locks,
+ * in every statement. When it does not, nothing of the confirmation is
+ * written; the effect becomes `unknown` with the conflict persisted on its
+ * owner and alerted (`conflict`). `lost`: the claim no longer holds.
+ */
 async function recordConfirmed<Req>(
   spec: EffectSpec<Req>,
   effectId: string,
   token: string,
   outcome: { externalId: string | null; evidence: unknown; payload?: unknown },
   request: Req
-): Promise<boolean> {
-  const guard = holds(effectId, token);
+): Promise<"confirmed" | "conflict" | "lost"> {
+  const binding = spec.binding?.(outcome.externalId, request) ?? null;
+  const agrees = binding ? binding.agrees : sql`true`;
+  const guard = sql`(${holds(effectId, token)} AND ${agrees})`;
   const statements = [
     // R3-5: submission, shipment, registration, then the effect — anyone else
     // touching this effect or its parcel waits for this transaction, and
@@ -792,11 +848,114 @@ async function recordConfirmed<Req>(
          SET state = 'confirmed', external_id = ${outcome.externalId},
              evidence = ${JSON.stringify(outcome.evidence ?? null)}::jsonb, outcome_at = now(),
              applied_at = now()
-       WHERE id = ${effectId} AND claim_token = ${token} AND state IN (${CLAIMANT_STATES})
+       WHERE id = ${effectId} AND claim_token = ${token} AND state IN (${CLAIMANT_STATES}) AND ${agrees}
       RETURNING id`,
   ];
   const results = await writer(spec.scope).transact(statements);
-  return (results[results.length - 1] ?? []).length === 1;
+  if ((results[results.length - 1] ?? []).length === 1) return "confirmed";
+  if (!binding) return "lost";
+  // The binding disagreed (or the claim was lost): the conflict, guarded by both.
+  const row = await loadEffect(spec.scope, spec.ref);
+  if (!row) return "lost";
+  const reason = `the provider's id ${outcome.externalId ?? "(none)"} does not agree with its owner's binding`;
+  const written = await markIdentityConflict(spec, row, token, reason, { identity: { observedId: outcome.externalId } }, (changed) =>
+    binding.conflict(sql`(${changed} AND NOT ${agrees})`, effectId), sql`NOT ${agrees}`);
+  return written ? "conflict" : "lost";
+}
+
+/**
+ * The claimant's `unknown` for contradictory provider evidence (D6-A): the
+ * state, the durable conflict row on the effect's owner (`record`, over the
+ * `changed` condition) and the alert, ONE statement. `also`: a further
+ * condition the change requires (the binding still disagrees). Never
+ * `confirmed`, never re-sent.
+ */
+async function markIdentityConflict<Req>(
+  spec: EffectSpec<Req>,
+  row: Pick<EffectRow, "id" | "kind" | "command_key">,
+  token: string,
+  reason: string,
+  evidence: unknown,
+  record: (changed: SQL) => SQL,
+  also: SQL = sql`true`
+): Promise<boolean> {
+  const owner = ownerOf(spec);
+  const written = await terminalWrite(
+    spec.scope.job,
+    outcomeLocks(owner, row.id),
+    sql`
+      UPDATE shipment_effects
+         SET state = 'unknown', last_error = ${`identity conflict: ${reason}`},
+             evidence = ${JSON.stringify(evidence ?? null)}::jsonb, outcome_at = now()
+       WHERE id = ${row.id} AND claim_token = ${token} AND state IN (${CLAIMANT_STATES}) AND ${also}
+      RETURNING id`,
+    {
+      dedupeKey: `effect-identity-conflict:${row.id}`,
+      subject: `RETURN EFFECT IDENTITY CONFLICT — ${row.kind} for ${ownerName(owner)}`,
+      body: [
+        `The provider's records contradict what the return lifecycle holds for a ${row.kind}${row.command_key ? ` (${row.command_key})` : ""}.`,
+        `Nothing was confirmed, merged or released; the effect is unknown and its owner is blocked.`,
+        ``,
+        `Order:       ${spec.scope.orderId}`,
+        ...ownerLines(owner),
+        `Effect:      ${row.id}`,
+        `Why:         ${reason}`,
+        ``,
+        `The conflict is recorded in provider_identity_conflicts. Check Amphora, decide which record is ours, then record it:`,
+        `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-effect.ts --effect ${row.id} --confirmed <external id> --by <you> --evidence "<what you saw>" --write`,
+        `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-effect.ts --effect ${row.id} --rejected --by <you> --evidence "<what you saw>" --write`,
+      ].join("\n"),
+    },
+    { statement: record(sql`EXISTS (SELECT 1 FROM changed)`), alert: null }
+  );
+  return written.changed;
+}
+
+/**
+ * The claimant's read failed (D6-A `incomplete`): nothing is decided. The row
+ * stays `dispatched`, claim kept, with the reason; a later re-entry reads again
+ * (never a send). Answered `dispatched`: the run stops here and recovery
+ * re-enters it.
+ */
+async function noteIncomplete(scope: EffectScope, effectId: string, token: string, reason: string): Promise<EffectResult> {
+  await writer(scope).execute(sql`
+    UPDATE shipment_effects SET last_error = ${`read incomplete: ${reason}`}
+     WHERE id = ${effectId} AND claim_token = ${token} AND state = 'dispatched'`);
+  return { status: "dispatched", effectId, reason: `read incomplete: ${reason}` };
+}
+
+/**
+ * Apply what a reconcile read found, for the claimant `token` (D6-A): one
+ * agreeing record is confirmed; a conflict is `unknown` with its record;
+ * `incomplete` stays dispatched. `absent` is the caller's (`onAbsent`).
+ */
+async function applyReconciled<Req>(
+  spec: EffectSpec<Req>,
+  row: EffectRow,
+  token: string,
+  found: ReconcileOutcome,
+  request: Req,
+  onAbsent: () => Promise<EffectResult>
+): Promise<EffectResult> {
+  switch (found.kind) {
+    case "confirmed": {
+      const written = await recordConfirmed(spec, row.id, token, found, request);
+      if (written === "confirmed") return { status: "confirmed", externalId: found.externalId, evidence: found.evidence };
+      if (written === "conflict") return { status: "unknown", effectId: row.id };
+      return afterLostOutcome(spec, row.id);
+    }
+    case "conflict": {
+      if (!spec.identityConflict) throw new Error(`effect ${row.id}: ${row.kind} reported an identity conflict it cannot record`);
+      const record = spec.identityConflict;
+      const written = await markIdentityConflict(spec, row, token, found.reason, { identity: found.conflict }, (changed) =>
+        record(found.conflict, request, row.id, changed));
+      return written ? { status: "unknown", effectId: row.id } : afterLostOutcome(spec, row.id);
+    }
+    case "incomplete":
+      return noteIncomplete(spec.scope, row.id, token, found.reason);
+    case "absent":
+      return onAbsent();
+  }
 }
 
 /**
@@ -1095,9 +1254,10 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
 
   switch (outcome.kind) {
     case "confirmed": {
-      if (await recordConfirmed(spec, row.id, token, outcome, request)) {
-        return { status: "confirmed", externalId: outcome.externalId, evidence: outcome.evidence };
-      }
+      const written = await recordConfirmed(spec, row.id, token, outcome, request);
+      if (written === "confirmed") return { status: "confirmed", externalId: outcome.externalId, evidence: outcome.evidence };
+      // D6-A: the id disagrees with its owner's binding — unknown, the conflict recorded.
+      if (written === "conflict") return { status: "unknown", effectId: row.id };
       // The claim no longer holds (an operator acted): what is true now, applied.
       return afterLostOutcome(spec, row.id);
     }
@@ -1123,19 +1283,16 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
       // Every exit is this claim's own outcome write or, when that write
       // loses (an operator acted meanwhile), `afterLostOutcome` — never an
       // answer the database does not hold (T9.3 single exit; Codex T9 #4).
-      if (spec.reconcile) {
-        const found = await spec.reconcile({ ...row, state: "dispatched", claim_token: token, request });
-        if (found.kind === "confirmed") {
-          if (await recordConfirmed(spec, row.id, token, found, request)) {
-            return { status: "confirmed", externalId: found.externalId, evidence: found.evidence };
-          }
-          return afterLostOutcome(spec, row.id);
-        }
-      }
-      if (await markUnknown(owner, row, token, outcome.reason, outcome.evidence)) {
-        return { status: "unknown", effectId: row.id };
-      }
-      return afterLostOutcome(spec, row.id);
+      // D6-A: the read's typed result decides — one agreeing record confirms,
+      // a conflict or nothing is `unknown`, an incomplete read decides nothing.
+      const { reason: sentReason, evidence: sentEvidence } = outcome;
+      const unknownNow = async (): Promise<EffectResult> =>
+        (await markUnknown(owner, row, token, sentReason, sentEvidence))
+          ? { status: "unknown", effectId: row.id }
+          : afterLostOutcome(spec, row.id);
+      if (!spec.reconcile) return unknownNow();
+      const found = await spec.reconcile({ ...row, state: "dispatched", claim_token: token, request });
+      return applyReconciled(spec, row, token, found, request, unknownNow);
     }
   }
 }
@@ -1226,30 +1383,19 @@ async function insideSendFence(effectId: string): Promise<boolean> {
 async function reenter<Req>(spec: EffectSpec<Req>, row: EffectRow): Promise<EffectResult> {
   // R2-5: a request the provider accepted, awaiting its read: read again;
   // not shown yet and inside the send fence → still dispatched, never unknown.
-  if (awaitsConfirmation(row) && spec.reconcile && row.claim_token && (await insideSendFence(row.id))) {
-    const found = await spec.reconcile(row);
-    if (found.kind === "confirmed") {
-      if (await recordConfirmed(spec, row.id, row.claim_token, found, row.request as Req)) {
-        return { status: "confirmed", externalId: found.externalId, evidence: found.evidence };
-      }
-      return afterLostOutcome(spec, row.id);
-    }
-    return { status: "dispatched", effectId: row.id, reason: row.last_error ?? "awaiting confirmation" };
-  }
-  if (spec.reconcile && row.claim_token) {
-    const found = await spec.reconcile(row);
-    if (found.kind === "confirmed") {
-      if (await recordConfirmed(spec, row.id, row.claim_token, found, row.request as Req)) {
-        return { status: "confirmed", externalId: found.externalId, evidence: found.evidence };
-      }
-      return afterLostOutcome(spec, row.id);
-    }
-  }
+  const token = row.claim_token;
   const reason = "dispatched by an earlier attempt with no recorded outcome; provider evidence does not show it";
-  if (row.claim_token && (await markUnknown(ownerOf(spec), row, row.claim_token, reason))) {
-    return { status: "unknown", effectId: row.id };
+  const unknownNow = async (): Promise<EffectResult> =>
+    token && (await markUnknown(ownerOf(spec), row, token, reason)) ? { status: "unknown", effectId: row.id } : afterLostOutcome(spec, row.id);
+  if (!spec.reconcile || !token) return unknownNow();
+  if (awaitsConfirmation(row) && (await insideSendFence(row.id))) {
+    const found = await spec.reconcile(row);
+    // Not shown yet (or not readable now): still dispatched, read again later.
+    if (found.kind === "absent") return { status: "dispatched", effectId: row.id, reason: row.last_error ?? "awaiting confirmation" };
+    return applyReconciled(spec, row, token, found, row.request as Req, unknownNow);
   }
-  return afterLostOutcome(spec, row.id);
+  // D6-A: typed — confirmed, a recorded conflict, still dispatched (incomplete), or unknown (absent).
+  return applyReconciled(spec, row, token, await spec.reconcile(row), row.request as Req, unknownNow);
 }
 
 /**
@@ -1313,12 +1459,16 @@ async function adoptResolved<Req>(spec: EffectSpec<Req>, row: EffectRow): Promis
     return afterStaleAdoption(spec, row);
   }
 
-  const guard = sql`EXISTS (SELECT 1 FROM shipment_effects g WHERE ${unapplied})`;
+  // D6-A: an adoption that binds applies only while the owner's binding agrees
+  // (the provider's `adopt` refuses a disagreeing one first; this is the
+  // commit-time check, so a binding written meanwhile is never overwritten).
+  const agrees = spec.binding?.(outcome.externalId, request).agrees ?? sql`true`;
+  const guard = sql`(EXISTS (SELECT 1 FROM shipment_effects g WHERE ${unapplied}) AND ${agrees})`;
   const applied = await withOwnerLocks(ownerOf(spec), row.id, (locks) =>
     writer(spec.scope).transact([
       ...locks,
       ...(spec.onConfirmed?.(outcome, guard, request) ?? []),
-      sql`UPDATE shipment_effects g SET applied_at = now() WHERE ${unapplied} RETURNING g.id`,
+      sql`UPDATE shipment_effects g SET applied_at = now() WHERE ${unapplied} AND ${agrees} RETURNING g.id`,
     ])
   );
   // A member joined the parcel after the freeze: nothing applied; the next invocation does it.

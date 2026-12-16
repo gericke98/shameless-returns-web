@@ -67,6 +67,7 @@ import { RETURN_CREATE_MUTATION } from "@/db/queries";
 import { shopifyReturnEffect } from "@/lib/lifecycle/providers/shopifyReturn";
 import { correosLabelEffect } from "@/lib/lifecycle/providers/correosLabel";
 import { amphoraCreateEffect } from "@/lib/lifecycle/providers/amphoraCreate";
+import { AmphoraListingUnreadable } from "@/lib/server/amphoraListing";
 import { approveClaimGuard, amphoraApproveEffect } from "@/lib/lifecycle/providers/amphoraApprove";
 import { notifyEffect, render } from "@/lib/lifecycle/providers/notify";
 import { parcelNotifyEffect } from "@/lib/lifecycle/providers/parcelNotify";
@@ -817,9 +818,11 @@ describe("amphora_create", () => {
         .toMatchObject({ ok: true });
       return [RET7];
     });
-    amphora.byIds.mockResolvedValueOnce([RET7]);
+    // B4 (D6-A): the adoption reads by OUR key, the same correlation as the reconcile — one(RET 7).
+    amphora.byName.mockResolvedValueOnce([RET7]);
     expect(await run("amphora_create", "", amphoraCreateEffect(scope, SHIP))).toMatchObject({ status: "confirmed", externalId: "RET 7" });
-    expect(amphora.byIds).toHaveBeenCalledWith(["RET 7"], { caller: "lifecycle-amphora-create", budget: expect.anything() });
+    expect(amphora.byName).toHaveBeenLastCalledWith(expect.any(String), { caller: "lifecycle-amphora-create", budget: expect.anything() });
+    expect(amphora.byIds).not.toHaveBeenCalled();
     expect(await effect("amphora_create")).toMatchObject({ state: "resolved", resolution: "confirmed", external_id: "RET 7" });
     expect((await effect("amphora_create")).applied_at).not.toBeNull();
     expect((await q(`SELECT r.amphora_return_id FROM parcel_registrations r JOIN return_shipments sh ON sh.registration_id = r.id WHERE sh.id = $1`, [SHIP]))[0].amphora_return_id).toBe("RET 7");
@@ -838,7 +841,7 @@ describe("amphora_create", () => {
       await resolveEffect(operator, id, { verb: "confirmed", externalId: "RET 8", by: "santi", evidence: "in Amphora" }, { write: true });
       return [];
     });
-    amphora.byIds.mockResolvedValueOnce([RET8]);
+    amphora.byName.mockResolvedValueOnce([RET8]);
     expect(await run("amphora_create", "", amphoraCreateEffect(scope, SHIP))).toMatchObject({ status: "confirmed", externalId: "RET 8" });
     expect((await effect("amphora_create")).applied_at).not.toBeNull();
   });
@@ -860,6 +863,105 @@ describe("amphora_create", () => {
     await env.transact(amphoraCreateEffect(scope, SHIP).onConfirmed!({ externalId: "RET 2", evidence }, sql`true`, AMPHORA_REQ));
     expect((await q(`SELECT r.amphora_return_id, r.locator, r.carrier FROM parcel_registrations r JOIN return_shipments sh ON sh.registration_id = r.id WHERE sh.id = $1`, [SHIP]))[0])
       .toEqual({ amphora_return_id: "RET 2", locator: null, carrier: null });
+  });
+});
+
+// ── F4 cutover B4 (D6-A): one provider identity rule for the Amphora return ──
+
+describe("amphora_create provider identity (B4, D6-A)", () => {
+  const RET = (id: string) => ({ id, external_id: SUB, internal_status: "APROVED", carrier: "DHL", carrier_number: "JD1", carrier_url: "https://dhl/JD1", order_id: "SHP 100" });
+  const parcelOf = async (shipmentId: string) =>
+    (await q(`SELECT r.id, r.amphora_return_id FROM parcel_registrations r JOIN return_shipments sh ON sh.registration_id = r.id WHERE sh.id = $1`, [shipmentId]))[0];
+  const conflicts = () => q(`SELECT registration_id, stock_hold_id, resource, correlation_key, kind, bound_id, observed_ids, source FROM provider_identity_conflicts`);
+  const unreadable = () =>
+    new AmphoraListingUnreadable({ kind: "http", resource: "returns", page: 1, detail: "http 500", tenant: "Shameless", caller: "lifecycle-amphora-create", status: 500, code: null, path: "/x" });
+
+  it("duplicate correlation: two Amphora returns carry our external_id → unknown, the conflict recorded on the parcel, nothing bound", async () => {
+    await seed("AMPHORA");
+    await frozen();
+    amphora.post.mockRejectedValueOnce(axiosError(504, {}));
+    amphora.byName.mockResolvedValueOnce([RET("RET 8"), RET("RET 7")]);
+    expect(await run("amphora_create", "", amphoraCreateEffect(scope, SHIP))).toMatchObject({ status: "unknown" });
+    const parcel = await parcelOf(SHIP);
+    expect(parcel.amphora_return_id).toBeNull();
+    expect(await conflicts()).toEqual([
+      { registration_id: parcel.id, stock_hold_id: null, resource: "returns", correlation_key: SUB, kind: "ambiguous", bound_id: null, observed_ids: ["RET 7", "RET 8"], source: "amphora-create" },
+    ]);
+    expect(await effect("amphora_create")).toMatchObject({ state: "unknown", last_error: expect.stringMatching(/^identity conflict/) });
+    expect((await q(`SELECT dedupe_key FROM ops_alerts`)).map((r: any) => r.dedupe_key)).toContain(`effect-identity-conflict:${(await effect("amphora_create")).id}`);
+    expect(amphora.post).toHaveBeenCalledTimes(1); // never a second create
+  });
+
+  it("stored A vs observed B: the parcel is bound to RET 1 and the read shows RET 7 → mismatch recorded, RET 1 kept, never merged", async () => {
+    await seed("AMPHORA");
+    await frozen();
+    const parcel = await parcelOf(SHIP);
+    await q(`UPDATE parcel_registrations SET amphora_return_id = 'RET 1' WHERE id = $1`, [parcel.id]);
+    amphora.post.mockRejectedValueOnce(axiosError(504, {}));
+    amphora.byName.mockResolvedValueOnce([RET("RET 7")]);
+    expect(await run("amphora_create", "", amphoraCreateEffect(scope, SHIP))).toMatchObject({ status: "unknown" });
+    expect((await parcelOf(SHIP)).amphora_return_id).toBe("RET 1");
+    expect(await conflicts()).toMatchObject([{ kind: "mismatch", bound_id: "RET 1", observed_ids: ["RET 7"] }]);
+  });
+
+  it("a fresh create answered with an id that disagrees with the parcel's binding → the confirmation writes nothing; unknown with the conflict", async () => {
+    await seed("AMPHORA");
+    await frozen();
+    const parcel = await parcelOf(SHIP);
+    await q(`UPDATE parcel_registrations SET amphora_return_id = 'RET 1' WHERE id = $1`, [parcel.id]);
+    amphora.post.mockResolvedValueOnce(RET("RET 9"));
+    expect(await run("amphora_create", "", amphoraCreateEffect(scope, SHIP))).toMatchObject({ status: "unknown" });
+    expect(await q(`SELECT amphora_return_id, locator FROM parcel_registrations WHERE id = $1`, [parcel.id])).toEqual([{ amphora_return_id: "RET 1", locator: null }]);
+    expect(await conflicts()).toMatchObject([{ kind: "mismatch", bound_id: "RET 1", observed_ids: ["RET 9"] }]);
+    expect(await q(`SELECT count(*)::int AS n FROM collection_requests`)).toEqual([{ n: 0 }]);
+  });
+
+  it("exclusive ownership: the one record's id is already another parcel's → taken, recorded, nothing bound", async () => {
+    await seed("AMPHORA");
+    await frozen();
+    const other = await parcelOf(OTHER_SHIP);
+    await q(`UPDATE parcel_registrations SET amphora_return_id = 'RET 7' WHERE id = $1`, [other.id]);
+    amphora.post.mockRejectedValueOnce(axiosError(504, {}));
+    amphora.byName.mockResolvedValueOnce([RET("RET 7")]);
+    expect(await run("amphora_create", "", amphoraCreateEffect(scope, SHIP))).toMatchObject({ status: "unknown" });
+    expect((await parcelOf(SHIP)).amphora_return_id).toBeNull();
+    expect(await conflicts()).toMatchObject([{ kind: "taken", bound_id: null, observed_ids: ["RET 7"] }]);
+  });
+
+  it("incomplete read: decides nothing — the effect stays dispatched (no unknown, no alert); a later complete read confirms", async () => {
+    await seed("AMPHORA");
+    await frozen();
+    amphora.post.mockRejectedValueOnce(axiosError(504, {}));
+    amphora.byName.mockRejectedValueOnce(unreadable());
+    expect(await run("amphora_create", "", amphoraCreateEffect(scope, SHIP))).toMatchObject({ status: "dispatched" });
+    expect(await effect("amphora_create")).toMatchObject({ state: "dispatched", last_error: expect.stringMatching(/^read incomplete/) });
+    expect(await q(`SELECT count(*)::int AS n FROM ops_alerts`)).toEqual([{ n: 0 }]);
+    expect(await conflicts()).toEqual([]);
+    amphora.byName.mockResolvedValueOnce([RET("RET 7")]);
+    expect(await run("amphora_create", "", amphoraCreateEffect(scope, SHIP))).toMatchObject({ status: "confirmed", externalId: "RET 7" });
+    expect(amphora.post).toHaveBeenCalledTimes(1);
+  });
+
+  it("adoption: an operator's --confirmed is refused while two records carry our key, and adopted only as the one record", async () => {
+    await seed("AMPHORA");
+    await frozen();
+    amphora.post.mockRejectedValueOnce(axiosError(504, {}));
+    amphora.byName.mockResolvedValueOnce([]);
+    expect(await run("amphora_create", "", amphoraCreateEffect(scope, SHIP))).toMatchObject({ status: "unknown" });
+    const id = String((await effect("amphora_create")).id);
+    const operator = systemTarget("resolve-effect");
+    const decide = (externalId: string) =>
+      resolveEffect(operator, id, { verb: "confirmed", externalId, by: "santi", evidence: "in Amphora" }, { write: true });
+    expect(await decide("RET 7")).toMatchObject({ ok: true });
+    amphora.byName.mockResolvedValueOnce([RET("RET 7"), RET("RET 8")]);
+    expect(await run("amphora_create", "", amphoraCreateEffect(scope, SHIP))).toMatchObject({ status: "unknown" });
+    expect((await effect("amphora_create")).last_error).toMatch(/adoption refused: .*2 records under our key/);
+    expect((await parcelOf(SHIP)).amphora_return_id).toBeNull();
+    // The other record is cancelled at Amphora: exactly one carries our key now.
+    expect(await decide("RET 7")).toMatchObject({ ok: true });
+    amphora.byName.mockResolvedValueOnce([RET("RET 7")]);
+    expect(await run("amphora_create", "", amphoraCreateEffect(scope, SHIP))).toMatchObject({ status: "confirmed", externalId: "RET 7" });
+    expect((await parcelOf(SHIP)).amphora_return_id).toBe("RET 7");
   });
 });
 

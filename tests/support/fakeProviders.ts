@@ -41,6 +41,8 @@ export type ProviderBehaviour = {
   amphoraCancelStatus?: number;
   /** The cancel answers 200 but the order does not read CANCELLED (yet). */
   amphoraCancelNotApplied?: boolean;
+  /** Amphora answers every listing GET (/orders, /returns) with this HTTP status: an incomplete read. */
+  amphoraListStatus?: number;
 };
 
 /**
@@ -255,6 +257,13 @@ export function fakeProviders() {
         });
       }
       return { status, data: {} };
+    }
+    if (config.method === "GET" && behaviour.amphoraListStatus && (path.endsWith("/orders") || path.endsWith("/returns"))) {
+      sent.push({ provider: "amphora", op: path.endsWith("/orders") ? "orders" : "list", body: config.params });
+      throw Object.assign(new Error(`Request failed with status code ${behaviour.amphoraListStatus}`), {
+        isAxiosError: true,
+        response: { status: behaviour.amphoraListStatus, data: "unavailable" },
+      });
     }
     if (config.method === "GET" && path.endsWith("/orders")) {
       sent.push({ provider: "amphora", op: "orders", body: config.params });

@@ -145,6 +145,8 @@ describe("P1-2: an unknown hold with no Amphora id", () => {
     const { hold } = await unknownNoId();
     await q(`UPDATE shipment_effects SET created_at = now() - interval '5 minutes'`);
     expect((await unplannedEffectsToRecover(50)).map((e) => e.kind)).not.toContain("amphora_reserve_release");
+    // B4 (D6-A): the attach is checked by the same identity rule — Amphora holds exactly API 9 under our name.
+    providers.amphoraOrders.set("API 9", { id: "API 9", name: hold.amphora_name, internal_status: "NEW" });
     expect(await decide(hold.id, { verb: "attach", amphoraOrderId: "API 9" })).toMatchObject({ ok: true, written: true });
     expect(await q(`SELECT amphora_order_id, state FROM amphora_stock_holds`)).toEqual([{ amphora_order_id: "API 9", state: "unknown" }]);
     expect((await unplannedEffectsToRecover(50)).map((e) => e.kind)).toContain("amphora_reserve_release");

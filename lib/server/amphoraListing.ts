@@ -61,6 +61,8 @@ export type ListingCaller =
   | "lifecycle-amphora-reserve-release"
   /** lib/stockHolds/observe.ts — the stock-hold observer. */
   | "stock-hold-observe"
+  /** lib/stockHolds/resolve.ts — an operator's attach, checked by the same identity rule (B4, D6-A). */
+  | "stock-hold-attach"
   /** lib/methodChange/request.ts — the method-change target read. */
   | "method-change"
   /** lib/parcels/providers.ts — the registration cutover census. */

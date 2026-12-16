@@ -262,3 +262,30 @@ Also removed: the read permission in `frozenColumnsGuard` for the deleted reader
 `AUTO_APPROVE_MAX_PER_RUN` is re-read from Vercel at cutover; Codex rightly treats my "25" as a report, not evidence.
 
 **Open for Santi after Rev 2:** S-B only (the de/it/nl/fr text). S-A = A and S-C = no window check stand unless he says otherwise.
+
+---
+
+## Rev 3 — decisions (Santi, 16 Dec: "yes")
+
+Codex plan review round 2 (`2026-12-16-f4-merge-main/codex_plan_r2.md`) was the last round: NOT READY as a contract, direction approved.
+- Santi chose **A for all twelve, D1–D12**, exactly as worded in codex_plan_r2.md §4 "Decision → A". Those A texts are part of this spec verbatim; the build reads them there.
+- Also recorded: S-A = A, S-C = no window check for change-method, and **S-B approved**. The de/it/nl/fr text in `s-b-translations.md` is approved as written.
+
+The build spec is M1–M14, as amended by R2-1..R2-13, as amended by D1-A..D12-A. Where they differ, the later one wins.
+
+**Acceptance tests:** every test in codex_plan_r1.md §P1-7, plus every test in codex_plan_r2.md §6 "Additional acceptance tests".
+
+**Build order:**
+1. **B0:** the coherent merge commit (R2-12), with tsc at 0.
+2. **B1:** the reader and transport (M1, R2-7, D7).
+3. **B2:** the email language and replay (M8–M10, R2-10, D11, D12), and the S-B text.
+4. **B3:** observation and admission: prepare, the guarded commit, admission ids, the cap and the modes (M2, M3, R2-2, R2-3, D2, D3).
+5. **B4:** provider identity (R2-6, D6).
+6. **B5:** typed failures, budgets and the pre-arm report (R2-8, R2-9, D8, D9).
+7. **B6:** cutover scripts and gates: the migration graph, the activation inventory, collection, the stray census (R2-1, R2-5, R2-11, D1, D4, D5, D10).
+8. **B7:** M13 and the acceptance tests, then the full suite, then ONE whole-branch Codex code review.
+9. **B8:** rehearsal on a Neon branch restored from prod.
+
+**Gates:**
+- Every B step ends with tsc at 0 and its own tests green.
+- No production step without Santi's go.

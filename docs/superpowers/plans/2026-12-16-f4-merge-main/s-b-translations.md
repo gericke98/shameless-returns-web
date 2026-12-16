@@ -1,4 +1,4 @@
-# S-B — F4 portal text in de / it / nl / fr (PENDING SANTI)
+# S-B — F4 portal text in de / it / nl / fr (APPROVED by Santi 2026-12-16)
 
 Source: F4's es/en dictionaries (`lib/i18n/es.ts`, `en.ts`) and the self-ship steps (`lib/emails.ts` SELF_COPY), which move into the dictionaries (plan M9).
 Tone follows the existing portal dictionaries: de "du", it "tu", nl "je", fr "vous". `{date}` is filled in with the date written out in the portal language.

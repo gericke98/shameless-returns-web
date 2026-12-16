@@ -30,6 +30,7 @@ import "server-only";
 import { sql } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import { lifecycleLockPrefix } from "@/lib/lifecycle/effects";
+import { Budget } from "@/lib/budget";
 import { getAmphoraReturnsByIds } from "@/lib/server/amphora";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { describeError } from "@/lib/describeError";
@@ -285,7 +286,7 @@ type AmphoraFacts = { notPending: boolean; orderId: string | null };
 export type AmphoraReader = (ids: readonly string[]) => Promise<Array<{ id: string; order_id?: string | null; internal_status: string }>>;
 
 const AMPHORA_READ_MS = 8_000;
-const productionReader: AmphoraReader = (ids) => getAmphoraReturnsByIds(ids, () => AMPHORA_READ_MS);
+const productionReader: AmphoraReader = (ids) => getAmphoraReturnsByIds(ids, { caller: "method-change", budget: Budget.of(AMPHORA_READ_MS) });
 
 async function amphoraFacts(snap: Snapshot, read: AmphoraReader): Promise<AmphoraFacts | { unavailable: string }> {
   // Nothing to ask Amphora about: the parcel clauses refuse it (not-registered).

@@ -1,15 +1,28 @@
 import "server-only";
-import axios from "axios";
+import type { Budget } from "@/lib/budget";
+import { amphoraRequest } from "./amphoraTransport";
+import {
+  AMPHORA_ORDERS,
+  AMPHORA_RETURNS,
+  readAmphoraListing,
+  recordsOrThrow,
+  type ListedOrder,
+  type ListedReturn,
+  type ListingCaller,
+} from "./amphoraListing";
 // Base, tenant, key and shop: refuses with `ServiceNotConfigured` when this
 // environment holds no Amphora keys.
-import { amphoraEnv, type AmphoraEnv } from "./serviceEnv";
+import { amphoraEnv } from "./serviceEnv";
 
 /**
  * Amphora Logistics Company API client (international returns/exchanges).
  *
  * Auth: `x-api-key` header; the tenant id is a path segment
  * (`{base}/{tenant}/...`). The key is Company-API-scoped only — the
- * E-Commerce API host returns 403 for it.
+ * E-Commerce API host returns 403 for it. One request goes through the
+ * transport (lib/server/amphoraTransport.ts); every listing read goes through
+ * the one paged reader (lib/server/amphoraListing.ts) — the readers below are
+ * its adapters, and nothing here follows a next-page link itself.
  *
  * Amphora arranges the carrier + garment COLLECTION, so there is no label to
  * render: a created return exposes `carrier` / `carrier_number` / `carrier_url`
@@ -18,104 +31,15 @@ import { amphoraEnv, type AmphoraEnv } from "./serviceEnv";
  * Server-only: uses secret keys. Do not import from a client component.
  */
 
-async function amphoraRequest<T = any>(
-  method: "GET" | "POST" | "PATCH",
-  path: string,
-  opts: { query?: Record<string, string>; body?: unknown; timeout?: number } = {},
-): Promise<T> {
-  const cfg = amphoraEnv();
-  return amphoraCall<T>(cfg, method, `${cfg.base}/${encodeURIComponent(cfg.tenant)}${path}`, opts);
-}
-
-/**
- * One request to an absolute Company API URL (a path above, or a `next_url`).
- * The listing reader (lib/server/amphoraListing.ts) passes a timeout, an
- * abort signal and `maxRedirects: 0`; writes pass none of them, as before.
- */
-export async function amphoraCall<T = any>(
-  cfg: AmphoraEnv,
-  method: "GET" | "POST" | "PATCH",
-  url: string,
-  opts: {
-    query?: Record<string, string>;
-    body?: unknown;
-    timeout?: number;
-    signal?: AbortSignal;
-    maxRedirects?: number;
-  } = {},
-): Promise<T> {
-  const res = await axios.request<T>({
-    method,
-    url,
-    params: opts.query,
-    data: opts.body,
-    // No timeout unless the caller sets one (the lifecycle's effects do:
-    // a timeout there is an answer — "ambiguous" — not a hang).
-    ...(opts.timeout !== undefined ? { timeout: opts.timeout } : {}),
-    ...(opts.signal ? { signal: opts.signal } : {}),
-    ...(opts.maxRedirects !== undefined ? { maxRedirects: opts.maxRedirects } : {}),
-    headers: {
-      "x-api-key": cfg.apiKey,
-      Accept: "application/json",
-      ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
-    },
-    // Let callers decide on non-2xx via thrown error (axios throws by default).
-  });
-  return res.data;
-}
-
-/**
- * Where the next page of a listing is, or null at the end.
- *
- * Company API pagination (company-api.yaml, tag "Pagination"): a listing
- * returns `next_url` while results remain and `null` at the end; the client
- * requests the URL it was given. The spec's example is a path under the API
- * base (`/{company_id}/orders?created_after=…`); live responses are followed as
- * absolute URLs (shameless-agent/tools/amph_scan.py). Both are accepted, and
- * nothing else: an absolute URL on another origin would carry our API key
- * there, and any other shape is refused rather than guessed at.
- */
-export function nextAmphoraPage(base: string, next: unknown): string | null {
-  if (next === null || next === undefined || next === "") return null;
-  if (typeof next !== "string") throw new Error(`Amphora next_url is not a string: ${JSON.stringify(next)}`);
-  const origin = new URL(base).origin;
-  let url: URL;
-  if (/^https?:\/\//i.test(next)) url = new URL(next);
-  else if (next.startsWith("/")) url = new URL(`${base.replace(/\/+$/, "")}${next}`);
-  else throw new Error(`Amphora next_url has an unknown shape: ${next}`);
-  if (url.origin !== origin) throw new Error(`Amphora next_url ${next} leaves ${origin}`);
-  return url.toString();
-}
-
-/** Every page of `GET /returns` for this filter, following `next_url` to the end. */
-async function getAllReturnPages(
-  query: Record<string, string>,
-  /** F4-3 §8: the timeout of each page call (the caller's budget). None = no timeout. */
-  timeout?: () => number
-): Promise<AmphoraReturn[]> {
-  const cfg = amphoraEnv();
-  type Page = { return_orders?: AmphoraReturn[]; returns?: AmphoraReturn[]; next_url?: string | null };
-  const all: AmphoraReturn[] = [];
-  const seen = new Set<string>();
-  let page = await amphoraCall<Page>(cfg, "GET", `${cfg.base}/${encodeURIComponent(cfg.tenant)}/returns`, {
-    query,
-    ...(timeout ? { timeout: timeout() } : {}),
-  });
-  for (;;) {
-    all.push(...(page.return_orders ?? page.returns ?? []));
-    const next = nextAmphoraPage(cfg.base, page.next_url);
-    if (!next) return all;
-    // A cursor that repeats would loop forever: a provider fault, said out loud.
-    if (seen.has(next)) throw new Error(`Amphora next_url repeated: ${next}`);
-    seen.add(next);
-    page = await amphoraCall<Page>(cfg, "GET", next, timeout ? { timeout: timeout() } : {});
-  }
-}
-
 // ── Types (subset of the fields we use) ──────────────────────────────────────
 
 export type AmphoraLineItem = { sku: string; quantity: number };
 
+/**
+ * What a WRITE answers (`POST /returns`, `PATCH …/approve`, `PATCH …/cancel`:
+ * `{return_order}`). Unvalidated; never used for a listing read, whose records
+ * are the validated `ListedReturn` (lib/server/amphoraListing.ts).
+ */
 export type AmphoraReturn = {
   id: string;
   /** Amphora's order reference, `SHP <shopify order id>`: the order link. The
@@ -206,25 +130,35 @@ export function amphoraOrderIdFromShopifyId(shopifyOrderId: string): string {
 }
 
 // ── Reads (safe to run against production) ───────────────────────────────────
+//
+// Adapters over the one paged reader: every page or a thrown typed failure —
+// `AmphoraListingUnreadable` (the provider or the environment) or
+// `AmphoraBudgetExhausted` (the caller's total deadline) — never a partial
+// list. The caller names itself and passes its TOTAL budget for the read.
+// Filter values must be unique, non-blank and at most 50 (a programming error
+// otherwise). Records are the validated READ model (`ListedReturn`,
+// `ListedOrder`), unique by their `id` in a complete read.
 
-/** Every return for one order name, across ALL pages (F4 R3: a read-back that
- *  stops at page one can miss the record it is looking for). */
-export async function getAmphoraReturnsByOrderName(orderName: string): Promise<AmphoraReturn[]> {
-  return getAllReturnPages({ order_names: orderName });
+export type AmphoraReadContext = { caller: ListingCaller; budget: Budget };
+
+/** The returns with these Amphora ids (max 50 per the spec), across all pages. */
+export async function getAmphoraReturnsByIds(ids: readonly string[], ctx: AmphoraReadContext): Promise<ListedReturn[]> {
+  return recordsOrThrow(await readAmphoraListing(AMPHORA_RETURNS, { kind: "ids", ids }, ctx));
 }
 
 /** The returns of these order names (max 50 per the spec), across all pages. */
-export async function getAmphoraReturnsByOrderNames(orderNames: readonly string[]): Promise<AmphoraReturn[]> {
-  if (orderNames.length === 0) return [];
-  if (orderNames.length > 50) throw new Error(`getAmphoraReturnsByOrderNames: ${orderNames.length} names, the API takes at most 50`);
-  return getAllReturnPages({ order_names: orderNames.join(",") });
+export async function getAmphoraReturnsByOrderNames(orderNames: readonly string[], ctx: AmphoraReadContext): Promise<ListedReturn[]> {
+  return recordsOrThrow(await readAmphoraListing(AMPHORA_RETURNS, { kind: "names", names: orderNames }, ctx));
 }
 
-/** The returns with these Amphora ids (max 50 per the spec), across all pages. */
-export async function getAmphoraReturnsByIds(ids: readonly string[], timeout?: () => number): Promise<AmphoraReturn[]> {
-  if (ids.length === 0) return [];
-  if (ids.length > 50) throw new Error(`getAmphoraReturnsByIds: ${ids.length} ids, the API takes at most 50`);
-  return getAllReturnPages({ ids: ids.join(",") }, timeout);
+/** Every return for one order name, across ALL pages (F4 R3: a read-back that stops at page one can miss the record it looks for). */
+export async function getAmphoraReturnsByOrderName(orderName: string, ctx: AmphoraReadContext): Promise<ListedReturn[]> {
+  return getAmphoraReturnsByOrderNames([orderName], ctx);
+}
+
+/** The orders with these names (max 50 per the spec), across all pages: the `#RSV-` reservation read-back. */
+export async function getAmphoraOrdersByNames(names: readonly string[], ctx: AmphoraReadContext): Promise<ListedOrder[]> {
+  return recordsOrThrow(await readAmphoraListing(AMPHORA_ORDERS, { kind: "names", names }, ctx));
 }
 
 // ── Writes (create real returns/collections — never call during discovery) ───
@@ -415,13 +349,6 @@ export const AMPHORA_RESERVE_WAREHOUSE = {
   countryCode: "ES",
 } as const;
 
-export type AmphoraOrder = {
-  id: string;
-  name?: string | null;
-  internal_status?: string | null;
-  unblock_time?: string | null;
-};
-
 /**
  * The `POST /{company_id}/orders` body that holds `units` of `sku` until
  * `unblockTime` (OrderInput: B2B + reserve_stock + unblock_time). Pure, so its
@@ -465,27 +392,6 @@ export function buildReserveOrderBody(input: {
 /** `POST /orders` with a body already built (the effect freezes it first). Amphora answers 201 `{}`. */
 export async function postAmphoraOrderBody(body: ReturnType<typeof buildReserveOrderBody>, opts: { timeout?: number } = {}): Promise<void> {
   await amphoraRequest("POST", "/orders", { body, ...opts });
-}
-
-/** The orders with these names (max 50 per the spec), across all pages. */
-export async function getAmphoraOrdersByNames(names: readonly string[], opts: { timeout?: number } = {}): Promise<AmphoraOrder[]> {
-  if (names.length === 0) return [];
-  if (names.length > 50) throw new Error(`getAmphoraOrdersByNames: ${names.length} names, the API takes at most 50`);
-  const cfg = amphoraEnv();
-  type Page = { orders?: AmphoraOrder[]; next_url?: string | null };
-  const all: AmphoraOrder[] = [];
-  const seen = new Set<string>();
-  const call = (url: string, query?: Record<string, string>) =>
-    amphoraCall<Page>(cfg, "GET", url, { ...(query ? { query } : {}), ...(opts.timeout ? { timeout: opts.timeout } : {}) });
-  let page = await call(`${cfg.base}/${encodeURIComponent(cfg.tenant)}/orders`, { order_names: names.join(",") });
-  for (;;) {
-    all.push(...(page.orders ?? []));
-    const next = nextAmphoraPage(cfg.base, page.next_url);
-    if (!next) return all;
-    if (seen.has(next)) throw new Error(`Amphora next_url repeated: ${next}`);
-    seen.add(next);
-    page = await call(next);
-  }
 }
 
 /** `POST /orders/{id}/cancel`: 200, or a 400 for an order already cancelled or past cancelling. */

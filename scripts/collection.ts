@@ -100,7 +100,13 @@ async function cutover(verb: "census" | "apply", values: Record<string, string |
   if (verb === "census") {
     if (typeof values.out !== "string") throw new Error("census --out <file.json> is required");
     const { getAmphoraReturnsByIds } = await import("@/lib/server/amphora");
-    const census = await collectionCensus((ids) => getAmphoraReturnsByIds(ids));
+    const { Budget } = await import("@/lib/budget");
+    const { LISTING_BUDGET_MS } = await import("@/lib/server/amphoraListing");
+    // Each batch is one complete read (every page) within the CLI listing
+    // budget; a failed read throws its typed failure and no census is written.
+    const census = await collectionCensus((ids) =>
+      getAmphoraReturnsByIds(ids, { caller: "collection-census", budget: Budget.of(LISTING_BUDGET_MS) })
+    );
     writeFileSync(values.out, JSON.stringify(census, null, 2));
     for (const e of census) {
       console.log(`${e.disposition.padEnd(4)} order ${e.orderId} parcel ${e.registrationId} ${e.amphoraReturnId} / ${e.amphoraOrderId ?? "?"} (Amphora: ${e.amphoraStatus ?? "no read-back"})` +

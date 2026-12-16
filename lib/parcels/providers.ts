@@ -4,7 +4,9 @@ import "server-only";
 // nothing here is called by the app.
 import { sql } from "drizzle-orm";
 import { readQuery } from "@/db/drizzle";
+import { Budget } from "@/lib/budget";
 import { getAmphoraReturnsByIds, getAmphoraReturnsByOrderNames } from "@/lib/server/amphora";
+import { LISTING_BUDGET_MS } from "@/lib/server/amphoraListing";
 import { amphoraCancelClassified } from "@/lib/cancellation/customer";
 import type { CancelRecoveryDeps } from "@/lib/cancellation/recovery";
 import { settleCheckoutSession } from "@/lib/server/checkoutSettlement";
@@ -69,12 +71,17 @@ async function orderReturns(orderGid: string): ReturnType<CutoverProviders["orde
   }
 }
 
+/** One complete listing read of the census, within the CLI listing budget. */
+const censusRead = () => ({ caller: "parcel-cutover-census" as const, budget: Budget.of(LISTING_BUDGET_MS) });
+
 export const cutoverProviders: CutoverProviders = {
   orderReturns,
-  amphoraByOrderNames: (names) => getAmphoraReturnsByOrderNames(names),
+  // Each read is complete or throws its typed failure: the census refuses the
+  // order (readEvidence), never records a partial answer.
+  amphoraByOrderNames: (names) => getAmphoraReturnsByOrderNames(names, censusRead()),
   amphoraByIds: async (ids) => {
     const out = [];
-    for (let i = 0; i < ids.length; i += 50) out.push(...(await getAmphoraReturnsByIds(ids.slice(i, i + 50))));
+    for (let i = 0; i < ids.length; i += 50) out.push(...(await getAmphoraReturnsByIds(ids.slice(i, i + 50), censusRead())));
     return out;
   },
   // Q1: a read BY ID — never a search — so the evidence is exactly the intent

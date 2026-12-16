@@ -33,6 +33,7 @@ import type { VerifiedOrderId } from "@/lib/server/identity";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import { lifecycleLockPrefix } from "@/lib/lifecycle/effects";
 import { effectConfigured } from "@/lib/lifecycle/providers/config";
+import { Budget } from "@/lib/budget";
 import { getAmphoraOrdersByNames } from "@/lib/server/amphora";
 import { exchangeLineEnded, exchangeLineEndReason } from "@/lib/settlement/ledger";
 import { holdReleaseStatement } from "./release";
@@ -196,7 +197,11 @@ export async function observeStockHolds(deps: ObserverDeps, options: { deadline:
     const batch = toRead.slice(i, i + 50);
     let orders;
     try {
-      orders = await getAmphoraOrdersByNames(batch.map((r) => String(r.amphora_name)));
+      // The observer's own total deadline bounds the read (a failed read throws its typed failure).
+      orders = await getAmphoraOrdersByNames(
+        batch.map((r) => String(r.amphora_name)),
+        { caller: "stock-hold-observe", budget: new Budget(options.deadline) }
+      );
     } catch (error) {
       for (const r of batch) report.failed.push({ hold: String(r.id), error: error instanceof Error ? error.message : String(error) });
       continue;

@@ -17,7 +17,9 @@ import { sql } from "drizzle-orm";
 import { FatalError } from "workflow";
 import { readQuery } from "@/db/drizzle";
 import type { LifecycleScope } from "@/lib/lifecycle/effects";
-import { buildReserveOrderBody, getAmphoraOrdersByNames, postAmphoraOrderBody, type AmphoraOrder } from "@/lib/server/amphora";
+import { Budget } from "@/lib/budget";
+import { buildReserveOrderBody, getAmphoraOrdersByNames, postAmphoraOrderBody } from "@/lib/server/amphora";
+import type { ListedOrder } from "@/lib/server/amphoraListing";
 import { classifyAmphoraError } from "./amphoraCreate";
 import { providerConfig } from "./config";
 import { PROVIDER_TIMEOUT_MS, rowsOf, type ProviderEffect } from "./common";
@@ -31,8 +33,11 @@ export type AmphoraReserveRequest = {
 
 export type AmphoraOrderEvidence = { status: string | null };
 
+/** Each read-back is one complete `/orders` read within one provider call's time (a failed read throws its typed failure). */
+const readContext = () => ({ caller: "lifecycle-amphora-reserve" as const, budget: Budget.of(PROVIDER_TIMEOUT_MS) });
+
 /** Our order, by OUR name, among what Amphora answered (never by position). */
-export const orderNamed = (orders: readonly AmphoraOrder[], name: string) => orders.filter((o) => o.name === name);
+export const orderNamed = (orders: readonly ListedOrder[], name: string) => orders.filter((o) => o.name === name);
 
 /**
  * The hold this effect row names, scoped to the run's submission and order:
@@ -94,14 +99,14 @@ export function amphoraReserveEffect(scope: LifecycleScope, shipmentId: string, 
 
     async reconcile(row) {
       const request = row.request as AmphoraReserveRequest;
-      const [found] = orderNamed(await getAmphoraOrdersByNames([request.amphoraName], { timeout: PROVIDER_TIMEOUT_MS }), request.amphoraName);
+      const [found] = orderNamed(await getAmphoraOrdersByNames([request.amphoraName], readContext()), request.amphoraName);
       return found
         ? { kind: "confirmed", externalId: String(found.id), evidence: { status: found.internal_status ?? null } satisfies AmphoraOrderEvidence }
         : { kind: "absent" };
     },
 
     async adopt(externalId, request) {
-      const named = orderNamed(await getAmphoraOrdersByNames([request.amphoraName], { timeout: PROVIDER_TIMEOUT_MS }), request.amphoraName);
+      const named = orderNamed(await getAmphoraOrdersByNames([request.amphoraName], readContext()), request.amphoraName);
       const found = named.find((o) => String(o.id) === externalId);
       if (!found) throw new FatalError(`Amphora has no order ${externalId} named ${request.amphoraName}`);
       return { externalId: String(found.id), evidence: { status: found.internal_status ?? null } satisfies AmphoraOrderEvidence };

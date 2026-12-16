@@ -49,7 +49,7 @@ import type { VerifiedOrderId } from "@/lib/server/identity";
 import { registrationLocks, registrationMembers, withFrozenMembers } from "@/lib/parcels/locks";
 import { STATUS_RANK } from "@/lib/registrationFacts";
 import { writeObservedFacts } from "@/lib/parcels/refresh";
-import type { AmphoraReturn } from "@/lib/server/amphora";
+import type { ListedReturn } from "@/lib/server/amphoraListing";
 import { collectible, collectionTargetCurrent, liveMembers } from "./predicates";
 import { planCollectionStatement } from "./plan";
 
@@ -201,7 +201,7 @@ export async function applyCollectionCutover(
     }
     const observed = await writeObservedFacts(job, entry.registrationId, {
       factVersion: entry.factVersion,
-      record: { id: entry.amphoraReturnId, internal_status: entry.amphoraStatus, order_id: entry.amphoraOrderId } as AmphoraReturn,
+      record: { id: entry.amphoraReturnId, internal_status: entry.amphoraStatus, order_id: entry.amphoraOrderId } as ListedReturn,
     });
     if (observed.kind !== "refreshed" && observed.kind !== "stale-observation") {
       out.push({ registrationId: entry.registrationId, outcome: "refused", reason: `observation-not-written: ${observed.kind}` });

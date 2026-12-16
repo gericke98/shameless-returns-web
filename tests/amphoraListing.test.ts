@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// The complete Amphora listing (plan 2026-12-14, R1–R9 and T "Reader").
-// Every page or nothing: a read is `ok: true` only when every page was read,
-// every record validated and the cursor ended on an explicit `next_url: null`.
+// The ONE paged Amphora reader (plan 2026-12-14, R1–R9 and T "Reader"; plan
+// 2026-12-16-f4-merge-main M1, R2-7, D7-A). Every page or nothing: a read is
+// `ok: true` only when every page was read, every record validated and the
+// cursor ended on an explicit `next_url: null`. A failure is one of two
+// distinct classes: `budget-exhausted` (the caller's total deadline) or
+// provider-unreadable (config, http, shape, cursor, inconsistent).
 // Fixtures are synthetic, built from the field list of the captured pages
 // (no customer data).
 
@@ -19,18 +22,26 @@ vi.mock("axios", async (importOriginal) => {
   return { default: { ...actual, request: http.request } };
 });
 
+import { Budget } from "@/lib/budget";
 import {
-  amphoraReturnsBoundTo,
+  AMPHORA_ORDERS,
+  AMPHORA_RETURNS,
+  AmphoraBudgetExhausted,
+  AmphoraListingUnreadable,
+  AmphoraReadFailed,
+  describeListingFailure,
   isAmphoraInstant,
-  readAmphoraReturns,
-  readAmphoraReturnsSince,
-  type ReturnsQuery,
+  readAmphoraListing,
+  recordsOrThrow,
+  type ListingQuery,
+  type ReadOptions,
 } from "@/lib/server/amphoraListing";
 
 const BASE = "https://api.amphora.test/prod-integrations-api";
 const LIST = `${BASE}/Shameless/returns`;
 const NOW = 1_800_000_000_000;
-const opts = (over: Record<string, unknown> = {}) => ({ caller: "auto-approve" as const, deadline: Date.now() + 25_000, ...over });
+const opts = (over: Partial<ReadOptions> = {}): ReadOptions => ({ caller: "parcel-refresh", budget: Budget.of(25_000), ...over });
+const readAmphoraReturns = (query: ListingQuery, o: ReadOptions) => readAmphoraListing(AMPHORA_RETURNS, query, o);
 
 /** A synthetic record with every field the captured pages carry. */
 const rec = (id: string, over: Record<string, unknown> = {}) => ({
@@ -99,7 +110,7 @@ describe("reader — pages", () => {
       .mockResolvedValueOnce(page([rec("SHP 1")], "/Shameless/returns?c=2"))
       .mockResolvedValueOnce(page([rec("SHP 2")], "/Shameless/returns?c=3"))
       .mockResolvedValueOnce(page([rec("SHP 3")], null));
-    const three = await readAmphoraReturns({ kind: "orderNames", names: ["#1", "#2"] }, opts());
+    const three = await readAmphoraReturns({ kind: "names", names: ["#1", "#2"] }, opts());
     expect(three.ok && three.records.map((r) => r.id)).toEqual(["SHP 1", "SHP 2", "SHP 3"]);
     expect(three.ok && Object.fromEntries(three.pageOf)).toEqual({ "SHP 1": 1, "SHP 2": 2, "SHP 3": 3 });
     expect(http.request.mock.calls[0][0].params).toEqual({ order_names: "#1,#2" });
@@ -121,33 +132,33 @@ describe("reader — pages", () => {
     ["an empty link", () => http.request.mockResolvedValueOnce({ data: { return_orders: [rec("SHP 2")], next_url: "" } }), "shape"],
     ["an HTTP 5xx", () => http.request.mockRejectedValueOnce(Object.assign(new Error("x"), { response: { status: 503, data: { boom: rec("SHP 9") } } })), "http"],
     ["a bad shape", () => http.request.mockResolvedValueOnce(page([{ id: "SHP 2" }], null)), "shape"],
-    ["a timeout", () => http.request.mockRejectedValueOnce(Object.assign(new Error("timeout of 1ms exceeded"), { code: "ECONNABORTED" })), "deadline"],
-    ["an abort at the deadline", () => http.request.mockRejectedValueOnce(Object.assign(new Error("canceled"), { code: "ERR_CANCELED", name: "CanceledError" })), "deadline"],
+    // Time remained: the provider was too slow — unreadable, not the budget's.
+    ["a timeout with time left", () => http.request.mockRejectedValueOnce(Object.assign(new Error("timeout of 1ms exceeded"), { code: "ECONNABORTED" })), "http"],
+    ["an abort with time left", () => http.request.mockRejectedValueOnce(Object.assign(new Error("canceled"), { code: "ERR_CANCELED", name: "CanceledError" })), "http"],
   ];
   it.each(pageTwoFailures)("%s on page 2 is ok:false with zero records", async (_, second, kind) => {
     http.request.mockResolvedValueOnce(page([rec("SHP 1")], `${LIST}?c=2`));
     second();
     const read = await readAmphoraReturns({ kind: "all" }, opts());
-    expect(read).toEqual({ ok: false, failure: expect.objectContaining({ kind, page: 2, caller: "auto-approve", tenant: "Shameless" }) });
+    expect(read).toEqual({ ok: false, failure: expect.objectContaining({ kind, page: 2, caller: "parcel-refresh", tenant: "Shameless", resource: "returns" }) });
     expect("records" in read).toBe(false);
   });
 
-  it("a deadline already too close refuses before any request; one that expires during parsing refuses the page", async () => {
-    expect(await readAmphoraReturns({ kind: "all" }, opts({ deadline: Date.now() + 500 }))).toMatchObject({
+  it("a budget already too close refuses before any request; one that expires while the page is read refuses the page", async () => {
+    expect(await readAmphoraReturns({ kind: "all" }, opts({ budget: Budget.of(500) }))).toMatchObject({
       ok: false,
-      failure: { kind: "deadline", page: 1 },
+      failure: { kind: "budget-exhausted", page: 1 },
     });
     expect(http.request).not.toHaveBeenCalled();
 
     let t = NOW;
-    vi.spyOn(Date, "now").mockImplementation(() => t);
     http.request.mockImplementationOnce(async () => {
       t += 30_000; // the page arrives after the deadline
       return page([rec("SHP 1")], null);
     });
-    expect(await readAmphoraReturns({ kind: "all" }, opts({ deadline: NOW + 25_000 }))).toMatchObject({
+    expect(await readAmphoraReturns({ kind: "all" }, opts({ budget: Budget.of(25_000, () => t) }))).toMatchObject({
       ok: false,
-      failure: { kind: "deadline", page: 1 },
+      failure: { kind: "budget-exhausted", page: 1 },
     });
   });
 
@@ -262,7 +273,7 @@ describe("reader — duplicates (R7)", () => {
     const read = await readAmphoraReturns({ kind: "all" }, opts());
     expect(read).toEqual({
       ok: false,
-      failure: expect.objectContaining({ kind: "inconsistent", returnId: "SHP 7", pages: [1, 2], paths: [path] }),
+      failure: expect.objectContaining({ kind: "inconsistent", recordId: "SHP 7", pages: [1, 2], paths: [path] }),
     });
     expect(JSON.stringify(read)).not.toMatch(/Street 1|c@example/);
   });
@@ -344,7 +355,7 @@ describe("reader — records (R6)", () => {
       .mockResolvedValueOnce(page([rec(`SHP ${order}`, { order_id: `SHP ${order}` })], `${LIST}?c=2`))
       .mockResolvedValueOnce(page([rec("RET 179000000000000009", { order_id: `SHP ${order}`, external_id: order })], null));
     const read = await readAmphoraReturns({ kind: "all" }, opts());
-    expect(read.ok && amphoraReturnsBoundTo(read.records, order).map((r) => r.id)).toEqual([`SHP ${order}`, "RET 179000000000000009"]);
+    expect(read.ok && read.records.map((r) => r.id)).toEqual([`SHP ${order}`, "RET 179000000000000009"]);
   });
 });
 
@@ -352,22 +363,22 @@ describe("reader — filters (R1)", () => {
   it("an empty list is a complete empty read with no HTTP call", async () => {
     const empty = { ok: true, records: [], pages: 0, rawCount: 0, duplicates: 0 };
     expect(await readAmphoraReturns({ kind: "ids", ids: [] }, opts())).toMatchObject(empty);
-    expect(await readAmphoraReturns({ kind: "orderNames", names: [] }, opts())).toMatchObject(empty);
+    expect(await readAmphoraReturns({ kind: "names", names: [] }, opts())).toMatchObject(empty);
     expect(http.request).not.toHaveBeenCalled();
   });
 
-  const thrown: Array<[string, ReturnsQuery]> = [
+  const thrown: Array<[string, ListingQuery]> = [
     ["an invalid Date", { kind: "since", at: new Date("nope") }],
     ["a mixed filter", { kind: "ids", ids: ["SHP 1"], names: ["#1"] } as any],
     ["an unknown kind", { kind: "everything" } as any],
     ["a duplicate value", { kind: "ids", ids: ["SHP 1", "SHP 1"] }],
-    ["a blank value", { kind: "orderNames", names: [" "] }],
-    ["a whitespace-padded value", { kind: "orderNames", names: ["#1 "] }],
+    ["a blank value", { kind: "names", names: [" "] }],
+    ["a whitespace-padded value", { kind: "names", names: ["#1 "] }],
     ["a value with a comma", { kind: "ids", ids: ["SHP 1,SHP 2"] }],
     ["more than 50 values", { kind: "ids", ids: Array.from({ length: 51 }, (_, i) => `SHP ${i}`) }],
   ];
   it.each(thrown)("%s throws (a programming error) and sends nothing", async (_, query) => {
-    await expect(readAmphoraReturns(query, opts())).rejects.toThrow(/readAmphoraReturns/);
+    await expect(readAmphoraReturns(query, opts())).rejects.toThrow(/readAmphoraListing/);
     expect(http.request).not.toHaveBeenCalled();
   });
 
@@ -375,27 +386,6 @@ describe("reader — filters (R1)", () => {
     http.request.mockResolvedValueOnce(page([], null));
     const ids = Array.from({ length: 50 }, (_, i) => `SHP ${i}`);
     expect(await readAmphoraReturns({ kind: "ids", ids }, opts())).toMatchObject({ ok: true });
-  });
-});
-
-describe("cancel-stray adapter (C2)", () => {
-  it("finds a binding on page 2", async () => {
-    http.request
-      .mockResolvedValueOnce(page([rec("SHP 1")], `${LIST}?c=2`))
-      .mockResolvedValueOnce(page([rec("RET 5", { order_id: "SHP 42", external_id: "42" })], null));
-    const read = await readAmphoraReturnsSince(new Date("2026-11-01T00:00:00Z"));
-    expect(read.ok && amphoraReturnsBoundTo(read.records, "42").map((r) => r.id)).toEqual(["RET 5"]);
-    expect(read).toMatchObject({ ok: true, pages: 2, createdAfter: "2026-11-01T00:00:00" });
-  });
-
-  it("refuses on an unreadable read, a record that fails the schema included", async () => {
-    http.request
-      .mockResolvedValueOnce(page([rec("SHP 1")], `${LIST}?c=2`))
-      .mockResolvedValueOnce(page([rec("RET 5 ", { order_id: "SHP 42" })], null));
-    expect(await readAmphoraReturnsSince(new Date("2026-11-01T00:00:00Z"))).toEqual({
-      ok: false,
-      reason: expect.stringMatching(/^GET \/returns page 2: unknown shape at return_orders\.0\.id \[cancel-stray, tenant Shameless\]$/),
-    });
   });
 });
 
@@ -446,7 +436,7 @@ describe("reader — dedupe on the raw record (R7)", () => {
     http.request.mockResolvedValueOnce(page([withProto({ a: 1 }), withProto({ a: 2 })], null));
     expect(await readAmphoraReturns({ kind: "all" }, opts())).toEqual({
       ok: false,
-      failure: expect.objectContaining({ kind: "inconsistent", returnId: "RET 1", paths: ["__proto__.a"] }),
+      failure: expect.objectContaining({ kind: "inconsistent", recordId: "RET 1", paths: ["__proto__.a"] }),
     });
   });
 
@@ -460,7 +450,6 @@ describe("reader — dedupe on the raw record (R7)", () => {
 describe("reader — deadline during parsing (R4)", () => {
   it("a clock that passes the deadline while the page's records are validated refuses the page", async () => {
     let t = NOW;
-    vi.spyOn(Date, "now").mockImplementation(() => t);
     const slow = rec("RET 1");
     // Validating this record takes the run past its deadline: the request
     // itself returned in time.
@@ -472,9 +461,172 @@ describe("reader — deadline during parsing (R4)", () => {
       },
     });
     http.request.mockResolvedValueOnce(page([slow], null));
-    expect(await readAmphoraReturns({ kind: "all" }, opts({ deadline: NOW + 25_000 }))).toMatchObject({
+    expect(await readAmphoraReturns({ kind: "all" }, opts({ budget: Budget.of(25_000, () => t) }))).toMatchObject({
       ok: false,
-      failure: { kind: "deadline", page: 1 },
+      failure: { kind: "budget-exhausted", page: 1 },
     });
+  });
+});
+
+// ── Plan 2026-12-16-f4-merge-main R2-7 / D7-A: the caller's total deadline,
+// the two failure classes, the per-resource contract and the caller identity.
+
+describe("reader — the caller's TOTAL deadline (R2-7)", () => {
+  it("each request's timeout is derived from what remains of the total, at most one call's share (10 s)", async () => {
+    let t = NOW;
+    const budget = Budget.of(14_000, () => t);
+    http.request
+      .mockImplementationOnce(async () => {
+        t += 6_000; // page 1 took 6 s of the 14
+        return page([rec("SHP 1")], `${LIST}?c=2`);
+      })
+      .mockResolvedValueOnce(page([rec("SHP 2")], null));
+    const read = await readAmphoraReturns({ kind: "all" }, opts({ budget }));
+    expect(read).toMatchObject({ ok: true, pages: 2 });
+    // Page 1: min(14 s left, 10 s). Page 2: the 8 s that remain.
+    expect(http.request.mock.calls.map(([c]) => c.timeout)).toEqual([10_000, 8_000]);
+    expect(http.request.mock.calls.every(([c]) => c.signal instanceof AbortSignal)).toBe(true);
+  });
+
+  it("the budget is spent across pages: a later page that would start with under 1 s left is budget-exhausted, with zero records", async () => {
+    let t = NOW;
+    http.request.mockImplementationOnce(async () => {
+      t += 24_500;
+      return page([rec("SHP 1")], `${LIST}?c=2`);
+    });
+    const read = await readAmphoraReturns({ kind: "all" }, opts({ budget: Budget.of(25_000, () => t) }));
+    expect(read).toEqual({ ok: false, failure: expect.objectContaining({ kind: "budget-exhausted", page: 2 }) });
+    expect(http.request).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("reader — budget-exhausted and provider-unreadable are distinct (R2-7)", () => {
+  it("a timeout that ran into the caller's deadline is budget-exhausted; the same timeout with time left is the provider's (http)", async () => {
+    let t = NOW;
+    http.request.mockImplementationOnce(async () => {
+      t += 25_000; // the request used all the time there was
+      throw Object.assign(new Error("timeout of 25000ms exceeded"), { code: "ECONNABORTED" });
+    });
+    expect(await readAmphoraReturns({ kind: "all" }, opts({ budget: Budget.of(25_000, () => t) }))).toEqual({
+      ok: false,
+      failure: expect.objectContaining({ kind: "budget-exhausted", page: 1 }),
+    });
+
+    http.request.mockRejectedValueOnce(Object.assign(new Error("timeout of 10000ms exceeded"), { code: "ECONNABORTED" }));
+    expect(await readAmphoraReturns({ kind: "all" }, opts())).toEqual({
+      ok: false,
+      failure: expect.objectContaining({ kind: "http", status: null, code: "ECONNABORTED", detail: expect.stringMatching(/no answer within/) }),
+    });
+  });
+
+  it("recordsOrThrow throws one class per failure class, both AmphoraReadFailed, each carrying its typed failure", async () => {
+    expect(() => recordsOrThrow(fail("budget-exhausted"))).toThrow(AmphoraBudgetExhausted);
+    expect(() => recordsOrThrow(fail("shape"))).toThrow(AmphoraListingUnreadable);
+    for (const kind of ["budget-exhausted", "config", "http", "shape", "cursor", "inconsistent"] as const) {
+      let caught: unknown;
+      try {
+        recordsOrThrow(fail(kind));
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(AmphoraReadFailed);
+      expect((caught as AmphoraReadFailed).failure.kind).toBe(kind);
+      expect(caught instanceof AmphoraBudgetExhausted).toBe(kind === "budget-exhausted");
+    }
+    expect(recordsOrThrow({ ok: true, records: [1], pages: 1, rawCount: 1, duplicates: 0, pageOf: new Map() })).toEqual([1]);
+  });
+});
+
+/** A failed read of one kind (only the fields the classes read). */
+const fail = (kind: string) =>
+  ({ ok: false, failure: { kind, page: 1, detail: "d", tenant: "Shameless", caller: "parcel-refresh", resource: "returns", status: null, code: null, path: "/x", paths: [], recordId: "x", pages: [1, 1] } }) as any;
+
+describe("reader — the /orders resource (M1: the #RSV- read-back)", () => {
+  const ORDERS = `${BASE}/Shameless/orders`;
+  const order = (id: string, over: Record<string, unknown> = {}) => ({
+    id,
+    name: "#RSV-1",
+    internal_status: "PROCESSING_RESERVED_STOCK",
+    warehouse_id: "10",
+    time: "2026-12-07T10:00:00",
+    price: 0,
+    currency: "EUR",
+    unblock_time: "2027-01-07T10:00:00",
+    ...over,
+  });
+  const ordersPage = (records: unknown[], next: string | null) => ({ data: { orders: records, next_url: next } });
+  const readOrders = (query: ListingQuery, o: ReadOptions = opts({ caller: "stock-hold-observe" })) => readAmphoraListing(AMPHORA_ORDERS, query, o);
+
+  it("reads every page of /orders by name; the filter goes on the first request only; records keep every field", async () => {
+    http.request
+      .mockResolvedValueOnce(ordersPage([order("API a-1")], `${ORDERS}?order_names=%23RSV-1&c=2`))
+      .mockResolvedValueOnce(ordersPage([order("API a-2", { name: "#RSV-2" })], null));
+    const read = await readOrders({ kind: "names", names: ["#RSV-1", "#RSV-2"] });
+    expect(read).toMatchObject({ ok: true, pages: 2, rawCount: 2 });
+    expect(read.ok && read.records.map((r) => [r.id, r.name, r.unblock_time])).toEqual([
+      ["API a-1", "#RSV-1", "2027-01-07T10:00:00"],
+      ["API a-2", "#RSV-2", "2027-01-07T10:00:00"],
+    ]);
+    expect(http.request.mock.calls[0][0]).toMatchObject({ url: ORDERS, params: { order_names: "#RSV-1,#RSV-2" }, maxRedirects: 0 });
+    expect(http.request.mock.calls[1][0].params).toBeUndefined();
+  });
+
+  it("a missing next_url, a returns-shaped page or a record without its status is unreadable (shape), never an empty answer", async () => {
+    http.request.mockResolvedValueOnce({ data: { orders: [order("API a-1")] } });
+    expect(await readOrders({ kind: "names", names: ["#RSV-1"] })).toMatchObject({ ok: false, failure: { kind: "shape", resource: "orders" } });
+    http.request.mockResolvedValueOnce(page([rec("SHP 1")], null));
+    expect(await readOrders({ kind: "names", names: ["#RSV-1"] })).toMatchObject({ ok: false, failure: { kind: "shape", paths: ["orders"] } });
+    const noStatus: Record<string, unknown> = order("API a-1");
+    delete noStatus.internal_status;
+    http.request.mockResolvedValueOnce(ordersPage([noStatus], null));
+    expect(await readOrders({ kind: "names", names: ["#RSV-1"] })).toMatchObject({
+      ok: false,
+      failure: { kind: "shape", paths: ["orders.0.internal_status"] },
+    });
+  });
+
+  it("a nullable name reads; two different records with one id are inconsistent (identity is unique)", async () => {
+    http.request.mockResolvedValueOnce(ordersPage([order("API a-1", { name: null })], null));
+    expect((await readOrders({ kind: "names", names: ["#RSV-1"] })).ok).toBe(true);
+    http.request.mockResolvedValueOnce(ordersPage([order("API a-1"), order("API a-1", { internal_status: "CANCELLED" })], null));
+    expect(await readOrders({ kind: "names", names: ["#RSV-1"] })).toMatchObject({
+      ok: false,
+      failure: { kind: "inconsistent", recordId: "API a-1", paths: ["internal_status"] },
+    });
+  });
+
+  it("a next_url to another resource is not this listing's next page (cursor), and the key goes nowhere", async () => {
+    http.request.mockResolvedValueOnce(ordersPage([order("API a-1")], `${LIST}?c=2`));
+    expect(await readOrders({ kind: "names", names: ["#RSV-1"] })).toMatchObject({
+      ok: false,
+      failure: { kind: "cursor", resource: "orders", detail: expect.stringMatching(/\/Shameless\/orders/) },
+    });
+    expect(http.request).toHaveBeenCalledTimes(1);
+    http.request.mockReset();
+    http.request.mockResolvedValueOnce(page([rec("SHP 1")], `${ORDERS}?c=2`));
+    expect(await readAmphoraReturns({ kind: "all" }, opts())).toMatchObject({ ok: false, failure: { kind: "cursor", resource: "returns" } });
+  });
+
+  it.each<[string, ListingQuery]>([
+    ["all", { kind: "all" }],
+    ["since", { kind: "since", at: new Date("2026-12-01T00:00:00Z") }],
+    ["ids", { kind: "ids", ids: ["API a-1"] }],
+  ])("a %s query on /orders is not a filter this resource takes: a programming error, nothing sent", async (_, query) => {
+    await expect(readOrders(query)).rejects.toThrow(/\/orders takes no/);
+    expect(http.request).not.toHaveBeenCalled();
+  });
+});
+
+describe("reader — caller identity (D7-A)", () => {
+  it("every failure names its caller, resource and tenant; the description says which listing failed", async () => {
+    http.request.mockRejectedValueOnce(Object.assign(new Error("x"), { response: { status: 503 } }));
+    const read = await readAmphoraListing(AMPHORA_ORDERS, { kind: "names", names: ["#RSV-9"] }, opts({ caller: "lifecycle-amphora-reserve" }));
+    expect(read).toEqual({
+      ok: false,
+      failure: expect.objectContaining({ caller: "lifecycle-amphora-reserve", resource: "orders", tenant: "Shameless", kind: "http", status: 503 }),
+    });
+    expect(!read.ok && describeListingFailure(read.failure)).toBe(
+      "GET /orders page 1: http 503 on /prod-integrations-api/Shameless/orders [lifecycle-amphora-reserve, tenant Shameless]"
+    );
   });
 });

@@ -1,13 +1,13 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// GET /returns is paginated (company-api.yaml, tag "Pagination"): `next_url`
-// while results remain, null at the end. The lifecycle's read-back (F4 R3)
-// looks for ONE record by external_id, so a reader that stops at page one can
-// miss it and turn a booked collection into an "unknown" — or worse.
-
-process.env.AMPHORA_API_KEY = "amphora-key";
-process.env.AMPHORA_TENANT_ID = "Shameless";
-process.env.AMPHORA_COMPANY_API_URL = "https://api.amphora.test/prod-integrations-api";
+// The resource readers of lib/server/amphora.ts are adapters over the ONE paged
+// reader (plan 2026-12-16-f4-merge-main M1, R2-7): `GET /returns` by id and by
+// order name, `GET /orders` by name (the stock-hold `#RSV-` read-back). Every
+// page, each record validated, or a THROWN typed failure — never a partial
+// list and never a missing link read as the end. The lifecycle's read-backs
+// (F4 R3) look for one record, so a reader that stops early would turn a
+// booked collection into a false "absent". Fixtures are synthetic and carry
+// every field the read schemas require.
 
 const http = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock("axios", async (importOriginal) => {
@@ -15,46 +15,148 @@ vi.mock("axios", async (importOriginal) => {
   return { default: { ...actual, request: http.request } };
 });
 
-import { getAmphoraReturnsByIds, getAmphoraReturnsByOrderName, nextAmphoraPage } from "@/lib/server/amphora";
+import { Budget } from "@/lib/budget";
+import {
+  getAmphoraOrdersByNames,
+  getAmphoraReturnsByIds,
+  getAmphoraReturnsByOrderName,
+  getAmphoraReturnsByOrderNames,
+} from "@/lib/server/amphora";
+import { AmphoraBudgetExhausted, AmphoraListingUnreadable, AmphoraReadFailed } from "@/lib/server/amphoraListing";
 
 const BASE = "https://api.amphora.test/prod-integrations-api";
-const page = (ids: string[], next: string | null) => ({ data: { return_orders: ids.map((id) => ({ id, external_id: id })), next_url: next } });
+const RETURNS = `${BASE}/Shameless/returns`;
+const ORDERS = `${BASE}/Shameless/orders`;
 
-describe("Amphora GET /returns pagination", () => {
-  beforeEach(() => http.request.mockReset());
+const ret = (id: string, over: Record<string, unknown> = {}) => ({
+  id,
+  order_id: "SHP 13300000000001",
+  external_id: "4b6f0a52-0000-4000-8000-000000000001",
+  internal_status: "APROVED",
+  name: "#313001",
+  time: "2026-12-01T09:00:00",
+  time_approved: null,
+  time_received: null,
+  time_processed: null,
+  time_carrier_delivered: null,
+  carrier: null,
+  carrier_number: null,
+  carrier_url: null,
+  items: [{ sku: "1001", product_id: null, quantity: "1", quantity_received: "0" }],
+  ...over,
+});
+const order = (id: string, name: string) => ({ id, name, internal_status: "PROCESSING_RESERVED_STOCK", unblock_time: "2027-01-07T10:00:00" });
+const returnsPage = (records: unknown[], next: string | null) => ({ data: { return_orders: records, next_url: next } });
+const ordersPage = (records: unknown[], next: string | null) => ({ data: { orders: records, next_url: next } });
+const ctx = (budget = Budget.of(25_000)) => ({ caller: "parcel-refresh" as const, budget });
 
-  it("follows next_url to the end — absolute or a path under the base — and returns every record", async () => {
+beforeEach(() => {
+  http.request.mockReset();
+  vi.stubEnv("AMPHORA_API_KEY", "amphora-key");
+  vi.stubEnv("AMPHORA_TENANT_ID", "Shameless");
+  vi.stubEnv("AMPHORA_COMPANY_API_URL", BASE);
+});
+afterEach(() => vi.unstubAllEnvs());
+
+describe("GET /returns by id", () => {
+  it("reads every page and returns every record; the ids go on the first request only, with the key", async () => {
     http.request
-      .mockResolvedValueOnce(page(["RET 1", "RET 2"], `${BASE}/Shameless/returns?order_names=%23100&cursor=2`))
-      .mockResolvedValueOnce(page(["RET 3"], "/Shameless/returns?order_names=%23100&cursor=3"))
-      .mockResolvedValueOnce(page(["RET 4"], null));
-    const all = await getAmphoraReturnsByOrderName("#100");
-    expect(all.map((r) => r.id)).toEqual(["RET 1", "RET 2", "RET 3", "RET 4"]);
+      .mockResolvedValueOnce(returnsPage([ret("RET 9")], `${RETURNS}?ids=RET%209,RET%2010&cursor=2`))
+      .mockResolvedValueOnce(returnsPage([ret("RET 10")], "/Shameless/returns?ids=RET%209,RET%2010&cursor=3"))
+      .mockResolvedValueOnce(returnsPage([], null));
+    const read = await getAmphoraReturnsByIds(["RET 9", "RET 10"], ctx());
+    expect(read.map((r) => r.id)).toEqual(["RET 9", "RET 10"]);
     expect(http.request.mock.calls.map(([c]) => [c.url, c.params])).toEqual([
-      [`${BASE}/Shameless/returns`, { order_names: "#100" }],
-      [`${BASE}/Shameless/returns?order_names=%23100&cursor=2`, undefined],
-      [`${BASE}/Shameless/returns?order_names=%23100&cursor=3`, undefined],
+      [RETURNS, { ids: "RET 9,RET 10" }],
+      [`${RETURNS}?ids=RET%209,RET%2010&cursor=2`, undefined],
+      [`${RETURNS}?ids=RET%209,RET%2010&cursor=3`, undefined],
     ]);
     for (const [c] of http.request.mock.calls) expect(c.headers["x-api-key"]).toBe("amphora-key");
   });
 
-  it("by ids, the same way", async () => {
-    http.request.mockResolvedValueOnce(page(["RET 9"], `${BASE}/Shameless/returns?ids=RET%209&cursor=2`)).mockResolvedValueOnce(page(["RET 10"], ""));
-    expect((await getAmphoraReturnsByIds(["RET 9"])).map((r) => r.id)).toEqual(["RET 9", "RET 10"]);
-    expect(http.request.mock.calls[0][0].params).toEqual({ ids: "RET 9" });
+  it("a missing next_url on page 1 THROWS AmphoraListingUnreadable — never an answer without the record", async () => {
+    http.request.mockResolvedValueOnce({ data: { return_orders: [] } });
+    const error = await getAmphoraReturnsByIds(["RET 9"], ctx()).catch((e) => e);
+    expect(error).toBeInstanceOf(AmphoraListingUnreadable);
+    expect(error.failure).toMatchObject({ kind: "shape", page: 1, caller: "parcel-refresh", resource: "returns", paths: ["next_url"] });
   });
 
-  it("never sends the key to another host, never loops, never guesses a shape", async () => {
-    http.request.mockResolvedValueOnce(page(["RET 1"], "https://elsewhere.test/returns?cursor=2"));
-    await expect(getAmphoraReturnsByOrderName("#100")).rejects.toThrow(/leaves/);
-    expect(http.request).toHaveBeenCalledTimes(1);
+  it("an empty next_url, an unknown body or a record that fails the schema throws; so does a cursor that leaves the host or repeats", async () => {
+    const cases: Array<[unknown, string]> = [
+      [{ data: { return_orders: [ret("RET 9")], next_url: "" } }, "shape"],
+      [{ data: { returns: [ret("RET 9")], next_url: null } }, "shape"],
+      [returnsPage([ret("RET 9", { items: undefined })], null), "shape"],
+      [returnsPage([ret("RET 9")], "https://elsewhere.test/returns?cursor=2"), "cursor"],
+      [returnsPage([ret("RET 9")], RETURNS + "?ids=RET%209"), "cursor"],
+    ];
+    for (const [answer, kind] of cases) {
+      http.request.mockReset();
+      http.request.mockResolvedValueOnce(answer);
+      const error = await getAmphoraReturnsByIds(["RET 9"], ctx()).catch((e) => e);
+      expect(error).toBeInstanceOf(AmphoraListingUnreadable);
+      expect(error.failure.kind).toBe(kind);
+      expect(http.request).toHaveBeenCalledTimes(1); // the key never went anywhere else
+    }
+  });
+
+  it("an exhausted budget throws AmphoraBudgetExhausted before any request — a distinct class from unreadable", async () => {
+    const error = await getAmphoraReturnsByIds(["RET 9"], ctx(Budget.of(500))).catch((e) => e);
+    expect(error).toBeInstanceOf(AmphoraBudgetExhausted);
+    expect(error).toBeInstanceOf(AmphoraReadFailed);
+    expect(error).not.toBeInstanceOf(AmphoraListingUnreadable);
+    expect(error.failure).toMatchObject({ kind: "budget-exhausted", page: 1 });
+    expect(http.request).not.toHaveBeenCalled();
+  });
+
+  it("the caller's deadline propagates: each request's timeout is what remains, at most 10 s", async () => {
+    http.request.mockResolvedValueOnce(returnsPage([ret("RET 9")], null));
+    await getAmphoraReturnsByIds(["RET 9"], ctx(Budget.of(4_000, () => 1_000)));
+    expect(http.request.mock.calls[0][0]).toMatchObject({ timeout: 4_000, maxRedirects: 0 });
+  });
+
+  it("no ids: no request, an empty complete answer; a duplicate or more than 50 is a programming error", async () => {
+    expect(await getAmphoraReturnsByIds([], ctx())).toEqual([]);
+    await expect(getAmphoraReturnsByIds(["RET 1", "RET 1"], ctx())).rejects.toThrow(/duplicate/);
+    await expect(getAmphoraReturnsByIds(Array.from({ length: 51 }, (_, i) => `RET ${i}`), ctx())).rejects.toThrow(/at most 50/);
+    expect(http.request).not.toHaveBeenCalled();
+  });
+});
+
+describe("GET /returns by order name", () => {
+  it("one name and several names read every page with order_names", async () => {
+    http.request
+      .mockResolvedValueOnce(returnsPage([ret("RET 1")], `${RETURNS}?cursor=2`))
+      .mockResolvedValueOnce(returnsPage([ret("RET 2")], null));
+    expect((await getAmphoraReturnsByOrderName("#313001", ctx())).map((r) => r.id)).toEqual(["RET 1", "RET 2"]);
+    expect(http.request.mock.calls[0][0].params).toEqual({ order_names: "#313001" });
 
     http.request.mockReset();
-    const again = `${BASE}/Shameless/returns?cursor=2`;
-    http.request.mockResolvedValueOnce(page(["RET 1"], again)).mockResolvedValueOnce(page(["RET 2"], again));
-    await expect(getAmphoraReturnsByOrderName("#100")).rejects.toThrow(/repeated/);
+    http.request.mockResolvedValueOnce(returnsPage([ret("RET 3")], null));
+    expect((await getAmphoraReturnsByOrderNames(["#1", "#2"], ctx())).map((r) => r.id)).toEqual(["RET 3"]);
+    expect(http.request.mock.calls[0][0].params).toEqual({ order_names: "#1,#2" });
+  });
+});
 
-    expect(() => nextAmphoraPage(BASE, "returns?cursor=2")).toThrow(/unknown shape/);
-    expect(nextAmphoraPage(BASE, null)).toBeNull();
+describe("GET /orders by name (the #RSV- read-back)", () => {
+  it("reads every page of /orders, validated as orders", async () => {
+    http.request
+      .mockResolvedValueOnce(ordersPage([order("API x-1", "#RSV-1")], `${ORDERS}?cursor=2`))
+      .mockResolvedValueOnce(ordersPage([order("API x-2", "#RSV-2")], null));
+    const read = await getAmphoraOrdersByNames(["#RSV-1", "#RSV-2"], { caller: "stock-hold-observe", budget: Budget.of(25_000) });
+    expect(read.map((o) => [o.id, o.name, o.internal_status])).toEqual([
+      ["API x-1", "#RSV-1", "PROCESSING_RESERVED_STOCK"],
+      ["API x-2", "#RSV-2", "PROCESSING_RESERVED_STOCK"],
+    ]);
+    expect(http.request.mock.calls[0][0]).toMatchObject({ url: ORDERS, params: { order_names: "#RSV-1,#RSV-2" } });
+  });
+
+  it("a missing next_url or a missing `orders` array throws — never an empty list (the old pager read both as 'no order')", async () => {
+    for (const data of [{ orders: [order("API x-1", "#RSV-1")] }, { next_url: null }]) {
+      http.request.mockReset();
+      http.request.mockResolvedValueOnce({ data });
+      const error = await getAmphoraOrdersByNames(["#RSV-1"], { caller: "lifecycle-amphora-reserve", budget: Budget.of(25_000) }).catch((e) => e);
+      expect(error).toBeInstanceOf(AmphoraListingUnreadable);
+      expect(error.failure).toMatchObject({ kind: "shape", resource: "orders", caller: "lifecycle-amphora-reserve" });
+    }
   });
 });

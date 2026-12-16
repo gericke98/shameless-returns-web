@@ -64,11 +64,11 @@ function authorize(req: Request): "ok" | "invalid" | ServiceNotConfigured {
  * Anything else — ours but unstored, absent, or a failed read — is the reason
  * to alert: an unknown id is never dropped silently.
  */
-async function unstoredReturn(returnId: string): Promise<string | null> {
+async function unstoredReturn(returnId: string, budget: Budget): Promise<string | null> {
   if (returnId === "") return "the payload carries no return id";
   let record: { external_id: string | null } | undefined;
   try {
-    record = (await getAmphoraReturnsByIds([returnId])).find((r) => r.id === returnId);
+    record = (await getAmphoraReturnsByIds([returnId], { caller: "amphora-webhook", budget })).find((r) => r.id === returnId);
   } catch (error) {
     return `no return shipment stores this id, and reading it from Amphora failed: ${describeError(error)}`;
   }
@@ -81,6 +81,8 @@ async function unstoredReturn(returnId: string): Promise<string | null> {
 }
 
 export async function POST(req: Request) {
+  // The handler's ONE budget: its by-id read (orphan or refresh) and the write.
+  const budget = Budget.of(WEBHOOK_BUDGET_MS);
   const auth = authorize(req);
   if (auth instanceof ServiceNotConfigured) {
     console.error(`[amphora-webhook] refusing every request: ${auth.message}`);
@@ -113,7 +115,7 @@ export async function POST(req: Request) {
   const parcel = await registrationOfAmphoraReturn(returnId);
 
   if (!parcel) {
-    const why = await unstoredReturn(returnId);
+    const why = await unstoredReturn(returnId, budget);
     if (why === null) return NextResponse.json({ message: "ignored" });
     console.warn(`[amphora-webhook] orphan return ${returnId || "(no id)"}: ${why}`);
     await enqueueOpsAlert({
@@ -137,7 +139,7 @@ export async function POST(req: Request) {
   // Authorized above by the shared X-Secret (F1 spec §11, G1), for the
   // order of the parcel that stores the id.
   const job = verifiedByAmphoraSecret({ id: parcel.orderId });
-  const outcome = await refreshRegistration(job, parcel.registrationId, Budget.of(WEBHOOK_BUDGET_MS));
+  const outcome = await refreshRegistration(job, parcel.registrationId, budget);
   switch (outcome.kind) {
     case "refreshed":
       // After the commit: the parcel emails it recorded go to the executor.

@@ -35,7 +35,9 @@ import "server-only";
 // refused, so no caller can create a legacy parcel without a decision.
 import { sql } from "drizzle-orm";
 import { readQuery } from "@/db/drizzle";
-import { getAmphoraReturnsByIds, getAmphoraReturnsByOrderNames, type AmphoraReturn } from "@/lib/server/amphora";
+import { Budget } from "@/lib/budget";
+import { getAmphoraReturnsByIds, getAmphoraReturnsByOrderNames } from "@/lib/server/amphora";
+import { LISTING_BUDGET_MS, type ListedReturn } from "@/lib/server/amphoraListing";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { cancellableAccepted } from "@/lib/submissionStates";
 
@@ -75,8 +77,11 @@ export async function backfillCandidates(): Promise<BackfillCandidate[]> {
 }
 
 /** Our live record for this order (H1): ours by `external_id`, not finished. Applied to both reads. */
-const liveFor = (orderId: string) => (r: AmphoraReturn) =>
+const liveFor = (orderId: string) => (r: ListedReturn) =>
   r.external_id === orderId && !FINISHED.has(String(r.internal_status));
+
+/** One complete listing read (every page, or a thrown typed failure) within the CLI listing budget. */
+const backfillRead = () => ({ caller: "backfill-amphora-ids" as const, budget: Budget.of(LISTING_BUDGET_MS) });
 
 function chunks<T>(items: readonly T[]): T[][] {
   const out: T[][] = [];
@@ -111,24 +116,24 @@ export async function backfillAmphoraReturnIds(
   }
 
   // 1. By order name, 50 names per call.
-  const byName: AmphoraReturn[] = [];
+  const byName: ListedReturn[] = [];
   for (const names of chunks(Array.from(new Set(lookable.map((c) => c.orderName!))))) {
-    byName.push(...(await getAmphoraReturnsByOrderNames(names)));
+    byName.push(...(await getAmphoraReturnsByOrderNames(names, backfillRead())));
   }
   const named = new Map(lookable.map((c) => [c.submissionId, byName.filter(liveFor(c.orderId))]));
 
   // 2. Confirm every candidate record by id, 50 ids per call.
   const ids = Array.from(new Set(Array.from(named.values()).flat().map((r) => String(r.id))));
-  const byId = new Map<string, AmphoraReturn>();
+  const byId = new Map<string, ListedReturn>();
   for (const page of chunks(ids)) {
-    for (const r of await getAmphoraReturnsByIds(page)) byId.set(String(r.id), r);
+    for (const r of await getAmphoraReturnsByIds(page, backfillRead())) byId.set(r.id, r);
   }
   const confirmed = new Map(
     lookable.map((c) => [
       c.submissionId,
       Array.from(new Set(named.get(c.submissionId)!.map((r) => String(r.id))))
         .map((id) => byId.get(id))
-        .filter((r): r is AmphoraReturn => r !== undefined && liveFor(c.orderId)(r)),
+        .filter((r): r is ListedReturn => r !== undefined && liveFor(c.orderId)(r)),
     ])
   );
 

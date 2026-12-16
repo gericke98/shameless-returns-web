@@ -12,6 +12,7 @@ import "server-only";
 import { sql } from "drizzle-orm";
 import { FatalError } from "workflow";
 import { readQuery } from "@/db/drizzle";
+import { Budget } from "@/lib/budget";
 import type { DispatchOutcome, LifecycleScope } from "@/lib/lifecycle/effects";
 import {
   amphoraOrderIdFromShopifyId,
@@ -30,6 +31,9 @@ import { classifyTransportError, describeBody, httpAnswerOf, PROVIDER_TIMEOUT_MS
 
 export type ShipmentMethod = "AMPHORA" | "CORREOS" | "SELF";
 
+/** Each read-back is one complete listing read within one provider call's time (a failed read throws its typed failure). */
+const readContext = () => ({ caller: "lifecycle-amphora-create" as const, budget: Budget.of(PROVIDER_TIMEOUT_MS) });
+
 /** The frozen request: the lane, the order name the read-back searches by, the body as sent. */
 export type AmphoraCreateRequest = {
   method: ShipmentMethod;
@@ -46,7 +50,10 @@ export type AmphoraReturnEvidence = {
   order_id?: string | null;
 };
 
-export const amphoraEvidence = (ret: AmphoraReturn): AmphoraReturnEvidence => ({
+/** The fields the evidence reads: from a write's answer (`AmphoraReturn`) or a validated listing read (`ListedReturn`). */
+type EvidenceFields = Pick<AmphoraReturn, "carrier" | "carrier_number" | "carrier_url" | "internal_status" | "order_id">;
+
+export const amphoraEvidence = (ret: EvidenceFields): AmphoraReturnEvidence => ({
   carrier: ret.carrier ?? null,
   carrier_number: ret.carrier_number ?? null,
   carrier_url: ret.carrier_url ?? null,
@@ -133,13 +140,13 @@ export function amphoraCreateEffect(scope: LifecycleScope, shipmentId: string): 
 
     async reconcile(row) {
       const request = row.request as AmphoraCreateRequest;
-      const all = await getAmphoraReturnsByOrderName(request.orderName);
+      const all = await getAmphoraReturnsByOrderName(request.orderName, readContext());
       const found = all.find((r) => r.external_id === submissionId);
       return found ? { kind: "confirmed", externalId: String(found.id), evidence: amphoraEvidence(found) } : { kind: "absent" };
     },
 
     async adopt(returnId) {
-      const found = (await getAmphoraReturnsByIds([returnId])).find((r) => r.id === returnId);
+      const found = (await getAmphoraReturnsByIds([returnId], readContext())).find((r) => r.id === returnId);
       if (!found) throw new FatalError(`Amphora has no return ${returnId}`);
       if (found.external_id !== submissionId) {
         throw new FatalError(`Amphora return ${returnId} carries external_id ${found.external_id}, not submission ${submissionId}`);

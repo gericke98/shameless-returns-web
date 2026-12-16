@@ -794,7 +794,7 @@ describe("amphora_create", () => {
       { id: "RET 7", external_id: SUB, internal_status: "APROVED", carrier: "DHL", carrier_number: "JD1", carrier_url: "https://dhl/JD1" },
     ]);
     expect(await run("amphora_create", "", amphoraCreateEffect(scope, SHIP))).toMatchObject({ status: "confirmed", externalId: "RET 7" });
-    expect(amphora.byName).toHaveBeenCalledWith("#100");
+    expect(amphora.byName).toHaveBeenCalledWith("#100", { caller: "lifecycle-amphora-create", budget: expect.anything() });
     expect(await q(`SELECT sh.id, r.amphora_return_id, r.amphora_external_id, r.locator, r.carrier, r.carrier_url FROM parcel_registrations r JOIN return_shipments sh ON sh.registration_id = r.id ORDER BY sh.id`)).toEqual([
       { id: SHIP, amphora_return_id: "RET 7", amphora_external_id: SUB, locator: "JD1", carrier: "DHL", carrier_url: "https://dhl/JD1" },
       { id: OTHER_SHIP, amphora_return_id: null, amphora_external_id: null, locator: null, carrier: null, carrier_url: null },
@@ -818,7 +818,7 @@ describe("amphora_create", () => {
     });
     amphora.byIds.mockResolvedValueOnce([RET7]);
     expect(await run("amphora_create", "", amphoraCreateEffect(scope, SHIP))).toMatchObject({ status: "confirmed", externalId: "RET 7" });
-    expect(amphora.byIds).toHaveBeenCalledWith(["RET 7"]);
+    expect(amphora.byIds).toHaveBeenCalledWith(["RET 7"], { caller: "lifecycle-amphora-create", budget: expect.anything() });
     expect(await effect("amphora_create")).toMatchObject({ state: "resolved", resolution: "confirmed", external_id: "RET 7" });
     expect((await effect("amphora_create")).applied_at).not.toBeNull();
     expect((await q(`SELECT r.amphora_return_id FROM parcel_registrations r JOIN return_shipments sh ON sh.registration_id = r.id WHERE sh.id = $1`, [SHIP]))[0].amphora_return_id).toBe("RET 7");

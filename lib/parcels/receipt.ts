@@ -18,7 +18,7 @@ import "server-only";
 // registration lock, and the gate/sweep read it for their typed outcomes.
 import { sql, type SQL } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
-import { getAmphoraReturnsByIds, type AmphoraReturn } from "@/lib/server/amphora";
+import type { ListedReturn } from "@/lib/server/amphoraListing";
 import type { SystemTarget, WriteCapability } from "@/lib/server/identity";
 import { WAREHOUSE_STATUSES, parseAmphoraStamp } from "@/lib/autoApproveGate";
 import { everVerified } from "@/lib/trackingAttemptStates";
@@ -145,7 +145,7 @@ export type CountObservation =
  * count; every SKU's received units must parse, or the whole count is
  * unreadable (never a partial supply).
  */
-export function observeCount(ret: Pick<AmphoraReturn, "internal_status" | "time_processed" | "items">): CountObservation {
+export function observeCount(ret: Pick<ListedReturn, "internal_status" | "time_processed" | "items">): CountObservation {
   const status = String(ret.internal_status ?? "").trim().toUpperCase();
   if (!WAREHOUSE_STATUSES.has(status)) return { kind: "not_in_warehouse", status: status || "(empty)" };
   if (parseAmphoraStamp(ret.time_processed) == null) return { kind: "not_counted" };
@@ -431,16 +431,6 @@ const earliest = (stamps: unknown[]): Date | null => {
   const ms = stamps.filter((s) => s !== null && s !== undefined).map((s) => new Date(s as string).getTime()).filter(Number.isFinite);
   return ms.length ? new Date(Math.min(...ms)) : null;
 };
-
-/** Amphora records by their ids, 50 per call (the API's limit). Absent = not returned (e.g. cancelled). */
-export async function amphoraReturnsByIds(ids: readonly string[]): Promise<Map<string, AmphoraReturn>> {
-  const unique = Array.from(new Set(ids));
-  const out = new Map<string, AmphoraReturn>();
-  for (let i = 0; i < unique.length; i += 50) {
-    for (const r of await getAmphoraReturnsByIds(unique.slice(i, i + 50))) out.set(String(r.id), r);
-  }
-  return out;
-}
 
 /** One SKU of one parcel: what was counted, reserved, still owed, and in total declared. */
 export type SkuBalance = { sku: string; received: number; reserved: number; unreserved: number; declared: number };

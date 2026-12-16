@@ -298,7 +298,7 @@ describe("F2 — only a refreshed observation authorizes", () => {
     for (const kind of ["stale-observation", "number-claim-lost", "membership-changed"] as const) {
       expect(observationHold({ kind, ...base })).toMatchObject({ kind: "wait", wait: "observation-refused" });
     }
-    expect(observationHold({ kind: "unreadable", ...base, error: "503" })).toMatchObject({ kind: "wait" });
+    expect(observationHold({ kind: "unreadable", ...base, error: "503", failure: null })).toMatchObject({ kind: "wait" });
     expect(observationHold({ kind: "not-refreshable", registrationId: "r", reason: "not-live", why: "x" })).toMatchObject({ kind: "wait" });
   });
 });

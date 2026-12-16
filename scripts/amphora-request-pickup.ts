@@ -4,39 +4,49 @@
  * Amphora will not book a courier for an API-created return until a human tells
  * them a day and a time slot — `POST /returns` has no field for one, so every
  * return we create sits APROVED with no carrier until someone opens a ticket
- * and asks (see scripts/watch-amphora-carriers.ts for who is stranded). They
- * told us on 2026-08-03 that a pickup needs **three days' notice**, so the date
- * you pass has to clear that or it is refused silently.
+ * and asks. They told us on 2026-08-03 that a pickup needs **three days'
+ * notice**, so the date you pass has to clear that or it is refused silently.
  *
  * One open ticket is allowed per (type, order): this replies on the existing
  * thread when there is one and opens a new one when there is not, so it is safe
- * to re-run over the same orders.
+ * to re-run over the same returns.
  *
  *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/amphora-request-pickup.ts \
- *     --date "jueves 6 de agosto" --dry-run '#310761'
+ *     --date "jueves 6 de agosto" --dry-run 'RET 179000000000000009'
+ *
+ * Identity (plan 2026-12-16-f4-merge-main D7-A): every target is named by a
+ * STABLE id, never by a name or a position.
+ *   · The return is given by its Amphora return id and read by that id, one
+ *     complete read (lib/server/amphoraListing.ts: every page, or exit 1 with
+ *     why). Records are unique by id; an id Amphora does not list is reported.
+ *   · The ticket is looked up on the return's own Amphora ORDER id
+ *     (`order_id`, "SHP <id>": a ticket is bound to an order, amphora.ts
+ *     "Tickets"), and named by its own id (`gap`). More than one open pickup
+ *     ticket on that order, or one without an id, is ambiguous: refused for
+ *     that return, never resolved by position.
  *
  * The collection address is read from Amphora's own return record rather than
  * our DB, so what we quote them is what they already hold.
  *
  * READ-ONLY until follow-up F-C (plan 2026-12-14). The ticket WRITE path
- * (`tickets/add_message`, `tickets/create`) is removed, not flagged off: it
- * chose the return by order NAME and the ticket by position, and ticket writes
- * are one-way. F-C restores it targeting the Amphora order id and a return
- * chosen by its id. Until then a run without --dry-run is refused, and
- * --dry-run prints the payloads it would have sent. Output is diagnostic only.
- *
- * The listing is read through the complete reader (lib/server/amphoraListing.ts):
- * every page, or exit 1 with why.
+ * (`tickets/add_message`, `tickets/create`) stays removed, not flagged off:
+ * ticket writes are one-way. A run without --dry-run is refused, and
+ * --dry-run prints the payloads it would have sent, with the ids they target.
+ * Output is diagnostic only.
  */
 import { readFileSync } from "fs";
 import { join } from "path";
+import { Budget } from "@/lib/budget";
 import { describeError } from "@/lib/describeError";
 import {
+  AMPHORA_RETURNS,
   describeListingFailure,
   LISTING_BUDGET_MS,
-  readAmphoraReturns,
+  readAmphoraListing,
   type ListedReturn,
+  type ListingFailure,
 } from "@/lib/server/amphoraListing";
+import { amphoraCall } from "@/lib/server/amphoraTransport";
 
 const AGENT_ENV = join(
   process.env.HOME ?? "",
@@ -74,32 +84,27 @@ type AmphoraReturn = ListedReturn & {
 };
 
 type Ticket = {
-  order_name?: string;
   zendesk_id?: string;
   subcategory?: string;
   is_closed?: boolean;
-  /** Amphora's ticket id for add_message; `gap` and `legacy_gap` hold it. */
-  gap?: string;
-  legacy_gap?: string;
+  /** Amphora's ticket id for add_message (`gap`; `legacy_gap` on older tickets). */
+  gap?: string | null;
+  legacy_gap?: string | null;
 };
 
-async function amphora<T>(
-  path: string,
-  init?: { method: string; body?: unknown }
-): Promise<T> {
-  const res = await fetch(`${BASE}/${encodeURIComponent(TENANT)}${path}`, {
-    method: init?.method ?? "GET",
-    headers: {
-      "x-api-key": API_KEY,
-      Accept: "application/json",
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
-    },
-    ...(init?.body ? { body: JSON.stringify(init.body) } : {}),
+/** The one Amphora configuration of this run: the script's own credentials. */
+const CONFIG = { base: BASE, tenant: TENANT, apiKey: API_KEY, shopName: "" };
+
+/** `tickets/get` (a documented read, a POST) on one Amphora ORDER id, through the shared transport. */
+async function ticketsOf(amphoraOrderId: string): Promise<Ticket[]> {
+  const got = await amphoraCall<{ tickets?: Ticket[] }>(CONFIG, "POST", `${BASE}/${encodeURIComponent(TENANT)}/tickets/get`, {
+    body: { entity_id: amphoraOrderId },
+    timeout: 10_000,
   });
-  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
-  const text = await res.text();
-  return (text ? JSON.parse(text) : {}) as T;
+  return got?.tickets ?? [];
 }
+
+const PICKUP_SUBCATEGORY = "order chn_ret";
 
 const days = (stamp: string | null | undefined) => {
   if (!stamp) return null;
@@ -211,82 +216,88 @@ async function main() {
   };
   const date = value("--date", "");
   const slot = value("--slot", "09:00-18:00");
-  const orders = argv.filter(
+  const returnIds = argv.filter(
     (a, i) => !a.startsWith("--") && !["--date", "--slot"].includes(argv[i - 1])
   );
 
   if (!dryRun) {
     console.error(
-      "Refused: this script is read-only until follow-up F-C (plan 2026-12-14). Its ticket write path " +
-        "picked the return by order name and the ticket by position, and a ticket cannot be unsent, so it " +
-        "was removed until it targets the Amphora order id and a return chosen by its id. " +
-        "Run with --dry-run to print the payloads, then send them by hand."
+      "Refused: this script is read-only until follow-up F-C (plan 2026-12-14). A ticket cannot be " +
+        "unsent, so its write path stays removed until F-C restores it. " +
+        "Run with --dry-run to print the payloads and the return and ticket ids they target, then send them by hand."
     );
     process.exitCode = 1;
     return;
   }
   if (!date && !reassigning) throw new Error(`--date is required, e.g. --date "jueves 6 de agosto"`);
-  if (orders.length === 0) throw new Error("pass at least one order, e.g. '#310761'");
+  if (returnIds.length === 0) throw new Error("pass at least one Amphora return id, e.g. 'RET 179000000000000009'");
+  if (new Set(returnIds).size !== returnIds.length) throw new Error("a return id is given twice");
+  if (returnIds.length > 50) throw new Error(`${returnIds.length} return ids: at most 50 per run`);
 
-  // Every page, with this script's own credentials.
-  const listing = await readAmphoraReturns(
-    { kind: "all" },
-    {
+  // The named returns, by id, every page; and the whole listing for the
+  // stranded count quoted in the text. Each read is complete or nothing.
+  const read = (query: Parameters<typeof readAmphoraListing>[1]) =>
+    readAmphoraListing(AMPHORA_RETURNS, query, {
       caller: "amphora-request-pickup",
-      deadline: Date.now() + LISTING_BUDGET_MS,
-      config: { base: BASE, tenant: TENANT, apiKey: API_KEY, shopName: "" },
-    }
-  );
-  if (!listing.ok) {
-    console.error(`Amphora listing unreadable — nothing printed: ${describeListingFailure(listing.failure)}`);
+      budget: Budget.of(LISTING_BUDGET_MS),
+      config: CONFIG,
+    });
+  const refuse = (failure: ListingFailure) => {
+    console.error(`Amphora listing unreadable — nothing printed: ${describeListingFailure(failure)}`);
     process.exitCode = 1;
-    return;
-  }
+  };
+  const named = await read({ kind: "ids", ids: returnIds });
+  if (!named.ok) return refuse(named.failure);
+  const listing = await read({ kind: "all" });
+  if (!listing.ok) return refuse(listing.failure);
   const all = listing.records as AmphoraReturn[];
+  const byId = new Map((named.records as AmphoraReturn[]).map((r) => [r.id, r]));
   // Counts ONLY returns we created through the Company API (`external_id` set)
-  // that are still carrier-less. It is deliberately NOT the number
-  // watch-amphora-carriers.ts prints: that script resolves ownership against our
-  // orders table and so also counts the ones Amphora re-created in their UI,
-  // which carry no external_id. Under-counting is the safe direction for text
-  // that goes into a ticket.
+  // that are still carrier-less, so it leaves out the ones Amphora re-created
+  // in their UI, which carry no external_id. Under-counting is the safe
+  // direction for text that goes into a ticket.
   const stranded = all.filter(
     (r) => r.external_id && !r.carrier && !["CANCELLED", "FINISHED"].includes(r.internal_status)
   ).length;
 
-  for (const order of orders) {
-    const r = all.find((x) => x.name === order);
+  for (const returnId of returnIds) {
+    const r = byId.get(returnId);
     if (!r) {
-      console.log(`\n${order}: no Amphora return found — skipped`);
+      console.log(`\n${returnId}: Amphora lists no return with this id — skipped`);
       continue;
     }
     const waiting = Math.round(days(r.time) ?? 0);
 
-    // A read: the documented tickets/get POST.
-    const got = await amphora<{ tickets?: Ticket[] }>("/tickets/get", {
-      method: "POST",
-      body: { entity_id: order },
-    });
-    const open = (got.tickets ?? []).find(
-      (t) => t.subcategory === "order chn_ret" && !t.is_closed
-    );
-
-    if (chasing && !open) {
-      console.log(`\n${order}: no open ticket to chase — skipped`);
+    // The order's tickets, by the return's own Amphora order id.
+    const open = (await ticketsOf(r.order_id)).filter((t) => t.subcategory === PICKUP_SUBCATEGORY && !t.is_closed);
+    if (open.length > 1) {
+      const ids = open.map((t) => t.gap ?? t.legacy_gap ?? "(no id)").join(", ");
+      console.log(`\n${returnId}: ${open.length} open pickup tickets on order ${r.order_id} (${ids}) — ambiguous, skipped`);
+      continue;
+    }
+    const ticket = open[0] ?? null;
+    const ticketId = ticket ? (ticket.gap ?? ticket.legacy_gap ?? null) : null;
+    if (ticket && !ticketId) {
+      console.log(`\n${returnId}: the open pickup ticket on order ${r.order_id} carries no id — skipped`);
       continue;
     }
 
-    const action = open ? "add_message" : "create";
-    const ticketId = open?.gap ?? open?.legacy_gap;
+    if (chasing && !ticket) {
+      console.log(`\n${returnId}: no open ticket to chase on order ${r.order_id} — skipped`);
+      continue;
+    }
+
+    const action = ticket ? "add_message" : "create";
     const message = reassigning
       ? reassign(r, waiting)
       : chasing
         ? chase(r, date, slot)
-        : open
+        : ticket
           ? reply(r, date, slot, waiting, stranded)
           : opener(r, date, slot, waiting, stranded);
 
-    console.log(`\n${"═".repeat(100)}\n${order}  →  WOULD tickets/${action} (not sent: read-only until F-C)` +
-      (open ? `  (zendesk ${open.zendesk_id}, id "${ticketId}")` : "  (new thread)") +
+    console.log(`\n${"═".repeat(100)}\n${returnId} (${r.name ?? "no name"}, order ${r.order_id})  →  WOULD tickets/${action} (not sent: read-only until F-C)` +
+      (ticket ? `  (ticket id "${ticketId}", zendesk ${ticket.zendesk_id ?? "?"})` : "  (new thread on that order)") +
       `\n${"═".repeat(100)}\n${message}`);
   }
 }

@@ -71,6 +71,8 @@ export function fakeProviders() {
   const sent: Sent[] = [];
   const behaviour: ProviderBehaviour = {};
   const amphoraReturns = new Map<string, any>();
+  /** Listing-only fields per return (order_id, items): the write answers above carry neither. */
+  const amphoraListed = new Map<string, Record<string, unknown>>();
   /** Amphora orders (reserve_stock holds), by Amphora's id. */
   const amphoraOrders = new Map<string, any>();
   /** Shopify returns created, by id (read back by `ReturnById`). */
@@ -205,6 +207,11 @@ export function fakeProviders() {
         carrier_url: auto ? "https://ups.example/1Z999" : null,
       };
       amphoraReturns.set(id, ret);
+      // What only the LISTING carries (the write's answer is unchanged).
+      amphoraListed.set(id, {
+        order_id: config.data?.return_order?.order_id ?? null,
+        items: (config.data?.return_order?.items ?? []).map((i: any) => ({ sku: i.sku ?? null, product_id: null, quantity: i.quantity, quantity_received: 0 })),
+      });
       return { data: { return_order: ret } };
     }
     const approve = path.match(/\/returns\/([^/]+)\/approve$/);
@@ -220,6 +227,11 @@ export function fakeProviders() {
       }
       const ret = { ...amphoraReturns.get(id), id, internal_status: "APROVED", ...config.data?.carrier_data };
       amphoraReturns.set(id, ret);
+      // What only the LISTING carries (the write's answer is unchanged).
+      amphoraListed.set(id, {
+        order_id: config.data?.return_order?.order_id ?? null,
+        items: (config.data?.return_order?.items ?? []).map((i: any) => ({ sku: i.sku ?? null, product_id: null, quantity: i.quantity, quantity_received: 0 })),
+      });
       return { data: { return_order: ret } };
     }
     // Orders (company-api.yaml tag "Orders"): Amphora picks the id
@@ -280,7 +292,21 @@ export function fakeProviders() {
       const return_orders = [...amphoraReturns.values()].filter(
         (r) => (ids.length === 0 || ids.includes(r.id)) && (name === undefined || r.name === name)
       );
-      return { data: { return_orders, next_url: null } };
+      // A complete listing document (lib/server/amphoraListing.ts ListedReturnSchema): every required key present.
+      const listed = return_orders.map((r) => ({
+        time: null,
+        time_approved: null,
+        time_received: null,
+        time_processed: null,
+        time_carrier_delivered: null,
+        carrier: null,
+        carrier_number: null,
+        carrier_url: null,
+        items: [],
+        ...amphoraListed.get(r.id),
+        ...r,
+      }));
+      return { data: { return_orders: listed, next_url: null } };
     }
     throw new Error(`fake axios.request: unexpected ${config.method} ${config.url}`);
   };
@@ -300,6 +326,7 @@ export function fakeProviders() {
     reset() {
       sent.length = 0;
       amphoraReturns.clear();
+      amphoraListed.clear();
       amphoraOrders.clear();
       shopifyReturns.clear();
       for (const k of Object.keys(behaviour)) delete (behaviour as any)[k];

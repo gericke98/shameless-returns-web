@@ -13,6 +13,7 @@ import { FatalError } from "workflow";
 import { readQuery } from "@/db/drizzle";
 import { correosTrackingUrl } from "@/lib/correosLabel";
 import type { DispatchOutcome, LifecycleScope, ReconcileOutcome } from "@/lib/lifecycle/effects";
+import { Budget } from "@/lib/budget";
 import { approveAmphoraReturn, getAmphoraReturnsByIds, type AmphoraCarrierData, type AmphoraReturn } from "@/lib/server/amphora";
 import { STATUS_RANK } from "@/lib/registrationFacts";
 import { changeKey, collectionApproveKey } from "@/lib/methodChange/keys";
@@ -49,11 +50,21 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
  * (`internal_status` ranked APROVED or later on the frozen id).
  */
 async function approvedWithOurs(request: AmphoraApproveRequest) {
-  const ret = (await getAmphoraReturnsByIds([request.returnId])).find((r) => r.id === request.returnId);
+  const ret = (await readReturn(request.returnId)) ?? undefined;
   return { ret, ours: !!ret && approvedAsRequested(ret, request) };
 }
 
-function approvedAsRequested(ret: AmphoraReturn, request: AmphoraApproveRequest): boolean {
+/**
+ * The return Amphora holds under this id, by one complete by-id read (unique
+ * by id), or null when the complete read does not list it. A failed read
+ * throws its typed failure (lib/server/amphoraListing.ts).
+ */
+async function readReturn(returnId: string) {
+  const read = await getAmphoraReturnsByIds([returnId], { caller: "lifecycle-amphora-approve", budget: Budget.of(PROVIDER_TIMEOUT_MS) });
+  return read.find((r) => r.id === returnId) ?? null;
+}
+
+function approvedAsRequested(ret: Pick<AmphoraReturn, "id" | "internal_status" | "carrier_number">, request: AmphoraApproveRequest): boolean {
   if (ret.id !== request.returnId) return false;
   if (request.carrierData === null) return (STATUS_RANK[String(ret.internal_status).toUpperCase()] ?? 0) >= STATUS_RANK.APROVED;
   return ret.internal_status !== "PENDING" && sameTrackingNumber(ret.carrier_number, request.carrierData.carrier_number);
@@ -175,7 +186,7 @@ export function amphoraApproveEffect(
     if (String(change.shipment_id) !== shipmentId) throw new FatalError(`method change ${changeId} froze another shipment`);
     if (change.state !== "committed") throw new FatalError(`method change ${changeId} is ${change.state}, not committed`);
     const returnId = String(change.amphora_return_id);
-    const held = (await getAmphoraReturnsByIds([returnId])).find((r) => r.id === returnId);
+    const held = await readReturn(returnId);
     if (!held || String(held.internal_status).toUpperCase() !== "PENDING") {
       throw new FatalError(`Amphora holds ${returnId} as ${held?.internal_status ?? "nothing"}, not PENDING: no collection approve`);
     }

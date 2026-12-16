@@ -19,6 +19,7 @@ import "server-only";
 import { sql } from "drizzle-orm";
 import { FatalError } from "workflow";
 import { readQuery } from "@/db/drizzle";
+import { Budget } from "@/lib/budget";
 import type { DispatchOutcome, LifecycleScope } from "@/lib/lifecycle/effects";
 import { cancelAmphoraOrder, getAmphoraOrdersByNames } from "@/lib/server/amphora";
 import { CANCELLED_STATUS } from "@/lib/stockHolds/status";
@@ -40,7 +41,11 @@ export function amphoraReserveReleaseEffect(
 ): ProviderEffect<AmphoraReleaseRequest> {
   /** Our order as Amphora holds it now, read by OUR name and matched on its id. */
   async function readOrder(request: AmphoraReleaseRequest): Promise<{ status: string | null } | null> {
-    const found = orderNamed(await getAmphoraOrdersByNames([request.amphoraName], { timeout: PROVIDER_TIMEOUT_MS }), request.amphoraName).find(
+    const read = await getAmphoraOrdersByNames([request.amphoraName], {
+      caller: "lifecycle-amphora-reserve-release",
+      budget: Budget.of(PROVIDER_TIMEOUT_MS),
+    });
+    const found = orderNamed(read, request.amphoraName).find(
       (o) => String(o.id) === request.amphoraOrderId
     );
     return found ? { status: found.internal_status ? String(found.internal_status).toUpperCase() : null } : null;

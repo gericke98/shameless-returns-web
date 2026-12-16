@@ -34,7 +34,7 @@ import "server-only";
 // writes nothing.
 import { sql, type SQL } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
-import type { AmphoraReturn } from "@/lib/server/amphora";
+import type { ListedReturn } from "@/lib/server/amphoraListing";
 import type { SystemTarget } from "@/lib/server/identity";
 import { paymentTaken, settlementEligible } from "@/lib/submissionStates";
 import { milestoneKey, type JourneyMilestone } from "@/lib/registrationFacts";
@@ -58,8 +58,9 @@ export type StripePaymentRead = {
 export type CutoverProviders = {
   /** Every Shopify return of the order (all pages), each with its manifest; or why it could not be read. */
   orderReturns(orderGid: string): Promise<{ ok: true; returns: ShopifyReturnRead[] } | { ok: false; error: string }>;
-  amphoraByOrderNames(names: string[]): Promise<AmphoraReturn[]>;
-  amphoraByIds(ids: string[]): Promise<AmphoraReturn[]>;
+  /** Complete reads (lib/server/amphoraListing.ts): every page, or a thrown typed failure. */
+  amphoraByOrderNames(names: string[]): Promise<ListedReturn[]>;
+  amphoraByIds(ids: string[]): Promise<ListedReturn[]>;
   /** Stripe's PaymentIntent, read by its id (Q1); or why it could not be read. */
   paymentIntent(id: string): Promise<{ ok: true; intent: StripePaymentRead } | { ok: false; error: string }>;
 };

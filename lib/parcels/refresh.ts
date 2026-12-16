@@ -27,7 +27,8 @@ import { describeError } from "@/lib/describeError";
 import { parseAmphoraStamp } from "@/lib/autoApproveGate";
 import { decideFacts, UNKNOWN_CARRIER, type FactDecision } from "@/lib/registrationFacts";
 import { collectionClaimable } from "@/lib/parcels/collectionFact";
-import { getAmphoraReturnsByIds, type AmphoraReturn } from "@/lib/server/amphora";
+import { getAmphoraReturnsByIds } from "@/lib/server/amphora";
+import { AmphoraReadFailed, type ListedReturn, type ListingFailure } from "@/lib/server/amphoraListing";
 import type { WriteCapability } from "@/lib/server/identity";
 import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
 import { claimsNumber } from "@/lib/trackingAttemptStates";
@@ -43,7 +44,7 @@ export type RefreshOutcome =
       registrationId: string;
       orderId: string;
       /** The read the facts were written from (callers decide from the same read). */
-      record: AmphoraReturn;
+      record: ListedReturn;
       observation: CountObservation;
       decision: FactDecision;
       /** Effect rows this refresh inserted (milestones, incident) — to dispatch after commit. */
@@ -60,7 +61,13 @@ export type RefreshOutcome =
   | { kind: "number-claim-lost"; registrationId: string; orderId: string }
   | { kind: typeof MEMBERSHIP_CHANGED; registrationId: string; orderId: string }
   | { kind: "absent"; registrationId: string; orderId: string; amphoraReturnId: string }
-  | { kind: "unreadable"; registrationId: string; orderId: string; error: string }
+  /**
+   * The by-id read failed, so nothing is known about the record — never
+   * `absent`, which only a COMPLETE read can prove. `failure` is the reader's
+   * typed failure (budget-exhausted or provider-unreadable); null when the
+   * read threw anything else.
+   */
+  | { kind: "unreadable"; registrationId: string; orderId: string; error: string; failure: ListingFailure | null }
   /**
    * Nothing to read: `missing` (no such registration), `not-live` (cancelled
    * or superseded since the caller chose it), `no-amphora-id` (live, but no
@@ -158,15 +165,18 @@ export async function refreshRegistrations(
 
   for (let i = 0; i < readable.length; i += 50) {
     const page = readable.slice(i, i + 50);
-    let records: Map<string, AmphoraReturn>;
+    let records: Map<string, ListedReturn>;
     try {
+      // One complete by-id read under the caller's total budget: every page,
+      // or a thrown typed failure. Records are unique by id.
       const read = await getAmphoraReturnsByIds(
         page.map((s) => s.amphoraReturnId!),
-        () => budget.call("an Amphora read")
+        { caller: "parcel-refresh", budget }
       );
-      records = new Map(read.map((r) => [String(r.id), r]));
+      records = new Map(read.map((r) => [r.id, r]));
     } catch (error) {
-      for (const s of page) out.set(s.id, { kind: "unreadable", registrationId: s.id, orderId: s.orderId, error: describeError(error) });
+      const failure = error instanceof AmphoraReadFailed ? error.failure : null;
+      for (const s of page) out.set(s.id, { kind: "unreadable", registrationId: s.id, orderId: s.orderId, error: describeError(error), failure });
       continue;
     }
     for (const s of page) {
@@ -191,7 +201,7 @@ export async function refreshRegistrations(
 export async function writeObservedFacts(
   job: WriteCapability,
   registrationId: string,
-  observed: { factVersion: number; record: AmphoraReturn }
+  observed: { factVersion: number; record: ListedReturn }
 ): Promise<RefreshOutcome> {
   const s = (await storedFacts([registrationId])).get(registrationId);
   if (!s) return { kind: "not-refreshable", registrationId, reason: "missing", why: "no such registration" };
@@ -204,7 +214,7 @@ export async function writeObservedFacts(
 }
 
 /** The read-back's explicit order id ("SHP <n>"), trimmed; null when it names none. */
-const orderIdOf = (record: AmphoraReturn): string | null => String(record.order_id ?? "").trim() || null;
+const orderIdOf = (record: ListedReturn): string | null => String(record.order_id ?? "").trim() || null;
 
 /** One registration (the webhook's trigger). */
 export async function refreshRegistration(job: WriteCapability, id: string, budget: Budget): Promise<RefreshOutcome> {
@@ -213,7 +223,7 @@ export async function refreshRegistration(job: WriteCapability, id: string, budg
 }
 
 /** The CAS write of one read (step 3). */
-async function writeFacts(job: WriteCapability, s: Stored, record: AmphoraReturn): Promise<RefreshOutcome> {
+async function writeFacts(job: WriteCapability, s: Stored, record: ListedReturn): Promise<RefreshOutcome> {
   const decision = decideFacts(
     {
       status: s.status,

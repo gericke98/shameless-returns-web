@@ -156,7 +156,10 @@ export async function getOrdersWithUnsettledReturns() {
     // who paid their own postage permanently last. `orders.id` is the raw
     // Shopify order id, sequential across all lanes, and uniform.
     orderBy: (o, { sql }) => [sql`${o.id} asc`],
-    with: { products: { where: eq(productsOrder.confirmed, true) } },
+    // Lines by productsorder id, ascending (review F5): a capped run admits
+    // the first lines that fit, so which lines those are must be decided here,
+    // not by whatever order Postgres hands the join back in.
+    with: { products: { where: eq(productsOrder.confirmed, true), orderBy: (p, { asc }) => [asc(p.id)] } },
   });
   return rows.filter((order) => order.products.some((p) => !p.refunded));
 }

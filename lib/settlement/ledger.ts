@@ -68,10 +68,10 @@ const replayWindow = sql.raw(`interval '${ROOT_REFUND_REPLAY_HOURS} hours'`);
  * hand (`manual`: Santi settled it himself; nothing of it is ever planned or
  * sent again). A `release`d hold blocks nothing.
  */
+const blockingHoldOf = (bh: SQL, submissionId: SQL) =>
+  sql`${bh}.submission_id = ${submissionId} AND (${bh}.resolved_at IS NULL OR ${bh}.resolution = 'manual')`;
 const blockingHold = (submissionId: SQL) => sql`EXISTS (
-  SELECT 1 FROM settlement_holds bh
-   WHERE bh.submission_id = ${submissionId}
-     AND (bh.resolved_at IS NULL OR bh.resolution = 'manual'))`;
+  SELECT 1 FROM settlement_holds bh WHERE ${blockingHoldOf(sql`bh`, submissionId)})`;
 
 /** A2: an operator owns the submission (`holder = 'manual'`): nothing automated touches it. */
 const takenByHand = (submissionId: SQL) => sql`EXISTS (
@@ -146,6 +146,62 @@ export async function operationsOf(submissionId: string): Promise<Operation[]> {
     )
   );
   return rows.map(toOperation);
+}
+
+/**
+ * Every operation that touches these rows, whatever submission holds it and
+ * whatever that submission's state (review F6): by the operation's own
+ * members, and by membership of its submission's lines. Unlike
+ * `submissionsOfRows` it does not depend on the row's CURRENT accepted
+ * binding, so a historical reconciliation record, a cancelled submission's
+ * operations and an ambiguous binding's operations all show. Read-only.
+ */
+/**
+ * What `claim` checks beyond the op's own state and its predecessor (Codex
+ * P1), read with the SAME SQL predicates, as data: the submission's blocking
+ * holds (open, or resolved by hand), its holder, and whether the op's frozen
+ * request is a shape `claim` refuses (A3, `legacyShape`). Read-only: the
+ * preview combines it with the shared readiness (lib/settlement/execution.ts).
+ */
+export type ExecutionEligibility = {
+  blockingHolds: Array<{ id: string; cause: string; resolution: string | null }>;
+  holder: string | null;
+  legacyShape: boolean;
+};
+
+export async function operationsTouchingRows(
+  productsorderIds: readonly number[]
+): Promise<Array<Operation & { submissionState: string; submissionProvenance: string | null; eligibility: ExecutionEligibility }>> {
+  if (productsorderIds.length === 0) return [];
+  const ids = JSON.stringify(productsorderIds);
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT o.*, s.state AS submission_state, s.provenance AS submission_provenance, s.holder AS submission_holder,
+             ${legacyShape(sql`o`)} AS legacy_shape,
+             (SELECT COALESCE(jsonb_agg(jsonb_build_object('id', bh.id, 'cause', bh.cause, 'resolution', bh.resolution)
+                                        ORDER BY bh.created_at, bh.id), '[]'::jsonb)
+                FROM settlement_holds bh WHERE ${blockingHoldOf(sql`bh`, sql`o.submission_id`)}) AS blocking_holds
+        FROM settlement_operations o
+        JOIN return_submissions s ON s.id = o.submission_id
+       WHERE o.members && ARRAY(SELECT (jsonb_array_elements_text(${ids}::jsonb))::int)
+          OR o.submission_id IN (
+               SELECT sl.submission_id FROM submission_lines sl
+                WHERE sl.productsorder_id IN (SELECT (jsonb_array_elements_text(${ids}::jsonb))::int))
+       ORDER BY o.submission_id, o.created_at, o.scope_key
+    `)
+  );
+  return rows.map((r) => ({
+    ...toOperation(r),
+    submissionState: String(r.submission_state),
+    submissionProvenance: r.submission_provenance == null ? null : String(r.submission_provenance),
+    eligibility: {
+      blockingHolds: (typeof r.blocking_holds === "string" ? JSON.parse(r.blocking_holds) : r.blocking_holds ?? []).map(
+        (h: any) => ({ id: String(h.id), cause: String(h.cause), resolution: h.resolution == null ? null : String(h.resolution) })
+      ),
+      holder: r.submission_holder == null ? null : String(r.submission_holder),
+      legacyShape: r.legacy_shape === true,
+    },
+  }));
 }
 
 export type SubmissionForAdmission = {

@@ -43,3 +43,6 @@ next-env.d.ts
 
 # Playwright MCP scratch output
 .playwright-mcp/
+
+# read-only reconciliation reports (hold order ids) — plan 2026-12-14
+/.reconcile/

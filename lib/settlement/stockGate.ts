@@ -25,7 +25,7 @@ export async function exchangeCoverage(
   // (ledger.earlierExchangeDemand). drizzle/0014 makes it total; a missing one
   // is not "earliest".
   const earlier = await earlierExchangeDemand(submissionId);
-  if (!earlier) return { kind: "unreadable", reason: "no-accepted-at" };
+  if (!earlier) return { kind: "unreadable", failure: { kind: "no-accepted-at", submissionId } };
   const read = await readAvailable(
     lines.map((l) => l.variantGid),
     earlier.map((e) => e.variantGid)
@@ -39,13 +39,21 @@ export async function exchangeCoverage(
  * open promise already accepted. The basket belongs to no accepted submission
  * yet, so it is never part of that demand.
  */
-export async function acceptCoverage(basket: readonly DemandLine[]): Promise<Assessment> {
-  const earlier = await openExchangeDemand();
+export async function acceptCoverage(
+  basket: readonly DemandLine[],
+  /**
+   * A preview's simulation only (Codex P1): the demand of would-be legacy
+   * submissions the simulated run accepted before this one, which the ledger
+   * does not hold. Armed callers pass nothing.
+   */
+  simulatedEarlier: readonly DemandLine[] = []
+): Promise<Assessment> {
+  const earlier = [...(await openExchangeDemand()).map(demandLine), ...simulatedEarlier];
   const read = await readAvailable(
     basket.map((l) => l.variantGid),
     earlier.map((e) => e.variantGid)
   );
-  return assess(read, basket, earlier.map(demandLine));
+  return assess(read, basket, earlier);
 }
 
 /**
@@ -60,7 +68,7 @@ export async function lineCoverage(line: DemandLine, siblings: readonly DemandLi
     [line.variantGid],
     [...siblings.map((l) => l.variantGid), ...earlier.map((e) => e.variantGid)]
   );
-  if (!read.ok) return { kind: "unreadable", reason: read.reason };
+  if (!read.ok) return { kind: "unreadable", failure: read.failure };
   const skuOf = (gid: string) => read.skuOf.get(variantGid(gid) ?? "");
   const sku = skuOf(line.variantGid);
   const basket = [line, ...siblings.filter((l) => skuOf(l.variantGid) === sku)];

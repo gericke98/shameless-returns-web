@@ -4,6 +4,7 @@ import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { systemTarget } from "@/lib/server/identity";
 import { describeError } from "@/lib/describeError";
+import { AmphoraListingUnreadable, describeListingFailure } from "@/lib/server/amphoraListing";
 
 /**
  * Detect short receipts and queue their ops alerts.
@@ -30,7 +31,27 @@ export async function GET(req: Request) {
     // A sweep that keeps failing detects nothing, silently. One alert per UTC
     // day of failure: loud enough to notice, not every 15 minutes.
     const day = new Date().toISOString().slice(0, 10);
-    await enqueueOpsAlerts([
+    if (error instanceof AmphoraListingUnreadable) {
+      // The listing could not be read completely (plan 2026-12-14, C1): its
+      // own key per failure kind, through this same catch.
+      const kind = error.failure.kind;
+      const { failed } = await enqueueOpsAlerts([
+        {
+          dedupeKey: `amphora-listing:receipt-shortfalls:${kind}:${day}`,
+          subject: `[returns] AMPHORA LISTING UNREADABLE — short-receipt sweep (${kind}, ${day})`,
+          body: [
+            `The short-receipt sweep could not read Amphora's complete returns listing, so it`,
+            `detected, opened and resolved nothing this run.`,
+            ``,
+            `First failure today: ${describeListingFailure(error.failure)}`,
+            ``,
+            `It runs every 15 minutes and refuses until every page reads cleanly.`,
+          ].join("\n"),
+        },
+      ]);
+      return NextResponse.json({ error: "amphora listing unreadable", failure: kind, alertsNotQueued: failed }, { status: 502 });
+    }
+    const { failed } = await enqueueOpsAlerts([
       {
         dedupeKey: `receipt-shortfalls-failing:${day}`,
         subject: `[returns] SHORT-RECEIPT SWEEP FAILING (${day})`,
@@ -44,6 +65,6 @@ export async function GET(req: Request) {
         ].join("\n"),
       },
     ]);
-    return NextResponse.json({ error: "sweep failed" }, { status: 502 });
+    return NextResponse.json({ error: "sweep failed", alertsNotQueued: failed }, { status: 502 });
   }
 }

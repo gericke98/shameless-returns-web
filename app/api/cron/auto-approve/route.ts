@@ -1,13 +1,20 @@
 import { NextResponse } from "next/server";
-import { getAmphoraReturns } from "@/lib/server/amphora";
+import {
+  describeListingFailure,
+  LISTING_BUDGET_MS,
+  readAmphoraReturns,
+} from "@/lib/server/amphoraListing";
+import { previewAutoApprove } from "@/lib/server/autoApprovePreview";
+import { autoApproveConfig } from "@/lib/server/autoApproveConfig";
 import {
   getOrdersWithUnsettledReturns,
   getReturnStatusesByIds,
   getVariantSkusByIds,
 } from "@/db/queries";
-import { matchConflictAlert, matchReturnsToOrderIds } from "@/lib/amphoraReturnMatch";
+import { matchConflictAlert, matchReturnsToOrderIds, autoApproveReportableConflicts } from "@/lib/amphoraReturnMatch";
 import { decideAutoApprove, type GateLine } from "@/lib/autoApproveGate";
-import { submissionForRow } from "@/lib/settlement/legacy";
+import { admitUnderCap, capReached, countsAgainstCap } from "@/lib/autoApproveCap";
+import { submissionForRow, uncachedLegacyDeps } from "@/lib/settlement/legacy";
 import { systemTarget } from "@/lib/server/identity";
 import { submissionOfRow } from "@/lib/settlement/ledger";
 import { settleSubmission } from "@/lib/settlement/settle";
@@ -27,6 +34,17 @@ import { describeError } from "@/lib/describeError";
  * DRY BY DEFAULT. `AUTO_APPROVE_ENABLED` must be set to "true" before a single
  * euro moves, so deploying this route does nothing until someone deliberately
  * arms it.
+ *
+ * Three explicit modes (plan 2026-12-14, D1–D4):
+ *   · `manual-dry` (`?dry=1`): writes nothing and sends nothing — no conflict
+ *     outbox entry, no alert, no legacy submission, no hold. It returns the
+ *     real admission decisions for every outstanding order (D4).
+ *   · `unarmed` (the schedule while AUTO_APPROVE_ENABLED is not "true"):
+ *     today's report, its conflict alerts, and the listing-failure alert, so
+ *     a broken schedule is still heard.
+ *   · `armed`: settles.
+ * Every mode reads Amphora's COMPLETE listing or does no listing-dependent
+ * work at all.
  */
 // 300 gives the run room; it is no longer what keeps a payout from happening
 // twice. Every external effect is an operation in the settlement ledger,
@@ -41,56 +59,67 @@ export const dynamic = "force-dynamic";
  *  yet run is finished by /api/cron/settlement-recovery. */
 const BUDGET_MS = 40_000;
 
-/**
- * Read a non-negative integer from the environment.
- *
- * The empty string is checked BEFORE `Number()`, because `Number("")` is 0 and
- * `0 >= 0` passes — so a variable added in the Vercel dashboard and left blank
- * would silently mean "grace period: none", and a return marked RECEIVED sixty
- * seconds ago would settle. Blank is not a number; it is an absent value, and
- * an absent value takes the default.
- */
-function intEnv(name: string, fallback: number): number {
-  const value = (process.env[name] ?? "").trim();
-  if (value === "") return fallback;
-  const raw = Number(value);
-  return Number.isFinite(raw) && raw >= 0 ? raw : fallback;
-}
-
 export async function GET(req: Request) {
   if (!verifyCronRequest(req)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
   const url = new URL(req.url);
+  const runStartedAt = Date.now();
   // Armed only by an explicit env var. An operator who deploys and forgets gets
   // a report, not a hundred payouts.
-  const dry =
-    url.searchParams.get("dry") === "1" || process.env.AUTO_APPROVE_ENABLED !== "true";
-  const cap = intEnv("AUTO_APPROVE_MAX_PER_RUN", 25);
-  const graceDays = intEnv("AUTO_APPROVE_GRACE_DAYS", 2);
+  const mode: "manual-dry" | "unarmed" | "armed" =
+    url.searchParams.get("dry") === "1"
+      ? "manual-dry"
+      : process.env.AUTO_APPROVE_ENABLED === "true"
+        ? "armed"
+        : "unarmed";
+  const dry = mode !== "armed";
+  const { cap, graceDays } = autoApproveConfig();
 
-  let returns;
-  try {
-    returns = await getAmphoraReturns();
-  } catch (error: any) {
-    console.error("[auto-approve] could not list returns:", describeError(error));
-    return NextResponse.json({ error: "Amphora unreachable" }, { status: 502 });
+  // Every page, or nothing (plan 2026-12-14): a return listed only on page 2
+  // is owed exactly like one on page 1.
+  const listing = await readAmphoraReturns(
+    { kind: "all" },
+    { caller: "auto-approve", deadline: runStartedAt + LISTING_BUDGET_MS }
+  );
+  const listedAt = Date.now();
+  if (!listing.ok) {
+    const failure = listing.failure;
+    console.error("[auto-approve] Amphora listing unreadable:", describeListingFailure(failure));
+    let alertsNotQueued = 0;
+    if (mode !== "manual-dry") {
+      const day = new Date().toISOString().slice(0, 10);
+      ({ failed: alertsNotQueued } = await enqueueOpsAlerts([
+        {
+          dedupeKey: `amphora-listing:auto-approve:${failure.kind}:${day}`,
+          subject: `[returns] AMPHORA LISTING UNREADABLE — auto-approve (${failure.kind}, ${day})`,
+          body: [
+            `Auto-approve could not read Amphora's complete returns listing, so it settled,`,
+            `recorded and queued nothing this run (mode: ${mode}).`,
+            ``,
+            `First failure today: ${describeListingFailure(failure)}`,
+          ].join("\n"),
+        },
+      ]));
+    }
+    return NextResponse.json(
+      { error: "Amphora listing unreadable", failure: failure.kind, mode, alertsNotQueued },
+      { status: 502 }
+    );
   }
 
   // A conflicted Amphora record is refused by the matcher, so its order finds no
   // record here and is held. The alert is queued; /api/cron/ops-alerts delivers it.
-  const { matches, conflicts } = matchReturnsToOrderIds(returns);
-  const amphoraByOrderId = new Map(matches.map((m) => [m.orderId, m.ret]));
+  const { matches, conflicts } = matchReturnsToOrderIds(listing.records);
+  const amphoraByOrderId = new Map(matches.map((m) => [m.orderId, m]));
   const orders = await getOrdersWithUnsettledReturns();
   // Report what is ours: any conflict involving a record we created, and one
   // among Amphora's own records only when this run would otherwise settle it.
-  const owedIds = new Set(orders.map((o: any) => String(o.id)));
-  const { failed: alertsNotQueued } = await enqueueOpsAlerts(
-    conflicts
-      .filter((c) => c.createdByUs || (c.orderId !== null && owedIds.has(c.orderId)))
-      .map(matchConflictAlert)
-  );
+  const reportable = autoApproveReportableConflicts(conflicts, new Set(orders.map((o: any) => String(o.id))));
+  // A manual dry run queues nothing: it lists what it WOULD have alerted.
+  const { failed: alertsNotQueued } =
+    mode === "manual-dry" ? { failed: 0 } : await enqueueOpsAlerts(reportable.map(matchConflictAlert));
 
   // One batched Shopify read for the whole run, not one per order.
   const allReturnIds = orders.flatMap((o: any) =>
@@ -124,6 +153,37 @@ export async function GET(req: Request) {
     return NextResponse.json({ error: "Shopify unreachable" }, { status: 502 });
   }
 
+  if (mode === "manual-dry") {
+    // D4: the real gate and the real admission reads for EVERY outstanding
+    // order, uncapped and unbudgeted, plus the capped forecast. Nothing is
+    // written or sent, on a conflict, a throw or anything else.
+    const readsDoneAt = Date.now();
+    const preview = await previewAutoApprove({
+      orders,
+      amphoraByOrderId,
+      shopifyReturnStatus,
+      skusById,
+      now: new Date(),
+      graceDays,
+      cap,
+      // Uncached (review F4): a cold fee cache must not be WRITTEN by a dry run.
+      deps: uncachedLegacyDeps,
+    });
+    return NextResponse.json({
+      mode,
+      dry: true,
+      listing: { pages: listing.pages, records: listing.records.length, rawCount: listing.rawCount, duplicates: listing.duplicates },
+      ...preview,
+      conflictsWouldAlert: reportable.map((c) => ({ kind: c.kind, amphoraId: c.amphoraId, dedupeKey: matchConflictAlert(c).dedupeKey })),
+      timingsMs: {
+        listing: listedAt - runStartedAt,
+        reads: readsDoneAt - listedAt,
+        decisions: Date.now() - readsDoneAt,
+        total: Date.now() - runStartedAt,
+      },
+    });
+  }
+
   const held: Array<{ order: string; reason: string }> = [];
   /** Admitted, not yet paid: in flight, goods pending, or unresolved. */
   const unfinished: Array<{ order: string; row: number; status: string }> = [];
@@ -133,8 +193,9 @@ export async function GET(req: Request) {
   let budgetExhausted = false;
   const startedAt = Date.now();
 
+  // The capacity rules are shared with the preview's capped forecast (lib/autoApproveCap.ts).
   for (const order of orders as any[]) {
-    if (settledCount >= cap) {
+    if (capReached(cap, settledCount)) {
       capped = true;
       break;
     }
@@ -162,7 +223,7 @@ export async function GET(req: Request) {
 
       const verdict = decideAutoApprove({
         lines,
-        amphora: (amphoraByOrderId.get(String(order.id)) as any) ?? null,
+        amphora: amphoraByOrderId.get(String(order.id))?.ret ?? null,
         shopifyReturnStatus,
         now: new Date(),
         graceDays,
@@ -179,8 +240,9 @@ export async function GET(req: Request) {
       // when armed: a dry run writes nothing.
       const bySubmission = new Map<string, number[]>();
       const lineIds = verdict.lines.map((line) => Number(line.id));
-      if (lineIds.length > cap - settledCount) capped = true;
-      for (const id of lineIds.slice(0, Math.max(0, cap - settledCount))) {
+      const { take, cut } = admitUnderCap(lineIds, cap, settledCount);
+      if (cut) capped = true;
+      for (const id of take) {
         if (dry) {
           const existing = await submissionOfRow(id);
           settledCount += 1;
@@ -208,7 +270,7 @@ export async function GET(req: Request) {
           deadline: startedAt + BUDGET_MS,
         });
         for (const line of report.lines) {
-          if (line.status.startsWith("held:")) {
+          if (!countsAgainstCap(line.status)) {
             held.push({ order: label, reason: line.status });
             continue;
           }
@@ -278,6 +340,7 @@ export async function GET(req: Request) {
     capped,
     budgetExhausted,
     dry,
+    mode,
     conflicts: conflicts.length,
     alertsNotQueued,
   });

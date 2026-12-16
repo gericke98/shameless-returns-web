@@ -14,11 +14,16 @@
  *   1. has a carrier landed on any of the stranded returns yet?
  *   2. are the escalation tickets still open?
  *
- *   npx tsx scripts/watch-amphora-carriers.ts
- *   npx tsx scripts/watch-amphora-carriers.ts --stale-hours 4
+ *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/watch-amphora-carriers.ts
+ *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/watch-amphora-carriers.ts --stale-hours 4
  *
  * Read-only: it performs GETs plus the documented `tickets/get` POST, and
- * creates, approves and cancels nothing.
+ * creates, approves and cancels nothing. Its output is diagnostic only.
+ *
+ * The listing is read through the complete reader (lib/server/amphoraListing.ts,
+ * plan 2026-12-14): every page, or exit 1 with why. Its identity defects
+ * (tickets looked up by order name, sections keyed by object) are follow-up
+ * F-C.
  *
  * Credentials come from the environment, falling back to the shameless-agent
  * .env where the Amphora keys already live (they are not in this project's
@@ -31,6 +36,12 @@ import { join } from "path";
 import { matchReturnsToOrderIds } from "../lib/amphoraReturnMatch";
 import { isInternationalOrder } from "../lib/countries";
 import { describeError } from "@/lib/describeError";
+import {
+  describeListingFailure,
+  LISTING_BUDGET_MS,
+  readAmphoraReturns,
+  type ListedReturn,
+} from "@/lib/server/amphoraListing";
 
 const AGENT_ENV = join(
   process.env.HOME ?? "",
@@ -59,17 +70,7 @@ const BASE =
   process.env.AMPHORA_COMPANY_API_URL ||
   "https://api.amphoralogistics.com/prod-integrations-api";
 
-type AmphoraReturn = {
-  id: string;
-  name: string | null;
-  external_id: string | null;
-  internal_status: string;
-  carrier: string | null;
-  carrier_number: string | null;
-  carrier_url: string | null;
-  time: string | null;
-  time_approved: string | null;
-};
+type AmphoraReturn = ListedReturn;
 
 async function amphora<T>(
   path: string,
@@ -89,7 +90,7 @@ async function amphora<T>(
 }
 
 /** Hours since an Amphora timestamp, or null when it never happened. */
-function hoursSince(stamp: string | null): number | null {
+function hoursSince(stamp: string | null | undefined): number | null {
   if (!stamp) return null;
   // Amphora sends both bare local times and offset-aware ones; treat a bare
   // stamp as UTC rather than as the machine's zone, so this reads the same on a
@@ -147,10 +148,22 @@ async function main() {
   const flag = process.argv.indexOf("--stale-hours");
   const staleHours = flag > -1 ? Number(process.argv[flag + 1]) : 2;
 
-  const body = await amphora<{ return_orders?: AmphoraReturn[]; returns?: AmphoraReturn[] }>(
-    "/returns"
+  // Every page, with this script's own credentials.
+  const listing = await readAmphoraReturns(
+    { kind: "all" },
+    {
+      caller: "watch-amphora-carriers",
+      deadline: Date.now() + LISTING_BUDGET_MS,
+      config: { base: BASE, tenant: TENANT, apiKey: API_KEY, shopName: "" },
+    }
   );
-  const all = body.return_orders ?? body.returns ?? [];
+  if (!listing.ok) {
+    console.error(`Amphora listing unreadable — nothing reported: ${describeListingFailure(listing.failure)}`);
+    process.exitCode = 1;
+    return;
+  }
+  const all = listing.records;
+  console.log(`Amphora listing: ${listing.pages} page(s), ${all.length} return(s).`);
 
   // Everything that refers to one of our orders, whether we created it or
   // Amphora re-created it in their UI (which nulls `external_id`).
@@ -284,7 +297,8 @@ async function main() {
   }
 }
 
-main().catch((err) => {
+/** Settles when the run is over; the smoke test (tests/amphoraScripts.test.ts) awaits it. */
+export const done = main().catch((err) => {
   console.error("watch-amphora-carriers failed:", describeError(err));
   process.exitCode = 2;
 });

@@ -7,6 +7,7 @@
 // `deps`, so a script outside Next can build the same terms.
 //
 // NOT "use server".
+import { randomUUID } from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
 import type { orders, productsOrder } from "@/db/schema";
 import { buildAgreement, type Agreement } from "@/lib/agreement";
@@ -16,6 +17,7 @@ import { resolveFee, type FeeTable } from "@/lib/fees";
 import type { OrderItem, Product } from "@/types";
 import { readReturnFacts } from "./facts";
 import { returnOwnerProblem } from "./returnOwnership";
+import { stockFailureReason, type StockFailure } from "@/lib/stockCoverage";
 
 type Row = typeof productsOrder.$inferSelect;
 
@@ -29,6 +31,102 @@ type Order = typeof orders.$inferSelect;
 
 export const idListOf = (ids: number[]) =>
   sql`(SELECT (jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))::int)`;
+
+/**
+ * Evidence admission needed and did not get (review F1): typed, so a preview
+ * knows it is incomplete without reading a hold reason's text. `unreadable`:
+ * the read failed; `missing`: it answered, without the thing asked for.
+ * Every required read reports one (Codex P0-1): a Shopify return or paying
+ * order that answered "none" is `missing`; a database read that failed while
+ * resolving a replacement order's payment root is `db-payment-root`
+ * `unreadable` — distinct from a PROVEN invalid relationship (a cycle), which
+ * is a decision and carries no gap.
+ */
+export type EvidenceGap =
+  | {
+      source: "shopify-return" | "shopify-paying-order" | "db-payment-root";
+      /** The identity asked for: a Shopify return gid, or an order id. */
+      id: string;
+      gap: "unreadable" | "missing";
+    }
+  | {
+      source: "amphora-stock";
+      /** The replacement variants the stock check asked about (review F9: identity, never failure text). */
+      variants: string[];
+      gap: "unreadable";
+      /** Why, as a closed classification with safe metadata only. */
+      failure: StockFailure;
+    };
+
+/** The sources admission reads its evidence from. */
+export type EvidenceSource = EvidenceGap["source"];
+
+/**
+ * One read admission actually made (Codex P2): which source, the identities
+ * asked, and the wall-clock window measured around that call — never a window
+ * of anything else, and never one made up when no read happened.
+ */
+export type EvidenceRead = {
+  /**
+   * This call's own id, minted when the call starts (rule 4): the same call
+   * keeps it through copies and serialization, and two calls never share it —
+   * even with identical sources, ids asked and timestamps.
+   */
+  callId: string;
+  source: EvidenceSource;
+  /** A Shopify return gid, an order id, or the replacement variants a stock check asked about. */
+  asked: string[];
+  startedAt: string;
+  finishedAt: string;
+  /** How the call ENDED: it returned (whatever it answered) or threw. */
+  outcome: "answered" | "threw";
+  /**
+   * Whether it obtained its evidence — separate from how it ended (Codex P2):
+   * classified by the source from what it answered (a proven invalid
+   * relationship is complete evidence; an unreadable or missing answer is
+   * not). A call that threw obtained nothing.
+   */
+  evidence: "complete" | "incomplete";
+};
+
+export type EvidenceClassifier<T> = (value: T) => EvidenceRead["evidence"];
+
+/**
+ * Runs one evidence read and reports it to `observe` when it ends, whether it
+ * answered or threw — so the call is known even when the preparation that made
+ * it later fails.
+ */
+export async function observed<T>(
+  observe: ((read: EvidenceRead) => void) | undefined,
+  source: EvidenceSource,
+  asked: string[],
+  run: () => Promise<T>,
+  classify: EvidenceClassifier<T>
+): Promise<T> {
+  const callId = randomUUID();
+  const startedAt = new Date().toISOString();
+  let outcome: EvidenceRead["outcome"] = "threw";
+  let evidence: EvidenceRead["evidence"] = "incomplete";
+  try {
+    const value = await run();
+    outcome = "answered";
+    evidence = classify(value);
+    return value;
+  } finally {
+    observe?.({ callId, source, asked, startedAt, finishedAt: new Date().toISOString(), outcome, evidence });
+  }
+}
+
+/** A Shopify return read is complete evidence only when Shopify answered WITH the return. */
+export const returnEvidence: EvidenceClassifier<Awaited<ReturnType<typeof readReturnFacts>>> = (r) =>
+  r.ok && r.value ? "complete" : "incomplete";
+
+/** A gap as one report line, from its structured fields only (never an error's text). */
+export function describeGap(g: EvidenceGap): string {
+  return g.source === "amphora-stock"
+    ? `amphora-stock ${stockFailureReason(g.failure)} for ${g.variants.join(", ")}`
+    : `${g.source} ${g.id}`;
+}
 
 /** Where the legacy terms read the fee table and the catalogue from. The app
  *  passes its cached readers; a script outside Next passes uncached ones. */
@@ -65,8 +163,10 @@ export async function legacyTerms(
   order: Order,
   basket: Row[],
   all: Row[],
-  deps: LegacyDeps
-): Promise<{ ok: true; terms: LegacyTerms } | { ok: false; held: string }> {
+  deps: LegacyDeps,
+  /** Told of the evidence read this makes (a preview's source timings); nothing else changes. */
+  observe?: (read: EvidenceRead) => void
+): Promise<{ ok: true; terms: LegacyTerms } | { ok: false; held: string; unreadable?: EvidenceGap }> {
   if (basket.length === 0) return { ok: false, held: "empty-basket" };
   const returns = new Set(basket.map((r) => r.return_id));
   if (returns.size !== 1 || !basket[0].return_id) return { ok: false, held: "legacy-not-one-return" };
@@ -77,8 +177,14 @@ export async function legacyTerms(
 
   // Fulfillment line items from the return itself, by its return line item.
   const returnId = String(basket[0].return_id);
-  const ret = await readReturnFacts(returnId);
-  if (!ret.ok || !ret.value) return { ok: false, held: `shopify-unreadable:${returnId}` };
+  const ret = await observed(observe, "shopify-return", [returnId], () => readReturnFacts(returnId), returnEvidence);
+  if (!ret.ok || !ret.value) {
+    return {
+      ok: false,
+      held: `shopify-unreadable:${returnId}`,
+      unreadable: { source: "shopify-return", id: returnId, gap: ret.ok ? "missing" : "unreadable" },
+    };
+  }
   const foreign = ownerProblem(basket, ret.value.orderGid);
   if (foreign) return { ok: false, held: foreign };
   const fulfillmentOf = ret.value.fulfillmentByReturnLine;

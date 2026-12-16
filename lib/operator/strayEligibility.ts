@@ -19,8 +19,8 @@
 // NOT "use server".
 import { sql, type SQL } from "drizzle-orm";
 import { rowNotHeldBySettlement } from "@/lib/server/submissionScope";
-import type { ListedAmphoraReturn, AmphoraReturnsListing } from "@/lib/server/amphora";
-import { amphoraReturnsBoundTo } from "@/lib/server/amphora";
+import type { ListedAmphoraReturn, AmphoraReturnsListing } from "@/lib/server/amphoraListing";
+import { amphoraReturnsBoundTo } from "@/lib/server/amphoraListing";
 import type { OrderReturnsRead, ShopifyOrderReturn } from "./shopifyOrderReturns";
 
 /**

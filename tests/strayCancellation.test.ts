@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { sys } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
-import type { AmphoraReturnsListing } from "@/lib/server/amphora";
+import type { AmphoraReturnsListing } from "@/lib/server/amphoraListing";
 import type { OrderReturnsRead } from "@/lib/operator/shopifyOrderReturns";
 
 // scripts/cancel-stray-submission.ts against the REAL migrations (PGlite):
@@ -53,7 +53,11 @@ const okShopify = (returns: Array<{ id: string; status: string; lines: Array<str
 });
 const okAmphora = (records: Array<{ id: string; order_id: string; external_id: string | null; internal_status: string }> = []): AmphoraReturnsListing => ({
   ok: true,
-  records,
+  // A validated listing record carries every key R6 requires (lib/server/amphoraListing.ts).
+  records: records.map((r) => ({
+    name: null, time: null, time_approved: null, time_received: null, time_processed: null,
+    time_carrier_delivered: null, carrier: null, carrier_number: null, carrier_url: null, items: [], ...r,
+  })),
   pages: 1,
   createdAfter: "2026-11-19T09:00:00",
 });
@@ -444,7 +448,7 @@ describe("cancel-stray: every refusal, named", () => {
     process.env.AMPHORA_COMPANY_API_URL = "https://api.amphora.test/prod-integrations-api";
     http.request.mockReset();
     http.request.mockResolvedValue({ data: body });
-    const { readAmphoraReturnsSince } = await import("@/lib/server/amphora");
+    const { readAmphoraReturnsSince } = await import("@/lib/server/amphoraListing");
     const original = providers.amphoraReturnsSince;
     providers.amphoraReturnsSince = async (since) => readAmphoraReturnsSince(since);
     try {

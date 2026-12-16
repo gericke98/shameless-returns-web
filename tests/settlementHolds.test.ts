@@ -44,7 +44,7 @@ vi.mock("@/lib/server/opsAlertOutbox", () => ({
     return { failed: 0 };
   },
 }));
-const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, reason: null as string | null, reads: 0 }));
+const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, failure: null as import("@/lib/stockCoverage").StockFailure | null, reads: 0 }));
 vi.mock("@/lib/server/amphoraStock", async () => (await import("./support/amphoraStockMock")).amphoraStockModule(stock));
 
 const q = async (sql: string, params: any[] = []) => (await env.pg.query<any>(sql, params)).rows;
@@ -171,7 +171,7 @@ describe("admission reads Amphora before planning the replacement (§#4 (d))", (
 
   it("unreadable → held for this run only: no hold, no alert, no operation", async () => {
     const s = await seeded();
-    stock.reason = "amphora-http:503";
+    stock.failure = { kind: "amphora-http", status: 503 };
     expect(await admit(s.id, [1])).toEqual({ ok: false, held: "stock-unreadable:amphora-http:503" });
     expect(await holds(s.id)).toEqual([]);
     expect(await alerts()).toEqual([]);
@@ -245,9 +245,10 @@ describe("D2 is decided on the stored microseconds, never a millisecond copy (re
   it("a submission with no accepted_at is never 'earliest': unreadable, not covered", async () => {
     const s = await seeded();
     const { exchangeCoverage } = await import("@/lib/settlement/stockGate");
-    expect(await exchangeCoverage(crypto.randomUUID(), [{ variantGid: V, quantity: 1 }])).toEqual({
+    const missing = crypto.randomUUID();
+    expect(await exchangeCoverage(missing, [{ variantGid: V, quantity: 1 }])).toEqual({
       kind: "unreadable",
-      reason: "no-accepted-at",
+      failure: { kind: "no-accepted-at", submissionId: missing },
     });
     expect(await exchangeCoverage(s.id, [{ variantGid: V, quantity: 1 }])).toMatchObject({ kind: "covered" });
   });
@@ -322,12 +323,12 @@ describe("A1: Amphora authorizes every fresh orderCreate", () => {
   it("unreadable → wait: back to pending, attempt unchanged, nothing recorded; sent once readable", async () => {
     const s = await seeded();
     const exchange = (await admittedDirectly(s)).find((o) => o.kind === "exchange_order");
-    stock.reason = "amphora-transport:ECONNRESET";
+    stock.failure = { kind: "amphora-transport", class: "ECONNRESET" };
     expect(await run(exchange.id)).toBe("wait");
     expect((await ops(s.id)).find((o) => o.id === exchange.id)).toMatchObject({ state: "pending", attempt: 0, owner: null });
     expect(await holds(s.id)).toEqual([]);
     expect(await alerts()).toEqual([]);
-    stock.reason = null;
+    stock.failure = null;
     answers.SettlementOrderCreate = () => ({ data: { orderCreate: { order: orderObject(exchange.request.check), userErrors: [] } } });
     expect(await run(exchange.id)).toBe("done");
     expect((await ops(s.id)).find((o) => o.id === exchange.id)).toMatchObject({ state: "done", attempt: 1 });
@@ -338,7 +339,7 @@ describe("A1 unreadable reaches an operator through the recovery digest (review 
   it("recovery reports the reason and digests it once a day per operation; never a hold", async () => {
     const s = await seeded();
     const exchange = (await admittedDirectly(s)).find((o) => o.kind === "exchange_order");
-    stock.reason = "not-at-amphora:gid://shopify/ProductVariant/11";
+    stock.failure = { kind: "not-at-amphora", sku: "gid://shopify/ProductVariant/11" };
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
     const first = await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
     expect(first.ran).toEqual([

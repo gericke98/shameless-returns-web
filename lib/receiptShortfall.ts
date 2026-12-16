@@ -18,7 +18,8 @@
 // more.
 //
 // The answer is three-valued. `unknown` means "this cannot be decided from
-// what we have" (an unresolved SKU, an unreadable count) and is neither a
+// what we have" (an unresolved SKU, an unreadable count, an empty item list or
+// a received item without a SKU) and is neither a
 // shortfall nor proof there is none: the gate holds on it, the sweep neither
 // opens nor resolves a case on it.
 
@@ -32,7 +33,7 @@ export type ShortfallLine = {
 };
 
 export type ShortfallItem = {
-  sku: string | null;
+  sku?: string | null;
   quantity_received: number | string;
 };
 
@@ -77,10 +78,21 @@ export function shortfallsBySku(
     bucket.set(sku, (bucket.get(sku) ?? 0) + line.quantity);
   }
 
+  // Count evidence is needed only while something is still owed. Then the
+  // warehouse's item list must be readable as a whole (plan 2026-12-14, R9):
+  // an empty list, or a received item whose SKU is null or blank, cannot be
+  // pooled — dropping it would turn missing supply into zero and report a
+  // shortfall the warehouse never counted. That is `unknown`, never `short`.
+  if (pending.size > 0) {
+    if (!items || items.length === 0) return { status: "unknown", reason: "no-received-items" };
+    if (items.some((item) => String(item.sku ?? "").trim() === "")) {
+      return { status: "unknown", reason: "received-item-without-sku" };
+    }
+  }
+
   const received = new Map<string, number>();
   for (const item of items ?? []) {
     const sku = String(item.sku ?? "").trim();
-    if (!sku) continue;
     received.set(sku, (received.get(sku) ?? 0) + amphoraCount(item.quantity_received));
   }
 

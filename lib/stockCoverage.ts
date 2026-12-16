@@ -9,10 +9,59 @@
 //
 // Covered ⇔ available − earlier ≥ need, per SKU, where `earlier` is demand
 // already promised (open exchange lines of earlier-accepted submissions). An
-// unreadable stock read is a value of its own — never 0, never "enough".
+// unreadable stock read is a value of its own — never 0, never "enough" — and
+// a structured one (`StockFailure`), never an error's text.
 import { variantGid } from "@/lib/shopifyIds";
 
 export type StockRow = { productId: string; locationId: string; available: number };
+
+/**
+ * Why stock could not be judged (review F9): a closed classification, the
+ * identities it concerns (the variant or SKU asked for) and safe status
+ * metadata — never an error's message or a response body, which can carry
+ * customer details. The diagnostic detail is logged where the read failed
+ * (lib/server/amphoraStock.ts), never carried in this value.
+ */
+export type StockFailure =
+  | { kind: "amphora-not-configured" }
+  | { kind: "amphora-http"; status: number }
+  /** No HTTP answer: `class` is the error's library code or constructor name (lib/server/safeError.ts). */
+  | { kind: "amphora-transport"; class: string }
+  | { kind: "amphora-body" }
+  | { kind: "shopify-skus"; class: string; status: number | null }
+  | { kind: "bad-variant"; variant: string }
+  | { kind: "no-sku"; variant: string }
+  | { kind: "not-at-amphora" | "ambiguous" | "not-item" | "bad-count"; sku: string }
+  /** Settlement's own preconditions for a stock judgement (stockGate, run). */
+  | { kind: "no-submission"; submissionId: string }
+  | { kind: "no-accepted-at"; submissionId: string };
+
+/**
+ * The failure as the one-token reason holds and alerts have always named it
+ * (`amphora-http:503`, `not-at-amphora:<sku>`), built from the structured
+ * fields only — never from error text.
+ */
+export function stockFailureReason(f: StockFailure): string {
+  switch (f.kind) {
+    case "amphora-not-configured":
+    case "amphora-body":
+    // The submission is named by the operation or hold the reason sits on.
+    case "no-submission":
+    case "no-accepted-at":
+      return f.kind;
+    case "amphora-http":
+      return `amphora-http:${f.status}`;
+    case "amphora-transport":
+      return `amphora-transport:${f.class}`;
+    case "shopify-skus":
+      return `shopify-skus:${f.class}${f.status !== null ? `:${f.status}` : ""}`;
+    case "bad-variant":
+    case "no-sku":
+      return `${f.kind}:${f.variant}`;
+    default:
+      return `${f.kind}:${f.sku}`;
+  }
+}
 
 export type StockRead =
   | {
@@ -22,7 +71,7 @@ export type StockRead =
       /** Variant gid → its SKU, for every variant the read was asked about. */
       skuOf: Map<string, string>;
     }
-  | { ok: false; reason: string };
+  | { ok: false; failure: StockFailure };
 
 /** One line asking for a replacement variant. */
 export type DemandLine = { variantGid: string; quantity: number };
@@ -34,18 +83,18 @@ export type Coverage = { ok: true } | { ok: false; short: Shortfall[] };
 export type Assessment =
   | { kind: "covered" }
   | { kind: "short"; short: Shortfall[] }
-  | { kind: "unreadable"; reason: string };
+  | { kind: "unreadable"; failure: StockFailure };
 
 /** Units per SKU over these lines. A line whose variant has no SKU is a reason, not a zero. */
 export function need(
   lines: readonly DemandLine[],
   skuOf: ReadonlyMap<string, string>
-): { ok: true; bySku: Map<string, number> } | { ok: false; reason: string } {
+): { ok: true; bySku: Map<string, number> } | { ok: false; failure: StockFailure } {
   const bySku = new Map<string, number>();
   for (const line of lines) {
     // Either stored shape of a variant id (bare or gid) names the same variant.
     const sku = skuOf.get(variantGid(line.variantGid) ?? "");
-    if (!sku) return { ok: false, reason: `no-sku:${line.variantGid}` };
+    if (!sku) return { ok: false, failure: { kind: "no-sku", variant: line.variantGid } };
     bySku.set(sku, (bySku.get(sku) ?? 0) + line.quantity);
   }
   return { ok: true, bySku };
@@ -71,15 +120,15 @@ export function covers(
  * Earlier lines on SKUs this basket does not need cannot change the answer.
  */
 export function assess(read: StockRead, basket: readonly DemandLine[], earlier: readonly DemandLine[]): Assessment {
-  if (!read.ok) return { kind: "unreadable", reason: read.reason };
+  if (!read.ok) return { kind: "unreadable", failure: read.failure };
   const needed = need(basket, read.skuOf);
-  if (!needed.ok) return { kind: "unreadable", reason: needed.reason };
+  if (!needed.ok) return { kind: "unreadable", failure: needed.failure };
   const promised = need(earlier, read.skuOf);
-  if (!promised.ok) return { kind: "unreadable", reason: promised.reason };
+  if (!promised.ok) return { kind: "unreadable", failure: promised.failure };
   const available = new Map<string, number>();
   for (const sku of Array.from(needed.bySku.keys())) {
     const row = read.bySku.get(sku);
-    if (!row) return { kind: "unreadable", reason: `not-at-amphora:${sku}` };
+    if (!row) return { kind: "unreadable", failure: { kind: "not-at-amphora", sku } };
     available.set(sku, row.available);
   }
   const verdict = covers(needed.bySku, available, promised.bySku);

@@ -17,6 +17,24 @@ const RECEIVED_LONG_AGO = "2026-08-17T12:56:05";
 
 const state = {
   returns: [] as any[],
+  pages: null as any[][] | null,
+  pageFails: null as number | null,
+  /** A row whose submission lookup throws (an evaluation error before any payout). */
+  lookupThrowsOn: null as number | null,
+  /** What the preview's admission read answers, per submission (manual-dry). */
+  prepared: {} as Record<string, any>,
+  prepareThrowsOn: null as string | null,
+  prepareThrowsWith: null as unknown,
+  existingOps: {} as Record<string, any[]>,
+  /** Submissions other than `sub-<order>` touching the rows, by state. */
+  otherSubmissions: {} as Record<string, string>,
+  /** The ledger's execution eligibility per submission (lib/settlement/ledger.ts ExecutionEligibility). */
+  eligibility: {} as Record<string, any>,
+  ownerThrowsOn: null as number | null,
+  /** Rows belong to no accepted submission: admission is asked about a prospective legacy one. */
+  unowned: false,
+  /** The kind of the one operation the mocked admission plans (a refund, or a credit's card). */
+  prepareKind: "process_refund" as "process_refund" | "gift_card",
   orders: [] as any[],
   shopifyStatuses: {} as Record<string, string>,
   skus: {} as Record<string, string>,
@@ -38,7 +56,33 @@ const alertBodies: string[] = [];
 /** The clock the route reads. Advanced only by the settle mock below. */
 const clock = { t: 0 };
 
-vi.mock("@/lib/server/amphora", () => ({ getAmphoraReturns: async () => state.returns }));
+// Amphora is mocked at the HTTP layer UNDER the complete reader
+// (lib/server/amphoraListing.ts): the route reads every page for real.
+// `state.pages`, when set, is the listing page by page; otherwise one page of
+// `state.returns`. `state.pageFails` makes that page's request fail.
+/** Amphora's configuration, stubbed per test and restored after it (vi.unstubAllEnvs). */
+function stubAmphoraEnv() {
+  vi.stubEnv("AMPHORA_API_KEY", "amphora-key");
+  vi.stubEnv("AMPHORA_TENANT_ID", "Shameless");
+  vi.stubEnv("AMPHORA_COMPANY_API_URL", "https://api.amphora.test/prod-integrations-api");
+}
+const LIST = "https://api.amphora.test/prod-integrations-api/Shameless/returns";
+const http = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("axios", async (importOriginal) => {
+  const actual = (await importOriginal<any>()).default;
+  return {
+    default: {
+      ...actual,
+      request: async (config: any) => {
+        http.calls += 1;
+        const pages: any[][] = state.pages ?? [state.returns];
+        const n = config.url === LIST ? 1 : Number(new URL(config.url).searchParams.get("page"));
+        if (state.pageFails === n) throw Object.assign(new Error("Request failed with status code 503"), { response: { status: 503 } });
+        return { data: { return_orders: pages[n - 1], next_url: n < pages.length ? `${LIST}?page=${n + 1}` : null } };
+      },
+    },
+  };
+});
 vi.mock("@/db/queries", () => ({
   getOrdersWithUnsettledReturns: async () => state.orders,
   getReturnStatusesByIds: async () => state.shopifyStatuses,
@@ -52,16 +96,57 @@ const rowOrder: Record<number, string> = {};
 const settleCalls: Array<[string, number[]]> = [];
 const settleCaps: unknown[] = [];
 const lookups: number[] = [];
+/** Stands for lib/settlement/legacy.ts's uncached reads (its identity is what the route must pass). */
+const UNCACHED_DEPS = vi.hoisted(() => ({ feeTable: async () => ({}), catalogue: async () => [] }));
 vi.mock("@/lib/settlement/legacy", () => ({
+  uncachedLegacyDeps: UNCACHED_DEPS,
   submissionForRow: async (orderId: string, id: number) => {
     lookups.push(id);
+    if (state.lookupThrowsOn === id) throw new Error("database blip");
     // The cron mints the order the row was selected under (F1 §10).
     if (String(orderId) !== String(rowOrder[id])) return { ok: false, held: "no-such-line" };
     return { ok: true, submissionId: `sub-${rowOrder[id]}` };
   },
 }));
 vi.mock("@/lib/settlement/ledger", () => ({
-  submissionOfRow: async (id: number) => `sub-${rowOrder[id]}`,
+  submissionOfRow: async (id: number) => {
+    if (state.ownerThrowsOn === id) throw new Error(`row ${id} belongs to 2 accepted submissions`);
+    if (state.unowned) return null;
+    return `sub-${rowOrder[id]}`;
+  },
+  // Every operation touching the rows: the order's own submission's, plus
+  // any other submission's (a reconciliation, a cancelled one) the test names.
+  operationsTouchingRows: async (ids: number[]) => {
+    const subs = new Set([...ids.map((id) => `sub-${rowOrder[id]}`), ...Object.keys(state.otherSubmissions)]);
+    return Array.from(subs).flatMap((sub) =>
+      (state.existingOps[sub] ?? []).map((o) => ({
+        submissionState: state.otherSubmissions[sub] ?? "accepted", submissionProvenance: null,
+        eligibility: state.eligibility[sub] ?? { blockingHolds: [], holder: null, legacyShape: false }, ...o,
+      }))
+    );
+  },
+}));
+// The preview's admission read (manual-dry). Its own behaviour is proven in
+// tests/prepareAdmission.test.ts; here it only answers.
+const prepareCalls: Array<[any, number[]]> = [];
+const prepareDeps: unknown[] = [];
+vi.mock("@/lib/settlement/admission", () => ({
+  prepareAdmission: async (source: any, requested: number[], deps?: unknown) => {
+    prepareCalls.push([source, requested]);
+    prepareDeps.push(deps);
+    if (state.prepareThrowsOn && source.submissionId === state.prepareThrowsOn) throw state.prepareThrowsWith ?? new Error("shopify timeout");
+    return (
+      state.prepared[source.submissionId] ?? {
+        kind: "plan", submissionId: source.submissionId ?? null, seenSeq: 0, requested, expanded: requested, basket: requested,
+        existing: [], stockSimulated: false, reverseFulfillment: [], gaps: [], reads: [], acceptedDemand: [],
+        ops: [{ id: "op-1", kind: state.prepareKind, scope_key: `money:${source.submissionId ?? "new"}:${requested[0]}`, members: requested,
+          after: null, amount_cents: 4500 * requested.length, currency: "EUR",
+          request: state.prepareKind === "gift_card"
+            ? { kind: "gift_card", variables: { input: { initialValue: "1.00" } }, check: {} }
+            : { kind: "process_refund", variables: { input: { notifyCustomer: true, returnId: "gid://shopify/Return/1" } }, check: {} } }],
+      }
+    );
+  },
 }));
 vi.mock("@/lib/settlement/settle", () => ({
   settleSubmission: async (cap: unknown, submissionId: string, ids: number[]) => {
@@ -119,12 +204,18 @@ function order(id: string, variantIds: string[]) {
     })),
   };
 }
+/** A synthetic listing record with every key R6 requires (required-nullable ones as null). */
 function amphoraReturn(orderId: string, skus: string[], over: any = {}) {
+  const { items, ...rest } = over;
   return {
     id: `SHP ${orderId}`, order_id: `SHP ${orderId}`, name: `#${orderId}`, external_id: orderId,
-    internal_status: "RECEIVED", time_received: RECEIVED_LONG_AGO,
-    items: skus.map((sku) => ({ sku, quantity: "1", quantity_received: "1" })),
-    ...over,
+    internal_status: "RECEIVED",
+    time: null, time_approved: null, time_received: RECEIVED_LONG_AGO, time_processed: null, time_carrier_delivered: null,
+    carrier: null, carrier_number: null, carrier_url: null,
+    items: (items ?? skus.map((sku: string) => ({ sku, quantity: "1", quantity_received: "1" }))).map((i: any) => ({
+      sku: null, product_id: null, ...i,
+    })),
+    ...rest,
   };
 }
 
@@ -134,6 +225,21 @@ async function call(headers: Record<string, string> = {}, query = "") {
 }
 
 beforeEach(() => {
+  state.pages = null;
+  state.pageFails = null;
+  state.lookupThrowsOn = null;
+  state.prepared = {};
+  state.prepareThrowsOn = null;
+  state.prepareThrowsWith = null;
+  state.existingOps = {};
+  state.otherSubmissions = {};
+  state.eligibility = {};
+  state.ownerThrowsOn = null;
+  state.unowned = false;
+  state.prepareKind = "process_refund";
+  prepareCalls.length = 0;
+  prepareDeps.length = 0;
+  http.calls = 0;
   settled.length = 0;
   alerts.length = 0;
   queued.length = 0;
@@ -155,19 +261,21 @@ beforeEach(() => {
   state.skus = { v1: "SKU1" };
   state.settleThrowsOn = null;
   state.settleRefusesOn = null;
-  process.env.CRON_SECRET = "s3cret";
-  process.env.AUTO_APPROVE_ENABLED = "true";
-  delete process.env.AUTO_APPROVE_MAX_PER_RUN;
-  delete process.env.AUTO_APPROVE_GRACE_DAYS;
+  stubAmphoraEnv();
+  vi.stubEnv("CRON_SECRET", "s3cret");
+  vi.stubEnv("AUTO_APPROVE_ENABLED", "true");
+  vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", undefined);
+  vi.stubEnv("AUTO_APPROVE_GRACE_DAYS", undefined);
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 describe("auto-approve cron — authorisation", () => {
   it("401s when no secret is configured, rather than running open", async () => {
-    delete process.env.CRON_SECRET;
+    vi.stubEnv("CRON_SECRET", undefined);
     const res = await call({ authorization: "Bearer anything" });
     expect(res.status).toBe(401);
     expect(settled).toHaveLength(0);
@@ -246,7 +354,7 @@ function threeEligibleOrders() {
 describe("auto-approve cron — throttles", () => {
   it("stops at the per-run cap and reports the remainder", async () => {
     threeEligibleOrders();
-    process.env.AUTO_APPROVE_MAX_PER_RUN = "2";
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "2");
 
     const body = await (await call({ authorization: "Bearer s3cret" })).json();
     expect(settled).toHaveLength(2);
@@ -282,7 +390,7 @@ describe("auto-approve cron — throttles", () => {
     // `Number("")` is 0 and `0 >= 0` passes the old guard, so a variable added
     // in the Vercel dashboard and left blank meant "no grace period at all" —
     // a fail-OPEN on a safety control. Blank must read as absent.
-    process.env.AUTO_APPROVE_GRACE_DAYS = "";
+    vi.stubEnv("AUTO_APPROVE_GRACE_DAYS", "");
     state.returns = [
       amphoraReturn("1001", ["SKU1"], { time_received: new Date().toISOString() }),
     ];
@@ -296,7 +404,7 @@ describe("auto-approve cron — throttles", () => {
   it("keeps the default cap when AUTO_APPROVE_MAX_PER_RUN is blank", async () => {
     // Same helper, the other direction: blank used to mean a cap of 0, which
     // settled nothing at all.
-    process.env.AUTO_APPROVE_MAX_PER_RUN = "";
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "");
     threeEligibleOrders();
 
     const body = await (await call({ authorization: "Bearer s3cret" })).json();
@@ -306,7 +414,7 @@ describe("auto-approve cron — throttles", () => {
   });
 
   it("is DRY when AUTO_APPROVE_ENABLED is unset — a deploy alone pays nobody", async () => {
-    delete process.env.AUTO_APPROVE_ENABLED;
+    vi.stubEnv("AUTO_APPROVE_ENABLED", undefined);
     const body = await (await call({ authorization: "Bearer s3cret" })).json();
     expect(settled).toHaveLength(0);
     expect(body.dry).toBe(true);
@@ -324,7 +432,7 @@ describe("auto-approve cron — throttles", () => {
   // adds a variable and leaves it empty — must pay nobody.
   for (const value of ["1", "TRUE", ""]) {
     it(`is DRY when AUTO_APPROVE_ENABLED is ${JSON.stringify(value)}`, async () => {
-      process.env.AUTO_APPROVE_ENABLED = value;
+      vi.stubEnv("AUTO_APPROVE_ENABLED", value);
       const body = await (await call({ authorization: "Bearer s3cret" })).json();
       expect(settled).toHaveLength(0);
       expect(body.dry).toBe(true);
@@ -395,11 +503,12 @@ describe("auto-approve cron — resilience", () => {
   });
 
   it("does not claim money moved when the throw came before any payout", async () => {
-    // A malformed Amphora payload makes the verdict itself throw — strictly
-    // before `settleReturnLine` is ever entered. Alerting "money may have
-    // moved" here sends whoever is on call chasing a refund that never
+    // The submission lookup throws — strictly before `settleSubmission` is
+    // ever entered. (A malformed Amphora payload no longer reaches the gate:
+    // the complete reader refuses the whole listing.) Alerting "money may
+    // have moved" here sends whoever is on call chasing a refund that never
     // happened; this repo has already done that once.
-    state.returns = [amphoraReturn("1001", [], { items: {} })];
+    state.lookupThrowsOn = 10011;
 
     const body = await (await call({ authorization: "Bearer s3cret" })).json();
 
@@ -493,7 +602,7 @@ describe("auto-approve cron — a refused payout is not a quiet one", () => {
 
   it("does not alert, record or settle in a dry run — nothing was tried", async () => {
     state.settleRefusesOn = { variant: "v1", reason: "held:rejected:process_refund" };
-    process.env.AUTO_APPROVE_ENABLED = "false";
+    vi.stubEnv("AUTO_APPROVE_ENABLED", "false");
 
     await call({ authorization: "Bearer s3cret" });
 
@@ -531,5 +640,428 @@ describe("auto-approve cron — which Amphora record the gate reads", () => {
 
     expect(settled).toEqual(["v1"]);
     expect(body.conflicts).toBe(0);
+  });
+});
+
+// ── Plan 2026-12-14: the complete listing, wired (T "Wiring") ────────────────
+
+describe("auto-approve cron — every Amphora page", () => {
+  it("REVERT-TO-PROVE: an eligible order that exists only on page 2 reaches settleSubmission exactly once", async () => {
+    state.pages = [[amphoraReturn("999", ["SKU9"], { id: "SHP 999", order_id: "SHP 999", external_id: null })], [amphoraReturn("1001", ["SKU1"])]];
+
+    const body = await (await call({ authorization: "Bearer s3cret" })).json();
+
+    expect(settleCalls).toEqual([["sub-1001", [10011]]]);
+    expect(body.settled).toBe(1);
+    expect(http.calls).toBe(2);
+  });
+
+  it("REVERT-TO-PROVE (dedupe): the cursor's inclusive boundary repeats our record on page 2 — it still settles once, with no conflict", async () => {
+    const boundary = amphoraReturn("1001", ["SKU1"], { id: "RET 179000000000000001" });
+    state.pages = [[boundary], [JSON.parse(JSON.stringify(boundary))]];
+
+    const body = await (await call({ authorization: "Bearer s3cret" })).json();
+
+    expect(body.conflicts).toBe(0);
+    expect(queued).toEqual([]);
+    expect(settleCalls).toEqual([["sub-1001", [10011]]]);
+  });
+
+  it("REVERT-TO-PROVE (schema): a received count that is not a count (\"0x1\") refuses the whole run instead of paying", async () => {
+    // Number("0x1") is 1: without the record schema the gate would read one
+    // garment received and pay. The reader refuses the listing instead.
+    state.returns = [amphoraReturn("1001", ["SKU1"], { items: [{ sku: "SKU1", quantity: "1", quantity_received: "0x1" }] })];
+
+    const res = await call({ authorization: "Bearer s3cret" });
+
+    expect(settleCalls).toEqual([]);
+    expect(res.status).toBe(502);
+    expect(await res.json()).toMatchObject({ failure: "shape", mode: "armed" });
+  });
+
+  it("a record on page 2 that contradicts makes an otherwise eligible order from page 1 NOT settle", async () => {
+    state.pages = [
+      [amphoraReturn("1001", ["SKU1"], { id: "RET 179000000000000001" })],
+      [amphoraReturn("5", ["SKU1"], { id: "RET 179000000000000002", order_id: "SHP 5", external_id: "1001" })],
+    ];
+
+    const body = await (await call({ authorization: "Bearer s3cret" })).json();
+
+    expect(settleCalls).toEqual([]);
+    expect(body.held).toContainEqual({ order: "#1001", reason: "no-amphora-record" });
+    expect(queued.map((a) => a.dedupeKey)).toEqual(["match-conflict:RET 179000000000000002"]);
+  });
+
+  it.each(["armed", "unarmed"] as const)(
+    "%s: a failed page 2 does zero listing-dependent work and queues exactly one keyed alert",
+    async (mode) => {
+      if (mode === "unarmed") vi.stubEnv("AUTO_APPROVE_ENABLED", undefined);
+      state.pages = [[amphoraReturn("1001", ["SKU1"])], [amphoraReturn("1002", ["SKU2"])]];
+      state.pageFails = 2;
+
+      const res = await call({ authorization: "Bearer s3cret" });
+
+      expect(res.status).toBe(502);
+      expect(await res.json()).toEqual({ error: "Amphora listing unreadable", failure: "http", mode, alertsNotQueued: 0 });
+      expect(settleCalls).toEqual([]);
+      expect(lookups).toEqual([]);
+      expect(alerts).toEqual([]);
+      expect(queued.map((a) => a.dedupeKey)).toEqual([`amphora-listing:auto-approve:http:${new Date().toISOString().slice(0, 10)}`]);
+    }
+  );
+});
+
+describe("auto-approve cron — manual-dry (?dry=1) writes and sends nothing (D2) and shows the real decisions (D4)", () => {
+  const dryCall = async () => call({ authorization: "Bearer s3cret" }, "?dry=1");
+
+  it("on a conflict: lists what it would alert, queues nothing", async () => {
+    state.returns = [amphoraReturn("1001", ["SKU1"]), amphoraReturn("1001", ["SKU1"], { id: "RET 179000000000000001" })];
+
+    const body = await (await dryCall()).json();
+
+    expect(body.mode).toBe("manual-dry");
+    expect(body.conflictsWouldAlert).toEqual([{ kind: "ambiguous-order", amphoraId: "SHP 1001", dedupeKey: "match-conflict:SHP 1001" }]);
+    expect(queued).toEqual([]);
+    expect(alerts).toEqual([]);
+    expect(lookups).toEqual([]);
+    expect(settleCalls).toEqual([]);
+  });
+
+  it("on a throw: reports the order's error, alerts nothing", async () => {
+    state.prepareThrowsOn = "sub-1001";
+
+    const body = await (await dryCall()).json();
+
+    expect(body.orders[0]).toMatchObject({ order: "#1001", error: { source: "preview:order", class: "Error", status: null } });
+    expect(alerts).toEqual([]);
+    expect(queued).toEqual([]);
+    expect(settleCalls).toEqual([]);
+  });
+
+  it("on a listing failure: 502, nothing queued", async () => {
+    state.pages = [[amphoraReturn("1001", ["SKU1"])], []];
+    state.pageFails = 2;
+
+    const res = await dryCall();
+
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ error: "Amphora listing unreadable", failure: "http", mode: "manual-dry", alertsNotQueued: 0 });
+    expect(queued).toEqual([]);
+    expect(alerts).toEqual([]);
+  });
+
+  it("evaluates every outstanding order past the cap, and labels the capped forecast beside the uncapped plan", async () => {
+    threeEligibleOrders();
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "2");
+
+    const body = await (await dryCall()).json();
+
+    expect(body.orders.map((o: any) => [o.order, o.gate.settle, o.submissions.length])).toEqual([
+      ["#1001", true, 1],
+      ["#1002", true, 1],
+      ["#1003", true, 1],
+    ]);
+    expect(body.totals).toMatchObject({ evaluated: 3, gateYes: 3, plannedLines: 3, forecastLines: 2 });
+    expect(body.forecast).toMatchObject({ cap: 2, capped: true, lines: 2 });
+    expect(body.forecast.admissions.map((a: any) => a.order)).toEqual(["#1001", "#1002"]);
+    expect(body.timingsMs).toEqual(expect.objectContaining({ listing: expect.any(Number), decisions: expect.any(Number) }));
+  });
+
+  it("reports existing ledger operations even when the gate refuses the order", async () => {
+    state.shopifyStatuses = { "gid://shopify/Return/v1": "CLOSED" };
+    state.existingOps["sub-1001"] = [
+      { id: "op-9", submissionId: "sub-1001", kind: "gift_card", scopeKey: "credit:sub-1001:10011", members: [10011], after: null,
+        amountCents: 5175, currency: "EUR", state: "dispatched", dispatchedAt: new Date("2026-12-01T10:00:00Z"), effectRef: null,
+        request: { kind: "gift_card", variables: { input: { code: "SECRETCODE1234", customerId: "gid://shopify/Customer/9" } }, check: { code: "SECRETCODE1234" } },
+        attempt: 1, leaseGen: 1, owner: null, leaseUntil: null, evidence: { raw: "x" }, error: null },
+    ];
+
+    const body = await (await dryCall()).json();
+
+    expect(body.orders[0].gate).toEqual({ settle: false, reason: "shopify-not-open:CLOSED" });
+    expect(body.orders[0].existing).toEqual([
+      {
+        submissionId: "sub-1001",
+        submissionState: "accepted",
+        historical: false,
+        ops: [{ id: "op-9", kind: "gift_card", members: [10011], amountCents: 5175, currency: "EUR", after: null,
+          scopeKey: "credit:sub-1001:10011", notification: "shopify-default", state: "dispatched",
+          dispatchedAt: "2026-12-01T10:00:00.000Z", effectRef: null, readiness: "not-runnable",
+          eligibility: { blockingHolds: [], holder: null, legacyShape: false }, execution: "not-claimable", refusal: null,
+          correlationKey: "sub-1001|gift_card|10011|5175|EUR" }],
+      },
+    ]);
+  });
+
+  it("is redacted: no gift-card code, no raw Shopify request body, no customer details", async () => {
+    state.existingOps["sub-1001"] = [
+      { id: "op-9", submissionId: "sub-1001", kind: "gift_card", scopeKey: "credit:sub-1001:10011", members: [10011], after: null,
+        amountCents: 5175, currency: "EUR", state: "done", dispatchedAt: null, effectRef: "gid://shopify/GiftCard/5",
+        request: { kind: "gift_card", variables: { input: { code: "SECRETCODE1234", note: "c@example.com" } }, check: { code: "SECRETCODE1234" } },
+        attempt: 1, leaseGen: 1, owner: null, leaseUntil: null, evidence: { email: "c@example.com" }, error: null },
+    ];
+
+    const text = await (await dryCall()).text();
+
+    expect(text).not.toContain("SECRETCODE1234");
+    expect(text).not.toContain("c@example.com");
+    expect(text).not.toContain("variables");
+    expect(text).not.toContain("gid://shopify/Return/1"); // the planned op's request body
+    expect(JSON.parse(text).orders[0].submissions[0].newOps).toEqual([
+      { kind: "process_refund", members: [10011], amountCents: 4500, currency: "EUR", after: null, scopeKey: "money:sub-1001:10011", notification: "notifies",
+        correlationKey: "sub-1001|process_refund|10011|4500|EUR" },
+    ]);
+  });
+});
+
+describe("auto-approve cron — manual-dry reads legacy fees uncached (review F4)", () => {
+  it("every admission read of the preview gets the uncached legacy deps", async () => {
+    const res = await call({ authorization: "Bearer s3cret" }, "?dry=1");
+    expect(res.status).toBe(200);
+    expect(prepareDeps.length).toBeGreaterThan(0);
+    expect(prepareDeps.every((d) => d === UNCACHED_DEPS)).toBe(true);
+  });
+});
+
+describe("auto-approve cron — manual-dry errors are redacted (review F9)", () => {
+  it("a throw whose message and HTTP body carry customer data shows only source, class and status", async () => {
+    state.prepareThrowsOn = "sub-1001";
+    state.prepareThrowsWith = Object.assign(new Error("Shopify said no for ana@example.test"), {
+      name: "AxiosError",
+      response: { status: 502, data: { customer: { email: "ana@example.test", phone: "+34600111222" } } },
+    });
+
+    const text = await (await call({ authorization: "Bearer s3cret" }, "?dry=1")).text();
+
+    expect(text).not.toContain("ana@example.test");
+    expect(text).not.toContain("+34600111222");
+    expect(JSON.parse(text).orders[0].error).toEqual({ source: "preview:order", class: "AxiosError", status: 502 });
+  });
+});
+
+describe("auto-approve cron — manual-dry existing operations and ownership (review F6)", () => {
+  const dryCall = async () => call({ authorization: "Bearer s3cret" }, "?dry=1");
+  const op = (over: Record<string, unknown>) => ({
+    id: "op-x", submissionId: "sub-1001", kind: "process_refund", scopeKey: "money:x", members: [10011], after: null,
+    amountCents: 4500, currency: "EUR", state: "done", dispatchedAt: null, effectRef: null, request: { kind: "process_refund" },
+    attempt: 1, leaseGen: 1, owner: null, leaseUntil: null, evidence: null, error: null, ...over,
+  });
+
+  it("shows a reconciled submission's operation on the order's rows, marked historical and refused (its own state stays pending)", async () => {
+    state.otherSubmissions = { "rec-1": "reconciled" };
+    state.existingOps["rec-1"] = [op({ id: "op-r", submissionId: "rec-1", scopeKey: "money:rec-1:10011", state: "pending" })];
+
+    const body = await (await dryCall()).json();
+
+    expect(body.orders[0].existing).toEqual([
+      expect.objectContaining({ submissionId: "rec-1", submissionState: "reconciled", historical: true,
+        ops: [expect.objectContaining({ id: "op-r", state: "pending", readiness: "ready", execution: "refused",
+          refusal: { kind: "not-accepted", submissionState: "reconciled" } })] }),
+    ]);
+  });
+
+  it("an accepted submission's pending, rejected and expired-claimed operations are ready; a live claim and a done one are not runnable", async () => {
+    state.existingOps["sub-1001"] = [
+      op({ id: "a", scopeKey: "a", state: "pending" }),
+      op({ id: "b", scopeKey: "b", state: "rejected" }),
+      op({ id: "c", scopeKey: "c", state: "claimed", leaseUntil: new Date(0) }),
+      op({ id: "d", scopeKey: "d", state: "claimed", leaseUntil: new Date(8.64e15) }),
+      op({ id: "e", scopeKey: "e", state: "done" }),
+    ];
+
+    const body = await (await dryCall()).json();
+
+    expect(body.orders[0].existing[0].ops.map((o: any) => [o.id, o.readiness])).toEqual([
+      ["a", "ready"], ["b", "ready"], ["c", "ready"], ["d", "not-runnable"], ["e", "not-runnable"],
+    ]);
+  });
+
+  it("Codex P1: a pending refund behind an exchange is ready only once the exchange is done — the production predicate, not the state alone", async () => {
+    state.existingOps["sub-1001"] = [
+      // Behind an exchange still pending: runs only if the exchange succeeds first.
+      op({ id: "x1", scopeKey: "exchange:1", kind: "exchange_order", state: "pending" }),
+      op({ id: "r1", scopeKey: "money:1", state: "pending", after: "x1" }),
+      // Behind an exchange that is unresolved: this run cannot finish it.
+      op({ id: "x2", scopeKey: "exchange:2", kind: "exchange_order", state: "unresolved" }),
+      op({ id: "r2", scopeKey: "money:2", state: "pending", after: "x2" }),
+      // Behind a done exchange: ready now.
+      op({ id: "x3", scopeKey: "exchange:3", kind: "exchange_order", state: "done" }),
+      op({ id: "r3", scopeKey: "money:3", state: "rejected", after: "x3" }),
+    ];
+
+    const body = await (await dryCall()).json();
+
+    expect(body.orders[0].existing[0].ops.map((o: any) => [o.id, o.readiness])).toEqual([
+      ["x1", "ready"], ["r1", "after-predecessor"],
+      ["x2", "not-runnable"], ["r2", "dependency-blocked"],
+      ["x3", "not-runnable"], ["r3", "ready"],
+    ]);
+    const exec = body.forecast.admissions[0].existingExecution;
+    expect([exec.ready, exec.afterPredecessor, exec.dependencyBlocked].map((l: any[]) => l.map((o) => o.id))).toEqual([
+      ["x1", "r3"], ["r1"], ["r2"],
+    ]);
+  });
+
+  it("Codex P1: a blocking hold or a manual holder refuses every claimable operation this run; readiness and the op's own state are kept apart", async () => {
+    state.existingOps["sub-1001"] = [op({ id: "a", scopeKey: "money:a", state: "pending" }), op({ id: "d", scopeKey: "money:d", state: "done" })];
+    state.eligibility["sub-1001"] = { blockingHolds: [{ id: "hold-1", cause: "operator", resolution: "manual" }], holder: null, legacyShape: false };
+
+    let body = await (await dryCall()).json();
+    expect(body.orders[0].existing[0].ops.map((o: any) => [o.id, o.state, o.readiness, o.execution, o.refusal])).toEqual([
+      ["a", "pending", "ready", "refused", { kind: "blocking-hold", holdIds: ["hold-1"] }],
+      ["d", "done", "not-runnable", "not-claimable", null],
+    ]);
+    expect(body.forecast.admissions[0].existingExecution.ready).toEqual([]);
+    expect(body.forecast.admissions[0].existingExecution.refused.map((o: any) => o.id)).toEqual(["a"]);
+
+    state.eligibility["sub-1001"] = { blockingHolds: [], holder: "manual", legacyShape: false };
+    body = await (await dryCall()).json();
+    expect(body.orders[0].existing[0].ops[0]).toMatchObject({ id: "a", execution: "refused", refusal: { kind: "taken-by-hand" } });
+  });
+
+  it("Codex P1: a legacy-shape operation is refused and the hold it opens refuses every later claim; earlier ones still run", async () => {
+    const legacy = { blockingHolds: [], holder: null, legacyShape: true };
+    state.existingOps["sub-1001"] = [
+      op({ id: "a", scopeKey: "money:a", state: "pending" }),
+      op({ id: "x", scopeKey: "money:x", state: "pending", eligibility: legacy }),
+      op({ id: "b", scopeKey: "money:b", state: "pending" }),
+      op({ id: "c", scopeKey: "money:c", state: "pending", after: "a" }),
+      op({ id: "e", scopeKey: "money:e", state: "pending", after: "x" }),
+    ];
+
+    const body = await (await dryCall()).json();
+
+    expect(body.orders[0].existing[0].ops.map((o: any) => [o.id, o.readiness, o.execution, o.refusal])).toEqual([
+      ["a", "ready", "runs-now", null],
+      ["x", "ready", "refused", { kind: "legacy-shape" }],
+      ["b", "ready", "refused", { kind: "legacy-plan-hold", openedBy: "x" }],
+      ["c", "after-predecessor", "refused", { kind: "legacy-plan-hold", openedBy: "x" }],
+      ["e", "after-predecessor", "waits-on-predecessor", null],
+    ]);
+    const exec = body.forecast.admissions[0].existingExecution;
+    expect([exec.ready, exec.afterPredecessor, exec.dependencyBlocked, exec.refused].map((l: any[]) => l.map((o) => o.id))).toEqual([
+      ["a"], [], ["e"], ["x", "b", "c"],
+    ]);
+  });
+
+  it("a row two accepted submissions claim is an order error, as in the armed run — never a silent pick", async () => {
+    state.ownerThrowsOn = 10011;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const body = await (await dryCall()).json();
+
+    expect(body.orders[0]).toMatchObject({ order: "#1001", error: { source: "preview:order", class: "Error" }, submissions: [] });
+  });
+});
+
+describe("auto-approve cron — the capped forecast is the baseline armed traversal; rows past it are not reached, never predicted (review F5, Rev 5)", () => {
+  const dryCall = async () => call({ authorization: "Bearer s3cret" }, "?dry=1");
+
+  it("cap 1: the first order is admitted with its runnable rejected refund shown; the others are listed as not reached, with no outcome", async () => {
+    threeEligibleOrders();
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "1");
+    state.existingOps["sub-1001"] = [
+      { id: "op-r", submissionId: "sub-1001", kind: "process_refund", scopeKey: "money:sub-1001:10011", members: [10011], after: null,
+        amountCents: 4500, currency: "EUR", state: "rejected", dispatchedAt: null, effectRef: null, request: { kind: "process_refund" },
+        attempt: 1, leaseGen: 1, owner: null, leaseUntil: null, evidence: null, error: null },
+    ];
+
+    const body = await (await dryCall()).json();
+
+    expect(body.forecast.admissions.map((a: any) => [a.order, a.requested, a.countsLines, a.existingExecution.ready.map((o: any) => o.id)])).toEqual([
+      ["#1001", [10011], 1, ["op-r"]],
+    ]);
+    expect(body.forecast.notReached).toEqual([
+      { order: "#1002", orderId: "1002", rows: [10022] },
+      { order: "#1003", orderId: "1003", rows: [10033] },
+    ]);
+    expect(body.forecast).not.toHaveProperty("contingent");
+    expect(body.forecast.basis.traversal).toMatch(/not reached and not predicted/);
+    expect(body.forecast.basis.notSimulated).toEqual([expect.stringMatching(/newly planned operations are not simulated against a legacy-plan hold/)]);
+  });
+
+  it("a multi-line credit submission crossing the cap: the card covers exactly the rows that fit; the third row is not reached", async () => {
+    state.orders = [order("1001", ["v1", "v2", "v3"])];
+    state.skus = { v1: "SKU1", v2: "SKU2", v3: "SKU3" };
+    state.shopifyStatuses = { "gid://shopify/Return/v1": "OPEN", "gid://shopify/Return/v2": "OPEN", "gid://shopify/Return/v3": "OPEN" };
+    state.returns = [amphoraReturn("1001", ["SKU1", "SKU2", "SKU3"])];
+    state.prepareKind = "gift_card";
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "2");
+
+    const body = await (await dryCall()).json();
+
+    expect(body.forecast.admissions).toHaveLength(1);
+    expect(body.forecast.admissions[0].submission.newOps.map((o: any) => [o.kind, o.members, o.amountCents])).toEqual([
+      ["gift_card", [10011, 10012], 9000],
+    ]);
+    expect(body.forecast.notReached).toEqual([{ order: "#1001", orderId: "1001", rows: [10013] }]);
+    expect(body.forecast.capped).toBe(true);
+    // The uncapped plan still shows the whole basket.
+    expect(body.orders[0].submissions[0].newOps[0]).toMatchObject({ members: [10011, 10012, 10013], amountCents: 13500 });
+  });
+
+  it("an exchange sibling admission expanded to is reached; only the row the run never asked for is not reached", async () => {
+    // #1000 (one line) then #1001 (three lines); cap 2. #1001 is entered with capacity 1.
+    state.orders = [order("1000", ["v1"]), order("1001", ["v1", "v2", "v3"])];
+    state.skus = { v1: "SKU1", v2: "SKU2", v3: "SKU3" };
+    state.shopifyStatuses = { "gid://shopify/Return/v1": "OPEN", "gid://shopify/Return/v2": "OPEN", "gid://shopify/Return/v3": "OPEN" };
+    state.returns = [amphoraReturn("1000", ["SKU1"]), amphoraReturn("1001", ["SKU1", "SKU2", "SKU3"])];
+    // Asking #1001 for row 10011 expands to its exchange sibling 10013.
+    state.prepared["sub-1001"] = {
+      kind: "plan", submissionId: "sub-1001", seenSeq: 0, requested: [10011], expanded: [10011, 10013], basket: [10011, 10012, 10013],
+      existing: [], stockSimulated: false, reverseFulfillment: [], gaps: [], reads: [], acceptedDemand: [],
+      ops: [{ id: "op-x", kind: "exchange_order", scope_key: "exchange:sub-1001", members: [10011, 10013], after: null, amount_cents: 0, currency: "EUR",
+        request: { kind: "exchange_order", variables: { options: {} }, check: {} } }],
+    };
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "2");
+
+    const body = await (await dryCall()).json();
+
+    expect(body.forecast.admissions.map((a: any) => [a.order, a.requested, a.submission.expanded, a.countsLines])).toEqual([
+      ["#1000", [10001], [10001], 1],
+      ["#1001", [10011], [10011, 10013], 2],
+    ]);
+    expect(body.forecast.notReached).toEqual([{ order: "#1001", orderId: "1001", rows: [10012] }]);
+  });
+
+  it("a held admission counts nothing, so the next order is reached, as in the armed run", async () => {
+    threeEligibleOrders();
+    state.prepared["sub-1001"] = { kind: "held", reason: "taken-by-hand", submissionId: "sub-1001", requested: [10011], expanded: null, basket: [10011], gaps: [], reads: [], acceptedDemand: [], stockSimulated: false, holdId: null };
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "1");
+
+    const body = await (await dryCall()).json();
+
+    expect(body.forecast.admissions.map((a: any) => [a.order, a.countsLines])).toEqual([
+      ["#1001", 0],
+      ["#1002", 1],
+    ]);
+    expect(body.forecast.notReached).toEqual([{ order: "#1003", orderId: "1003", rows: [10033] }]);
+  });
+});
+
+describe("auto-approve cron — planned and existing operations share a correlation key (review F10)", () => {
+  const dryCall = async () => call({ authorization: "Bearer s3cret" }, "?dry=1");
+
+  it("a planned operation and the one a run would persist for it carry the same key; ids are never invented", async () => {
+    state.existingOps["sub-1001"] = [
+      { id: "6b1f-persisted", submissionId: "sub-1001", kind: "process_refund", scopeKey: "money:sub-1001:10011", members: [10011], after: null,
+        amountCents: 4500, currency: "EUR", state: "done", dispatchedAt: null, effectRef: null, request: { kind: "process_refund" },
+        attempt: 1, leaseGen: 1, owner: null, leaseUntil: null, evidence: null, error: null },
+    ];
+
+    const body = await (await dryCall()).json();
+
+    const planned = body.orders[0].submissions[0].newOps[0];
+    const existing = body.orders[0].existing[0].ops[0];
+    expect(planned.correlationKey).toBe("sub-1001|process_refund|10011|4500|EUR");
+    expect(existing.correlationKey).toBe(planned.correlationKey);
+    expect(planned).not.toHaveProperty("id");
+  });
+
+  it("a prospective legacy submission's key names the order, since it has no submission id yet", async () => {
+    state.unowned = true;
+    const body = await (await dryCall()).json();
+    expect(body.orders[0].submissions[0]).toMatchObject({ source: "prospective-legacy", submissionId: null });
+    expect(body.orders[0].submissions[0].newOps[0].correlationKey).toBe("prospective:1001|process_refund|10011|4500|EUR");
   });
 });

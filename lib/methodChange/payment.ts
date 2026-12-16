@@ -34,7 +34,7 @@ import type Stripe from "stripe";
 import { readQuery, writeDb } from "@/db/drizzle";
 import { getOrderByIdFresh } from "@/db/queries";
 import { describeError } from "@/lib/describeError";
-import { dictionaries, readLocale } from "@/lib/i18n";
+import { dictionaries, readEmailLocale } from "@/lib/i18n";
 import { lifecycleLockPrefix } from "@/lib/lifecycle/effects";
 import { startEffectDispatch } from "@/lib/lifecycle/run";
 import { dispatchPaymentRefunds, refundObligationsStatement, stripeRefundSender } from "@/lib/payments/refundLedger";
@@ -68,7 +68,7 @@ async function creationIntent(job: VerifiedOrderId, change: any): Promise<any | 
   if (change.checkout_intent) return change.checkout_intent;
   const order = await getOrderByIdFresh(String(change.order_id));
   if (!order) throw new Error(`pay link: order ${change.order_id} is gone`);
-  const t = dictionaries[readLocale(order.locale)];
+  const t = dictionaries[readEmailLocale(order.locale)];
   const params = {
     mode: "payment",
     payment_method_types: ["card"],

@@ -4,8 +4,7 @@ import { redirect } from "next/navigation";
 import { getFeeTable } from "@/db/fees";
 import { normalizeCountry } from "@/lib/countries";
 import { FeesProvider } from "./feesContext";
-import { cookies } from "next/headers";
-import { LOCALE_COOKIE, readLocale } from "@/lib/i18n";
+import { requestLocale } from "@/lib/i18n/server";
 import { LocaleProvider } from "@/lib/i18n/context";
 import { hasOrderAccess } from "@/lib/orderAccess";
 import { readCarrierMovement } from "@/lib/server/shipping";
@@ -81,7 +80,7 @@ export default async function OrderPage(props: OrderPageProps) {
   // attempts. Display only — the action binds the submission again.
   const selfTracking = await selfTrackingStates(params.id);
 
-  const locale = readLocale((await cookies()).get(LOCALE_COOKIE)?.value);
+  const locale = await requestLocale();
 
   // F4-2 §4/R3: each live return is a submission, shown from its own data —
   // its registration (status, locator, carrier) and its tracking attempts —

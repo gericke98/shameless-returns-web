@@ -35,6 +35,7 @@ import {
   standingReconciliations,
 } from "./ledger";
 import { exchangeCoverage } from "./stockGate";
+import { stockFailureReason } from "@/lib/stockCoverage";
 import { receiptCoverage, receiptRefusal, reservationOf } from "@/lib/parcels/receipt";
 import { planAdmission, type PayingOrder, type ReturnFacts } from "./plan";
 import type { VerifiedOrderId, WriteCapability } from "@/lib/server/identity";
@@ -276,8 +277,8 @@ async function admitWithin(
         exchange.request.check.lines.map((l) => ({ variantGid: l.variantGid, quantity: l.quantity, productsorderId: l.sourceProductsorderId })),
         budget
       );
-      if (coverage.kind === "unreadable" && coverage.reason === BUDGET_EXHAUSTED) return { ok: false, held: BUDGET_EXHAUSTED };
-      if (coverage.kind === "unreadable") return { ok: false, held: `stock-unreadable:${coverage.reason}` };
+      if (coverage.kind === "unreadable" && coverage.failure.kind === "budget-exhausted") return { ok: false, held: BUDGET_EXHAUSTED };
+      if (coverage.kind === "unreadable") return { ok: false, held: `stock-unreadable:${stockFailureReason(coverage.failure)}` };
       if (coverage.kind === "short") {
         const recorded = await insertHold(cap, {
           submissionId,

@@ -1,4 +1,5 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { StockFailure } from "@/lib/stockCoverage";
 import { sys } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
 import { planFor, seedSubmission } from "./support/settlementSeed";
@@ -40,13 +41,16 @@ vi.mock("@/lib/settlement/shopify", async (importOriginal) => {
 
 // The Amphora stock reader (exchange authorization): plenty of everything;
 // each read can spend the clock (F6).
-const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, reason: null as string | null, reads: 0, spend: 0 }));
+const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, failure: null as StockFailure | null, reads: 0 }));
+// How much of the clock each stock read spends: the test's own knob, kept off
+// the stock world (whose mock refuses unknown fields).
+const stockRead = vi.hoisted(() => ({ spend: 0 }));
 vi.mock("@/lib/server/amphoraStock", async () => {
   const mod = (await import("./support/amphoraStockMock")).amphoraStockModule(stock);
   return {
     ...mod,
     readAvailable: async (...args: Parameters<typeof mod.readAvailable>) => {
-      clock.t += stock.spend;
+      clock.t += stockRead.spend;
       return mod.readAvailable(...args);
     },
   };
@@ -63,7 +67,7 @@ beforeEach(async () => {
   clock.t = 0;
   clock.spendPerCall = 0;
   sent.length = 0;
-  stock.spend = 0;
+  stockRead.spend = 0;
   stock.reads = 0;
 });
 
@@ -147,7 +151,7 @@ describe("F6 — an exchange send re-asks the budget after its stock authorizati
 
   it("Codex repro: 5 000 ms, the covered stock read spends all of it → nothing sent, the claim goes back undispatched", async () => {
     const opId = await exchangeAdmitted();
-    stock.spend = 5_000;
+    stockRead.spend = 5_000;
     const { runOutcome } = await import("@/lib/settlement/run");
     await expect(runOutcome(sys, opId, ME, budget(5_000))).rejects.toBeInstanceOf(BudgetExhausted);
     expect(stock.reads).toBe(1); // authorization ran (and said covered)
@@ -159,7 +163,7 @@ describe("F6 — an exchange send re-asks the budget after its stock authorizati
 
   it("the stock read spends part of it: the send's timeout is what is left at the send", async () => {
     const opId = await exchangeAdmitted();
-    stock.spend = 3_000;
+    stockRead.spend = 3_000;
     const { runOutcome } = await import("@/lib/settlement/run");
     await runOutcome(sys, opId, ME, budget(5_000));
     expect(sent.map((x) => x.timeoutMs)).toEqual([2_000]);

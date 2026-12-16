@@ -2,7 +2,7 @@ import "server-only";
 import { stripeClient } from "@/lib/stripe";
 import { alertOps } from "@/lib/server/opsAlert";
 import { centsToEuros, checkoutLines, type CheckoutLine } from "@/lib/fees";
-import { dictionaries, readLocale } from "@/lib/i18n";
+import { dictionaries, readEmailLocale } from "@/lib/i18n";
 import type { ReturnMethod } from "@/lib/returnMethods";
 import { proposeCurrentSelection, type ProposalRefusal } from "@/lib/submissionProposal";
 import type { VerifiedOrderId, VerifiedSubmission } from "./identity";
@@ -120,7 +120,7 @@ export async function checkoutFor(id: VerifiedOrderId, submission: VerifiedSubmi
   // price difference and two shipping legs. checkoutLines returns [] when the
   // amount cannot be decomposed exactly, and the total is always amountCents
   // either way — this changes the description, never the charge.
-  const locale = readLocale(order.locale);
+  const locale = readEmailLocale(order.locale);
   const t = dictionaries[locale];
   const LINE_LABEL: Record<CheckoutLine["kind"], string> = {
     difference: t.summary.newProducts,

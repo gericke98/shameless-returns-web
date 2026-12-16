@@ -16,6 +16,7 @@ export const es = {
     emailPlaceholder: "Introduce tu email",
     submit: "Buscar pedido",
     consent: "Al continuar, confirmas que aceptas los",
+    legal: { terms: "Términos y Condiciones", privacy: "Política de privacidad", cookies: "la Política de cookies" },
     errorTitle: "Ha habido un error en tu solicitud",
     sessionExpired: "Vuelve a buscar tu pedido para continuar.",
     tooManyAttempts:
@@ -30,7 +31,7 @@ export const es = {
     notYetShipped:
       "Estamos preparando tu pedido. Escríbenos a hello@shamelesscollective.com si necesitas algún cambio.",
     outsideWindow:
-      "Solo podemos gestionar cambios y devoluciones en los 60 días siguientes a la entrega, y tu pedido se entregó hace más de 60 días.",
+      "Solo podemos gestionar cambios y devoluciones en los 15 días siguientes a la recepción del pedido, y ese plazo ya ha terminado.",
     failed:
       "No hemos podido buscar tu pedido. Inténtalo de nuevo en unos minutos.",
   },
@@ -205,6 +206,15 @@ export const es = {
       "Hemos cambiado tu devolución a recogida a domicilio y estamos organizándola para el {date}. Te escribiremos en cuanto el almacén confirme el día. No envíes el paquete por tu cuenta.",
     collectionBookedFor: "Tu recogida está confirmada para el {date}. El mensajero pasará por tu dirección; no necesitas imprimir nada.",
   },
+  // Self-ship steps: shown on /success and in the SELF emails (plan 2026-12-16 M9).
+  self: {
+    stepsTitle: "Pasos para completar tu devolución:",
+    step1: "Empaqueta los artículos en su envoltorio original.",
+    step2: "Escribe tu número de pedido en el exterior del paquete.",
+    step3: "Envíalo a la dirección de abajo con el transportista que elijas.",
+    step4: "Vuelve al portal y dinos el transportista y el número de seguimiento.",
+    addressTitle: "Dirección de envío:",
+  },
   error: {
     title: "Algo ha salido mal",
     body: "No hemos podido completar la operación. Vuelve a intentarlo. Si el problema continúa, escríbenos a hello@shamelesscollective.com con tu número de pedido.",
@@ -228,6 +238,8 @@ export const es = {
     variantNotOffered: "Esa talla ya no está disponible. Elige otra.",
     replacementUnavailable: "No nos queda stock de esa talla para enviarte. Elige otra talla u otro artículo, o devuélvelo en lugar de cambiarlo.",
     stockUnreadable: "No hemos podido comprobar el stock ahora mismo. Inténtalo de nuevo en unos minutos.",
+    outsideWindow: "Solo podemos gestionar cambios y devoluciones en los 15 días siguientes a la recepción del pedido, y ese plazo ya ha terminado.",
+    noDeliveryDate: "Escríbenos a hello@shamelesscollective.com con tu número de pedido para devolver productos de este pedido.",
     incomplete: "Completa todos los campos obligatorios de la dirección.",
     invalidDelivery: "Revisa la dirección de entrega del cambio.",
   },

@@ -12,6 +12,18 @@
 // orders and by the S3 reconciliation for the older ones. The tag
 // reconstruction that used to stand in for it is gone (S3 R4).
 
+/**
+ * The stored `exchange_of` links form a cycle: a PROVEN invalid relationship,
+ * distinct from a link that could not be read (which throws whatever the
+ * reader threw). Callers tell the two apart by this class, never by text.
+ */
+export class ExchangeCycleError extends Error {
+  constructor(readonly orderId: string) {
+    super(`exchange_of cycle at order ${orderId}`);
+    this.name = "ExchangeCycleError";
+  }
+}
+
 /** Follow `exchange_of` links to the order that holds the real payment. */
 export async function resolveRootOrderId(
   startId: string,
@@ -22,7 +34,7 @@ export async function resolveRootOrderId(
   for (;;) {
     const next = await exchangeOfOf(current);
     if (!next) return current;
-    if (seen.has(next)) throw new Error(`exchange_of cycle at order ${next}`);
+    if (seen.has(next)) throw new ExchangeCycleError(next);
     seen.add(next);
     current = next;
   }

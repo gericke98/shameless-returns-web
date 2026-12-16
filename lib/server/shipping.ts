@@ -13,7 +13,7 @@ import {
   type CarrierMovement,
   type TrackingStatus,
 } from "@/lib/trackingStatus";
-import { readLocale, type Locale } from "@/lib/i18n";
+import { readEmailLocale, type EmailLocale } from "@/lib/i18n";
 import axios from "axios";
 import { describeError, describeErrorWithStack } from "@/lib/describeError";
 import {
@@ -222,7 +222,7 @@ async function sendEmail(
   base64Pdf: string,
   recipientEmail: string,
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   exchange: ExchangeInfo | null
 ): Promise<ShippingResponse> {
   let postmarkToken: string;
@@ -306,7 +306,7 @@ export async function resendReturnLabel(id: VerifiedOrderId, registrationId: str
     label.pdfBase64,
     order.email,
     name,
-    readLocale(order.locale),
+    readEmailLocale(order.locale),
     exchangeFromProducts((order as any).products)
   );
 

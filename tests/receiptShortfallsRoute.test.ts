@@ -4,19 +4,19 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // the only thing in front of it, so unset must mean closed. A sweep that keeps
 // failing detects nothing, so it must say so durably, once a day.
 
-const state = { throws: false, calls: 0 };
+const state = { throws: false as false | "db", calls: 0, enqueueFails: 0 };
 const queued: any[] = [];
 vi.mock("@/lib/server/receiptShortfallSweep", () => ({
   sweepReceiptShortfalls: async () => {
     state.calls += 1;
-    if (state.throws) throw new Error('relation "receipt_shortfalls" does not exist');
+    if (state.throws === "db") throw new Error('relation "receipt_shortfalls" does not exist');
     return { scanned: 3, short: 1 };
   },
 }));
 vi.mock("@/lib/server/opsAlertOutbox", () => ({
   enqueueOpsAlerts: async (list: any[]) => {
     queued.push(...list);
-    return { failed: 0 };
+    return { failed: state.enqueueFails };
   },
 }));
 
@@ -28,6 +28,7 @@ async function call(headers: Record<string, string> = {}) {
 beforeEach(() => {
   state.throws = false;
   state.calls = 0;
+  state.enqueueFails = 0;
   queued.length = 0;
   process.env.CRON_SECRET = "s3cret";
 });
@@ -48,7 +49,7 @@ describe("receipt-shortfalls cron", () => {
   });
 
   it("on failure: 502 and one durable alert keyed by the UTC day", async () => {
-    state.throws = true;
+    state.throws = "db";
 
     const res = await call({ authorization: "Bearer s3cret" });
 
@@ -56,5 +57,15 @@ describe("receipt-shortfalls cron", () => {
     expect(queued).toHaveLength(1);
     expect(queued[0].dedupeKey).toMatch(/^receipt-shortfalls-failing:\d{4}-\d{2}-\d{2}$/);
     expect(queued[0].body).toContain("receipt_shortfalls");
+    expect((await res.json()).alertsNotQueued).toBe(0);
+  });
+
+  it("a failed enqueue is visible in the response", async () => {
+    state.throws = "db";
+    state.enqueueFails = 1;
+
+    const res = await call({ authorization: "Bearer s3cret" });
+
+    expect((await res.json()).alertsNotQueued).toBe(1);
   });
 });

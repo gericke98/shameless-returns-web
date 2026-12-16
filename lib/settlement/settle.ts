@@ -13,6 +13,7 @@ import { randomUUID } from "node:crypto";
 import { admit } from "./admission";
 import { loadSubmission, operationsOf, type ObservationAuthority } from "./ledger";
 import { run } from "./run";
+import { readyNow, SETTLE_PASSES } from "./readiness";
 import type { LineStatus, Operation } from "./types";
 import type { VerifiedOrderId, WriteCapability } from "@/lib/server/identity";
 import { BudgetExhausted, type Budget } from "@/lib/budget";
@@ -25,19 +26,6 @@ export type SettleReport = {
 
 const MONEY_KINDS = new Set(["process_refund", "gift_card", "root_refund"]);
 
-/** Ops ready to run now, dependencies first. */
-function runnable(ops: Operation[]): Operation[] {
-  const done = new Set(ops.filter((o) => o.state === "done").map((o) => o.id));
-  const ready = (o: Operation) => !o.after || done.has(o.after);
-  return ops.filter(
-    (o) =>
-      (o.state === "pending" || o.state === "rejected" ||
-        // An expired claim that never dispatched. One that did is recovery's,
-        // through evidence and replay — never a fresh send.
-        (o.state === "claimed" && !o.dispatchedAt && !!o.leaseUntil && o.leaseUntil.getTime() < Date.now())) &&
-      ready(o)
-  );
-}
 
 export function lineStatus(
   productsorderId: number,
@@ -96,10 +84,11 @@ export async function settleSubmission(
   // Dependencies first: an op whose `after` just finished becomes runnable on
   // the next pass. Bounded by the op count, so a refusal cannot loop.
   const tried = new Set<string>();
+  // The readiness predicate is shared (lib/settlement/readiness.ts).
   let spent = false;
-  for (let pass = 0; pass < 4 && !spent; pass += 1) {
+  for (let pass = 0; pass < SETTLE_PASSES && !spent; pass += 1) {
     const ops = await operationsOf(submissionId);
-    const next = runnable(ops).filter((o) => !tried.has(o.id));
+    const next = readyNow(ops, Date.now()).filter((o) => !tried.has(o.id));
     if (next.length === 0) break;
     for (const op of next) {
       if (options.deadline && Date.now() >= options.deadline) break;

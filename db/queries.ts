@@ -95,30 +95,6 @@ export async function getOrderByNumberFresh(orderNumber: string) {
   });
 }
 
-/**
- * Orders with at least one confirmed line still awaiting settlement.
- *
- * Deliberately NOT cached, for the same reason as `getOrderByIdFresh`: the
- * auto-approve cron acts on what it reads and settles in a loop, so a cached
- * read would let it decide twice from one snapshot.
- */
-export async function getOrdersWithUnsettledReturns() {
-  const rows = await db.query.orders.findMany({
-    // Oldest first, so a capped run pays the customers who have waited longest
-    // rather than whatever order Postgres happened to hand back.
-    //
-    // By `id`, NOT by `return_submitted_at`. That column is written in exactly
-    // one place — `actions/selfBookedReturn.ts` — so a null stamp does not mean
-    // "a row that predates the column", it means "not a self-booked return",
-    // which is every Correos and Amphora one. Sorting on it put every customer
-    // who paid their own postage permanently last. `orders.id` is the raw
-    // Shopify order id, sequential across all lanes, and uniform.
-    orderBy: (o, { sql }) => [sql`${o.id} asc`],
-    with: { products: { where: eq(productsOrder.confirmed, true) } },
-  });
-  return rows.filter((order) => order.products.some((p) => !p.refunded));
-}
-
 export const getOrderProductsById = cache(async (id: string) => {
   const data = await db.query.productsOrder.findMany({
     where: eq(productsOrder.orderId, id),
@@ -204,6 +180,51 @@ export async function getOrderTransactions(orderId: string) {
     console.error("getOrderTransactions failed:", describeErrorWithStack(error));
     return null;
   }
+}
+
+/**
+ * What the return window counts from (lib/returnWindow.ts): when the order was
+ * placed and, per fulfillment, the delivery date the carrier reported to
+ * Shopify. REST does not carry `deliveredAt`, so this is GraphQL.
+ *
+ * Throws on any failure, including a 200 with GraphQL errors or no order: a
+ * read that failed is never "no delivery date" (which sends the customer to
+ * support) — the lookup answers "try again" instead.
+ *
+ * `fulfillments` is read WITHOUT `first`: the argument only truncates the
+ * array (it is not a paginated connection), and the window needs every live
+ * fulfillment to find the last delivery.
+ */
+export async function getOrderDeliveries(
+  orderId: string | number
+): Promise<{ orderedAt: Date; fulfillments: { status: string; deliveredAt: string | null }[] }> {
+  if (!/^\d+$/.test(String(orderId))) throw new Error(`getOrderDeliveries: "${orderId}" is not a Shopify order id`);
+  const session = createSession();
+  const url = `${session.shopUrl}/admin/api/2025-01/graphql.json`;
+  const query = `
+    query orderDeliveries($id: ID!) {
+      order(id: $id) {
+        createdAt
+        fulfillments { status deliveredAt }
+      }
+    }
+  `;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: session.headers,
+    body: JSON.stringify({ query, variables: { id: `gid://shopify/Order/${orderId}` } }),
+  });
+  if (!response.ok) throw new Error(`getOrderDeliveries: HTTP ${response.status}`);
+  const data = await response.json();
+  if (data?.errors?.length) throw new Error(`getOrderDeliveries: ${JSON.stringify(data.errors).slice(0, 300)}`);
+  const order = data?.data?.order;
+  if (!order?.createdAt || !Array.isArray(order.fulfillments)) {
+    throw new Error(`getOrderDeliveries: no order ${orderId} in Shopify's answer`);
+  }
+  return {
+    orderedAt: new Date(order.createdAt),
+    fulfillments: order.fulfillments.map((f: any) => ({ status: String(f.status), deliveredAt: f.deliveredAt ?? null })),
+  };
 }
 
 /**

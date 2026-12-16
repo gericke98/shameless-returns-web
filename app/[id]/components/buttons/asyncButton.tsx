@@ -103,6 +103,8 @@ export const AsyncButton = ({
             onCommandSpent();
             return setMessage(t.action.failed);
           }
+          if (result.reason === "outside-window") return setMessage(t.action.outsideWindow);
+          if (result.reason === "no-delivery-date") return setMessage(t.action.noDeliveryDate);
           setMessage(t.action[sharedRefusalKey(result.reason) ?? "failed"]);
         });
       }}

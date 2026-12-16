@@ -41,14 +41,14 @@ beforeEach(() => {
 
 describe("readAvailable under the Budget", () => {
   it("spent: budget-exhausted, nothing read", async () => {
-    expect(await read(budget(0))).toEqual({ ok: false, reason: "budget-exhausted" });
+    expect(await read(budget(0))).toEqual({ ok: false, failure: { kind: "budget-exhausted" } });
     expect(calls.skus).toEqual([]);
     expect(calls.inventory).toEqual([]);
   });
 
   it("spent DURING the SKU read: budget-exhausted, Amphora never asked", async () => {
     clock.skuReadCost = 5_000;
-    expect(await read(budget(5_000))).toEqual({ ok: false, reason: "budget-exhausted" });
+    expect(await read(budget(5_000))).toEqual({ ok: false, failure: { kind: "budget-exhausted" } });
     expect(calls.skus).toHaveLength(1);
     expect(calls.inventory).toEqual([]);
   });

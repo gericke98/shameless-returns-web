@@ -196,10 +196,6 @@ export const MIRROR_ALLOWED: Record<string, Allowed> = {
     why: "the row's creation at portal lookup: its initial value (a line Shopify already changed is not returnable)",
   },
   // ── readers ──
-  [join("db", "queries.ts")]: {
-    read: ["confirmed"],
-    why: "getOrdersWithUnsettledReturns (legacy auto-approve row selection)",
-  },
   [join("lib", "basket.ts")]: {
     read: ["confirmed"],
     why: "the draft basket the portal prices: lines not yet in a return",

@@ -12,9 +12,17 @@ import type { SuccessInput } from "@/lib/successPresentation";
 const currentOrderId = vi.fn();
 const successInputOf = vi.fn();
 
+// Locale pinned to English so the assertions read as prose, except where a
+// test sets another one.
+const request = { cookie: "en" as string | undefined, acceptLanguage: "" };
 vi.mock("next/headers", () => ({
-  cookies: () => ({ get: (name: string) => (name === "locale" ? { name, value: "en" } : undefined) }),
+  headers: async () => new Headers(request.acceptLanguage ? { "accept-language": request.acceptLanguage } : {}),
+  cookies: () => ({
+    get: (name: string) =>
+      name === "locale" && request.cookie ? { name, value: request.cookie } : undefined,
+  }),
 }));
+vi.mock("server-only", () => ({}));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: () => {} }) }));
 vi.mock("@/lib/orderAccess", () => ({ currentOrderId: () => currentOrderId() }));
 vi.mock("@/lib/server/successRead", () => ({
@@ -44,6 +52,8 @@ const input = (over: Partial<SuccessInput>): SuccessInput => ({
 beforeEach(() => {
   vi.resetAllMocks();
   currentOrderId.mockResolvedValue(ORDER);
+  request.cookie = "en";
+  request.acceptLanguage = "";
 });
 
 describe("the success page", () => {
@@ -105,5 +115,25 @@ describe("the success page", () => {
     const html = await render();
     expect(html).toContain(esc(t.success.body));
     expect(html).not.toContain(t.error.title);
+  });
+});
+
+describe("the success page in the customer's portal language", () => {
+  // The page speaks the language the customer used the portal in — NOT the
+  // email language (orders.locale is es|en only): a German customer must not
+  // drop to English right after checkout.
+  it.each([
+    ["de", ""],
+    [undefined, "de-AT,de;q=0.9"],
+  ])("speaks German (cookie %s, browser %s)", async (cookie, acceptLanguage) => {
+    request.cookie = cookie;
+    request.acceptLanguage = acceptLanguage;
+    // F4's shape: a session with no readable submission renders the generic view.
+    successInputOf.mockResolvedValue(null);
+
+    const html = await render();
+
+    expect(html).toContain(dictionaries.de.success.title);
+    expect(html).not.toContain(dictionaries.en.success.title);
   });
 });

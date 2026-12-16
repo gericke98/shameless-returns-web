@@ -4,9 +4,9 @@
 // only export async functions, so nothing in them can be unit-tested directly.
 //
 // Every email is SINGLE-language. The locale comes from `orders.locale`
-// (written when the return is created) via `readLocale`, so the fallback is
+// (written when the return is created) via `readEmailLocale`, so the fallback is
 // always "es".
-import { dictionaries, type Locale } from "@/lib/i18n";
+import { dictionaries, INTL_TAG, type EmailLocale, type PortalLocale } from "@/lib/i18n";
 import type { TrackingKey } from "@/lib/trackingUpdate";
 import { WAREHOUSE_POSTCODE } from "@/lib/warehouse";
 
@@ -64,14 +64,14 @@ const EXCHANGE_COPY = {
 
 /** The exchange paragraph, or "" for a plain return. */
 /** The exchange sentence alone, or null when the return exchanges nothing. */
-function exchangeSentence(locale: Locale, exchange: ExchangeInfo | null | undefined): string | null {
+function exchangeSentence(locale: EmailLocale, exchange: ExchangeInfo | null | undefined): string | null {
   if (!exchange) return null;
   const x = EXCHANGE_COPY[locale];
   return exchange.replacements.length ? x.replacements(exchange.replacements) : x.replacementsUnknown;
 }
 
 function exchangeLine(
-  locale: Locale,
+  locale: EmailLocale,
   exchange: ExchangeInfo | null | undefined,
   style: string
 ): string {
@@ -128,7 +128,7 @@ const CORREOS_COPY = {
 
 export function buildCorreosEmail(
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   exchange?: ExchangeInfo | null
 ): EmailPayload {
   const c = CORREOS_COPY[locale];
@@ -207,7 +207,7 @@ const AMPHORA_COPY = {
 
 export function buildAmphoraEmail(
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   tracking: { number?: string | null; url?: string | null },
   exchange?: ExchangeInfo | null
 ): EmailPayload {
@@ -332,7 +332,7 @@ const TRACKING_TAIL = {
 export function buildTrackingUpdateEmail(
   key: TrackingKey,
   name: string,
-  locale: Locale
+  locale: EmailLocale
 ): EmailPayload {
   const c = TRACKING_COPY[locale][key];
   const t = TRACKING_TAIL[locale];
@@ -369,6 +369,16 @@ const WAREHOUSE_LINES = [
 ];
 const WAREHOUSE_ADDRESS = WAREHOUSE_LINES.join("<br/>");
 
+/**
+ * The self-ship steps and the address heading, from the portal dictionaries
+ * (`self`, plan 2026-12-16 M9): ONE copy, read by the SELF emails (es/en) and
+ * by the success page (every portal language).
+ */
+function selfSteps(locale: PortalLocale): { stepsTitle: string; steps: readonly string[]; addressTitle: string } {
+  const c = dictionaries[locale].self;
+  return { stepsTitle: c.stepsTitle, steps: [c.step1, c.step2, c.step3, c.step4], addressTitle: c.addressTitle };
+}
+
 const SELF_COPY = {
   es: {
     subject: "Tu devolución: envíala cuando quieras",
@@ -377,14 +387,7 @@ const SELF_COPY = {
     greeting: (name: string) => `Hola <strong>${name}</strong>,`,
     intro:
       "Has elegido enviar tu devolución por tu cuenta, así que <strong>no adjuntamos ninguna etiqueta</strong> — el envío lo organizas tú, con el transportista que prefieras.",
-    stepsTitle: "Pasos para completar tu devolución:",
-    steps: [
-      "Empaqueta los artículos en su envoltorio original.",
-      "Escribe tu número de pedido en el exterior del paquete.",
-      "Envíalo a la dirección de abajo con el transportista que elijas.",
-      "Vuelve al portal y dinos el transportista y el número de seguimiento.",
-    ],
-    addressTitle: "Dirección de envío:",
+    ...selfSteps("es"),
     trackingCta: "Enviar mi número de seguimiento",
     // The link lands on `/[id]`, which redirects to the lookup form without a
     // live portal session — and ORDER_SESSION_TTL_MS is 2 hours. This email is
@@ -417,14 +420,7 @@ const SELF_COPY = {
     greeting: (name: string) => `Hello <strong>${name}</strong>,`,
     intro:
       "You chose to ship your return yourself, so <strong>there is no label attached</strong> — you arrange the shipment, with whichever carrier you prefer.",
-    stepsTitle: "Steps to complete your return:",
-    steps: [
-      "Pack the items in their original wrapping.",
-      "Write your order number on the outside of the parcel.",
-      "Send it to the address below with the carrier of your choice.",
-      "Come back to the portal and tell us the carrier and tracking number.",
-    ],
-    addressTitle: "Shipping address:",
+    ...selfSteps("en"),
     trackingCta: "Send us my tracking number",
     // See the Spanish note above.
     linkNote:
@@ -453,7 +449,7 @@ function selfReturnLink(orderId: string, portalUrl: string): string {
 }
 
 function selfReturnShell(
-  c: (typeof SELF_COPY)[Locale],
+  c: (typeof SELF_COPY)[EmailLocale],
   name: string,
   orderId: string,
   portalUrl: string,
@@ -490,7 +486,7 @@ function selfReturnShell(
 
 export function buildSelfReturnInstructionsEmail(
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   orderId: string,
   portalUrl: string
 ): EmailPayload {
@@ -506,7 +502,7 @@ export function buildSelfReturnInstructionsEmail(
 
 export function buildSelfReturnReminderEmail(
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   orderId: string,
   portalUrl: string
 ): EmailPayload {
@@ -526,7 +522,7 @@ const escapeHtml = (value: string) =>
 /** Ops rejected the customer's number (actions/selfTrackingReview). */
 export function buildSelfTrackingRejectedEmail(
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   orderId: string,
   portalUrl: string,
   number: string
@@ -550,7 +546,7 @@ export function buildSelfTrackingRejectedEmail(
  */
 export function buildSelfTrackingConfirmedEmail(
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   number: string,
   carrier: string
 ): EmailPayload {
@@ -585,9 +581,8 @@ export function buildSelfTrackingConfirmedEmail(
  * a booked SELF return shows them) — the same steps and address the email
  * sends, from the one copy.
  */
-export function selfInstructions(locale: Locale): { stepsTitle: string; steps: readonly string[]; addressTitle: string; address: readonly string[] } {
-  const c = SELF_COPY[locale];
-  return { stepsTitle: c.stepsTitle, steps: c.steps, addressTitle: c.addressTitle, address: WAREHOUSE_LINES };
+export function selfInstructions(locale: PortalLocale): { stepsTitle: string; steps: readonly string[]; addressTitle: string; address: readonly string[] } {
+  return { ...selfSteps(locale), address: WAREHOUSE_LINES };
 }
 
 /**
@@ -596,7 +591,7 @@ export function selfInstructions(locale: Locale): { stepsTitle: string; steps: r
  * the effect engine. The HTML part (Postmark's HtmlBody) carries the same
  * text, escaped; no logo, as before.
  */
-export function buildCancellationEmail(locale: Locale, orderNumber: string): EmailPayload {
+export function buildCancellationEmail(locale: EmailLocale, orderNumber: string): EmailPayload {
   const t = dictionaries[locale].cancel;
   const text = `${t.emailBody}\n\n${t.emailLabelWarning}`;
   const html = [t.emailBody, t.emailLabelWarning].map((para) => `<p>${escapeHtml(para)}</p>`).join("\n");
@@ -620,17 +615,20 @@ export function buildCancellationEmail(locale: Locale, orderNumber: string): Ema
 /* calendar dates the change stores (YYYY-MM-DD), written out in the locale.   */
 /* -------------------------------------------------------------------------- */
 
-const LONG_DATE = {
-  es: new Intl.DateTimeFormat("es-ES", { timeZone: "UTC", weekday: "long", day: "numeric", month: "long" }),
-  en: new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", weekday: "long", day: "numeric", month: "long" }),
-} as const;
-
-/** A stored calendar date (YYYY-MM-DD), written out: "jueves, 10 de diciembre" / "Thursday 10 December". */
-export function longDate(locale: Locale, date: string): string {
-  return LONG_DATE[locale].format(new Date(`${date.slice(0, 10)}T00:00:00Z`));
+/**
+ * A stored calendar date (YYYY-MM-DD), written out in any portal language
+ * (plan 2026-12-16 M9): "jueves, 10 de diciembre" / "Thursday 10 December" /
+ * "Donnerstag, 10. Dezember". One formatter per language, on the same BCP 47
+ * tags as the portal's money (lib/i18n INTL_TAG). Emails pass their es/en
+ * locale, a subset of the portal languages.
+ */
+export function longDate(locale: PortalLocale, date: string): string {
+  return new Intl.DateTimeFormat(INTL_TAG[locale], { timeZone: "UTC", weekday: "long", day: "numeric", month: "long" }).format(
+    new Date(`${date.slice(0, 10)}T00:00:00Z`)
+  );
 }
 
-const euros = (cents: number, locale: Locale) =>
+const euros = (cents: number, locale: EmailLocale) =>
   new Intl.NumberFormat(locale === "es" ? "es-ES" : "en-GB", { style: "currency", currency: "EUR" }).format(cents / 100);
 
 // Copy approved by Santi 2026-12-05.
@@ -677,7 +675,7 @@ const METHOD_CHANGE_COPY = {
   },
 } as const;
 
-function methodChangeShell(locale: Locale, name: string, paragraphs: string[]): string {
+function methodChangeShell(locale: EmailLocale, name: string, paragraphs: string[]): string {
   const c = METHOD_CHANGE_COPY[locale];
   const p = 'style="font-size: 16px; color: #555;"';
   return `
@@ -700,7 +698,7 @@ function methodChangeShell(locale: Locale, name: string, paragraphs: string[]): 
 const plain = (html: string) => html.replace(/<[^>]+>/g, "");
 
 /** The pay link of a method change whose collection costs more than we owe (R3-8 item 5). Copy approved by Santi 2026-12-05. */
-export function buildMethodChangePayLinkEmail(name: string, locale: Locale, amountCents: number, payUrl: string, pickupDate: string): EmailPayload {
+export function buildMethodChangePayLinkEmail(name: string, locale: EmailLocale, amountCents: number, payUrl: string, pickupDate: string): EmailPayload {
   const c = METHOD_CHANGE_COPY[locale];
   const intro = c.payLinkIntro(euros(amountCents, locale), longDate(locale, pickupDate));
   const cta = `<a href="${escapeHtml(payUrl)}" style="color: #0073e6;">${c.payLinkCta}</a>`;
@@ -714,7 +712,7 @@ export function buildMethodChangePayLinkEmail(name: string, locale: Locale, amou
 }
 
 /** "We're arranging your collection": Amphora approved it, no date confirmed yet (R2-5). Copy approved by Santi 2026-12-05. */
-export function buildCollectionArrangingEmail(name: string, locale: Locale, requestedDate: string): EmailPayload {
+export function buildCollectionArrangingEmail(name: string, locale: EmailLocale, requestedDate: string): EmailPayload {
   const c = METHOD_CHANGE_COPY[locale];
   const intro = c.arrangingIntro(longDate(locale, requestedDate));
   return {
@@ -736,7 +734,7 @@ export function buildCollectionArrangingEmail(name: string, locale: Locale, requ
  */
 export function buildCollectionBookedEmail(
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   confirmedDate: string,
   tracking: { number: string; url: string | null } | null = null,
   exchange: ExchangeInfo | null = null

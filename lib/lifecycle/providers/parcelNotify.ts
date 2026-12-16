@@ -31,7 +31,7 @@ import { readQuery } from "@/db/drizzle";
 import { getOrderByIdFresh } from "@/db/queries";
 import { buildCollectionBookedEmail, buildTrackingUpdateEmail, type EmailPayload, type ExchangeInfo } from "@/lib/emails";
 import { exchangeFromProducts } from "@/lib/exchange";
-import { readLocale, type Locale } from "@/lib/i18n";
+import { readEmailLocale, type EmailLocale } from "@/lib/i18n";
 import type { DispatchOutcome, RegistrationScope } from "@/lib/lifecycle/effects";
 import { JOURNEY_MILESTONES, JOURNEY_RANK, milestoneKey, type JourneyMilestone } from "@/lib/registrationFacts";
 import { sendPostmark } from "@/lib/server/postmark";
@@ -59,7 +59,7 @@ type ParcelVars =
 export type ParcelNotifyRequest = {
   template: ParcelTemplate;
   to: string;
-  locale: Locale;
+  locale: EmailLocale;
   subject: string;
   vars: ParcelVars;
   /** cm-plan N1 R3-b: the collection request whose confirmed date this notice tells, and that confirmation — frozen at claim. */
@@ -165,7 +165,7 @@ export function parcelNotifyEffect(
       notifyConfig(parcelTemplate); // D3: refuses before anything is claimed
       const order = await getOrderByIdFresh(orderId);
       if (!order) throw new FatalError(`order ${orderId} does not exist`);
-      const locale = readLocale(order.locale);
+      const locale = readEmailLocale(order.locale);
       const [parcel] = rowsOf(
         await readQuery(sql`
           SELECT r.locator, r.carrier_url,

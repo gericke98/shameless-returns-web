@@ -1,4 +1,5 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { StockFailure } from "@/lib/stockCoverage";
 import { sys } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
 import { seedSubmission } from "./support/settlementSeed";
@@ -24,7 +25,7 @@ vi.mock("@/db/drizzle", async () =>
     readQuery: (s: any) => env.readQuery(s),
   } as any)
 );
-const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, reason: null as string | null, reads: 0 }));
+const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, failure: null as StockFailure | null, reads: 0 }));
 vi.mock("@/lib/server/amphoraStock", async () => (await import("./support/amphoraStockMock")).amphoraStockModule(stock));
 
 const q = async (s: string, p: any[] = []) => (await env.pg.query<any>(s, p)).rows;

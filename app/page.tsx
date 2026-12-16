@@ -1,8 +1,7 @@
 import { InputComponent } from "@/components/inputComponent";
 import { Metadata } from "next";
 import { Suspense } from "react";
-import { cookies } from "next/headers";
-import { LOCALE_COOKIE, readLocale } from "@/lib/i18n";
+import { requestLocale } from "@/lib/i18n/server";
 import { LocaleProvider } from "@/lib/i18n/context";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
 import { dictionaries } from "@/lib/i18n";
@@ -34,7 +33,7 @@ type HomeProps = { searchParams?: Promise<{ session?: string }> };
 
 const Home = async (props: HomeProps) => {
   const searchParams = await props.searchParams;
-  const locale = readLocale((await cookies()).get(LOCALE_COOKIE)?.value);
+  const locale = await requestLocale();
   // Set when /[id] turned someone away — no session, expired, or a session for
   // a different order. One message for all three: it must not reveal whether
   // the id they tried names a real order.

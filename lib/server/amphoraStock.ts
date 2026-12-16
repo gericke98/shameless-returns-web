@@ -18,16 +18,18 @@ import "server-only";
 // == Shopify variant SKU). Validated, not trusted: each SKU needed must be on
 // EXACTLY one row at that warehouse.
 //
-// Unreadable is a value (`{ ok: false, reason }`), never 0 and never "enough":
-//   amphora-http:<status> | amphora-transport:<message> | amphora-body
-//   shopify-skus:<message> | bad-variant:<id> | no-sku:<variant gid>
-//   not-at-amphora:<sku> | ambiguous:<sku> | not-item:<sku> | bad-count:<sku>
+// Unreadable is a value (`{ ok: false, failure }`), never 0 and never "enough":
+// a closed `StockFailure` (lib/stockCoverage.ts) carrying the variant or SKU it
+// concerns and safe status metadata only (review F9). An error's message or
+// response body can carry customer details, so it goes to the log here and
+// never into the value.
 import axios from "axios";
 import { getVariantSkusByIds } from "@/db/queries";
 import { variantGid } from "@/lib/shopifyIds";
-import type { StockRead, StockRow } from "@/lib/stockCoverage";
+import type { StockFailure, StockRead, StockRow } from "@/lib/stockCoverage";
 import { amphoraEnv, ServiceNotConfigured, type AmphoraEnv } from "./serviceEnv";
 import { describeError } from "@/lib/describeError";
+import { safeErrorOf } from "./safeError";
 import { BudgetExhausted, type Budget } from "@/lib/budget";
 
 /**
@@ -39,12 +41,12 @@ export const SHOPIFY_WAREHOUSE_ID = "10";
 
 const numericOf = (gid: string) => gid.replace(/^gid:\/\/shopify\/ProductVariant\//, "");
 
-async function inventoryAtWarehouse(budget?: Budget): Promise<{ ok: true; rows: any[] } | { ok: false; reason: string }> {
+async function inventoryAtWarehouse(budget?: Budget): Promise<{ ok: true; rows: any[] } | { ok: false; failure: StockFailure }> {
   let timeout: number | undefined;
   try {
     timeout = budget?.call("an Amphora stock read");
   } catch (error) {
-    if (error instanceof BudgetExhausted) return { ok: false, reason: "budget-exhausted" };
+    if (error instanceof BudgetExhausted) return { ok: false, failure: { kind: "budget-exhausted" } };
     throw error;
   }
   let cfg: AmphoraEnv;
@@ -52,7 +54,7 @@ async function inventoryAtWarehouse(budget?: Budget): Promise<{ ok: true; rows: 
     cfg = amphoraEnv();
   } catch (error) {
     // Nothing read: the send waits, back to pending, like any unreadable stock (A1).
-    if (error instanceof ServiceNotConfigured) return { ok: false, reason: "amphora-not-configured" };
+    if (error instanceof ServiceNotConfigured) return { ok: false, failure: { kind: "amphora-not-configured" } };
     throw error;
   }
   try {
@@ -62,11 +64,13 @@ async function inventoryAtWarehouse(budget?: Budget): Promise<{ ok: true; rows: 
       ...(timeout !== undefined ? { timeout } : {}),
     });
     const levels = res.data?.inventory_levels;
-    if (!Array.isArray(levels)) return { ok: false, reason: "amphora-body" };
+    if (!Array.isArray(levels)) return { ok: false, failure: { kind: "amphora-body" } };
     return { ok: true, rows: levels.filter((row) => String(row?.location_id) === SHOPIFY_WAREHOUSE_ID) };
   } catch (error: any) {
-    if (error?.response?.status) return { ok: false, reason: `amphora-http:${error.response.status}` };
-    return { ok: false, reason: `amphora-transport:${describeError(error).slice(0, 200)}` };
+    // The detail (which may hold a response body) is logged, never returned.
+    console.error("[amphora-stock] inventory read failed:", describeError(error));
+    if (error?.response?.status) return { ok: false, failure: { kind: "amphora-http", status: Number(error.response.status) } };
+    return { ok: false, failure: { kind: "amphora-transport", class: safeErrorOf("amphora-stock", error).class } };
   }
 }
 
@@ -86,7 +90,7 @@ export async function readAvailable(
   const gids: string[] = [];
   for (const id of [...need, ...demand]) {
     const gid = variantGid(id);
-    if (!gid) return { ok: false, reason: `bad-variant:${id}` };
+    if (!gid) return { ok: false, failure: { kind: "bad-variant", variant: String(id) } };
     gids.push(gid);
   }
   const unique = Array.from(new Set(gids));
@@ -95,13 +99,15 @@ export async function readAvailable(
   try {
     skus = unique.length ? await getVariantSkusByIds(unique, budget) : {};
   } catch (error: any) {
-    if (error instanceof BudgetExhausted) return { ok: false, reason: "budget-exhausted" };
-    return { ok: false, reason: `shopify-skus:${describeError(error).slice(0, 200)}` };
+    if (error instanceof BudgetExhausted) return { ok: false, failure: { kind: "budget-exhausted" } };
+    console.error("[amphora-stock] variant SKU read failed:", describeError(error));
+    const safe = safeErrorOf("shopify-skus", error);
+    return { ok: false, failure: { kind: "shopify-skus", class: safe.class, status: safe.status } };
   }
   const skuOf = new Map<string, string>();
   for (const gid of unique) {
     const sku = skus[numericOf(gid)];
-    if (!sku) return { ok: false, reason: `no-sku:${gid}` };
+    if (!sku) return { ok: false, failure: { kind: "no-sku", variant: gid } };
     skuOf.set(gid, sku);
   }
 
@@ -114,12 +120,12 @@ export async function readAvailable(
   const bySku = new Map<string, StockRow>();
   for (const sku of needed) {
     const rows = inventory.rows.filter((row) => row?.sku === sku);
-    if (rows.length === 0) return { ok: false, reason: `not-at-amphora:${sku}` };
-    if (rows.length > 1) return { ok: false, reason: `ambiguous:${sku}` };
+    if (rows.length === 0) return { ok: false, failure: { kind: "not-at-amphora", sku } };
+    if (rows.length > 1) return { ok: false, failure: { kind: "ambiguous", sku } };
     const [row] = rows;
-    if (row.product_type !== "ITEM") return { ok: false, reason: `not-item:${sku}` };
+    if (row.product_type !== "ITEM") return { ok: false, failure: { kind: "not-item", sku } };
     const available = row.available_quantity;
-    if (!Number.isInteger(available) || available < 0) return { ok: false, reason: `bad-count:${sku}` };
+    if (!Number.isInteger(available) || available < 0) return { ok: false, failure: { kind: "bad-count", sku } };
     bySku.set(sku, { productId: String(row.product_id), locationId: String(row.location_id), available });
   }
   return { ok: true, bySku, skuOf };

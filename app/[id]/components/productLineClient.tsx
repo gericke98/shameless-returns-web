@@ -21,7 +21,7 @@ import {
 } from "@/types";
 import { cn } from "@/lib/utils";
 import { useLocale, useT } from "@/lib/i18n/context";
-import { formatEuros, type Dictionary, type Locale } from "@/lib/i18n";
+import { formatEuros, type Dictionary, type PortalLocale } from "@/lib/i18n";
 import { reasonLabel } from "@/lib/reasons";
 import { productOwningVariant } from "@/lib/exchangeSelection";
 import {
@@ -124,7 +124,7 @@ const ProductInfo = ({
   newPrice?: number | null;
   isNewProduct: boolean;
   t: Dictionary;
-  locale: Locale;
+  locale: PortalLocale;
 }) => (
   <div className="flex flex-col w-full gap-1 items-start">
     {/* Title and price were both font-bold, which made the list read as a wall
@@ -187,7 +187,7 @@ const ProductDialog = ({
   fallbackRatio,
   t,
   locale,
-}: ProductDialogProps & { t: Dictionary; locale: Locale }) => {
+}: ProductDialogProps & { t: Dictionary; locale: PortalLocale }) => {
   // The product owning the persisted replacement, derived from the line.
   const newProduct = useMemo(
     () => productOwningVariant(allProducts, orderProduct.new_variant_id) ?? null,

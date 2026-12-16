@@ -17,7 +17,7 @@ import {
   buildSelfTrackingRejectedEmail,
   type EmailPayload,
 } from "@/lib/emails";
-import type { Locale } from "@/lib/i18n";
+import type { EmailLocale } from "@/lib/i18n";
 import { appEnv, postmarkEnv, ServiceNotConfigured } from "./serviceEnv";
 import { describeError } from "@/lib/describeError";
 
@@ -87,7 +87,7 @@ async function sendWithPortalUrl(
 export async function sendSelfReturnInstructions(
   to: string,
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   orderId: string
 ): Promise<number> {
   return sendWithPortalUrl(to, (portalUrl) =>
@@ -98,7 +98,7 @@ export async function sendSelfReturnInstructions(
 export async function sendSelfReturnReminder(
   to: string,
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   orderId: string
 ): Promise<number> {
   return sendWithPortalUrl(to, (portalUrl) =>
@@ -109,7 +109,7 @@ export async function sendSelfReturnReminder(
 export async function sendSelfTrackingRejected(
   to: string,
   name: string,
-  locale: Locale,
+  locale: EmailLocale,
   orderId: string,
   number: string
 ): Promise<number> {

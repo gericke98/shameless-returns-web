@@ -32,6 +32,7 @@ import {
   type Fence,
 } from "./ledger";
 import { exchangeCoverage } from "./stockGate";
+import { stockFailureReason } from "@/lib/stockCoverage";
 import {
   DRAFT_ORDER_QUERY,
   GIFT_CARD_SEARCH_QUERY,
@@ -164,11 +165,11 @@ async function authorizeExchangeSend(
         budget,
         op.id
       )
-    : ({ kind: "unreadable", reason: "no-submission" } as const);
+    : ({ kind: "unreadable", failure: { kind: "no-submission", submissionId: op.submissionId } } as const);
   if (coverage.kind === "covered") return { result: "covered" };
   if (coverage.kind === "unreadable") {
     return (await returnClaimForStock(cap, op, me, null))
-      ? { result: "wait", reason: coverage.reason }
+      ? { result: "wait", reason: stockFailureReason(coverage.failure) }
       : { result: "not-claimed" };
   }
   const held = await returnClaimForStock(cap, op, me, {

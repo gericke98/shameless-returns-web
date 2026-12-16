@@ -28,7 +28,7 @@ import {
   type ExchangeInfo,
 } from "@/lib/emails";
 import { exchangeFromProducts } from "@/lib/exchange";
-import { readLocale, type Locale } from "@/lib/i18n";
+import { readEmailLocale, type EmailLocale } from "@/lib/i18n";
 import { isCancelled } from "@/lib/submissionStates";
 import type { DispatchOutcome, LifecycleScope } from "@/lib/lifecycle/effects";
 import { sendPostmark, type PostmarkAttachment } from "@/lib/server/postmark";
@@ -113,7 +113,7 @@ type Vars =
 export type NotifyRequest = {
   template: NotifyTemplate;
   to: string;
-  locale: Locale;
+  locale: EmailLocale;
   subject: string;
   labelId?: number;
   vars: Vars;
@@ -184,7 +184,7 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, commandK
       notifyConfig(template); // D3: refuses before anything is claimed — what THIS template needs
       const order = await getOrderByIdFresh(orderId);
       if (!order) throw new FatalError(`order ${orderId} does not exist`);
-      const locale = readLocale(order.locale);
+      const locale = readEmailLocale(order.locale);
       // F4-1 T9.6: what THIS submission exchanges — its own CAMBIO lines (the
       // row's title, the replacement the customer chose at proposal), never
       // the order's products, which carry other submissions' actions. Name,

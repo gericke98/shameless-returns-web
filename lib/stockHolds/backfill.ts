@@ -24,7 +24,7 @@ import { lifecycleLockPrefix } from "@/lib/lifecycle/effects";
 import { readAvailable } from "@/lib/server/amphoraStock";
 import { earlierExchangeDemand, exchangeLineEnded, openExchangeDemand } from "@/lib/settlement/ledger";
 import { settlementEligible } from "@/lib/submissionStates";
-import { assess } from "@/lib/stockCoverage";
+import { assess, stockFailureReason } from "@/lib/stockCoverage";
 import { noSkuAlert, replacementsOf } from "./replacements";
 import { holdStartStatement, HOLD_MAX_AGE_DAYS, HOLD_UNBLOCK_DAYS } from "./start";
 
@@ -88,7 +88,7 @@ export async function planBackfill(): Promise<BackfillPlan> {
     Array.from(new Set(lines.map((l) => l.newVariantId))),
     Array.from(new Set(open.map((d) => d.variantGid)))
   );
-  if (!read.ok) return { ok: false, reason: `amphora-unreadable:${read.reason}` };
+  if (!read.ok) return { ok: false, reason: `amphora-unreadable:${stockFailureReason(read.failure)}` };
   const decisions: BackfillDecision[] = [];
   for (const line of lines) {
     if (line.tooOld) {
@@ -108,7 +108,7 @@ export async function planBackfill(): Promise<BackfillPlan> {
     const siblings = open.filter((d) => d.submissionId === line.submissionId && d.productsorderId < line.productsorderId);
     const earlier = [...others, ...siblings].map((d) => ({ variantGid: d.variantGid, quantity: d.quantity }));
     const verdict = assess(read, [{ variantGid: line.newVariantId, quantity: line.units }], earlier);
-    if (verdict.kind === "unreadable") return { ok: false, reason: `amphora-unreadable:${verdict.reason}` };
+    if (verdict.kind === "unreadable") return { ok: false, reason: `amphora-unreadable:${stockFailureReason(verdict.failure)}` };
     if (verdict.kind === "covered") decisions.push({ line, verdict: "hold", sku });
     else decisions.push({ line, verdict: "short", sku, available: Math.max(0, verdict.short[0].available - verdict.short[0].earlier) });
   }

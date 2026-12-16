@@ -13,14 +13,16 @@ import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { en } from "@/lib/i18n/en";
 import { es } from "@/lib/i18n/es";
 import { LocaleProvider } from "@/lib/i18n/context";
-import type { Locale } from "@/lib/i18n";
+import type { PortalLocale } from "@/lib/i18n";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: () => {}, refresh: () => {} }) }));
 
-const cookieJar = { locale: undefined as string | undefined };
+const cookieJar = { locale: undefined as string | undefined, acceptLanguage: null as string | null };
 vi.mock("next/headers", () => ({
   cookies: async () => ({ get: (name: string) => (name === "locale" && cookieJar.locale ? { value: cookieJar.locale } : undefined) }),
+  headers: async () => new Headers(cookieJar.acceptLanguage ? { "accept-language": cookieJar.acceptLanguage } : {}),
 }));
+vi.mock("server-only", () => ({}));
 vi.mock("@/app/globals.css", () => ({}));
 
 import ErrorPage from "@/app/error";
@@ -44,10 +46,11 @@ afterEach(() => {
   vi.restoreAllMocks();
   document.cookie = "locale=; expires=Thu, 01 Jan 1970 00:00:00 GMT";
   cookieJar.locale = undefined;
+  cookieJar.acceptLanguage = null;
 });
 
 /** The crash screen as the app renders it: under the layout's locale, with the cookie set. */
-function renderCrash(locale: Locale | null, error = new Error("boom")) {
+function renderCrash(locale: PortalLocale | null, error = new Error("boom")) {
   if (locale) document.cookie = `locale=${locale}`;
   return render(
     <LocaleProvider locale={locale ?? "es"}>
@@ -90,6 +93,7 @@ describe("app/layout.tsx", () => {
     ["en", "en"],
     [undefined, "es"],
     ["xx", "es"],
+    ["de", "de"],
   ])("provides the cookie's locale (%s → %s) above every route's error boundary", async (cookie, expected) => {
     cookieJar.locale = cookie;
     const page = <p>page</p>;
@@ -97,5 +101,29 @@ describe("app/layout.tsx", () => {
     const provider = [...elements(tree)].find((e) => e.type === LocaleProvider);
     expect(provider?.props.locale).toBe(expected);
     expect([...elements(provider?.props.children)]).toContain(page);
+  });
+});
+
+describe("app/layout.tsx without a cookie", () => {
+  it.each([
+    ["de-AT,de;q=0.9,en;q=0.5", "de"],
+    ["nl-BE,nl;q=0.9", "nl"],
+    ["pt-PT,pt;q=0.9", "es"],
+  ])("follows the browser's languages (%s → %s) and never lets the browser translate", async (header, expected) => {
+    cookieJar.acceptLanguage = header;
+    const tree = await RootLayout({ children: <p>page</p> });
+    const html = [...elements(tree)].find((e) => e.type === "html");
+    expect(html?.props.lang).toBe(expected);
+    expect(html?.props.translate).toBe("no");
+    const provider = [...elements(tree)].find((e) => e.type === LocaleProvider);
+    expect(provider?.props.locale).toBe(expected);
+  });
+});
+
+describe("app/error.tsx in every portal language", () => {
+  it.each(["de", "it", "nl", "fr"] as const)("speaks %s", async (locale) => {
+    const { dictionaries } = await import("@/lib/i18n");
+    renderCrash(locale);
+    await waitFor(() => expect(screen.getByRole("heading").textContent).toBe(dictionaries[locale].error.title));
   });
 });

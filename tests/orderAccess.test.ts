@@ -12,6 +12,7 @@ import {
 const cookieStore = new Map<string, string>();
 
 vi.mock("next/headers", () => ({
+  headers: async () => new Headers(),
   cookies: () => ({
     get: (name: string) => {
       const value = cookieStore.get(name);

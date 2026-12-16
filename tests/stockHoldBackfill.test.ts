@@ -1,4 +1,5 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { StockFailure } from "@/lib/stockCoverage";
 import { settlementDatabase } from "./support/settlementDb";
 import { seedSubmission } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
@@ -18,7 +19,7 @@ vi.mock("@/db/drizzle", async () =>
   } as any)
 );
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
-const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, reason: null as string | null, reads: 0 }));
+const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, failure: null as StockFailure | null, reads: 0 }));
 vi.mock("@/lib/server/amphoraStock", async () => (await import("./support/amphoraStockMock")).amphoraStockModule(stock));
 const skus = vi.hoisted(() => ({ missing: new Set<string>() }));
 vi.mock("@/lib/lifecycle/variantSkus", () => ({
@@ -90,7 +91,7 @@ describe("R2-6 backfill", () => {
     expect(await q(`SELECT count(*)::int AS n FROM amphora_stock_holds`)).toEqual([{ n: 0 }]);
     expect((await q(`SELECT dedupe_key FROM ops_alerts`)).map((r) => r.dedupe_key)).toEqual(["stock-hold-no-sku:100:1"]);
     skus.missing.clear();
-    stock.reason = "amphora-http:503";
+    stock.failure = { kind: "amphora-http", status: 503 };
     expect(await planBackfill()).toEqual({ ok: false, reason: "amphora-unreadable:amphora-http:503" });
   });
 

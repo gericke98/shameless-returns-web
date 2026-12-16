@@ -29,7 +29,7 @@ vi.mock("@/lib/settlement/shopify", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/settlement/shopify")>();
   return { ...actual, shopifyGraphQL: async () => ({ kind: "no-answer", error: "timeout" }) };
 });
-const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, reason: null as string | null, reads: 0 }));
+const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, failure: null as import("@/lib/stockCoverage").StockFailure | null, reads: 0 }));
 vi.mock("@/lib/server/amphoraStock", async () => (await import("./support/amphoraStockMock")).amphoraStockModule(stock));
 
 const ledger = () => import("@/lib/settlement/ledger");

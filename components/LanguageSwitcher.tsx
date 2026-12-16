@@ -4,6 +4,7 @@ import { setLocale } from "@/actions/locale";
 import { useLocale, useT } from "@/lib/i18n/context";
 import { useCallAction } from "@/lib/callAction";
 import { useRouter } from "next/navigation";
+import { LOCALE_NAMES, PORTAL_LOCALES, parsePortalLocale } from "@/lib/i18n";
 import { useState } from "react";
 
 // Deliberately NOT `useTransition` with an async callback: that pattern only
@@ -29,7 +30,8 @@ export const LanguageSwitcher = () => {
       value={locale}
       disabled={isSaving}
       onChange={async (e) => {
-        const next = e.target.value === "en" ? "en" : "es";
+        const next = parsePortalLocale(e.target.value);
+        if (!next) return;
         setIsSaving(true);
         setNotSaved(false);
         try {
@@ -51,8 +53,11 @@ export const LanguageSwitcher = () => {
       }}
       className="text-xs bg-transparent border border-slate-200 rounded px-2 py-1"
     >
-      <option value="es">Español</option>
-      <option value="en">English</option>
+      {PORTAL_LOCALES.map((l) => (
+        <option key={l} value={l}>
+          {LOCALE_NAMES[l]}
+        </option>
+      ))}
     </select>
   );
   return notSaved ? (

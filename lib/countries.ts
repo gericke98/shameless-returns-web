@@ -8,6 +8,8 @@
 // Pure module — must not import from db/ or any server-only code, because
 // client components import it for the country dropdown.
 
+import type { PortalLocale } from "@/lib/i18n";
+
 export type Country = {
   /** ISO 3166-1 alpha-2, uppercase. */
   code: string;
@@ -137,12 +139,24 @@ export function countryByCode(code: string | null | undefined): Country | null {
  * otherwise the raw stored string. It must never invent a country: an Andorra
  * order reads "Andorra", never "España".
  */
+/**
+ * A supported country's name in a portal language. Spanish and English keep
+ * the curated names above; the other portal languages use the platform's own
+ * region names (`Intl.DisplayNames`), falling back to English if a runtime
+ * cannot name the code.
+ */
+export function countryName(country: Country, locale: PortalLocale): string {
+  if (locale === "es") return country.nameEs;
+  if (locale === "en") return country.nameEn;
+  return new Intl.DisplayNames([locale], { type: "region" }).of(country.code) ?? country.nameEn;
+}
+
 export function countryDisplayName(
   stored: string | null | undefined,
-  locale: "es" | "en"
+  locale: PortalLocale
 ): string {
   const country = countryByCode(normalizeCountry(stored));
-  if (country) return locale === "en" ? country.nameEn : country.nameEs;
+  if (country) return countryName(country, locale);
   return String(stored ?? "").trim();
 }
 

@@ -1,4 +1,5 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { StockFailure } from "@/lib/stockCoverage";
 import { sys } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
 import { seedSubmission } from "./support/settlementSeed";
@@ -41,7 +42,7 @@ vi.mock("@/lib/settlement/shopify", async (importOriginal) => {
     },
   };
 });
-const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, reason: null as string | null, reads: 0 }));
+const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, failure: null as StockFailure | null, reads: 0 }));
 vi.mock("@/lib/server/amphoraStock", async () => (await import("./support/amphoraStockMock")).amphoraStockModule(stock));
 const providers = await vi.hoisted(async () => (await import("./support/fakeProviders")).fakeProviders());
 vi.mock("axios", async (importOriginal) => {

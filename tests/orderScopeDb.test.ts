@@ -23,7 +23,7 @@ vi.mock("@/db/queries", () => ({
 }));
 
 // FX §#1: Amphora, mocked at its reader's module boundary. SKU = variant gid.
-const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, reason: null as string | null, reads: 0 }));
+const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, failure: null as import("@/lib/stockCoverage").StockFailure | null, reads: 0 }));
 vi.mock("@/lib/server/amphoraStock", async () => (await import("./support/amphoraStockMock")).amphoraStockModule(stock));
 
 const VARIANT = (n: number) => `gid://shopify/ProductVariant/${n}`;
@@ -107,7 +107,7 @@ describe("setLineSelection", () => {
   });
 
   it("an unreadable Amphora is a refusal, never 'enough'", async () => {
-    stock.reason = "amphora-http:503";
+    stock.failure = { kind: "amphora-http", status: 503 };
     const s = await scope("A");
     expect(
       await s.setLineSelection(1, { action: "CAMBIO", reason: "TOO_BIG", notes: "", newVariantId: VARIANT(9) })

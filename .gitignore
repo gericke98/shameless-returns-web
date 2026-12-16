@@ -48,3 +48,6 @@ next-env.d.ts
 # @workflow/vitest: generated bundle and the local world's data (tests)
 /.workflow-vitest/
 /.workflow-data/
+
+# read-only reconciliation reports (hold order ids) — plan 2026-12-14
+/.reconcile/

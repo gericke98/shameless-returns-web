@@ -18,6 +18,7 @@ export const en: Dictionary = {
     emailPlaceholder: "Enter your email",
     submit: "Find order",
     consent: "By continuing, you confirm that you accept the",
+    legal: { terms: "Terms and Conditions", privacy: "Privacy Policy", cookies: "the Cookie Policy" },
     errorTitle: "There was an error in your request",
     sessionExpired: "Please look up your order to continue.",
     tooManyAttempts:
@@ -30,7 +31,7 @@ export const en: Dictionary = {
     notYetShipped:
       "The order is being prepared. Please contact hello@shamelesscollective.com for any changes.",
     outsideWindow:
-      "Returns and exchanges can only be processed within 60 days of delivery and your order was delivered more than 60 days ago.",
+      "Returns and exchanges can only be processed within 15 days of receiving your order, and that period has ended.",
     failed: "We could not look up your order. Please try again in a few minutes.",
   },
   first: {
@@ -197,6 +198,15 @@ export const en: Dictionary = {
       "We've changed your return to a collection from your address and are arranging it for {date}. We'll email you as soon as the warehouse confirms the day. Please don't send the parcel yourself.",
     collectionBookedFor: "Your collection is confirmed for {date}. The courier will come to your address; you don't need to print anything.",
   },
+  // Self-ship steps: shown on /success and in the SELF emails (plan 2026-12-16 M9).
+  self: {
+    stepsTitle: "Steps to complete your return:",
+    step1: "Pack the items in their original wrapping.",
+    step2: "Write your order number on the outside of the parcel.",
+    step3: "Send it to the address below with the carrier of your choice.",
+    step4: "Come back to the portal and tell us the carrier and tracking number.",
+    addressTitle: "Shipping address:",
+  },
   error: {
     title: "Something went wrong",
     body: "We could not complete that. Please try again. If the problem persists, email us at hello@shamelesscollective.com with your order number.",
@@ -217,6 +227,8 @@ export const en: Dictionary = {
     variantNotOffered: "That size is no longer available. Please choose another.",
     replacementUnavailable: "We have no stock left of that size to send you. Choose another size or item, or return it instead of exchanging it.",
     stockUnreadable: "We could not check our stock just now. Please try again in a few minutes.",
+    outsideWindow: "Returns and exchanges can only be processed within 15 days of receiving your order, and that period has ended.",
+    noDeliveryDate: "Please contact hello@shamelesscollective.com with your order number to return items from this order.",
     incomplete: "Please fill in every required address field.",
     invalidDelivery: "Please check the delivery address for the exchange.",
   },

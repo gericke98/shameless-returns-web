@@ -27,26 +27,38 @@ async function amphoraRequest<T = any>(
   return amphoraCall<T>(cfg, method, `${cfg.base}/${encodeURIComponent(cfg.tenant)}${path}`, opts);
 }
 
-/** One request to an absolute Company API URL (a path above, or a `next_url`). */
-async function amphoraCall<T = any>(
+/**
+ * One request to an absolute Company API URL (a path above, or a `next_url`).
+ * The listing reader (lib/server/amphoraListing.ts) passes a timeout, an
+ * abort signal and `maxRedirects: 0`; writes pass none of them, as before.
+ */
+export async function amphoraCall<T = any>(
   cfg: AmphoraEnv,
   method: "GET" | "POST" | "PATCH",
   url: string,
-  opts: { query?: Record<string, string>; body?: unknown; timeout?: number } = {},
+  opts: {
+    query?: Record<string, string>;
+    body?: unknown;
+    timeout?: number;
+    signal?: AbortSignal;
+    maxRedirects?: number;
+  } = {},
 ): Promise<T> {
   const res = await axios.request<T>({
     method,
     url,
     params: opts.query,
     data: opts.body,
+    // No timeout unless the caller sets one (the lifecycle's effects do:
+    // a timeout there is an answer — "ambiguous" — not a hang).
+    ...(opts.timeout !== undefined ? { timeout: opts.timeout } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {}),
+    ...(opts.maxRedirects !== undefined ? { maxRedirects: opts.maxRedirects } : {}),
     headers: {
       "x-api-key": cfg.apiKey,
       Accept: "application/json",
       ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
     },
-    // No timeout unless the caller sets one (the lifecycle's effects do:
-    // a timeout there is an answer — "ambiguous" — not a hang).
-    ...(opts.timeout ? { timeout: opts.timeout } : {}),
     // Let callers decide on non-2xx via thrown error (axios throws by default).
   });
   return res.data;

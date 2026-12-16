@@ -44,14 +44,14 @@ export const InputComponent = () => {
       <h6 className="text-xxs text-black mt-5">
         {t.lookup.consent}{" "}
         {PRIVACY_LINKS.map((link, index) => (
-          <span key={link.text}>
+          <span key={link.key}>
             <Link
               href={link.href}
               className="text-blue-400 border-b border-blue-400 font-bold hover:text-blue-600 transition-colors"
               target="_blank"
               rel="noopener noreferrer"
             >
-              {link.text}
+              {t.lookup.legal[link.key]}
             </Link>
             {index < PRIVACY_LINKS.length - 1 && ", "}
           </span>

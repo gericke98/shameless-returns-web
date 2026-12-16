@@ -30,7 +30,7 @@ export async function GET(req: Request) {
     // A sweep that keeps failing detects nothing, silently. One alert per UTC
     // day of failure: loud enough to notice, not every 15 minutes.
     const day = new Date().toISOString().slice(0, 10);
-    await enqueueOpsAlerts([
+    const { failed } = await enqueueOpsAlerts([
       {
         dedupeKey: `receipt-shortfalls-failing:${day}`,
         subject: `[returns] SHORT-RECEIPT SWEEP FAILING (${day})`,
@@ -44,6 +44,6 @@ export async function GET(req: Request) {
         ].join("\n"),
       },
     ]);
-    return NextResponse.json({ error: "sweep failed" }, { status: 502 });
+    return NextResponse.json({ error: "sweep failed", alertsNotQueued: failed }, { status: 502 });
   }
 }

@@ -53,9 +53,14 @@ vi.mock("@/db/queries", () => ({
   },
 }));
 
+// D11-A: the parcel's own stored language (parcel_registrations.email_locale).
+const parcel = vi.hoisted(() => ({ locale: "es" as string | null }));
 vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).drizzleModule(await (() => {
   const chain: any = { update: () => chain, set: () => chain, where: () => Promise.resolve() };
-  return { default: chain };
+  return {
+    default: chain,
+    readQuery: async () => ({ rows: parcel.locale ? [{ email_locale: parcel.locale }] : [] }),
+  };
 })()));
 
 vi.mock("@/lib/server/opsAlert", () => ({ alertOps: async () => {} }));
@@ -81,6 +86,7 @@ beforeEach(() => {
   labelReads.length = 0;
   posted.length = 0;
   storedLabel = null;
+  parcel.locale = "es";
   process.env.POSTMARK_SERVER_TOKEN = "test-token";
   process.env.USERNAME_CORREOS = "user";
   process.env.PASSWORD_CORREOS = "pass";
@@ -103,6 +109,26 @@ describe("re-sending a stored label", () => {
       (a: any) => a.Name === "Return_label.pdf"
     );
     expect(attachment.Content).toBe(PDF);
+  });
+
+  it("D11-A: is written in the PARCEL's stored language, not the order's", async () => {
+    const { buildCorreosEmail } = await import("@/lib/emails");
+    storedLabel = { trackingNumber: TRACKING, pdfBase64: PDF };
+    parcel.locale = "en"; // the order says "es" (ORDER.locale): the parcel's decision wins
+    const { resendReturnLabel } = await load();
+
+    await expect(resendReturnLabel(vid(ORDER.id), REG)).resolves.toBe(200);
+    expect(posted[0].Subject).toBe(buildCorreosEmail("Adria", "en", null).Subject);
+    expect(posted[0].Subject).not.toBe(buildCorreosEmail("Adria", "es", null).Subject);
+  });
+
+  it("D11-A: a parcel that is not the order's sends nothing", async () => {
+    storedLabel = { trackingNumber: TRACKING, pdfBase64: PDF };
+    parcel.locale = null;
+    const { resendReturnLabel } = await load();
+
+    await expect(resendReturnLabel(vid(ORDER.id), REG)).resolves.toBe(404);
+    expect(posted).toHaveLength(0);
   });
 
   it("refuses rather than silently registering a new parcel when we hold no PDF", async () => {

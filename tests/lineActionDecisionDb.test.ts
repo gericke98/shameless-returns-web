@@ -52,10 +52,10 @@ describe("set-line-action (D3)", () => {
 
   it("refuses a line an operation already covers", async () => {
     await seed(1);
-    await q(`INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents,
+    await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, tender, return_method, return_leg_cents,
        outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
        stripe_charge_cents, waived_cents, owed_cents, residual_cents)
-       VALUES ('11111111-1111-1111-1111-111111111111','100','reconciled','refund','X',0,0,0,0,0,0,0,0,0,0)`);
+       VALUES ('es', 'request', '11111111-1111-1111-1111-111111111111','100','reconciled','refund','X',0,0,0,0,0,0,0,0,0,0)`);
     await q(`INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request, state)
        VALUES ('22222222-2222-2222-2222-222222222222','11111111-1111-1111-1111-111111111111','process_refund','k','{1}','{}','unresolved')`);
     expect((await decide()).ok).toBe(false);

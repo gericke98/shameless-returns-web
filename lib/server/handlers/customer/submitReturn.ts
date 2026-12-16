@@ -20,10 +20,10 @@ import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import { createStripeUrl } from "@/lib/server/payments";
 import { acceptFreeSubmission, commandSubmission, loadSubmission } from "@/lib/server/submissionScope";
 import { checkoutFor } from "@/lib/server/payments";
-import { tenderFromIsCredit } from "@/lib/selectionTerms";
+import { sameSubmitRequest, submitRequest, type SubmitRequest } from "@/lib/submitCommand";
 import { isAwaitingPayment, isSubmittedCommand } from "@/lib/submissionStates";
 import type { VerifiedSubmission } from "@/lib/server/identity";
-import { persistOrderLocale } from "@/lib/server/returnSubmission";
+import { agreementEmailLocale, persistOrderLocale } from "@/lib/server/returnSubmission";
 import { startLifecycle } from "@/lib/lifecycle/run";
 import { describeErrorWithStack } from "@/lib/describeError";
 
@@ -147,7 +147,10 @@ async function acceptFree(id: VerifiedOrderId, submission: VerifiedSubmission) {
 /**
  * R5 / Q2: answer a command that already has its submission, from the phase
  * that submission persisted — never by doing the work a second time:
- *   - different terms under the same id → `command-reused`;
+ *   - a different request under the same id → `command-reused`. D12-A (plan
+ *     2026-12-16 Rev 3): judged against the canonical request the command
+ *     STORED with its proposal (lib/submitCommand.ts) — never by routing,
+ *     fees, the language or the return window recomputed now;
  *   - awaiting payment → its stored Checkout URL; with no session yet (the
  *     first create died before it attached), the creation resumes from the
  *     stored agreement under the same idempotency key; a free proposal whose
@@ -158,14 +161,9 @@ async function acceptFree(id: VerifiedOrderId, submission: VerifiedSubmission) {
 async function replayCommand(
   id: VerifiedOrderId,
   stored: NonNullable<Awaited<ReturnType<typeof commandSubmission>>>,
-  request: { isCredit: boolean | null; method: ReturnMethod }
+  request: SubmitRequest
 ): Promise<HandlerResult<{ navigate: string }, SubmitReturnRefusal>> {
-  // The terms the command carried: the lane the server resolves for the
-  // claim, and — only when money comes back — the payout (otherwise the
-  // tender moves nothing and is not the customer's choice, lib/selectionTerms).
-  const sameTender = stored.netCents <= 0 || stored.tender === tenderFromIsCredit(request.isCredit);
-  const sameLane = stored.returnMethod === (await decideMethod(id, request.method));
-  if (!sameTender || !sameLane) return refuse("command-reused");
+  if (!sameSubmitRequest(stored.request, request)) return refuse("command-reused");
 
   if (isSubmittedCommand(stored.state)) return ok({ navigate: successOf(stored.submission.id) });
   if (!isAwaitingPayment(stored.state)) return refuse("command-spent");
@@ -183,11 +181,14 @@ export async function submitReturnHandler(
 ): Promise<HandlerResult<{ navigate: string }, SubmitReturnRefusal>> {
   const id = ctx.orderId;
   const isCredit = input.payout === null ? null : input.payout === "credit";
+  // D12-A: the customer's request, canonical — what a replay is judged by.
+  const request = submitRequest(input);
 
   // R5: the FIRST step, before any selection check or checkout settlement —
-  // a repeated command is answered from what it stored.
+  // a repeated command is answered from what it stored (plan 2026-12-16 M10:
+  // before the window, so an agreement made inside it keeps its answer).
   const replayed = await commandSubmission(id, input.commandId);
-  if (replayed) return replayCommand(id, replayed, { isCredit, method: input.method });
+  if (replayed) return replayCommand(id, replayed, request);
 
   // The window, before anything is written, booked or charged. A failed
   // Shopify read throws: the customer is told to try again, never refused.
@@ -195,10 +196,12 @@ export async function submitReturnHandler(
   if (window.kind === "closed") return refuse("outside-window");
   if (window.kind === "no-delivery-date") return refuse("no-delivery-date");
 
-  // Before the payment branch, so it covers BOTH outcomes: the free path
-  // continues below, and the paid path goes to Stripe and comes back through
-  // the webhook, which reads the column from the database.
-  await persistOrderLocale(id);
+  // D11-A: the agreement's email language, negotiated ONCE, here, and saved
+  // with the proposal by createStripeUrl (the submission's `email_locale`):
+  // the webhook, the lifecycle's emails and the Checkout lines read it there.
+  // The order keeps it only as its default (persistOrderLocale).
+  const emailLocale = await agreementEmailLocale();
+  await persistOrderLocale(id, emailLocale);
 
   // The lane is decided server-side and saved ON THE SUBMISSION by
   // createStripeUrl (its `return_method`): the webhook and the lifecycle read
@@ -208,13 +211,14 @@ export async function submitReturnHandler(
   // Whether the customer owes anything is decided server-side, inside
   // createStripeUrl, which also saves the agreement as a submission. A null
   // URL means nothing to pay; the submission is then accepted right here.
-  const checkout = await createStripeUrl(id, isCredit, method, input.commandId);
+  const checkout = await createStripeUrl(id, isCredit, method, { id: input.commandId, request, emailLocale });
   if (!checkout.ok) {
     // A concurrent duplicate of THIS command won the insert (UNIQUE
-    // (order_id, command_id)): answer as its replay, from what it stored.
+    // (order_id, command_id)): answer as its replay, from what IT stored —
+    // its request, its terms, its language.
     if (checkout.reason === "submission-in-progress") {
       const winner = await commandSubmission(id, input.commandId);
-      if (winner) return replayCommand(id, winner, { isCredit, method: input.method });
+      if (winner) return replayCommand(id, winner, request);
     }
     await alertSubmitRefused(id, isCredit, checkout.reason);
     if (checkout.reason === "payout-required") {

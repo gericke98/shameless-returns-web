@@ -11,8 +11,9 @@ import { fr } from "./fr";
 //   otherwise auto-translates a language it doesn't read, rewriting text nodes
 //   React owns, and React crashes on the next update (facebook/react#11538,
 //   closed won't-fix). Serving the customer's own language is the fix.
-// - EmailLocale is what `orders.locale` stores and every email, Stripe line
-//   and cancel message is written in: Spanish or English only.
+// - EmailLocale is what every email, Stripe line and cancel message is
+//   written in: Spanish or English only. Each submission and parcel stores its
+//   own (lib/emailLanguage.ts); `orders.locale` keeps only the order's default.
 //
 // The only bridge between them is `emailLocale()`. There is no plain `Locale`
 // type, so code that sends something must say which one it means.
@@ -64,7 +65,8 @@ export function emailLocale(locale: PortalLocale): EmailLocale {
   return locale === "es" ? "es" : "en";
 }
 
-/** A stored `orders.locale` as an email locale ("es" when absent or junk). */
+/** An `orders.locale` value as an email locale ("es" when absent or junk). No
+ *  email reads it: an email's language is its owner's (lib/emailLanguage.ts). */
 export function readEmailLocale(value: string | null | undefined): EmailLocale {
   return value === "en" || value === "es" ? value : DEFAULT_LOCALE;
 }

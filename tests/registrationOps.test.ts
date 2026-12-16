@@ -314,6 +314,9 @@ describe("registration-ops allocate / reissue / link / investigations", () => {
       { registration_id: next, productsorder_id: 2 },
     ]);
     expect(await q(`SELECT count(*)::int AS n FROM parcel_lines WHERE registration_id = $1`, [reg])).toEqual([{ n: 2 }]);
+    // D11-A: the re-issued parcel keeps the superseded one's language decision.
+    const [old] = await q(`SELECT email_locale, email_locale_basis FROM parcel_registrations WHERE id = $1`, [reg]);
+    expect(await q(`SELECT email_locale, email_locale_basis FROM parcel_registrations WHERE id = $1`, [next])).toEqual([old]);
   });
 
   it("dry run writes nothing", async () => {

@@ -64,10 +64,10 @@ async function seedSelf() {
   await q(`INSERT INTO orders (id, order_number, subtotal, email, shipping_name, shipping_address1, shipping_zip,
              shipping_city, shipping_province, shipping_country, shipping_phone, locale)
            VALUES ('100', '#100', 0, 'ana@example.com', 'Ana Ruiz Garcia', 'Calle Mayor 12', '28001', 'Madrid', 'Madrid', 'Spain', '600000000', 'es')`);
-  await q(`INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents,
+  await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, tender, return_method, return_leg_cents,
              outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
              stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, accepted_at, lifecycle_generation)
-           VALUES ($1, '100', 'accepted', 'credit', 'SELF', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, now() - interval '12 days', now(), 1)`, [SUB]);
+           VALUES ('es', 'request', $1, '100', 'accepted', 'credit', 'SELF', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, now() - interval '12 days', now(), 1)`, [SUB]);
   await insertShipment(q, { id: SHIP, submissionId: SUB, orderId: "100", method: "SELF", amphoraReturnId: "RET 9" });
   for (const [i, e] of plannedEffects("SELF", { domesticPreregister: true }).entries()) {
     await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key, seq, state, claim_token, generation, request,

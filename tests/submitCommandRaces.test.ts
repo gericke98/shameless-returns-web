@@ -24,7 +24,7 @@ vi.mock("@/db/drizzle", async () =>
 );
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
 vi.mock("next/cache", () => ({ revalidatePath: () => {} }));
-vi.mock("@/lib/server/returnSubmission", () => ({ persistOrderLocale: async () => {} }));
+vi.mock("@/lib/server/returnSubmission", () => ({ agreementEmailLocale: async () => "es", persistOrderLocale: async () => {} }));
 vi.mock("@/lib/settlement/stockGate", () => ({ acceptCoverage: async () => ({ kind: "covered" }) }));
 
 const ORDER = "13221047697734";
@@ -61,6 +61,7 @@ vi.mock("@/db/fees", () => ({
 vi.mock("@/db/queries", () => ({
   getOrderTotal: async () => ({ id: ORDER, fulfillments: [] }),
   getOrderById: async () => order,
+  getOrderDeliveries: async () => ({ orderedAt: new Date(), fulfillments: [{ status: "SUCCESS", deliveredAt: new Date().toISOString() }] }), // received today: window open
 }));
 vi.mock("@/lib/fulfillmentLines", () => ({
   resolveFulfillmentLineItems: async (lines: Array<{ productsorderId: number }>) =>

@@ -12,10 +12,10 @@ const SUB = "11111111-1111-4111-8111-111111111111";
 const OP = "22222222-2222-4222-8222-222222222222";
 
 async function submission(state = "accepted", acceptedAt: string | null = "now()") {
-  await q(`INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents,
+  await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, tender, return_method, return_leg_cents,
      outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
      stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at)
-     VALUES ('${SUB}', '100', '${state}', 'refund', 'CORREOS', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ${acceptedAt ?? "NULL"})`);
+     VALUES ('es', 'request', '${SUB}', '100', '${state}', 'refund', 'CORREOS', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ${acceptedAt ?? "NULL"})`);
 }
 
 /** The constraint a statement violated, by name (PGlite's message omits it). */

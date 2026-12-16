@@ -17,6 +17,7 @@ import type { OrderItem, Product } from "@/types";
 import { readReturnFacts } from "./facts";
 import { returnOwnerProblem } from "./returnOwnership";
 import { isReconciled, ownsItsLines } from "@/lib/submissionStates";
+import { orderRecordLanguage } from "@/lib/emailLanguage";
 
 type Row = typeof productsOrder.$inferSelect;
 
@@ -174,16 +175,22 @@ export function legacySubmissionCtes(
   id?: string
 ): SQL {
   const a = terms.agreement;
+  // D11-A (drizzle/0030): a legacy submission records a return made before
+  // the portal stored a language per agreement — it takes the census rule,
+  // the order's stored language (lib/emailLanguage.ts).
+  const language = orderRecordLanguage(sql`${order.id}`);
   return sql`
       ins AS (
         INSERT INTO return_submissions (
           id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
           charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
-          stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at)
+          stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at,
+          email_locale, email_locale_basis)
         SELECT ${id ? sql`${id}::uuid` : sql`gen_random_uuid()`}, ${order.id}, ${state}, 'legacy', ${terms.tender}, ${order.frozenReturnMethod ?? "LEGACY"},
                ${a.returnLegCents}, ${a.outboundLegCents}, ${a.chargedFeeCents},
                ${a.returnedValueCents}, ${a.replacementValueCents}, ${a.netCents},
-               ${a.stripeChargeCents}, ${a.waivedCents}, ${a.owedCents}, ${a.residualCents}, now()
+               ${a.stripeChargeCents}, ${a.waivedCents}, ${a.owedCents}, ${a.residualCents}, now(),
+               ${language.locale}, ${language.basis}
          WHERE ${guard}
         RETURNING id, state
       ),

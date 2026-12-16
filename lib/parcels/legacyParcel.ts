@@ -46,6 +46,7 @@ import {
   noStandingReconciliation,
   type LegacyDeps,
 } from "@/lib/settlement/legacyTerms";
+import { orderRecordLanguage } from "@/lib/emailLanguage";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -306,6 +307,7 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
     .map((po) => ({ ...asLine(po), submission_id: ownerOf.get(po)!, shopify_return_id: manifest.get(po)!.returnId }));
   const spent = ids.filter((po) => settled.has(po)).map(asLine);
 
+  const legacyLanguage = orderRecordLanguage(sql`${orderId}`);
   try {
     const results = await withFrozenMembers(() => rowHolders(ids), (holders) => writeDb(cap).transact([
       // R3-5 (Codex F6): every submission that already holds one of the rows
@@ -313,9 +315,12 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
       // (the rows' live ones and this decision's), then the rows themselves.
       ...rowLocks(ids, holders, [registrationId]),
       sql`
-        INSERT INTO parcel_registrations (id, order_id, origin, decision_id, amphora_return_id, locator, carrier, carrier_url, status)
+        INSERT INTO parcel_registrations (id, order_id, origin, decision_id, amphora_return_id, locator, carrier, carrier_url, status,
+                                          email_locale, email_locale_basis)
         VALUES (${registrationId}, ${orderId}, 'legacy', ${decisionId}, ${payload.amphoraReturnId}, ${facts.locator},
-                ${facts.carrier}, ${facts.carrierUrl}, ${facts.status})
+                ${facts.carrier}, ${facts.carrierUrl}, ${facts.status},
+                -- D11-A (drizzle/0030): a legacy parcel's language is the census rule's.
+                ${legacyLanguage.locale}, ${legacyLanguage.basis})
         ON CONFLICT (id) DO NOTHING`,
       sql`SELECT id FROM parcel_registrations WHERE id = ${registrationId} AND decision_id = ${decisionId} FOR UPDATE`,
       ...writes,

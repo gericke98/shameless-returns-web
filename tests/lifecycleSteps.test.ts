@@ -64,10 +64,10 @@ async function seed(method: LaneMethod, processingAgo = "1 hour") {
   await q(`INSERT INTO orders (id, order_number, subtotal, email, shipping_name, shipping_address1, shipping_zip,
              shipping_city, shipping_province, shipping_country, shipping_phone, locale)
            VALUES ('100', '#100', 0, 'ana@example.com', 'Ana Ruiz Garcia', 'Calle Mayor 12', '28001', 'Madrid', 'Madrid', 'Spain', '600000000', 'es')`);
-  await q(`INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents,
+  await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, tender, return_method, return_leg_cents,
              outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
              stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, accepted_at, lifecycle_generation)
-           VALUES ($1, '100', 'accepted', 'credit', $2, 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now() - $3::interval, now(), 1)`,
+           VALUES ('es', 'request', $1, '100', 'accepted', 'credit', $2, 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now() - $3::interval, now(), 1)`,
     [SUB, method, processingAgo]);
   await insertShipment(q, { id: SHIP, submissionId: SUB, orderId: "100", method });
   const plan = plannedEffects(method, { domesticPreregister: true });

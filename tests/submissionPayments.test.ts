@@ -142,10 +142,10 @@ describe("every binder writes the relation in the statement that binds", () => {
     const sub = await acceptedPaid();
     // A legacy submission of the same order, linked to the parcel, unbound.
     const [{ id: legacy }] = await q(
-      `INSERT INTO return_submissions (order_id, state, tender, return_method, return_leg_cents, outbound_leg_cents,
+      `INSERT INTO return_submissions (email_locale, email_locale_basis, order_id, state, tender, return_method, return_leg_cents, outbound_leg_cents,
          charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
          owed_cents, residual_cents, accepted_at, provenance)
-       VALUES ($1, 'accepted', 'refund', 'AMPHORA', 0, 0, 0, 1000, 0, 1000, 0, 0, 1000, 0, now(), 'legacy') RETURNING id`, [ORDER]);
+       VALUES ('es', 'request', $1, 'accepted', 'refund', 'AMPHORA', 0, 0, 0, 1000, 0, 1000, 0, 0, 1000, 0, now(), 'legacy') RETURNING id`, [ORDER]);
     const [{ registration_id }] = await q(`SELECT registration_id FROM registration_links WHERE submission_id = $1`, [sub.id]);
     const [{ id: decision }] = await q(`INSERT INTO parcel_decisions (order_id, payload, decided_by, evidence) VALUES ($1, '{}', 'ops', '{}') RETURNING id`, [ORDER]);
     await q(`INSERT INTO registration_links (registration_id, submission_id, order_id, shopify_return_id, decided_by, decision_id)
@@ -213,10 +213,10 @@ describe("accepted after the migration, topped up, then cancelled: both payments
     const extra = await topUp(a.id);
     // B (same order) is funded by A's top-up payment — a relation row only, no payment_id pointer.
     const [{ id: b }] = await q(
-      `INSERT INTO return_submissions (order_id, state, tender, return_method, return_leg_cents, outbound_leg_cents,
+      `INSERT INTO return_submissions (email_locale, email_locale_basis, order_id, state, tender, return_method, return_leg_cents, outbound_leg_cents,
          charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
          owed_cents, residual_cents, accepted_at, payment_provenance)
-       VALUES ($1, 'accepted', 'refund', 'AMPHORA', 0, 0, 0, 1000, 0, 1000, 0, 0, 1000, 0, now(), 'free') RETURNING id`, [ORDER]);
+       VALUES ('es', 'request', $1, 'accepted', 'refund', 'AMPHORA', 0, 0, 0, 1000, 0, 1000, 0, 0, 1000, 0, now(), 'free') RETURNING id`, [ORDER]);
     await q(`INSERT INTO productsorder (id, line_item, order_id, product_id, title, variant_title, variant_id, price, quantity, changed)
              VALUES (7009, 'L9', $1, 'P9', 'X', 'S', '9', '10', 1, false)`, [ORDER]);
     await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action,

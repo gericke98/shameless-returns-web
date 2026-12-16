@@ -13,7 +13,8 @@ import {
   type CarrierMovement,
   type TrackingStatus,
 } from "@/lib/trackingStatus";
-import { readEmailLocale, type EmailLocale } from "@/lib/i18n";
+import type { EmailLocale } from "@/lib/i18n";
+import { registrationEmailLocale } from "@/lib/emailLanguage";
 import axios from "axios";
 import { describeError, describeErrorWithStack } from "@/lib/describeError";
 import {
@@ -301,12 +302,21 @@ export async function resendReturnLabel(id: VerifiedOrderId, registrationId: str
     return 409;
   }
 
+  // D11-A (drizzle/0030): the parcel's own language, decided when it was
+  // created — the label is the parcel's, and a parcel may carry several
+  // submissions. Never the order's current language.
+  const locale = await registrationEmailLocale(id, registrationId);
+  if (!locale) {
+    console.error(`Registration ${registrationId} is not order ${id}'s — nothing re-sent.`);
+    return 404;
+  }
+
   const { name } = parseShippingName(order.shippingName);
   const response = await sendEmail(
     label.pdfBase64,
     order.email,
     name,
-    readEmailLocale(order.locale),
+    locale,
     exchangeFromProducts((order as any).products)
   );
 

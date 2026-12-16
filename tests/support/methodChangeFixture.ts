@@ -10,16 +10,17 @@
 //         the charge to 3500: a 500 pay link.
 import { expect } from "vitest";
 import { propose, seedOrder } from "./lifecycleFixture";
+import type { EmailLocale } from "@/lib/i18n";
 
 type Q = (text: string, params?: any[]) => Promise<any[]>;
 
 export const AMPHORA_RETURN = (orderId: string) => `RET ${orderId}5`;
 export const AMPHORA_ORDER = (orderId: string) => `SHP ${orderId}`;
 
-export async function changeableSelf(q: Q, orderId: string, opts: { paid?: boolean } = {}) {
+export async function changeableSelf(q: Q, orderId: string, opts: { paid?: boolean; emailLocale?: EmailLocale } = {}) {
   const { acceptFreeSubmission, attachStripeSession, acceptPaidSubmission } = await import("@/lib/server/submissionScope");
   await seedOrder(q, orderId);
-  const sub = await propose(orderId, "SELF", opts.paid ?? false);
+  const sub = await propose(orderId, "SELF", opts.paid ?? false, opts.emailLocale ?? "es");
   if (opts.paid) {
     await attachStripeSession(sub, `cs_${orderId}`, "https://pay");
     const [{ stripe_charge_cents }] = await q(`SELECT stripe_charge_cents FROM return_submissions WHERE id = $1`, [sub.id]);

@@ -31,10 +31,10 @@ const ref = { shipmentId: SHIP, kind: "amphora_create" as const, commandKey: "" 
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
 
 async function seed() {
-  await q(`INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents,
+  await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, tender, return_method, return_leg_cents,
      outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
      stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, lifecycle_generation)
-     VALUES ('${SUB}', '100', 'processing', 'refund', 'AMPHORA', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+     VALUES ('es', 'request', '${SUB}', '100', 'processing', 'refund', 'AMPHORA', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
              now() - interval '10 minutes', 1)`);
   await insertShipment(q, { id: SHIP, submissionId: SUB, orderId: "100", method: "AMPHORA" });
   await ensureEffect(scope, ref);

@@ -77,6 +77,7 @@ vi.mock("@/lib/server/opsAlertOutbox", () => ({
 import { applyCheckoutPayment, proposeAgreement, settleCheckoutSession, settleStaleProposals } from "@/lib/server/checkoutSettlement";
 import { attachStripeSession, submissionOf } from "@/lib/server/submissionScope";
 import { buildAgreement } from "@/lib/agreement";
+import { aCommand } from "./support/submitCommand";
 
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
 const ORDER = "100";
@@ -105,7 +106,7 @@ const proposalInput = {
     },
   ],
 };
-const B = () => proposeAgreement(vid(ORDER), { ...proposalInput, commandId: crypto.randomUUID() });
+const B = () => proposeAgreement(vid(ORDER), { ...proposalInput, command: aCommand() });
 
 /** Proposal A for X, with its checkout session `S` attached (as createStripeUrl would). */
 async function awaitingWithSession(status: "open" | "complete" | "expired", sessionId = "cs_A") {
@@ -171,7 +172,7 @@ describe("one holder per line (drizzle/0017)", () => {
     const { acceptFreeSubmission } = await import("@/lib/server/submissionScope");
     const c = await proposeAgreement(vid(ORDER), {
       ...proposalInput,
-      commandId: crypto.randomUUID(),
+      command: aCommand(),
       agreement: buildAgreement({
         lines: [{ id: X, action: "DEVOLUCIÓN", quantity: 1, returnedCents: 3000, replacementCents: 0, degraded: false }],
         returnLegCents: 500,

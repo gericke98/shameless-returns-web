@@ -69,9 +69,10 @@ import { correosLabelEffect } from "@/lib/lifecycle/providers/correosLabel";
 import { amphoraCreateEffect } from "@/lib/lifecycle/providers/amphoraCreate";
 import { approveClaimGuard, amphoraApproveEffect } from "@/lib/lifecycle/providers/amphoraApprove";
 import { notifyEffect, render } from "@/lib/lifecycle/providers/notify";
+import { parcelNotifyEffect } from "@/lib/lifecycle/providers/parcelNotify";
 import { DOMESTIC_APPROVAL_KEY } from "@/lib/lifecycle/lanes";
 import { classifyPostmark } from "@/lib/server/postmark";
-import { buildCorreosEmail, buildSelfReturnReminderEmail } from "@/lib/emails";
+import { buildCorreosEmail, buildSelfReturnReminderEmail, buildTrackingUpdateEmail } from "@/lib/emails";
 
 const SUB = "11111111-1111-4111-8111-111111111111";
 const SHIP = "33333333-3333-4333-8333-333333333333";
@@ -103,11 +104,11 @@ async function seedOrder(id: string, number: string) {
     [id, number, `${id}@example.com`]);
 }
 
-async function seedSubmission(id: string, orderId: string, shipmentId: string, method: string, state = "processing") {
-  await q(`INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents,
+async function seedSubmission(id: string, orderId: string, shipmentId: string, method: string, state = "processing", emailLocale = "es") {
+  await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, tender, return_method, return_leg_cents,
              outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
              stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, lifecycle_generation)
-           VALUES ($1, $2, $3, 'credit', $4, 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now(), 1)`, [id, orderId, state, method]);
+           VALUES ($5, 'request', $1, $2, $3, 'credit', $4, 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now(), 1)`, [id, orderId, state, method, emailLocale]);
   await insertShipment(q, { id: shipmentId, submissionId: id, orderId, method });
 }
 
@@ -1022,7 +1023,7 @@ describe("amphora_approve", () => {
     const prepared = await amphoraApproveEffect(scope, SHIP, ATTEMPT).prepare();
     // A reissue (ops.reissue's effect on the shipment): a new live parcel, the
     // shipment moved into it, the old one superseded.
-    await q(`INSERT INTO parcel_registrations (id, order_id, origin) VALUES ('77777777-7777-4777-8777-777777777777', $1, 'lifecycle')`,
+    await q(`INSERT INTO parcel_registrations (email_locale, email_locale_basis, id, order_id, origin) VALUES ('es', 'order-record', '77777777-7777-4777-8777-777777777777', $1, 'lifecycle')`,
       [(await q(`SELECT order_id FROM return_shipments WHERE id = $1`, [SHIP]))[0].order_id]);
     await q(`INSERT INTO registration_links (registration_id, order_id, submission_id, decided_by)
              SELECT '77777777-7777-4777-8777-777777777777', order_id, submission_id, 'lifecycle' FROM return_shipments WHERE id = $1`, [SHIP]);
@@ -1142,5 +1143,85 @@ describe("notify", () => {
     expect(await send(axiosError(null, undefined, "ECONNREFUSED"))).toMatchObject({ kind: "not-sent" });
     expect(await send(axiosError(null, undefined, "ECONNABORTED"))).toMatchObject({ kind: "ambiguous" });
     expect(await send({ status: 503, data: {} })).toMatchObject({ kind: "ambiguous" });
+  });
+});
+
+// Plan 2026-12-16 Rev 3, D11-A (drizzle/0030): every email is written in its
+// OWNER's stored language — the submission's, or the parcel's own — frozen
+// into the effect's request when it is prepared. Never the order's current
+// `orders.locale`, which a later submission may change.
+describe("D11-A — each email in its owner's stored language", () => {
+  const EN_SUB = "66666666-6666-4666-8666-666666666666";
+  const EN_SHIP = "77777777-7777-4777-8777-777777777771";
+  const enScope = { ...scope, submissionId: EN_SUB };
+  const registrationOf = async (shipmentId: string) =>
+    String((await q(`SELECT registration_id FROM return_shipments WHERE id = $1`, [shipmentId]))[0].registration_id);
+  const parcelScope = { submissionId: null, orderId: "100", generation: null, job: systemTarget("100", "return-lifecycle") } as any;
+
+  it("two languages on one order: each submission's email is in its own", async () => {
+    await seed("SELF");
+    await seedSubmission(EN_SUB, "100", EN_SHIP, "SELF", "processing", "en");
+    const es = await notifyEffect(scope, SHIP, "reminder").prepare();
+    const en = await notifyEffect(enScope, EN_SHIP, "reminder").prepare();
+    expect(es.locale).toBe("es");
+    expect(en.locale).toBe("en");
+    expect(en.subject).toBe(buildSelfReturnReminderEmail("Ana Ruiz Garcia", "en", "100", "https://returns.example").Subject);
+    expect(en.subject).not.toBe(es.subject);
+  });
+
+  it("a delayed email after a later submission changed the order's language: still the submission's", async () => {
+    await seed("SELF");
+    await q(`UPDATE orders SET locale = 'en' WHERE id = '100'`); // persistOrderLocale of a later, English submission
+    const req = await notifyEffect(scope, SHIP, "reminder").prepare();
+    expect(req.locale).toBe("es");
+    expect(render(req)).toEqual(buildSelfReturnReminderEmail("Ana Ruiz Garcia", "es", "100", "https://returns.example"));
+  });
+
+  it("a frozen request keeps the language it was prepared with: dispatch renders it, nothing re-reads", async () => {
+    await seed("SELF");
+    const provider = notifyEffect(enScope, EN_SHIP, "reminder");
+    await seedSubmission(EN_SUB, "100", EN_SHIP, "SELF", "processing", "en");
+    const req = await provider.prepare();
+    http.post.mockResolvedValueOnce({ status: 200, data: { ErrorCode: 0, MessageID: "m-en" } });
+    expect(await provider.dispatch(req, "e")).toMatchObject({ kind: "confirmed" });
+    expect(http.post.mock.calls[0][1].Subject).toBe(buildSelfReturnReminderEmail("Ana Ruiz Garcia", "en", "100", "https://returns.example").Subject);
+  });
+
+  it("the stored decision is immutable (drizzle/0030 trigger)", async () => {
+    await seed();
+    await expect(q(`UPDATE return_submissions SET email_locale = 'en' WHERE id = $1`, [SUB])).rejects.toThrow(/decided once/);
+    const reg = await registrationOf(SHIP);
+    await expect(q(`UPDATE parcel_registrations SET email_locale_basis = 'no-record' WHERE id = $1`, [reg])).rejects.toThrow(/decided once/);
+    await q(`UPDATE return_submissions SET failed_reason = 'x' WHERE id = $1`, [SUB]); // other columns stay writable
+  });
+
+  it("a lifecycle parcel takes its submission's language at intent (basis `submission`)", async () => {
+    await seed();
+    await seedSubmission(EN_SUB, "100", EN_SHIP, "CORREOS", "processing", "en");
+    expect(await q(`SELECT email_locale, email_locale_basis FROM parcel_registrations WHERE id = $1`, [await registrationOf(EN_SHIP)]))
+      .toEqual([{ email_locale: "en", email_locale_basis: "submission" }]);
+  });
+
+  it("one SHARED parcel carrying a Spanish and an English submission: its emails are in the parcel's own language", async () => {
+    await seed();
+    const shared = await registrationOf(SHIP); // created for SUB (es)
+    await seedSubmission(EN_SUB, "100", EN_SHIP, "CORREOS", "processing", "en");
+    // The English submission travels in the SAME parcel (a legacy decision may link several).
+    await q(`INSERT INTO registration_links (registration_id, submission_id, order_id, decided_by) VALUES ($1, $2, '100', 'lifecycle')`, [shared, EN_SUB]);
+    await q(`UPDATE return_shipments SET registration_id = $1 WHERE id = $2`, [shared, EN_SHIP]);
+    const req = await parcelNotifyEffect(parcelScope, shared, "milestone:in_transit").prepare();
+    expect(req.locale).toBe("es");
+    expect(req.subject).toBe(buildTrackingUpdateEmail("in_transit", "Ana Ruiz Garcia", "es").Subject);
+  });
+
+  it("a parcel's own English decision wins over its Spanish submissions and the order", async () => {
+    await seed();
+    const [{ id }] = await q(`INSERT INTO parcel_registrations (email_locale, email_locale_basis, order_id, origin)
+                                VALUES ('en', 'order-record', '100', 'lifecycle') RETURNING id`);
+    await q(`INSERT INTO registration_links (registration_id, submission_id, order_id, decided_by) VALUES ($1, $2, '100', 'lifecycle')`, [id, SUB]);
+    await q(`UPDATE return_shipments SET registration_id = $1 WHERE id = $2`, [id, SHIP]);
+    const req = await parcelNotifyEffect(parcelScope, String(id), "incident:1").prepare();
+    expect(req.locale).toBe("en");
+    expect(req.subject).toBe(buildTrackingUpdateEmail("problem", "Ana Ruiz Garcia", "en").Subject);
   });
 });

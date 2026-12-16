@@ -32,10 +32,10 @@ const ref = { shipmentId: SHIP, kind: "correos_label" as const, commandKey: "" }
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
 
 async function seed(state = "processing", generation = 1) {
-  await q(`INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents,
+  await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, tender, return_method, return_leg_cents,
      outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
      stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, accepted_at, lifecycle_generation)
-     VALUES ('${SUB}', '100', '${state}', 'refund', 'CORREOS', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, now(),
+     VALUES ('es', 'request', '${SUB}', '100', '${state}', 'refund', 'CORREOS', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, now(),
              ${state === "accepted" ? "now()" : "NULL"}, ${generation})`);
   await insertShipment(q, { id: SHIP, submissionId: SUB, orderId: "100", method: "CORREOS" });
   await ensureEffect(scope, ref);

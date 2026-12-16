@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { sql } from "drizzle-orm";
 import { sys, vid } from "./support/verified";
+import { aCommand } from "./support/submitCommand";
 
 // db/drizzle.ts against the REAL @neondatabase/serverless (>= 1.0), with only
 // the network replaced: `neonConfig.fetchFunction` answers the HTTP request
@@ -83,7 +84,7 @@ describe("db/drizzle on the real Neon driver (network stubbed)", () => {
       agreement: buildAgreement({ lines, returnLegCents: 500, outboundLegCents: 0, feeCents: 500, selfBooked: false, tender: "refund" }),
       lines: [{ productsorderId: 1, shopifyLineItemId: "li-1", fulfillmentLineItemId: "fli-1", newVariantId: null, newVariantTitle: null, reason: "size", notes: null }],
       prior: null,
-      commandId: crypto.randomUUID(),
+      command: aCommand(),
     };
 
     failNext.error = { message: "duplicate key value violates unique constraint", code: "23505" };

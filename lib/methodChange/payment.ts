@@ -34,7 +34,8 @@ import type Stripe from "stripe";
 import { readQuery, writeDb } from "@/db/drizzle";
 import { getOrderByIdFresh } from "@/db/queries";
 import { describeError } from "@/lib/describeError";
-import { dictionaries, readEmailLocale } from "@/lib/i18n";
+import { dictionaries } from "@/lib/i18n";
+import { submissionEmailLocale } from "@/lib/emailLanguage";
 import { lifecycleLockPrefix } from "@/lib/lifecycle/effects";
 import { startEffectDispatch } from "@/lib/lifecycle/run";
 import { dispatchPaymentRefunds, refundObligationsStatement, stripeRefundSender } from "@/lib/payments/refundLedger";
@@ -68,7 +69,11 @@ async function creationIntent(job: VerifiedOrderId, change: any): Promise<any | 
   if (change.checkout_intent) return change.checkout_intent;
   const order = await getOrderByIdFresh(String(change.order_id));
   if (!order) throw new Error(`pay link: order ${change.order_id} is gone`);
-  const t = dictionaries[readEmailLocale(order.locale)];
+  // D11-A (drizzle/0030): the changed submission's own language, decided with
+  // its agreement — frozen into the intent below with every other parameter.
+  const locale = await submissionEmailLocale(String(change.order_id), String(change.submission_id));
+  if (!locale) throw new Error(`pay link: submission ${change.submission_id} is not order ${change.order_id}'s`);
+  const t = dictionaries[locale];
   const params = {
     mode: "payment",
     payment_method_types: ["card"],

@@ -7,6 +7,7 @@ import { lanePlanRows } from "@/lib/lifecycle/intent";
 import { isPastPaymentFence, SUBMISSION_STATES } from "@/lib/submissionStates";
 import type { VerifiedSubmission } from "@/lib/server/identity";
 import { vid } from "./support/verified";
+import { aCommand } from "./support/submitCommand";
 
 // Intent (F4 plan rev 3 §A, B2, B8; F4-1 T6) against the REAL 0017 SQL on
 // PGlite: accepting a submission — free or paid — is ONE statement that moves
@@ -47,7 +48,7 @@ async function propose(orderId: string, method: LaneMethod, paid = false): Promi
   const row = Number(orderId) * 10 + 1;
   const lines = paid ? [line(row, "CAMBIO", 4000, 6000)] : [line(row, "DEVOLUCIÓN", 5000)];
   const result = await proposeSubmission(vid(orderId), {
-    commandId,
+    command: aCommand({ id: commandId }),
     // The database half of a proposal (Stripe's half is tests/checkoutSettlement.test.ts).
     prior: resolved.prior ? { id: resolved.prior.submission.id, stripeSessionId: resolved.prior.stripeSessionId } : null,
     returnMethod: method,

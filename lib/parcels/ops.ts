@@ -685,8 +685,11 @@ export async function reissue(
           VALUES (${decisionId}, ${reg.order_id},
                   ${JSON.stringify({ kind: "reissue", from: input.registrationId, to: next, labelId: input.labelId })}::jsonb,
                   ${input.by}, ${JSON.stringify({ note: input.evidence })}::jsonb)`,
-      sql`INSERT INTO parcel_registrations (id, order_id, origin, decision_id, locator, carrier)
-          VALUES (${next}, ${reg.order_id}, 'legacy', ${decisionId}, ${input.locator}, ${input.carrier})`,
+      // D11-A (drizzle/0030): the re-issued parcel keeps the superseded one's
+      // language decision — the same parcel's customer, the same choice.
+      sql`INSERT INTO parcel_registrations (id, order_id, origin, decision_id, locator, carrier, email_locale, email_locale_basis)
+          SELECT ${next}::uuid, r.order_id, 'legacy', ${decisionId}::uuid, ${input.locator}::text, ${input.carrier}::text, r.email_locale, r.email_locale_basis
+            FROM parcel_registrations r WHERE r.id = ${input.registrationId} AND r.order_id = ${reg.order_id}`,
       sql`UPDATE parcel_registrations SET state = 'superseded', superseded_by = ${next}, superseded_at = now()
            WHERE id = ${input.registrationId}`,
       sql`INSERT INTO registration_links (registration_id, submission_id, order_id, shopify_return_id, decided_by, decision_id)

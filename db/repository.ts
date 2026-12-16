@@ -1,9 +1,10 @@
 import "server-only";
 // NOT "use server": every export of such a module is a public endpoint.
-import db, { writeDb } from "@/db/drizzle";
-import { orders, productsOrder, returnSubmissions } from "@/db/schema";
+import db, { readQuery, writeDb } from "@/db/drizzle";
+import { orders, productsOrder } from "@/db/schema";
 import { OrderData, OrderLineItem } from "@/types";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import { keepsPortalAccess } from "@/lib/submissionStates";
 import { formatOrderId } from "@/utils/order-utils";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 
@@ -22,17 +23,18 @@ export async function orderExists(orderId: string): Promise<boolean> {
 }
 
 /**
- * Whether the customer already started a return for this order in the portal
- * (any submission row). Such a customer keeps access after the return window
- * closes — to add a tracking number, see the status or cancel — while a NEW
- * return is still refused at submit (lib/returnWindow.ts).
+ * Whether the customer already started a return for this order in the portal.
+ * Such a customer keeps access after the return window closes — to add a
+ * tracking number, see the status or cancel — while a NEW return is still
+ * refused at submit (lib/returnWindow.ts). Which submissions count is the
+ * state matrix's PORTAL question (lib/submissionStates.ts `keepsPortalAccess`,
+ * plan 2026-12-16 R2-10): a discarded proposal (superseded, abandoned) does
+ * not keep access.
  */
 export async function hasPortalReturn(orderId: string): Promise<boolean> {
-  const row = await db.query.returnSubmissions.findFirst({
-    where: eq(returnSubmissions.orderId, orderId),
-    columns: { id: true },
-  });
-  return !!row;
+  const result: any = await readQuery(sql`
+    SELECT 1 FROM return_submissions s WHERE s.order_id = ${orderId} AND ${keepsPortalAccess(sql`s`)} LIMIT 1`);
+  return (result?.rows ?? result ?? []).length > 0;
 }
 
 /**

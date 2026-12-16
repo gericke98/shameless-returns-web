@@ -152,6 +152,23 @@ const ageCreation = (hours: number) =>
             checkout_attempted_at = checkout_attempted_at - make_interval(hours => $1),
             checkout_intent = jsonb_set(checkout_intent, '{expires_at}', to_jsonb((checkout_intent->>'expires_at')::bigint - $1 * 3600))`, [hours]);
 
+describe("D11-A: the pay link's text is the changed submission's language, frozen into the intent", () => {
+  it("an English agreement on an order whose stored language is Spanish: the line is English, and a retry sends the same text", async () => {
+    const { dictionaries } = await import("@/lib/i18n");
+    const { submissionId } = await changeableSelf(q, ORDER, { paid: true, emailLocale: "en" });
+    expect((await q(`SELECT locale FROM orders WHERE id = $1`, [ORDER]))[0].locale).toBe("es");
+    stripe.loseAnswer = 1; // the first answer is lost: the retry must send identical parameters
+    await requestPayLink(submissionId);
+    await reconcile();
+    expect(stripe.calls.length).toBeGreaterThanOrEqual(2);
+    for (const call of stripe.calls) {
+      expect(call.params.line_items[0].price_data.product_data.name).toBe(dictionaries.en.summary.returnShipping);
+    }
+    expect(dictionaries.en.summary.returnShipping).not.toBe(dictionaries.es.summary.returnShipping);
+    expect((await change()).checkout_intent.line_items[0].price_data.product_data.name).toBe(dictionaries.en.summary.returnShipping);
+  });
+});
+
 describe("K7: the pay link's creation", () => {
   it("Codex's reproduction: a change left without a session for 26 h is attached; its expiry is now + 24 h, never created_at + 24 h", async () => {
     const { submissionId } = await changeableableSelfPaid();

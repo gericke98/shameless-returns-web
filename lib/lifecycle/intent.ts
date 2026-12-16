@@ -49,9 +49,11 @@ export function lanePlanCte(opts: { domesticPreregister: boolean }): SQL {
 
 /**
  * The CTEs that follow an accept CTE named `acc` (which RETURNS the accepted
- * submission's `id`, `order_id`, `return_method`): `reg` inserts the parcel
- * this submission will travel in (F4-4a: a lifecycle submission is always its
- * own new parcel), `link` records the membership (`decided_by = 'lifecycle'`;
+ * submission's `id`, `order_id`, `return_method`, `email_locale`): `reg`
+ * inserts the parcel this submission will travel in (F4-4a: a lifecycle
+ * submission is always its own new parcel) with its email language decided by
+ * its owner — this submission's, basis `submission` (D11-A, drizzle/0030) —
+ * `link` records the membership (`decided_by = 'lifecycle'`;
  * its Shopify return id is written by the confirmation), `sh` inserts its one
  * shipment naming that parcel, `eff` inserts the lane's planned effects
  * (undispatched; the generation is written by the claim,
@@ -61,11 +63,12 @@ export function lanePlanCte(opts: { domesticPreregister: boolean }): SQL {
  */
 export const shipmentAndEffects = sql`
       ids AS (
-        SELECT acc.id AS submission_id, acc.order_id, acc.return_method, gen_random_uuid() AS registration_id FROM acc
+        SELECT acc.id AS submission_id, acc.order_id, acc.return_method, acc.email_locale,
+               gen_random_uuid() AS registration_id FROM acc
       ),
       reg AS (
-        INSERT INTO parcel_registrations (id, order_id, origin)
-        SELECT ids.registration_id, ids.order_id, 'lifecycle' FROM ids
+        INSERT INTO parcel_registrations (id, order_id, origin, email_locale, email_locale_basis)
+        SELECT ids.registration_id, ids.order_id, 'lifecycle', ids.email_locale, 'submission' FROM ids
         RETURNING id
       ),
       link AS (

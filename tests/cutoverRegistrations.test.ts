@@ -323,10 +323,10 @@ describe("cutover-registrations — the decided cutover", () => {
     const [a] = await q(`SELECT s.id, k.registration_id, k.shopify_return_id FROM return_submissions s
                            JOIN registration_links k ON k.submission_id = s.id WHERE s.order_id = '300'`);
     const [b] = await q(
-      `INSERT INTO return_submissions (order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
+      `INSERT INTO return_submissions (email_locale, email_locale_basis, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
          charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
          owed_cents, residual_cents, accepted_at)
-       SELECT order_id, state, provenance, 'credit', return_method, return_leg_cents, outbound_leg_cents,
+       SELECT 'es', 'request', order_id, state, provenance, 'credit', return_method, return_leg_cents, outbound_leg_cents,
          charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
          owed_cents, residual_cents, accepted_at FROM return_submissions WHERE id = $1 RETURNING id`,
       [a.id]
@@ -468,7 +468,7 @@ describe("cutover-registrations — the decided cutover", () => {
   it("Q4: history bound to one parcel cannot be bound to another of the order", async () => {
     await cutOver();
     const [d] = await q(`INSERT INTO parcel_decisions (order_id, payload, decided_by, evidence) VALUES ('200', '{"kind":"test"}', 'santi', '{}') RETURNING id`);
-    const [other] = await q(`INSERT INTO parcel_registrations (order_id, origin, state, decision_id) VALUES ('200', 'legacy', 'live', $1) RETURNING id`, [d.id]);
+    const [other] = await q(`INSERT INTO parcel_registrations (email_locale, email_locale_basis, order_id, origin, state, decision_id) VALUES ('es', 'order-record', '200', 'legacy', 'live', $1) RETURNING id`, [d.id]);
     const { bindNotificationHistory } = await import("@/lib/parcels/cutover");
     expect(await bindNotificationHistory(sys as any, { orderId: "200", registrationId: other.id, key: "in_transit", by: "bea" }))
       .toBe("refused: history-not-bindable:200");
@@ -518,10 +518,10 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
 
   it("(b) a live submission with an unsettled line and no shipment", async () => {
     await row(23, "200", null);
-    await q(`INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
+    await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
                charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
                owed_cents, residual_cents, accepted_at)
-             VALUES ('44444444-4444-4444-8444-000000000001', '200', 'accepted', 'legacy', 'refund', 'LEGACY', 0, 0, 0, 5000, 0, 5000, 0, 0, 5000, 0, now())`);
+             VALUES ('es', 'request', '44444444-4444-4444-8444-000000000001', '200', 'accepted', 'legacy', 'refund', 'LEGACY', 0, 0, 0, 5000, 0, 5000, 0, 0, 5000, 0, now())`);
     await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action,
                returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
              VALUES ('44444444-4444-4444-8444-000000000001', 'accepted', 23, 'li-23', 1, 'DEVOLUCIÓN', 5000, 0, 5000, 0)`);
@@ -549,12 +549,12 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
   it("(c) Codex F7: a manifest line in the WRONG registration (not the one linked to its return) is found", async () => {
     // Move row 31's parcel line to order 300's... there is one parcel per order:
     // fake a second live parcel of order 300 and put the line there.
-    await q(`INSERT INTO parcel_registrations (id, order_id, origin, state) VALUES ('99999999-9999-4999-8999-999999999999', '300', 'legacy', 'live')`)
+    await q(`INSERT INTO parcel_registrations (email_locale, email_locale_basis, id, order_id, origin, state) VALUES ('es', 'order-record', '99999999-9999-4999-8999-999999999999', '300', 'legacy', 'live')`)
       .catch(async () => {
         const [d] = await q(`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
                              VALUES (gen_random_uuid(), '300', '{"kind":"test"}', 'santi', '{}') RETURNING id`);
-        await q(`INSERT INTO parcel_registrations (id, order_id, origin, state, decision_id)
-                 VALUES ('99999999-9999-4999-8999-999999999999', '300', 'legacy', 'live', $1)`, [d.id]);
+        await q(`INSERT INTO parcel_registrations (email_locale, email_locale_basis, id, order_id, origin, state, decision_id)
+                 VALUES ('es', 'order-record', '99999999-9999-4999-8999-999999999999', '300', 'legacy', 'live', $1)`, [d.id]);
       });
     await q(`UPDATE parcel_lines SET registration_id = '99999999-9999-4999-8999-999999999999', submission_id = NULL WHERE productsorder_id = 31`);
     const report = await cutover(true);
@@ -602,10 +602,10 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
 
   it("(h) an unresolved reconciliation op on a row with no other terminal state", async () => {
     await row(24, "200", null);
-    await q(`INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
+    await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
                charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
                owed_cents, residual_cents, accepted_at)
-             VALUES ('55555555-5555-4555-8555-000000000001', '200', 'reconciled', 'legacy', 'refund', 'LEGACY', 0, 0, 0, 5000, 0, 5000, 0, 0, 5000, 0, now())`);
+             VALUES ('es', 'request', '55555555-5555-4555-8555-000000000001', '200', 'reconciled', 'legacy', 'refund', 'LEGACY', 0, 0, 0, 5000, 0, 5000, 0, 0, 5000, 0, now())`);
     await q(`INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request, state)
              VALUES (gen_random_uuid(), '55555555-5555-4555-8555-000000000001', 'process_refund', 'money:h', '{24}', '{}', 'unresolved')`);
     await failsOn("h");
@@ -629,10 +629,10 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
     await q(`INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price, quantity, changed,
                action, confirmed, return_id, return_line_item_id, refunded, credit)
              VALUES (25, '200', 'li-25', 'p', 't', 'M', 'v', '100.00', 1, false, 'CAMBIO', true, $1, $2, true, false)`, [gid("200"), rli(25)]);
-    await q(`INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
+    await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
                charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
                owed_cents, residual_cents, accepted_at)
-             VALUES ('66666666-6666-4666-8666-000000000001', '200', 'reconciled', 'legacy', 'refund', 'LEGACY', 0, 0, 0, 10000, 6000, 4000, 0, 0, 0, 0, now())`);
+             VALUES ('es', 'request', '66666666-6666-4666-8666-000000000001', '200', 'reconciled', 'legacy', 'refund', 'LEGACY', 0, 0, 0, 10000, 6000, 4000, 0, 0, 0, 0, now())`);
     await q(`INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request, state)
              VALUES (gen_random_uuid(), '66666666-6666-4666-8666-000000000001', 'exchange_order', 'exchange:i', '{25}', '{}', 'done')`);
     // Unclassified: the census never saw it.

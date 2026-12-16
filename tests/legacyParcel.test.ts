@@ -183,6 +183,24 @@ describe("recordLegacyParcel", () => {
     expect(await snapshot()).toEqual(snap);
   });
 
+  it("D11-A: a legacy parcel and its submissions take the census language — the order's stored one", async () => {
+    await row(1);
+    await row(2, { credit: true });
+    await manifest(R1, [1, 2]);
+    await q(`UPDATE orders SET locale = 'en' WHERE id = '100'`);
+    expect(await record(await decide([R1]))).toMatchObject({ ok: true });
+    expect(await q(`SELECT DISTINCT email_locale, email_locale_basis FROM parcel_registrations`)).toEqual([{ email_locale: "en", email_locale_basis: "order-record" }]);
+    expect(await q(`SELECT DISTINCT email_locale, email_locale_basis FROM return_submissions`)).toEqual([{ email_locale: "en", email_locale_basis: "order-record" }]);
+  });
+
+  it("D11-A: an order with no stored language: Spanish, and the basis says it was never stated", async () => {
+    await row(1);
+    await manifest(R1, [1]);
+    expect(await record(await decide([R1]))).toMatchObject({ ok: true });
+    expect(await q(`SELECT DISTINCT email_locale, email_locale_basis FROM parcel_registrations`)).toEqual([{ email_locale: "es", email_locale_basis: "no-record" }]);
+    expect(await q(`SELECT DISTINCT email_locale, email_locale_basis FROM return_submissions`)).toEqual([{ email_locale: "es", email_locale_basis: "no-record" }]);
+  });
+
   it("membership both ways: a row claiming the return but absent from the manifest refuses the decision, nothing written", async () => {
     await row(1);
     await row(2);
@@ -273,10 +291,10 @@ describe("recordLegacyParcel", () => {
   it("an accepted submission recorded before parcels existed is LINKED by the decision, not duplicated", async () => {
     await row(1);
     await manifest(R1, [1]);
-    await q(`INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, return_leg_cents,
+    await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, provenance, tender, return_method, return_leg_cents,
                outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
                stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at)
-             VALUES ('33333333-3333-4333-8333-000000000001', '100', 'accepted', 'legacy', 'refund', 'LEGACY', 500, 0, 500, 5000, 0, 4500, 0, 0, 4500, 0, now())`);
+             VALUES ('es', 'request', '33333333-3333-4333-8333-000000000001', '100', 'accepted', 'legacy', 'refund', 'LEGACY', 500, 0, 500, 5000, 0, 4500, 0, 0, 4500, 0, now())`);
     await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action,
                returned_cents, replacement_cents, pay_cents, stripe_funded_cents, return_line_item_id)
              VALUES ('33333333-3333-4333-8333-000000000001', 'accepted', 1, 'li-1', 1, 'DEVOLUCIÓN', 5000, 0, 4500, 0, $1)`, [rli(1)]);

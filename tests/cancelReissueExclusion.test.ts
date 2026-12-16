@@ -150,7 +150,7 @@ describe("Q2b: a cancel command finishes only its FROZEN registration", () => {
     }));
     // A writer that bypassed the exclusion: the member's shipment now travels in another parcel.
     const [{ id: other }] = await q(
-      `INSERT INTO parcel_registrations (id, order_id, origin, locator, carrier) VALUES (gen_random_uuid(), '100', 'lifecycle', 'NEW-PARCEL', 'UPS') RETURNING id`
+      `INSERT INTO parcel_registrations (email_locale, email_locale_basis, id, order_id, origin, locator, carrier) VALUES ('es', 'order-record', gen_random_uuid(), '100', 'lifecycle', 'NEW-PARCEL', 'UPS') RETURNING id`
     );
     await q(
       `INSERT INTO registration_links (registration_id, order_id, submission_id, shopify_return_id, decided_by)
@@ -190,7 +190,7 @@ describe("Q2b: a cancel command finishes only its FROZEN registration", () => {
     expect((await storedAmphoraReturns(vid("100"), [sub.id], within)).get(sub.id)).toEqual({ kind: "stored", returnId: "RET 9" });
 
     const [{ id: other }] = await q(
-      `INSERT INTO parcel_registrations (id, order_id, origin, amphora_return_id) VALUES (gen_random_uuid(), '100', 'lifecycle', 'RET NEW') RETURNING id`
+      `INSERT INTO parcel_registrations (email_locale, email_locale_basis, id, order_id, origin, amphora_return_id) VALUES ('es', 'order-record', gen_random_uuid(), '100', 'lifecycle', 'RET NEW') RETURNING id`
     );
     await q(
       `INSERT INTO registration_links (registration_id, order_id, submission_id, shopify_return_id, decided_by)

@@ -3,6 +3,7 @@ import { pg16Available, startPg16 } from "./support/pg16";
 import { seedOrder, propose as proposeFixture } from "./support/lifecycleFixture";
 import { vid } from "./support/verified";
 import { transactionsOver, type Statement } from "@/db/transactions";
+import { aCommand } from "./support/submitCommand";
 
 // F4-1 T9.2, layer "races": one holder per line under TWO real connections
 // (PostgreSQL 16, local and throwaway — tests/support/pg16.ts).
@@ -152,7 +153,7 @@ describe.skipIf(!pg16Available)("one holder per line under two connections (Post
     const { proposeAgreement } = await import("@/lib/server/checkoutSettlement");
     const { buildAgreement } = await import("@/lib/agreement");
     return proposeAgreement(vid(ORDER), {
-      commandId: crypto.randomUUID(),
+      command: aCommand(),
       returnMethod: "CORREOS",
       agreement: buildAgreement({
         lines: [{ id: X, action: "DEVOLUCIÓN", quantity: 1, returnedCents: 3000, replacementCents: 0, degraded: false }],

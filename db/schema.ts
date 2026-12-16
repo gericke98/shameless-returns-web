@@ -14,6 +14,8 @@ import {
   unique,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
+import type { EmailLocale } from "@/lib/i18n";
+import type { RegistrationLanguageBasis, SubmissionLanguageBasis } from "@/lib/emailLanguage";
 
 // Creo una tabla que contenga las orders que han sido editadas
 export const orders = pgTable("orders", {
@@ -370,6 +372,12 @@ export const returnSubmissions = pgTable("return_submissions", {
   cancelEvidence: text("cancel_evidence"),
   // F4-3 R2-9: auto-approve's rotation over submissions.
   lastSettleCheckAt: timestamp("last_settle_check_at", { withTimezone: true }),
+  // F4 cutover D11-A (drizzle/0030): the language of this submission's emails
+  // and Checkout lines, decided once with the agreement, and why (lib/emailLanguage.ts).
+  emailLocale: text("email_locale").$type<EmailLocale>().notNull(),
+  emailLocaleBasis: text("email_locale_basis").$type<SubmissionLanguageBasis>().notNull(),
+  // D12-A (drizzle/0030): the submit command's canonical original request (lib/submitCommand.ts).
+  commandPayload: jsonb("command_payload"),
 });
 
 /** F4-2 R6 (drizzle/0020): one row per Stripe PaymentIntent an order paid us with. */
@@ -665,6 +673,9 @@ export const parcelRegistrations = pgTable("parcel_registrations", {
   statusException: text("status_exception"),
   providerStatus: text("provider_status"),
   receivedAt: timestamp("received_at", { withTimezone: true }),
+  // F4 cutover D11-A (drizzle/0030): the parcel's own email language, decided at creation (lib/emailLanguage.ts).
+  emailLocale: text("email_locale").$type<EmailLocale>().notNull(),
+  emailLocaleBasis: text("email_locale_basis").$type<RegistrationLanguageBasis>().notNull(),
 });
 
 export const registrationLinks = pgTable(

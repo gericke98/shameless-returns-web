@@ -127,8 +127,8 @@ describe("GET /api/returns", () => {
     it("a request on ANOTHER parcel of the same order is never this submission's (bound by registration id, not by order)", async () => {
       const { registrationId } = await changeableSelf(q, ORDER);
       const [{ id: other }] = await q(
-        `INSERT INTO parcel_registrations (id, order_id, origin, amphora_return_id)
-         SELECT gen_random_uuid(), order_id, 'lifecycle', 'RET other' FROM parcel_registrations WHERE id = $1 RETURNING id`,
+        `INSERT INTO parcel_registrations (email_locale, email_locale_basis, id, order_id, origin, amphora_return_id)
+         SELECT 'es', 'order-record', gen_random_uuid(), order_id, 'lifecycle', 'RET other' FROM parcel_registrations WHERE id = $1 RETURNING id`,
         [registrationId]
       );
       await q(
@@ -184,9 +184,9 @@ describe("GET /api/returns", () => {
     const { submissionId } = await changeableSelf(q, ORDER);
     await changeableSelf(q, "600");
     await q(
-      `INSERT INTO return_submissions (order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
+      `INSERT INTO return_submissions (email_locale, email_locale_basis, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
          charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents, owed_cents, residual_cents)
-       VALUES ($1, 'abandoned', 'agreed', 'refund', 'SELF', 0,0,0,0,0,0,0,0,0,0), ($1, 'superseded', 'agreed', 'refund', 'SELF', 0,0,0,0,0,0,0,0,0,0)`,
+       VALUES ('es', 'request', $1, 'abandoned', 'agreed', 'refund', 'SELF', 0,0,0,0,0,0,0,0,0,0), ('es', 'request', $1, 'superseded', 'agreed', 'refund', 'SELF', 0,0,0,0,0,0,0,0,0,0)`,
       [ORDER]
     );
     expect((await list(gid(ORDER))).body.map((r: any) => r.submissionId)).toEqual([submissionId]);

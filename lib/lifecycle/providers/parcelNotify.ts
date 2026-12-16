@@ -6,7 +6,8 @@ import "server-only";
 // (the Amphora refresh, lib/parcels/refresh.ts, or Correos tracking-sync,
 // lib/parcels/correosTracking.ts) inserted it; effectDispatch runs it.
 //
-// Recipient: the order's customer, once per parcel. Copy: the Correos
+// Recipient: the order's customer, once per parcel, in the parcel's own
+// language (`parcel_registrations.email_locale`, D11-A). Copy: the Correos
 // tracking notices (`buildTrackingUpdateEmail`, unchanged) and, for any other
 // lane, "your collection is booked for <date>" (`buildCollectionBookedEmail`,
 // cm-plan N1 R2-7). Which copy a collection gets is decided by the parcel's
@@ -31,7 +32,8 @@ import { readQuery } from "@/db/drizzle";
 import { getOrderByIdFresh } from "@/db/queries";
 import { buildCollectionBookedEmail, buildTrackingUpdateEmail, type EmailPayload, type ExchangeInfo } from "@/lib/emails";
 import { exchangeFromProducts } from "@/lib/exchange";
-import { readEmailLocale, type EmailLocale } from "@/lib/i18n";
+import type { EmailLocale } from "@/lib/i18n";
+import { storedEmailLocale } from "@/lib/emailLanguage";
 import type { DispatchOutcome, RegistrationScope } from "@/lib/lifecycle/effects";
 import { JOURNEY_MILESTONES, JOURNEY_RANK, milestoneKey, type JourneyMilestone } from "@/lib/registrationFacts";
 import { sendPostmark } from "@/lib/server/postmark";
@@ -165,16 +167,19 @@ export function parcelNotifyEffect(
       notifyConfig(parcelTemplate); // D3: refuses before anything is claimed
       const order = await getOrderByIdFresh(orderId);
       if (!order) throw new FatalError(`order ${orderId} does not exist`);
-      const locale = readEmailLocale(order.locale);
       const [parcel] = rowsOf(
         await readQuery(sql`
-          SELECT r.locator, r.carrier_url,
+          SELECT r.locator, r.carrier_url, r.email_locale,
                  (SELECT json_agg(DISTINCT sh.method) FROM return_shipments sh
                    WHERE sh.registration_id = r.id AND sh.order_id = r.order_id) AS methods
             FROM parcel_registrations r
            WHERE r.id = ${registrationId} AND r.order_id = ${orderId}`)
       );
       if (!parcel) throw new FatalError(`parcel ${registrationId} is not order ${orderId}'s`);
+      // D11-A (drizzle/0030): the PARCEL's own language, decided when it was
+      // created — never the order's, and never one of the several submissions
+      // it may carry. Frozen into the request here.
+      const locale = storedEmailLocale(parcel.email_locale, `parcel ${registrationId}`);
       const methods: string[] = (typeof parcel.methods === "string" ? JSON.parse(parcel.methods) : parcel.methods) ?? [];
       if (methods.length !== 1) throw new FatalError(`parcel ${registrationId} has shipments of ${methods.length} lanes (${methods.join(", ")}): which email is a human's call`);
       const method = methods[0];

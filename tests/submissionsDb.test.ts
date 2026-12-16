@@ -7,6 +7,7 @@ import { buildAgreement } from "@/lib/agreement";
 import type { ValuedLine } from "@/lib/basket";
 import type { VerifiedSubmission } from "@/lib/server/identity";
 import { vid, vsub, sys } from "./support/verified";
+import { aCommand } from "./support/submitCommand";
 
 // The submission guarantees live in SQL: one awaiting submission per order,
 // conditional transitions, the confirm write by row id. These run the REAL
@@ -68,7 +69,7 @@ async function propose(orderId: string, lines = [line(rowId(orderId, 1), "DEVOLU
   const resolved = await resolveCommand(vid(orderId), commandId);
   if (resolved.kind !== "new") throw new Error("replay");
   const result = await proposeSubmission(vid(orderId), {
-    commandId,
+    command: aCommand({ id: commandId }),
     prior: resolved.prior ? { id: resolved.prior.submission.id, stripeSessionId: resolved.prior.stripeSessionId } : null,
     returnMethod: "CORREOS",
     agreement: agreementFor(lines),
@@ -101,7 +102,7 @@ beforeAll(async () => {
   await pg.exec(f4);
   // 0018 (F4-4a): a shipment travels in a parcel registration, written at
   // intent. It binds receipt_shortfalls (0005) and productsorder's order.
-  await pg.exec(`CREATE TABLE IF NOT EXISTS orders (id text PRIMARY KEY)`);
+  await pg.exec(`CREATE TABLE IF NOT EXISTS orders (id text PRIMARY KEY, locale text)`);
   await pg.exec(readFileSync("drizzle/0005_receipt_shortfalls.sql", "utf8"));
   await pg.exec(readFileSync("drizzle/0018_parcel_registrations.sql", "utf8"));
   await pg.exec(readFileSync("drizzle/0020_customer_paths_and_observation.sql", "utf8"));
@@ -110,6 +111,8 @@ beforeAll(async () => {
   await pg.exec(readFileSync("drizzle/0022_self_woken_attempt.sql", "utf8"));
   // 0023 (cm R3-1): the paid acceptance writes submission_payments in its statement.
   await pg.exec(readFileSync("drizzle/0023_submission_payments.sql", "utf8"));
+  // 0030 (D11-A/D12-A): the proposal insert stores the command's request and email language.
+  await pg.exec(readFileSync("drizzle/0030_email_language_and_command_payload.sql", "utf8"));
 });
 
 beforeEach(async () => {
@@ -141,7 +144,7 @@ describe("db/submissions against Postgres", () => {
     expect(await attachStripeSession(first, "cs_late", null)).toEqual({ attached: true });
     const lines = [line(rowId("o1", 1), "DEVOLUCIÓN", 5000)];
     const result = await proposeSubmission(vid("o1"), {
-      commandId,
+      command: aCommand({ id: commandId }),
       prior: { id: first.id, stripeSessionId: null },
       returnMethod: "CORREOS",
       agreement: agreementFor(lines),
@@ -167,10 +170,10 @@ describe("db/submissions against Postgres", () => {
 
     await expect(
       pg.query(
-        `INSERT INTO return_submissions (order_id, tender, return_method, return_leg_cents,
+        `INSERT INTO return_submissions (email_locale, email_locale_basis, order_id, tender, return_method, return_leg_cents,
            outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents,
            net_cents, stripe_charge_cents, waived_cents, owed_cents, residual_cents)
-         VALUES ('o1','refund','CORREOS',0,0,0,0,0,0,0,0,0,0)`
+         VALUES ('es', 'request', 'o1','refund','CORREOS',0,0,0,0,0,0,0,0,0,0)`
       )
     ).rejects.toThrow(/one_awaiting/);
   });
@@ -270,7 +273,7 @@ describe("db/submissions against Postgres", () => {
     const { proposeSubmission } = await repo();
     const lines = [line(1, "DEVOLUCIÓN", 5000)];
     // Two commands (two tabs): the one-awaiting index, not the command index, decides.
-    const input = () => ({ returnMethod: "CORREOS", agreement: agreementFor(lines), lines: [meta(1)], prior: null, commandId: crypto.randomUUID() });
+    const input = () => ({ returnMethod: "CORREOS", agreement: agreementFor(lines), lines: [meta(1)], prior: null, command: aCommand() });
 
     const results = await Promise.all([proposeSubmission(vid("o1"), input()), proposeSubmission(vid("o1"), input())]);
 

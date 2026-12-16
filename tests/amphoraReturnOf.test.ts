@@ -38,10 +38,10 @@ async function order(id: string) {
     [id, `#${id}`]);
 }
 async function submission(n: number, orderId = ORDER) {
-  await q(`INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents,
+  await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, tender, return_method, return_leg_cents,
              outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
              stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, lifecycle_generation, payment_provenance)
-           VALUES ($1, $2, 'processing', 'credit', 'SELF', 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now(), 1, 'free')`, [sub(n), orderId]);
+           VALUES ('es', 'request', $1, $2, 'processing', 'credit', 'SELF', 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now(), 1, 'free')`, [sub(n), orderId]);
 }
 /** A shipment of `method` whose amphora_create is in `state` (or not planned), storing `returnId` (or not). */
 async function shipment(n: number, method: string, create: string | null, returnId: string | null = null, resolution: string | null = null) {

@@ -47,10 +47,10 @@ async function order(id: string) {
 /** An accepted pre-lifecycle submission (no shipment, processing_at NULL), as legacy admission records it. */
 async function legacy(n: number, orderId: string, method = "AMPHORA", state = "accepted") {
   await order(orderId);
-  await q(`INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, return_leg_cents,
+  await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, provenance, tender, return_method, return_leg_cents,
              outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
              stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at)
-           VALUES ($1, $2, $3, 'legacy', 'credit', $4, 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now())`, [sub(n), orderId, state, method]);
+           VALUES ('es', 'request', $1, $2, $3, 'legacy', 'credit', $4, 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now())`, [sub(n), orderId, state, method]);
 }
 const ret = (id: string, orderId: string, status = "PENDING", externalId: string | null = orderId): Ret => ({
   id,

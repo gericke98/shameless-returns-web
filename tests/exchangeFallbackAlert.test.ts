@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { vid, vsub } from "./support/verified";
+import { aCommand } from "./support/submitCommand";
 
 // Task 4: a degraded exchange price (basis "median" or "none" — the original
 // variant has left the catalogue) must reach a human BEFORE the customer is
@@ -162,7 +163,7 @@ describe("createStripeUrl alerts on a degraded exchange price", () => {
     order.products = [healthyLine()];
     const { createStripeUrl } = await import("@/lib/server/payments");
 
-    await createStripeUrl(vid(order.id), false, "COURIER" as any, crypto.randomUUID());
+    await createStripeUrl(vid(order.id), false, "COURIER" as any, aCommand());
 
     expect(alerts).toHaveLength(0);
   });
@@ -172,7 +173,7 @@ describe("createStripeUrl alerts on a degraded exchange price", () => {
     order.products = [degradedLine("10.00")];
     const { createStripeUrl } = await import("@/lib/server/payments");
 
-    const result = await createStripeUrl(vid(order.id), false, "COURIER" as any, crypto.randomUUID());
+    const result = await createStripeUrl(vid(order.id), false, "COURIER" as any, aCommand());
 
     expect(alerts).toHaveLength(1);
     expect(alerts[0]?.subject).toBe("EXCHANGE PRICED ON A FALLBACK — charging");
@@ -197,7 +198,7 @@ describe("createStripeUrl alerts on a degraded exchange price", () => {
     order.products = [degradedLine("80.00")]; // 80.00 return vs 69.00 exchange
     const { createStripeUrl } = await import("@/lib/server/payments");
 
-    const result = await createStripeUrl(vid(order.id), false, "COURIER" as any, crypto.randomUUID());
+    const result = await createStripeUrl(vid(order.id), false, "COURIER" as any, aCommand());
 
     expect(result).toEqual({ ok: true, url: null, submission: vsub(order.id, "sub-1") });
     expect(alerts).toHaveLength(1);
@@ -219,7 +220,7 @@ describe("createStripeUrl alerts on a degraded exchange price", () => {
     order.products = [degradedLine("68.80")];
     const { createStripeUrl } = await import("@/lib/server/payments");
 
-    const result = await createStripeUrl(vid(order.id), false, "COURIER" as any, crypto.randomUUID());
+    const result = await createStripeUrl(vid(order.id), false, "COURIER" as any, aCommand());
 
     expect(result).toEqual({ ok: true, url: null, submission: vsub(order.id, "sub-1") });
     expect(alerts).toHaveLength(1);

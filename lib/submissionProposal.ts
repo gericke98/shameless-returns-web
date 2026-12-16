@@ -16,6 +16,7 @@ import { resolveFulfillmentLineItems } from "@/lib/fulfillmentLines";
 import { loadBasket } from "@/lib/loadBasket";
 import type { ReturnMethod } from "@/lib/returnMethods";
 import { selectionTerms, tenderFromIsCredit } from "@/lib/selectionTerms";
+import type { SubmitCommand } from "@/lib/submitCommand";
 
 export type Proposal = {
   submission: VerifiedSubmission;
@@ -111,7 +112,8 @@ export async function proposeCurrentSelection(
   orderId: VerifiedOrderId,
   isCredit: boolean | null,
   method: ReturnMethod,
-  commandId: string
+  /** D11-A/D12-A: the submit command, its canonical request and its email language — stored with the agreement. */
+  command: SubmitCommand
 ): Promise<{ ok: true; proposal: Proposal } | { ok: false; reason: ProposalRefusal }> {
   const current = await currentAgreement(orderId, isCredit, method);
   if (!current.ok) return current;
@@ -133,7 +135,7 @@ export async function proposeCurrentSelection(
     returnMethod: method,
     agreement: current.agreement,
     lines: current.lines,
-    commandId,
+    command,
   });
   if (!proposed.ok) return { ok: false, reason: proposed.reason };
   return {

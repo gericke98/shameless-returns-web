@@ -22,6 +22,7 @@
 //   | SETTLE settlement-eligible        | accepted                                          |
 //   | CANCEL customer may cancel        | accepted (F4-2 adds processing; not here)         |
 //   | DASH dashboard member             | every state except superseded, abandoned          |
+//   | PORTAL keeps access past window   | every state except superseded, abandoned          |
 //
 // Plus the questions today's readers ask that R2 does not name, each kept
 // exactly as the reader asked it (documented at its definition).
@@ -134,6 +135,16 @@ export const settlementEligible = (s: SQL) => stateIn(s, SETTLE);
 /** DASH: the dashboard lists it (no legacy fallback): every state except the
  *  proposals that were replaced or expired unpaid. */
 export const dashboardMember = (s: SQL) => stateNotIn(s, DISCARDED);
+
+/**
+ * PORTAL (plan 2026-12-16 R2-10, lookup): a return the customer started keeps
+ * portal access after the return window closes (tracking, status, cancel) —
+ * every submission but a DISCARDED proposal (`superseded`, `abandoned`): one
+ * that was replaced or expired unpaid was never a return, and opens nothing.
+ * A proposal still awaiting payment keeps access: its agreement was made
+ * inside the window and its Checkout may still be paid.
+ */
+export const keepsPortalAccess = (s: SQL) => stateNotIn(s, DISCARDED);
 
 /** The pre-payment fence: proposing (supersede), attaching the Stripe
  *  session, accepting, and the 25 h abandonment act only on this state. */

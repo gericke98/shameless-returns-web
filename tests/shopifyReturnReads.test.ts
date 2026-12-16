@@ -68,10 +68,10 @@ async function seed(opts: { amphora?: boolean } = {}) {
   await q(`INSERT INTO productsorder (id, line_item, order_id, product_id, title, variant_title, variant_id, price, quantity, changed, new_variant_title)
            VALUES (1, 'L1', '100', 'P1', 'TEE', 'S', '111', '30', 1, false, NULL),
                   (2, 'L2', '100', 'P2', 'PANTS', 'M', '222', '50', 1, false, NULL)`);
-  await q(`INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents,
+  await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, tender, return_method, return_leg_cents,
              outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
              stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, lifecycle_generation)
-           VALUES ($1, '100', 'processing', 'credit', 'CORREOS', 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now(), 1)`, [SUB]);
+           VALUES ('es', 'request', $1, '100', 'processing', 'credit', 'CORREOS', 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now(), 1)`, [SUB]);
   await insertShipment(q, { id: SHIP, submissionId: SUB, orderId: "100", method: "CORREOS" });
   const line = `INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
                   quantity, action, new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)

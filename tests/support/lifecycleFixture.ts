@@ -9,6 +9,8 @@ import type { ValuedLine } from "@/lib/basket";
 import type { LaneMethod } from "@/lib/lifecycle/lanes";
 import type { VerifiedSubmission } from "@/lib/server/identity";
 import { vid } from "./verified";
+import { aCommand } from "./submitCommand";
+import type { EmailLocale } from "@/lib/i18n";
 
 type Q = (text: string, params?: any[]) => Promise<any[]>;
 
@@ -30,7 +32,13 @@ export async function seedOrder(q: Q, orderId: string) {
 }
 
 /** Free: a pure return of both garments. Paid: an exchange of the first that owes money. */
-export async function propose(orderId: string, method: LaneMethod, paid = false): Promise<VerifiedSubmission> {
+export async function propose(
+  orderId: string,
+  method: LaneMethod,
+  paid = false,
+  /** D11-A: the language negotiated with the agreement (default Spanish). */
+  emailLocale: EmailLocale = "es"
+): Promise<VerifiedSubmission> {
   const { proposeSubmission } = await import("@/lib/server/submissionScope");
   const rows = [Number(`${orderId}1`), Number(`${orderId}2`)];
   const lines: ValuedLine[] = paid
@@ -38,7 +46,7 @@ export async function propose(orderId: string, method: LaneMethod, paid = false)
     : rows.map((id) => ({ id, action: "DEVOLUCIÓN" as const, quantity: 1, returnedCents: 4000, replacementCents: 0, degraded: false }));
   const result = await proposeSubmission(vid(orderId), {
     prior: null, // one proposal per order here
-    commandId: crypto.randomUUID(),
+    command: aCommand({ emailLocale }),
     returnMethod: method,
     agreement: buildAgreement({
       lines,

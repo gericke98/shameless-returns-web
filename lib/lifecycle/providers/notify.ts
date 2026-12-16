@@ -28,7 +28,8 @@ import {
   type ExchangeInfo,
 } from "@/lib/emails";
 import { exchangeFromProducts } from "@/lib/exchange";
-import { readEmailLocale, type EmailLocale } from "@/lib/i18n";
+import type { EmailLocale } from "@/lib/i18n";
+import { submissionEmailLocale } from "@/lib/emailLanguage";
 import { isCancelled } from "@/lib/submissionStates";
 import type { DispatchOutcome, LifecycleScope } from "@/lib/lifecycle/effects";
 import { sendPostmark, type PostmarkAttachment } from "@/lib/server/postmark";
@@ -184,11 +185,15 @@ export function notifyEffect(scope: LifecycleScope, shipmentId: string, commandK
       notifyConfig(template); // D3: refuses before anything is claimed — what THIS template needs
       const order = await getOrderByIdFresh(orderId);
       if (!order) throw new FatalError(`order ${orderId} does not exist`);
-      const locale = readEmailLocale(order.locale);
+      // D11-A (drizzle/0030): THIS submission's language, decided with its
+      // agreement — never the order's, which a later submission may change.
+      // Frozen into the request here; dispatch renders from the frozen one.
+      const locale = await submissionEmailLocale(orderId, submissionId);
+      if (!locale) throw new FatalError(`submission ${submissionId} is not order ${orderId}'s`);
       // F4-1 T9.6: what THIS submission exchanges — its own CAMBIO lines (the
       // row's title, the replacement the customer chose at proposal), never
-      // the order's products, which carry other submissions' actions. Name,
-      // email and locale stay the order's: they are contact data.
+      // the order's products, which carry other submissions' actions. Name
+      // and email stay the order's: they are contact data.
       const exchanged = rowsOf(
         await readQuery(sql`
           SELECT p.title, sl.new_variant_title

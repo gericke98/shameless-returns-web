@@ -30,10 +30,11 @@ vi.mock("@/lib/loadBasket", () => ({
 
 import { proposeCurrentSelection as propose } from "@/lib/submissionProposal";
 import { vid, vsub } from "./support/verified";
+import { aCommand } from "./support/submitCommand";
 
 /** The proposal, or null for a refusal (F1: refusals are values, not throws). */
 const proposeCurrentSelection = async (...args: [string, boolean | null, "CORREOS"]) => {
-  const result = await propose(vid(args[0]), args[1], args[2], crypto.randomUUID());
+  const result = await propose(vid(args[0]), args[1], args[2], aCommand());
   return result.ok ? result.proposal : null;
 };
 
@@ -54,7 +55,7 @@ describe("proposeCurrentSelection tender", () => {
 
   it("refuses to save terms when money comes back and no payout was chosen", async () => {
     basketLines.value = [line(1, 7800), line(2, 7800)];
-    expect(await propose(vid("o1"), null, "CORREOS", crypto.randomUUID())).toEqual({ ok: false, reason: "payout-required" });
+    expect(await propose(vid("o1"), null, "CORREOS", aCommand())).toEqual({ ok: false, reason: "payout-required" });
     expect(proposeSubmission).not.toHaveBeenCalled();
   });
 
@@ -82,17 +83,17 @@ describe("proposeCurrentSelection tender", () => {
   it("answers submission-in-progress when another proposal won the race", async () => {
     basketLines.value = [line(1, 7800)];
     proposeSubmission.mockResolvedValue({ ok: false, reason: "submission-in-progress" });
-    expect(await propose(vid("o1"), false, "CORREOS", crypto.randomUUID())).toEqual({ ok: false, reason: "submission-in-progress" });
+    expect(await propose(vid("o1"), false, "CORREOS", aCommand())).toEqual({ ok: false, reason: "submission-in-progress" });
   });
 
   it("F5c: passes previous-return-paid through (the earlier proposal was paid and accepted)", async () => {
     basketLines.value = [line(1, 7800)];
     proposeSubmission.mockResolvedValue({ ok: false, reason: "previous-return-paid" });
-    expect(await propose(vid("o1"), false, "CORREOS", crypto.randomUUID())).toEqual({ ok: false, reason: "previous-return-paid" });
+    expect(await propose(vid("o1"), false, "CORREOS", aCommand())).toEqual({ ok: false, reason: "previous-return-paid" });
   });
 
   it("answers nothing-selected for an empty basket", async () => {
     basketLines.value = [];
-    expect(await propose(vid("o1"), false, "CORREOS", crypto.randomUUID())).toEqual({ ok: false, reason: "nothing-selected" });
+    expect(await propose(vid("o1"), false, "CORREOS", aCommand())).toEqual({ ok: false, reason: "nothing-selected" });
   });
 });

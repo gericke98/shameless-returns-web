@@ -26,7 +26,7 @@ async function violated(statement: Promise<unknown>): Promise<string> {
 function seeded(env: ReturnType<typeof settlementDatabase>) {
   const q = async (s: string, p: any[] = []) => (await env.pg.query<any>(s, p)).rows;
   const seed = async () => {
-    await q(`INSERT INTO parcel_registrations (id, order_id, origin) VALUES ($1, $2, 'lifecycle')`, [REG, ORDER]);
+    await q(`INSERT INTO parcel_registrations (email_locale, email_locale_basis, id, order_id, origin) VALUES ('es', 'order-record', $1, $2, 'lifecycle')`, [REG, ORDER]);
     const [{ id: pay }] = await q(
       `INSERT INTO order_payments (order_id, stripe_payment_intent, provenance) VALUES ($1, 'pi_1', 'portal_checkout') RETURNING id`,
       [ORDER]

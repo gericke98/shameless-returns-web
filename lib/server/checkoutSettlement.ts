@@ -28,6 +28,7 @@ import { awaitingPayment, awaitsLifecycle } from "@/lib/submissionStates";
 import type { VerifiedOrderId, VerifiedSubmission } from "./identity";
 import { enqueueOpsAlert } from "./opsAlertOutbox";
 import { acceptPaidSubmission, proposeSubmission, resolveCommand, submissionOf } from "./submissionScope";
+import type { SubmitCommand } from "@/lib/submitCommand";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -271,9 +272,9 @@ export async function settleCheckoutSession(
  */
 export async function proposeAgreement(
   orderId: VerifiedOrderId,
-  input: { returnMethod: string; agreement: Agreement; lines: readonly SubmissionLineInput[]; commandId: string }
+  input: { returnMethod: string; agreement: Agreement; lines: readonly SubmissionLineInput[]; command: SubmitCommand }
 ): Promise<{ ok: true; submission: VerifiedSubmission } | { ok: false; reason: "submission-in-progress" | "previous-return-paid" }> {
-  const resolved = await resolveCommand(orderId, input.commandId);
+  const resolved = await resolveCommand(orderId, input.command.id);
   if (resolved.kind === "replay") return { ok: false, reason: "submission-in-progress" };
   const prior = resolved.prior;
   if (prior?.stripeSessionId) {

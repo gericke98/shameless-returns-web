@@ -199,10 +199,10 @@ describe("every refusal is persisted with the request, nothing else written (C2,
   }));
   it("shared-parcel", () => refuses("shared-parcel", async ({ registrationId }) => {
     const [{ id }] = await q(
-      `INSERT INTO return_submissions (order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
+      `INSERT INTO return_submissions (email_locale, email_locale_basis, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
          charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
          owed_cents, residual_cents, processing_at, accepted_at, payment_provenance)
-       VALUES ($1, 'accepted', 'agreed', 'refund', 'SELF', 0,0,0,0,0,0,0,0,0,0, now(), now(), 'free') RETURNING id`, [ORDER]);
+       VALUES ('es', 'request', $1, 'accepted', 'agreed', 'refund', 'SELF', 0,0,0,0,0,0,0,0,0,0, now(), now(), 'free') RETURNING id`, [ORDER]);
     await q(`INSERT INTO registration_links (registration_id, submission_id, order_id, decided_by) VALUES ($1, $2, $3, 'lifecycle')`, [registrationId, id, ORDER]);
     await q(`INSERT INTO return_shipments (submission_id, order_id, method, registration_id) VALUES ($1, $2, 'SELF', $3)`, [id, ORDER, registrationId]);
   }));

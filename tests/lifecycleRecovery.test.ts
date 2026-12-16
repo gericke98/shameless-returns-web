@@ -65,10 +65,10 @@ async function seed(t: Seed, method: LaneMethod, opts: { ago?: string; runId?: s
              shipping_city, shipping_province, shipping_country, shipping_phone, locale)
            VALUES ($1, $2, 0, 'ana@example.com', 'Ana Ruiz', 'Calle Mayor 12', '28001', 'Madrid', 'Madrid', 'Spain', '600000000', 'es')`,
     [t.order, `#${t.order}`]);
-  await q(`INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents,
+  await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, tender, return_method, return_leg_cents,
              outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
              stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at, lifecycle_generation, workflow_run_id)
-           VALUES ($1, $2, 'processing', 'credit', $3, 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now() - $4::interval, 1, $5)`,
+           VALUES ('es', 'request', $1, $2, 'processing', 'credit', $3, 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now() - $4::interval, 1, $5)`,
     [t.sub, t.order, method, opts.ago ?? "1 hour", opts.runId === undefined ? null : opts.runId]);
   await insertShipment(q, { id: t.ship, submissionId: t.sub, orderId: t.order, method });
   for (const [i, e] of plannedEffects(method, { domesticPreregister: false }).entries()) {

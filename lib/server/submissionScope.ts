@@ -23,6 +23,7 @@ import { returnSubmissions, submissionLines } from "@/db/schema";
 import { registrationMoved } from "@/lib/cancelEligibility";
 import { attemptDispatched } from "@/lib/trackingAttemptStates";
 import type { Agreement } from "@/lib/agreement";
+import { storedSubmitRequest, type SubmitCommand } from "@/lib/submitCommand";
 import type { PaidOutcome, PaymentEvidence, SubmissionLineInput } from "@/db/submissions";
 import { domesticPreregisterFromEnv, lanePlanCte, shipmentAndEffects } from "@/lib/lifecycle/intent";
 import {
@@ -129,13 +130,19 @@ export async function proposeSubmission(
     returnMethod: string;
     agreement: Agreement;
     lines: readonly SubmissionLineInput[];
-    /** F4-2 R5: the portal's submit command; UNIQUE (order_id, command_id) (drizzle/0017). */
-    commandId: string;
+    /**
+     * F4-2 R5: the portal's submit command; UNIQUE (order_id, command_id)
+     * (drizzle/0017). D11-A/D12-A (drizzle/0030): its canonical original
+     * request and its email language are stored by THIS insert, with the
+     * agreement — decided once, never recomputed by a replay.
+     */
+    command: SubmitCommand;
     /** F5c: what `resolveCommand` read (and Stripe settled); null when no proposal was awaiting payment. */
     prior: { id: string; stripeSessionId: string | null } | null;
   }
 ): Promise<{ ok: true; submission: VerifiedSubmission } | { ok: false; replay: true } | { ok: false; conflict: true }> {
   const a = input.agreement;
+  const commandId = input.command.id;
   const lines = lineRecords(input.agreement, input.lines);
   const supersede = input.prior
     ? sql`
@@ -143,9 +150,9 @@ export async function proposeSubmission(
          WHERE id = ${input.prior.id} AND order_id = ${orderId}
            AND ${awaitingPayment(sql`return_submissions`)}
            AND stripe_session_id IS NOT DISTINCT FROM ${input.prior.stripeSessionId}
-           AND command_id IS DISTINCT FROM ${input.commandId}
+           AND command_id IS DISTINCT FROM ${commandId}
            AND NOT EXISTS (SELECT 1 FROM return_submissions c
-                            WHERE c.order_id = ${orderId} AND c.command_id = ${input.commandId})
+                            WHERE c.order_id = ${orderId} AND c.command_id = ${commandId})
         RETURNING id`
     : null;
   try {
@@ -158,11 +165,12 @@ export async function proposeSubmission(
             order_id, tender, return_method, return_leg_cents, outbound_leg_cents,
             charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
             stripe_charge_cents, waived_cents, owed_cents, residual_cents, command_id,
-            stripe_session_expires_at)
+            command_payload, email_locale, email_locale_basis, stripe_session_expires_at)
           VALUES (${orderId}, ${a.tender}, ${input.returnMethod}, ${a.returnLegCents},
                   ${a.outboundLegCents}, ${a.chargedFeeCents}, ${a.returnedValueCents},
                   ${a.replacementValueCents}, ${a.netCents}, ${a.stripeChargeCents},
-                  ${a.waivedCents}, ${a.owedCents}, ${a.residualCents}, ${input.commandId},
+                  ${a.waivedCents}, ${a.owedCents}, ${a.residualCents}, ${commandId},
+                  ${JSON.stringify(input.command.request)}::jsonb, ${input.command.emailLocale}, 'request',
                   -- Q2: the expiry every creation of its Checkout session asks
                   -- for (created + 23 h), frozen here so a repeated create
                   -- sends identical parameters under its idempotency key.
@@ -175,7 +183,7 @@ export async function proposeSubmission(
     ]);
     if (rowsOf(results.at(-1)).length === 0) {
       if (supersede && rowsOf(results.at(-2)).length > 0) {
-        throw new Error(`proposeSubmission: command ${input.commandId} replayed yet superseded ${input.prior!.id}`);
+        throw new Error(`proposeSubmission: command ${commandId} replayed yet superseded ${input.prior!.id}`);
       }
       return { ok: false, replay: true };
     }
@@ -276,16 +284,15 @@ export async function loadSubmission(sub: VerifiedSubmission) {
 export async function commandSubmission(orderId: VerifiedOrderId, commandId: string) {
   const [row] = rowsOf(
     await readQuery(sql`
-      SELECT id, state, tender, return_method, net_cents, stripe_charge_cents, stripe_session_id, stripe_session_url
+      SELECT id, state, command_payload, stripe_charge_cents, stripe_session_id, stripe_session_url
         FROM return_submissions WHERE order_id = ${orderId} AND command_id = ${commandId}`)
   );
   if (!row) return null;
   return {
     submission: boundSubmission(orderId, String(row.id)),
     state: String(row.state),
-    tender: String(row.tender),
-    returnMethod: String(row.return_method),
-    netCents: Number(row.net_cents),
+    /** D12-A: what the command asked for, as first stored — the only thing a replay is compared with. */
+    request: storedSubmitRequest(row.command_payload, `submission ${row.id}`),
     stripeChargeCents: Number(row.stripe_charge_cents),
     stripeSessionId: row.stripe_session_id ? String(row.stripe_session_id) : null,
     stripeSessionUrl: row.stripe_session_url ? String(row.stripe_session_url) : null,
@@ -402,7 +409,7 @@ async function recordIntent(
            AND ${awaitingPayment(sql`return_submissions`)}
            AND ${guard}
            ${owned}
-        RETURNING id, order_id, return_method, lifecycle_generation
+        RETURNING id, order_id, return_method, email_locale, lifecycle_generation
       ),
       ${relation}
       ${shipmentAndEffects}

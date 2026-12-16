@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { vid, vsub } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
+import { aCommand } from "./support/submitCommand";
 
 // Checkout saves the agreement, then binds the Stripe session to it. These run
 // the REAL createStripeUrl → proposal → db/submissions chain against the REAL
@@ -97,7 +98,7 @@ vi.mock("@/lib/stripe", () => ({
 
 async function checkout() {
   const { createStripeUrl } = await import("@/lib/server/payments");
-  return createStripeUrl(vid(order.id), false, "CORREOS" as any, crypto.randomUUID());
+  return createStripeUrl(vid(order.id), false, "CORREOS" as any, aCommand());
 }
 
 beforeAll(() => env.ready);

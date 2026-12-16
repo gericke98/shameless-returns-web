@@ -34,10 +34,10 @@ describe("drizzle/0029 — Amphora stock holds", () => {
     await q(`INSERT INTO orders (id, order_number, email) VALUES ($1, '#9100', 'c@example.com')`, [ORDER]);
     await q(`INSERT INTO productsorder (id, order_id, quantity, action) VALUES (1, $1, 1, 'CAMBIO'), (2, $1, 1, 'CAMBIO')`, [ORDER]);
     await q(
-      `INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
+      `INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
          charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
          owed_cents, residual_cents, processing_at, accepted_at, payment_provenance)
-       VALUES ($1, $2, 'accepted', 'agreed', 'refund', 'AMPHORA', 0,0,0,0,0,0,0,0,0,0, now(), now(), 'free')`,
+       VALUES ('es', 'request', $1, $2, 'accepted', 'agreed', 'refund', 'AMPHORA', 0,0,0,0,0,0,0,0,0,0, now(), now(), 'free')`,
       [SUB, ORDER]
     );
     await insertShipment(q, { id: SHIP, submissionId: SUB, orderId: ORDER, method: "AMPHORA" });

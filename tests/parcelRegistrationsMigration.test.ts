@@ -49,12 +49,14 @@ const REG_1 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const REG_2 = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const REG_X = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 
-function seed(q: (s: string, p?: any[]) => Promise<any[]>) {
+/** `language`: the chain includes drizzle/0030 (its NOT NULL email language columns). */
+function seed(q: (s: string, p?: any[]) => Promise<any[]>, language = false) {
+  const [cols, vals] = language ? ["email_locale, email_locale_basis, ", "'es', 'request', "] : ["", ""];
   const submission = (id: string, order: string, state = "accepted") =>
-    q(`INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents, outbound_leg_cents,
+    q(`INSERT INTO return_submissions (${cols}id, order_id, state, tender, return_method, return_leg_cents, outbound_leg_cents,
          charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
          owed_cents, residual_cents, accepted_at)
-       VALUES ($1, $2, $3, 'refund', 'AMPHORA', 0,0,0,0,0,0,0,0,0,0, now())`, [id, order, state]);
+       VALUES (${vals}$1, $2, $3, 'refund', 'AMPHORA', 0,0,0,0,0,0,0,0,0,0, now())`, [id, order, state]);
   const row = (id: number, order: string) =>
     q(`INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price, quantity, changed)
        VALUES ($1::int, $2, 'li' || $1::int::text, 'p', 't', 'M', 'v', '50', 1, false)`, [id, order]);
@@ -64,8 +66,8 @@ function seed(q: (s: string, p?: any[]) => Promise<any[]>) {
        VALUES ($1::uuid, (SELECT state FROM return_submissions WHERE id = $1::uuid), $2::int, 'li', 1, 'DEVOLUCIÓN', 0, 0, 0, 0, 'SKU-X', 'rli' || $2::int::text)`,
       [sub, po]);
   const registration = (id: string, order: string, received: Record<string, number> | null = null) =>
-    q(`INSERT INTO parcel_registrations (id, order_id, origin, received_items, received_observed_at)
-       VALUES ($1::uuid, $2, 'lifecycle', $3::jsonb, CASE WHEN $3::jsonb IS NULL THEN NULL ELSE now() END)`,
+    q(`INSERT INTO parcel_registrations (${cols}id, order_id, origin, received_items, received_observed_at)
+       VALUES (${language ? "'es', 'order-record', " : ""}$1::uuid, $2, 'lifecycle', $3::jsonb, CASE WHEN $3::jsonb IS NULL THEN NULL ELSE now() END)`,
       [id, order, received === null ? null : JSON.stringify(received)]);
   const link = (reg: string, sub: string, order: string) =>
     q(`INSERT INTO registration_links (registration_id, submission_id, order_id, decided_by) VALUES ($1, $2, $3, 'lifecycle')`,
@@ -339,7 +341,7 @@ describe.skipIf(!pg16Available)("receipt reservations under two connections (Pos
 
   it("two admissions racing for one received unit: exactly one wins, whichever commits first", async () => {
     const q = async (s: string, p: any[] = []) => (await env.pool.query(s, p)).rows;
-    const s = seed(q);
+    const s = seed(q, MIGRATIONS.includes("drizzle/0030_email_language_and_command_payload.sql"));
     await q(`INSERT INTO orders (id) VALUES ('100')`);
     await s.submission(SUB_A, "100");
     await s.submission(SUB_B, "100");

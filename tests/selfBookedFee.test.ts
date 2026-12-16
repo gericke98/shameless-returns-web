@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { vid, vsub } from "./support/verified";
+import { aCommand } from "./support/submitCommand";
 
 // Self-booking is a SUBTRACTION from the fee we already compute, not a new
 // pricing path: resolveFee already splits the charge into the customer's parcel
@@ -97,7 +98,7 @@ vi.mock("@/lib/stripe", () => ({
 
 async function priceIt(method: "AMPHORA" | "SELF") {
   const { createStripeUrl } = await import("@/lib/server/payments");
-  return createStripeUrl(vid(order.id), false, method, crypto.randomUUID());
+  return createStripeUrl(vid(order.id), false, method, aCommand());
 }
 
 /** What Stripe was actually asked to charge, in cents. */

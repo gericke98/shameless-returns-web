@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
 import { customerCtx } from "./support/verified";
+import { aCommand } from "./support/submitCommand";
 
 // F4-2 R5 / Q2: the portal's submit command, on the REAL handler, proposal and
 // migrations (PGlite). Mocked: the basket, Shopify, Amphora stock, Stripe and
@@ -19,7 +20,15 @@ vi.mock("@/db/drizzle", async () =>
 );
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
 vi.mock("next/cache", () => ({ revalidatePath: () => {} }));
-vi.mock("@/lib/server/returnSubmission", () => ({ persistOrderLocale: async () => {} }));
+// D11-A: the language this request negotiates (what the cookie/browser say NOW).
+const language = vi.hoisted(() => ({ now: "es" as "es" | "en", negotiated: 0 }));
+vi.mock("@/lib/server/returnSubmission", () => ({
+  agreementEmailLocale: async () => {
+    language.negotiated += 1;
+    return language.now;
+  },
+  persistOrderLocale: async () => {},
+}));
 vi.mock("@/lib/settlement/stockGate", () => ({ acceptCoverage: async () => ({ kind: "covered" }) }));
 
 const ORDER = "13221047697734";
@@ -50,24 +59,29 @@ const REFUND = {
 };
 const world = vi.hoisted(() => ({ basket: null as any, starts: [] as string[] }));
 vi.mock("@/lib/loadBasket", () => ({ loadBasket: async () => ({ order, catalogue: [], basket: world.basket }) }));
+const fees = vi.hoisted(() => ({ returnFeeCents: 500, exchangeFeeCents: 850 }));
 vi.mock("@/db/fees", () => ({
-  getFeeTable: async () => ({ "*": [{ maxGrams: 2147483647, returnFeeCents: 500, exchangeFeeCents: 850 }] }),
+  getFeeTable: async () => ({ "*": [{ maxGrams: 2147483647, returnFeeCents: fees.returnFeeCents, exchangeFeeCents: fees.exchangeFeeCents }] }),
 }));
+// #60: the return window (lib/returnWindow.ts) — open unless a test moves the delivery back.
+const delivery = vi.hoisted(() => ({ at: new Date().toISOString() as string | null }));
 vi.mock("@/db/queries", () => ({
   getOrderTotal: async () => ({ id: ORDER, fulfillments: [] }),
   getOrderById: async () => order,
+  getOrderDeliveries: async () => ({ orderedAt: new Date(Date.now() - 40 * 86_400_000), fulfillments: [{ status: "SUCCESS", deliveredAt: delivery.at }] }),
 }));
 vi.mock("@/lib/fulfillmentLines", () => ({
   resolveFulfillmentLineItems: async (lines: Array<{ productsorderId: number }>) =>
     new Map(lines.map((l) => [l.productsorderId, `gid://shopify/FulfillmentLineItem/${l.productsorderId}`])),
 }));
-const stripe = vi.hoisted(() => ({ created: [] as string[], expired: [] as string[], retrieved: [] as string[], byKey: new Map<string, any>() }));
+const stripe = vi.hoisted(() => ({ created: [] as string[], args: [] as any[], expired: [] as string[], retrieved: [] as string[], byKey: new Map<string, any>() }));
 vi.mock("@/lib/stripe", () => ({
   stripeClient: () => ({
     checkout: {
       sessions: {
         create: async (args: any, options?: { idempotencyKey?: string }) => {
           const key = options?.idempotencyKey ?? "";
+          stripe.args.push(args);
           if (stripe.byKey.has(key)) return stripe.byKey.get(key);
           stripe.created.push(key);
           const session = { id: `cs_${stripe.created.length}`, url: `https://stripe.test/${stripe.created.length}` };
@@ -112,9 +126,9 @@ vi.mock("@/lib/lifecycle/run", () => ({
 }));
 
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
-async function submit(commandId: string, payout: "refund" | "credit" | null = "refund") {
+async function submit(commandId: string, payout: "refund" | "credit" | null = "refund", method: "CORREOS" | "AMPHORA" | "SELF" = "CORREOS") {
   const { submitReturnHandler } = await import("@/lib/server/handlers/customer/submitReturn");
-  return submitReturnHandler(await customerCtx(ORDER), { payout, method: "CORREOS", commandId });
+  return submitReturnHandler(await customerCtx(ORDER), { payout, method, commandId });
 }
 const submissions = () => q(`SELECT id, state, command_id, stripe_session_id FROM return_submissions ORDER BY created_at`);
 
@@ -123,6 +137,14 @@ beforeEach(async () => {
   await env.reset();
   process.env.NEXT_PUBLIC_APP_URL = "https://returns.test";
   stripe.created.length = 0;
+  stripe.args.length = 0;
+  delivery.at = new Date().toISOString();
+  language.now = "es";
+  language.negotiated = 0;
+  order.shippingCountry = "Spain";
+  fees.returnFeeCents = 500;
+  fees.exchangeFeeCents = 850;
+  delete process.env.AMPHORA_INTL_RETURNS_ENABLED;
   stripe.expired.length = 0;
   stripe.retrieved.length = 0;
   stripe.byKey.clear();
@@ -169,7 +191,7 @@ describe("a repeated command is answered from what it stored", () => {
     const C = crypto.randomUUID();
     const { proposeCurrentSelection } = await import("@/lib/submissionProposal");
     const { vid } = await import("./support/verified");
-    expect(await proposeCurrentSelection(vid(ORDER), false, "CORREOS", C)).toMatchObject({ ok: true });
+    expect(await proposeCurrentSelection(vid(ORDER), false, "CORREOS", aCommand({ id: C }))).toMatchObject({ ok: true });
     const [row] = await submissions();
     expect(await submit(C)).toEqual({ ok: true, value: { navigate: `/success?submission=${row.id}` } });
     expect(world.starts).toEqual([row.id]);
@@ -268,3 +290,131 @@ describe("F5b — a stale duplicate never replaces a newer command", () => {
   });
 });
 
+
+// Plan 2026-12-16 Rev 3, D12-A: the command stores its canonical original
+// request with its proposal; a replay is judged by THAT, never by routing,
+// fees, the language or the window recomputed at replay time.
+describe("D12-A — a replay is judged by the stored original request", () => {
+  const navigateOf = (r: any) => r?.value?.navigate;
+
+  it("stores the canonical request with the command id, in the proposal's own insert", async () => {
+    const C = crypto.randomUUID();
+    await submit(C, "credit", "CORREOS");
+    expect(await q(`SELECT command_id, command_payload FROM return_submissions`)).toEqual([
+      { command_id: C, command_payload: { v: 1, method: "CORREOS", payout: "credit" } },
+    ]);
+  });
+
+  it("a different method claim under the same id is command-reused, nothing written", async () => {
+    const C = crypto.randomUUID();
+    await submit(C, "refund", "CORREOS");
+    expect(await submit(C, "refund", "SELF")).toEqual({ ok: false, reason: "command-reused" });
+    expect(await submissions()).toHaveLength(1);
+  });
+
+  it("a different payout is command-reused even when nothing comes back (the request differs)", async () => {
+    world.basket = PAID; // the customer owes: no payout moves money
+    const C = crypto.randomUUID();
+    await submit(C, null);
+    expect(await submit(C, "credit")).toEqual({ ok: false, reason: "command-reused" });
+    expect(stripe.created).toHaveLength(1);
+  });
+
+  it("the same request after ROUTING changed (the lane today's facts would pick) answers what it stored", async () => {
+    const C = crypto.randomUUID();
+    const first = await submit(C, "refund", "AMPHORA");
+    expect((await q(`SELECT return_method FROM return_submissions`))[0].return_method).toBe("CORREOS");
+    // Today the same claim would resolve to AMPHORA (an international order, Amphora on).
+    order.shippingCountry = "France";
+    process.env.AMPHORA_INTL_RETURNS_ENABLED = "true";
+    expect(await submit(C, "refund", "AMPHORA")).toEqual(first);
+    expect(stripe.created).toHaveLength(1);
+  });
+
+  it("the same request after the FEE changed: the resumed Checkout is created from the stored agreement, identical", async () => {
+    const C = crypto.randomUUID();
+    await submit(C);
+    await q(`UPDATE return_submissions SET stripe_session_id = NULL, stripe_session_url = NULL`);
+    fees.exchangeFeeCents = 1900;
+    fees.returnFeeCents = 1500;
+    expect(navigateOf(await submit(C))).toBe("https://stripe.test/1");
+    expect(stripe.args).toHaveLength(2);
+    expect(stripe.args[1]).toEqual(stripe.args[0]);
+  });
+
+  it("the same request after the customer's LANGUAGE changed: no new negotiation, the Checkout text stays the agreement's", async () => {
+    const { dictionaries } = await import("@/lib/i18n");
+    language.now = "en";
+    const C = crypto.randomUUID();
+    await submit(C);
+    expect(await q(`SELECT email_locale, email_locale_basis FROM return_submissions`)).toEqual([{ email_locale: "en", email_locale_basis: "request" }]);
+    const names = (args: any) => args.line_items.map((l: any) => l.price_data.product_data.name);
+    expect(names(stripe.args[0])).toContain(dictionaries.en.summary.newProducts);
+    expect(names(stripe.args[0])).not.toContain(dictionaries.es.summary.newProducts);
+
+    // The first create's session never attached; the customer comes back in Spanish.
+    await q(`UPDATE return_submissions SET stripe_session_id = NULL, stripe_session_url = NULL`);
+    language.now = "es";
+    const negotiatedBefore = language.negotiated;
+    expect(navigateOf(await submit(C))).toBe("https://stripe.test/1");
+    expect(language.negotiated).toBe(negotiatedBefore); // a replay never negotiates
+    expect(stripe.args[1]).toEqual(stripe.args[0]); // identical parameters under the same key
+    expect((await q(`SELECT email_locale FROM return_submissions`))[0].email_locale).toBe("en");
+  });
+
+  it("D11-A at intent (the real acceptance statement): the new parcel takes its submission's language, basis `submission`", async () => {
+    world.basket = REFUND;
+    language.now = "en";
+    await submit(crypto.randomUUID());
+    expect(await q(`SELECT email_locale, email_locale_basis FROM return_submissions`)).toEqual([{ email_locale: "en", email_locale_basis: "request" }]);
+    expect(await q(`SELECT email_locale, email_locale_basis FROM parcel_registrations`)).toEqual([{ email_locale: "en", email_locale_basis: "submission" }]);
+  });
+
+  it("the same request after the WINDOW closed answers what it stored; a new command is refused with nothing written", async () => {
+    const C = crypto.randomUUID();
+    const first = await submit(C);
+    delivery.at = new Date(Date.now() - 30 * 86_400_000).toISOString(); // delivered 30 days ago
+    expect(await submit(C)).toEqual(first);
+    expect(await submit(crypto.randomUUID())).toEqual({ ok: false, reason: "outside-window" });
+    expect(await submissions()).toHaveLength(1);
+    expect(stripe.created).toHaveLength(1);
+  });
+
+  it("free: a submitted command replayed after the window closed still goes to its /success page", async () => {
+    world.basket = REFUND;
+    const C = crypto.randomUUID();
+    const first = await submit(C);
+    delivery.at = null; // and no delivery date at all now
+    expect(await submit(C)).toEqual(first);
+    expect(world.starts).toHaveLength(1);
+  });
+
+  it("concurrent insertion, DIFFERENT request: the loser is judged by the winner's stored request → command-reused", async () => {
+    world.basket = REFUND;
+    const C = crypto.randomUUID();
+    let a: Awaited<ReturnType<typeof submit>> | null = null;
+    pause.afterMiss = async () => {
+      a = await submit(C, "refund");
+    };
+    const b = await submit(C, "credit");
+    expect(a).toMatchObject({ ok: true });
+    expect(b).toEqual({ ok: false, reason: "command-reused" });
+    const rows = await q(`SELECT tender, command_payload FROM return_submissions`);
+    expect(rows).toEqual([{ tender: "refund", command_payload: { v: 1, method: "CORREOS", payout: "refund" } }]);
+    expect(world.starts).toHaveLength(1);
+  });
+
+  it("concurrent insertion, SAME request in another language: the loser answers the winner's, and the winner's language stands", async () => {
+    const C = crypto.randomUUID();
+    let a: Awaited<ReturnType<typeof submit>> | null = null;
+    pause.afterMiss = async () => {
+      language.now = "en";
+      a = await submit(C);
+      language.now = "es";
+    };
+    const b = await submit(C);
+    expect(b).toEqual(a);
+    expect(await q(`SELECT email_locale FROM return_submissions`)).toEqual([{ email_locale: "en" }]);
+    expect(stripe.created).toHaveLength(1);
+  });
+});

@@ -74,8 +74,8 @@ const PARCEL = "22222222-2222-4222-8222-000000000100";
 async function inParcel(id: number, opts: { reserved?: boolean } = {}) {
   await q(`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
            VALUES ($1, '100', '{"returns": [], "method": "AMPHORA"}'::jsonb, 'santi', '{}'::jsonb) ON CONFLICT DO NOTHING`, [PARCEL]);
-  await q(`INSERT INTO parcel_registrations (id, order_id, origin, decision_id, amphora_return_id, status)
-           VALUES ($1, '100', 'legacy', $1, 'RET 100', 'FINISHED') ON CONFLICT DO NOTHING`, [PARCEL]);
+  await q(`INSERT INTO parcel_registrations (email_locale, email_locale_basis, id, order_id, origin, decision_id, amphora_return_id, status)
+           VALUES ('es', 'order-record', $1, '100', 'legacy', $1, 'RET 100', 'FINISHED') ON CONFLICT DO NOTHING`, [PARCEL]);
   await q(`INSERT INTO parcel_lines (registration_id, registration_state, order_id, productsorder_id, submission_id,
              shopify_return_line_item_id, sku, quantity, source)
            SELECT $1, 'live', '100', p.id, NULL, p.return_line_item_id, 'SKU-' || p.id, p.quantity, 'shopify_return_manifest'
@@ -385,10 +385,10 @@ describe("standing records hold every payer (D1/D2 = A)", () => {
   it("admission holds a line the reconciliation found paid", async () => {
     await seedRow(8, { refunded: false });
     // A legacy submission recorded before the reconciliation ran.
-    await q(`INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents,
+    await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, tender, return_method, return_leg_cents,
        outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
        stripe_charge_cents, waived_cents, owed_cents, residual_cents, provenance, accepted_at)
-       VALUES ('11111111-1111-1111-1111-111111111111', '100', 'accepted', 'refund', 'CORREOS', 0, 0, 0, 5000, 0, 5000, 0, 0, 5000, 0, 'legacy', now())`);
+       VALUES ('es', 'request', '11111111-1111-1111-1111-111111111111', '100', 'accepted', 'refund', 'CORREOS', 0, 0, 0, 5000, 0, 5000, 0, 0, 5000, 0, 'legacy', now())`);
     await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action,
        returned_cents, replacement_cents, pay_cents, stripe_funded_cents, return_line_item_id)
        VALUES ('11111111-1111-1111-1111-111111111111', 'accepted', 8, '708', 1, 'DEVOLUCIÓN', 5000, 0, 5000, 0, 'gid://shopify/ReturnLineItem/8')`);
@@ -500,10 +500,10 @@ describe("an approved payment is the amount Santi stated (D1/D2, 30 Oct)", () =>
     shopify("CLOSED", 1);
     await seedRow(20);
     // A portal submission in processing holds row 20 (drizzle/0017 one holder).
-    await q(`INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents,
+    await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, tender, return_method, return_leg_cents,
        outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
        stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at)
-       VALUES ('44444444-4444-4444-8444-444444444444', '100', 'processing', 'refund', 'CORREOS', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, now())`);
+       VALUES ('es', 'request', '44444444-4444-4444-8444-444444444444', '100', 'processing', 'refund', 'CORREOS', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, now())`);
     await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action,
        returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
        VALUES ('44444444-4444-4444-8444-444444444444', 'processing', 20, '720', 1, 'DEVOLUCIÓN', 0, 0, 0, 0)`);
@@ -586,10 +586,10 @@ describe("an approved payment is the amount Santi stated (D1/D2, 30 Oct)", () =>
   it("an unapproved line on a CLOSED return is still held by the OPEN gate", async () => {
     shopify("CLOSED", 1, [24]);
     await seedRow(24, { refunded: false });
-    await q(`INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents,
+    await q(`INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, tender, return_method, return_leg_cents,
        outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
        stripe_charge_cents, waived_cents, owed_cents, residual_cents, provenance, accepted_at)
-       VALUES ('33333333-3333-3333-3333-333333333333', '100', 'accepted', 'refund', 'CORREOS', 0, 0, 0, 5000, 0, 5000, 0, 0, 5000, 0, 'legacy', now())`);
+       VALUES ('es', 'request', '33333333-3333-3333-3333-333333333333', '100', 'accepted', 'refund', 'CORREOS', 0, 0, 0, 5000, 0, 5000, 0, 0, 5000, 0, 'legacy', now())`);
     await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action,
        returned_cents, replacement_cents, pay_cents, stripe_funded_cents, fulfillment_line_item_id, return_line_item_id)
        VALUES ('33333333-3333-3333-3333-333333333333', 'accepted', 24, '724', 1, 'DEVOLUCIÓN', 5000, 0, 5000, 0,

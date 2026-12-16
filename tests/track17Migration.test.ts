@@ -23,20 +23,24 @@ async function violated(statement: Promise<unknown>): Promise<string> {
   return "(no violation)";
 }
 
-function seeder(q: (s: string, p?: any[]) => Promise<any>) {
+/** `language`: the chain includes drizzle/0030 (its NOT NULL email language columns). */
+function seeder(q: (s: string, p?: any[]) => Promise<any>, language = true) {
+  const [cols, vals] = language ? ["email_locale, email_locale_basis, ", "'es', 'request', "] : ["", ""];
   const submission = (id: string) =>
     q(
-      `INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
+      `INSERT INTO return_submissions (${cols}id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
          charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
          owed_cents, residual_cents, processing_at, accepted_at, payment_provenance)
-       VALUES ($1, '100', 'accepted', 'agreed', 'refund', 'SELF', 0,0,0,0,0,0,0,0,0,0, now(), now(), 'free')`,
+       VALUES (${vals}$1, '100', 'accepted', 'agreed', 'refund', 'SELF', 0,0,0,0,0,0,0,0,0,0, now(), now(), 'free')`,
       [id]
     );
   return {
     async twoShipments() {
       await submission(SUB);
       await submission(SUB2);
-      await q(`INSERT INTO parcel_registrations (id, order_id, origin) VALUES ($1, '100', 'lifecycle')`, [REG]);
+      await q(language
+        ? `INSERT INTO parcel_registrations (email_locale, email_locale_basis, id, order_id, origin) VALUES ('es', 'order-record', $1, '100', 'lifecycle')`
+        : `INSERT INTO parcel_registrations (id, order_id, origin) VALUES ($1, '100', 'lifecycle')`, [REG]);
       for (const [ship, sub] of [[SHIP, SUB], [SHIP2, SUB2]]) {
         await q(`INSERT INTO registration_links (registration_id, submission_id, order_id, decided_by) VALUES ($1, $2, '100', 'lifecycle')`, [REG, sub]);
         await q(`INSERT INTO return_shipments (id, submission_id, order_id, method, registration_id) VALUES ($1, $2, '100', 'SELF', $3)`, [ship, sub, REG]);
@@ -114,7 +118,7 @@ describe("drizzle/0021 — R4-2: the automatic re-check's columns", () => {
 describe("drizzle/0021 — refuses to run over a collision 0020 allowed", () => {
   const env = settlementDatabase({ through: "0020" });
   const q = async (s: string, p: any[] = []) => (await env.pg.query<any>(s, p)).rows;
-  const seed = seeder(q);
+  const seed = seeder(q, false);
   beforeAll(() => env.ready);
 
   it("two claims that are one number under the canonical key: the migration fails and changes nothing", async () => {

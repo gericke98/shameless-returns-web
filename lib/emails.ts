@@ -3,9 +3,9 @@
 // the markup. Kept out of the `"use server"` action files on purpose: those may
 // only export async functions, so nothing in them can be unit-tested directly.
 //
-// Every email is SINGLE-language. The locale comes from `orders.locale`
-// (written when the return is created) via `readEmailLocale`, so the fallback is
-// always "es".
+// Every email is SINGLE-language. The locale is its owner's stored decision
+// (lib/emailLanguage.ts, drizzle/0030): the submission's, or the parcel's for a
+// parcel's emails — frozen into each effect's request, never a fallback.
 import { dictionaries, INTL_TAG, type EmailLocale, type PortalLocale } from "@/lib/i18n";
 import type { TrackingKey } from "@/lib/trackingUpdate";
 import { WAREHOUSE_POSTCODE } from "@/lib/warehouse";

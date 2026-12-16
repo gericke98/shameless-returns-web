@@ -2,7 +2,9 @@ import "server-only";
 import { stripeClient } from "@/lib/stripe";
 import { alertOps } from "@/lib/server/opsAlert";
 import { centsToEuros, checkoutLines, type CheckoutLine } from "@/lib/fees";
-import { dictionaries, readEmailLocale } from "@/lib/i18n";
+import { dictionaries } from "@/lib/i18n";
+import { storedEmailLocale } from "@/lib/emailLanguage";
+import type { SubmitCommand } from "@/lib/submitCommand";
 import type { ReturnMethod } from "@/lib/returnMethods";
 import { proposeCurrentSelection, type ProposalRefusal } from "@/lib/submissionProposal";
 import type { VerifiedOrderId, VerifiedSubmission } from "./identity";
@@ -40,13 +42,14 @@ export const createStripeUrl = async (
   id: VerifiedOrderId,
   isCredit: boolean | null,
   method: ReturnMethod,
-  commandId: string
+  /** D11-A/D12-A: the submit command — its id, canonical request and email language, saved with the agreement. */
+  command: SubmitCommand
 ): Promise<CheckoutOutcome> => {
   // The agreement — what the customer is shown, what Stripe takes and what is
   // later owed — saved BEFORE any session exists, so the webhook confirms what
   // was paid for rather than whatever the rows say by then. Built by the same
   // function the portal total reads (lib/agreement.ts).
-  const proposed = await proposeCurrentSelection(id, isCredit, method, commandId);
+  const proposed = await proposeCurrentSelection(id, isCredit, method, command);
   if (!proposed.ok) return proposed;
   const { submission, agreement } = proposed.proposal;
   const { order, basket } = proposed.proposal.loaded;
@@ -103,9 +106,11 @@ export const createStripeUrl = async (
  * (no session yet, or this one); when another session is attached, only the
  * session THIS call received is expired — never the attached one.
  *
- * The customer's email and the line labels' language are read from the order
- * (not frozen): if either changed between two creates, Stripe refuses the
- * repeat (an idempotency error) — no second session is ever made.
+ * The line labels' language is the submission's own (D11-A, drizzle/0030),
+ * decided with the agreement and never changed, so every create of this
+ * session sends the same text. The customer's email is read from the order
+ * (not frozen): if it changed between two creates, Stripe refuses the repeat
+ * (an idempotency error) — no second session is ever made.
  */
 export async function checkoutFor(id: VerifiedOrderId, submission: VerifiedSubmission): Promise<CheckoutOutcome> {
   const stored = await loadSubmission(submission);
@@ -120,8 +125,7 @@ export async function checkoutFor(id: VerifiedOrderId, submission: VerifiedSubmi
   // price difference and two shipping legs. checkoutLines returns [] when the
   // amount cannot be decomposed exactly, and the total is always amountCents
   // either way — this changes the description, never the charge.
-  const locale = readEmailLocale(order.locale);
-  const t = dictionaries[locale];
+  const t = dictionaries[storedEmailLocale(agreed.emailLocale, `submission ${submission.id}`)];
   const LINE_LABEL: Record<CheckoutLine["kind"], string> = {
     difference: t.summary.newProducts,
     shipping: t.summary.shipping,

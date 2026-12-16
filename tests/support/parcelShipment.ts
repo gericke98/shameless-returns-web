@@ -1,7 +1,7 @@
 // F4-4a: a lifecycle return shipment travels in a parcel registration
 // (return_shipments.registration_id NOT NULL). What lib/lifecycle/intent.ts
 // writes at intent, for fixtures that seed a shipment directly: the
-// registration (origin lifecycle), its link (decided by the lifecycle), and
+// registration (origin lifecycle, its submission's email language), its link (decided by the lifecycle), and
 // the shipment that names it. Optional Amphora/carrier data is the PARCEL's.
 type Query = (text: string, params?: any[]) => Promise<any>;
 
@@ -18,10 +18,12 @@ export async function insertShipment(
     carrierUrl?: string | null;
   }
 ): Promise<string> {
+  // D11-A: as intent does, the parcel takes its one submission's language (basis `submission`).
   const rows = await q(
-    `INSERT INTO parcel_registrations (order_id, origin, amphora_return_id, locator, carrier, carrier_url)
-     VALUES ($1::text, 'lifecycle', $2::text, $3::text, $4::text, $5::text) RETURNING id`,
-    [s.orderId, s.amphoraReturnId ?? null, s.locator ?? null, s.carrier ?? null, s.carrierUrl ?? null]
+    `INSERT INTO parcel_registrations (email_locale, email_locale_basis, order_id, origin, amphora_return_id, locator, carrier, carrier_url)
+     SELECT s.email_locale, 'submission', $1::text, 'lifecycle', $2::text, $3::text, $4::text, $5::text
+       FROM return_submissions s WHERE s.id = $6::uuid RETURNING id`,
+    [s.orderId, s.amphoraReturnId ?? null, s.locator ?? null, s.carrier ?? null, s.carrierUrl ?? null, s.submissionId]
   );
   const registrationId = String((rows.rows ?? rows)[0].id);
   await q(

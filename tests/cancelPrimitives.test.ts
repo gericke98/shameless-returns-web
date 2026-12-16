@@ -163,7 +163,7 @@ describe("finishCancellation — the parcel goes with the submission (Codex F5)"
     expect(await q(`SELECT state FROM parcel_registrations WHERE id = $1`, [s.registrationId])).toEqual([{ state: "cancelled" }]);
     expect(await q(`SELECT registration_state FROM parcel_lines WHERE productsorder_id = 1`)).toEqual([{ registration_state: "cancelled" }]);
     // A later return of the same row gets its own live parcel.
-    await q(`INSERT INTO parcel_registrations (id, order_id, origin) VALUES ('77777777-7777-4777-8777-777777777777', '100', 'lifecycle')`);
+    await q(`INSERT INTO parcel_registrations (email_locale, email_locale_basis, id, order_id, origin) VALUES ('es', 'order-record', '77777777-7777-4777-8777-777777777777', '100', 'lifecycle')`);
     await q(`INSERT INTO parcel_lines (registration_id, registration_state, order_id, productsorder_id, submission_id,
                shopify_return_line_item_id, sku, quantity, source)
              VALUES ('77777777-7777-4777-8777-777777777777', 'live', '100', 1, NULL, 'rli-new', 'SKU-1', 1, 'checked_request')`);

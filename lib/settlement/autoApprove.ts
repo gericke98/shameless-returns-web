@@ -235,7 +235,7 @@ export async function runAutoApprove(budget: Budget, caps: Capabilities, options
         projections.push(observation.projection);
       }
     }
-    if (caps.mode === "armed") await caps.settle.startParcelEffects(refreshed);
+    if (caps.mode === "armed") await caps.settle.startParcelEffects(refreshed, budget);
   }
   // R2-8 / D8-A: the reads' completeness, typed. Every read failing at the
   // PROVIDER refuses the run (paid cannot be told from unpaid); a spent budget

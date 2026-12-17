@@ -111,7 +111,7 @@ export async function GET(req: Request) {
 
   // After every commit: start the executor for what was recorded (a start
   // that fails is recovery's, past its grace).
-  if (!dry) await startParcelEffects((orderId) => systemTarget(orderId, "tracking-sync"), inserted);
+  if (!dry) await startParcelEffects((orderId) => systemTarget(orderId, "tracking-sync"), inserted, budget);
 
   const remaining = total - considered;
   const mode = dry ? "dry" : "live";

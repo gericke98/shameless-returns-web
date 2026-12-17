@@ -41,7 +41,7 @@ import {
   registrationsToObserve,
   resolveSettledInvestigations,
   skuBalances,
-  unreservedLines,
+  unreservedLinesOf,
   WAIT_ALERT_DAYS,
   WAIT_ESCALATE_DAYS,
   type InvestigationCause,
@@ -130,10 +130,11 @@ export async function sweepReceiptShortfalls(
     parcels.filter((p) => p.amphoraReturnId).map((p) => p.id),
     shareOf(budget, "cron/receipt-shortfalls", "refresh")
   );
-  await startParcelEffects(mint, outcomes.flatMap((o) => (o.kind === "refreshed" ? [o] : [])));
+  // R1-A10: the starts share the route's one budget (a start it does not reach is recovery's).
+  await startParcelEffects(mint, outcomes.flatMap((o) => (o.kind === "refreshed" ? [o] : [])), budget);
   const refreshed = new Map(outcomes.map((o) => [o.registrationId, o]));
-  const linesOf = new Map<string, Awaited<ReturnType<typeof unreservedLines>>>();
-  for (const parcel of parcels) linesOf.set(parcel.id, await unreservedLines(parcel.id));
+  // One bounded read for every parcel's lines (never one query per parcel before the budget is asked).
+  const linesOf = await unreservedLinesOf(parcels.map((p) => p.id));
   const returnIds = Array.from(
     new Set(Array.from(linesOf.values()).flatMap((ls) => ls.map((l) => l.returnId).filter((r): r is string => !!r)))
   );

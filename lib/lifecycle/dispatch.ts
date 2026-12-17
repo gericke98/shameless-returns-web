@@ -18,6 +18,7 @@ import { sql } from "drizzle-orm";
 import { FatalError } from "workflow";
 import { readQuery } from "@/db/drizzle";
 import type { VerifiedOrderId } from "@/lib/server/identity";
+import type { Budget } from "@/lib/budget";
 import {
   applyResolution,
   runEffect,
@@ -100,25 +101,49 @@ export async function dispatchEffect(job: VerifiedOrderId, input: DispatchInput)
  * that fails, or a crash before it, is recovery's (the unplanned phase, past
  * its 2-minute grace). `mint` is the caller's credential for each order: the
  * route's (F1 boundary), never minted here.
+ *
+ * R1-A10: held to the caller's ONE budget. Once it is spent no further start
+ * is made, and a start still pending when it ends is not awaited: each such
+ * effect is `deferred` — already durable, so recovery starts it (a start that
+ * completed after all is harmless: the engine's claim runs an effect once).
  */
 export async function startParcelEffects(
   mint: (orderId: string) => VerifiedOrderId,
-  inserted: ReadonlyArray<{ orderId: string; effects: readonly string[] }>
-): Promise<{ started: number; failed: number }> {
+  inserted: ReadonlyArray<{ orderId: string; effects: readonly string[] }>,
+  budget: Budget
+): Promise<{ started: number; failed: number; deferred: number }> {
   let started = 0;
   let failed = 0;
+  let deferred = 0;
   for (const { orderId, effects } of inserted) {
     for (const effectId of effects) {
+      if (budget.exhausted()) {
+        deferred += 1;
+        continue;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const start = startEffectDispatch(mint(orderId), effectId);
+      start.catch(() => undefined); // a start cut by the deadline may still settle later
       try {
-        await startEffectDispatch(mint(orderId), effectId);
-        started += 1;
+        const cut = new Promise<"cut">((resolve) => {
+          timer = setTimeout(() => resolve("cut"), budget.remaining());
+        });
+        if ((await Promise.race([start.then(() => "started" as const), cut])) === "cut") {
+          deferred += 1;
+          console.error(`[dispatch] parcel effect ${effectId} (order ${orderId}): its start outlived the budget; recovery will`);
+        } else {
+          started += 1;
+        }
       } catch (error) {
         failed += 1;
         console.error(`[dispatch] could not start parcel effect ${effectId} (order ${orderId}); recovery will:`, error);
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     }
   }
-  return { started, failed };
+  if (deferred > 0) console.error(`[dispatch] ${deferred} parcel effect start(s) left to recovery: the budget ended`);
+  return { started, failed, deferred };
 }
 
 /**

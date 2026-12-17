@@ -75,25 +75,33 @@ export async function GET(req: Request) {
   const seen = new Set<string>();
   const outcomes: RefreshOutcome[] = [];
   let unattempted: string[] = [];
+  // R1-A10: the refresh pages have their own share, so the effect starts and
+  // the evidence report below always have the rest of the one budget.
+  const refreshBudget = shareOf(budget, "cron/amphora-sync", "refresh");
+  // A listing or a page that throws ends the paging, never the run: what was
+  // committed before it is still started, reported and alerted (the evidence
+  // contract holds on every controlled exit), and the route then answers 500.
+  let pagingFailed: string | null = null;
   try {
-    while (!budget.exhausted()) {
+    while (!refreshBudget.exhausted()) {
       const page = (await registrationsToRefresh(seen.size + PAGE)).filter((id) => !seen.has(id)).slice(0, PAGE);
       if (page.length === 0) break;
       for (const id of page) seen.add(id);
-      outcomes.push(...(await refreshRegistrations(job, page, budget)));
+      outcomes.push(...(await refreshRegistrations(job, page, refreshBudget)));
     }
     // D8-A: what the budget did not reach (the next page), reported apart from what it could not read.
-    if (budget.exhausted()) unattempted = (await registrationsToRefresh(seen.size + PAGE)).filter((id) => !seen.has(id));
+    if (refreshBudget.exhausted()) unattempted = (await registrationsToRefresh(seen.size + PAGE)).filter((id) => !seen.has(id));
   } catch (error) {
-    console.error("[amphora-sync] could not list registrations:", describeError(error));
-    return NextResponse.json({ error: "registrations unreadable" }, { status: 500 });
+    pagingFailed = describeError(error);
+    console.error("[amphora-sync] registration paging failed; reporting what was committed:", pagingFailed);
   }
 
   // After every commit: the parcel emails the refreshes recorded go to the
-  // executor (a failed start is recovery's).
-  await startParcelEffects(
+  // executor, within the budget (a start it does not reach is recovery's).
+  const starts = await startParcelEffects(
     (orderId) => systemTarget(orderId, "amphora-sync"),
-    outcomes.flatMap((o) => (o.kind === "refreshed" ? [o] : []))
+    outcomes.flatMap((o) => (o.kind === "refreshed" ? [o] : [])),
+    budget
   );
 
   const count = (kind: RefreshOutcome["kind"]) => outcomes.filter((o) => o.kind === kind).length;
@@ -126,6 +134,18 @@ export async function GET(req: Request) {
   const health = registrationReadHealth(outcomes, unattempted);
   const healthAlertDue = healthAlert("amphora-sync", health, new Date());
   if (healthAlertDue) alertsToQueue.push(healthAlertDue);
+  if (pagingFailed !== null) {
+    // R1-A10: the registrations past the failure were not reached; said durably, once per UTC day.
+    alertsToQueue.push({
+      dedupeKey: `amphora-sync-paging-failed:${new Date().toISOString().slice(0, 10)}`,
+      subject: `[returns] AMPHORA SYNC STOPPED PAGING — parcels after ${seen.size} not refreshed`,
+      body: [
+        `Listing or refreshing a page of parcel registrations failed: ${pagingFailed}`,
+        `The ${outcomes.length} refresh outcome(s) before it were committed, started and reported; the rest`,
+        `of the parcels were not read this run. The next run starts again; this alert is sent once per UTC day.`,
+      ].join("\n"),
+    });
+  }
 
   // F4-2 §9 / A3: no order-level SELF sweep. A lifecycle SELF return is
   // reminded and alerted by its own run (lib/lifecycle/lanes.ts); a legacy
@@ -136,6 +156,7 @@ export async function GET(req: Request) {
   const { failed: alertsNotQueued } = await enqueueOpsAlerts(alertsToQueue);
 
   return NextResponse.json({
+    ...(pagingFailed !== null ? { error: "registration paging failed", detail: pagingFailed } : {}),
     refreshed: count("refreshed"),
     changed: changed.length,
     stale: count("stale-observation"),
@@ -149,6 +170,7 @@ export async function GET(req: Request) {
     alertsQueued: alertsToQueue.length - alertsNotQueued,
     alertsNotQueued,
     abandonedSubmissions,
-  });
+    effectStarts: starts,
+  }, { status: pagingFailed !== null ? 500 : 200 });
 }
 

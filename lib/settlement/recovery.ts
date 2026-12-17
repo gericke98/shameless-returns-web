@@ -1,3 +1,4 @@
+import { Budget } from "@/lib/budget";
 // L5 — the recovery sweep. Runs every 15 minutes from
 // /api/cron/settlement-recovery, gated by CRON_SECRET ONLY: the auto-approve
 // gate, its cap and AUTO_APPROVE_ENABLED govern admission, never the
@@ -74,7 +75,13 @@ export async function recoverSettlements(
       report.budgetExhausted = true;
       break;
     }
-    const outcome = await admit(cap, awaiting.submissionId, awaiting.lines, undefined, undefined, options.mintOrder);
+    // R1-A10: admission's reads and dispatch are held to the run's own deadline.
+    const outcome = await admit(cap, awaiting.submissionId, awaiting.lines, new Budget(options.deadline), undefined, options.mintOrder);
+    if (!outcome.ok && outcome.refusal.kind === "budget-exhausted") {
+      // Nothing written: the run's time is spent, the approval waits for the next run (not a held admission).
+      report.budgetExhausted = true;
+      break;
+    }
     report.admittedApprovals.push({
       submission: awaiting.submissionId,
       lines: awaiting.lines,

@@ -76,7 +76,8 @@ export type RecordedHold = { registrationId: string | null; kind: string; invest
 /** armed only: every write and every dispatch. */
 export type SettleCapabilities = {
   persistObservation(observation: Observation): Promise<RefreshOutcome>;
-  startParcelEffects(refreshed: ReadonlyArray<{ orderId: string; effects: readonly string[] }>): Promise<unknown>;
+  /** R1-A10: within the run's one budget (a start it does not reach is recovery's). */
+  startParcelEffects(refreshed: ReadonlyArray<{ orderId: string; effects: readonly string[] }>, budget: Budget): Promise<unknown>;
   commit(prepared: Extract<Prepared, { kind: "ready" | "short" }>, identity: CommitIdentity): Promise<Committed>;
   startReleases(committed: Extract<Committed, { kind: "admitted" }>): Promise<void>;
   execute(submissionId: string, admitted: readonly number[], budget: Budget): Promise<SettleReport>;
@@ -133,7 +134,7 @@ export function alertCapabilities(): AlertCapabilities {
 export function settleCapabilities(job: SystemTarget, mintOrder: (orderId: string) => VerifiedOrderId): SettleCapabilities {
   return {
     persistObservation: (observation) => persistObservation(job, observation),
-    startParcelEffects: (refreshed) => startParcelEffects(mintOrder, refreshed),
+    startParcelEffects: (refreshed, budget) => startParcelEffects(mintOrder, refreshed, budget),
     commit: (prepared, identity) => commitAdmission(job, prepared, identity),
     startReleases: (committed) => startReleases(mintOrder, committed),
     execute: (submissionId, admitted, budget) => executeAdmission(job, submissionId, admitted, { budget }),

@@ -22,7 +22,7 @@ vi.mock("@/lib/lifecycle/run", () => ({ startEffectDispatch: async () => ({ runI
 const stripe = vi.hoisted(() => ({
   keys: new Map<string, { params: string; session: any }>(),
   sessions: new Map<string, any>(),
-  calls: [] as Array<{ params: any; key?: string }>,
+  calls: [] as Array<{ params: any; key?: string; options?: any }>,
   /** Thrown before execution (nothing saved). */
   before: [] as Error[],
   /** Executed and saved, but the answer is lost (a connection error). */
@@ -42,7 +42,7 @@ vi.mock("@/lib/stripe", async () => {
         checkout: {
           sessions: {
             create: async (params: any, options?: { idempotencyKey?: string }) => {
-              stripe.calls.push({ params, key: options?.idempotencyKey });
+              stripe.calls.push({ params, key: options?.idempotencyKey, options });
               const during = stripe.during;
               stripe.during = null;
               if (during) await during();
@@ -79,17 +79,25 @@ vi.mock("@/lib/stripe", async () => {
 const env = settlementDatabase();
 // Q2/Q3: a process that dies right after Stripe created the session — the
 // attaching write never lands (nothing recorded, no error classified).
-const dies = vi.hoisted(() => ({ onAttach: false }));
+const dies = vi.hoisted(() => ({ onAttach: false, afterAttempt: null as null | (() => void) }));
 vi.mock("@/db/drizzle", async () =>
   (await import("./support/drizzleMock")).drizzleModule({
     get default() {
-      if (!dies.onAttach) return env.db;
+      if (!dies.onAttach && !dies.afterAttempt) return env.db;
       return new Proxy(env.db, {
         get: (db: any, key) =>
           key === "execute"
             ? async (statement: any) => {
-                if (db.dialect.sqlToQuery(statement).sql.includes("SET stripe_session_id")) throw new Error("process terminated");
-                return db.execute(statement);
+                const text = db.dialect.sqlToQuery(statement).sql;
+                if (dies.onAttach && text.includes("SET stripe_session_id")) throw new Error("process terminated");
+                const result = await db.execute(statement);
+                // R1-A10: time passes right after the creation attempt is recorded.
+                if (dies.afterAttempt && text.includes("checkout_attempt = ") && text.includes("checkout_attempted_at = clock_timestamp()")) {
+                  const hook = dies.afterAttempt;
+                  dies.afterAttempt = null;
+                  hook();
+                }
+                return result;
               }
             : Reflect.get(db, key),
       });
@@ -392,3 +400,53 @@ describe("Q3: a creation attempt is recorded BEFORE Stripe is called", () => {
 function changeableableSelfPaid() {
   return changeableSelf(q, ORDER, { paid: true });
 }
+
+describe("R1-A10: the pay link's creation is held to the caller's deadline", () => {
+  it("the reconcile's create carries what is left of its deadline as the call's timeout, with no network retries", async () => {
+    const { submissionId } = await changeableableSelfPaid();
+    await requestPayLink(submissionId, CHANGE, false);
+    const deadline = Date.now() + 10_000;
+    const { reconcilePayLinks } = await import("@/lib/methodChange/payment");
+    expect(await reconcilePayLinks(vid, { deadline })).toMatchObject({ attached: [CHANGE] });
+    expect(stripe.calls).toHaveLength(1);
+    expect(stripe.calls[0].options).toMatchObject({ maxNetworkRetries: 0, idempotencyKey: expect.any(String) });
+    expect(stripe.calls[0].options.timeout).toBeGreaterThan(0);
+    expect(stripe.calls[0].options.timeout).toBeLessThanOrEqual(10_000);
+  });
+
+  it("a deadline already spent: nothing recorded, nothing sent", async () => {
+    const { submissionId } = await changeableableSelfPaid();
+    await requestPayLink(submissionId, CHANGE, false);
+    const { attachPayLink } = await import("@/lib/methodChange/payment");
+    const { StripeBudgetExhausted } = await import("@/lib/server/checkoutSettlement");
+    await expect(attachPayLink(vid(ORDER), await change(), { deadline: Date.now() - 1 })).rejects.toBeInstanceOf(StripeBudgetExhausted);
+    expect(stripe.calls).toEqual([]);
+    expect(await change()).toMatchObject({ state: "awaiting_payment", stripe_session_id: null, checkout_attempt: null, checkout_ambiguous_at: null });
+  });
+
+  it("spent after the attempt was recorded: the attempt's outcome is not-sent (the change keeps awaiting payment, never ambiguous), nothing sent", async () => {
+    const { submissionId } = await changeableableSelfPaid();
+    await requestPayLink(submissionId, CHANGE, false);
+    const { attachPayLink } = await import("@/lib/methodChange/payment");
+    const { StripeBudgetExhausted } = await import("@/lib/server/checkoutSettlement");
+    const base = Date.now();
+    let clock: { mockRestore(): void } | null = null;
+    // Before the attempt the deadline has time left; once it is recorded, the clock is past it.
+    dies.afterAttempt = () => {
+      clock = vi.spyOn(Date, "now").mockImplementation(() => base + 60_000);
+    };
+    try {
+      await expect(attachPayLink(vid(ORDER), await change(), { deadline: base + 5_000 })).rejects.toBeInstanceOf(StripeBudgetExhausted);
+    } finally {
+      dies.afterAttempt = null;
+      (clock as { mockRestore(): void } | null)?.mockRestore();
+    }
+    expect(stripe.calls).toEqual([]);
+    const c = await change();
+    expect(c).toMatchObject({ state: "awaiting_payment", stripe_session_id: null, checkout_attempt: null, checkout_ambiguous_at: null });
+    expect(String(c.checkout_last_error)).toMatch(/^not-sent: /);
+    // The next run creates it.
+    expect(await reconcile()).toMatchObject({ attached: [CHANGE] });
+  });
+});
+

@@ -107,9 +107,16 @@ async function creationIntent(job: VerifiedOrderId, change: any): Promise<any | 
 export type PayLinkAttach = { attached: boolean; url: string | null; outcome?: StripeErrorClass["kind"] };
 
 /** Create (or find, by idempotency key) the change's session from its persisted intent, and attach it by compare-and-set. */
-export async function attachPayLink(job: VerifiedOrderId, change: any): Promise<PayLinkAttach> {
+export async function attachPayLink(
+  job: VerifiedOrderId,
+  change: any,
+  /** R1-A10: the caller's deadline (the reconcile's Stripe share); none for the customer's own request. */
+  options: { deadline?: number } = {}
+): Promise<PayLinkAttach> {
   if (!isChangeAwaitingPayment(String(change.state))) return { attached: false, url: null };
   if (change.stripe_session_id) return { attached: true, url: change.pay_url ?? null };
+  // Spent before anything is recorded: no attempt, nothing sent (the caller reports its budget).
+  withinBudget(options.deadline);
   const intent = await creationIntent(job, change);
   if (!intent) return { attached: false, url: null };
   // cm-plan Q3: the attempt is recorded BEFORE Stripe is called, in its own
@@ -135,9 +142,20 @@ export async function attachPayLink(job: VerifiedOrderId, change: any): Promise<
     await recordCreationFailure(job, change, { kind: "blocked", reason: describeError(error) }, attempt.id);
     return { attached: false, url: null, outcome: "blocked" };
   }
+  // R1-A10: the call is held to what is left of the caller's deadline. Spent
+  // since the attempt was recorded: the request is never built, so this
+  // attempt's outcome is `not-sent` (the change keeps awaiting payment).
+  let held: Stripe.RequestOptions | undefined;
+  try {
+    held = withinBudget(options.deadline);
+  } catch (error) {
+    if (!(error instanceof StripeBudgetExhausted)) throw error;
+    await recordCreationFailure(job, change, { kind: "not-sent", reason: describeError(error) }, attempt.id);
+    throw error;
+  }
   let session: Stripe.Checkout.Session;
   try {
-    session = await client.checkout.sessions.create(intent, { idempotencyKey: payLinkIdempotencyKey(String(change.id)) });
+    session = await client.checkout.sessions.create(intent, { ...held, idempotencyKey: payLinkIdempotencyKey(String(change.id)) });
   } catch (error) {
     const outcome = classifyStripeError(error);
     await recordCreationFailure(job, change, outcome, attempt.id);
@@ -526,7 +544,7 @@ export async function reconcilePayLinks(
     try {
       const job = mint(String(change.order_id));
       if (!change.stripe_session_id) {
-        if ((await attachPayLink(job, change)).attached) report.attached.push(id);
+        if ((await attachPayLink(job, change, { deadline: options.deadline })).attached) report.attached.push(id);
         continue;
       }
       const session = await stripeClient().checkout.sessions.retrieve(String(change.stripe_session_id), undefined, withinBudget(options.deadline));

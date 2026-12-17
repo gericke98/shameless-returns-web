@@ -741,6 +741,35 @@ describe("approvals are resumable (Codex #6)", () => {
     const { approvalsAwaitingAdmission } = await import("@/lib/settlement/ledger");
     expect(await approvalsAwaitingAdmission()).toHaveLength(1);
   });
+
+  it("R1-A10: the deadline passes during admission's reads: budget-exhausted, the approval still awaiting, no held-admission alert", async () => {
+    await seedRow(44);
+    shopifyClosed(44);
+    const { recordApprovedLegacySubmission } = await import("@/lib/settlement/legacy");
+    const sub = await recordApprovedLegacySubmission(sys, [approval(44, { amountCents: 2500 })]);
+    expect((sub as any).ok).toBe(true);
+    const deadline = Date.now() + 60_000;
+    const answer = answers.SettlementAdmissionReturn;
+    let clock: { mockRestore(): void } | null = null;
+    answers.SettlementAdmissionReturn = (...args: any[]) => {
+      // Shopify answers after the run's deadline: admission's next budgeted call is refused.
+      const later = deadline + 1;
+      clock = vi.spyOn(Date, "now").mockImplementation(() => later);
+      return (answer as any)(...args);
+    };
+    const { recoverSettlements } = await import("@/lib/settlement/recovery");
+    let report;
+    try {
+      report = await recoverSettlements(sys, { deadline, limit: 0, cancellation: cancelRecoveryForTests() });
+    } finally {
+      (clock as { mockRestore(): void } | null)?.mockRestore();
+    }
+    expect(report.budgetExhausted).toBe(true);
+    expect(report.admittedApprovals).toEqual([]);
+    const { approvalsAwaitingAdmission } = await import("@/lib/settlement/ledger");
+    expect(await approvalsAwaitingAdmission()).toEqual([{ submissionId: (sub as any).submissionId, lines: [44] }]);
+    expect(await q(`SELECT dedupe_key FROM ops_alerts WHERE dedupe_key LIKE 'approval-not-admitted:%'`)).toEqual([]);
+  });
 });
 
 describe("line totals round once on the approval path (Codex #7)", () => {

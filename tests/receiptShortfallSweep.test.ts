@@ -25,6 +25,15 @@ vi.mock("@/db/drizzle", async () =>
 );
 
 const DAY = 86_400_000;
+// R1-A10: which parcel effects the sweep starts (the executor itself is tests/effectDispatch.test.ts).
+const startedEffects = vi.hoisted(() => [] as string[]);
+vi.mock("@/lib/lifecycle/run", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/lifecycle/run")>()),
+  startEffectDispatch: async (_job: unknown, effectId: string) => {
+    startedEffects.push(effectId);
+    return { runId: `run-${effectId}` };
+  },
+}));
 
 const world = {
   byId: [] as any[],
@@ -104,6 +113,7 @@ beforeEach(async () => {
   world.onAmphora = null;
   world.amphoraFailsOn = null;
   sent.length = 0;
+  startedEffects.length = 0;
 });
 
 describe("receipt sweep — one parcel, read by its own id", () => {
@@ -480,5 +490,46 @@ describe("R2-8: registration-read failures, total and partial", () => {
     expect((await healthAlerts()).map((a) => a.dedupe_key)).toEqual([
       expect.stringMatching(/^evidence-incomplete:receipt-shortfalls:amphora-registrations:partial:/),
     ]);
+  });
+});
+
+describe("R1-A10: the sweep's starts and line reads within its one budget", () => {
+  it("every parcel's unreserved lines in ONE read; a parcel without any maps to []", async () => {
+    const { unreservedLinesOf } = await import("@/lib/parcels/receipt");
+    const other = "00000000-0000-4000-8000-0000000000aa";
+    const lines = await unreservedLinesOf([reg, other]);
+    expect(Array.from(lines.keys()).sort()).toEqual([reg, other].sort());
+    expect(lines.get(reg)!.map((l) => l.productsorderId)).toEqual([1, 2]);
+    expect(lines.get(other)).toEqual([]);
+    expect(await unreservedLinesOf([])).toEqual(new Map());
+  });
+
+  /** A parcel the sweep observes (an open short case) whose stored status is behind Amphora's RECEIVED: its refresh records the received milestone. */
+  const behindReceived = async () => {
+    await sweep(); // opens the short case, so the parcel is observed again
+    // Its first observation may already have recorded the milestone: start from none.
+    await q(`DELETE FROM shipment_effects WHERE registration_id = $1`, [reg]);
+    await q(`UPDATE parcel_registrations SET status = 'APROVED' WHERE id = $1`, [reg]);
+    startedEffects.length = 0;
+  };
+  const milestones = () => q(`SELECT id, state, command_key FROM shipment_effects WHERE registration_id = $1 AND kind = 'notify'`, [reg]);
+
+  it("within the budget: the milestone a refresh recorded is started", async () => {
+    await behindReceived();
+    await sweep();
+    const recorded = await milestones();
+    expect(recorded.length).toBeGreaterThan(0);
+    expect(startedEffects.sort()).toEqual(recorded.map((r) => String(r.id)).sort());
+  });
+
+  it("the budget spent by the Amphora read: the milestone is recorded (durable, undispatched) and never started — recovery's", async () => {
+    await behindReceived();
+    let t = 0;
+    world.onAmphora = () => void (t = 45_000);
+    await sweep(new Date(), Budget.of(45_000, () => t));
+    const recorded = await milestones();
+    expect(recorded.length).toBeGreaterThan(0);
+    expect(recorded.every((e) => e.state === "undispatched")).toBe(true);
+    expect(startedEffects).toEqual([]);
   });
 });

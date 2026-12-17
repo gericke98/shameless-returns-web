@@ -596,22 +596,36 @@ export async function registrationsToObserve(extra: readonly string[]): Promise<
 }
 
 /** A parcel's unreserved lines with their owner and Shopify return (for the Shopify half of the sweep). */
-export async function unreservedLines(
-  registrationId: string
-): Promise<Array<{ productsorderId: number; submissionId: string | null; returnId: string | null; sku: string }>> {
-  return rowsOf(
+/**
+ * The live lines of each parcel that hold no receipt reservation, read in ONE
+ * statement (R1-A10: the sweep reads them before its per-parcel loop, so the
+ * read is bounded by one query, never one per parcel). Every requested id is
+ * a key; a parcel with no such line maps to [].
+ */
+export async function unreservedLinesOf(
+  registrationIds: readonly string[]
+): Promise<Map<string, Array<{ productsorderId: number; submissionId: string | null; returnId: string | null; sku: string }>>> {
+  const out = new Map<string, Array<{ productsorderId: number; submissionId: string | null; returnId: string | null; sku: string }>>(
+    registrationIds.map((id) => [id, []])
+  );
+  if (registrationIds.length === 0) return out;
+  for (const r of rowsOf(
     await readQuery(sql`
-      SELECT l.productsorder_id, l.submission_id, p.return_id, l.sku
+      SELECT l.registration_id, l.productsorder_id, l.submission_id, p.return_id, l.sku
         FROM parcel_lines l JOIN productsorder p ON p.id = l.productsorder_id AND p.order_id = l.order_id
-       WHERE l.registration_id = ${registrationId} AND l.registration_state = 'live'
+       WHERE l.registration_id IN (${sql.join(registrationIds.map((id) => sql`${id}::uuid`), sql`, `)})
+         AND l.registration_state = 'live'
          AND NOT EXISTS (SELECT 1 FROM receipt_reservations x WHERE x.productsorder_id = l.productsorder_id)
-       ORDER BY l.productsorder_id`)
-  ).map((r) => ({
-    productsorderId: Number(r.productsorder_id),
-    submissionId: r.submission_id ? String(r.submission_id) : null,
-    returnId: r.return_id ? String(r.return_id) : null,
-    sku: String(r.sku),
-  }));
+       ORDER BY l.registration_id, l.productsorder_id`)
+  )) {
+    out.get(String(r.registration_id))?.push({
+      productsorderId: Number(r.productsorder_id),
+      submissionId: r.submission_id ? String(r.submission_id) : null,
+      returnId: r.return_id ? String(r.return_id) : null,
+      sku: String(r.sku),
+    });
+  }
+  return out;
 }
 
 export type InvestigationRow = {

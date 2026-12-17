@@ -147,7 +147,7 @@ export async function POST(req: Request) {
   switch (outcome.kind) {
     case "refreshed":
       // After the commit: the parcel emails it recorded go to the executor.
-      await startParcelEffects(() => job, [outcome]);
+      await startParcelEffects(() => job, [outcome], budget);
       return NextResponse.json({ message: "ok" });
     case "not-refreshable":
       return NextResponse.json({ message: "ignored", why: outcome.why });

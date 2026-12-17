@@ -46,7 +46,9 @@ export const ROUTE_BUDGETS = {
     maxDurationS: 60,
     workMs: 50_000,
     // Stripe's bookkeeping may not starve the Amphora refresh: each phase's cap.
-    shares: { staleProposals: 15_000, payLinks: 5_000 },
+    // R1-A10: the refresh pages stop at 40 s, so the effect starts and the
+    // evidence report always have the rest of the 50 s.
+    shares: { staleProposals: 15_000, payLinks: 5_000, refresh: 40_000 },
   },
   "cron/receipt-shortfalls": {
     file: "app/api/cron/receipt-shortfalls/route.ts",

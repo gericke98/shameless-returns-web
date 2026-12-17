@@ -13,13 +13,17 @@ const world = vi.hoisted(() => ({
   calls: [] as string[][],
   outcome: (id: string): any => ({ kind: "refreshed", registrationId: id, orderId: "100", record: { internal_status: "APROVED" }, decision: { status: null, tracking: null, exception: undefined }, effects: [] }),
   listThrows: false,
+  /** R1-A10: refreshRegistrations throws on this call (1-based), after the earlier pages committed. */
+  refreshThrowsOnCall: null as number | null,
 }));
 // The executor is the lifecycle's (tests/effectDispatch.test.ts); here only who is started.
 const parcelEffectsStarted = vi.hoisted(() => [] as string[]);
+const startBudgets = vi.hoisted(() => [] as Array<{ remaining: number }>);
 vi.mock("@/lib/lifecycle/dispatch", () => ({
-  startParcelEffects: async (_mint: unknown, inserted: Array<{ effects: string[] }>) => {
+  startParcelEffects: async (_mint: unknown, inserted: Array<{ effects: string[] }>, budget: { remaining(): number }) => {
+    startBudgets.push({ remaining: budget.remaining() });
     for (const i of inserted) parcelEffectsStarted.push(...i.effects);
-    return { started: 0, failed: 0 };
+    return { started: 0, failed: 0, deferred: 0 };
   },
 }));
 vi.mock("@/lib/parcels/refresh", () => ({
@@ -28,6 +32,7 @@ vi.mock("@/lib/parcels/refresh", () => ({
     return world.live.slice(0, limit);
   },
   refreshRegistrations: async (_job: unknown, ids: string[]) => {
+    if (world.refreshThrowsOnCall === world.calls.length + 1) throw new Error("connection reset mid-page");
     world.calls.push([...ids]);
     return ids.map((id) => world.outcome(id));
   },
@@ -60,6 +65,9 @@ beforeEach(() => {
   world.calls.length = 0;
   world.outcome = (id: string) => ({ kind: "refreshed", registrationId: id, orderId: "100", record: { internal_status: "APROVED" }, decision: { status: null, tracking: null, exception: undefined }, effects: [] });
   world.listThrows = false;
+  world.refreshThrowsOnCall = null;
+  startBudgets.length = 0;
+  parcelEffectsStarted.length = 0;
   queued.length = 0;
   alerts.length = 0;
   abandon.fn = vi.fn(async () => emptyReport());
@@ -173,6 +181,51 @@ describe("amphora-sync — failures are not silent", () => {
     }
   });
 
+});
+
+describe("R1-A10: amphora-sync reports what it committed on every controlled exit", () => {
+  it("a page that throws after earlier pages committed: their effects are started, the run is reported and alerted, then 500", async () => {
+    world.live = ids(120);
+    world.outcome = (id: string) => ({
+      kind: "refreshed", registrationId: id, orderId: "100", record: { internal_status: "APROVED" },
+      decision: { status: "APROVED", tracking: null, exception: undefined }, effects: [`eff-${id}`],
+    });
+    world.refreshThrowsOnCall = 2;
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const res = await call();
+      expect(res.status).toBe(500);
+      const body = await res.json();
+      expect(body).toMatchObject({ error: "registration paging failed", refreshed: 50, changed: 50 });
+      expect(body.detail).toContain("connection reset mid-page");
+      // The first page's committed effects were still started.
+      expect(parcelEffectsStarted).toEqual(ids(50).map((id) => `eff-${id}`));
+      expect(queued.map((a) => a.dedupeKey)).toContainEqual(expect.stringMatching(/^amphora-sync-paging-failed:\d{4}-\d{2}-\d{2}$/));
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it("the refresh pages stop at their share (40 s): the effect starts get the rest of the one budget", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      world.live = ids(120);
+      const refresh = world.outcome;
+      world.outcome = (id: string) => {
+        // The first page spends 45 s: past the refresh share, inside the 50 s work budget.
+        if (id === "reg-049") vi.setSystemTime(Date.now() + 45_000);
+        return refresh(id);
+      };
+      const res = await call();
+      expect(res.status).toBe(200);
+      expect(world.calls.map((p) => p.length)).toEqual([50]);
+      expect(startBudgets).toHaveLength(1);
+      expect(startBudgets[0].remaining).toBeGreaterThan(0);
+      expect(startBudgets[0].remaining).toBeLessThanOrEqual(5_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("amphora-sync — stale proposals ride along", () => {

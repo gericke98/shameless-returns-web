@@ -289,7 +289,7 @@ describe("prepareAdmission — prospective legacy source", () => {
       "300"
     );
   }
-  const deps = { feeTable: async () => ({}), catalogue: async () => [] };
+  const deps = { feeTable: async () => ({}), variantFacts: async () => new Map() };
 
   it("builds the legacy terms in memory and plans from them, inserting nothing", async () => {
     await legacyRows({ credit: true });
@@ -363,7 +363,7 @@ describe("prepareAdmission — exact membership on every refusal (review F7)", (
     expect(
       await prepareAdmission({ kind: "prospective-legacy", orderId: "400", rowIds: [41, 42] }, [41, 42], {
         feeTable: async () => ({}),
-        catalogue: async () => [],
+        variantFacts: async () => new Map(),
       })
     ).toEqual({ kind: "held", reason: "reconciliation-done", submissionId: null, requested: [41], expanded: null, basket: [], gaps: [], reads: [], acceptedDemand: [], stockSimulated: false, holdId: null });
   });
@@ -534,7 +534,7 @@ describe("operationsTouchingRows — the ledger's execution eligibility, read wi
 });
 
 describe("protected submissions — read by their own ids, even when the outstanding query drops them (review F2)", () => {
-  const deps = { feeTable: async () => ({}), catalogue: async () => [] };
+  const deps = { feeTable: async () => ({}), variantFacts: async () => new Map() };
   async function settledByHand(lines = [line(1)]) {
     const s = await seeded({ lines });
     const holds = await import("@/lib/settlement/holdResolution");
@@ -601,7 +601,7 @@ describe("protected submissions — read by their own ids, even when the outstan
 });
 
 describe("Codex P0-1 — every required read's missing evidence reaches the reconciliation, which is then not COMPLETE", () => {
-  const deps = { feeTable: async () => ({}), catalogue: async () => [] };
+  const deps = { feeTable: async () => ({}), variantFacts: async () => new Map() };
   const listed = (orderId: string) => ({
     id: `RET ${orderId}1`, order_id: `SHP ${orderId}`, name: `#${orderId}`, external_id: orderId,
     internal_status: "RECEIVED",
@@ -776,7 +776,7 @@ describe("readOperatorHoldRoster — the authoritative roster, from settlement_h
 });
 
 describe("Codex P1 — a prospective exchange's stock check sees the demand the simulated run already accepted", () => {
-  const deps = { feeTable: async () => ({}), catalogue: async () => [] };
+  const deps = { feeTable: async () => ({}), variantFacts: async () => new Map() };
   /** One confirmed pre-S1 exchange row (CAMBIO for V) per order, each on its own Shopify return, no submission. */
   async function legacyExchange(orderId: string, po: number) {
     await q(`INSERT INTO orders (id, order_number, shipping_name, shipping_address1, shipping_zip, shipping_city, shipping_province,

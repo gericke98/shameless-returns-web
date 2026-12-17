@@ -27,7 +27,7 @@ describe("uncachedLegacyDeps", () => {
     const fees = { getFeeTable: vi.fn(), readFeeTable: vi.fn() };
     vi.doMock("@/db/fees", () => fees);
     vi.doMock("@/db/drizzle", () => ({ default: {}, readQuery: vi.fn(), writeDb: vi.fn() }));
-    vi.doMock("@/db/queries", () => ({ getProducts: vi.fn() }));
+    vi.doMock("@/db/queries", () => ({ readVariantFacts: vi.fn() }));
     const { uncachedLegacyDeps, appDeps } = await import("@/lib/settlement/legacy");
     expect(uncachedLegacyDeps.feeTable).toBe(fees.readFeeTable);
     expect(appDeps.feeTable).toBe(fees.getFeeTable);

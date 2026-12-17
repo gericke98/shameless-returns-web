@@ -36,9 +36,10 @@ vi.mock("@/db/queries", () => ({
     return shopify.facts;
   },
 }));
-vi.mock("@/db/fees", () => ({
-  getFeeTable: async () => ({ "*": [{ maxGrams: 2147483647, returnFeeCents: 500, exchangeFeeCents: 850 }] }),
-}));
+vi.mock("@/db/fees", () => {
+  const table = async () => ({ "*": [{ maxGrams: 2147483647, returnFeeCents: 500, exchangeFeeCents: 850 }] });
+  return { getFeeTable: table, readFeeTable: table };
+});
 vi.mock("@/lib/settlement/facts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settlement/facts")>()),
   readReturnFacts: async () => ({

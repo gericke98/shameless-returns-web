@@ -23,7 +23,7 @@ vi.mock("@/db/drizzle", async () =>
   )
 );
 vi.mock("@/db/queries", () => ({ readVariantFacts: async () => new Map() }));
-vi.mock("@/db/fees", () => ({ getFeeTable: async () => FEES }));
+vi.mock("@/db/fees", () => ({ getFeeTable: async () => FEES, readFeeTable: async () => FEES }));
 
 const R = (n: number) => `gid://shopify/Return/${n}`;
 const RL = (n: number) => `gid://shopify/ReturnLineItem/${n}`;

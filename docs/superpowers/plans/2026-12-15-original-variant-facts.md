@@ -502,3 +502,220 @@ Codex: the D4 refusal is FOUNDATION and buildable alone; no second automatic leg
 - **Named, not built (W3):** a later exchange of a replacement carries a discount computed from its funded value,
   which includes shipping paid (`db/replacementLines.ts:157-176`). The discount basis and the refundable value need
   to be separate facts. Pre-existing since PR #43; a follow-up.
+
+## Rev 4.2 — Santi's answers to Q1 and Q2 (15 Dec 2026), written for build
+
+Where rev 4.2 and the sections above differ, rev 4.2 wins. Written from the code at `967e12b` and from origin/main
+`0e671df` (the Amphora P0, PR #62, merged and deployed 16 Dec; this branch rebases onto it before the build:
+main's `legacyBasketFor` and this branch's `admissionBasketOf` are the same function and become ONE, named
+`admissionBasketOf`; main's `uncachedLegacyDeps` is what every script below passes).
+
+Rules 1, 2 and 4 (foundations.md) apply to every mechanism below; each is marked FOUNDATION with its reason.
+
+### Q1 = A: the discount is measured against TODAY's full price
+
+Santi, 15 Dec: depth is measured against today's full price of the original. No capture at purchase.
+
+Source (Shopify, read-only, 15 Dec, #313055): `LineItem.originalUnitPriceSet` is the SELLING price at the sale
+(Garnet €28 in Black Friday), never the full price then; `ProductVariant.price` and `compareAtPrice` are today's only;
+the `events` log has no price-change event (product events are publish/status only, variant events `create` only).
+Shameless sets compareAt = price outside sales (Garnet 55/55, hoodie 72/72). So no stored fact can say what the full
+price was at purchase; today's full price is the explicit business rule, not a fallback. FOUNDATION: it is a stated
+policy on a fact we do read (today's variant), not a guess standing in for a missing one.
+
+Exact rule (different product only; a same-product swap stays "exactly the returned line total"; a refund reads no
+price at all). All values are integers in cents except the paid unit, which is an exact rational:
+- `list(v) = max(priceCents(v), compareAtCents(v))` when compare-at is `cents`; `= priceCents(v)` when it is `none`;
+  a compare-at ≤ price is the same as none (max). `unreadable` compare-at on either variant → `compare-at-unreadable`
+  (role original or replacement), a new `UnpriceableReason`.
+- `P / Pd` = the paid unit in cents as an exact fraction, parsed from `productsorder.price`'s decimal string
+  (`"26.6"` → 2660/1; `"10.005"` → 10005/1000 → cents 1000.5 = 2001/2). Not a finite non-negative decimal →
+  `invalid-input`. Parsed once, in a new pure `paidUnitFraction(price)` in `lib/basket.ts`; `paidUnitOf` and
+  `lineTotalCents` stay as they are for the returned value.
+- `L = list(original)`, `R = list(replacement)`, `S = priceCents(replacement)`.
+- Refusals in this order: `replacement-no-price` (S null or S = 0), `original-no-price` (price null),
+  `no-depth` (L = 0 or P = 0).
+- `P ≥ L·Pd` (depth ≥ 1) → `unit = S`.
+- Otherwise `unit = min(S, roundHalfUp(R·P / (L·Pd)))`, with
+  `roundHalfUp(n/d) = floor((2n + d) / (2d))`, computed in `BigInt`. No float, no epsilon, no `round2`.
+- `cents = unit × quantity`. `round2` is deleted from `replacementPricing.ts` (no consumer left).
+- Worked: #313055 Garnet L = max(5500, 5500) = 5500, P = 2660, Orange R = S = 5500 → unit = min(5500,
+  round(5500·2660/5500)) = 2660 → **€26.60**. €2.01 at depth ½ → round(201·1/2) = round(100.5) = **101**.
+- Named consequence, not built: if the original's full price changes after purchase, the carried discount follows
+  today's full price (Case 3 above). Santi accepted this with Q1 = A.
+
+Tests added to W2's matrix: the `"10.005"` paid unit; 100.5 rounds up, 100.4999… (P/Pd exact) rounds down;
+`compare-at-unreadable` refuses a different-product line and NOT a refund or a same-product swap of the same
+basket line set; depth exactly 1 (P = L) gives S. Revert-to-prove: replace the BigInt half-up with
+`Math.round(x*100)/100` on floats → the `"10.005"` test fails.
+
+### W4 = Q2 A: an operator command that approves the terms of one held legacy basket
+
+After W1 nothing pays the 76 rows D4 holds (`held: legacy-unapproved`). Santi, 15 Dec: W4, an operator approval
+command, on the existing pattern (dry by default, `--write`, `--by`, `--evidence`, audited, refuses unknown ids and
+duplicates), reusing `recordApprovedLegacySubmission` and `scripts/resolve-hold.ts`'s conventions.
+
+**Why not an existing approval (`settlement_approvals`, basis `unpaid`/`swap`).** That row means "money only, for a
+line the reconciliation found already settled" and the ledger acts on it that way: `plan.ts:135-185` skips the
+replacement order and the OPEN gate and pays at once; `approvalsAwaitingAdmission` (`ledger.ts:1186-1205`) admits it
+on the next recovery run without waiting for the goods; `openDemandWhere` (`ledger.ts:510-522`) drops its exchange
+demand; `amount_cents > 0` (`drizzle/0010`) forbids an even swap. A held legacy basket is the opposite: the goods
+have mostly NOT come back (~51 of 76 never shipped), the exchange must be fulfilled, and payment must wait for the
+warehouse like any accepted submission. Reusing basis rows would need a `basis <> 'terms'` filter in five readers.
+So W4 records what admission used to record — an accepted `legacy` submission — with terms Santi stated instead of
+terms computed, and its authority in its own table. FOUNDATION: the approval of terms is its own explicit fact with
+its own invariants; no existing reader changes meaning.
+
+**Data: migration `drizzle/0017_legacy_terms_approvals.sql`** (next free number on main; additive; applied by hand
+BEFORE the deploy, idempotent):
+```sql
+CREATE TABLE IF NOT EXISTS "legacy_terms_approvals" (
+  "submission_id" uuid NOT NULL REFERENCES "return_submissions" ("id"),
+  "productsorder_id" integer NOT NULL,
+  "returned_cents" integer NOT NULL CHECK ("returned_cents" >= 0),
+  "pay_cents" integer NOT NULL CHECK ("pay_cents" >= 0 AND "pay_cents" <= "returned_cents"),
+  "stripe_funded_cents" integer NOT NULL DEFAULT 0 CHECK ("stripe_funded_cents" >= 0),
+  "stripe_sessions" text[] NOT NULL DEFAULT '{}',
+  "approved_by" text NOT NULL CHECK (length(trim("approved_by")) > 0),
+  "evidence" text NOT NULL CHECK (length(trim("evidence")) > 0),
+  "approved_at" timestamp with time zone NOT NULL DEFAULT now(),
+  PRIMARY KEY ("submission_id", "productsorder_id")
+);
+CREATE INDEX IF NOT EXISTS "legacy_terms_approvals_line_idx" ON "legacy_terms_approvals" ("productsorder_id");
+```
+Drizzle `legacyTermsApprovals` in `db/schema.ts`.
+
+**Command `scripts/approve-legacy-terms.ts`** (header in resolve-hold's style; capability
+`systemTarget("approve-legacy-terms")`; `--by` defaults to `userInfo().username`):
+```
+npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/approve-legacy-terms.ts \
+  --order <orders.id> --return <Shopify return id> \
+  --pay <productsorder id>=<cents> [--pay …]            (one per row of the basket, every row) \
+  [--funded <productsorder id>=<cents> … --stripe-session <cs_…> …]   (exchange rows only) \
+  --evidence "<why these terms>" [--by <name>] [--write]
+```
+- `--pay` is what the customer receives for that row, in the basket's own tender, final: no fee is deducted and no
+  ×1.15 is applied by code (as `approvedTerms`). Integer, 0 ≤ pay ≤ the row's returned cents
+  (`lineTotalCents(price, quantity)`). A refund row with pay 0 is allowed (Santi's call, e.g. goods not resaleable);
+  the goods are still processed.
+- An exchange row (`action = 'CAMBIO'`) is fulfilled by the ledger with the row's stored `new_variant_id` and
+  quantity; its `replacement_cents = returned − pay` (pay > 0 = a cheaper swap's difference). The action and the
+  variant are never changed by W4.
+- Dry run (default) prints, and writes nothing: order number, return, tender, each row (id, action, variant →
+  replacement variant with its fact `status`, quantity, returned cents, stated pay, resulting replacement cents),
+  the totals the submission would carry, the funding verdict per exchange row, and — as a REFERENCE only, never
+  used — today's `legacyValuedTerms` for the basket or the hold it gives. Exit code 0 only if `--write` would
+  succeed.
+
+**Refusals** (each prints `NOT written: <reason>`, exit 1; the whole basket or nothing):
+1. Arguments: missing `--order`/`--return`/`--evidence`, a non-integer id or cents, the same row twice in `--pay`
+   or `--funded` → `duplicate-line:<id>`, `--funded` on a non-exchange row, `--stripe-session` without `--funded`.
+2. Population = exactly what D4 holds: `admissionBasketOf(order, firstPayRow)` must answer `ok` (its holds verbatim:
+   `no-such-line`, `not-confirmed`, `already-refunded`, `reconciliation-*`, `not-in-basket`, `no-order`), the basket's
+   `return_id` must equal `--return`, and the set of `--pay` ids must EQUAL the basket's ids (`basket-mismatch:
+   missing <ids> extra <ids>`). An id of another order is `no-such-line`.
+3. Structure: `legacyEligibility(basket)` (one return, complete lines, one tender, the return is the order's, every
+   return line present) — its holds verbatim. Nothing is valued.
+4. Amounts: `invalid-input:<id>` (price or quantity unparseable), `pay-exceeds-returned:<id>`.
+5. Exchange replacement: `readVariantFacts([new_variant_id…])` must give `found` for each
+   (`replacement-absent:<id>`, `invalid-input:<id>`, unreadable → `shopify-unreadable:variant-facts`). Status is
+   printed, not required: Santi approves explicitly and the stock gate still applies at admission.
+6. Funding per exchange row, reusing `legacyFundingOf` (`lib/settlement/legacyFunding.ts`) over a complete Stripe
+   checkout-session listing (the `reconcile-legacy.ts:386-401` reader, extracted to `lib/settlement/
+   stripeSessions.ts` and shared by both scripts) and `effectDecisions()`:
+   - `ok` (no paid legacy session for the order) → `stripe_funded_cents = 0`; `--funded` for that row is refused
+     (`funding-not-paid:<id>`).
+   - refused because paid sessions for THIS order exist (`forOrder` non-empty, no unattributed) → every exchange row
+     needs `--funded`, and `--stripe-session` must name exactly that set of sessions (`funding-sessions-mismatch`);
+     Σ funded ≤ Σ those sessions' `amount_total` (`funding-exceeds-paid`). The sessions are stored on each row.
+     `legacyFundingOf` gains a typed result for this (`{ ok: false, kind: "paid-for-order", sessions: string[] }`,
+     with `amount_total` read in the same listing) instead of only a reason string.
+   - any other refusal (listing unreadable, unattributed paid sessions) → `funding-unresolved: <reason>`; resolved
+     first with `scripts/decide-effect.ts`, as today.
+7. Already approved: if `legacy_terms_approvals` rows exist for any of these ids under a STANDING submission
+   (accepted), the identical approval (same pay, funded, sessions, by) resumes and prints that submission
+   (`resumeApproval`'s rule); anything else → `approval-differs:<id>` / `already-in-submission:<id>`.
+
+**Write** (`--write`), in `lib/settlement/legacy.ts`:
+- `recordApprovedLegacySubmission`'s writer is split into one shared core, used by both:
+  `recordLegacyAcceptance(cap, order, ids, terms: ApprovedLegacyTerms, guard, auditCte)` = `SELECT … FOR UPDATE` on
+  the rows, then ONE statement: `legacySubmissionCtes(order, terms, "accepted", guard, submissionId)` + the caller's
+  audit CTE + `SELECT count(ins), count(audit)`; then `submissionOfRow(ids[0]) === submissionId` or
+  `legacy-not-recorded`. `recordApprovedLegacySubmission` keeps its preconditions and its `settlement_approvals`
+  CTE unchanged; it only calls the core.
+- New `recordApprovedLegacyTerms(cap, input)`: preconditions 2–7 above, then terms from a new
+  `statedTerms(basket, pay, funded)` in `legacyTerms.ts` = `explicitTerms` with `valueOf = (r, returned) =>
+  ({ replacement: returned − pay, pay })` and per-row `stripe_funded_cents` from funding (explicitTerms gains the
+  funded value in `valueOf`'s result; `approvedTerms` and `recordedTerms` return 0 as today). Agreement: fee 0,
+  `stripeChargeCents` 0 (the funding was a past charge, not this submission's), net = Σ pay, owed = net (no ×1.15),
+  residual 0. It returns `ApprovedLegacyTerms` (rev 4.1 #1's write-only type), so the type system keeps
+  `legacyValuedTerms` out of every writer.
+- Guard, re-checked under the lock: `noAcceptedSubmission(ids) AND noStandingReconciliation(ids)` AND every row still
+  equals the snapshot the command valued — `confirmed`, `refunded IS NOT TRUE`, `return_id`, `return_line_item_id`,
+  `action`, `new_variant_id`, `quantity`, `price`, `credit` — compared column by column against a `jsonb` of the
+  snapshot (`rowsUnchanged(snapshot)`, a new SQL helper). A change between read and write → 0 inserted →
+  `legacy-not-recorded: rows changed, re-run the dry run`.
+- Audit CTE: one `legacy_terms_approvals` row per line (returned, pay, funded, sessions, by, evidence), in the same
+  statement as the submission. No `settlement_approvals` row is written.
+- Output: the submission id, and "the ledger settles it when the warehouse receives the parcel (auto-approve), like
+  any accepted submission".
+
+**What the ledger then does — unchanged code:** `submissionForRow` finds the accepted submission
+(`submissionOfRow`), so W1's `legacy-unapproved` no longer applies; auto-approve admits it on receipt through
+`planAdmission`'s normal path (OPEN gate, goods, `process_refund` / card / one `exchange_order` with the stock gate);
+its exchange rows are open demand (`openExchangeDemand`); the customer can cancel it through the existing
+cancellation path. No reader of `settlement_approvals` changes.
+
+**Two readers learn the new table:**
+- `lib/server/confirmedAmounts.ts`: `approved` = EXISTS in `settlement_approvals` OR in `legacy_terms_approvals` for
+  that submission and line → the row shows "settled by operator", never the stated amount as a customer quote
+  (rev 3.1 #2).
+- `lib/operator/strayEligibility.ts:115` "settlement-touched" also counts `legacy_terms_approvals` rows.
+
+**The D4 alert** (rev 4.1 #2) prints the dry-run line to start from, with the order, return and row ids filled in:
+`… scripts/approve-legacy-terms.ts --order <id> --return <id> --pay <row>=<cents> … --evidence "…"`.
+
+**Tests** (DB tests on the existing test harness, the Stripe listing and Shopify reads faked):
+- Refusals 1–7, each by its typed reason, each with zero rows written (submission, lines and audit counted before
+  and after).
+- A refund basket (refund tender) and a credit basket: the submission carries exactly the stated pay per line, fee 0,
+  owed = Σ pay, residual 0; credit gets no ×1.15.
+- An exchange basket: `replacement_cents = returned − pay`, `new_variant_id` unchanged; planAdmission (after
+  receipt) plans ONE `exchange_order` with the stored variant and the line's `stripeFundedCents`, and goods with the
+  OPEN gate — not the approval branch.
+- Even swap (pay 0) is accepted; a refund with pay 0 plans goods and no money op.
+- Funding: no paid session → 0; paid sessions for the order → `--funded` required, Σ ≤ paid, sessions exact;
+  unattributed → refused.
+- Race: the row's `new_variant_id` (or `refunded`) changes between the snapshot and the write → nothing written.
+- Resume: the identical command twice → one submission, one set of audit rows; a different pay the second time →
+  `approval-differs`.
+- After `--write`: `submissionForRow` returns the submission (W1 no longer holds it); the confirmed row shows
+  "operator-settled"; `approvalsAwaitingAdmission` does NOT list it; `openExchangeDemand` DOES.
+- `recordApprovedLegacySubmission`'s existing tests stay green unchanged (the shared core is a refactor for it).
+- Revert-to-prove: write a `settlement_approvals` row instead of the audit table → the "admitted only on receipt"
+  and "open demand" tests fail; drop `rowsUnchanged` from the guard → the race test fails.
+
+### Phases and success criteria (one PR, three commits, in this order)
+
+1. **W1 (D4 = A)** as rev 4 + rev 4.1 #1–#2. Done when: all three callers return `legacy-unapproved` with zero
+   writes and zero Shopify/fee reads; approved and reconciled rows behave as before; dry and armed classify alike;
+   the forecast (main's `prepareAdmission`) reports `legacy-unapproved`; revert-to-prove passes.
+2. **W2 (P-B = A) with Q1 = A** as rev 4 + rev 4.1 #3–#6 + Q1 above. Done when: the pricing matrix and the rendered
+   parity tests pass, #313055 = 2660, both revert-to-prove checks fail as stated.
+3. **W4** as above, with migration 0017. Done when: every W4 test passes, `recordApprovedLegacySubmission`'s tests
+   are unchanged and green, both revert-to-prove checks fail as stated.
+
+For every phase: the single-fork suite (`npx vitest run --pool=forks --poolOptions.forks.singleFork=true`) green,
+`tsc --noEmit` and `next build` pass, then ONE Codex code review of the whole branch against this plan.
+
+### Rollout additions
+
+- Migration 0017 applied by hand to prod BEFORE the deploy (it is additive; the code reads the table).
+- After the deploy: the census (`scripts/compare-legacy-terms.ts`) lists the 72 held baskets with the reference
+  terms; Santi states the terms per basket; each is run dry, read, then `--write`, one basket at a time. The ledger
+  settles each on receipt. Baskets Santi does not approve stay held and alerting.
+
+### Closed by rev 4.2
+Q1 (= A, today's full price) and Q2 (= W4) are decided and specified. Nothing in W1, W2 or W4 is left to the
+implementer. Still named, not built: Case 3 (a full-price change after purchase), W3 (discount basis of a
+replacement's later return), D3 expiry at cutover, P-A, the credentialed Shopify smoke test.

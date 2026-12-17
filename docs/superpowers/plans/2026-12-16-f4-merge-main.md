@@ -125,7 +125,7 @@ FOUNDATION; keeping two paths would be the PATCH.
 - `amphoraListing` tests cover the by-id and /orders readers.
 
 **M14. `AUTO_APPROVE_MAX_PER_RUN`** counts lines on main and submissions under F4. Prod is 25 (read 16 Dec).
-- At cutover it is set to 5 for the first armed F4 runs, then raised after the first runs are checked.
+- At cutover it is set to 5 for the first armed F4 runs, then raised after the first runs are checked. *(Rev 4 R1-A11: set through the activation record, `lib/cutover/activationConfig.ts`.)*
 - Per-run "threw" alerts get deduplicated by run day (follow-up F-E, not a cutover gate).
 
 ## Order of work, and the gates
@@ -136,14 +136,14 @@ FOUNDATION; keeping two paths would be the PATCH.
 3. ONE whole-branch Codex code review against this plan, judging FOUNDATION or PATCH per mechanism.
 4. Cutover gates, carried from the F4 records:
    - the stray command from main before 0017;
-   - migrations 0017 → 0029 in the pause, before the code serves;
+   - ~~migrations 0017 → 0029 in the pause, before the code serves;~~ *superseded by Rev 4: migrations 0017 → 0037, in the runbook's order (lib/cutover/runbook.ts);*
    - drain the registration commands before 0026;
    - TRACK17_TOKEN and its quota;
    - a live check of approve-without-carrier;
    - the stock-hold backfill (dry, then `--write`);
    - a Neon-branch E2E of the `#RSV-` read-back;
    - the M4 roster check;
-   - `AUTO_APPROVE_MAX_PER_RUN=5`;
+   - ~~`AUTO_APPROVE_MAX_PER_RUN=5`;~~ *superseded by Rev 4 R1-A11: the recorded activation configuration (cap 5), checked by `scripts/f4-verify-config.ts`;*
    - arm.
 5. Santi's go for every production step.
 
@@ -174,7 +174,7 @@ The exact sequence is proven end to end on a Neon branch restored from prod (sch
 **R2-2 (P0-2, the cap).**
 - `admit` returns a typed result: `{submissionId, admittedLineIds, operationIds, disposition}`.
 - The cap counts committed admissions at commit time, before dispatch. A later rejection, hold or throw does not return capacity.
-- An uncertain commit (the connection is lost after COMMIT is sent) is read back from the ledger by `submissionId` before the next candidate.
+- ~~An uncertain commit (the connection is lost after COMMIT is sent) is read back from the ledger by `submissionId` before the next candidate.~~ *Superseded by Rev 4 R1-A2: an invisible record is `commit-unknown` and keeps its run slot (drizzle/0035); it is never classified "not committed".*
 - The cap unit is "submissions admitted". M14's temporary value of 5 stays only as an operating limit.
 
 **R2-3 (P0-3 + P1-3, the dry run sees what armed would see; S-A = A, expanded).**
@@ -289,3 +289,105 @@ The build spec is M1–M14, as amended by R2-1..R2-13, as amended by D1-A..D12-A
 **Gates:**
 - Every B step ends with tsc at 0 and its own tests green.
 - No production step without Santi's go.
+
+---
+
+## Rev 4 — R1 corrections after the whole-branch Codex code review (17 Dec)
+
+The review is saved as `2026-12-16-f4-merge-main/codex_code_review.md` (Phase A findings A1–A13, Phase B notes,
+"Required proof before B8"). Its verdict was NOT READY FOR REHEARSAL. The R1 round (`0b386ac..b1dad22`, one commit per
+finding) corrects A1–A5 and A8–A13 and the first half of A6 and A7. Every statement below was checked against the code at
+`b1dad22`.
+
+**Migrations.** Three new additive files. The runbook now applies **0017 → 0036** in file order
+(`lib/cutover/runbook.ts`, checked against `drizzle/` by `tests/cutoverRunbook.test.ts`). Rev 4's A7 decision adds
+**0037** (below), so the apply list becomes **0017 → 0037**.
+- `0034_receipt_count_authority.sql` (R1-A1): `parcel_registrations.count_state` (`counted | not_counted |
+  not_in_warehouse | unreadable_count`) records whether the latest authoritative read still carries a count. Only
+  `counted` authorizes coverage and reservations. `received_items` stays as the audit of the last real count. Runbook
+  check: every registration with a stored count is `counted` (the census in its header).
+- `0035_admission_run_slots.sql` (R1-A2): `settlement_admissions.run_slot` / `run_cap`. A capped run spends a uniquely
+  constrained slot (1..cap) per committed admission and per commit whose outcome is unknown. Runbook check: its header
+  census returns 0 first.
+- `0036_recovery_rotation.sql` (R1-A9): a durable scan position (`shipment_effects.recovery_examined_at`,
+  `amphora_stock_holds.observed_at`, `lifecycle_wakes.recovery_examined_at`). Scheduling data only.
+
+**Outcomes renamed or added.**
+- Admission: the read-back of a lost commit answer is `commit-unknown` (`lib/settlement/admission.ts`,
+  `lib/settlement/autoApprove.ts`). There is no "not committed" outcome any more. A `commit-unknown` keeps its slot.
+- Provider identity (R1-A4): receipt coverage `identity_contested` (`lib/parcels/receipt.ts`), read by the gate, the dry
+  projection, prepare and the locked admission check; it waits as `identity-contested`. Refresh returns a typed
+  `contested` for a contested parcel and writes nothing (`lib/parcels/refresh.ts`). The sweep opens no investigation for it.
+- Approval confirmation (R1-A5): one validator `approvedAsRequested` for every 2xx and for operator adoption.
+
+**Activation configuration (R1-A11, M14).** A new runbook step `activation-config`, before the pre-arm report: write
+`<activation-config.json>` with every knob set explicitly (`AUTO_APPROVE_MAX_PER_RUN` = `5`, `AUTO_APPROVE_GRACE_DAYS`),
+and set the same values in Vercel production. `lib/cutover/activationConfig.ts` refuses a record with a knob unset or a
+cap other than 5. `scripts/f4-prearm-report.ts` requires `--config` and forecasts under the record.
+`scripts/f4-verify-config.ts` (in `verify-activation`) compares the pulled production env, the record and the signed
+report, and exits 1 on any mismatch.
+
+**Activation inventory (R1-A12).** New populations, each the alert producer's own selection:
+`open-investigations`, `receipt-sweep-parcels`, `collection-chases`. `ALERT_PRODUCERS` classifies every module that
+queues an alert, and a test scans `lib/` and `app/` so a new producer cannot be missed.
+
+**Residual decisions are two commands (R1-A6a).** `lib/settlement/reconcileArgs.ts` is the one argv contract of
+`scripts/reconcile-legacy.ts`, and the runbook's own commands are tested through it. Step `residual-decisions`:
+1. `reconcile-legacy --population residual-census --out <residual.csv> --by <name> --write` records the census;
+2. a person writes `approvals.csv`;
+3. `reconcile-legacy --population residual-census --out <residual-approved.csv> --approve-file <approvals.csv> --by <name> --write`
+   turns each approved group into one accepted legacy submission and admits it;
+4. every other admitted row: `registration-ops dispose --disposition no-payment-decided`.
+
+**Census sheet decision ids (R1-A7, first half).** The sheet has a `decision_id` column. Once `decide` recorded a
+parcel, its rows carry the recorded decision's id and sheet parcel, never a positional guess. `bind` requires one
+`decision_id` per parcel and checks it against exactly what was recorded: the same order, the same sheet parcel, an equal
+payload and the same subjects. `decide`'s idempotency lookup is payload equality, not containment.
+`scripts/registration-ops.ts` exits 1 when any parcel of a sheet command is refused (`unresolvedOf`).
+
+**Budgets (R1-A10).** amphora-sync's refresh pages have their own 40 s share of the route's 50 s work budget
+(`lib/routeBudgets.ts`), so the effect starts and the evidence report always get the rest. A paging failure ends the
+paging, not the run: what committed is started, reported and alerted (`amphora-sync-paging-failed`, once per UTC day).
+
+### Santi's decisions, 17 Dec 2026
+
+**A6b = B: payment for a residual approval's new submission is bound after the approvals, through the existing
+commands.** The approval file does NOT name a payment.
+- A residual approval creates an accepted legacy submission (`lib/settlement/legacy.ts`
+  `recordApprovedLegacySubmission`) linked to its parcel through `registration_links`, with no `payment_id` and no
+  `payment_provenance`. So after the payments phase, it is a submission that no one has bound yet.
+- New runbook step `residual-payments`, right after `residual-decisions`:
+  1. `registration-ops sheet --out <sheet-residual.csv>`. The sheet lists one `submission` row per legacy submission
+     linked to a parcel, so it now includes the newly accepted ones, with their parcel's `decision_id`;
+  2. a person fills `payment` on each new submission row: the PaymentIntent it was paid with (cutover evidence), or `free`;
+  3. `registration-ops bind --file <sheet-residual.csv> --by <name> --write` (the existing binding; already-bound
+     submissions are no-ops);
+  4. `cutover-registrations --phase payments` until exit 0 (postconditions j and k).
+- The activation gate refuses while any submission in a paid state (processing, accepted, failed) has neither a payment
+  nor `free`: `lib/cutover/activation.ts` reads postcondition j itself (the one definition, `lib/parcels/cutover.ts`)
+  and `judgeActivation` fails on any row. `final-postconditions` already fails on j too.
+- Boundary: inside the pause every parcel registration is legacy-origin (0018 creates the table in the pause), so
+  every residual's parcel has its `decision_id` and the sheet lists its submission.
+
+**A7 remainder = B: an unbindable historical notification gets an audited disposition.**
+- `parcel_dispositions` gets a new kind `notification`: who decided (`decided_by`), when (`decided_at`), why and the
+  evidence (`evidence`), and a reference to the `notification_history` row by its id (`order_id`, its primary key).
+- Additive migration `0037_notification_dispositions.sql`:
+  - extends the kind CHECK with `notification`;
+  - adds the disposition value `unbindable`, allowed only for that kind;
+  - adds the nullable column `notification_order_id`, a foreign key to `notification_history`;
+  - adds a CHECK that each kind has exactly one target: a `notification` row names its history row (and
+    `subject_id` repeats that id, so the existing UNIQUE (`subject_kind`, `subject_id`) refuses a duplicate); every
+    other kind has no notification reference.
+- New postcondition **l**: mapped notification history (a key in `LEGACY_TRACKING_KEYS`) neither bound to a registration
+  nor disposed. It is in the final phase only (the kind exists from 0037), and the activation gate reads it as it reads j.
+  An unbound mapped notification counts as resolved only through such a row. (The stray gate runs before 0017, when
+  `notification_history` does not exist yet, so it cannot be that gate.)
+- New command `registration-ops dispose-notification --notification <order id> --by <name> --evidence <why>`, dry by
+  default, `--write` to record. It refuses, and exits 1: an unknown id, an unmapped or key-less row (it suppresses
+  nothing, so it is no gate item), a row already bound, and a row already disposed. The insert and `bind`'s notification
+  binding lock the history row first, so a binding and a disposition of the same row exclude each other.
+- New runbook step `notification-dispositions` after 0037: `cutover-registrations --phase final` lists l; for each row
+  that cannot be bound, `dispose-notification` dry, then `--write`.
+
+**Open after Rev 4:** none for Santi. Then: the B8 rehearsal on a Neon branch restored from prod.

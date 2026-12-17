@@ -298,16 +298,20 @@ export function amphoraApproveEffect(
     async dispatch(request): Promise<DispatchOutcome> {
       try {
         const ret = await approveAmphoraReturn(request.returnId, request.carrierData ?? undefined, { timeout: PROVIDER_TIMEOUT_MS });
-        if (request.carrierData === null) {
-          // R2-8: a collection is evidenced by Amphora's record of the frozen
-          // id, approved — the answer's own record; otherwise the engine's
-          // reconcile reads it back by id.
-          if (ret && approvedAsRequested(ret, request)) {
-            return { kind: "confirmed", externalId: request.returnId, evidence: amphoraEvidence(ret) };
-          }
-          return { kind: "ambiguous", reason: `Amphora answered the approve of ${request.returnId} without an approved record of it` };
+        // R1-A5 / R2-8: a 2xx is confirmed only by evidence of THE requested
+        // approval — Amphora's record of the frozen id, approved, pinned to
+        // our carrier number (or, for a change's collection, ranked APROVED or
+        // later): the one validator `approvedAsRequested`. An answer without
+        // it (another id, PENDING, another number, no record) decides nothing:
+        // the engine's reconcile reads the return back by id, same validator.
+        if (ret && approvedAsRequested(ret, request)) {
+          return { kind: "confirmed", externalId: request.returnId, evidence: amphoraEvidence(ret) };
         }
-        return { kind: "confirmed", externalId: request.returnId, evidence: ret ? amphoraEvidence(ret) : null };
+        return {
+          kind: "ambiguous",
+          reason: `Amphora answered the approve of ${request.returnId} without evidence of it (${ret ? `${ret.id ?? "no id"}, ${ret.internal_status ?? "no status"}, carrier_number ${ret.carrier_number ?? "none"}` : "no record"})`,
+          evidence: ret ? amphoraEvidence(ret) : null,
+        };
       } catch (error) {
         const answer = httpAnswerOf(error);
         if (answer?.status !== 422) return classifyAmphoraError(error);
@@ -328,6 +332,28 @@ export function amphoraApproveEffect(
           evidence: { status: 422, body: answer.data ?? null, held: read.ret ? amphoraEvidence(read.ret) : null },
         };
       }
+    },
+
+    /**
+     * R1-A5: an operator's `--confirmed <id>` is checked against the FROZEN
+     * request — the same return id, and Amphora's record of it approved as
+     * requested (our carrier number for this attempt; ranked APROVED or later
+     * for a change's collection) by a read, never a send. Anything else is
+     * refused (a FatalError: the effect is unknown again). A failed read
+     * throws (Workflow retries the read).
+     */
+    async adopt(returnId, request) {
+      if (returnId !== request.returnId) {
+        throw new FatalError(`the approval is of Amphora return ${request.returnId}, not ${returnId}`);
+      }
+      const ret = await readReturn(request.returnId);
+      if (!ret) throw new FatalError(`Amphora holds no return ${request.returnId}`);
+      if (!approvedAsRequested(ret, request)) {
+        throw new FatalError(
+          `Amphora's return ${request.returnId} is not approved as requested (${ret.internal_status ?? "no status"}, carrier_number ${ret.carrier_number ?? "none"}${request.carrierData ? `, requested ${request.carrierData.carrier_number}` : ""})`
+        );
+      }
+      return { externalId: request.returnId, evidence: { ...amphoraEvidence(ret), readBack: true } };
     },
 
     // B4 (D6-A): the read by the FROZEN id is typed — exactly that record

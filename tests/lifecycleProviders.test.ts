@@ -1175,6 +1175,47 @@ describe("amphora_approve", () => {
     expect(await dispatch(axiosError(null, undefined, "ETIMEDOUT"))).toMatchObject({ kind: "ambiguous" });
   });
 
+  it("R1-A5: a 2xx answer is confirmed only with evidence of THE requested approval — wrong id, PENDING or another carrier number confirm nothing", async () => {
+    const dispatch = async (answer: any) => {
+      amphora.approve.mockReset();
+      amphora.approve.mockResolvedValueOnce(answer);
+      return amphoraApproveEffect(scope, SHIP, "").dispatch(correosRequest, "e");
+    };
+    expect(await dispatch({ id: "RET 99", internal_status: "APROVED", carrier_number: "PQ1" })).toMatchObject({ kind: "ambiguous" });
+    expect(await dispatch({ id: "RET 3", internal_status: "PENDING", carrier_number: "PQ1" })).toMatchObject({ kind: "ambiguous" });
+    expect(await dispatch({ id: "RET 3", internal_status: "APROVED", carrier_number: "PQ-OTHER" })).toMatchObject({ kind: "ambiguous" });
+    expect(await dispatch(undefined)).toMatchObject({ kind: "ambiguous" });
+    expect(await dispatch({ id: "RET 3", internal_status: "APROVED", carrier_number: "PQ1" })).toMatchObject({ kind: "confirmed", externalId: "RET 3" });
+  });
+
+  it("R1-A5, end to end: a SELF approval answered PENDING is not confirmed and no 'tracking confirmed' email is planned", async () => {
+    await seed("SELF");
+    await q(`UPDATE parcel_registrations SET amphora_return_id = 'RET 4' WHERE id = (SELECT registration_id FROM return_shipments WHERE id = $1)`, [SHIP]);
+    await q(`INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state, decided_by, decided_at)
+             VALUES ($1, $2, 'NX9', 'NACEX', 'https://nacex/NX9', 'verified', 'ops', now())`, [ATTEMPT, SHIP]);
+    amphora.approve.mockReset();
+    amphora.byIds.mockReset();
+    amphora.approve.mockResolvedValueOnce({ id: "RET 4", internal_status: "PENDING", carrier_number: null });
+    amphora.byIds.mockResolvedValue([{ id: "RET 4", internal_status: "PENDING", carrier_number: null }]);
+    const out = await run("amphora_approve", ATTEMPT, amphoraApproveEffect(scope, SHIP, ATTEMPT));
+    expect(out).toMatchObject({ status: "unknown" });
+    expect(await q(`SELECT command_key FROM shipment_effects WHERE shipment_id = $1 AND kind = 'notify'`, [SHIP])).toEqual([]);
+  });
+
+  it("R1-A5: an operator's adoption is checked against the frozen request — same id, approved with our number — by a read", async () => {
+    const adopt = amphoraApproveEffect(scope, SHIP, "").adopt!;
+    await expect(adopt("RET 99", correosRequest)).rejects.toSatisfy((e: unknown) => FatalError.is(e));
+    amphora.byIds.mockReset();
+    amphora.byIds.mockResolvedValueOnce([{ id: "RET 3", internal_status: "PENDING", carrier_number: null }]);
+    await expect(adopt("RET 3", correosRequest)).rejects.toThrow(/not approved as requested/);
+    amphora.byIds.mockResolvedValueOnce([{ id: "RET 3", internal_status: "APROVED", carrier_number: "PQ-OTHER" }]);
+    await expect(adopt("RET 3", correosRequest)).rejects.toThrow(/requested PQ1/);
+    amphora.byIds.mockResolvedValueOnce([]);
+    await expect(adopt("RET 3", correosRequest)).rejects.toThrow(/holds no return RET 3/);
+    amphora.byIds.mockResolvedValueOnce([{ id: "RET 3", internal_status: "APROVED", carrier_number: "PQ1" }]);
+    expect(await adopt("RET 3", correosRequest)).toMatchObject({ externalId: "RET 3", evidence: { readBack: true } });
+  });
+
   it("reconcile: approved with our carrier number is confirmed; anything else is absent", async () => {
     const reconcile = amphoraApproveEffect(scope, SHIP, "").reconcile!;
     const row: any = { request: correosRequest };

@@ -18,7 +18,7 @@ import type { ListedReturn } from "./amphoraListing";
 import { prepareAdmission, type PreparedAdmission } from "@/lib/settlement/admission";
 import { operationsTouchingRows, type NewOperation } from "@/lib/settlement/ledger";
 import { classifyRows } from "@/lib/settlement/classify";
-import { systemTarget } from "@/lib/server/identity";
+import type { VerifiedOrderId } from "@/lib/server/identity";
 import type { EvidenceGap, EvidenceRead } from "@/lib/settlement/legacyTerms";
 import type { OpKind, Operation } from "@/lib/settlement/types";
 import type { Readiness } from "@/lib/settlement/readiness";
@@ -429,6 +429,12 @@ export async function previewAutoApprove(input: {
   now: Date;
   graceDays: number;
   cap: number;
+  /**
+   * The order capability for an order the caller selected from our own
+   * database, minted by the caller at its entry (F1 §11: a cron route or a
+   * script) — this module never mints one.
+   */
+  orderTarget: (orderId: string) => VerifiedOrderId;
 }): Promise<PreviewReport> {
   // One admission read per (source, requested set): the capped forecast reuses
   // the uncapped answer when it asks for the same lines.
@@ -491,7 +497,7 @@ export async function previewAutoApprove(input: {
         // The armed run's own classifier (lib/settlement/classify.ts, rev 4.5
         // F1), for every order before the cap: it THROWS on a row two
         // accepted submissions claim, and so does the preview (review F6).
-        const classified = await classifyRows(systemTarget(orderId, "auto-approve"), ids);
+        const classified = await classifyRows(input.orderTarget(orderId), ids);
         const submissionOf = new Map(classified.owned.map((o) => [o.id, o.submissionId] as const));
         submissionOfByOrder.set(orderId, submissionOf);
         preview.submissions = await admissionsFor(orderId, ids, submissionOf, ask, observe);

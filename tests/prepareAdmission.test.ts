@@ -631,6 +631,7 @@ describe("Codex P0-1 — every required read's missing evidence reaches the reco
   async function reconcile(orderId: string) {
     const { runReconciliation } = await import("@/lib/server/amphoraReconciliation");
     const { previewAutoApprove } = await import("@/lib/server/autoApprovePreview");
+    const { systemTarget } = await import("@/lib/server/identity");
     const { getOrdersWithUnsettledReturns } = await import("@/db/queries");
     const record = listed(orderId) as any;
     return runReconciliation(
@@ -642,7 +643,7 @@ describe("Codex P0-1 — every required read's missing evidence reaches the reco
         shopifyReturnStatuses: async (ids) => Object.fromEntries(ids.map((id) => [id, "OPEN"])),
         shortfallRows: async () => [],
         acceptedAlerts: async () => new Map(),
-        preview: (input) => previewAutoApprove({ ...input, graceDays: 0, cap: 25 }),
+        preview: (input) => previewAutoApprove({ ...input, graceDays: 0, cap: 25, orderTarget: (orderId) => systemTarget(orderId, "test") }),
         now: () => new Date("2026-12-14T12:00:00Z"),
         config: { cap: 25, graceDays: 0 },
         protectedList: [],
@@ -841,6 +842,7 @@ describe("D4 = A in the preview — rows no accepted submission owns are held be
   });
   async function preview(cap: number) {
     const { previewAutoApprove } = await import("@/lib/server/autoApprovePreview");
+    const { systemTarget } = await import("@/lib/server/identity");
     const orders = [
       { id: "300", orderNumber: "#300", products: [{ id: 31, variant_id: "v", quantity: 1, return_id: "gid://shopify/Return/300", refunded: false, confirmed: true }] },
       { id: "400", orderNumber: "#400", products: [{ id: 41, variant_id: "v", quantity: 1, return_id: "gid://shopify/Return/400", refunded: false, confirmed: true }] },
@@ -853,6 +855,7 @@ describe("D4 = A in the preview — rows no accepted submission owns are held be
       now: new Date("2026-12-14T12:00:00Z"),
       graceDays: 0,
       cap,
+      orderTarget: (orderId) => systemTarget(orderId, "test"),
     });
   }
   beforeEach(async () => {

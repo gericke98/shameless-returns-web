@@ -166,6 +166,7 @@ export async function GET(req: Request) {
       now: new Date(),
       graceDays,
       cap,
+      orderTarget: (orderId) => systemTarget(orderId, "auto-approve"),
     });
     return NextResponse.json({
       mode,

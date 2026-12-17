@@ -48,6 +48,7 @@ async function main() {
   const { autoApproveConfig } = await import("@/lib/server/autoApproveConfig");
   const { readAmphoraReturns, LISTING_BUDGET_MS } = await import("@/lib/server/amphoraListing");
   const { previewAutoApprove } = await import("@/lib/server/autoApprovePreview");
+  const { systemTarget } = await import("@/lib/server/identity");
   const { runReconciliation } = await import("@/lib/server/amphoraReconciliation");
   const { parseProtectedList } = await import("@/lib/server/protectedSubmissions");
   const { readProtectedEvidence, readOperatorHoldRoster } = await import("@/lib/server/protectedSubmissionsRead");
@@ -96,7 +97,7 @@ async function main() {
           .where(inArray(opsAlerts.dedupeKey, keys));
         return new Map(rows.filter((r) => r.at).map((r) => [r.key, r.at as Date]));
       },
-      preview: (input) => previewAutoApprove({ ...input, graceDays, cap }),
+      preview: (input) => previewAutoApprove({ ...input, graceDays, cap, orderTarget: (orderId) => systemTarget(orderId, "reconcile-amphora-listing") }),
       now: () => new Date(),
       config,
       protectedList,

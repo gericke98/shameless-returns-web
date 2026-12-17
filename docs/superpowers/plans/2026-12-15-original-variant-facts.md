@@ -1039,7 +1039,7 @@ fails when its guard is reverted:
   0016b, deploy, verify, resume. **B:** two steps — apply 0016b with the column nullable (backfilled), deploy,
   then `SET NOT NULL` + the check in a second migration once no old writer runs.
   F4 (`feat/change-method`) writers of submission_lines must also state `carried_cents` once merged.
-- **D2 who chooses a multi-session split.** **A (built):** software proposes a feasible split under the explicit
+- **D2 who chooses a multi-session split — DECIDED A (Santi, 17 Dec 2026), the built behaviour. Checked live 17 Dec: 0 of the 19 open legacy orders have more than one paid Stripe session (8 have one), so the case does not occur today.** **A (built):** software proposes a feasible split under the explicit
   bindings and budgets; Santi approves that exact split through the digest. **B:** the operator states every
   (line, session) amount; changes the command's interface.
 

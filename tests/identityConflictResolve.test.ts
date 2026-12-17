@@ -30,6 +30,7 @@ vi.mock("@/lib/lifecycle/run", async (importOriginal) => ({
   },
 }));
 
+import { systemTarget } from "@/lib/server/identity";
 import { holdStartStatement } from "@/lib/stockHolds/start";
 import { effectOwnerUncontested, holdUncontested, registrationUncontested } from "@/lib/server/amphoraIdentity";
 import { resolveIdentityConflict, undecidedConflicts } from "@/lib/server/identityConflicts";
@@ -75,7 +76,7 @@ describe("resolve-identity-conflict", () => {
     const hold = await holdOf(s);
     await q(`UPDATE amphora_stock_holds SET amphora_order_id = 'API-A' WHERE id = $1`, [hold.id]);
     const id = await conflict({ hold: hold.id }, "mismatch", "API-A", ["API-B"]);
-    const out = await resolveIdentityConflict(job, id, { verb: "binding-stands", ...WHO }, { write: false });
+    const out = await resolveIdentityConflict(job, id, { verb: "binding-stands", ...WHO }, { write: false, mintOrder: (o: string) => systemTarget(o, "test") });
     expect(out).toMatchObject({ ok: true, written: false });
     expect((out as any).summary).toMatch(/mismatch on stock hold [^]* bound when seen: API-A; Amphora's ids under our key: API-B/);
     expect(await decisionOf(id)).toMatchObject({ decided: false, resolution: null });
@@ -87,7 +88,7 @@ describe("resolve-identity-conflict", () => {
     const hold = await holdOf(s);
     await q(`UPDATE amphora_stock_holds SET amphora_order_id = 'API-A' WHERE id = $1`, [hold.id]);
     const id = await conflict({ hold: hold.id }, "mismatch", "API-A", ["API-B"]);
-    expect(await resolveIdentityConflict(job, id, { verb: "binding-stands", ...WHO }, { write: true })).toMatchObject({ ok: true, written: true });
+    expect(await resolveIdentityConflict(job, id, { verb: "binding-stands", ...WHO }, { write: true, mintOrder: (o: string) => systemTarget(o, "test") })).toMatchObject({ ok: true, written: true });
     expect(await decisionOf(id)).toEqual({ resolution: "binding-stands", resolution_bound_id: null, resolved_by: "santi", resolution_evidence: WHO.evidence, decided: true });
     expect(await uncontested(hold.id)).toBe(true);
     expect(await undecidedConflicts(10)).toEqual([]);
@@ -98,7 +99,7 @@ describe("resolve-identity-conflict", () => {
     const s = await accepted();
     const hold = await holdOf(s);
     const id = await conflict({ hold: hold.id }, "ambiguous", null, ["API-B", "API-C"]);
-    expect(await resolveIdentityConflict(job, id, { verb: "bind", providerId: "API-B", ...WHO }, { write: true })).toMatchObject({ ok: true, written: true });
+    expect(await resolveIdentityConflict(job, id, { verb: "bind", providerId: "API-B", ...WHO }, { write: true, mintOrder: (o: string) => systemTarget(o, "test") })).toMatchObject({ ok: true, written: true });
     expect((await q(`SELECT amphora_order_id FROM amphora_stock_holds WHERE id = $1`, [hold.id]))[0].amphora_order_id).toBe("API-B");
     expect(await decisionOf(id)).toMatchObject({ resolution: "bound", resolution_bound_id: "API-B", decided: true });
     // The follow-up tuple: the hold now bound to API-B, Amphora still showing two orders.
@@ -123,7 +124,7 @@ describe("resolve-identity-conflict", () => {
     const hold = await holdOf(s);
     const ambiguous = await conflict({ hold: hold.id }, "ambiguous", null, ["API-B", "API-C"]);
     const refuse = async (id: string, d: any) => {
-      const out = await resolveIdentityConflict(job, id, d, { write: true });
+      const out = await resolveIdentityConflict(job, id, d, { write: true, mintOrder: (o: string) => systemTarget(o, "test") });
       expect(out.ok).toBe(false);
       return (out as any).reason as string;
     };
@@ -150,7 +151,7 @@ describe("resolve-identity-conflict", () => {
     const hold = await holdOf(s);
     const id = await conflict({ hold: hold.id }, "ambiguous", null, ["API-B", "API-C"]);
     await q(`UPDATE amphora_stock_holds SET amphora_order_id = 'API-C' WHERE id = $1`, [hold.id]);
-    const out = await resolveIdentityConflict(job, id, { verb: "binding-stands", ...WHO }, { write: true });
+    const out = await resolveIdentityConflict(job, id, { verb: "binding-stands", ...WHO }, { write: true, mintOrder: (o: string) => systemTarget(o, "test") });
     expect(out).toMatchObject({ ok: false });
     expect((out as any).reason).toMatch(/binding moved since the conflict was seen \(unbound → API-C\)/);
     expect(await decisionOf(id)).toMatchObject({ decided: false });
@@ -162,7 +163,7 @@ describe("resolve-identity-conflict", () => {
     const other = await holdOf(await accepted("200"));
     await q(`UPDATE amphora_stock_holds SET amphora_order_id = 'API-B' WHERE id = $1`, [other.id]);
     const id = await conflict({ hold: hold.id }, "ambiguous", null, ["API-B", "API-C"]);
-    const out = await resolveIdentityConflict(job, id, { verb: "bind", providerId: "API-B", ...WHO }, { write: true });
+    const out = await resolveIdentityConflict(job, id, { verb: "bind", providerId: "API-B", ...WHO }, { write: true, mintOrder: (o: string) => systemTarget(o, "test") });
     expect(out).toMatchObject({ ok: false });
     expect((out as any).reason).toMatch(/nothing written: hold-not-bindable/);
     expect(await decisionOf(id)).toMatchObject({ decided: false });
@@ -176,7 +177,7 @@ describe("resolve-identity-conflict", () => {
     const contested = async () =>
       (await env.readQuery(sql`SELECT ${registrationUncontested(sql`r`)} AS ok FROM parcel_registrations r WHERE r.id = ${s.registrationId}::uuid`)).rows[0].ok;
     expect(await contested()).toBe(false);
-    expect(await resolveIdentityConflict(job, id, { verb: "binding-stands", ...WHO }, { write: true })).toMatchObject({ ok: true, written: true });
+    expect(await resolveIdentityConflict(job, id, { verb: "binding-stands", ...WHO }, { write: true, mintOrder: (o: string) => systemTarget(o, "test") })).toMatchObject({ ok: true, written: true });
     expect(await contested()).toBe(true);
   });
 
@@ -184,8 +185,8 @@ describe("resolve-identity-conflict", () => {
     const s = await accepted();
     const hold = await holdOf(s);
     const id = await conflict({ hold: hold.id }, "ambiguous", null, ["API-B", "API-C"]);
-    await resolveIdentityConflict(job, id, { verb: "binding-stands", ...WHO }, { write: true });
-    const again = await resolveIdentityConflict(job, id, { verb: "binding-stands", ...WHO }, { write: true });
+    await resolveIdentityConflict(job, id, { verb: "binding-stands", ...WHO }, { write: true, mintOrder: (o: string) => systemTarget(o, "test") });
+    const again = await resolveIdentityConflict(job, id, { verb: "binding-stands", ...WHO }, { write: true, mintOrder: (o: string) => systemTarget(o, "test") });
     expect(again).toMatchObject({ ok: false });
     expect((again as any).reason).toMatch(/already decided \(binding-stands by santi/);
     await expect(q(`UPDATE provider_identity_conflicts SET resolved_by = 'someone' WHERE id = $1`, [id])).rejects.toThrow(/is decided once/);
@@ -213,7 +214,7 @@ describe("R1-A4: what an undecided conflict blocks at the claim, and what its de
     expect(await blocked(approve)).toBe(true);
     expect(await blocked(create)).toBe(true);
     expect(await blocked(email)).toBe(false);
-    expect(await resolveIdentityConflict(job, c, { verb: "binding-stands", ...WHO }, { write: true })).toMatchObject({ ok: true, written: true });
+    expect(await resolveIdentityConflict(job, c, { verb: "binding-stands", ...WHO }, { write: true, mintOrder: (o: string) => systemTarget(o, "test") })).toMatchObject({ ok: true, written: true });
     expect(await blocked(approve)).toBe(false);
     expect(woken.sort()).toEqual([approve, create].sort());
   });
@@ -225,7 +226,7 @@ describe("R1-A4: what an undecided conflict blocks at the claim, and what its de
     const first = await conflict({ hold: hold.id }, "ambiguous", null, ["API 1", "API 2"]);
     await conflict({ hold: hold.id }, "ambiguous", null, ["API 1", "API 3"]);
     expect(await blocked(String(reserve.id))).toBe(true);
-    expect(await resolveIdentityConflict(job, first, { verb: "binding-stands", ...WHO }, { write: true })).toMatchObject({ ok: true });
+    expect(await resolveIdentityConflict(job, first, { verb: "binding-stands", ...WHO }, { write: true, mintOrder: (o: string) => systemTarget(o, "test") })).toMatchObject({ ok: true });
     expect(await blocked(String(reserve.id))).toBe(true);
     expect(woken).toEqual([]);
   });

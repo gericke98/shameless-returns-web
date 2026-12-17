@@ -43,7 +43,10 @@ async function main() {
     verbs[0] === "bind" ? { verb: "bind" as const, providerId: values.bind ?? "", by, evidence } : { verb: "binding-stands" as const, by, evidence };
   // Its write capability, minted here (F1 spec §11): the operator running it.
   const { systemTarget } = await import("@/lib/server/identity");
-  const out = await resolveIdentityConflict(systemTarget("resolve-identity-conflict"), values.conflict, decision, { write: !!values.write });
+  const out = await resolveIdentityConflict(systemTarget("resolve-identity-conflict"), values.conflict, decision, {
+    write: !!values.write,
+    mintOrder: (orderId) => systemTarget(orderId, "resolve-identity-conflict"),
+  });
   if (!out.ok) {
     console.log(`NOT written: ${out.reason}`);
     process.exitCode = 1;

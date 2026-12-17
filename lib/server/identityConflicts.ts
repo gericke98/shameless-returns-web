@@ -34,10 +34,9 @@ import "server-only";
 // NOT "use server".
 import { sql, type SQL } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
-import type { SystemTarget } from "@/lib/server/identity";
+import type { SystemTarget, VerifiedOrderId } from "@/lib/server/identity";
 import { lifecycleLockPrefix } from "@/lib/lifecycle/effects";
 import { wakeIdentityOwner } from "@/lib/lifecycle/dispatch";
-import { systemTarget } from "@/lib/server/identity";
 import { registrationLocks, registrationMembers, withFrozenMembers } from "@/lib/parcels/locks";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -140,7 +139,12 @@ export async function resolveIdentityConflict(
   job: SystemTarget,
   conflictId: string,
   d: ConflictDecision,
-  opts: { write: boolean }
+  /**
+   * `mintOrder`: the caller's credential for the owner's order (F1 / rule 4:
+   * minted at the entry point, never here) — to wake the owner's waiting
+   * effects after the decision commits (R1-A4).
+   */
+  opts: { write: boolean; mintOrder: (orderId: string) => VerifiedOrderId }
 ): Promise<ConflictResolution> {
   if (!UUID.test(conflictId)) return { ok: false, reason: `not a conflict id: ${conflictId}` };
   if (!d.by.trim()) return { ok: false, reason: "--by is required: who decided" };
@@ -213,7 +217,7 @@ export async function resolveIdentityConflict(
   if (c.orderId) {
     try {
       const ids = await wakeIdentityOwner(
-        systemTarget(c.orderId, job.job),
+        opts.mintOrder(c.orderId),
         c.stockHoldId ? { stockHoldId: c.stockHoldId } : { registrationId: c.registrationId! }
       );
       if (ids.length) woke = `\n  woke: ${ids.join(", ")}`;

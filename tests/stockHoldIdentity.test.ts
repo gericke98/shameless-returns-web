@@ -358,7 +358,7 @@ describe("R1-A4: one identity predicate — a conflict recorded after the claim 
       )[0].id
     );
   const decide = (conflictId: string) =>
-    resolveIdentityConflict(systemTarget("ops"), conflictId, { verb: "binding-stands", by: "santi", evidence: "Amphora UI: ours" }, { write: true });
+    resolveIdentityConflict(systemTarget("ops"), conflictId, { verb: "binding-stands", by: "santi", evidence: "Amphora UI: ours" }, { write: true, mintOrder: (o: string) => systemTarget(o, "test") });
 
   it("release: the cancel is outstanding when the conflict is recorded → CANCELLED on the stored id is NOT confirmed, the hold is not released; decided → confirmed", async () => {
     const s = await accepted();

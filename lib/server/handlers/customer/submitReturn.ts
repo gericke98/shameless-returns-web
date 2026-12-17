@@ -7,7 +7,7 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { getOrderById, getOrderDeliveries } from "@/db/queries";
 import { returnWindow } from "@/lib/returnWindow";
-import { resolveReturnMethod, type ReturnMethodRefusal } from "@/lib/returnMethods";
+import { defaultMethodFor, methodClaimRefusal, type ReturnMethodRefusal } from "@/lib/returnMethods";
 import { confirmSubmission, revertFinalOrder } from "@/lib/submissionConfirmation";
 import type { ProposalRefusal } from "@/lib/submissionProposal";
 import { ok, refuse, type HandlerResult } from "@/lib/actionResult";
@@ -31,7 +31,7 @@ export const submitReturnInput = z.strictObject({
   /**
    * A claim, sent only by a tab opened before the method choice was removed
    * (17 Dec 2026): the address decides the lane, and "SELF" is refused
-   * (`resolveReturnMethod`). Kept in the schema so such a tab gets that clear
+   * (`methodClaimRefusal`). Kept in the schema so such a tab gets that clear
    * refusal rather than `invalid-input`.
    */
   method: z.enum(["CORREOS", "AMPHORA", "SELF"]).optional(),
@@ -134,20 +134,13 @@ export async function submitReturnHandler(
   const id = ctx.orderId;
   const isCredit = input.payout === null ? null : input.payout === "credit";
 
-  // The lane, decided from the order's address before anything is written,
-  // booked or charged, and before the window: a SELF claim (withdrawn 17 Dec
-  // 2026) is refused here, whatever the order.
-  const order = await getOrderById(id);
-  const decided = resolveReturnMethod(
-    input.method,
-    order?.shippingCountry,
-    process.env.AMPHORA_INTL_RETURNS_ENABLED === "true"
-  );
-  if (!decided.ok) {
-    await alertSubmitRefused(id, isCredit, decided.reason);
-    return refuse(decided.reason);
+  // A SELF claim (withdrawn 17 Dec 2026) is refused first: it is a rule about
+  // the request, so nothing is read, written, booked or charged for it.
+  const claimRefusal = methodClaimRefusal(input.method);
+  if (claimRefusal) {
+    await alertSubmitRefused(id, isCredit, claimRefusal);
+    return refuse(claimRefusal);
   }
-  const method = decided.method;
 
   // The window, before anything is written, booked or charged. A failed
   // Shopify read throws: the customer is told to try again, never refused.
@@ -160,11 +153,13 @@ export async function submitReturnHandler(
   // the webhook, which reads the column from the database.
   await persistOrderLocale(id);
 
-  // Resolved and persisted before createStripeUrl for the same reason as the
-  // locale above: the webhook has no session and no client state, so the row
-  // is the only channel that survives the redirect.
-  // If the write does not land, the webhook reads a null column and books the
-  // address-derived lane, which is this same lane.
+  // The lane of a new return: its address decides (lib/returnMethods). Read
+  // after the locale write, as before: `getOrderById` is request-cached.
+  const order = await getOrderById(id);
+  const method = defaultMethodFor(order?.shippingCountry, process.env.AMPHORA_INTL_RETURNS_ENABLED === "true");
+  // The submission records the agreed lane (createStripeUrl), and the webhook
+  // books from it. This writes the order-level copy that order-scoped readers
+  // (crons, ops panels) use.
   await persistReturnMethod(id, method);
 
   // Whether the customer owes anything is decided server-side, inside
@@ -192,7 +187,7 @@ export async function submitReturnHandler(
     }
     // First update the database
     await confirmSubmission(submission);
-    // Then create the return shipment (Correos label, Amphora collection, or self-booked)
+    // Then create the return shipment (Correos label or Amphora collection)
     const statusLabel = await createReturnShipment(id, method);
     if (statusLabel !== 200) {
       // If label creation fails, undo database changes

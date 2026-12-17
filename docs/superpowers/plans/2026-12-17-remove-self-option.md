@@ -28,13 +28,16 @@ Confirm/Reject panel, nudges, receipt and settlement.
    `type NewReturnMethod = Exclude<ReturnMethod, "SELF">`. `ReturnMethod` keeps `"SELF"`: stored rows
    (`orders.return_method`, `return_submissions.return_method`) and every follow-up path still read it.
    `defaultMethodFor` returns `NewReturnMethod`. `selfBookingOffered` is deleted.
-2. **The server refuses, fail closed.** `resolveReturnMethod(claimed, country, amphoraEnabled)` returns
-   `{ ok: true, method: NewReturnMethod } | { ok: false, reason: "self-booking-withdrawn" }`. A `"SELF"` claim
-   (a stale tab, a crafted POST) is refused before anything is written, booked or charged; it is not silently
-   swapped for a Correos/Amphora booking, because a label is a real uncancellable parcel the customer did not ask
-   for. `submitReturn` returns the typed refusal, the existing `alertSubmitRefused` tells ops, and the portal
-   shows `t.action.selfBookingWithdrawn` in all six locales. `decideMethod` no longer loads the basket or fee
-   table (that was only to arbitrate SELF).
+2. **The server refuses, fail closed.** `methodClaimRefusal(claimed)` returns `"self-booking-withdrawn"` for a
+   `"SELF"` claim, else null; the lane of a new return is `defaultMethodFor` its address (any other claim is
+   ignored, as before). `submitReturn` applies the refusal FIRST, before reading the window or the order and before
+   anything is written, booked or charged (the durable ops alert is the only write). It is not silently swapped for
+   a Correos/Amphora booking, because a label is a real uncancellable parcel the customer did not ask for. The
+   existing `alertSubmitRefused` tells ops, and the portal shows `t.action.selfBookingWithdrawn` in all six
+   locales. The lane is then resolved after the locale write, as before (`getOrderById` is request-cached);
+   `decideMethod`, which loaded the basket and fee table only to arbitrate SELF, is gone. `createReturnShipment`
+   and `persistReturnMethod` take `NewReturnMethod`; the Stripe webhook books an in-flight SELF checkout from the
+   stored submission (`createSelfBookedReturn`, unchanged).
 3. **The wire contract stays compatible.** `submitReturnInput.method` becomes optional (same enum): a new portal
    sends no claim, a stale tab that sends `CORREOS`/`AMPHORA` still submits, a stale `SELF` gets the clear refusal
    above rather than a generic `invalid-input`.
@@ -68,6 +71,21 @@ Confirm/Reject panel, nudges, receipt and settlement.
 - `portalWizard.render.test.tsx`: no "Lo envío yo" option is rendered; submit sends no `method`; a
   `self-booking-withdrawn` refusal shows the message.
 - Existing SELF follow-up suites (tracking, review panel, sweep, nudges, cancel, legacy terms, webhook) pass unchanged.
+
+## Known limits (Codex review, 17 Dec)
+
+- **A tab already open on the OLD bundle** sends `method: "SELF"`, gets the refusal, but its old JavaScript does
+  not know `self-booking-withdrawn` and shows the generic `t.action.failed`. It fails closed (nothing booked or
+  charged, ops alerted); a reload loads the new bundle. JavaScript already running cannot be retrofitted. If Vercel
+  Skew Protection is on, such a tab is routed to the OLD deployment, which still accepts SELF until the skew window
+  ends: check the project setting before deploying.
+- **Pre-existing, not introduced here:** `persistReturnMethod` writes the new return's lane onto
+  `orders.return_method` before the proposal is accepted. On an order with an existing SELF return, starting a
+  second return overwrites `SELF`, and order-scoped SELF readers (nudges, ops review, Amphora reconciliation,
+  cancel, legacy terms) stop seeing it. The root fix is lane ownership on the submission (F4 on feat/change-method),
+  larger than this change.
+- The address step subtitle still says "Choose the shipping method…" in all six locales; rewording customer copy
+  waits for Santi's approval.
 
 ## Interaction with change-method (feat/change-method, unmerged, 160 commits ahead)
 

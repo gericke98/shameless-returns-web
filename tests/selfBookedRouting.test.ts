@@ -62,6 +62,18 @@ vi.mock("@/lib/server/opsAlert", () => ({
   },
 }));
 
+// The durable refusal alert (lib/server/opsAlertOutbox). `outboxFails`
+// simulates the outbox being unavailable: the refusal must stand regardless.
+const outbox: Array<{ subject: string; body: string }> = [];
+let outboxFails = false;
+vi.mock("@/lib/server/opsAlertOutbox", () => ({
+  enqueueOpsAlert: async (alert: { subject: string; body: string }) => {
+    if (outboxFails) throw new Error("outbox down");
+    outbox.push(alert);
+  },
+}));
+const reads = { deliveries: 0, order: 0 };
+
 vi.mock("@/lib/server/payments", () => ({
   createStripeUrl: async (_id: string, _c: boolean, method: string) => {
     events.push(`stripe:${method}`);
@@ -91,8 +103,8 @@ vi.mock("@/lib/server/amphoraReturn", () => ({
 }));
 
 vi.mock("@/db/queries", () => ({
-  getOrderDeliveries: async () => ({ orderedAt: new Date(Date.now() - 30 * 86_400_000), fulfillments: [{ status: "SUCCESS", deliveredAt }] }),
-  getOrderById: async () => order,
+  getOrderDeliveries: async () => (reads.deliveries++, { orderedAt: new Date(Date.now() - 30 * 86_400_000), fulfillments: [{ status: "SUCCESS", deliveredAt }] }),
+  getOrderById: async () => (reads.order++, order),
   getOrderByIdFresh: async () => order,
 }));
 
@@ -139,6 +151,10 @@ beforeEach(() => {
   calls.amphora = 0;
   written.length = 0;
   alerts.length = 0;
+  outbox.length = 0;
+  outboxFails = false;
+  reads.deliveries = 0;
+  reads.order = 0;
   events.length = 0;
   stripeUrl = null;
   stripeMethodSeen = null;
@@ -155,14 +171,24 @@ describe("SELF is no longer offered for a new return (Santi, 17 Dec 2026)", () =
   // portal can show, before anything is written, booked or charged — never
   // swapped for one of our lanes, which would book a real, uncancellable
   // parcel the customer did not ask for.
-  it("refuses a SELF claim, touching nothing", async () => {
+  it("refuses a SELF claim, reading and touching nothing, and tells ops", async () => {
     stripeUrl = "https://stripe.test/session";
 
     expect(await submit("SELF")).toEqual({ ok: false, reason: "self-booking-withdrawn" });
 
+    expect(reads).toEqual({ deliveries: 0, order: 0 });
     expect(events).toEqual([]);
     expect(written).toEqual([]);
     expect(stripeMethodSeen).toBeNull();
+    expect(calls).toEqual({ self: 0, correos: 0, amphora: 0 });
+    expect(outbox).toHaveLength(1);
+    expect(outbox[0].body).toContain("self-booking-withdrawn");
+  });
+
+  it("still refuses when the ops outbox is down", async () => {
+    outboxFails = true;
+    expect(await submit("SELF")).toEqual({ ok: false, reason: "self-booking-withdrawn" });
+    expect(written).toEqual([]);
     expect(calls).toEqual({ self: 0, correos: 0, amphora: 0 });
   });
 
@@ -179,6 +205,28 @@ describe("SELF is no longer offered for a new return (Santi, 17 Dec 2026)", () =
     // not mask it as "outside-window".
     deliveredAt = new Date(Date.now() - 20 * 86_400_000).toISOString();
     expect(await submit("SELF")).toEqual({ ok: false, reason: "self-booking-withdrawn" });
+    expect(reads.deliveries).toBe(0);
+  });
+});
+
+describe("the submit's wire schema (what customerAction validates)", () => {
+  // A tab opened before the deploy sends `method`; the current portal does
+  // not. Both must reach the handler, so the stale SELF claim gets the clear
+  // refusal rather than `invalid-input`.
+  const parse = async (input: unknown) =>
+    (await import("@/lib/server/handlers/customer/submitReturn")).submitReturnInput.safeParse(input);
+  const base = { expectedOrderId: "13221047697734", payout: "refund" };
+
+  it("accepts no method, and a stale tab's CORREOS, AMPHORA or SELF", async () => {
+    expect((await parse(base)).success).toBe(true);
+    for (const method of ["CORREOS", "AMPHORA", "SELF"]) {
+      expect((await parse({ ...base, method })).success).toBe(true);
+    }
+  });
+
+  it("rejects an unknown method or an extra field", async () => {
+    expect((await parse({ ...base, method: "FREE_PLEASE" })).success).toBe(false);
+    expect((await parse({ ...base, lane: "SELF" })).success).toBe(false);
   });
 });
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { defaultMethodFor, resolveReturnMethod } from "@/lib/returnMethods";
+import { defaultMethodFor, methodClaimRefusal } from "@/lib/returnMethods";
 
 describe("defaultMethodFor", () => {
   it("routes Spain to Correos", () => {
@@ -17,31 +17,20 @@ describe("defaultMethodFor", () => {
   });
 });
 
-describe("resolveReturnMethod", () => {
+describe("methodClaimRefusal", () => {
   // Santi, 17 Dec 2026: SELF is no longer offered for a new return. A claim
   // of it (a tab opened before the deploy, a crafted request) is refused, never
   // quietly swapped for one of our lanes: that would book a real, uncancellable
   // parcel the customer did not ask for.
-  it("refuses a SELF claim, wherever the order is", () => {
-    expect(resolveReturnMethod("SELF", "Italy", true)).toEqual({ ok: false, reason: "self-booking-withdrawn" });
-    expect(resolveReturnMethod("SELF", "Spain", true)).toEqual({ ok: false, reason: "self-booking-withdrawn" });
-    expect(resolveReturnMethod("SELF", "Italy", false)).toEqual({ ok: false, reason: "self-booking-withdrawn" });
+  it("refuses a SELF claim", () => {
+    expect(methodClaimRefusal("SELF")).toBe("self-booking-withdrawn");
   });
 
-  it("resolves no claim to the address lane", () => {
-    expect(resolveReturnMethod(undefined, "Spain", true)).toEqual({ ok: true, method: "CORREOS" });
-    expect(resolveReturnMethod(undefined, "Italy", true)).toEqual({ ok: true, method: "AMPHORA" });
-  });
-
-  it("never lets the client pick our own lanes either", () => {
-    // A Spanish order claiming AMPHORA would book a collection we do not
-    // offer domestically. The address decides.
-    expect(resolveReturnMethod("AMPHORA", "Spain", true)).toEqual({ ok: true, method: "CORREOS" });
-    expect(resolveReturnMethod("CORREOS", "Italy", true)).toEqual({ ok: true, method: "AMPHORA" });
-  });
-
-  it("ignores an unknown or non-string claim rather than trusting it", () => {
-    expect(resolveReturnMethod("FREE_PLEASE", "Spain", true)).toEqual({ ok: true, method: "CORREOS" });
-    expect(resolveReturnMethod({ method: "SELF" }, "Spain", true)).toEqual({ ok: true, method: "CORREOS" });
+  it("accepts no claim, and ignores any other claim: the address decides the lane", () => {
+    expect(methodClaimRefusal(undefined)).toBeNull();
+    expect(methodClaimRefusal("CORREOS")).toBeNull();
+    expect(methodClaimRefusal("AMPHORA")).toBeNull();
+    expect(methodClaimRefusal("FREE_PLEASE")).toBeNull();
+    expect(methodClaimRefusal({ method: "SELF" })).toBeNull();
   });
 });

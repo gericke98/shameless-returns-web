@@ -34,22 +34,19 @@ export function defaultMethodFor(
 }
 
 /**
- * The lane to book for a new return, given what the client claimed.
+ * Whether a submit's method claim must be refused. Needs no order data: it is
+ * a rule about the request, so the submit applies it before reading anything.
  *
- * No lane is the customer's to choose: a claim of "CORREOS" or "AMPHORA" is
- * either a tab from before the choice was removed or an attempt to book a lane
- * we do not run for that country, and is ignored in favour of the address.
+ * No lane is the customer's to choose: the lane of a new return is
+ * `defaultMethodFor` its address. A claim of "CORREOS" or "AMPHORA" is either a
+ * tab from before the choice was removed or an attempt to book a lane we do not
+ * run for that country, and is ignored.
  *
  * A claim of "SELF" is refused, not ignored. It comes from a tab opened before
  * SELF was withdrawn (or a crafted request), and that customer expects to ship
  * the parcel themselves: booking one of our lanes instead would create a real,
  * uncancellable parcel they did not ask for.
  */
-export function resolveReturnMethod(
-  claimed: unknown,
-  country: string | null | undefined,
-  amphoraEnabled: boolean
-): { ok: true; method: NewReturnMethod } | { ok: false; reason: ReturnMethodRefusal } {
-  if (claimed === "SELF") return { ok: false, reason: "self-booking-withdrawn" };
-  return { ok: true, method: defaultMethodFor(country, amphoraEnabled) };
+export function methodClaimRefusal(claimed: unknown): ReturnMethodRefusal | null {
+  return claimed === "SELF" ? "self-booking-withdrawn" : null;
 }

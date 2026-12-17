@@ -71,6 +71,8 @@ beforeAll(async () => {
   const s2 = readFileSync("drizzle/0007_settlement_operations.sql", "utf8");
   await pg.exec(s2);
   await pg.exec(s2);
+  // 0016b (W4, S1): every submission line states the value its replacement carries.
+  await pg.exec(readFileSync("drizzle/0016b_legacy_terms_approvals.sql", "utf8"));
 });
 
 beforeEach(async () => {

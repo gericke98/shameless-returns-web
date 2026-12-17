@@ -20,7 +20,7 @@
 //
 // NOT "use server".
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
@@ -28,7 +28,14 @@ import { readFeeTable } from "@/db/fees";
 import { readVariantFacts } from "@/db/queries";
 import { orders, productsOrder } from "@/db/schema";
 import { approvalsOf, standingReconciliations, submissionOfRow, type ApprovalBasis } from "./ledger";
-import { approvedTerms, idListOf, legacySubmissionCtes, noAcceptedSubmission, type LegacyDeps } from "./legacyTerms";
+import {
+  approvedTerms,
+  idListOf,
+  legacySubmissionCtes,
+  noAcceptedSubmission,
+  type ApprovedLegacyTerms,
+  type LegacyDeps,
+} from "./legacyTerms";
 
 export type { LegacyDeps } from "./legacyTerms";
 
@@ -195,7 +202,6 @@ export async function recordApprovedLegacySubmission(cap: WriteCapability, appro
   const built = await approvedTerms(rows, approvals);
   if (!built.ok) return built;
 
-  const submissionId = randomUUID();
   const records = approvals.map((a) => ({
     productsorder_id: a.productsorderId,
     basis: a.basis,
@@ -211,26 +217,49 @@ export async function recordApprovedLegacySubmission(cap: WriteCapability, appro
                ON a.productsorder_id = ANY (o.members)
             WHERE o.state <> 'rejected'
               AND NOT (a.basis = 'swap' AND o.state = 'done' AND o.kind = 'exchange_order'))`;
-  await writeDb(cap).transact([
-    sql`SELECT id FROM productsorder WHERE id IN ${idListOf(ids)} FOR UPDATE`,
-    sql`WITH ${legacySubmissionCtes(
-      order,
-      built.terms,
-      "accepted",
-      sql`${noAcceptedSubmission(ids)} AND ${stillHeld}`,
-      submissionId
-    )},
+  const { submissionId } = await recordLegacyAcceptance(cap, {
+    order,
+    terms: built.terms,
+    locks: [sql`SELECT id FROM productsorder WHERE id IN ${idListOf(ids)} FOR UPDATE`],
+    guard: sql`${noAcceptedSubmission(ids)} AND ${stillHeld}`,
+    audit: sql`
       approvals AS (
         INSERT INTO settlement_approvals (productsorder_id, submission_id, basis, amount_cents, cap_cents, approved_by)
         SELECT a.productsorder_id, ins.id, a.basis, a.amount_cents, a.cap_cents, a.approved_by
           FROM ins, jsonb_to_recordset(${JSON.stringify(records)}::jsonb) AS a(
             productsorder_id integer, basis text, amount_cents integer, cap_cents integer, approved_by text)
         RETURNING 1
-      )
-      SELECT (SELECT count(*) FROM ins)::int AS n, (SELECT count(*) FROM approvals)::int AS a`,
-  ]);
+      )`,
+    select: sql`SELECT (SELECT count(*) FROM ins)::int AS n, (SELECT count(*) FROM approvals)::int AS a`,
+  });
   const recorded = await submissionOfRow(ids[0]);
   return recorded === submissionId ? { ok: true, submissionId } : { ok: false, held: "legacy-not-recorded" };
+}
+
+/**
+ * The one writer of an ACCEPTED legacy submission (plan rev 4.2 W4, "one
+ * shared core"): the caller's locks, then ONE statement — the submission and
+ * its lines (`legacySubmissionCtes`, approved terms only, inserted only when
+ * `guard` holds) + the caller's audit CTE(s) + the caller's final SELECT —
+ * all in one non-interactive transaction (`writeDb(cap).transact`). Shared
+ * by Santi's money approvals (`recordApprovedLegacySubmission`,
+ * settlement_approvals) and W4's stated terms
+ * (lib/settlement/legacyTermsApproval.ts, legacy_terms_approvals). Returns
+ * the id the submission WOULD carry and the final SELECT's row: the caller
+ * proves it was written (`submissionOfRow`, or its own counts).
+ */
+export async function recordLegacyAcceptance(
+  cap: WriteCapability,
+  input: { order: Order; terms: ApprovedLegacyTerms; locks: SQL[]; guard: SQL; audit: SQL; select: SQL }
+): Promise<{ submissionId: string; result: Record<string, unknown> | null }> {
+  const submissionId = randomUUID();
+  const results = await writeDb(cap).transact([
+    ...input.locks,
+    sql`WITH ${legacySubmissionCtes(input.order, input.terms, "accepted", input.guard, submissionId)},
+      ${input.audit}
+      ${input.select}`,
+  ]);
+  return { submissionId, result: results.at(-1)?.[0] ?? null };
 }
 
 type ApprovalRow = {

@@ -115,6 +115,7 @@ function terms(ids: number[], action = "DEVOLUCIÓN") {
       replacement_cents: 0,
       pay_cents: 4500,
       stripe_funded_cents: action === "CAMBIO" ? 300 : 0,
+      carried_cents: 5000,
     })),
   };
 }
@@ -352,8 +353,8 @@ describe("standing records hold every payer (D1/D2 = A)", () => {
        stripe_charge_cents, waived_cents, owed_cents, residual_cents, provenance, accepted_at)
        VALUES ('11111111-1111-1111-1111-111111111111', '100', 'accepted', 'refund', 'CORREOS', 0, 0, 0, 5000, 0, 5000, 0, 0, 5000, 0, 'legacy', now())`);
     await q(`INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action,
-       returned_cents, replacement_cents, pay_cents, stripe_funded_cents, return_line_item_id)
-       VALUES ('11111111-1111-1111-1111-111111111111', 8, '708', 1, 'DEVOLUCIÓN', 5000, 0, 5000, 0, 'gid://shopify/ReturnLineItem/8')`);
+       returned_cents, replacement_cents, pay_cents, stripe_funded_cents, return_line_item_id, carried_cents)
+       VALUES ('11111111-1111-1111-1111-111111111111', 8, '708', 1, 'DEVOLUCIÓN', 5000, 0, 5000, 0, 'gid://shopify/ReturnLineItem/8', 5000)`);
     await write([{ id: 8, c: paid(8) }]);
     const { admit } = await import("@/lib/settlement/admission");
     expect(await admit(sys, "11111111-1111-1111-1111-111111111111", [8])).toEqual({ ok: false, held: "reconciliation-done:8" });
@@ -537,9 +538,9 @@ describe("an approved payment is the amount Santi stated (D1/D2, 30 Oct)", () =>
        stripe_charge_cents, waived_cents, owed_cents, residual_cents, provenance, accepted_at)
        VALUES ('33333333-3333-3333-3333-333333333333', '100', 'accepted', 'refund', 'CORREOS', 0, 0, 0, 5000, 0, 5000, 0, 0, 5000, 0, 'legacy', now())`);
     await q(`INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action,
-       returned_cents, replacement_cents, pay_cents, stripe_funded_cents, fulfillment_line_item_id, return_line_item_id)
+       returned_cents, replacement_cents, pay_cents, stripe_funded_cents, fulfillment_line_item_id, return_line_item_id, carried_cents)
        VALUES ('33333333-3333-3333-3333-333333333333', 24, '724', 1, 'DEVOLUCIÓN', 5000, 0, 5000, 0,
-               'gid://shopify/FulfillmentLineItem/24', 'gid://shopify/ReturnLineItem/24')`);
+               'gid://shopify/FulfillmentLineItem/24', 'gid://shopify/ReturnLineItem/24', 5000)`);
     const { admit } = await import("@/lib/settlement/admission");
     expect(await admit(sys, "33333333-3333-3333-3333-333333333333", [24])).toEqual({ ok: false, held: "return-not-open:CLOSED" });
     expect(await q(`SELECT * FROM settlement_operations`)).toEqual([]);
@@ -1050,6 +1051,53 @@ describe("an operator funds one legacy exchange line from its pre-S1 session (Sa
     expect(out).toMatchObject({ ok: false, reason: expect.stringContaining("meanwhile") });
     expect(await q(`SELECT * FROM replacement_lines`)).toEqual([]);
     expect((await q(`SELECT count(*)::int AS n FROM replacement_funding_decisions`))[0].n).toBe(1);
+  });
+
+  it("W4's approved funding shares the session's budget: read before, and re-checked in the statement (rev 4.3 #5)", async () => {
+    await unfundedExchanges();
+    const { fundReplacementLine } = await import("@/lib/settlement/replacementFunding");
+    // W4 approved 500 of cs_old for another basket's exchange line.
+    const w4 = async (cents: number, po: number) => {
+      const [{ id }] = await q(
+        `INSERT INTO return_submissions (order_id, state, provenance, tender, return_method, return_leg_cents,
+           outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
+           stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at)
+         VALUES ('100', 'accepted', 'legacy', 'refund', 'CORREOS', 0, 0, 0, 5000, 5000, 0, 0, 0, 0, 0, now()) RETURNING id`
+      );
+      await q(
+        `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action, new_variant_id,
+           returned_cents, replacement_cents, pay_cents, stripe_funded_cents, carried_cents)
+         VALUES ($1, $2, $3, 1, 'CAMBIO', '42', 5000, 5000, 0, $4, 5000)`,
+        [id, po, String(700 + po), cents]
+      );
+      await q(
+        `INSERT INTO legacy_terms_approvals (submission_id, productsorder_id, return_id, returned_cents, pay_cents,
+           stripe_funded_cents, stripe_sessions, approved_by, evidence)
+         VALUES ($1, $2, $3, 5000, 0, $4, '{cs_old}', 'santi', 'W4')`,
+        [id, po, RETURN, cents]
+      );
+      await q(
+        `INSERT INTO legacy_terms_funding (submission_id, productsorder_id, stripe_session_id, session_amount_cents,
+           funded_cents, approved_by, evidence)
+         VALUES ($1, $2, 'cs_old', 1000, $3, 'santi', 'W4')`,
+        [id, po, cents]
+      );
+    };
+    await w4(500, 60);
+    expect(await fundReplacementLine(sys, input(), session(), { write: false })).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("has left: 500 of 1000"),
+    });
+    // W4 takes 100 more after this run read its budget: the statement counts it.
+    answers.ReconcileOrderById = async (v: any) => {
+      await w4(100, 61);
+      return shopifyOrder(v.id);
+    };
+    expect(await fundReplacementLine(sys, input({ fundedCents: 500 }), session(), { write: true })).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("meanwhile"),
+    });
+    expect(await q(`SELECT * FROM replacement_lines`)).toEqual([]);
   });
 
   it("refuses an unpaid session, another order's, an S1 session, and missing or wrong input", async () => {

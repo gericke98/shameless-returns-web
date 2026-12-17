@@ -385,16 +385,8 @@ async function main() {
     let stripeRead: import("@/lib/settlement/legacyFunding").StripeSessions | null = null;
     const stripeSessions = async () => {
       if (!stripeRead) {
-        try {
-          const stripe = (await import("@/lib/stripe")).stripeClient();
-          const sessions: import("@/lib/settlement/legacyFunding").StripeSession[] = [];
-          for await (const s of stripe.checkout.sessions.list({ limit: 100 })) {
-            sessions.push({ id: s.id, payment_status: s.payment_status ?? null, metadata: (s.metadata ?? null) as any });
-          }
-          stripeRead = { ok: true, sessions };
-        } catch (e: any) {
-          stripeRead = { ok: false, error: describeError(e) };
-        }
+        const { listCheckoutSessions } = await import("@/lib/settlement/stripeSessions");
+        stripeRead = await listCheckoutSessions((await import("@/lib/stripe")).stripeClient());
       }
       return stripeRead;
     };

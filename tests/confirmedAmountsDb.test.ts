@@ -51,8 +51,8 @@ async function submission(
   );
   await q(
     `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action,
-       new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, return_line_item_id)
-     VALUES ($1, $2, $3, 1, 'CAMBIO', 'gid://shopify/ProductVariant/42', 5000, $4, $5, 0, $6)`,
+       new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, return_line_item_id, carried_cents)
+     VALUES ($1, $2, $3, 1, 'CAMBIO', 'gid://shopify/ProductVariant/42', 5000, $4, $5, 0, $6, 5000)`,
     [s.id, productsorderId, String(700 + productsorderId), replacement, net, returnLine]
   );
   return s.id as string;
@@ -105,8 +105,8 @@ describe("readConfirmedAmounts", () => {
     const id = await submission(1, RL(1), { state: "accepted", provenance: "legacy" });
     await q(
       `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action,
-         new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, return_line_item_id)
-       VALUES ($1, 2, '702', 1, 'CAMBIO', 'gid://shopify/ProductVariant/42', 5000, 4000, 500, 0, $2)`,
+         new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, return_line_item_id, carried_cents)
+       VALUES ($1, 2, '702', 1, 'CAMBIO', 'gid://shopify/ProductVariant/42', 5000, 4000, 500, 0, $2, 5000)`,
       [id, RL(2)]
     );
     await q(

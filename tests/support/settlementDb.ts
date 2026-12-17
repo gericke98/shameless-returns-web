@@ -4,7 +4,7 @@
 // `orders` and `productsorder` predate the hand-written migrations, so their
 // columns are generated from db/schema.ts (names and types only — no FKs, no
 // defaults beyond the primary key). Everything settlement owns comes from the
-// migration files themselves: 0004 (ops_alerts), 0006–0012, 0014, 0016, 0016a (0015 is
+// migration files themselves: 0004 (ops_alerts), 0006–0012, 0014, 0016, 0016a, 0016b (0015 is
 // applied only by the test that proves it).
 import { readFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
@@ -34,6 +34,7 @@ export const MIGRATIONS = [
   "drizzle/0014_settlement_holds.sql",
   "drizzle/0016_operator_hold.sql",
   "drizzle/0016a_submission_cancel_audit.sql",
+  "drizzle/0016b_legacy_terms_approvals.sql",
 ];
 
 /**
@@ -71,6 +72,7 @@ export function settlementDatabase() {
   async function reset() {
     await pg.exec(`
       DELETE FROM line_action_decisions; DELETE FROM settlement_approvals;
+      DELETE FROM legacy_terms_funding; DELETE FROM legacy_terms_approvals;
       DELETE FROM reconciliation_effect_decisions; DELETE FROM legacy_replacement_orders;
       DELETE FROM legacy_replacement_census; DELETE FROM replacement_funding_decisions; DELETE FROM reconciliation_voids;
       DELETE FROM hold_draft_releases; DELETE FROM settlement_holds; DELETE FROM replacement_lines; DELETE FROM settlement_operations;

@@ -10,6 +10,11 @@
 //     legacy submission Santi explicitly approved this line in
 //     (settlement_approvals, lib/settlement/ledger.ts `approvalsOf`), and/or a
 //     reconciliation record (state 'reconciled') names it;
+//   - "operator-approved": its one accepted owner is a legacy submission
+//     whose terms an operator APPROVED for this line (W4,
+//     legacy_terms_approvals, plan rev 4.3 #7) and the line is not settled
+//     yet: no amount is shown (the stated amount is not a customer quote);
+//     once the ledger settles the line it shows "operator-settled";
 //   - "unavailable": nothing the customer was quoted is on record — no
 //     submission names it, or only settlement's AUTOMATIC legacy calculation
 //     does (provenance 'legacy', no approval), which is an accounting
@@ -23,6 +28,7 @@
 export type ConfirmedAmount =
   | { readonly kind: "agreed"; readonly returnedCents: number; readonly replacementCents: number }
   | { readonly kind: "operator-settled" }
+  | { readonly kind: "operator-approved" }
   | { readonly kind: "unavailable" }
   | { readonly kind: "ambiguous" };
 
@@ -37,6 +43,10 @@ export type ConfirmedSubmissionRow = {
   replacementCents: number;
   /** Santi's approval (settlement_approvals) names this line in this submission. */
   approved: boolean;
+  /** An operator's approval of this line's terms (W4, legacy_terms_approvals) in this submission. */
+  termsApproved: boolean;
+  /** The submission line is settled (`settled_at`). */
+  settled: boolean;
 };
 
 /** One row's record → what it shows. */
@@ -57,6 +67,8 @@ function resolve(rows: readonly ConfirmedSubmissionRow[]): ConfirmedAmount {
       verdicts.push({ kind: "agreed", returnedCents: owner.returnedCents, replacementCents: owner.replacementCents });
     } else if (owner.approved) {
       verdicts.push({ kind: "operator-settled" });
+    } else if (owner.termsApproved) {
+      verdicts.push({ kind: owner.settled ? "operator-settled" : "operator-approved" });
     } else {
       verdicts.push({ kind: "unavailable" });
     }

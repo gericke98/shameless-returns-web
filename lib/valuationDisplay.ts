@@ -43,6 +43,8 @@ export type LineAmountProvenance =
   | "agreed"
   /** A confirmed line a person settled: no amount is shown as a quote. */
   | "operator-settled"
+  /** A confirmed line whose terms an operator approved (W4), not settled yet: no amount is shown. */
+  | "operator-approved"
   /** A confirmed line with nothing the customer was quoted on record. */
   | "unavailable"
   /** A confirmed line whose record names no single owner: no amount is chosen. */
@@ -91,7 +93,8 @@ export function lineAmountView(
     if (confirmed.kind === "operator-settled") {
       return { returnedCents: null, replacementCents: null, provenance: "operator-settled", note: t.valuation.settledByOperator };
     }
-    // Ambiguous ownership shows no amount; the customer is told none is on record.
+    // Operator-approved terms not settled yet (W4, rev 4.3 #7) and ambiguous
+    // ownership show no amount; the customer is told none is on record.
     return { returnedCents: null, replacementCents: null, provenance: confirmed.kind, note: t.valuation.amountUnavailable };
   }
   if (!valuation) {

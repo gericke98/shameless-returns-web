@@ -171,3 +171,90 @@ describe("drizzle/0016a — the shared cancel audit", () => {
     await expect(release("santi")).rejects.toMatchObject({ code: "RG001", message: "release-changed" });
   }, 60_000);
 });
+
+// drizzle/0016b (plan 2026-12-15 rev 4.3 #9, rev 4.6 S1): W4's approval and
+// funding tables and `submission_lines.carried_cents`, after 0016a and before
+// F4's 0017–0027. Applied twice; existing lines are backfilled with exactly
+// their returned value; W4's rows survive every F4 migration.
+const TERMS = "drizzle/0016b_legacy_terms_approvals.sql";
+
+describe("drizzle/0016b — W4's approved terms", () => {
+  it("main → 0016a → 0016b twice → F4 0017–0027: backfill is the value in force, approval and funding rows survive", async () => {
+    const pg = await mainDatabase();
+    await run(pg, AUDIT);
+    // A portal line written before 0016b.
+    await seedSubmission(pg, S1);
+    await pg.query(
+      `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action, new_variant_id,
+         returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
+       VALUES ($1, 1, '701', 1, 'CAMBIO', 'gid://shopify/ProductVariant/42', 2660, 2660, 0, 850)`,
+      [S1]
+    );
+    await run(pg, TERMS);
+    await run(pg, TERMS);
+    expect(await rows(pg, `SELECT carried_cents FROM submission_lines WHERE submission_id = $1`, [S1])).toEqual([{ carried_cents: 2660 }]);
+    // Every writer must state it: no default.
+    await expect(
+      pg.query(
+        `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action,
+           returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
+         VALUES ($1, 2, '702', 1, 'DEVOLUCIÓN', 100, 0, 100, 0)`,
+        [S1]
+      )
+    ).rejects.toThrow(/carried_cents/);
+    await expect(
+      pg.query(
+        `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action,
+           returned_cents, replacement_cents, pay_cents, stripe_funded_cents, carried_cents)
+         VALUES ($1, 2, '702', 1, 'DEVOLUCIÓN', 100, 0, 100, 0, 101)`,
+        [S1]
+      )
+    ).rejects.toThrow(/submission_lines_carried_check/);
+
+    // A W4 approval with its funding, before the F4 cutover.
+    await seedSubmission(pg, S2);
+    await pg.query(
+      `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action, new_variant_id,
+         returned_cents, replacement_cents, pay_cents, stripe_funded_cents, carried_cents)
+       VALUES ($1, 3, '703', 1, 'CAMBIO', '42', 5500, 4500, 1000, 300, 4500)`,
+      [S2]
+    );
+    await pg.query(
+      `INSERT INTO legacy_terms_approvals (submission_id, productsorder_id, return_id, returned_cents, pay_cents,
+         stripe_funded_cents, stripe_sessions, approved_by, evidence)
+       VALUES ($1, 3, 'gid://shopify/Return/9', 5500, 1000, 300, '{cs_a}', 'santi', 'stated')`,
+      [S2]
+    );
+    await pg.query(
+      `INSERT INTO legacy_terms_funding (submission_id, productsorder_id, stripe_session_id, session_amount_cents,
+         funded_cents, approved_by, evidence)
+       VALUES ($1, 3, 'cs_a', 300, 300, 'santi', 'stated')`,
+      [S2]
+    );
+    // Its authority needs its submission line, and its funding its approval.
+    await expect(
+      pg.query(
+        `INSERT INTO legacy_terms_approvals (submission_id, productsorder_id, return_id, returned_cents, pay_cents, approved_by, evidence)
+         VALUES ($1, 99, 'gid://shopify/Return/9', 1, 0, 'santi', 'x')`,
+        [S2]
+      )
+    ).rejects.toThrow(/legacy_terms_approvals_line_fk/);
+    await expect(
+      pg.query(`INSERT INTO legacy_terms_approvals (submission_id, productsorder_id, return_id, returned_cents, pay_cents, approved_by, evidence)
+                VALUES ($1, 1, 'gid://shopify/Return/9', 100, 101, 'santi', 'x')`, [S1])
+    ).rejects.toThrow(/check/i);
+    await run(pg, TERMS);
+
+    for (const f of readdirSync(F4_DIR).filter((f) => f.endsWith(".sql")).sort()) await run(pg, `${F4_DIR}/${f}`);
+    expect(await rows(pg, `SELECT productsorder_id, pay_cents, stripe_funded_cents, stripe_sessions FROM legacy_terms_approvals`)).toEqual([
+      { productsorder_id: 3, pay_cents: 1000, stripe_funded_cents: 300, stripe_sessions: ["cs_a"] },
+    ]);
+    expect(await rows(pg, `SELECT productsorder_id, stripe_session_id, funded_cents FROM legacy_terms_funding`)).toEqual([
+      { productsorder_id: 3, stripe_session_id: "cs_a", funded_cents: 300 },
+    ]);
+    expect(await rows(pg, `SELECT productsorder_id, carried_cents FROM submission_lines ORDER BY productsorder_id`)).toEqual([
+      { productsorder_id: 1, carried_cents: 2660 },
+      { productsorder_id: 3, carried_cents: 4500 },
+    ]);
+  }, 60_000);
+});

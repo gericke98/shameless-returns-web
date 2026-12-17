@@ -90,8 +90,8 @@ async function submission(productsorderId: number, state: "accepted" | "reconcil
   if (state === "accepted") {
     await q(
       `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action,
-         returned_cents, replacement_cents, pay_cents, stripe_funded_cents, return_line_item_id)
-       VALUES ($1, $2, $3, 1, 'DEVOLUCIÓN', 5000, 0, 5000, 0, $4)`,
+         returned_cents, replacement_cents, pay_cents, stripe_funded_cents, return_line_item_id, carried_cents)
+       VALUES ($1, $2, $3, 1, 'DEVOLUCIÓN', 5000, 0, 5000, 0, $4, 5000)`,
       [s.id, productsorderId, String(700 + productsorderId), RL(productsorderId)]
     );
   } else {

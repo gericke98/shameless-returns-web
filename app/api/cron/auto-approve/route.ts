@@ -16,6 +16,7 @@ import { decideAutoApprove, type GateLine } from "@/lib/autoApproveGate";
 import { admitUnderCap, capReached, countsAgainstCap } from "@/lib/autoApproveCap";
 import { LEGACY_UNAPPROVED } from "@/lib/settlement/legacy";
 import { classifyRows } from "@/lib/settlement/classify";
+import { approveTermsCommand } from "@/lib/settlement/approveTermsCommand";
 import { systemTarget } from "@/lib/server/identity";
 import { settleSubmission } from "@/lib/settlement/settle";
 import { alertOps } from "@/lib/server/opsAlert";
@@ -407,6 +408,9 @@ function legacyUnapprovedAlerts(
       ``,
       `These rows were confirmed before submissions existed and have no approved terms or evidence (held ${LEGACY_UNAPPROVED}, D4 = A).`,
       `Nothing was paid and nothing was written. They stay held until an operator records approved terms or reconciliation evidence for them.`,
+      ``,
+      `To approve this basket's terms, start from the dry run (W4; it writes nothing and prints the --terms digest --write needs):`,
+      `  ${approveTermsCommand(String(order.id), ret, ids)}`,
     ].join("\n"),
   }));
 }

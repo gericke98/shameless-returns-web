@@ -12,13 +12,19 @@ import { confirmedAmountsOf, type ConfirmedAmount } from "@/lib/confirmedAmounts
  * Only submissions that stand (accepted, or a reconciliation record).
  * `approved` is explicit approval membership (lib/settlement/ledger.ts
  * `approvalsOf`): the only evidence an operator settled a legacy line.
+ * `termsApproved` is W4 membership (legacy_terms_approvals, plan rev 4.3 #7):
+ * an operator approved the line's terms; `settled` says whether the ledger
+ * has settled the line since.
  */
 /** A read for display, behind the page's own access check (like getOrderById). */
 export async function readConfirmedAmounts(orderId: string): Promise<Record<number, ConfirmedAmount>> {
   const result = await readQuery(sql`
     SELECT sl.productsorder_id, s.id::text AS submission_id, s.state, s.provenance, sl.returned_cents, sl.replacement_cents,
            EXISTS (SELECT 1 FROM settlement_approvals a
-                    WHERE a.submission_id = s.id AND a.productsorder_id = sl.productsorder_id) AS approved
+                    WHERE a.submission_id = s.id AND a.productsorder_id = sl.productsorder_id) AS approved,
+           EXISTS (SELECT 1 FROM legacy_terms_approvals t
+                    WHERE t.submission_id = s.id AND t.productsorder_id = sl.productsorder_id) AS terms_approved,
+           sl.settled_at IS NOT NULL AS settled
       FROM submission_lines sl
       JOIN return_submissions s ON s.id = sl.submission_id
       JOIN productsorder p ON p.id = sl.productsorder_id
@@ -38,6 +44,8 @@ export async function readConfirmedAmounts(orderId: string): Promise<Record<numb
       returnedCents: Number(r.returned_cents),
       replacementCents: Number(r.replacement_cents),
       approved: r.approved === true || r.approved === "t",
+      termsApproved: r.terms_approved === true || r.terms_approved === "t",
+      settled: r.settled === true || r.settled === "t",
     }))
   );
 }

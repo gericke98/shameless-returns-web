@@ -1031,7 +1031,7 @@ fails when its guard is reverted:
 
 **Open — for Santi (A/B, design, not changed by the build):**
 
-- **D1 deploy sequencing of 0016b.** 0016b makes `submission_lines.carried_cents` NOT NULL with no default, and
+- **D1 deploy sequencing of 0016b — DECIDED A (Santi, 17 Dec 2026): short write pause; pause portal submission writes + crons, apply 0016b, deploy, verify, resume.** 0016b makes `submission_lines.carried_cents` NOT NULL with no default, and
   the code deployed today (portal `submissionScope.ts`) inserts without it: between applying the migration and
   the new deploy going live, every portal checkout's submission insert fails. The "apply DDL before deploy" rule
   (rollout above) does not hold for this migration as written.

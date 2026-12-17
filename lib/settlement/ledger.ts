@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
 import { admissionLocks } from "@/lib/parcels/locks";
-import { coverageSql } from "@/lib/parcels/receipt";
+import { coverageSql, factDisputeCausesSql } from "@/lib/parcels/receipt";
 import { collectionAskInFlight } from "@/lib/collection/predicates";
 import { lineHeldAtAmphora } from "@/lib/stockHolds/predicates";
 import { holdReleaseCtes } from "@/lib/stockHolds/release";
@@ -473,7 +473,7 @@ function observationStillHolds(rows: readonly number[], authority: ObservationAu
               OR r.provider_status IS NOT NULL
               OR EXISTS (SELECT 1 FROM parcel_investigations i
                           WHERE i.registration_id = r.id AND i.resolved_at IS NULL
-                            AND i.cause IN ('terminal_conflict', 'provider_status', 'status_exception'))
+                            AND i.cause = ANY (${factDisputeCausesSql()}))
               OR a."factVersion" IS DISTINCT FROM r.fact_version))`;
 }
 

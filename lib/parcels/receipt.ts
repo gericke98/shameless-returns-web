@@ -462,12 +462,20 @@ export type StoredParcelFacts = {
   createConfirmedAt: Date | null;
 };
 
-export const FACT_DISPUTE_CAUSES: readonly InvestigationCause[] = ["terminal_conflict", "provider_status"];
+/**
+ * R1-A13: THE admission dispute set — an open investigation of one of these
+ * causes says the parcel's stored facts are no basis for paying. One list,
+ * read by the gate (`storedFactsByIds`, dry and armed alike) and by the
+ * locked admission CAS (lib/settlement/ledger.ts `observationStillHolds`),
+ * so a dry forecast and an armed commit decide from the same authority.
+ */
+export const FACT_DISPUTE_CAUSES: readonly InvestigationCause[] = ["provider_status", "status_exception", "terminal_conflict"];
+export const factDisputeCausesSql = () => sql`${`{${FACT_DISPUTE_CAUSES.join(",")}}`}::text[]`;
 
 export async function storedFactsByIds(ids: readonly string[]): Promise<Map<string, StoredParcelFacts>> {
   if (ids.length === 0) return new Map();
   const list = sql`${`{${ids.join(",")}}`}::uuid[]`;
-  const causes = sql`${`{${FACT_DISPUTE_CAUSES.join(",")}}`}::text[]`;
+  const causes = factDisputeCausesSql();
   const rows = rowsOf(
     await readQuery(sql`
       WITH confirmed AS (

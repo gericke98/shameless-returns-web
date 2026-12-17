@@ -696,3 +696,35 @@ describe("R1-A4 — a parcel with an undecided identity conflict pays nothing, i
     expect((await call()).body.admitted).toBe(1);
   });
 });
+
+describe("R1-A13 — one admission dispute set: dry and armed agree on the final slot", () => {
+  it("cap 1: A has an unresolved status_exception investigation and a cleared exception; dry forecasts B, armed admits B", async () => {
+    process.env.AUTO_APPROVE_MAX_PER_RUN = "1";
+    const a = await storedReceived("100", 1);
+    const b = await storedReceived("100", 2);
+    // A's earlier incident: its investigation is still open, the stored exception already cleared.
+    await q(
+      `INSERT INTO parcel_investigations (subject_key, registration_id, order_id, cause, detail, blocked_since)
+       VALUES ('reg:' || $1, $1::uuid, '100', 'status_exception', 'EXCEPTION_DAMAGED earlier', now())`,
+      [a.registrationId]
+    );
+    await q(`UPDATE parcel_registrations SET status_exception = NULL WHERE id = $1`, [a.registrationId]);
+    // A is evaluated first (never checked; B was), ahead of B for the one slot.
+    await q(`UPDATE return_submissions SET last_settle_check_at = now() - interval '1 day' WHERE id = $1`, [b.id]);
+    world.amphora = [amphoraRecord(a.registrationId!, "SKU-1", "FINISHED"), amphoraRecord(b.registrationId!, "SKU-2", "FINISHED")];
+
+    const dry = await call(DRY);
+    const da = decisionOf(dry.body, a.id);
+    const db = decisionOf(dry.body, b.id);
+    expect(da.gate[0]).toMatchObject({ verdict: "investigate", reason: "receipt:facts-disputed:status_exception" });
+    expect(db.prepare.kind).toBe("ready");
+    expect(dry.body.decisions.map((d: any) => d.submission)).toEqual([a.id, b.id]);
+
+    const armed = await call();
+    expect(decided(decisionOf(armed.body, a.id))).toEqual(decided(da));
+    const armedB = decisionOf(armed.body, b.id);
+    expect({ ...decided(armedB), prepare: stripIds(armedB.prepare) }).toEqual({ ...decided(db), prepare: stripIds(db.prepare) });
+    expect(armed.body.admitted).toBe(1);
+    expect(await q(`SELECT submission_id FROM settlement_admissions`)).toEqual([{ submission_id: b.id }]);
+  });
+});

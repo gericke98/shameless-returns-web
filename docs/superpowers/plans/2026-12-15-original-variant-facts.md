@@ -1001,3 +1001,47 @@ revert-to-prove recorded in the report.
   `unpriceable` (the incomplete-basket refusal, alert role `basket`); an agreement overflow as `invalid-input`.
 - F3: the page reads each product once (`app/[id]/page.tsx`), so two lines of one garment share one `newp`.
 - Results: tsc 0, `next build` passes, full suite 188 files / 2345 passed / 1 skipped (single fork).
+
+## Rev 4.7 — W4 Codex code review (17 Dec 2026, `w4_codex_out.md`: NOT READY, 4 × P1, 1 × P1 test gap, 4 × P2)
+
+Codex judged the design sound (migration, S1 carried value, stated terms, digest, ledger integration, S2, S3, alert:
+FOUNDATION) and found implementation mistakes. All fixed on `fix/original-variant-facts`, each with a test that
+fails when its guard is reverted:
+
+- **P1-1 allocation.** Greedy-by-id could refuse a feasible split. `allocateFunding` now draws each row's
+  exclusive (bound) capacity first, then checks the remaining demand against the shared capacity: feasible iff it
+  fits, independent of session ids. The split it proposes is printed and digested (D2 = A below, as built).
+- **P1-2 effect decisions.** The write re-reads, inside its guarded statement, every decision on a named session
+  or binding a basket exchange row (`decisionsUnchanged`), and locks every named session. `decideEffect` takes
+  the same session lock and the line's row lock, and refuses a decision that contradicts a W4 allocation
+  (excludes an allocated session, binds it to another line, or binds a new session to an approved line).
+- **P1-3 return method.** The write locks the `orders` row FOR UPDATE and compares `return_method` in the guard.
+- **P1-4 return evidence.** `readReturnFacts` (shared with admission) answers unreadable, never zero, for a
+  missing or malformed `quantity`/`processedQuantity`, processed > quantity, a return line id answered twice, or
+  an absent exchange-line list.
+- **P1-5 races.** pg16 tests race W4 against `fundReplacementLine` with both past their budget reads and both
+  transactions held open before COMMIT; without the shared session lock both commit and overspend.
+- **P2-1 resume** compares the exact `--funded` membership the write required and checks the stored allocations
+  add up to each row's funding (`approval-inconsistent:<id>`).
+- **P2-2** the Stripe client is acquired inside `listCheckoutSessions`' failure boundary (both scripts).
+- **P2-3** the dry run prints every row's replacement and the reference per row; an action outside the
+  submission_lines domain is `unknown-action:<id>` before a dry success.
+- **P2-4** lifecycle tests through the real ledger: admit → claim/dispatch/recordDone → every line settled, the
+  funding transferred by `recordDone`, the later return priced 4800; a credit basket books one gift card of Σ pay.
+
+**Open — for Santi (A/B, design, not changed by the build):**
+
+- **D1 deploy sequencing of 0016b.** 0016b makes `submission_lines.carried_cents` NOT NULL with no default, and
+  the code deployed today (portal `submissionScope.ts`) inserts without it: between applying the migration and
+  the new deploy going live, every portal checkout's submission insert fails. The "apply DDL before deploy" rule
+  (rollout above) does not hold for this migration as written.
+  **A (recommended by Codex):** a short write pause — pause the portal's submission writes and the crons, apply
+  0016b, deploy, verify, resume. **B:** two steps — apply 0016b with the column nullable (backfilled), deploy,
+  then `SET NOT NULL` + the check in a second migration once no old writer runs.
+  F4 (`feat/change-method`) writers of submission_lines must also state `carried_cents` once merged.
+- **D2 who chooses a multi-session split.** **A (built):** software proposes a feasible split under the explicit
+  bindings and budgets; Santi approves that exact split through the digest. **B:** the operator states every
+  (line, session) amount; changes the command's interface.
+
+Not changed, named: `fundReplacementLine` (pre-existing) does not consult effect decisions for its session; it
+shares W4's budget and lock, so it cannot overspend, but it can fund from a session a decision excludes.

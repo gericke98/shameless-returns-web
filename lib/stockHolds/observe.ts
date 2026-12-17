@@ -129,8 +129,20 @@ async function liveHolds(where: SQL, extra: SQL = sql``, limit = 200): Promise<a
         JOIN productsorder p ON p.id = h.productsorder_id AND p.order_id = h.order_id
         JOIN return_shipments sh ON sh.submission_id = h.submission_id AND sh.order_id = h.order_id
        WHERE ${where}
-       ORDER BY h.created_at, h.id
+       ORDER BY h.observed_at ASC NULLS FIRST, h.created_at, h.id
        LIMIT ${limit}`)
+  );
+}
+
+/**
+ * R1-A9: the observer examined this hold now — the durable scan position
+ * (drizzle/0036). Stamped BEFORE the hold's own work can fail, so a hold that
+ * stays eligible moves behind the others and every eligible hold is examined
+ * eventually. Scheduling data only: no state or guard reads it.
+ */
+async function examined(deps: ObserverDeps, o: Pick<Owner, "holdId" | "orderId">): Promise<void> {
+  await writeDb(deps.mint(o.orderId)).execute(
+    sql`UPDATE amphora_stock_holds SET observed_at = now() WHERE id = ${o.holdId} AND order_id = ${o.orderId}`
   );
 }
 
@@ -157,6 +169,7 @@ export async function observeStockHolds(deps: ObserverDeps, options: { deadline:
     if (Date.now() >= options.deadline) return report;
     const o = ownerOf(r);
     try {
+      await examined(deps, o);
       const effects = await underLocks(deps, o, [
         holdReleaseStatement(sql`h.id = ${o.holdId} AND ${lineEnded}`, exchangeLineEndReason(sql`sl`, sql`s`, sql`p`)),
       ]);
@@ -173,6 +186,7 @@ export async function observeStockHolds(deps: ObserverDeps, options: { deadline:
     if (Date.now() >= options.deadline) return report;
     const o = ownerOf(r);
     try {
+      await examined(deps, o);
       const effects = await underLocks(deps, o, [holdReleaseStatement(sql`h.id = ${o.holdId} AND ${due}`, sql`'expired'`)]);
       report.expired.push(o.holdId);
       await enqueueOpsAlert({
@@ -218,6 +232,7 @@ export async function observeStockHolds(deps: ObserverDeps, options: { deadline:
     const batch = toRead.slice(i, i + 50);
     let orders;
     try {
+      for (const r of batch) await examined(deps, ownerOf(r));
       // The observer's own total deadline bounds the read (a failed read throws its typed failure).
       orders = await getAmphoraOrdersByNames(
         batch.map((r) => String(r.amphora_name)),
@@ -271,12 +286,16 @@ export async function observeStockHolds(deps: ObserverDeps, options: { deadline:
         JOIN return_shipments sh ON sh.id = e.shipment_id
        WHERE e.kind = 'amphora_reserve_release' AND e.stock_hold_id IS NOT NULL AND e.state = 'dispatched'
          AND e.awaiting_confirmation_at IS NOT NULL
-       ORDER BY e.dispatched_at, e.id
+       ORDER BY e.recovery_examined_at ASC NULLS FIRST, e.dispatched_at, e.id
        LIMIT ${limit}`)
   );
   for (const e of awaiting) {
     if (Date.now() >= options.deadline) return report;
     try {
+      // R1-A9: the same scan position as lifecycle recovery's (drizzle/0036).
+      await writeDb(deps.mint(String(e.order_id))).execute(
+        sql`UPDATE shipment_effects SET recovery_examined_at = now() WHERE id = ${String(e.id)}`
+      );
       const out = await deps.reenter(deps.mint(String(e.order_id)), String(e.id));
       (out.status === "confirmed" ? report.releasesConfirmed : report.releasesAwaiting).push(String(e.id));
     } catch (error) {

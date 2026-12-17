@@ -295,3 +295,32 @@ describe("configuration", () => {
     expect(providers.count("amphora")).toBe(0);
   });
 });
+
+describe("R1-A9: the observer's durable rotation", () => {
+  it("limit 2, three holds Amphora keeps NEW (each stays eligible): the third is read on the second pass", async () => {
+    const holds = [];
+    providers.behaviour.amphoraOrderStatus = "NEW";
+    for (const [k, order] of ["100", "101", "102"].entries()) {
+      const po = 10 * (k + 1) + 1;
+      const s = await seedSubmission(env.pg, { orderId: order, lines: [line(po, { action: "CAMBIO", newVariantId: V, payCents: 0 }), line(po + 1)] });
+      await env.transact([holdStartStatement(s.id, s.orderId, [{ productsorderId: po, variantId: V, sku: "SKU-REPL" }], sql`true`)]);
+      const hold = await holdOf(s.id);
+      await run(s, await effectOf(hold.id, "amphora_reserve"));
+      holds.push(hold);
+    }
+    const observedIds = async () =>
+      (await q(`SELECT id FROM amphora_stock_holds WHERE observed_at IS NOT NULL ORDER BY id`)).map((r) => String(r.id));
+    const lastRead = () => {
+      const asked = providers.sent.filter((r) => r.provider === "amphora" && r.op === "orders").at(-1);
+      return JSON.stringify(asked?.body ?? "");
+    };
+    await observeStockHolds(deps, { deadline: Date.now() + 60_000, limit: 2 });
+    expect(await observedIds()).toEqual([holds[0].id, holds[1].id].map(String).sort());
+    expect(lastRead()).not.toContain(String(holds[2].id));
+    // Before the fix every pass read the same oldest two (created_at, id).
+    await observeStockHolds(deps, { deadline: Date.now() + 60_000, limit: 2 });
+    expect(await observedIds()).toEqual(holds.map((h) => String(h.id)).sort());
+    expect(lastRead()).toContain(String(holds[2].id));
+    for (const h of holds) expect(await holdOf(String(h.submission_id))).toMatchObject({ state: "requested" });
+  });
+});

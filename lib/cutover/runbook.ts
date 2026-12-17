@@ -65,6 +65,7 @@ const M = {
   m0033: "0033_identity_conflict_resolution.sql",
   m0034: "0034_receipt_count_authority.sql",
   m0035: "0035_admission_run_slots.sql",
+  m0036: "0036_recovery_rotation.sql",
 } as const;
 
 /** Every migration from 0017 on is applied in the pause (psql --single-transaction, ON_ERROR_STOP). */
@@ -203,6 +204,7 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
   migration(M.m0033),
   migration(M.m0034, "exit 0; every registration with a stored count is `counted` (the census in its header)"),
   migration(M.m0035, "the census in its header returns 0 first"),
+  migration(M.m0036),
   {
     kind: "step",
     id: "residual-decisions",

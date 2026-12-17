@@ -218,8 +218,64 @@ describe("recovery of unplanned effects (R7)", () => {
       [approveId, JSON.stringify({ returnId: "RET 9", registrationId, carrierData: { carrier: "NACEX", carrier_number: "NX123", carrier_url: "u" } })]
     );
     expect((await unplannedEffectsToRecover(50)).map((e) => e.effectId)).toEqual([approveId]);
+    // R1-A5: the operator's adoption is checked against Amphora's read of the return.
+    amphora.byIds.mockResolvedValue([{ id: "RET 9", internal_status: "APPROVED", carrier_number: "NX123" }]);
     expect(await dispatchEffect(job(), { effectId: approveId, orderId: ORDER })).toEqual({ status: "applied" });
     expect((await unplannedEffectsToRecover(50)).map((e) => e.effectId)).toEqual([]);
     expect(amphora.approve).not.toHaveBeenCalled();
+  });
+});
+
+describe("R1-A9: recovery's durable rotation — every eligible effect is examined eventually", () => {
+  /** An approval of its own order's SELF parcel, left `dispatched` past the send fence: it stays eligible every pass (its re-entry is started, never resolved here). */
+  async function stuckApproval(orderId: string, minutesAgo: number) {
+    const { shipmentId } = await processingSubmission(q, orderId, "SELF");
+    const [a] = await q(
+      `INSERT INTO shipment_effects (shipment_id, kind, command_key, state, claim_token, request, dispatched_at, created_at)
+       VALUES ($1, 'amphora_approve', gen_random_uuid()::text, 'dispatched', gen_random_uuid(), '{}'::jsonb,
+               now() - interval '31 minutes', now() - make_interval(mins => $2)) RETURNING id`,
+      [shipmentId, minutesAgo]
+    );
+    return String(a.id);
+  }
+
+  it("limit 2, three effects that never resolve: the third is examined on the second pass, and all are examined in rotation", async () => {
+    const e1 = await stuckApproval("701", 30);
+    const e2 = await stuckApproval("702", 20);
+    const e3 = await stuckApproval("703", 10);
+    const mint = (o: string) => systemTarget(o, "test");
+    const pass = async () => {
+      started.effects.length = 0;
+      await recoverLifecycles(mint, { deadline: Date.now() + 10_000, limit: 2 });
+      return started.effects.filter((id) => [e1, e2, e3].includes(id));
+    };
+    // Before the fix every pass selected the same oldest two (created_at, id): e3 was never examined.
+    expect(await pass()).toEqual([e1, e2]);
+    expect(await pass()).toEqual([e3, e1]);
+    // Pass 3 begins with the least recently examined (e2, from pass 1); e1 and
+    // e3 were examined in the same pass, so either may follow.
+    const third = await pass();
+    expect(third[0]).toBe(e2);
+    expect([e1, e3]).toContain(third[1]);
+    // The position is durable (a column), not process memory.
+    const stamped = await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE id = ANY($1::uuid[]) AND recovery_examined_at IS NOT NULL`, [[e1, e2, e3]]);
+    expect(stamped).toEqual([{ n: 3 }]);
+  });
+
+  it("an effect waiting for configuration is examined (stamped) too, so it never holds the head of the queue", async () => {
+    const e1 = await stuckApproval("704", 30);
+    const e2 = await stuckApproval("705", 20);
+    const key = process.env.AMPHORA_API_KEY;
+    delete process.env.AMPHORA_API_KEY;
+    try {
+      const report = await recoverLifecycles((o) => systemTarget(o, "test"), { deadline: Date.now() + 10_000, limit: 1 });
+      expect(report.waitingForConfig).toEqual([expect.objectContaining({ kind: "amphora_approve" })]);
+      const report2 = await recoverLifecycles((o) => systemTarget(o, "test"), { deadline: Date.now() + 10_000, limit: 1 });
+      expect(report2.waitingForConfig).toEqual([expect.objectContaining({ kind: "amphora_approve" })]);
+    } finally {
+      process.env.AMPHORA_API_KEY = key;
+    }
+    const examined = await q(`SELECT id FROM shipment_effects WHERE id = ANY($1::uuid[]) AND recovery_examined_at IS NOT NULL ORDER BY id`, [[e1, e2]]);
+    expect(examined.map((r) => String(r.id)).sort()).toEqual([e1, e2].sort());
   });
 });

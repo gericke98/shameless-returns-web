@@ -270,6 +270,10 @@ export async function recoverLifecycles(
       break;
     }
     try {
+      // R1-A9: examined now, whatever the wake answers (the rotation's position).
+      await writeDb(mint(wake.orderId)).execute(
+        sql`UPDATE lifecycle_wakes SET recovery_examined_at = now() WHERE method_change_id = ${wake.changeId} AND delivered_at IS NULL`
+      );
       await wakeLifecycleForChange(mint(wake.orderId), wake.changeId);
       report.changeWakes.push({ submission: wake.submissionId, change: wake.changeId });
     } catch (error) {
@@ -284,6 +288,13 @@ export async function recoverLifecycles(
       break;
     }
     try {
+      // R1-A9: examined now, before anything it does can fail or hang — the
+      // durable scan position (drizzle/0036): the next pass begins with what
+      // was examined least recently, so an effect that stays eligible never
+      // keeps a later one from being examined.
+      await writeDb(mint(effect.orderId)).execute(
+        sql`UPDATE shipment_effects SET recovery_examined_at = now() WHERE id = ${effect.effectId}`
+      );
       if (!effectConfigured(effect)) {
         report.waitingForConfig.push({ submission: effect.submissionId, kind: effect.kind, commandKey: effect.commandKey });
         continue;
@@ -325,7 +336,10 @@ export async function recoverLifecycles(
   return report;
 }
 
-/** R3-4: every undelivered `lifecycle_wakes` row, oldest first — no stage, lane or generation filter. */
+/**
+ * R3-4: every undelivered `lifecycle_wakes` row — no stage, lane or generation
+ * filter — least recently examined first (R1-A9, drizzle/0036), then oldest.
+ */
 export async function owedChangeWakes(limit: number): Promise<Array<{ changeId: string; submissionId: string; orderId: string }>> {
   return rowsOf(
     await readQuery(sql`
@@ -333,7 +347,7 @@ export async function owedChangeWakes(limit: number): Promise<Array<{ changeId: 
         FROM lifecycle_wakes w
         JOIN method_changes mc ON mc.id = w.method_change_id AND mc.submission_id = w.submission_id
        WHERE w.delivered_at IS NULL
-       ORDER BY w.created_at, w.id
+       ORDER BY w.recovery_examined_at ASC NULLS FIRST, w.created_at, w.id
        LIMIT ${limit}`)
   ).map((r) => ({ changeId: String(r.method_change_id), submissionId: String(r.submission_id), orderId: String(r.order_id) }));
 }
@@ -355,7 +369,10 @@ type UnplannedEffect = { effectId: string; orderId: string; submissionId: string
  *   - `dispatched` past the send fence: the executor re-enters it — never a
  *     re-send — and records `unknown` with its alert;
  *   - an operator's confirmation not applied yet: the executor applies it.
- * Oldest first. `submissionId` reports the owner: the submission, or
+ * Least recently examined first (R1-A9: `recovery_examined_at`, stamped by
+ * recovery when it examines one; drizzle/0036), then oldest: every eligible
+ * effect is examined eventually, whether or not those before it resolve.
+ * `submissionId` reports the owner: the submission, or
  * `parcel:<registration id>`.
  */
 export async function unplannedEffectsToRecover(limit: number): Promise<UnplannedEffect[]> {
@@ -381,7 +398,7 @@ export async function unplannedEffectsToRecover(limit: number): Promise<Unplanne
            OR (e.state = 'dispatched' AND e.dispatched_at < now() - make_interval(secs => ${SEND_FENCE_SECONDS}))
            OR (e.state = 'resolved' AND e.resolution = 'confirmed' AND e.applied_at IS NULL)
          )
-       ORDER BY e.created_at, e.id
+       ORDER BY e.recovery_examined_at ASC NULLS FIRST, e.created_at, e.id
        LIMIT ${limit}`)
   ).map((r) => ({
     effectId: String(r.id),

@@ -449,4 +449,3 @@ describe("R1-A10: the pay link's creation is held to the caller's deadline", () 
     expect(await reconcile()).toMatchObject({ attached: [CHANGE] });
   });
 });
-

@@ -355,4 +355,3 @@ export function renderPrearm(r: PrearmReport): string {
   );
   return lines.join("\n");
 }
-

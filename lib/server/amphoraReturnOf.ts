@@ -114,5 +114,3 @@ export async function registrationOfAmphoraReturn(
     submissionIds: rows.filter((r) => r.submission_id !== null).map((r) => String(r.submission_id)),
   };
 }
-
-

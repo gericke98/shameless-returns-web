@@ -3,14 +3,17 @@
  * submission a customer may still cancel (lib/server/backfillAmphoraReturnIds.ts).
  * F4-4a (S1): READ-ONLY. It lists what Amphora holds for each pre-lifecycle
  * submission; the census sheet (scripts/registration-ops.ts sheet) uses the
- * same read as its suggestion, and only `registration-ops decide` records a
- * parcel. --write is refused.
+ * same read as its suggestion. A parcel is DECIDED only by `registration-ops
+ * decide`, RECORDED by the cutover's import phase (`cutover-registrations
+ * --phase import --write`) or, after the cutover, by `registration-ops
+ * record`, and its payments bound by `registration-ops bind`
+ * (lib/cutover/runbook.ts). --write is refused.
  *
- *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/backfill-amphora-return-ids.ts [--write]
+ *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/backfill-amphora-return-ids.ts
  *
- * Reads Amphora (GET /returns by order name, then by id). Writes only
- * return_shipments rows, and only with --write. Every submission it does not
- * write is printed under "FOR OPS" with the reason.
+ * Reads Amphora (GET /returns by order name, then by id). Writes nothing:
+ * each submission is printed as a suggestion, or under "FOR OPS" with why
+ * none applies.
  */
 import "dotenv/config";
 import { parseArgs } from "node:util";

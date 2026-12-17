@@ -880,5 +880,3 @@ export async function finishCancellation(
   ]);
   return rowsOf(results[results.length - 1]).map((r) => String(r.id));
 }
-
-

@@ -38,6 +38,11 @@ export type RegistrationReadHealth = {
   missed: Array<{ registrationId: string; class: ReadMissClass; failure: ListingFailureKind | null }>;
   /** Registrations the route never reached: its work budget ran out first. */
   unattempted: string[];
+  /**
+   * P2 (R1): false when `unattempted` names only the first of them (a route
+   * that lists one more page of ids, not the whole remainder) — more exist.
+   */
+  unattemptedComplete: boolean;
   /** Registrations with nothing to read (not live, no Amphora id). */
   notReadable: number;
   /** The work the answered reads committed (a dry run's answered reads are projected, never written). */
@@ -53,7 +58,12 @@ export function missClass(o: Extract<RefreshOutcome, { kind: "unreadable" }>): R
 export type ReadOutcome = RefreshOutcome | { kind: "projected"; registrationId: string };
 
 /** Aggregate one consumer's registration reads. `unattempted`: ids it never got to. */
-export function registrationReadHealth(outcomes: readonly ReadOutcome[], unattempted: readonly string[] = []): RegistrationReadHealth {
+export function registrationReadHealth(
+  outcomes: readonly ReadOutcome[],
+  unattempted: readonly string[] = [],
+  /** false when `unattempted` is a truncated listing (more were not reached). */
+  unattemptedComplete = true
+): RegistrationReadHealth {
   const missed: RegistrationReadHealth["missed"] = [];
   const committed = { refreshed: 0, absent: 0, notWritten: 0, projected: 0 };
   let notReadable = 0;
@@ -93,6 +103,7 @@ export function registrationReadHealth(outcomes: readonly ReadOutcome[], unattem
     answered,
     missed,
     unattempted: [...unattempted],
+    unattemptedComplete,
     notReadable,
     committed,
   };
@@ -193,7 +204,7 @@ export function healthAlert(consumer: EvidenceConsumer, health: RegistrationRead
     dedupeKey,
     subject: `[returns] ${consumer.toUpperCase()}: AMPHORA PARCEL READS ${health.status.toUpperCase()} (${day} UTC)`,
     body: [
-      `${consumer} read ${health.answered} parcel(s) from Amphora; ${health.missed.length} did not answer and ${health.unattempted.length} were not reached.`,
+      `${consumer} read ${health.answered} parcel(s) from Amphora; ${health.missed.length} did not answer and ${health.unattemptedComplete ? "" : "at least "}${health.unattempted.length} were not reached.`,
       `Committed: ${health.committed.refreshed} refreshed, ${health.committed.absent} absent, ${health.committed.notWritten} answered but not written (a newer write won).`,
       ``,
       ...line("provider-unreadable", "Amphora did not give a complete read"),

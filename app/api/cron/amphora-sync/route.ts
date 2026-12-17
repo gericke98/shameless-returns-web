@@ -75,6 +75,7 @@ export async function GET(req: Request) {
   const seen = new Set<string>();
   const outcomes: RefreshOutcome[] = [];
   let unattempted: string[] = [];
+  let unattemptedComplete = true;
   // R1-A10: the refresh pages have their own share, so the effect starts and
   // the evidence report below always have the rest of the one budget.
   const refreshBudget = shareOf(budget, "cron/amphora-sync", "refresh");
@@ -89,8 +90,14 @@ export async function GET(req: Request) {
       for (const id of page) seen.add(id);
       outcomes.push(...(await refreshRegistrations(job, page, refreshBudget)));
     }
-    // D8-A: what the budget did not reach (the next page), reported apart from what it could not read.
-    if (refreshBudget.exhausted()) unattempted = (await registrationsToRefresh(seen.size + PAGE)).filter((id) => !seen.has(id));
+    // D8-A: what the budget did not reach (the next page), reported apart from
+    // what it could not read. One id past that page says whether more remain:
+    // then the listing is a lower bound, and the report says so (P2).
+    if (refreshBudget.exhausted()) {
+      const next = (await registrationsToRefresh(seen.size + PAGE + 1)).filter((id) => !seen.has(id));
+      unattempted = next.slice(0, PAGE);
+      unattemptedComplete = next.length <= PAGE;
+    }
   } catch (error) {
     pagingFailed = describeError(error);
     console.error("[amphora-sync] registration paging failed; reporting what was committed:", pagingFailed);
@@ -131,7 +138,7 @@ export async function GET(req: Request) {
   // kinds and the work committed — complete, partial, unreadable or
   // budget-exhausted — and alerted DURABLY once per UTC day when incomplete
   // (2026-09-03: ~15 h of silence was an every-read failure nobody heard).
-  const health = registrationReadHealth(outcomes, unattempted);
+  const health = registrationReadHealth(outcomes, unattempted, unattemptedComplete);
   const healthAlertDue = healthAlert("amphora-sync", health, new Date());
   if (healthAlertDue) alertsToQueue.push(healthAlertDue);
   if (pagingFailed !== null) {

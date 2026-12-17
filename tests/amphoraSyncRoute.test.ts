@@ -165,7 +165,9 @@ describe("amphora-sync — failures are not silent", () => {
       expect(body.evidence).toMatchObject({ status: "partial", answered: 50, missed: [] });
       // At least the next page, by id (the route reads one more page of ids to name them).
       expect(body.evidence.unattempted).toEqual(ids(120).slice(50, 100));
-      expect(health()[0].body).toContain("were not reached");
+      // P2: 70 remain, 50 are named — the report says it is a lower bound.
+      expect(body.evidence.unattemptedComplete).toBe(false);
+      expect(health()[0].body).toContain("at least 50 were not reached");
     } finally {
       vi.useRealTimers();
     }
@@ -245,6 +247,27 @@ describe("amphora-sync — stale proposals ride along", () => {
       expect(world.calls.length).toBeGreaterThan(1);
     } finally {
       errors.mockRestore();
+    }
+  });
+});
+
+describe("P2: the unattempted listing says when it is complete", () => {
+  const health = () => queued.filter((a) => a.dedupeKey.startsWith("evidence-incomplete:amphora-sync:"));
+  it("the budget ends with exactly one page left: the listing is complete (no 'at least')", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      world.live = ids(100);
+      const refresh = world.outcome;
+      world.outcome = (id: string) => {
+        if (id === "reg-049") vi.setSystemTime(Date.now() + 60_000);
+        return refresh(id);
+      };
+      const body = await (await call()).json();
+      expect(body.evidence.unattempted).toEqual(ids(100).slice(50, 100));
+      expect(body.evidence.unattemptedComplete).toBe(true);
+      expect(health()[0].body).toContain("; 0 did not answer and 50 were not reached");
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

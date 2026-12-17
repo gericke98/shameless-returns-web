@@ -97,14 +97,22 @@ const csvCell = (v: unknown) => {
  * One row per discovered subject. The SUGGESTION groups an order's subjects
  * into one parcel when the order has exactly one Shopify return and at most
  * one Amphora record and one label; otherwise every subject gets its own
- * suggestion and the operator groups them. `parcel` is left for the operator.
+ * suggestion and the operator groups them. `parcel` is left for the operator
+ * until a decision exists.
+ *
+ * The flow (D1-A): `decide` records one decision per sheet parcel and nothing
+ * else; the import phase (in the pause) or `record` (after it) records each
+ * decision's parcel; `bind` (after drizzle/0023) binds payments and the
+ * notification. Once a decision is recorded (R1-A7), the sheet prints its
+ * rows with the recorded `parcel` and its `decision_id`, and `bind` acts on
+ * that decision by id with its exact recorded membership.
  *
  * F4 (Codex review 35f2719): payment ownership is decided per SUBMISSION —
  * legacy reconstruction makes one per Shopify return × tender, so a return
- * is not a payment owner. Once `decide` has recorded a parcel, the sheet
- * lists one `submission` row per legacy submission (subject_id = its id),
- * suggested into its return's parcel; its `payment` is that submission's
- * decision, and `decide` run again binds it by that id.
+ * is not a payment owner. Once a parcel is recorded, the sheet lists one
+ * `submission` row per legacy submission linked to it (subject_id = its id,
+ * with that parcel's decision_id); its `payment` is that submission's
+ * decision, which `bind` records by that id.
  *
  * PREFILLS (a suggestion the operator confirms or clears, never a decision):
  * `payment` only on a submission row of an order with ONE legacy submission

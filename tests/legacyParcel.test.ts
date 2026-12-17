@@ -303,4 +303,3 @@ describe("recordLegacyParcel", () => {
     expect((await snapshot()).lines).toEqual([{ productsorder_id: 1, owned: true, sku: "SKU-1" }]);
   });
 });
-

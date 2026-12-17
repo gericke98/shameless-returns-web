@@ -715,6 +715,22 @@ describe("what the customer and the operator see", () => {
     expect(await readConfirmedAmounts(ORDER)).toEqual({ 1: { kind: "operator-settled" } });
   });
 
+  it("the card shows no amount for an operator-approved line, with the existing 'amount unavailable' copy", async () => {
+    const { lineAmountView } = await import("@/lib/valuationDisplay");
+    const { es } = await import("@/lib/i18n/es");
+    const line = { confirmed: true, action: "CAMBIO", price: "50.00", quantity: 1 };
+    expect(lineAmountView(es, line, undefined, { kind: "operator-approved" })).toEqual({
+      returnedCents: null,
+      replacementCents: null,
+      provenance: "operator-approved",
+      note: es.valuation.amountUnavailable,
+    });
+    expect(lineAmountView(es, line, undefined, { kind: "operator-settled" })).toMatchObject({
+      returnedCents: null,
+      note: es.valuation.settledByOperator,
+    });
+  });
+
   it("S2 = A: a customer cancelling a W4 basket gets needs-support before any claim", async () => {
     await seedRow(1);
     shopifyReturn([{ id: 1 }]);

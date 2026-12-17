@@ -40,7 +40,7 @@ async function sharedParcel(pg: Q, received: number | null) {
                     shopify_return_line_item_id, sku, quantity, source)
                   VALUES ($1, 'live', '100', 2, $2, $3, 'SKU-1', 1, 'checked_request')`, [reg, b.id, b.lines[0].returnLineItemId]);
   if (received !== null) {
-    await pg.query(`UPDATE parcel_registrations SET status = 'RECEIVED', received_items = $2::jsonb, received_observed_at = now() WHERE id = $1`,
+    await pg.query(`UPDATE parcel_registrations SET status = 'RECEIVED', received_items = $2::jsonb, received_observed_at = now(), count_state = 'counted' WHERE id = $1`,
       [reg, JSON.stringify({ "SKU-1": received })]);
   }
   return { a, b, reg };
@@ -137,7 +137,7 @@ describe("receipt per parcel (PGlite)", () => {
     // otherwise mark the whole two-unit line covered and pay for both.
     const a = await seedSubmission(env.pg as any, { lines: [line(1, { quantity: 2 })], parcel: { received: "none" } });
     const reg = a.registrationId!;
-    await env.pg.query(`UPDATE parcel_registrations SET status = 'RECEIVED', received_items = '{"SKU-1":1}', received_observed_at = now() WHERE id = $1`, [reg]);
+    await env.pg.query(`UPDATE parcel_registrations SET status = 'RECEIVED', received_items = '{"SKU-1":1}', received_observed_at = now(), count_state = 'counted' WHERE id = $1`, [reg]);
     await expect(
       env.pg.query(`INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source, decided_by)
                     VALUES (1, $1, '100', 'SKU-1', 1, 'allocation', 'santi')`, [reg])

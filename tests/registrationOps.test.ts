@@ -260,7 +260,7 @@ describe("registration-ops cancel — Codex verification round", () => {
     ]);
     // Settlement cannot take a submission the command still holds (the
     // goods are counted, so only the hold stands in the way).
-    await q(`UPDATE parcel_registrations SET status = 'RECEIVED', received_items = '{"SKU-1":2}', received_observed_at = now() WHERE id = $1`, [reg]);
+    await q(`UPDATE parcel_registrations SET status = 'RECEIVED', received_items = '{"SKU-1":2}', received_observed_at = now(), count_state = 'counted' WHERE id = $1`, [reg]);
     const { insertAdmission } = await import("@/lib/settlement/ledger");
     const plan = planFor(a);
     expect(await insertAdmission(sys as any, { ...admissionIdentity(), submissionId: a.id, rows: [1], seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment }))
@@ -297,7 +297,7 @@ describe("registration-ops cancel — Codex verification round", () => {
 describe("registration-ops allocate / reissue / link / investigations", () => {
   it("allocate is capped by what was received (the trigger), and refuses beyond it", async () => {
     const { reg } = await sharedParcel();
-    await q(`UPDATE parcel_registrations SET status = 'RECEIVED', received_items = '{"SKU-1": 1}', received_observed_at = now() WHERE id = $1`, [reg]);
+    await q(`UPDATE parcel_registrations SET status = 'RECEIVED', received_items = '{"SKU-1": 1}', received_observed_at = now(), count_state = 'counted' WHERE id = $1`, [reg]);
     const o = await ops();
     expect(await o.allocate(sys as any, { registrationId: reg, sku: "SKU-1", rows: [1], by: "santi", evidence: "photo" }, W)).toMatch(/^allocated/);
     expect(await o.allocate(sys as any, { registrationId: reg, sku: "SKU-1", rows: [2], by: "santi", evidence: "photo" }, W)).toMatch(/^refused/);

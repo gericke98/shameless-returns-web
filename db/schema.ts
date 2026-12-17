@@ -678,6 +678,9 @@ export const parcelRegistrations = pgTable("parcel_registrations", {
   carrierUrl: text("carrier_url"),
   status: text("status"),
   receivedItems: jsonb("received_items").$type<Record<string, number>>(),
+  // R1-A1 (drizzle/0034): whether the LATEST authoritative read still carries a count; only `counted` authorizes.
+  countState: text("count_state").$type<"counted" | "not_counted" | "not_in_warehouse" | "unreadable_count">(),
+  countDetail: text("count_detail"),
   receivedObservedAt: timestamp("received_observed_at", { withTimezone: true }),
   awaitingRegistrationSince: timestamp("awaiting_registration_since", { withTimezone: true }),
   cancelledAt: timestamp("cancelled_at", { withTimezone: true }),

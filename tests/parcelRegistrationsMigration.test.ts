@@ -65,9 +65,13 @@ function seed(q: (s: string, p?: any[]) => Promise<any[]>, language = false) {
          action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, sku, return_line_item_id)
        VALUES ($1::uuid, (SELECT state FROM return_submissions WHERE id = $1::uuid), $2::int, 'li', 1, 'DEVOLUCIÓN', 0, 0, 0, 0, 'SKU-X', 'rli' || $2::int::text)`,
       [sub, po]);
+  // R1-A1 (drizzle/0034, in the full chain): a stored count is a current one.
+  const counted = language && MIGRATIONS.includes("drizzle/0034_receipt_count_authority.sql");
   const registration = (id: string, order: string, received: Record<string, number> | null = null) =>
-    q(`INSERT INTO parcel_registrations (${cols}id, order_id, origin, received_items, received_observed_at)
-       VALUES (${language ? "'es', 'order-record', " : ""}$1::uuid, $2, 'lifecycle', $3::jsonb, CASE WHEN $3::jsonb IS NULL THEN NULL ELSE now() END)`,
+    q(`INSERT INTO parcel_registrations (${cols}id, order_id, origin, received_items, received_observed_at${counted ? ", count_state" : ""})
+       VALUES (${language ? "'es', 'order-record', " : ""}$1::uuid, $2, 'lifecycle', $3::jsonb, CASE WHEN $3::jsonb IS NULL THEN NULL ELSE now() END${
+         counted ? ", CASE WHEN $3::jsonb IS NULL THEN NULL ELSE 'counted' END" : ""
+       })`,
       [id, order, received === null ? null : JSON.stringify(received)]);
   const link = (reg: string, sub: string, order: string) =>
     q(`INSERT INTO registration_links (registration_id, submission_id, order_id, decided_by) VALUES ($1, $2, $3, 'lifecycle')`,

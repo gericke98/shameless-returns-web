@@ -4,7 +4,7 @@
 // `orders`, `productsorder` and `return_labels` predate the hand-written migrations, so their
 // columns are generated from db/schema.ts (names and types only — no FKs, no
 // defaults beyond the primary key). Everything settlement owns comes from the
-// migration files themselves: 0004 (ops_alerts), 0006–0012, 0014, 0016, 0016a, 0017–0033 (0015 is
+// migration files themselves: 0004 (ops_alerts), 0006–0012, 0014, 0016, 0016a, 0017–0034 (0015 is
 // applied only by the test that proves it).
 import { readFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
@@ -59,6 +59,7 @@ export const MIGRATIONS = [
   "drizzle/0031_settlement_admissions.sql",
   "drizzle/0032_provider_identity.sql",
   "drizzle/0033_identity_conflict_resolution.sql",
+  "drizzle/0034_receipt_count_authority.sql",
 ];
 
 /**

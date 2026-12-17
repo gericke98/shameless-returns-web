@@ -72,8 +72,9 @@ export async function seedSubmission(
           );
     registrationId = randomUUID();
     await pg.query(
-      `INSERT INTO parcel_registrations (email_locale, email_locale_basis, id, order_id, origin, amphora_return_id, status, received_items, received_observed_at)
-       VALUES ('es', 'order-record', $1::uuid, $2::text, 'lifecycle', $3::text, $4::text, $5::jsonb, CASE WHEN $5::jsonb IS NULL THEN NULL ELSE now() END)`,
+      `INSERT INTO parcel_registrations (email_locale, email_locale_basis, id, order_id, origin, amphora_return_id, status, received_items, received_observed_at, count_state)
+       VALUES ('es', 'order-record', $1::uuid, $2::text, 'lifecycle', $3::text, $4::text, $5::jsonb, CASE WHEN $5::jsonb IS NULL THEN NULL ELSE now() END,
+               CASE WHEN $5::jsonb IS NULL THEN NULL ELSE 'counted' END)`,
       [registrationId, orderId, `RET ${registrationId}`, items ? "RECEIVED" : "PENDING", items ? JSON.stringify(items) : null]
     );
     await pg.query(

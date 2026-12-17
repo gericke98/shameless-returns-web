@@ -560,3 +560,90 @@ describe("D9-A — stable correlation after serialization (ids, never object ide
     expect(armed.body.evidenceCalls.find((c: any) => c.callId === d.prepareCallId)).toMatchObject({ source: "admission-prepare" });
   });
 });
+
+describe("R1-A1 — a fresh read without a usable count never pays from an older stored count (dry and armed)", () => {
+  /** Stored: RECEIVED and counted 1 long ago. Fresh: the same parcel, FINISHED, with `items` / `time_processed` as given. */
+  const fresh = (reg: string, patch: Record<string, unknown>) => ({ ...amphoraRecord(reg, "SKU-1", "FINISHED"), ...patch });
+  const cases: Array<{ name: string; patch: Record<string, unknown>; state: string; verdict: string; reason: string }> = [
+    { name: "an empty finished count", patch: { items: [] }, state: "unreadable_count", verdict: "investigate", reason: "receipt:unreadable_count:1" },
+    {
+      name: "a malformed finished count",
+      patch: { items: [{ sku: "SKU-1", quantity: "1", quantity_received: "one" }] },
+      state: "unreadable_count",
+      verdict: "investigate",
+      reason: "receipt:unreadable_count:1",
+    },
+    { name: "an unfinished count", patch: { time_processed: null }, state: "not_counted", verdict: "investigate", reason: "receipt:not_counted:1" },
+  ];
+  for (const c of cases) {
+    it(`stored counted 1, then ${c.name}: dry forecasts no admission, armed admits nothing; the old count stays as audit only`, async () => {
+      const s = await storedReceived();
+      world.amphora = [fresh(s.registrationId!, c.patch)];
+
+      const dry = await call(DRY);
+      const forecast = decisionOf(dry.body, s.id);
+      expect(forecast.gate).toEqual([{ registrationId: s.registrationId, verdict: c.verdict, reason: c.reason }]);
+      expect(forecast.prepare).toEqual({ kind: "not-evaluated" });
+      expect(dry.body.admitted).toBe(0);
+
+      const armed = await call();
+      expect(decided(decisionOf(armed.body, s.id))).toEqual(decided(forecast));
+      expect(armed.body.admitted).toBe(0);
+      expect(world.commits).toBe(0);
+      expect(await q(`SELECT count(*)::int AS n FROM receipt_reservations`)).toEqual([{ n: 0 }]);
+      expect(await q(`SELECT count(*)::int AS n FROM settlement_operations`)).toEqual([{ n: 0 }]);
+      expect(await q(`SELECT received_items, count_state FROM parcel_registrations WHERE id = $1`, [s.registrationId])).toEqual([
+        { received_items: { "SKU-1": 1 }, count_state: c.state },
+      ]);
+    });
+  }
+
+  it("stored counted 1, then an explicit finished zero: a real count — short in both modes, and stored as the current count", async () => {
+    const s = await storedReceived();
+    world.amphora = [amphoraRecord(s.registrationId!, "SKU-1", "FINISHED", 0)];
+    const dry = await call(DRY);
+    const forecast = decisionOf(dry.body, s.id);
+    expect(forecast.gate[0]).toMatchObject({ verdict: "shortfall", reason: "receipt:short:1" });
+    const armed = await call();
+    expect(decided(decisionOf(armed.body, s.id))).toEqual(decided(forecast));
+    expect(await q(`SELECT received_items, count_state FROM parcel_registrations WHERE id = $1`, [s.registrationId])).toEqual([
+      { received_items: { "SKU-1": 0 }, count_state: "counted" },
+    ]);
+    expect(await q(`SELECT count(*)::int AS n FROM settlement_operations`)).toEqual([{ n: 0 }]);
+  });
+
+  it("the locked commit re-decides from the CURRENT count: a count that turned unreadable between prepare and commit is refused under the lock", async () => {
+    const s = await storedReceived();
+    const { prepareAdmission, commitAdmission } = await import("@/lib/settlement/admission");
+    const prepared = await prepareAdmission(s.id, [1]);
+    if (prepared.kind !== "ready") throw new Error("not ready");
+    await q(`UPDATE parcel_registrations SET count_state = 'unreadable_count', count_detail = 'no-received-items' WHERE id = $1`, [s.registrationId]);
+    expect(await commitAdmission(sys, prepared, { admissionId: randomUUID(), runId: randomUUID() })).toMatchObject({
+      kind: "refused",
+      refusal: { kind: "receipt", outcome: "unreadable_count", productsorderId: 1 },
+    });
+    expect(await q(`SELECT count(*)::int AS n FROM settlement_admissions`)).toEqual([{ n: 0 }]);
+  });
+
+  it("the reserved money-only exception: a line that already holds its reservation stays covered whatever the current count says", async () => {
+    const s = await storedReceived();
+    await q(`INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source, decided_by)
+             VALUES (1, $1, '100', 'SKU-1', 1, 'allocation', 'santi')`, [s.registrationId]);
+    await q(`UPDATE parcel_registrations SET count_state = 'unreadable_count', count_detail = 'no-received-items' WHERE id = $1`, [s.registrationId]);
+    const { receiptCoverage } = await import("@/lib/parcels/receipt");
+    expect((await receiptCoverage([1])).map((c) => c.outcome)).toEqual(["covered"]);
+  });
+
+  it("the database refuses any non-historical reservation of a parcel whose current count is not `counted`", async () => {
+    const s = await storedReceived();
+    await q(`UPDATE parcel_registrations SET count_state = 'unreadable_count', count_detail = 'no-received-items' WHERE id = $1`, [s.registrationId]);
+    await expect(
+      q(`INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source, decided_by)
+         VALUES (1, $1, '100', 'SKU-1', 1, 'allocation', 'santi')`, [s.registrationId])
+    ).rejects.toThrow(/no current count \(unreadable_count\)/);
+    // A stored count without a recorded validity is refused by the table itself.
+    await expect(q(`UPDATE parcel_registrations SET count_state = NULL, count_detail = NULL WHERE id = $1`, [s.registrationId])).rejects.toThrow(
+      /parcel_registrations_count_current_check/
+    );
+  });
+});

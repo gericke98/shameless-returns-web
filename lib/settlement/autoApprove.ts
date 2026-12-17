@@ -246,7 +246,12 @@ export async function runAutoApprove(budget: Budget, caps: Capabilities, options
   }
 
   const allLines = candidates.flatMap((c) => c.lines.map((l) => l.productsorderId));
-  const overlay: CoverageOverlay = projections.map((p) => ({ registrationId: p.registrationId, receivedItems: p.receivedItems, status: p.status }));
+  const overlay: CoverageOverlay = projections.map((p) => ({
+    registrationId: p.registrationId,
+    receivedItems: p.receivedItems,
+    countState: p.countState,
+    status: p.status,
+  }));
   const view: AdmissionView =
     caps.mode === "armed" ? STORED_VIEW : { coverage: (pos) => caps.read.projectedCoverage(pos, overlay) };
   const coverage = new Map((await view.coverage(allLines)).map((c) => [c.productsorderId, c]));

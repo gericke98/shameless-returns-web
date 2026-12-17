@@ -4,7 +4,9 @@ import "server-only";
 //
 //   supply   = the registration's stored `received_items[sku]` (written only by
 //              the refresh (lib/parcels/refresh.ts), from a by-id Amphora read whose count is
-//              finished) − Σ units already reserved on (registration, sku);
+//              finished) − Σ units already reserved on (registration, sku) —
+//              and ONLY while the latest authoritative read still carries a
+//              count (`count_state = 'counted'`, R1-A1, drizzle/0034);
 //   demand   = Σ quantity of the registration's parcel lines of that SKU with
 //              no reservation yet;
 //   covered  ⇔ supply ≥ demand — then EVERY unreserved line of that SKU is
@@ -35,7 +37,9 @@ export type ReceiptOutcome =
   | "not_counted"
   | "not_in_warehouse"
   | "awaiting_registration"
-  | "no_registration_record";
+  | "no_registration_record"
+  /** R1-A1: the latest authoritative read is FINISHED with no usable count — an older count never stands in. */
+  | "unreadable_count";
 
 export const RECEIPT_OUTCOMES: readonly ReceiptOutcome[] = [
   "covered",
@@ -44,16 +48,45 @@ export const RECEIPT_OUTCOMES: readonly ReceiptOutcome[] = [
   "not_in_warehouse",
   "awaiting_registration",
   "no_registration_record",
+  "unreadable_count",
 ];
 
 /**
- * F4 cutover R2-3 / D3-A: a registration's facts as an observation WOULD
- * write them (lib/parcels/refresh.ts `observe` → `projection`): the count
- * and the status, null where the write leaves the stored value. A dry run
- * decides coverage over this overlay with the SAME definition below; the
- * stored path passes none.
+ * R1-A1 (drizzle/0034): the CURRENT validity of a parcel's count, as the
+ * latest authoritative read (D6: one whose status was written) decided it —
+ * recorded apart from `received_items`, the last count ever read. Only
+ * `counted` makes the stored count authority for paying.
  */
-export type CoverageOverlay = ReadonlyArray<{ registrationId: string; receivedItems: Record<string, number> | null; status: string | null }>;
+export type CountState = CountObservation["kind"];
+export type CountAuthority = { state: CountState; detail: string | null };
+
+/** Pure: the count authority one observation records. */
+export function countAuthority(o: CountObservation): CountAuthority {
+  switch (o.kind) {
+    case "counted":
+      return { state: "counted", detail: null };
+    case "not_counted":
+      return { state: "not_counted", detail: "the warehouse count is not finished (no time_processed)" };
+    case "not_in_warehouse":
+      return { state: "not_in_warehouse", detail: `status ${o.status}` };
+    case "unreadable_count":
+      return { state: "unreadable_count", detail: o.reason };
+  }
+}
+
+/**
+ * F4 cutover R2-3 / D3-A: a registration's facts as an observation WOULD
+ * write them (lib/parcels/refresh.ts `observe` → `projection`): the count,
+ * its current validity (R1-A1) and the status, null where the write leaves
+ * the stored value. A dry run decides coverage over this overlay with the
+ * SAME definition below; the stored path passes none.
+ */
+export type CoverageOverlay = ReadonlyArray<{
+  registrationId: string;
+  receivedItems: Record<string, number> | null;
+  countState: CountState | null;
+  status: string | null;
+}>;
 
 /**
  * Per productsorder row in `pos`: its live parcel (if any), its SKU and its
@@ -67,9 +100,11 @@ export function coverageSql(pos: readonly number[], overlay: CoverageOverlay = [
     `ARRAY[${Array.from(WAREHOUSE_STATUSES).map((s) => `'${s}'`).join(", ")}]::text[]`
   );
   const ov = JSON.stringify(
-    overlay.map((o) => ({ registration_id: o.registrationId, received_items: o.receivedItems, status: o.status }))
+    overlay.map((o) => ({ registration_id: o.registrationId, received_items: o.receivedItems, count_state: o.countState, status: o.status }))
   );
   const items = sql`COALESCE(ov.received_items, r.received_items)`;
+  // R1-A1: the CURRENT validity of the count — never the mere presence of an older one.
+  const counted = sql`COALESCE(ov.count_state, r.count_state)`;
   const status = sql`COALESCE(ov.status, r.status)`;
   return sql`
     SELECT w.po AS productsorder_id, l.registration_id, l.sku, l.quantity,
@@ -77,12 +112,14 @@ export function coverageSql(pos: readonly number[], overlay: CoverageOverlay = [
            CASE
              WHEN rv.productsorder_id IS NOT NULL THEN 'covered'
              WHEN l.registration_id IS NULL THEN 'no_registration_record'
-             WHEN ${items} IS NULL AND r.amphora_return_id IS NULL
+             WHEN ${counted} IS NULL AND r.amphora_return_id IS NULL
                   AND r.awaiting_registration_since IS NOT NULL THEN 'awaiting_registration'
-             WHEN ${items} IS NULL AND r.amphora_return_id IS NULL THEN 'no_registration_record'
-             WHEN ${items} IS NULL AND ${status} IS NOT NULL
+             WHEN ${counted} IS NULL AND r.amphora_return_id IS NULL THEN 'no_registration_record'
+             WHEN ${counted} IS NULL AND ${status} IS NOT NULL
                   AND NOT (upper(${status}) = ANY (${warehouse})) THEN 'not_in_warehouse'
-             WHEN ${items} IS NULL THEN 'not_counted'
+             WHEN ${counted} IS NULL THEN 'not_counted'
+             -- the latest authoritative read carries no count: not_counted, not_in_warehouse or unreadable_count
+             WHEN ${counted} <> 'counted' THEN ${counted}
              WHEN COALESCE((${items} ->> l.sku)::int, 0)
                   - (SELECT COALESCE(sum(x.units), 0) FROM receipt_reservations x
                       WHERE x.registration_id = l.registration_id AND x.sku = l.sku)
@@ -98,7 +135,7 @@ export function coverageSql(pos: readonly number[], overlay: CoverageOverlay = [
       LEFT JOIN receipt_reservations rv ON rv.productsorder_id = w.po
       LEFT JOIN parcel_lines l ON l.productsorder_id = w.po AND l.registration_state = 'live'
       LEFT JOIN parcel_registrations r ON r.id = l.registration_id AND r.order_id = l.order_id
-      LEFT JOIN jsonb_to_recordset(${ov}::jsonb) AS ov(registration_id uuid, received_items jsonb, status text)
+      LEFT JOIN jsonb_to_recordset(${ov}::jsonb) AS ov(registration_id uuid, received_items jsonb, count_state text, status text)
              ON ov.registration_id = r.id`;
 }
 

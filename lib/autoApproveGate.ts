@@ -165,6 +165,10 @@ export function decideAutoApprove(input: GateInput): GateVerdict {
   if (facts?.disputed) return investigate(facts.disputed, `receipt:facts-disputed:${facts.disputed}`);
   // An incident: the refresh alerted it; a person chases the parcel.
   if (facts?.statusException) return investigate("status_exception", `status-exception:${facts.statusException}`);
+  // The warehouse rejected the parcel: a terminal fact, whatever its count
+  // says (R1-A1: a rejected read records no current count, so the receipt
+  // below would otherwise read it as "not in the warehouse yet").
+  if (String(facts?.status ?? "").trim().toUpperCase() === "FINISHED_REJECTED") return investigate("rejected_by_warehouse", "status:FINISHED_REJECTED");
 
   // Did the goods come back? The parcel's aggregate receipt decision, per SKU
   // and net of every reservation (F4-4a): a row is covered only when the
@@ -180,7 +184,6 @@ export function decideAutoApprove(input: GateInput): GateVerdict {
 
   if (!facts) return investigate("no_registration_record", "receipt:no_registration_record");
   const status = String(facts.status ?? "").trim().toUpperCase();
-  if (status === "FINISHED_REJECTED") return investigate("rejected_by_warehouse", "status:FINISHED_REJECTED");
   if (!WAREHOUSE_STATUSES.has(status)) return beforeReceipt(input, `status-not-in-warehouse:${status || "(empty)"}`);
   const receivedAt = facts.receivedAt ? facts.receivedAt.getTime() : null;
   if (receivedAt == null || !Number.isFinite(receivedAt)) return investigate("no_receipt_time", "no-receipt-timestamp");

@@ -167,9 +167,9 @@ export async function sweepReceiptShortfalls(
         if (observed.kind === "absent") {
           if (lines.length > 0) await investigate("no_registration_record", null, `Amphora returned no record for ${parcel.amphoraReturnId}`);
         } else if (observed.kind === "refreshed") {
-          if (observed.observation.kind === "unreadable_count") {
-            await investigate("unreadable_count", null, `${parcel.amphoraReturnId}: ${observed.observation.reason}`);
-          }
+          // R1-A1: the read's count validity is now the parcel's stored
+          // count_state, so the coverage below names an unreadable count per
+          // unreserved line (one definition, the same admission reads).
         } else if (observed.kind !== "not-refreshable") {
           // Nothing written (a newer refresh, or a member joined): the next sweep decides this parcel.
           continue;
@@ -179,9 +179,13 @@ export async function sweepReceiptShortfalls(
       // The goods: the same aggregate decision admission takes.
       const coverage = await receiptCoverage(lines.map((l) => l.productsorderId));
       const shortSkus = new Set<string>();
+      // R1-A1: a SKU is resolved only on a POSITIVE observation (every line
+      // of it covered) — an unreadable or unfinished count proves nothing.
+      const unprovenSkus = new Set<string>();
       for (const c of coverage) {
         const line = lines.find((l) => l.productsorderId === c.productsorderId)!;
         if (c.outcome === "covered") continue;
+        unprovenSkus.add(line.sku);
         if (c.outcome === "short") {
           shortSkus.add(line.sku);
           continue;
@@ -206,9 +210,9 @@ export async function sweepReceiptShortfalls(
           report.short += 1;
         }
       }
-      // Positive observation: every SKU not short now is covered (or has no
-      // unreserved demand left at all).
-      report.resolved += await resolveShortfallsForRegistration(job, parcel.id, Array.from(shortSkus));
+      // Positive observation: every SKU whose lines are all covered now (or
+      // with no unreserved demand left at all).
+      report.resolved += await resolveShortfallsForRegistration(job, parcel.id, Array.from(unprovenSkus));
 
       // Shopify's word on each unreserved payable line — only from a read
       // that answered: a gid absent from a complete answer is that line's gap.

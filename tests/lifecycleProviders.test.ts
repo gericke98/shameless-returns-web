@@ -1027,7 +1027,7 @@ describe("amphora_create plans the parcel's collection request (N1 R2-1, R3-c)",
     await env.reset();
     await seed("AMPHORA");
     await frozen();
-    await q(`UPDATE parcel_registrations SET received_observed_at = now(), received_items = '[]'::jsonb WHERE id = $1`, [await registrationOf()]);
+    await q(`UPDATE parcel_registrations SET received_observed_at = now(), received_items = '[]'::jsonb, count_state = 'counted' WHERE id = $1`, [await registrationOf()]);
     await create({ internal_status: "APROVED", order_id: "SHP 100" });
     expect(await requests()).toEqual([]);
   });

@@ -274,7 +274,7 @@ describe("receipt sweep — what is not a count is an investigation, never a cas
     await sweep();
     expect(await investigations()).toHaveLength(1);
     // Reservations alone (an operator allocation, an admission in flight) are not settlement.
-    await q(`UPDATE parcel_registrations SET received_items = '{"SKU-1":1,"SKU-2":1}', received_observed_at = now() WHERE id = $1`, [reg]);
+    await q(`UPDATE parcel_registrations SET received_items = '{"SKU-1":1,"SKU-2":1}', received_observed_at = now(), count_state = 'counted', count_detail = NULL WHERE id = $1`, [reg]);
     await q(`INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source, decided_by)
              VALUES (1, $1, '100', 'SKU-1', 1, 'allocation', 'santi'), (2, $1, '100', 'SKU-2', 1, 'allocation', 'santi')`, [reg]);
     await sweep();

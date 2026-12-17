@@ -60,14 +60,14 @@ export async function recordShortfall(job: SystemTarget, shortfall: {
 
 /**
  * Resolve a parcel's open cases on a POSITIVE observation: every SKU not in
- * `stillShortSkus` is covered now (or has no unreserved demand left — all its
+ * `unprovenSkus` is covered now (or has no unreserved demand left — all its
  * lines settled). Scoped by registration; resolve-by-order no longer exists,
  * and a CLOSED/CANCELED Shopify return alone never resolves a case.
  */
 export async function resolveShortfallsForRegistration(
   job: SystemTarget,
   registrationId: string,
-  stillShortSkus: string[]
+  unprovenSkus: string[]
 ): Promise<number> {
   const t = receiptShortfalls;
   const rows = await writeDb(job)
@@ -77,7 +77,7 @@ export async function resolveShortfallsForRegistration(
       and(
         eq(t.registrationId, registrationId),
         isNull(t.resolvedAt),
-        stillShortSkus.length ? notInArray(t.sku, stillShortSkus) : undefined
+        unprovenSkus.length ? notInArray(t.sku, unprovenSkus) : undefined
       )
     )
     .returning({ id: t.id });

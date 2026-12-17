@@ -34,7 +34,7 @@ import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
 import { claimsNumber } from "@/lib/trackingAttemptStates";
 import { acceptTrackingNumber, canonicalTrackingNumber, sameTrackingNumber } from "@/lib/trackingNumber";
 import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, withFrozenMembers } from "./locks";
-import { investigationStatement, observeCount, type CountObservation, type InvestigationCause } from "./receipt";
+import { countAuthority, investigationStatement, observeCount, type CountObservation, type InvestigationCause } from "./receipt";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -276,6 +276,10 @@ export function observe(
   // D6: a read whose status was refused (stale, conflicting) stores no count
   // and no receipt time — the stored facts never mix two reads' answers.
   const items = decision.countWritable && observation.kind === "counted" ? JSON.stringify(observation.items) : null;
+  // R1-A1: what this read says about the count NOW — recorded whenever the
+  // read is authoritative (D6), counted or not, so an older count never
+  // stands in for a read that carried none.
+  const count = decision.countWritable ? countAuthority(observation) : null;
   const receivedMs = decision.countWritable ? parseAmphoraStamp(record.time_received) : null;
   const receivedAt = receivedMs === null ? null : new Date(receivedMs).toISOString();
   const exceptionWrite = decision.exception !== undefined;
@@ -430,6 +434,8 @@ export function observe(
     receivedAt: receivedAt === null ? null : new Date(receivedAt),
     /** null: unchanged (a refused or unfinished count stores none). */
     receivedItems: decision.countWritable && observation.kind === "counted" ? observation.items : null,
+    /** R1-A1: the count's current validity after the write; null: unchanged (a refused read decides nothing). */
+    countState: count ? count.state : null,
     /** The parcel's carrier number after the write (an override replaces it; otherwise only a missing one is filled). */
     locator: override ? amphoraNumber : s.locator ?? t?.locator ?? null,
     /** Investigations the write opens that dispute the facts (FACT_DISPUTE_CAUSES). */
@@ -442,6 +448,7 @@ export function observe(
     decision,
     observation,
     items,
+    count,
     receivedAt,
     exceptionWrite,
     providerStatusWrite,
@@ -466,7 +473,7 @@ export function observe(
 /** The CAS write of one observation (step 3): exactly what `observe` decided, only WHERE fact_version still matches. */
 export async function persistObservation(job: WriteCapability, o: Observation): Promise<RefreshOutcome> {
   const {
-    stored: s, record, decision, observation, items, receivedAt, exceptionWrite, providerStatusWrite, keys, incidentAlert,
+    stored: s, record, decision, observation, items, count, receivedAt, exceptionWrite, providerStatusWrite, keys, incidentAlert,
     amphoraNumber, override, overrideId, overrideCarrier, overrideUrl, supersededAlert, overrideInUse, sharedAlert,
     refusedAlert, carrierEvidence,
   } = o;
@@ -525,6 +532,8 @@ export async function persistObservation(job: WriteCapability, o: Observation): 
                                         WHEN r.locator IS NULL AND ${t?.locator ?? null}::text IS NOT NULL THEN ${t?.carrierUrl ?? null}::text ELSE r.carrier_url END,
                      received_items = COALESCE(${items}::jsonb, r.received_items),
                      received_observed_at = CASE WHEN ${items}::jsonb IS NULL THEN r.received_observed_at ELSE now() END,
+                     count_state = CASE WHEN ${count !== null} THEN ${count?.state ?? null}::text ELSE r.count_state END,
+                     count_detail = CASE WHEN ${count !== null} THEN ${count?.detail ?? null}::text ELSE r.count_detail END,
                      -- cm-plan N1 R2-1 / Q4: the return's explicit Amphora ORDER id, as the read-back names it —
                      -- recorded where none is (never derived, never overwritten).
                      amphora_order_id = COALESCE(r.amphora_order_id, ${orderIdOf(record)}::text),

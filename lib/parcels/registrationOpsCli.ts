@@ -148,7 +148,10 @@ export async function runRegistrationOps(argv: readonly string[], mint: EntryMin
       break;
     }
     case "resolve-cancel": {
-      const verdict = v.confirmed ? "confirmed" : v.rejected ? "rejected" : null;
+      // The operator's verdict flags (--confirmed / --rejected), the same pair
+      // every resolve-* command takes; not productsorder's mirror column.
+      const { confirmed: saidConfirmed, rejected: saidRejected } = v;
+      const verdict = saidConfirmed ? "confirmed" : saidRejected ? "rejected" : null;
       if (!verdict) throw new Error("resolve-cancel takes --confirmed or --rejected");
       result = await ops.resolveCancel(job, { commandId: need(v.command, "command"), verdict, by, evidence: evidence ?? "" }, write);
       break;

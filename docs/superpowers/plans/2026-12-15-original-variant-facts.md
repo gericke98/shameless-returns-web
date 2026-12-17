@@ -657,14 +657,15 @@ npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/appro
   `legacy-not-recorded: rows changed, re-run the dry run`.
 - Audit CTE: one `legacy_terms_approvals` row per line (returned, pay, funded, sessions, by, evidence), in the same
   statement as the submission. No `settlement_approvals` row is written.
-- Output: the submission id, and "the ledger settles it when the warehouse receives the parcel (auto-approve), like
-  any accepted submission".
+- Output: the submission id, and "the ledger settles it on receipt via auto-approve, or when an operator settles
+  it (dashboard settle), like any accepted submission" (S3 = A, 17 Dec).
 
 **What the ledger then does — unchanged code:** `submissionForRow` finds the accepted submission
 (`submissionOfRow`), so W1's `legacy-unapproved` no longer applies; auto-approve admits it on receipt through
 `planAdmission`'s normal path (OPEN gate, goods, `process_refund` / card / one `exchange_order` with the stock gate);
-its exchange rows are open demand (`openExchangeDemand`); the customer can cancel it through the existing
-cancellation path. No reader of `settlement_approvals` changes.
+its exchange rows are open demand (`openExchangeDemand`); an operator may also settle it from the dashboard (S3 = A).
+A customer's cancellation answers "needs support" and the operator cancels (S2 = A, 17 Dec). No reader of
+`settlement_approvals` changes.
 
 **Two readers learn the new table:**
 - `lib/server/confirmedAmounts.ts`: `approved` = EXISTS in `settlement_approvals` OR in `legacy_terms_approvals` for
@@ -808,25 +809,35 @@ the sections above differ, rev 4.3 wins.
 **Wording corrected:** a `settlement_approvals` row can also plan `process_goods` on an OPEN, unprocessed line
 (`plan.ts:183-221`), and its admission is attempted, not guaranteed.
 
-**Open — decisions for Santi (the build of W4 waits for them; W1 and W2 do not):**
-- **S1. What a W4 cheaper exchange leaves refundable.** Today a later return of a replacement refunds
-  `returned + funded` of the original line (`db/replacementLines.ts:144-161`); it never subtracts what the customer
-  was already paid back. A W4 exchange with pay > 0 (e.g. €55 back, €10 paid as the difference) would let a later
-  return refund €55 again: €65 out for €55 in.
-  - A (recommended): record the refundable value of each replacement explicitly as `returned − pay + funded`,
-    and use it for later returns, in this build. It is the root fact, and it is the same separation W3 names.
-  - B: W4 approves only even exchanges (pay 0 on exchange rows); a cheaper exchange's difference is handled by hand.
-- **S2. A customer cancelling a W4-approved basket.** The legacy refund fallback (`lib/server/refundPayment.ts:47-104`)
-  can pick an order-level payment and refund all of it.
-  - A (recommended): cancelling a W4 submission answers "needs support" before any claim or external call; the
-    operator cancels. Simple, and the population is a fixed 72 baskets.
-  - B: build a safe self-cancel (only when payment ownership is explicit data).
-- **S3. The dashboard's manual "settle" (`settleRow`) before the parcel arrives.** It has no receipt check for any
-  submission today.
-  - A (recommended): keep it as the operator's existing authority for every submission, W4 included, and correct
-    the plan's wording ("settles on receipt via auto-approve, or when an operator settles it"). A receipt check for
-    W4 only would be a special case.
-  - B: add a receipt requirement to `settleRow` for all submissions (changes today's behaviour).
+**Decided — Santi, 17 Dec 2026 (in chat): S1 = A, S2 = A, S3 = A.** W4 is built with these. Where they and the
+W4 section above differ, these win.
+- **S1 = A. A replacement's refundable value is recorded, not recomputed.** Problem (Codex): a later return of a
+  replacement refunds `returned + funded` of the original line (`db/replacementLines.ts:144-161`) and never subtracts
+  what the customer was already paid back, so a W4 exchange with pay > 0 (€55 back as €10 difference + a €45
+  garment) would let a later return refund €55 again: €65 out for €55 in.
+  Rule: the refundable value of a W4 replacement is `returned − pay + funded`, and later returns use it.
+  Build (the one place each fact is stated):
+  - `submission_lines` gains `carried_cents` (NOT NULL, `0 ≤ carried ≤ returned`, no default): the part of this
+    line's returned value its replacement carries. Every writer states it: explicit terms (W4's `statedTerms`,
+    `approvedTerms`, `recordedTerms`) write `returned − pay`, because there each line's pay is that line's OWN
+    (`recordedTerms` pays 0, so `returned`); a portal agreement writes `returned`, because its pay is the basket's
+    owed money shared by returned weight (`lib/agreement.ts` `allocateCents`) and is not the line's own
+    difference — `returned − pay` would be wrong there (a refund line + an even swap would leave the swap's
+    replacement only part of its value). Migration 0016b backfills existing rows with `returned_cents`, which is
+    exactly what the reader computes today, so no persisted value changes.
+  - `fundingFrom` (`db/replacementLines.ts`) values a replacement line as `sl.carried_cents +
+    rl.stripe_funded_cents`, read from explicit data, never by provenance. For W4 that is `returned − pay + funded`.
+  - Named, not built: a PORTAL cheaper different-product exchange has the same over-refund on a later return
+    (returned carried, though the difference was owed back in the shared pay). Fixing it changes portal money and is
+    the W3 follow-up's question (discount basis vs refundable value), not this build.
+- **S2 = A. A customer cancelling a W4-approved basket answers "needs support".** `claimOrderForCancellation`
+  (`lib/submissionCancellation.ts`) reads, per member submission, whether `legacy_terms_approvals` rows name it
+  (explicit data); if any does, it refuses `needs-support` ("submission <id> carries operator-approved terms: an
+  operator cancels it") BEFORE any claim or external call, so the legacy order-payment fallback is never reached for
+  it. Existing copy; no new text. The operator cancels.
+- **S3 = A. The manual settle stays the operator's authority for every submission, W4 included.** No receipt check is
+  added. Wording corrected everywhere in this plan and in the command's output: a W4 submission "settles on receipt
+  via auto-approve, or when an operator settles it (dashboard settle)".
 
 ## Rev 4.4 — build notes for the rebase, W1 and W2 (17 Dec 2026)
 
@@ -860,7 +871,7 @@ merged valuation holds those fixtures `unpriceable`. W1 replaces that path.
    holds keep today's `alertNotSettled` (armed only). In the preview's forecast, rows no accepted submission owns are
    asked first and listed in `admissions` with `countsLines: 0`; only owned rows are sliced by the cap.
 5. The D4 alert's dedupe key is `legacy-unapproved:<Shopify return gid>`; one alert per return, naming order, return
-   and rows. It does not print W4's command line yet: W4 is not built (it waits for S1–S3).
+   and rows. W4 (built after S1–S3 were decided, 17 Dec) adds the dry-run command line to it.
 
 **W2.**
 1. The one parser lives in a new pure module, `lib/exactMoney.ts` (`decimalCents`, `roundHalfUp`, `toCents`,

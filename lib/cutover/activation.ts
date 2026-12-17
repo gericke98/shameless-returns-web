@@ -22,6 +22,13 @@ import "server-only";
 // these populations like any other) and again immediately before resume
 // (lib/cutover/runbook.ts). Read-only: nothing here writes, sends or starts.
 //
+// Rev 4 (Santi 17 Dec, A6b = B): the gate also re-reads the OWNERSHIP
+// postconditions a person decides after the last writer — a submission in a
+// paid state with neither a bound payment nor `free` (postcondition j, the
+// one definition in lib/parcels/cutover.ts). A residual approval creates such
+// a submission; the runbook's `residual-payments` step binds it. Any row
+// blocks resume, whatever the signed record says.
+//
 // NOT "use server".
 import { sql } from "drizzle-orm";
 import { readQuery } from "@/db/drizzle";
@@ -35,6 +42,7 @@ import { changeAwaitingPayment } from "@/lib/methodChange/states";
 import { undecidedConflicts } from "@/lib/server/identityConflicts";
 import { registrationsToObserve } from "@/lib/parcels/receipt";
 import { collectionTargetCurrent } from "@/lib/collection/predicates";
+import { POSTCONDITIONS } from "@/lib/parcels/cutover";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -292,16 +300,31 @@ export const ALERT_PRODUCERS: Readonly<Record<string, readonly PopulationId[] | 
 };
 
 export type PopulationRead = { id: PopulationId; cron: CronPath; authority: string; items: string[]; complete: boolean };
-export type Inventory = { takenAt: string; populations: PopulationRead[] };
 
-/** Read every population (read-only). A read that reaches `limit` is INCOMPLETE. */
+/**
+ * Rev 4: the cutover postconditions of OWNERSHIP a person decides (who paid
+ * for a submission), re-read by the gate. Each is the postcondition's own
+ * query (lib/parcels/cutover.ts POSTCONDITIONS), never a second definition.
+ */
+export const OWNERSHIP_POSTCONDITIONS = ["j"] as const satisfies ReadonlyArray<keyof typeof POSTCONDITIONS>;
+export type OwnershipGap = { postcondition: (typeof OWNERSHIP_POSTCONDITIONS)[number]; problem: string; id: string };
+
+export type Inventory = { takenAt: string; populations: PopulationRead[]; ownershipGaps: OwnershipGap[] };
+
+/** Read every population and every ownership postcondition (read-only). A read that reaches `limit` is INCOMPLETE. */
 export async function takeInventory(limit = INVENTORY_LIMIT, populations: readonly Population[] = POPULATIONS): Promise<Inventory> {
   const out: PopulationRead[] = [];
   for (const p of populations) {
     const items = Array.from(new Set(await p.read(limit)));
     out.push({ id: p.id, cron: p.cron, authority: p.authority, items, complete: items.length < limit });
   }
-  return { takenAt: new Date().toISOString(), populations: out };
+  const ownershipGaps: OwnershipGap[] = [];
+  for (const key of OWNERSHIP_POSTCONDITIONS) {
+    for (const r of rowsOf(await readQuery(POSTCONDITIONS[key].query()))) {
+      ownershipGaps.push({ postcondition: key, problem: String(r.problem), id: String(r.id) });
+    }
+  }
+  return { takenAt: new Date().toISOString(), populations: out, ownershipGaps };
 }
 
 /**
@@ -347,6 +370,8 @@ export type ActivationVerdict = {
   unexpected: Array<{ population: PopulationId; id: string; authority: string }>;
   /** Named items no longer in their population (disposed or finished): listed, never blocking. */
   gone: Array<{ population: PopulationId; id: string }>;
+  /** Rev 4: ownership a person has not decided yet (postcondition j): blocks, whatever the record names. */
+  ownershipGaps: OwnershipGap[];
 };
 
 /** D4-A: the inventory against the signed record. Pure. */
@@ -360,7 +385,8 @@ export function judgeActivation(inv: Inventory, record: CutoverRecord): Activati
     const present = new Set(p.items);
     for (const id of named) if (!present.has(id)) gone.push({ population: p.id, id });
   }
-  return { pass: incomplete.length === 0 && unexpected.length === 0, incomplete, unexpected, gone };
+  const ownershipGaps = inv.ownershipGaps;
+  return { pass: incomplete.length === 0 && unexpected.length === 0 && ownershipGaps.length === 0, incomplete, unexpected, gone, ownershipGaps };
 }
 
 /** Presentation only. */
@@ -374,6 +400,8 @@ export function renderActivation(inv: Inventory, verdict: ActivationVerdict | nu
     if (verdict.incomplete.length) lines.push("", `Incomplete (blocks): ${verdict.incomplete.join(", ")}`);
     lines.push("", `Unexpected executable items (block resume): ${verdict.unexpected.length}`);
     for (const u of verdict.unexpected) lines.push(`  ${u.population} ${u.id}`);
+    lines.push("", `Undecided ownership (blocks resume): ${verdict.ownershipGaps.length}`);
+    for (const g of verdict.ownershipGaps) lines.push(`  (${g.postcondition}) ${g.problem}: ${g.id}`);
     lines.push("", `Named but gone (listed only): ${verdict.gone.length}`);
     for (const g of verdict.gone) lines.push(`  ${g.population} ${g.id}`);
   }

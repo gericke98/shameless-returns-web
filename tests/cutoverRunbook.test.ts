@@ -30,10 +30,23 @@ describe("the F4 cutover runbook (D1-A)", () => {
     }
   });
 
+  it("Rev 4 (A6b = B): the residual approvals' payments are bound right after them, before the final check and the activation gate", () => {
+    expect(stepAt("residual-payments")).toBe(stepAt("residual-decisions") + 1);
+    expect(stepAt("residual-payments")).toBeLessThan(stepAt("final-postconditions"));
+    expect(stepAt("residual-payments")).toBeLessThan(stepAt("activation-inventory"));
+    const step = CUTOVER_RUNBOOK[stepAt("residual-payments")] as Extract<RunbookStep, { kind: "step" }>;
+    // The existing commands, in order: re-print the sheet, bind, the payments check.
+    const at = (text: string) => step.runs.indexOf(text);
+    expect(at("registration-ops.ts sheet --out")).toBeGreaterThanOrEqual(0);
+    expect(at("registration-ops.ts sheet --out")).toBeLessThan(at("registration-ops.ts bind --file"));
+    expect(at("registration-ops.ts bind --file")).toBeLessThan(at("cutover-registrations.ts --phase payments"));
+    expect(step.runs).not.toMatch(/approve-file/);
+  });
+
   it("D4-A: the activation inventory runs after the last authorized writer and again immediately before resume", () => {
     const ids = CUTOVER_RUNBOOK.flatMap((s) => (s.kind === "step" ? [s.id] : []));
     expect(ids.slice(-5)).toEqual(["activation-inventory", "verify-activation", "deploy", "activation-inventory-final", "resume"]);
-    for (const writer of ["residual-decisions", "stock-backfill", "collection"]) {
+    for (const writer of ["residual-decisions", "residual-payments", "stock-backfill", "collection"]) {
       expect(stepAt(writer)).toBeLessThan(stepAt("activation-inventory"));
     }
   });

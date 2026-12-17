@@ -14,7 +14,9 @@
 // writerSchema.ts): the registration import writes only drizzle/0018 schema;
 // payment ownership is bound after 0023; historical stock initialization has
 // ONE owner after 0029 (the backfill), whose own plan must be empty before
-// activation; residual decisions (admissions, holds) run on the final schema.
+// activation; residual decisions (admissions, holds) run on the final schema,
+// and the payments of the submissions they create are bound right after them
+// (`residual-payments`, Rev 4 A6b = B).
 //
 // D4-A / D5-A: nothing executes until activation. Collection apply plans
 // durable work and starts nothing; the activation inventory is taken after the
@@ -215,6 +217,20 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     aborts: "an undecided residual",
   },
   {
+    // Rev 4, Santi 17 Dec (A6b = B): an approved residual is a NEW accepted
+    // legacy submission with no payment decision, created after `bind`. Its
+    // payment is bound here, by the same sheet / bind / payments check — the
+    // approval file never names a payment. The activation gate (lib/cutover/
+    // activation.ts, postcondition j) refuses while any is unbound.
+    kind: "step",
+    id: "residual-payments",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/registration-ops.ts sheet --out <sheet-residual.csv> (it now lists the newly accepted submissions, each with its parcel's decision_id); a person fills payment on each new submission row (its PaymentIntent, or free); ${TSX} scripts/registration-ops.ts bind --file <sheet-residual.csv> --by <name> --write; then ${TSX} scripts/cutover-registrations.ts --phase payments until exit 0`,
+    needs: [M.m0020, M.m0023],
+    checks: "postconditions j and k empty: every submission in a paid state has a bound payment or an evidenced free",
+    aborts: "exit 1 (a refused binding, or j / k returns a row)",
+  },
+  {
     kind: "step",
     id: "stock-backfill",
     sha: "f4@cutover",
@@ -265,8 +281,8 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     sha: "f4@cutover",
     runs: `${TSX} scripts/f4-activation-inventory.ts --draft <cutover-record.json>; a person reviews every item, removes what must not run (and gives it its native disposition), signs it (by, evidence); then --expected <cutover-record.json>`,
     needs: [M.m0033],
-    checks: "D4-A: every cron's executable population read completely; every item named in the signed record",
-    aborts: "exit ≠ 0: an unnamed executable item, or an incomplete population",
+    checks: "D4-A: every cron's executable population read completely; every item named in the signed record; Rev 4: no undecided ownership (postcondition j)",
+    aborts: "exit ≠ 0: an unnamed executable item, an incomplete population, or a paid-state submission with no bound payment",
   },
   {
     kind: "step",

@@ -33,6 +33,28 @@ vi.mock("@/lib/server/amphoraStock", async () => (await import("./support/amphor
 vi.mock("@/lib/lifecycle/variantSkus", () => ({
   variantSkus: async (ids: readonly string[]) => Object.fromEntries(ids.map((id) => [id, `SKU-${id.split("/").pop()}`])),
 }));
+// A residual approval's terms (lib/settlement/legacyTerms.ts approvedTerms) read the Shopify return by id.
+vi.mock("@/lib/settlement/facts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/settlement/facts")>();
+  return {
+    ...actual,
+    readReturnFacts: async (returnGid: string) => {
+      const orderId = Object.keys(world.returns).find((o) => world.returns[o].some((r) => r.id === returnGid));
+      if (!orderId) return { ok: false as const, error: "no such return" };
+      const lines = world.returns[orderId].find((r) => r.id === returnGid)!.lines;
+      return {
+        ok: true as const,
+        value: {
+          returnGid, status: "OPEN", hasExchangeLineItems: false,
+          returnLines: new Map(lines.map((l) => [l.returnLineItemId, { quantity: l.quantity, processedQuantity: l.quantity }])),
+          reverseByFulfillment: new Map(),
+          fulfillmentByReturnLine: new Map(lines.map((l) => [l.returnLineItemId, `gid://shopify/FulfillmentLineItem/${l.returnLineItemId.split("/").pop()}`])),
+          orderGid: `gid://shopify/Order/${orderId}`, customerGid: null, presentment: null,
+        },
+      };
+    },
+  };
+});
 vi.mock("@/lib/settlement/legacyTerms", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/settlement/legacyTerms")>();
   return {
@@ -826,6 +848,55 @@ describe("D1-A: the cutover sequence, step by step", () => {
     for (const e of Object.values(record.expected)) e!.why = "reviewed";
     expect(judgeActivation(await takeInventory(), { ...record, signedBy: "santi", evidence: "e" }).pass).toBe(true);
   });
+
+  it("Rev 4 (A6b = B): an APPROVED residual's new submission blocks the gate until residual-payments re-prints the sheet and binds it", async () => {
+    // A refunded sibling in 200's parcel: the import leaves it unowned (a residual).
+    await row(22, "200", gid("200"));
+    await q(`UPDATE productsorder SET refunded = true WHERE id = 22`);
+    world.returns["200"] = [{ id: gid("200"), status: "OPEN", lines: manifestOf([21, 22]) }];
+    await decideAndImport();
+    await (await ops()).disposeRow(sys as any, { productsorderId: 51, disposition: "not-a-return", by: "santi", evidence: "e" }, { write: true });
+    await (await ops()).disposeRow(sys as any, { productsorderId: 71, disposition: "paid-outside", by: "santi", evidence: "e" }, { write: true });
+    await (await ops()).disposeSubject(sys as any, { orderId: "700", kind: "shopify_return", subjectId: gid("700"), disposition: "historical-settled", by: "santi", evidence: "e" }, { write: true });
+    expect((await cutover(true)).ok).toBe(true);
+    await toPayments();
+    await (await ops()).bind(sys as any, await operatorSheet(), "santi", { write: true });
+    expect((await payments(true)).ok).toBe(true);
+    await advanceThrough(lastMigration());
+
+    // residual-decisions: the census admits row 22, Santi approves it (the approval file names no payment).
+    const { recordResidualCensus } = await import("@/lib/parcels/cutover");
+    await recordResidualCensus(sys as any, [{ productsorderId: 22, orderId: "200", admits: true, basis: "unpaid", capCents: 5000, cls: "unpaid", reason: null }], "santi");
+    const { recordApprovedLegacySubmission } = await import("@/lib/settlement/legacy");
+    const approved = await recordApprovedLegacySubmission(sys as any, [{ productsorderId: 22, basis: "unpaid", amountCents: 3000, capCents: 5000, approvedBy: "santi" }]);
+    expect(approved).toEqual({ ok: true, submissionId: expect.any(String) });
+    const residual = (approved as { ok: true; submissionId: string }).submissionId;
+
+    // Unbound: postcondition j and the activation gate both refuse.
+    expect((await final()).postconditions.j).toEqual([{ problem: "paid-state submission with no payment and not free", id: residual }]);
+    const { judgeActivation, takeInventory, draftRecord } = await import("@/lib/cutover/activation");
+    const record = draftRecord(await takeInventory());
+    for (const e of Object.values(record.expected)) e!.why = "reviewed";
+    const signedRecord = { ...record, signedBy: "santi", evidence: "e" };
+    const blocked = judgeActivation(await takeInventory(), signedRecord);
+    expect(blocked.pass).toBe(false);
+    expect(blocked.ownershipGaps).toEqual([{ postcondition: "j", problem: "paid-state submission with no payment and not free", id: residual }]);
+
+    // residual-payments: the re-printed sheet lists the new submission with its parcel's decision_id; a person fills its payment.
+    const { sheet, parseSheet, bind } = await ops();
+    const rows = parseSheet(await sheet("200"));
+    const newRow = rows.find((r) => r.subject_kind === "submission" && r.subject_id === residual)!;
+    const [reg] = await q(`SELECT decision_id FROM parcel_registrations WHERE order_id = '200'`);
+    expect(newRow).toMatchObject({ parcel: "200-1", decision_id: String(reg.decision_id), payment: "" });
+    const filled = rows.map((r) => (r.subject_id === residual ? { ...r, payment: "free" } : r));
+    const bound = await bind(sys as any, await csvOf(filled), "santi", { write: true });
+    expect((await ops()).unresolvedOf(bound)).toEqual([]);
+    expect(await q(`SELECT payment_provenance, payment_bound_by FROM return_submissions WHERE id = $1`, [residual]))
+      .toEqual([{ payment_provenance: "free", payment_bound_by: "santi" }]);
+    expect((await payments(true)).ok).toBe(true);
+    expect((await final()).ok).toBe(true);
+    expect(judgeActivation(await takeInventory(), signedRecord).pass).toBe(true);
+  }, 30_000);
 
   it("a tracking collision under 0021's canonical key stops 0021 (nothing changed); releasing the number by hand lets it apply", async () => {
     await decideAndImport();

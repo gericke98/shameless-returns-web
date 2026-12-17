@@ -88,7 +88,26 @@ describe("activation inventory (D4-A)", () => {
       incomplete: [],
       unexpected: [],
       gone: [],
+      ownershipGaps: [],
     });
+  });
+
+  it("Rev 4 (A6b = B): a paid-state submission with no bound payment blocks resume, whatever the record names; binding it lets it pass", async () => {
+    const { judgeActivation, takeInventory } = await activation();
+    const s = await seedSubmission(env.pg);
+    // What a residual approval leaves: an accepted legacy submission with no payment decision.
+    await q(`UPDATE return_submissions SET provenance = 'legacy', payment_provenance = NULL WHERE id = $1`, [s.id]);
+    const inv = await takeInventory();
+    expect(inv.ownershipGaps).toEqual([{ postcondition: "j", problem: "paid-state submission with no payment and not free", id: s.id }]);
+    const verdict = judgeActivation(inv, await signed());
+    expect(verdict.pass).toBe(false);
+    expect(verdict.unexpected).toEqual([]);
+    expect(verdict.ownershipGaps).toHaveLength(1);
+    const { renderActivation } = await activation();
+    expect(renderActivation(inv, verdict)).toContain(`(j) paid-state submission with no payment and not free: ${s.id}`);
+    // The runbook's residual-payments step binds it (`free` here).
+    await q(`UPDATE return_submissions SET payment_provenance = 'free' WHERE id = $1`, [s.id]);
+    expect(judgeActivation(await takeInventory(), await signed()).pass).toBe(true);
   });
 
   it("an approval with NO operation yet is listed (an inventory of operations alone cannot see it) and blocks unless named", async () => {

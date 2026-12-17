@@ -719,3 +719,111 @@ For every phase: the single-fork suite (`npx vitest run --pool=forks --poolOptio
 Q1 (= A, today's full price) and Q2 (= W4) are decided and specified. Nothing in W1, W2 or W4 is left to the
 implementer. Still named, not built: Case 3 (a full-price change after purchase), W3 (discount basis of a
 replacement's later return), D3 expiry at cutover, P-A, the credentialed Shopify smoke test.
+
+## Rev 4.3 — Codex plan round 2, FINAL (`codex_pricing_r2.md`): NOT READY; amendments taken, three A/B for Santi
+
+Codex agrees FOUNDATION: Q1's rule (today's full price, capped depth, BigInt half-up), W1's D4 refusal, W4's
+separate authority table (reusing `settlement_approvals` would bypass OPEN, skip the exchange order and admit on
+recovery: `plan.ts:138,172-230`, `ledger.ts:518-519,1190-1208`), the shared acceptance writer, the command
+conventions, reference-only valuation, the typed funding classification. The cap (2 rounds) is reached; the
+implementation details below are taken, and what changes money policy is listed as A/B for Santi. Where rev 4.3 and
+the sections above differ, rev 4.3 wins.
+
+**Taken (implementation detail):**
+1. **One exact money parser.** `paidUnitFraction` is the only parser for stored paid units; `lineTotalCents`
+   (returned value) is rebuilt on it: `returned = halfUp(P·q, Pd)`, so `"1.005"` → 101 (today's float gives 100).
+   Shopify money fields go through the same parser in `toVariantFact`: `compareAtPrice` JSON `null` → `none`, a
+   valid non-negative decimal → `cents`, field omitted / malformed / negative / more than 2 decimals → `unreadable`;
+   the same for `price` (unreadable → `original-no-price` / `replacement-no-price`). Frozen records are never
+   recomputed. Full refusal order for a different-product line: `replacement-no-price` → `compare-at-unreadable`
+   (replacement) → `original-no-price` → `compare-at-unreadable` (original) → `no-depth`. Results above
+   2^31−1 cents → `invalid-input` before persistence. BigInt via the `BigInt()` constructor (no `123n` literals:
+   `tsconfig.json` targets ES2017). The arithmetic revert-to-prove uses €2.01 at depth ½ (→101) and returned
+   `"1.005"` (→101); `"10.005"` stays as a fractional-input test.
+2. **Approval identity complete.** `legacy_terms_approvals` gains `return_id text NOT NULL` (the Shopify return the
+   decision was for, frozen; `productsorder.return_id` is mutable) and a composite FK
+   `(submission_id, productsorder_id) REFERENCES submission_lines (submission_id, productsorder_id)`. Arguments:
+   duplicate session ids, a `--funded` id not in the basket, a missing `--funded` for a required row, out-of-range
+   integers → refused by name. Ids compared in canonical form (variant GIDs via `variantGid`).
+3. **Resume before eligibility.** Order: arguments → order ownership of every id → standing W4 approvals of these
+   ids (accepted submission) → if any: exactly one submission, exact membership, every decision field equal
+   (pay, funded allocations, sessions, by, evidence, return) → print it and exit 0; partial or different → refused
+   (`approval-partly-recorded:<id>`, `approval-differs:<id>`). Only with no standing approval does refusal 2
+   (population) run. A cancelled W4 submission's approval is history: it neither resumes nor blocks.
+4. **The reviewed basket is what is written.**
+   - The dry run prints a `--terms <digest>`: sha256 over the canonical JSON of the snapshot (every row of the
+     basket with `id, order_id, lineItemId, return_id, return_line_item_id, action, variant_id, new_variant_id,
+     quantity, price, credit, confirmed, refunded`; the order's `returnMethod`) plus the stated pay, funding and
+     sessions. `--write` requires `--terms` and refuses `terms-changed: re-run the dry run` if the digest it
+     recomputes differs. Santi approves the dry run he read, and only that.
+   - The write is the existing transaction pattern (`writeDb(cap).transact`): `pg_advisory_xact_lock` on the order
+     id, `SELECT … FOR UPDATE` on ALL of the order's rows in id order, then the guarded statement, whose guard
+     re-establishes in SQL with null-safe `IS NOT DISTINCT FROM`: every snapshot column of every basket row, that
+     the order has NO other row that would join the basket (same return, confirmed, unrefunded, with action and
+     return line, in no accepted submission and no standing reconciliation), `noAcceptedSubmission`,
+     `noStandingReconciliation`. Exact counts are checked after (lines = basket size, audit = basket size).
+5. **Stripe funding is one shared session budget.** New table `legacy_terms_funding` (`submission_id`,
+   `productsorder_id`, `stripe_session_id`, `session_amount_cents > 0`, `funded_cents > 0`, `by`, `evidence`,
+   FK to the approval row; unique (`submission_id`,`productsorder_id`,`stripe_session_id`)). A session's budget is
+   `amount_total − Σ replacement_funding_decisions.funded_cents − Σ legacy_terms_funding.funded_cents` (rows of
+   cancelled W4 submissions included: the money was allocated). Both writers — W4 and `fundReplacementLine`
+   (`lib/settlement/replacementFunding.ts`, whose budget CTE gains the second sum) — take
+   `pg_advisory_xact_lock(hashtext('stripe-session:' || id))` per session in sorted order and re-check the budget
+   in the write. W4 refuses a session bound by `effectDecisions()` to a different productsorder line
+   (`funding-bound-elsewhere:<session>`) or excluded; `legacyFundingOf` returns the binding instead of folding it
+   to its order. Currency must be EUR (`funding-currency`). An operator states 0 by giving no `--funded` only when
+   the classification is "no paid session". A row's `stripe_funded_cents` = Σ its allocations. Tests:
+   sequential and concurrent overspend across two W4 baskets and across W4 + `fundReplacementLine`.
+6. **Exchange readiness at approval.** W4 reads the return once (`readReturnFacts`) and refuses, per row:
+   `native-exchange` (return has exchange line items), `return-quantity:<id>`, `return-line-processed:<id>`
+   (any processed quantity: W4 creates a new obligation only on an unprocessed line), duplicate return-line
+   identities. A CAMBIO whose replacement variant is `absent` stays refused (rev 4.2 #5).
+7. **Customer display has two states.** `ConfirmedAmount` gains `operator-approved` (W4 approval, submission not
+   settled): it reuses the existing "amount on record unavailable" copy (no new text). `operator-settled` is
+   shown for a W4 line only once its submission line is settled. `lib/valuationDisplay.ts` maps both.
+8. **The rebase contract** (onto `0e671df`): one `admissionBasketOf` (main's `legacyBasketFor` deleted, callers
+   moved). Main's prospective legacy valuation in `prepareAdmission` (`admission.ts:190-197,284-317`) is replaced
+   by W1's DB-only classification: a D4 refusal returns no evidence reads, no gaps, no simulated or accepted
+   demand. Evidence observation stays for persisted submissions. `uncachedLegacyDeps = { feeTable: readFeeTable,
+   variantFacts: readVariantFacts }`; the catalogue stays only in the census's `CensusDeps`.
+   `autoApprovePreview`, the protected-submissions read and `reconcile-legacy.ts` are updated to the signatures.
+   `legacy-unapproved` rows are classified BEFORE the cap is applied in armed, unarmed and preview paths
+   (`autoApprovePreview.ts:545-566` slices first today). "Zero Shopify reads and zero writes" is scoped to the D4
+   lookup itself; armed mode still enqueues its durable alert.
+9. **Migration `drizzle/0016b_legacy_terms_approvals.sql`** (not 0017: F4 reserves 0017-0027 and
+   `tests/strayCancelMigration.test.ts` asserts the main sequence). It creates `legacy_terms_approvals` and
+   `legacy_terms_funding`. Registered in `tests/support/settlementDb.ts`; the compatibility test applies it twice
+   after 0016a and before the F4 fixtures and checks approval and funding rows survive.
+10. **W4 completion criteria, added:** resume before eligibility and after settlement; concurrent identical,
+    conflicting and overlapping approvals; a sibling row joining the basket between dry run and write; a changed
+    digest; funding budget exhaustion across commands; `approvalsAwaitingAdmission` never lists W4; mixed
+    refund+exchange and credit baskets through admission, exchange_order done and `replacement_lines`; a later
+    return of a W4 replacement (per the Santi decision below); pending vs settled display; the migration
+    compatibility test; the rebased forecast. The `settlement_approvals` substitution mutation uses a positive-pay
+    exchange, so it reaches the behaviour (an even swap would fail 0010's `amount_cents > 0` first).
+11. **Census is a dated baseline.** 76 rows / 72 baskets / 65 orders is the 15 Dec count; the rev 4.1 split
+    "56 refunds, 21 exchanges" sums to 77 and is re-counted by the census at cutover. Baskets whose parcel never
+    arrives never reach the cron's D4 alert, so the census (not the alert) is the operational list.
+
+**Wording corrected:** a `settlement_approvals` row can also plan `process_goods` on an OPEN, unprocessed line
+(`plan.ts:183-221`), and its admission is attempted, not guaranteed.
+
+**Open — decisions for Santi (the build of W4 waits for them; W1 and W2 do not):**
+- **S1. What a W4 cheaper exchange leaves refundable.** Today a later return of a replacement refunds
+  `returned + funded` of the original line (`db/replacementLines.ts:144-161`); it never subtracts what the customer
+  was already paid back. A W4 exchange with pay > 0 (e.g. €55 back, €10 paid as the difference) would let a later
+  return refund €55 again: €65 out for €55 in.
+  - A (recommended): record the refundable value of each replacement explicitly as `returned − pay + funded`,
+    and use it for later returns, in this build. It is the root fact, and it is the same separation W3 names.
+  - B: W4 approves only even exchanges (pay 0 on exchange rows); a cheaper exchange's difference is handled by hand.
+- **S2. A customer cancelling a W4-approved basket.** The legacy refund fallback (`lib/server/refundPayment.ts:47-104`)
+  can pick an order-level payment and refund all of it.
+  - A (recommended): cancelling a W4 submission answers "needs support" before any claim or external call; the
+    operator cancels. Simple, and the population is a fixed 72 baskets.
+  - B: build a safe self-cancel (only when payment ownership is explicit data).
+- **S3. The dashboard's manual "settle" (`settleRow`) before the parcel arrives.** It has no receipt check for any
+  submission today.
+  - A (recommended): keep it as the operator's existing authority for every submission, W4 included, and correct
+    the plan's wording ("settles on receipt via auto-approve, or when an operator settles it"). A receipt check for
+    W4 only would be a special case.
+  - B: add a receipt requirement to `settleRow` for all submissions (changes today's behaviour).

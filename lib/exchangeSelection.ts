@@ -45,6 +45,27 @@ export const productOwningVariant = (
 };
 
 /**
+ * The products the picker offers from — THE offer authority, one product per
+ * product id (plan rev 4.5 F3): the catalogue's (the offer list), else the
+ * page-loaded original's (`loaded`: each line's garment as the page read it,
+ * once per product, which may be outside the offer list's pages).
+ * `resolveIntent` looks products up here, and the wizard projects each
+ * variant's offer facts from exactly these products, so a size is priced
+ * from the product the picker shows — never from a second read of it that
+ * happens to come later in an array.
+ */
+export function offerProducts(
+  catalogue: readonly Product[],
+  loaded: ReadonlyArray<Product | null | undefined>
+): Product[] {
+  const key = (p: Product) => productGid(p.id) ?? p.id;
+  const byId = new Map<string, Product>();
+  for (const p of catalogue) if (!byId.has(key(p))) byId.set(key(p), p);
+  for (const p of loaded) if (p && !byId.has(key(p))) byId.set(key(p), p);
+  return Array.from(byId.values());
+}
+
+/**
  * What the customer wants, as ids. Never a resolved result: it is resolved
  * against the current catalogue on every render.
  */
@@ -97,8 +118,8 @@ const offeredOrNone = (product: Product, variant: Variant | undefined): Exchange
 
 /**
  * Resolve an intent against the CURRENT catalogue. A product is looked up by
- * id in the catalogue, then in `loaded` (the original garment as the page
- * loaded it, null when it was not) when the ids match:
+ * id in `offerProducts(catalogue, [loaded])`: the catalogue's, else `loaded`
+ * (the original garment as the page loaded it, null when it was not):
  *   - persisted: the product owning the saved variant (canonical id match);
  *     that variant while offered, else no size — chosen again. Not found:
  *     nothing chosen on the original garment, recovered as soon as the
@@ -113,8 +134,11 @@ export function resolveIntent(
   loaded: Product | null | undefined,
   catalogue: Product[]
 ): ExchangeSelection {
-  const byId = (id: string | null) =>
-    id ? catalogue.find((p) => p.id === id) ?? (loaded?.id === id ? loaded : null) : null;
+  const products = offerProducts(catalogue, [loaded]);
+  const byId = (id: string | null) => {
+    const wanted = id ? productGid(id) ?? id : null;
+    return wanted ? products.find((p) => (productGid(p.id) ?? p.id) === wanted) ?? null : null;
+  };
   const originalNow = byId(originalId(line));
   const variantIn = (product: Product, id: string) => {
     const wanted = variantGid(id);
@@ -123,9 +147,7 @@ export function resolveIntent(
 
   switch (intent.kind) {
     case "persisted": {
-      const owner =
-        productOwningVariant(catalogue, intent.variantId) ??
-        productOwningVariant(originalNow ? [originalNow] : [], intent.variantId);
+      const owner = productOwningVariant(products, intent.variantId);
       if (!owner) return { product: originalNow, variant: null };
       return offeredOrNone(owner, variantIn(owner, intent.variantId));
     }

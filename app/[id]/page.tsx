@@ -40,12 +40,19 @@ async function fetchOrderWithProducts(orderId: string) {
     return null;
   }
 
+  // ONE read per product (rev 4.5 F3): two lines of the same garment share
+  // the same product, so the picker and its offer facts have one source for it.
+  const reads = new Map<string, ReturnType<typeof getProduct>>();
+  const productOf = (id: string) => {
+    if (!reads.has(id)) reads.set(id, getProduct(id));
+    return reads.get(id)!;
+  };
   const productsWithDetails = await Promise.all(
     order.products.map(async (product) => {
       // Display only (image, title, the picker's sizes of the same garment).
       // Null when Shopify no longer has the product: the line still renders,
       // and its valuation refuses it from the facts (original-absent).
-      const productDetails = await getProduct(product.productId.toString());
+      const productDetails = await productOf(product.productId.toString());
       return {
         ...product,
         newp: productDetails ?? undefined,

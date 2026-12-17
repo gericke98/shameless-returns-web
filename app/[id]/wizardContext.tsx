@@ -9,6 +9,7 @@ import { createContext, useCallback, useContext, useMemo, useReducer, useState }
 import type { Tender } from "@/lib/agreement";
 import { valueBasket, type BasketValuation, type LineValuation } from "@/lib/basket";
 import { offerFacts, withDirectFacts, type VariantFacts } from "@/lib/variantFacts";
+import { offerProducts } from "@/lib/exchangeSelection";
 import { confirmedAmountOf, type ConfirmedAmount } from "@/lib/confirmedAmounts";
 import { shownTermsOf, type ShownTerms } from "@/lib/shownTerms";
 import {
@@ -102,15 +103,13 @@ export function PortalWizardProvider({
   const { setDraft } = useDeliveryDraft();
 
   // Every product that supplies picker options goes through the one fact
-  // mapper: the offer list AND each line's original garment as the page
-  // loaded it (`newp`, which may be outside the offer list's pages), so every
-  // size the picker offers is priced. Direct reads take precedence (R3).
+  // mapper: exactly the products the picker shows (`offerProducts`, rev 4.5
+  // F3) — the offer list's, else each line's original garment as the page
+  // loaded it (`newp`, which may be outside the offer list's pages) — so every
+  // size the picker offers is priced from the product it is shown on. Direct
+  // reads take precedence (R3).
   const facts = useMemo(
-    () =>
-      withDirectFacts(
-        offerFacts([...allProducts, ...items.flatMap((item) => (item.newp ? [item.newp] : []))]),
-        directFacts
-      ),
+    () => withDirectFacts(offerFacts(offerProducts(allProducts, items.map((item) => item.newp))), directFacts),
     [allProducts, items, directFacts]
   );
   const valuation = useMemo(() => valueBasket(items, facts), [items, facts]);

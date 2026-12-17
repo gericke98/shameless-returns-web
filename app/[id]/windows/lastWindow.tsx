@@ -80,9 +80,6 @@ const LastWindowBase = ({ items, onItemChange, allProducts }: Props) => {
             final={true}
             payout={wizard.payout}
             allProducts={allProducts}
-            // The lane chosen on step 2. Without it the box and the paragraph
-            // beneath it disagree by exactly the return leg.
-            method={wizard.method}
           />
         )}
         {finalTotal < 0 ? (

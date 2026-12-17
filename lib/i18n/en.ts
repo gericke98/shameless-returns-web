@@ -144,14 +144,6 @@ export const en: Dictionary = {
     refundDelayBold: "it can take up to 15 days",
     refundDelayEnd: "for you to receive your money.",
   },
-  method: {
-    title: "How would you like to send it?",
-    ourLabel: "We ship it",
-    selfLabel: "I'll ship it myself",
-    selfHint:
-      "You choose the carrier and pay the postage. Afterwards you tell us the tracking number.",
-    free: "free",
-  },
   tracking: {
     title: "Tell us the tracking number",
     intro:
@@ -204,6 +196,8 @@ export const en: Dictionary = {
     stockUnreadable: "We could not check our stock just now. Please try again in a few minutes.",
     outsideWindow: "Returns and exchanges can only be processed within 15 days of receiving your order, and that period has ended.",
     noDeliveryDate: "Please contact hello@shamelesscollective.com with your order number to return items from this order.",
+    selfBookingWithdrawn:
+      "Shipping it yourself is no longer available. Reload the page to continue: we'll take care of the shipping.",
     incomplete: "Please fill in every required address field.",
     invalidDelivery: "Please check the delivery address for the exchange.",
   },

@@ -1,52 +1,55 @@
-// Pure — no db, no env, no network. Which shipping lanes a return may use, and
-// which of them the customer is allowed to pick, so the whole matrix is
-// testable without standing up an order or a carrier.
+// Pure — no db, no env, no network. Which shipping lanes a return may use, so
+// the whole matrix is testable without standing up an order or a carrier.
 
 import { isInternationalOrder } from "@/lib/countries";
 
+/**
+ * Every lane a return has ever been booked on. "SELF" (the customer ships with
+ * their own carrier) stays here because stored rows (`orders.return_method`,
+ * `return_submissions.return_method`) and every follow-up path for them —
+ * tracking entry, verification, the ops review, nudges, receipt, settlement —
+ * still read it.
+ */
 export type ReturnMethod = "CORREOS" | "AMPHORA" | "SELF";
 
 /**
- * The lane we would choose for this order if the customer expressed no
- * preference — i.e. exactly what `createReturnShipment` did before self-booking
- * existed. Kept identical on purpose: with no SELF claim, behaviour must not
- * change for anybody.
+ * The lanes a NEW return may be booked on. Santi, 17 Dec 2026: SELF is no
+ * longer offered (of 69 SELF submissions, 21 were cancelled and 7 held).
+ * Code that builds a new agreement takes this type, so SELF cannot reach it.
+ */
+export type NewReturnMethod = Exclude<ReturnMethod, "SELF">;
+
+/** Why a submit's method claim was refused. */
+export type ReturnMethodRefusal = "self-booking-withdrawn";
+
+/**
+ * The lane for a new return: decided by the address alone. Spain drops the
+ * parcel at Correos; elsewhere Amphora collects it, when that lane is enabled.
  */
 export function defaultMethodFor(
   country: string | null | undefined,
   amphoraEnabled: boolean
-): ReturnMethod {
+): NewReturnMethod {
   return isInternationalOrder(country) && amphoraEnabled ? "AMPHORA" : "CORREOS";
 }
 
 /**
- * Self-booking is offered only where our own return leg costs the customer
- * something. Where our label is already free it could only cost them more, and
- * it would generate untracked parcels for no benefit.
- */
-export function selfBookingOffered(returnLegCents: number): boolean {
-  return returnLegCents > 0;
-}
-
-/**
- * The lane to actually use, given what the client claimed.
+ * The lane to book for a new return, given what the client claimed.
  *
- * SELF is the ONLY method a customer may choose. Everything else is decided by
- * their address, so a claim of "CORREOS" or "AMPHORA" is either noise or an
- * attempt to book a lane we do not run for that country — both are ignored in
- * favour of the default.
+ * No lane is the customer's to choose: a claim of "CORREOS" or "AMPHORA" is
+ * either a tab from before the choice was removed or an attempt to book a lane
+ * we do not run for that country, and is ignored in favour of the address.
  *
- * The fee is re-derived from the RESULT of this function, never from the claim,
- * which is what stops a client asking for SELF on a free return to shed the
- * return leg of an exchange.
+ * A claim of "SELF" is refused, not ignored. It comes from a tab opened before
+ * SELF was withdrawn (or a crafted request), and that customer expects to ship
+ * the parcel themselves: booking one of our lanes instead would create a real,
+ * uncancellable parcel they did not ask for.
  */
 export function resolveReturnMethod(
   claimed: unknown,
   country: string | null | undefined,
-  amphoraEnabled: boolean,
-  returnLegCents: number
-): ReturnMethod {
-  const fallback = defaultMethodFor(country, amphoraEnabled);
-  if (claimed !== "SELF") return fallback;
-  return selfBookingOffered(returnLegCents) ? "SELF" : fallback;
+  amphoraEnabled: boolean
+): { ok: true; method: NewReturnMethod } | { ok: false; reason: ReturnMethodRefusal } {
+  if (claimed === "SELF") return { ok: false, reason: "self-booking-withdrawn" };
+  return { ok: true, method: defaultMethodFor(country, amphoraEnabled) };
 }

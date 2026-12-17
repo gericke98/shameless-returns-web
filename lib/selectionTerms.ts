@@ -7,15 +7,18 @@
 // `calculatePrices`, which ignored the return method, while the server asked
 // `buildAgreement` with it, so "Lo envío yo" could turn "nothing comes back"
 // into "money comes back" on one side only (#312875 class).
+//
+// A new selection is never self-booked: SELF was withdrawn for new returns on
+// 17 Dec 2026 (lib/returnMethods.ts). An existing SELF return is priced by its
+// stored agreement, or by lib/settlement/legacyTerms.ts.
 import type { valueBasket } from "@/lib/basket";
 import { buildAgreement, type Agreement, type Tender } from "@/lib/agreement";
 import { resolveFee, type FeeLegs } from "@/lib/fees";
-import type { ReturnMethod } from "@/lib/returnMethods";
 
 export type ValuedBasket = ReturnType<typeof valueBasket>;
 
 export type SelectionTerms = {
-  /** resolveFee's answer: both legs, before the self-booked subtraction. */
+  /** resolveFee's answer: both legs. */
   readonly fee: ReturnType<typeof resolveFee>;
   /** returned − replacement − charged fee, in cash cents. Positive: we owe. */
   readonly netCents: number;
@@ -33,7 +36,6 @@ export type SelectionTerms = {
 export function selectionTerms(
   basket: ValuedBasket,
   legs: FeeLegs,
-  method: ReturnMethod,
   payout: Tender | null
 ): SelectionTerms {
   const fee = resolveFee(legs, basket);
@@ -43,9 +45,7 @@ export function selectionTerms(
       returnLegCents: fee.returnLegCents,
       outboundLegCents: fee.outboundLegCents,
       feeCents: fee.feeCents,
-      // A self-booked return pays its own courier, so it is billed the
-      // outbound leg alone (lib/agreement.ts).
-      selfBooked: method === "SELF",
+      selfBooked: false,
       tender,
     });
 

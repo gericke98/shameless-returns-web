@@ -7,11 +7,7 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { getOrderById, getOrderDeliveries } from "@/db/queries";
 import { returnWindow } from "@/lib/returnWindow";
-import { getFeeTable } from "@/db/fees";
-import { defaultMethodFor, resolveReturnMethod, type ReturnMethod } from "@/lib/returnMethods";
-import { loadBasket } from "@/lib/loadBasket";
-import { resolveFee } from "@/lib/fees";
-import { feeLegsForOrder } from "@/lib/feeLegs";
+import { resolveReturnMethod, type ReturnMethodRefusal } from "@/lib/returnMethods";
 import { confirmSubmission, revertFinalOrder } from "@/lib/submissionConfirmation";
 import type { ProposalRefusal } from "@/lib/submissionProposal";
 import { ok, refuse, type HandlerResult } from "@/lib/actionResult";
@@ -32,51 +28,23 @@ export const submitReturnInput = z.strictObject({
   expectedOrderId: z.string(),
   /** Null when no payout step was shown (nothing comes back to the customer). */
   payout: z.enum(["refund", "credit"]).nullable(),
-  /** A claim: the server resolves the real lane (`decideMethod`). */
-  method: z.enum(["CORREOS", "AMPHORA", "SELF"]),
+  /**
+   * A claim, sent only by a tab opened before the method choice was removed
+   * (17 Dec 2026): the address decides the lane, and "SELF" is refused
+   * (`resolveReturnMethod`). Kept in the schema so such a tab gets that clear
+   * refusal rather than `invalid-input`.
+   */
+  method: z.enum(["CORREOS", "AMPHORA", "SELF"]).optional(),
 });
 
 /** `outside-window` / `no-delivery-date`: the return window (lib/returnWindow.ts)
  *  is checked again here, because a customer with an earlier return keeps
  *  portal access after the window closes and must not start a new one. */
-export type SubmitReturnRefusal = ProposalRefusal | "outside-window" | "no-delivery-date";
-
-/**
- * What the customer's claimed method actually resolves to, and the return-leg
- * price that decides whether SELF was even on offer.
- *
- * Derived server-side from the order and the fee table, never from the claim —
- * the same rule `createStripeUrl` applies to the amount.
- *
- * `resolveReturnMethod` only needs the fee table to arbitrate a SELF claim —
- * every other case, including no claim at all, resolves from the address
- * alone via `defaultMethodFor`. Short-circuiting there keeps every non-SELF
- * submit exactly as cheap (one `getOrderById`, no basket, no fee lookup) as it
- * was before self-booking existed.
- */
-async function decideMethod(id: VerifiedOrderId, claimed: ReturnMethod): Promise<ReturnMethod> {
-  const amphoraEnabled = process.env.AMPHORA_INTL_RETURNS_ENABLED === "true";
-
-  if (claimed !== "SELF") {
-    const order = await getOrderById(id);
-    return defaultMethodFor(order?.shippingCountry, amphoraEnabled);
-  }
-
-  const loaded = await loadBasket(id);
-  if (!loaded) return "CORREOS";
-
-  const { order, basket } = loaded;
-  const feeTable = await getFeeTable();
-  // Only `returnLegCents` is read here — the return method is a decision about
-  // the parcel coming back, not about where the replacement goes — but the real
-  // legs are passed rather than sameZone so that a later reader of
-  // `outboundLegCents` on this path gets the truth rather than a plausible
-  // wrong number.
-  const legs = feeLegsForOrder(feeTable, order);
-  const { returnLegCents } = resolveFee(legs, basket);
-
-  return resolveReturnMethod(claimed, order.shippingCountry, amphoraEnabled, returnLegCents);
-}
+export type SubmitReturnRefusal =
+  | ProposalRefusal
+  | ReturnMethodRefusal
+  | "outside-window"
+  | "no-delivery-date";
 
 /**
  * The free lane's equivalent of the webhook's `alertPaidButNoReturn`.
@@ -166,6 +134,21 @@ export async function submitReturnHandler(
   const id = ctx.orderId;
   const isCredit = input.payout === null ? null : input.payout === "credit";
 
+  // The lane, decided from the order's address before anything is written,
+  // booked or charged, and before the window: a SELF claim (withdrawn 17 Dec
+  // 2026) is refused here, whatever the order.
+  const order = await getOrderById(id);
+  const decided = resolveReturnMethod(
+    input.method,
+    order?.shippingCountry,
+    process.env.AMPHORA_INTL_RETURNS_ENABLED === "true"
+  );
+  if (!decided.ok) {
+    await alertSubmitRefused(id, isCredit, decided.reason);
+    return refuse(decided.reason);
+  }
+  const method = decided.method;
+
   // The window, before anything is written, booked or charged. A failed
   // Shopify read throws: the customer is told to try again, never refused.
   const window = returnWindow(await getOrderDeliveries(id), new Date());
@@ -180,15 +163,9 @@ export async function submitReturnHandler(
   // Resolved and persisted before createStripeUrl for the same reason as the
   // locale above: the webhook has no session and no client state, so the row
   // is the only channel that survives the redirect.
-  let method = await decideMethod(id, input.method);
-  // If the write did not land, the webhook cannot know the customer chose SELF
-  // — it will read a null column and book the address-derived lane. Pricing
-  // must follow the lane we will actually book, or the customer pays the
-  // outbound leg only and then gets a full Correos/Amphora booking on top.
-  if (!(await persistReturnMethod(id, method)) && method === "SELF") {
-    const order = await getOrderById(id);
-    method = defaultMethodFor(order?.shippingCountry, process.env.AMPHORA_INTL_RETURNS_ENABLED === "true");
-  }
+  // If the write does not land, the webhook reads a null column and books the
+  // address-derived lane, which is this same lane.
+  await persistReturnMethod(id, method);
 
   // Whether the customer owes anything is decided server-side, inside
   // createStripeUrl, which also saves the agreement as a submission. A null

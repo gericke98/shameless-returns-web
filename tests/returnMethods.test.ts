@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  defaultMethodFor,
-  resolveReturnMethod,
-  selfBookingOffered,
-} from "@/lib/returnMethods";
+import { defaultMethodFor, resolveReturnMethod } from "@/lib/returnMethods";
 
 describe("defaultMethodFor", () => {
   it("routes Spain to Correos", () => {
@@ -21,41 +17,31 @@ describe("defaultMethodFor", () => {
   });
 });
 
-describe("selfBookingOffered", () => {
-  it("is offered when the return leg costs the customer money", () => {
-    expect(selfBookingOffered(650)).toBe(true);
-  });
-
-  it("is hidden when our own return leg is free", () => {
-    // Self-booking could only cost them more, so offering it would invite
-    // people to pay postage they did not need to pay.
-    expect(selfBookingOffered(0)).toBe(false);
-  });
-});
-
 describe("resolveReturnMethod", () => {
-  it("honours a valid SELF claim when it is offered", () => {
-    expect(resolveReturnMethod("SELF", "Italy", true, 650)).toBe("SELF");
+  // Santi, 17 Dec 2026: SELF is no longer offered for a new return. A claim
+  // of it (a tab opened before the deploy, a crafted request) is refused, never
+  // quietly swapped for one of our lanes: that would book a real, uncancellable
+  // parcel the customer did not ask for.
+  it("refuses a SELF claim, wherever the order is", () => {
+    expect(resolveReturnMethod("SELF", "Italy", true)).toEqual({ ok: false, reason: "self-booking-withdrawn" });
+    expect(resolveReturnMethod("SELF", "Spain", true)).toEqual({ ok: false, reason: "self-booking-withdrawn" });
+    expect(resolveReturnMethod("SELF", "Italy", false)).toEqual({ ok: false, reason: "self-booking-withdrawn" });
   });
 
-  it("refuses SELF where it is not offered", () => {
-    // The amount is never taken from the client; neither is the right to
-    // claim a lane that would reduce it.
-    expect(resolveReturnMethod("SELF", "Italy", true, 0)).toBe("AMPHORA");
-  });
-
-  it("ignores an unknown method rather than trusting it", () => {
-    expect(resolveReturnMethod("FREE_PLEASE", "Spain", true, 650)).toBe("CORREOS");
-  });
-
-  it("ignores a non-string claim", () => {
-    expect(resolveReturnMethod(undefined, "Spain", true, 650)).toBe("CORREOS");
-    expect(resolveReturnMethod({ method: "SELF" }, "Spain", true, 650)).toBe("CORREOS");
+  it("resolves no claim to the address lane", () => {
+    expect(resolveReturnMethod(undefined, "Spain", true)).toEqual({ ok: true, method: "CORREOS" });
+    expect(resolveReturnMethod(undefined, "Italy", true)).toEqual({ ok: true, method: "AMPHORA" });
   });
 
   it("never lets the client pick our own lanes either", () => {
     // A Spanish order claiming AMPHORA would book a collection we do not
-    // offer domestically. Only SELF is the customer's to choose.
-    expect(resolveReturnMethod("AMPHORA", "Spain", true, 650)).toBe("CORREOS");
+    // offer domestically. The address decides.
+    expect(resolveReturnMethod("AMPHORA", "Spain", true)).toEqual({ ok: true, method: "CORREOS" });
+    expect(resolveReturnMethod("CORREOS", "Italy", true)).toEqual({ ok: true, method: "AMPHORA" });
+  });
+
+  it("ignores an unknown or non-string claim rather than trusting it", () => {
+    expect(resolveReturnMethod("FREE_PLEASE", "Spain", true)).toEqual({ ok: true, method: "CORREOS" });
+    expect(resolveReturnMethod({ method: "SELF" }, "Spain", true)).toEqual({ ok: true, method: "CORREOS" });
   });
 });

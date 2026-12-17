@@ -9,7 +9,6 @@
 // reproduced 2026-11-24). Here no event can skip it: which steps exist is
 // derived from the current terms every time, never counted.
 import type { Tender } from "@/lib/agreement";
-import type { ReturnMethod } from "@/lib/returnMethods";
 
 export type Step = "items" | "address" | "payout" | "summary";
 
@@ -18,7 +17,6 @@ export type WizardState = {
   readonly step: Step;
   /** Null until chosen on the payout step; voided by anything that reprices. */
   readonly payout: Tender | null;
-  readonly method: ReturnMethod;
 };
 
 /** What the wizard needs to know about the selection right now. */
@@ -37,19 +35,18 @@ export type WizardEvent =
   /**
    * The selection went from something to nothing. Navigation starts over: a
    * customer who clears everything and picks again walks every step again
-   * (the delivery address, the method), instead of landing back where they
+   * (the delivery address), instead of landing back where they
    * left off.
    */
   | { type: "selectionEmptied" }
   /** The address form was saved. Its delivery address can reprice the outbound leg. */
   | { type: "addressSaved"; ctx: WizardContext }
-  | { type: "methodChanged"; method: ReturnMethod }
   | { type: "payoutChosen"; payout: Tender }
   /** The server refused the submit because a payout is required (safety net). */
   | { type: "payoutRefused" };
 
-export function initialWizard(method: ReturnMethod): WizardState {
-  return { step: "items", payout: null, method };
+export function initialWizard(): WizardState {
+  return { step: "items", payout: null };
 }
 
 /**
@@ -145,9 +142,6 @@ export function wizardReducer(state: WizardState, event: WizardEvent): WizardSta
       const after = repriced(state);
       return { ...after, step: stepAfter("address", event.ctx) };
     }
-    case "methodChanged":
-      if (event.method === state.method) return state;
-      return { ...repriced(state), method: event.method };
     case "payoutChosen":
       return { ...state, payout: event.payout };
     case "payoutRefused":

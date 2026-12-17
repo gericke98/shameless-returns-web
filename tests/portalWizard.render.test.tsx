@@ -136,14 +136,6 @@ async function toAddress(user: ReturnType<typeof userEvent.setup>) {
   expect(heading(en.second.title)).not.toBeNull();
 }
 
-async function chooseSelfBooking(user: ReturnType<typeof userEvent.setup>) {
-  const radio = screen
-    .getByText(en.method.selfLabel)
-    .closest("label")
-    ?.querySelector('input[type="radio"]');
-  await user.click(radio as Element);
-}
-
 beforeEach(() => {
   window.scrollTo = vi.fn() as any;
   saveAddress.mockResolvedValue({ ok: true, value: {} });
@@ -217,25 +209,12 @@ describe("the portal wizard", () => {
     expect(heading(en.last.title)).not.toBeNull();
     expect(heading(en.last.refundTitle)).not.toBeNull();
     await user.click(submitButton()!);
-    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: "refund", method: "CORREOS" });
+    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: "refund" });
   });
 
-  // The second route: €4 back before a €5 fee. With our courier nothing comes
-  // back, so there is no payout step; self-booking drops the return leg and
-  // €4 comes back. The choice now lives on the address step, before the
-  // payout step decides whether it exists.
-  it("self-booking that makes money come back brings in the payout step", async () => {
-    const user = userEvent.setup();
-    renderPortal("4.00");
-    await toAddress(user);
-    await chooseSelfBooking(user);
-
-    await user.click(continueButton());
-
-    await waitFor(() => expect(heading(en.third.title)).not.toBeNull());
-    expect(submitButton()).toBeNull();
-  });
-
+  // €4 back before a €5 fee: nothing comes back, so there is no payout step.
+  // (Self-booking, which dropped the return leg and made €4 come back, was
+  // withdrawn for new returns on 17 Dec 2026.)
   it("with our courier the same basket skips the payout step and shows no tender", async () => {
     const user = userEvent.setup();
     renderPortal("4.00");
@@ -249,24 +228,39 @@ describe("the portal wizard", () => {
     expect(heading(en.last.refundTitle)).toBeNull();
     expect(heading(en.last.creditTitle)).toBeNull();
     await user.click(submitButton()!);
-    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: null, method: "CORREOS" });
+    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: null });
   });
 
-  it("self-booking is threaded to submit, and the total drops the return leg", async () => {
+  // Santi, 17 Dec 2026: SELF is no longer offered for a new return.
+  it("offers no way to ship it yourself, and submits no method: the address decides", async () => {
     const user = userEvent.setup();
     renderPortal();
     await toAddress(user);
-    await chooseSelfBooking(user);
+    expect(screen.queryByText(/ship it myself/i)).toBeNull();
+    expect(screen.queryByRole("radio")).toBeNull();
+
     await user.click(continueButton());
     await waitFor(() => expect(heading(en.third.title)).not.toBeNull());
     await user.click(screen.getByText(en.third.originalPayment));
     await user.click(continueButton());
 
-    // €50 back, not €45: the customer pays their own courier.
-    expect(screen.queryByText("€45.00")).toBeNull();
-    expect(screen.queryByText("-€5.00")).toBeNull();
+    // €50 back less our €5 return leg.
+    expect(screen.queryAllByText("€45.00").length).toBeGreaterThan(0);
     await user.click(submitButton()!);
-    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: "refund", method: "SELF" });
+    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: "refund" });
+  });
+
+  it("a stale SELF refusal tells the customer to reload, not the crash screen", async () => {
+    const user = userEvent.setup();
+    returnFunction.mockResolvedValue({ ok: false, reason: "self-booking-withdrawn" });
+    renderPortal("4.00");
+    await toAddress(user);
+    await user.click(continueButton());
+    await waitFor(() => expect(heading(en.last.title)).not.toBeNull());
+
+    await user.click(submitButton()!);
+
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", en.action.selfBookingWithdrawn);
   });
 
   it("a server refusal for a missing payout returns to the payout step, not the crash screen", async () => {
@@ -320,7 +314,7 @@ describe("the portal wizard", () => {
 
   // Codex review, 2026-11-24: clearing the only item used to keep the old
   // step, so picking again jumped straight back to the summary, past the
-  // address step and the method choice.
+  // address step.
   it("emptying the selection starts the walk over", async () => {
     const user = userEvent.setup();
     const view = renderPortal("4.00");

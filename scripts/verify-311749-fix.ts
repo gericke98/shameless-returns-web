@@ -42,7 +42,7 @@ import {
 } from "@/lib/replacementPricing";
 import { feesForCountry, feesForWeight, resolveFee, sameZone, centsToEuros } from "@/lib/fees";
 import { resolveZone } from "@/lib/zones";
-import { defaultMethodFor, selfBookingOffered } from "@/lib/returnMethods";
+import { defaultMethodFor } from "@/lib/returnMethods";
 import type { OrderItem, Product } from "@/types";
 import { describeErrorWithStack } from "@/lib/describeError";
 
@@ -307,10 +307,9 @@ async function main() {
   const amphoraEnabled = process.env.AMPHORA_ENABLED === "true";
   const method = defaultMethodFor(order.shippingCountry, amphoraEnabled);
   console.log(`  defaultMethodFor("${order.shippingCountry}") = ${method}  (Spain is domestic, never AMPHORA)`);
-  console.log(`  selfBookingOffered(returnLegCents=${returnLegCents}) = ${selfBookingOffered(returnLegCents)}`);
 
-  const selfBooked = method === "SELF";
-  const chargeCents = selfBooked ? outboundLegCents : feeCents;
+  // SELF is no longer offered for a new return (17 Dec 2026): our lane charges both legs.
+  const chargeCents = feeCents;
   const totalEuros = result.netAmount - centsToEuros(chargeCents);
   const amountCents = Math.round(-totalEuros * 100);
 

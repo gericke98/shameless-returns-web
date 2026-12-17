@@ -17,7 +17,6 @@ import {
   type Step,
   type WizardContext,
 } from "@/lib/portalWizard";
-import type { ReturnMethod } from "@/lib/returnMethods";
 import { selectionTerms, type SelectionTerms, type ValuedBasket } from "@/lib/selectionTerms";
 import type { OrderItem, Product } from "@/types";
 import { useFeeLegs } from "./feesContext";
@@ -26,7 +25,6 @@ export type PortalWizard = {
   /** The step to render — derived, so it can never be past a missing payout. */
   readonly step: Step;
   readonly payout: Tender | null;
-  readonly method: ReturnMethod;
   readonly basket: ValuedBasket;
   /** The same terms the server agrees the submit from (lib/selectionTerms). */
   readonly terms: SelectionTerms;
@@ -37,7 +35,6 @@ export type PortalWizard = {
   itemChanged(): void;
   addressSaved(): void;
   choosePayout(payout: Tender): void;
-  chooseMethod(method: ReturnMethod): void;
   payoutRefused(): void;
 };
 
@@ -52,15 +49,13 @@ export function PortalWizardProvider({
   allProducts: Product[];
   children: React.ReactNode;
 }) {
-  // "CORREOS" is what the submit sent before self-booking existed; the server
-  // re-derives the real lane and honours only an explicit "SELF".
-  const [state, dispatch] = useReducer(wizardReducer, "CORREOS", initialWizard);
+  const [state, dispatch] = useReducer(wizardReducer, undefined, initialWizard);
   const legs = useFeeLegs();
 
   const basket = useMemo(() => valueBasket(items, allProducts), [items, allProducts]);
   const terms = useMemo(
-    () => selectionTerms(basket, legs, state.method, state.payout),
-    [basket, legs, state.method, state.payout]
+    () => selectionTerms(basket, legs, state.payout),
+    [basket, legs, state.payout]
   );
   const hasItems = basket.hasItems;
   // React's "adjusting state when a prop changes": the selection arrives as
@@ -86,17 +81,12 @@ export function PortalWizardProvider({
     (payout: Tender) => dispatch({ type: "payoutChosen", payout }),
     []
   );
-  const chooseMethod = useCallback(
-    (method: ReturnMethod) => dispatch({ type: "methodChanged", method }),
-    []
-  );
   const payoutRefused = useCallback(() => dispatch({ type: "payoutRefused" }), []);
 
   const value = useMemo<PortalWizard>(
     () => ({
       step: currentStep(state, ctx),
       payout: state.payout,
-      method: state.method,
       basket,
       terms,
       canContinue: canContinue(state, ctx),
@@ -106,10 +96,9 @@ export function PortalWizardProvider({
       itemChanged,
       addressSaved,
       choosePayout,
-      chooseMethod,
       payoutRefused,
     }),
-    [state, ctx, basket, terms, next, back, itemChanged, addressSaved, choosePayout, chooseMethod, payoutRefused]
+    [state, ctx, basket, terms, next, back, itemChanged, addressSaved, choosePayout, payoutRefused]
   );
 
   return <WizardCtx.Provider value={value}>{children}</WizardCtx.Provider>;

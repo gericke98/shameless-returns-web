@@ -14,7 +14,7 @@ import type { Agreement } from "@/lib/agreement";
 import { feeLegsForOrder } from "@/lib/feeLegs";
 import { resolveFulfillmentLineItems } from "@/lib/fulfillmentLines";
 import { loadBasket } from "@/lib/loadBasket";
-import type { ReturnMethod } from "@/lib/returnMethods";
+import type { NewReturnMethod } from "@/lib/returnMethods";
 import { selectionTerms, tenderFromIsCredit } from "@/lib/selectionTerms";
 
 export type Proposal = {
@@ -44,7 +44,7 @@ export type ProposalRefusal =
  * there is nothing to send back, and agreeing terms for it would charge for a
  * return that cannot be made.
  */
-async function currentAgreement(orderId: VerifiedOrderId, isCredit: boolean | null, method: ReturnMethod) {
+async function currentAgreement(orderId: VerifiedOrderId, isCredit: boolean | null) {
   const loaded = await loadBasket(orderId);
   if (!loaded || !loaded.basket.hasItems) return { ok: false as const, reason: "nothing-selected" as const };
   const { order, basket } = loaded;
@@ -55,10 +55,8 @@ async function currentAgreement(orderId: VerifiedOrderId, isCredit: boolean | nu
   const legs = feeLegsForOrder(await getFeeTable(), order);
 
   // The same function the portal decides its payout step from, so the two
-  // cannot disagree about whether a choice is owed. `method` has already been
-  // through resolveReturnMethod on the server, so it cannot be a client
-  // claiming SELF where SELF is not offered.
-  const terms = selectionTerms(basket, legs, method, tenderFromIsCredit(isCredit));
+  // cannot disagree about whether a choice is owed.
+  const terms = selectionTerms(basket, legs, tenderFromIsCredit(isCredit));
   // The payout is the customer's choice, never a default (#312385). When money
   // comes back it must have been made explicitly; when nothing comes back the
   // tender moves no money and the portal shows no choice.
@@ -104,9 +102,9 @@ async function currentAgreement(orderId: VerifiedOrderId, isCredit: boolean | nu
 export async function proposeCurrentSelection(
   orderId: VerifiedOrderId,
   isCredit: boolean | null,
-  method: ReturnMethod
+  method: NewReturnMethod
 ): Promise<{ ok: true; proposal: Proposal } | { ok: false; reason: ProposalRefusal }> {
-  const current = await currentAgreement(orderId, isCredit, method);
+  const current = await currentAgreement(orderId, isCredit);
   if (!current.ok) return current;
 
   // FX §#1, bound to the exact agreement about to be saved (Codex #1): its

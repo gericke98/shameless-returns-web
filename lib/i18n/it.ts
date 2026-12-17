@@ -140,14 +140,6 @@ export const it: Dictionary = {
     refundDelayBold: "possono passare fino a 15 giorni",
     refundDelayEnd: "prima che tu riceva il rimborso.",
   },
-  method: {
-    title: "Come vuoi spedirlo?",
-    ourLabel: "Lo spediamo noi",
-    selfLabel: "Lo spedisco io",
-    selfHint:
-      "Scegli tu il corriere e paghi la spedizione. Poi ci comunichi il numero di tracking.",
-    free: "gratis",
-  },
   tracking: {
     title: "Comunicaci il numero di tracking",
     intro:
@@ -208,6 +200,8 @@ export const it: Dictionary = {
       "Possiamo gestire cambi e resi solo entro 15 giorni dalla ricezione dell'ordine, e questo periodo è già terminato.",
     noDeliveryDate:
       "Scrivici a hello@shamelesscollective.com con il tuo numero d'ordine per restituire i prodotti di questo ordine.",
+    selfBookingWithdrawn:
+      "Non è più possibile spedirlo da te. Ricarica la pagina per continuare: ci occupiamo noi della spedizione.",
     incomplete: "Compila tutti i campi obbligatori dell'indirizzo.",
     invalidDelivery: "Controlla l'indirizzo di consegna del cambio.",
   },

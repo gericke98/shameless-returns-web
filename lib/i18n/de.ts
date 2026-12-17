@@ -142,14 +142,6 @@ export const de: Dictionary = {
     refundDelayBold: "kann es bis zu 15 Tage dauern,",
     refundDelayEnd: "bis du dein Geld erhältst.",
   },
-  method: {
-    title: "Wie möchtest du es versenden?",
-    ourLabel: "Wir kümmern uns um den Versand",
-    selfLabel: "Ich versende selbst",
-    selfHint:
-      "Du wählst den Versanddienstleister und zahlst den Versand. Danach teilst du uns die Sendungsnummer mit.",
-    free: "kostenlos",
-  },
   tracking: {
     title: "Teil uns die Sendungsnummer mit",
     intro:
@@ -210,6 +202,8 @@ export const de: Dictionary = {
       "Rückgaben und Umtausch sind nur innerhalb von 15 Tagen nach Erhalt der Bestellung möglich, und diese Frist ist bereits abgelaufen.",
     noDeliveryDate:
       "Bitte schreib uns an hello@shamelesscollective.com mit deiner Bestellnummer, um Artikel aus dieser Bestellung zurückzusenden.",
+    selfBookingWithdrawn:
+      "Selbst versenden ist nicht mehr möglich. Lade die Seite neu, um fortzufahren: Wir kümmern uns um den Versand.",
     incomplete: "Bitte füll alle Pflichtfelder der Adresse aus.",
     invalidDelivery: "Bitte prüfe die Lieferadresse für den Umtausch.",
   },

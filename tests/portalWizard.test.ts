@@ -14,7 +14,7 @@ const owed: WizardContext = { hasItems: true, payoutRequired: true };
 const even: WizardContext = { hasItems: true, payoutRequired: false };
 const empty: WizardContext = { hasItems: false, payoutRequired: false };
 
-const run = (events: WizardEvent[], from: WizardState = initialWizard("CORREOS")) =>
+const run = (events: WizardEvent[], from: WizardState = initialWizard()) =>
   events.reduce(wizardReducer, from);
 
 const atAddress = run([{ type: "next", ctx: owed }]);
@@ -71,15 +71,6 @@ describe("portal wizard", () => {
     expect(currentStep(edited, owed)).toBe("payout");
     // ...and if the edit means nothing comes back any more, straight to the summary.
     expect(currentStep(edited, even)).toBe("summary");
-  });
-
-  it("choosing to self-book voids the payout: it changes the fee", () => {
-    const chosen = run([{ type: "payoutChosen", payout: "refund" }], atAddress);
-    const self = run([{ type: "methodChanged", method: "SELF" }], chosen);
-    expect(self.method).toBe("SELF");
-    expect(self.payout).toBeNull();
-    // Re-selecting the same method changes nothing.
-    expect(run([{ type: "methodChanged", method: "SELF" }], self)).toBe(self);
   });
 
   it("a server refusal returns the customer to the payout step", () => {

@@ -3,7 +3,7 @@ import { stripeClient } from "@/lib/stripe";
 import { alertOps } from "@/lib/server/opsAlert";
 import { centsToEuros, checkoutLines, type CheckoutLine } from "@/lib/fees";
 import { dictionaries, readEmailLocale } from "@/lib/i18n";
-import type { ReturnMethod } from "@/lib/returnMethods";
+import type { NewReturnMethod } from "@/lib/returnMethods";
 import { proposeCurrentSelection, type ProposalRefusal } from "@/lib/submissionProposal";
 import type { VerifiedOrderId, VerifiedSubmission } from "./identity";
 import { attachStripeSession } from "./submissionScope";
@@ -37,7 +37,7 @@ export type CheckoutOutcome =
 export const createStripeUrl = async (
   id: VerifiedOrderId,
   isCredit: boolean | null,
-  method: ReturnMethod
+  method: NewReturnMethod
 ): Promise<CheckoutOutcome> => {
   // The agreement — what the customer is shown, what Stripe takes and what is
   // later owed — saved BEFORE any session exists, so the webhook confirms what
@@ -105,7 +105,7 @@ export const createStripeUrl = async (
   const lines = checkoutLines(
     basket,
     {
-      returnLegCents: method === "SELF" ? 0 : agreement.returnLegCents,
+      returnLegCents: agreement.returnLegCents,
       outboundLegCents: agreement.outboundLegCents,
     },
     agreement.stripeChargeCents

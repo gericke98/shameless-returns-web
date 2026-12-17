@@ -35,14 +35,9 @@ const alerts: any[] = [];
 const events: string[] = [];
 let stripeUrl: string | null = null;
 let stripeMethodSeen: string | null = null;
-// Return leg 6.50 by default. A zone whose return leg is FREE is the case
-// `resolveReturnMethod` refuses SELF for — self-booking could only cost that
-// customer more.
+// Return leg 6.50 by default; a test sets a free one to show SELF is refused
+// there too (it used to be the one place SELF was refused).
 let bands = [{ maxGrams: 2147483647, returnFeeCents: 650, exchangeFeeCents: 1100 }];
-// Simulates the `orders` write failing — a dead connection, or the
-// `orders_self_return_needs_carrier` CHECK rejecting SELF on a row that still
-// carries a live Correos label.
-let persistFails = false;
 // When the customer received the order (null: no delivery date). Today by default.
 let deliveredAt: string | null = new Date().toISOString();
 
@@ -119,9 +114,6 @@ vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).driz
     },
     where: async () => {
       const values = chain._pending;
-      if (persistFails && "returnMethod" in values) {
-        throw new Error("dead connection");
-      }
       if ("returnMethod" in values) events.push(`persist:${values.returnMethod}`);
       written.push(values);
       Object.assign(order, values);
@@ -130,14 +122,14 @@ vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).driz
   return { default: chain };
 })()));
 
-async function submit(method?: unknown) {
+async function submit(method: unknown) {
   // The handler behind `submitReturn` (F1), called with the context
-  // `customerAction` builds. An absent claim is sent as the non-SELF default.
+  // `customerAction` builds. `null`: the current portal, which sends no claim.
   const { submitReturnHandler } = await import("@/lib/server/handlers/customer/submitReturn");
-  const result = await submitReturnHandler(await customerCtx(order.id), {
-    payout: "refund",
-    method: (method ?? "CORREOS") as any,
-  });
+  const result = await submitReturnHandler(
+    await customerCtx(order.id),
+    method === null ? { payout: "refund" } : { payout: "refund", method: method as any }
+  );
   return result;
 }
 
@@ -150,7 +142,6 @@ beforeEach(() => {
   events.length = 0;
   stripeUrl = null;
   stripeMethodSeen = null;
-  persistFails = false;
   deliveredAt = new Date().toISOString();
   bands = [{ maxGrams: 2147483647, returnFeeCents: 650, exchangeFeeCents: 1100 }];
   order.returnMethod = null;
@@ -158,78 +149,65 @@ beforeEach(() => {
   process.env.AMPHORA_INTL_RETURNS_ENABLED = "true";
 });
 
-describe("routing a self-booked return", () => {
-  it("books no carrier of ours when the customer ships it themselves", async () => {
-    await submit("SELF");
+describe("SELF is no longer offered for a new return (Santi, 17 Dec 2026)", () => {
+  // The server is the gate, not the portal: a tab opened before the deploy, or
+  // a crafted request, still claims SELF. It is refused with a reason the
+  // portal can show, before anything is written, booked or charged — never
+  // swapped for one of our lanes, which would book a real, uncancellable
+  // parcel the customer did not ask for.
+  it("refuses a SELF claim, touching nothing", async () => {
+    stripeUrl = "https://stripe.test/session";
 
-    expect(calls.self).toBe(1);
-    expect(calls.correos).toBe(0);
-    expect(calls.amphora).toBe(0);
+    expect(await submit("SELF")).toEqual({ ok: false, reason: "self-booking-withdrawn" });
+
+    expect(events).toEqual([]);
+    expect(written).toEqual([]);
+    expect(stripeMethodSeen).toBeNull();
+    expect(calls).toEqual({ self: 0, correos: 0, amphora: 0 });
   });
 
-  it("still routes an unclaimed return exactly as before", async () => {
-    await submit(undefined);
+  it("refuses SELF on a free return leg too", async () => {
+    bands = [{ maxGrams: 2147483647, returnFeeCents: 0, exchangeFeeCents: 450 }];
+
+    expect(await submit("SELF")).toEqual({ ok: false, reason: "self-booking-withdrawn" });
+    expect(written).toEqual([]);
+    expect(calls).toEqual({ self: 0, correos: 0, amphora: 0 });
+  });
+
+  it("refuses SELF before the return window is even read", async () => {
+    // The refusal is about the request, not the order: a closed window must
+    // not mask it as "outside-window".
+    deliveredAt = new Date(Date.now() - 20 * 86_400_000).toISOString();
+    expect(await submit("SELF")).toEqual({ ok: false, reason: "self-booking-withdrawn" });
+  });
+});
+
+describe("routing a new return", () => {
+  it("books the address lane when no method is claimed (the current portal)", async () => {
+    await submit(null);
 
     expect(calls.amphora).toBe(1);
     expect(calls.self).toBe(0);
+  });
+
+  it("ignores a stale tab's claim of one of our lanes: the address decides", async () => {
+    await submit("CORREOS");
+
+    expect(calls.amphora).toBe(1);
+    expect(calls.correos).toBe(0);
+    expect(written.some((w) => w.returnMethod === "AMPHORA")).toBe(true);
   });
 
   it("persists the method before leaving for Stripe", async () => {
     // The webhook has no session and no client state; the row is the only
     // channel that survives the round trip — so "a write happened" is not the
     // claim. The write has to land BEFORE the redirect, and one shared ordered
-    // log is what proves it: asserting on two separate arrays would pass just
-    // as happily with the calls the other way round.
+    // log is what proves it.
     stripeUrl = "https://stripe.test/session";
 
-    await submit("SELF");
+    await submit(null);
 
-    expect(events).toEqual(["persist:SELF", "stripe:SELF"]);
-  });
-
-  it("falls back to our own lane when the method could not be persisted", async () => {
-    // The row is the ONLY channel that survives the redirect. If the write
-    // fails and we price the checkout at the SELF rate anyway, the customer is
-    // charged the outbound leg alone and the webhook — reading a null column —
-    // then books a full Correos/Amphora lane on top.
-    //
-    // Deterministically reachable once the deferred DDL lands: the
-    // `orders_self_return_needs_carrier` CHECK rejects SELF on a row with a
-    // live Correos label, which is exactly a second return on an order that
-    // already has one.
-    stripeUrl = "https://stripe.test/session";
-    persistFails = true;
-
-    await submit("SELF");
-
-    // Italy with Amphora enabled: the address-derived lane, and what the
-    // webhook will book.
-    expect(stripeMethodSeen).toBe("AMPHORA");
-    expect(alerts).toHaveLength(1);
-  });
-
-  it("refuses SELF where our own return leg is already free", async () => {
-    // The server-side money gate. Self-booking is offered only where our label
-    // costs the customer something; where it is free, SELF could only cost
-    // them more and would generate untracked parcels for nothing. Unit-tested
-    // in returnMethods.test.ts — this is the wiring, which is what a
-    // regression would actually break.
-    bands = [{ maxGrams: 2147483647, returnFeeCents: 0, exchangeFeeCents: 450 }];
-
-    await submit("SELF");
-
-    expect(calls.self).toBe(0);
-    expect(calls.amphora).toBe(1);
-    expect(stripeMethodSeen).toBe("AMPHORA");
-    expect(written.some((w) => w.returnMethod === "AMPHORA")).toBe(true);
-  });
-
-  it("prices the checkout with the method the customer chose", async () => {
-    stripeUrl = "https://stripe.test/session";
-
-    await submit("SELF");
-
-    expect(stripeMethodSeen).toBe("SELF");
+    expect(events).toEqual(["persist:AMPHORA", "stripe:AMPHORA"]);
   });
 });
 

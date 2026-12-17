@@ -24,7 +24,6 @@ import {
 } from "@/lib/replacementPricing";
 import { useLocale, useT } from "@/lib/i18n/context";
 import { formatEuros } from "@/lib/i18n";
-import type { ReturnMethod } from "@/lib/returnMethods";
 
 type Props = {
   items: (typeof productsOrder.$inferSelect)[];
@@ -38,16 +37,6 @@ type Props = {
    */
   payout?: Tender | null;
   allProducts?: Product[];
-  /**
-   * The lane the customer has chosen, where a choice has been offered. This box
-   * and the refund paragraph below it are rendered two lines apart on the same
-   * screen, so a component that cannot see the choice states a total that
-   * disagrees with the one beside it by exactly the return leg — and itemises a
-   * return-shipping charge the customer is not paying. Optional: the earlier
-   * windows render before the choice exists, and undefined behaves exactly as
-   * before self-booking.
-   */
-  method?: ReturnMethod;
 };
 
 export const SummaryComponent = ({
@@ -56,7 +45,6 @@ export const SummaryComponent = ({
   final,
   payout = null,
   allProducts = [],
-  method,
 }: Props) => {
   const t = useT();
   const locale = useLocale();
@@ -101,15 +89,12 @@ export const SummaryComponent = ({
   const legs = useFeeLegs();
   // The terms the server agrees the submit from (lib/selectionTerms), so the
   // box, the paragraph under it and the charge cannot disagree.
-  const terms = selectionTerms(basket, legs, method ?? "CORREOS", payout);
+  const terms = selectionTerms(basket, legs, payout);
   const { returnLegCents, outboundLegCents, feeCents } = terms.fee;
-  // A self-booked return pays the outbound leg only, never the return leg.
-  // The customer is paying their own courier for that journey.
-  const selfBooked = method === "SELF";
-  const chargeCents = selfBooked ? outboundLegCents : feeCents;
+  const chargeCents = feeCents;
   const shippingCost = centsToEuros(chargeCents);
   // Split for display only. The charge is chargeCents; these two add up to it.
-  const returnLegCost = centsToEuros(selfBooked ? 0 : returnLegCents);
+  const returnLegCost = centsToEuros(returnLegCents);
   const outboundLegCost = centsToEuros(outboundLegCents);
 
   // The second section holds replacement items and the shipping fee, and its
@@ -123,9 +108,9 @@ export const SummaryComponent = ({
   // anything was selected. An exchange-only basket was charged shipping under
   // a heading that did not mention it.
   const hasNewItems = itemsToCambio.length > 0;
-  // `chargeCents > 0` because a self-booked pure return is charged nothing at
-  // all: heading the section "& Shipping" and itemising "- 0.00" bills the
-  // customer, on screen, for a leg they arranged and paid for themselves.
+  // `chargeCents > 0` because a zone may charge nothing at all: heading the
+  // section "& Shipping" and itemising "- 0.00" bills the customer, on screen,
+  // for nothing.
   const showsShipping =
     shipping && itemsToDevolver.length > 0 && chargeCents > 0;
 

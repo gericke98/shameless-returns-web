@@ -14,7 +14,6 @@ import { centsToEuros } from "@/lib/fees";
 import { isInternationalOrder } from "@/lib/countries";
 import { useLocale, useT } from "@/lib/i18n/context";
 import { formatEuros } from "@/lib/i18n";
-import { ReturnMethodChoice } from "../components/returnMethodChoice";
 import { usePortalWizard } from "../wizardContext";
 
 type Props = {
@@ -119,19 +118,6 @@ const SecondWindowBase = ({
             </div>
           </div>
         </div>
-
-        {/*
-          Self-booking is chosen HERE, before the payout step, because it
-          decides whether that step exists: it removes the return leg from
-          the fee, and can turn "nothing comes back" into "money comes back".
-          On the summary it came too late (#312875 class). Changing it voids
-          a payout already chosen (wizard "methodChanged").
-        */}
-        <ReturnMethodChoice
-          value={wizard.method}
-          onChange={wizard.chooseMethod}
-          returnLegCents={returnLegCents}
-        />
 
         {/* Secondary Info Section */}
         <div className="w-full flex flex-col mt-2 p-0">

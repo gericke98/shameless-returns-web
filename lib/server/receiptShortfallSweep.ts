@@ -190,6 +190,9 @@ export async function sweepReceiptShortfalls(
           shortSkus.add(line.sku);
           continue;
         }
+        // R1-A4: a contested parcel's facts prove nothing either way; its
+        // undecided identity conflict is the open record, not an investigation.
+        if (c.outcome === "identity_contested") continue;
         const since = c.outcome === "awaiting_registration" ? await awaitingSince(parcel.id) : null;
         await investigate(c.outcome, line.submissionId, `row ${c.productsorderId} (${line.sku}): ${c.outcome}`, since);
       }

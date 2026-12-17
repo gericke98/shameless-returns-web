@@ -668,6 +668,11 @@ export function observationHold(o: Observed): Hold | null {
         default:
           return unreachable(o.reason);
       }
+    case "contested":
+      // R1-A4: nothing was written from a read that may be another record's.
+      // The gate decides from the stored facts, whose receipt coverage is
+      // `identity_contested` — the same verdict a dry projection reaches.
+      return null;
     case "stale-observation":
     case "number-claim-lost":
     case MEMBERSHIP_CHANGED:

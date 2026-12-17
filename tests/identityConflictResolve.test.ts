@@ -21,8 +21,17 @@ vi.mock("@/db/drizzle", async () =>
 );
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
 
+// R1-A4: the decision wakes the owner's waiting Amphora effects (recorded, not run).
+const woken = vi.hoisted(() => [] as string[]);
+vi.mock("@/lib/lifecycle/run", async (importOriginal) => ({
+  ...(await importOriginal<any>()),
+  startEffectDispatch: async (_job: unknown, effectId: string) => {
+    woken.push(effectId);
+  },
+}));
+
 import { holdStartStatement } from "@/lib/stockHolds/start";
-import { holdUncontested, registrationUncontested } from "@/lib/server/amphoraIdentity";
+import { effectOwnerUncontested, holdUncontested, registrationUncontested } from "@/lib/server/amphoraIdentity";
 import { resolveIdentityConflict, undecidedConflicts } from "@/lib/server/identityConflicts";
 import { sys } from "./support/verified";
 
@@ -55,7 +64,10 @@ const decisionOf = async (id: string) =>
   (await q(`SELECT resolution, resolution_bound_id, resolved_by, resolution_evidence, resolved_at IS NOT NULL AS decided FROM provider_identity_conflicts WHERE id = $1`, [id]))[0];
 
 beforeAll(() => env.ready);
-beforeEach(() => env.reset());
+beforeEach(async () => {
+  await env.reset();
+  woken.length = 0;
+});
 
 describe("resolve-identity-conflict", () => {
   it("a dry run reports the decision and writes nothing", async () => {
@@ -181,5 +193,40 @@ describe("resolve-identity-conflict", () => {
     await expect(
       q(`UPDATE provider_identity_conflicts SET resolution = 'bound', resolution_bound_id = 'API-Z' WHERE id = $1`, [id])
     ).rejects.toThrow(/resolution_check|decided once/);
+  });
+});
+
+describe("R1-A4: what an undecided conflict blocks at the claim, and what its decision wakes", () => {
+  const blocked = async (effectId: string) =>
+    !(await env.readQuery(sql`SELECT ${effectOwnerUncontested(sql`e`)} AS ok FROM shipment_effects e WHERE e.id = ${effectId}::uuid`)).rows[0].ok;
+
+  it("a parcel's conflict blocks its Amphora effects (create, approve, pickup) and no email; decided → the waiting ones are woken", async () => {
+    const s = await accepted();
+    const [sh] = await q(`SELECT id FROM return_shipments WHERE submission_id = $1`, [s.id]);
+    const insert = async (kind: string, key: string) =>
+      String((await q(`INSERT INTO shipment_effects (shipment_id, kind, command_key) VALUES ($1, $2, $3) RETURNING id`, [sh.id, kind, key]))[0].id);
+    const approve = await insert("amphora_approve", "approve-1");
+    const create = await insert("amphora_create", "create-1");
+    const email = await insert("notify", "confirmation");
+    const [{ amphora_return_id: bound }] = await q(`SELECT amphora_return_id FROM parcel_registrations WHERE id = $1`, [s.registrationId]);
+    const c = await conflict({ registration: s.registrationId! }, "ambiguous", bound, ["RET 1", "RET 2"]);
+    expect(await blocked(approve)).toBe(true);
+    expect(await blocked(create)).toBe(true);
+    expect(await blocked(email)).toBe(false);
+    expect(await resolveIdentityConflict(job, c, { verb: "binding-stands", ...WHO }, { write: true })).toMatchObject({ ok: true, written: true });
+    expect(await blocked(approve)).toBe(false);
+    expect(woken.sort()).toEqual([approve, create].sort());
+  });
+
+  it("a hold's conflict blocks only that hold's effects; a second undecided conflict on the same owner keeps them waiting", async () => {
+    const s = await accepted();
+    const hold = await holdOf(s);
+    const [reserve] = await q(`SELECT id FROM shipment_effects WHERE stock_hold_id = $1 AND kind = 'amphora_reserve'`, [hold.id]);
+    const first = await conflict({ hold: hold.id }, "ambiguous", null, ["API 1", "API 2"]);
+    await conflict({ hold: hold.id }, "ambiguous", null, ["API 1", "API 3"]);
+    expect(await blocked(String(reserve.id))).toBe(true);
+    expect(await resolveIdentityConflict(job, first, { verb: "binding-stands", ...WHO }, { write: true })).toMatchObject({ ok: true });
+    expect(await blocked(String(reserve.id))).toBe(true);
+    expect(woken).toEqual([]);
   });
 });

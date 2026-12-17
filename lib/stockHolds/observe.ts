@@ -51,7 +51,7 @@ import { HOLD_EXPIRY_MARGIN_DAYS } from "./start";
 import { classifyReserveStatus } from "./status";
 import { stockHoldCommands } from "./commands";
 import { conflictCommands } from "@/lib/server/identityConflicts";
-import { againstBinding, conflictInsert, correlateRecords, describeConflict, holdUncontested, type IdentityConflict } from "@/lib/server/amphoraIdentity";
+import { againstBinding, bindingIndexRefused, conflictInsert, correlateRecords, describeConflict, holdUncontested, type IdentityConflict } from "@/lib/server/amphoraIdentity";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -348,21 +348,57 @@ async function observeOne(
   // P2-1: an `unknown` hold is classified exactly like a `requested` one (a
   // later read may show it reserved or EXCEPTION); any other only needed
   // Amphora's id (its release waits for it).
+  // Phase B §3 (D6-A): ownership is decided claim-or-conflict, in the write's
+  // own transaction. The `taken` row is inserted FIRST, under the locks, when
+  // another hold has (committed) this id — so the guarded write after it reads
+  // the hold contested and moves nothing. A write that raced past the check
+  // into the unique index (the winner committed while it waited) is proof of
+  // the same fact: the `taken` row is written at once, in a fresh statement.
+  const boundNow = r.amphora_order_id ? String(r.amphora_order_id) : null;
+  const takenConflict: IdentityConflict | null = amphoraId ? { kind: "taken", boundId: boundNow, observedIds: [amphoraId] } : null;
+  const takenRow = (c: IdentityConflict) =>
+    conflictInsert({
+      subject: { stockHoldId: o.holdId },
+      resource: "orders",
+      correlationKey: String(r.amphora_name),
+      conflict: c,
+      source: "stock-hold-observe",
+      when: sql`EXISTS (SELECT 1 FROM amphora_stock_holds w WHERE w.id = ${o.holdId}::uuid AND w.state <> 'released')
+                AND EXISTS (SELECT 1 FROM amphora_stock_holds x WHERE x.amphora_order_id = ${amphoraId}::text AND x.id <> ${o.holdId}::uuid)`,
+    });
+  const bindEach = async (statements: SQL[]): Promise<any[][]> => {
+    if (!takenConflict) return underLocksEach(deps, o, statements);
+    let taken: any[];
+    let rest: any[][];
+    try {
+      [taken, ...rest] = await underLocksEach(deps, o, [takenRow(takenConflict), ...statements]);
+    } catch (error) {
+      if (!bindingIndexRefused(error)) throw error;
+      [taken] = await underLocksEach(deps, o, [takenRow(takenConflict)]);
+      rest = statements.map(() => []);
+    }
+    if (taken.length) await recordConflict(deps, o, String(r.amphora_name), takenConflict, report);
+    return rest;
+  };
+  const bind = async (statements: SQL[]): Promise<any[]> => {
+    const each = await bindEach(statements);
+    return each[each.length - 1] ?? [];
+  };
   const open = String(r.state) === "requested" || String(r.state) === "unknown";
   if (!open) {
     if (amphoraId) {
-      await underLocks(deps, o, [sql`UPDATE amphora_stock_holds SET ${seen} WHERE id = ${o.holdId} AND amphora_order_id IS NULL AND ${agrees} RETURNING id`]);
+      await bind([sql`UPDATE amphora_stock_holds SET ${seen} WHERE id = ${o.holdId} AND amphora_order_id IS NULL AND ${agrees} RETURNING id`]);
     }
     return;
   }
   const verdict = classifyReserveStatus(status, sinceMs);
   // Still early, or still not allocated for a hold already unknown: what was read is stored, nothing moves.
   if (verdict === "waiting" || (verdict === "unknown" && String(r.state) === "unknown")) {
-    if (amphoraId) await underLocks(deps, o, [sql`UPDATE amphora_stock_holds SET ${seen} WHERE id = ${o.holdId} AND state IN ('requested', 'unknown') AND ${agrees} RETURNING id`]);
+    if (amphoraId) await bind([sql`UPDATE amphora_stock_holds SET ${seen} WHERE id = ${o.holdId} AND state IN ('requested', 'unknown') AND ${agrees} RETURNING id`]);
     return;
   }
   if (verdict === "reserved") {
-    const changed = await underLocks(deps, o, [
+    const changed = await bind([
       sql`UPDATE amphora_stock_holds SET state = 'reserved', reserved_at = now(), ${seen}
            WHERE id = ${o.holdId} AND state IN ('requested', 'unknown') AND ${agrees} RETURNING id`,
     ]);
@@ -371,7 +407,7 @@ async function observeOne(
   }
   if (verdict === "short") {
     // L1: an EXCEPTION reservation holds a backorder claim — released at once.
-    const [changed, effects] = await underLocksEach(deps, o, [
+    const [changed, effects] = await bindEach([
       sql`UPDATE amphora_stock_holds SET state = 'short', short_at = now(), ${seen}
            WHERE id = ${o.holdId} AND state IN ('requested', 'unknown') AND ${agrees} RETURNING id`,
       holdReleaseStatement(sql`h.id = ${o.holdId} AND h.state = 'short'`, sql`'short'`),
@@ -397,7 +433,7 @@ async function observeOne(
     return;
   }
   // unknown: never inferred — ops decide.
-  const changed = await underLocks(deps, o, [
+  const changed = await bind([
     sql`UPDATE amphora_stock_holds SET state = 'unknown', unknown_at = now(), ${seen}
          WHERE id = ${o.holdId} AND state = 'requested' AND ${agrees} RETURNING id`,
   ]);

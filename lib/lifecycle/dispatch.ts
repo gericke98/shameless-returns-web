@@ -31,6 +31,7 @@ import { specOf } from "./steps";
 import { attemptNotifyKey } from "./providers/notify";
 import { changeApproveConfirmed } from "@/lib/methodChange/outcomes";
 import { askReady } from "@/lib/collection/outcomes";
+import { effectOwnerUncontested, IDENTITY_EFFECT_KINDS } from "@/lib/server/amphoraIdentity";
 
 /** What effectDispatch is started with. Serializable: Workflow stores it. */
 export type DispatchInput = { effectId: string; orderId: string };
@@ -231,6 +232,38 @@ export async function wakeCollectionAsks(job: VerifiedOrderId, shipmentId: strin
        WHERE sh.id = ${shipmentId} AND sh.order_id = ${job}
          AND k.kind = 'amphora_pickup' AND k.state = 'undispatched' AND ${askReady(sql`k`)}
        ORDER BY k.created_at, k.id`)
+  );
+  const ids = rows.map((r) => String(r.id));
+  for (const id of ids) await startEffectDispatch(job, id);
+  return ids;
+}
+
+/**
+ * R1-A4 (D6-A): an operator decided an identity conflict
+ * (lib/server/identityConflicts.ts). Start the executor of every unplanned,
+ * undispatched Amphora effect of that owner — its stock hold's, or its
+ * parcel's — that no OTHER undecided conflict still blocks: they were
+ * waiting on the decision (`IDENTITY_CONTESTED`). A planned one belongs to
+ * its lifecycle run, which recovery restarts. Called AFTER the decision's
+ * commit; a crash before it is recovery's.
+ */
+export async function wakeIdentityOwner(
+  job: VerifiedOrderId,
+  owner: { stockHoldId: string } | { registrationId: string }
+): Promise<string[]> {
+  const mine =
+    "stockHoldId" in owner
+      ? sql`e.stock_hold_id = ${owner.stockHoldId}::uuid`
+      : sql`(e.registration_id = ${owner.registrationId}::uuid
+             OR e.shipment_id IN (SELECT sh.id FROM return_shipments sh WHERE sh.registration_id = ${owner.registrationId}::uuid))`;
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT e.id FROM shipment_effects e
+        LEFT JOIN return_shipments osh ON osh.id = e.shipment_id
+       WHERE ${mine} AND COALESCE(osh.order_id, e.order_id) = ${job}
+         AND e.kind IN (${sql.join(IDENTITY_EFFECT_KINDS.map((k) => sql`${k}`), sql`, `)})
+         AND e.seq IS NULL AND e.state = 'undispatched' AND ${effectOwnerUncontested(sql`e`)}
+       ORDER BY e.created_at, e.id`)
   );
   const ids = rows.map((r) => String(r.id));
   for (const id of ids) await startEffectDispatch(job, id);

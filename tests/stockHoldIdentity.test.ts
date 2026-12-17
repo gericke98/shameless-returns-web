@@ -32,6 +32,15 @@ vi.mock("axios", async (importOriginal) => {
   return { default: { ...actual, isAxiosError: actual.isAxiosError, request: providers.request, post: providers.post } };
 });
 
+// R1-A4: a decision's wake starts the owner's waiting effects (recorded, not run).
+const woken = vi.hoisted(() => [] as string[]);
+vi.mock("@/lib/lifecycle/run", async (importOriginal) => ({
+  ...(await importOriginal<any>()),
+  startEffectDispatch: async (_job: unknown, effectId: string) => {
+    woken.push(effectId);
+  },
+}));
+
 import { runEffect, type LifecycleScope } from "@/lib/lifecycle/effects";
 import { specOf } from "@/lib/lifecycle/steps";
 import { dispatchEffect } from "@/lib/lifecycle/dispatch";
@@ -43,6 +52,7 @@ import { holdReleaseStatement } from "@/lib/stockHolds/release";
 import { observeStockHolds } from "@/lib/stockHolds/observe";
 import { resolveStockHold } from "@/lib/stockHolds/resolve";
 import { againstBinding, correlateRecords } from "@/lib/server/amphoraIdentity";
+import { resolveIdentityConflict } from "@/lib/server/identityConflicts";
 
 const q = async (s: string, p: any[] = []) => (await env.pg.query<any>(s, p)).rows;
 const V = "gid://shopify/ProductVariant/11";
@@ -86,6 +96,7 @@ beforeEach(async () => {
   await env.reset();
   providers.reset();
   started.length = 0;
+  woken.length = 0;
   process.env.AMPHORA_API_KEY = "amphora-key";
 });
 
@@ -331,5 +342,93 @@ describe("release confirmation", () => {
     delete providers.behaviour.amphoraListStatus;
     expect((await observe()).releasesConfirmed).toEqual([release.id]);
     expect(await holdOf(s)).toMatchObject({ state: "released" });
+  });
+});
+
+describe("R1-A4: one identity predicate — a conflict recorded after the claim blocks confirmation, adoption, status movement and release until decided", () => {
+  /** An undecided conflict on the hold, as another reader would record it (an ambiguous sighting). */
+  const contest = async (holdId: string, bound: string | null, observed: string[]) =>
+    String(
+      (
+        await q(
+          `INSERT INTO provider_identity_conflicts (stock_hold_id, resource, correlation_key, kind, bound_id, observed_ids, source)
+           VALUES ($1, 'orders', 'our-key', 'ambiguous', $2, $3, 'stock-hold-observe') RETURNING id`,
+          [holdId, bound, observed]
+        )
+      )[0].id
+    );
+  const decide = (conflictId: string) =>
+    resolveIdentityConflict(systemTarget("ops"), conflictId, { verb: "binding-stands", by: "santi", evidence: "Amphora UI: ours" }, { write: true });
+
+  it("release: the cancel is outstanding when the conflict is recorded → CANCELLED on the stored id is NOT confirmed, the hold is not released; decided → confirmed", async () => {
+    const s = await accepted();
+    const hold = await sent(s, "PROCESSING_RESERVED_STOCK");
+    await observe();
+    const ours = `API 8D0F0EC5-RSV-${hold.id}`;
+    expect(await holdOf(s)).toMatchObject({ state: "reserved", amphora_order_id: ours });
+    await releaseFor(s);
+    const release = await effectOf(hold.id, "amphora_reserve_release");
+    // Claimed and sent; Amphora accepted the cancel but the order still reads reserved.
+    providers.behaviour.amphoraCancelNotApplied = true;
+    expect(await run(s, release)).toMatchObject({ status: "dispatched" });
+    // The contradiction arrives while the request is outstanding.
+    const conflictId = await contest(hold.id, ours, [ours, "API OTHER"]);
+    // Amphora now reads CANCELLED on exactly the stored id: the binding agrees, the owner does not.
+    providers.amphoraOrders.get(ours)!.internal_status = "CANCELLED";
+    expect(await run(s, release)).toMatchObject({ status: "unknown" });
+    expect(await holdOf(s)).toMatchObject({ state: "reserved", released_at: null });
+    expect(await effectOf(hold.id, "amphora_reserve_release")).toMatchObject({ state: "unknown", last_error: expect.stringMatching(/identity conflict/) });
+    // The undecided row IS the disposition: nothing new was written for it.
+    expect((await conflicts()).length).toBe(1);
+    // Adoption is refused the same way while the conflict is undecided.
+    expect(await resolveEffect(systemTarget("ops"), String(release.id), { verb: "confirmed", externalId: ours, by: "santi", evidence: "CANCELLED in the UI" }, { write: true }))
+      .toMatchObject({ ok: true });
+    expect(await run(s, release)).toMatchObject({ status: "unknown" });
+    expect(await effectOf(hold.id, "amphora_reserve_release")).toMatchObject({ last_error: expect.stringMatching(/adoption refused: .*undecided identity conflict/) });
+    expect(await holdOf(s)).toMatchObject({ state: "reserved" });
+    // Decided: the same operator confirmation is adopted, the hold released.
+    expect(await decide(conflictId)).toMatchObject({ ok: true, written: true });
+    expect(await resolveEffect(systemTarget("ops"), String(release.id), { verb: "confirmed", externalId: ours, by: "santi", evidence: "CANCELLED in the UI" }, { write: true }))
+      .toMatchObject({ ok: true });
+    expect(await run(s, release)).toMatchObject({ status: "confirmed" });
+    expect(await holdOf(s)).toMatchObject({ state: "released", amphora_status: "CANCELLED" });
+  });
+
+  it("status movement: a contested hold's agreeing read moves nothing; decided → the next read moves it", async () => {
+    const s = await accepted();
+    const hold = await sent(s, "PROCESSING_RESERVED_STOCK");
+    const conflictId = await contest(hold.id, null, [`API 8D0F0EC5-RSV-${hold.id}`, "API OTHER"]);
+    const report = await observe();
+    expect(report.reserved).toEqual([]);
+    expect(await holdOf(s)).toMatchObject({ state: "requested", amphora_order_id: null });
+    expect(await decide(conflictId)).toMatchObject({ ok: true, written: true });
+    expect((await observe()).reserved).toEqual([hold.id]);
+  });
+
+  it("claim: a contested hold's reserve waits (never claimed, never refused, nothing sent); the decision wakes it", async () => {
+    const s = await accepted();
+    await start(s);
+    const hold = await holdOf(s);
+    const conflictId = await contest(hold.id, null, ["API P", "API Q"]);
+    const reserve = await effectOf(hold.id, "amphora_reserve");
+    expect(await run(s, reserve)).toMatchObject({ status: "waiting", reason: "identity-contested" });
+    expect(await effectOf(hold.id, "amphora_reserve")).toMatchObject({ state: "undispatched" });
+    expect(providers.count("amphora", "reserve")).toBe(0);
+    expect(await decide(conflictId)).toMatchObject({ ok: true, written: true });
+    expect(woken).toEqual([reserve.id]);
+    expect(await run(s, reserve)).toMatchObject({ status: "confirmed" });
+  });
+
+  it("a release's own read-back contradiction is persisted as read — one read, never re-read and lost", async () => {
+    const s = await accepted();
+    const hold = await sent(s, "PROCESSING_RESERVED_STOCK");
+    await observe();
+    await releaseFor(s);
+    const release = await effectOf(hold.id, "amphora_reserve_release");
+    plant("API STRAY", hold.amphora_name, "CANCELLED");
+    const before = providers.count("amphora", "orders");
+    expect(await run(s, release)).toMatchObject({ status: "unknown" });
+    expect(providers.count("amphora", "orders") - before).toBe(1);
+    expect(await conflicts()).toMatchObject([{ kind: "ambiguous", source: "amphora-reserve-release" }]);
   });
 });

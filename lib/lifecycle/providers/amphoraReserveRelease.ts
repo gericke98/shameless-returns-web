@@ -112,10 +112,10 @@ export function amphoraReserveReleaseEffect(
           } catch (readError) {
             return { kind: "ambiguous", reason: `Amphora refused the cancel and could not be read: ${classifyTransportError(readError).reason}` };
           }
-          // A contradicted or unreadable identity is never decided here: the engine's reconcile records it.
-          if (now.kind === "conflict" || now.kind === "incomplete") {
-            return { kind: "ambiguous", reason: `Amphora refused the cancel; its read-back: ${now.reason}` };
-          }
+          // R1-A4: a contradicted identity is the outcome, recorded as read; an
+          // unreadable one decides nothing (the engine's reconcile reads again).
+          if (now.kind === "conflict") return { kind: "conflict", conflict: now.conflict, reason: `Amphora refused the cancel; its read-back: ${now.reason}` };
+          if (now.kind === "incomplete") return { kind: "ambiguous", reason: `Amphora refused the cancel; its read-back: ${now.reason}` };
           if (statusOf(now) === CANCELLED_STATUS) return cancelled(request, CANCELLED_STATUS);
           return { kind: "rejected", reason: `Amphora refused the cancel (status ${statusOf(now) ?? "not found"})`, evidence: { status: statusOf(now) } };
         }
@@ -130,7 +130,7 @@ export function amphoraReserveReleaseEffect(
       } catch (readError) {
         return { kind: "awaiting-confirmation", reason: `Amphora accepted the cancel; the read-back failed: ${classifyTransportError(readError).reason}` };
       }
-      if (now.kind === "conflict") return { kind: "ambiguous", reason: `Amphora accepted the cancel; its read-back: ${now.reason}` };
+      if (now.kind === "conflict") return { kind: "conflict", conflict: now.conflict, reason: `Amphora accepted the cancel; its read-back: ${now.reason}` };
       if (now.kind === "incomplete") return { kind: "awaiting-confirmation", reason: `Amphora accepted the cancel; ${now.reason}` };
       if (statusOf(now) === CANCELLED_STATUS) return cancelled(request, CANCELLED_STATUS);
       return {

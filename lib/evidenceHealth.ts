@@ -71,6 +71,7 @@ export function registrationReadHealth(outcomes: readonly ReadOutcome[], unattem
       case "stale-observation":
       case "number-claim-lost":
       case "membership-changed":
+      case "contested":
         committed.notWritten += 1;
         break;
       case "not-refreshable":

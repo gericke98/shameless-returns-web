@@ -36,6 +36,8 @@ import { sql, type SQL } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { SystemTarget } from "@/lib/server/identity";
 import { lifecycleLockPrefix } from "@/lib/lifecycle/effects";
+import { wakeIdentityOwner } from "@/lib/lifecycle/dispatch";
+import { systemTarget } from "@/lib/server/identity";
 import { registrationLocks, registrationMembers, withFrozenMembers } from "@/lib/parcels/locks";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -204,7 +206,22 @@ export async function resolveIdentityConflict(
     if (pg?.code === "RG001") return { ok: false, reason: `nothing written: ${pg.message} — read the conflict again` };
     throw error;
   }
-  return { ok: true, written: true, summary };
+  // R1-A4: the owner's Amphora effects waited on this decision; start the ones
+  // no other undecided conflict still blocks (after the commit).
+  // The decision is committed either way: a start that fails is recovery's.
+  let woke = "";
+  if (c.orderId) {
+    try {
+      const ids = await wakeIdentityOwner(
+        systemTarget(c.orderId, job.job),
+        c.stockHoldId ? { stockHoldId: c.stockHoldId } : { registrationId: c.registrationId! }
+      );
+      if (ids.length) woke = `\n  woke: ${ids.join(", ")}`;
+    } catch (error) {
+      woke = `\n  could not start the owner's waiting effects (recovery will): ${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
+  return { ok: true, written: true, summary: summary + woke };
 }
 
 /** Every undecided conflict, oldest first: the activation inventory and the operator's list. */

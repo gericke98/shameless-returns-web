@@ -54,7 +54,7 @@ import { changeFailure } from "@/lib/methodChange/outcomes";
 import { askFailure, noticeSuppressedConsequence } from "@/lib/collection/outcomes";
 import { releaseRefused, reserveEnded, STOCK_HOLD_REFUSAL_NEXT } from "@/lib/stockHolds/outcomes";
 import { stockHoldRelease } from "@/lib/stockHolds/predicates";
-import type { IdentityConflict } from "@/lib/server/amphoraIdentity";
+import { bindingIndexRefused, effectOwnerUncontested, type IdentityConflict } from "@/lib/server/amphoraIdentity";
 
 /**
  * The owner an effect row names for its consequence: its method change
@@ -221,7 +221,13 @@ export type DispatchOutcome =
    * inside the send fence reads again and confirms, or leaves it dispatched;
    * past the fence, re-entry is the ordinary one (read, else `unknown`).
    */
-  | { kind: "awaiting-confirmation"; reason: string; evidence?: unknown };
+  | { kind: "awaiting-confirmation"; reason: string; evidence?: unknown }
+  /**
+   * R1-A4 (D6-A): the dispatch's own read-back contradicts the owner's
+   * binding. Persisted AS READ (`identityConflict`, the effect `unknown`) —
+   * never handed to another read that could answer differently and lose it.
+   */
+  | { kind: "conflict"; conflict: IdentityConflict; reason: string };
 
 /**
  * Provider evidence read for a `dispatched` effect with no recorded outcome
@@ -268,7 +274,7 @@ export type EffectResult =
  * D6-A, at the confirmation that binds: `agrees` is the owner's binding
  * agreeing with the id (over no alias: a self-contained predicate);
  * `conflict(when, effectId)` the durable conflict row written instead when it
- * does not (lib/server/amphoraIdentity.ts `bindingConflictInsert`).
+ * does not (lib/server/amphoraIdentity.ts `ownerBinding`: binding, exclusive ownership and no undecided conflict, one predicate).
  */
 export type BindingCheck = { agrees: SQL; conflict: (when: SQL, effectId: string) => SQL };
 
@@ -715,6 +721,20 @@ export function lifecycleLockPrefix(scope: { submissionId: string; orderId: stri
   ];
 }
 
+/**
+ * R1-A4 (D6-A): the `waiting` reason of an effect whose owner (its stock hold,
+ * or its parcel for an Amphora effect) has an undecided identity conflict.
+ */
+export const IDENTITY_CONTESTED = "identity-contested";
+
+/** The effect's owner has no undecided identity conflict, read now (the claim re-checks it under the locks). */
+async function ownerUncontestedNow(effectId: string): Promise<boolean> {
+  const [row] = rowsOf(
+    await readQuery(sql`SELECT ${effectOwnerUncontested(sql`e`)} AS ok FROM shipment_effects e WHERE e.id = ${effectId}`)
+  );
+  return row?.ok === true;
+}
+
 type ClaimResult =
   | { kind: "claimed"; token: string }
   | { kind: "withheld"; reason: string }
@@ -746,7 +766,11 @@ async function claim<Req>(spec: EffectSpec<Req>, row: EffectRow, request: unknow
     : null;
   // Q3: the prerequisite, re-checked under the same locks; a guard refusal is
   // written only when it holds (an effect that waits is not refused).
-  const ready = spec.prerequisite ? sql`AND (${spec.prerequisite.holds})` : sql``;
+  // R1-A4 (D6-A): the owner's identity is uncontested — part of readiness, so
+  // a contested owner's effect waits (neither claimed nor refused).
+  const ready = spec.prerequisite
+    ? sql`AND (${spec.prerequisite.holds}) AND ${effectOwnerUncontested(sql`e`)}`
+    : sql`AND ${effectOwnerUncontested(sql`e`)}`;
   const { from, where } = ownedBy(owner, effectId);
   const locked = await withOwnerLocks(owner, effectId, async (locks) => {
     const results = await writer(scope).transact([
@@ -789,6 +813,10 @@ async function claim<Req>(spec: EffectSpec<Req>, row: EffectRow, request: unknow
                  AND NOT (${spec.prerequisite.holds})`,
           ]
         : []),
+      sql`
+        SELECT e.id FROM shipment_effects e, ${from}
+         WHERE ${where}
+           AND NOT ${effectOwnerUncontested(sql`e`)}`,
     ]);
     return { results, prefix: locks.length };
   });
@@ -802,9 +830,10 @@ async function claim<Req>(spec: EffectSpec<Req>, row: EffectRow, request: unknow
     if (consequence?.alert && Number(results[prefix + 1][0].alerted) > 0) noteQueued(consequence.alert);
     return { kind: "withheld", reason: guard.reason };
   }
-  if (spec.prerequisite && (results[results.length - 1] ?? []).length === 1) {
+  if (spec.prerequisite && (results[results.length - 2] ?? []).length === 1) {
     return { kind: "waiting", reason: spec.prerequisite.reason };
   }
+  if ((results[results.length - 1] ?? []).length === 1) return { kind: "waiting", reason: IDENTITY_CONTESTED };
   return { kind: "lost" };
 }
 
@@ -851,7 +880,15 @@ async function recordConfirmed<Req>(
        WHERE id = ${effectId} AND claim_token = ${token} AND state IN (${CLAIMANT_STATES}) AND ${agrees}
       RETURNING id`,
   ];
-  const results = await writer(spec.scope).transact(statements);
+  let results: any[][];
+  try {
+    results = await writer(spec.scope).transact(statements);
+  } catch (error) {
+    // Phase B §3: another owner committed this id while the write waited on
+    // the unique index — the binding disagrees; persisted below, now.
+    if (!binding || !bindingIndexRefused(error)) throw error;
+    results = [];
+  }
   if ((results[results.length - 1] ?? []).length === 1) return "confirmed";
   if (!binding) return "lost";
   // The binding disagreed (or the claim was lost): the conflict, guarded by both.
@@ -1221,6 +1258,9 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
   if (spec.prerequisite && !(await spec.prerequisite.ready())) {
     return { status: "waiting", reason: spec.prerequisite.reason };
   }
+  // R1-A4 (D6-A): an owner with an undecided identity conflict sends nothing
+  // more; re-checked by the claim under the locks.
+  if (!(await ownerUncontestedNow(row.id))) return { status: "waiting", reason: IDENTITY_CONTESTED };
   let request: Req;
   try {
     request = await spec.prepare();
@@ -1277,6 +1317,11 @@ export async function runEffect<Req>(spec: EffectSpec<Req>): Promise<EffectResul
       await release(spec.scope, row.id, token, `not-sent: ${outcome.reason}`);
       throw new RetryableError(`effect ${row.id} not sent: ${outcome.reason}`, {
         retryAfter: outcome.retryAfter ?? 5_000,
+      });
+    case "conflict":
+      // R1-A4: the contradiction the dispatch read is the outcome — recorded as read.
+      return applyReconciled(spec, row, token, outcome, request, () => {
+        throw new Error(`effect ${row.id}: a conflict outcome has no absent branch`);
       });
     case "ambiguous": {
       // A provider with a correlation key can tell us now (R3: Amphora).
@@ -1423,12 +1468,8 @@ async function adoptResolved<Req>(spec: EffectSpec<Req>, row: EffectRow): Promis
   const unapplied = sql`g.id = ${row.id} AND g.resolution_id = ${R}
                         AND g.state = 'resolved' AND g.resolution = 'confirmed' AND g.applied_at IS NULL`;
 
-  let outcome: { externalId: string | null; evidence: unknown };
-  try {
-    outcome = spec.adopt ? await spec.adopt(row.external_id, request) : { externalId: row.external_id, evidence: row.evidence };
-  } catch (error) {
-    if (!FatalError.is(error)) throw error; // a failed read: Workflow retries the step
-    const reason = `adoption refused: ${error.message}`;
+  const refuse = async (why: string): Promise<EffectResult> => {
+    const reason = `adoption refused: ${why}`;
     const owner = ownerOf(spec);
     await changeWithAlert(
       spec.scope,
@@ -1448,7 +1489,7 @@ async function adoptResolved<Req>(spec: EffectSpec<Req>, row: EffectRow): Promis
           `Order:       ${spec.scope.orderId}`,
           ...ownerLines(owner),
           `Effect:      ${row.id}`,
-          `Why:         ${error.message}`,
+          `Why:         ${why}`,
           ``,
           `Check the provider, then record what is true:`,
           `  npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/resolve-effect.ts --effect ${row.id} --confirmed <external id> --by <you> --evidence "<what you saw>" --write`,
@@ -1457,6 +1498,26 @@ async function adoptResolved<Req>(spec: EffectSpec<Req>, row: EffectRow): Promis
       }
     );
     return afterStaleAdoption(spec, row);
+  };
+
+  let outcome: { externalId: string | null; evidence: unknown };
+  try {
+    outcome = spec.adopt ? await spec.adopt(row.external_id, request) : { externalId: row.external_id, evidence: row.evidence };
+    // R1-A4 (D6-A): the one identity predicate — binding, exclusive ownership
+    // and no undecided conflict on the owner — before anything is applied.
+    // A contested owner's adoption is refused like a contradicting read (the
+    // effect is unknown again); the commit below re-checks it under the locks.
+    if (spec.binding) {
+      const [b] = rowsOf(await readQuery(sql`SELECT ${spec.binding(outcome.externalId, request).agrees} AS ok`));
+      if (b?.ok !== true) {
+        throw new FatalError(
+          `${outcome.externalId ?? "(no id)"} does not agree with its owner's Amphora binding, or an undecided identity conflict is recorded against the owner (scripts/resolve-identity-conflict.ts --list)`
+        );
+      }
+    }
+  } catch (error) {
+    if (!FatalError.is(error)) throw error; // a failed read: Workflow retries the step
+    return refuse(error.message);
   }
 
   // D6-A: an adoption that binds applies only while the owner's binding agrees
@@ -1464,13 +1525,20 @@ async function adoptResolved<Req>(spec: EffectSpec<Req>, row: EffectRow): Promis
   // commit-time check, so a binding written meanwhile is never overwritten).
   const agrees = spec.binding?.(outcome.externalId, request).agrees ?? sql`true`;
   const guard = sql`(EXISTS (SELECT 1 FROM shipment_effects g WHERE ${unapplied}) AND ${agrees})`;
-  const applied = await withOwnerLocks(ownerOf(spec), row.id, (locks) =>
-    writer(spec.scope).transact([
-      ...locks,
-      ...(spec.onConfirmed?.(outcome, guard, request) ?? []),
-      sql`UPDATE shipment_effects g SET applied_at = now() WHERE ${unapplied} AND ${agrees} RETURNING g.id`,
-    ])
-  );
+  let applied;
+  try {
+    applied = await withOwnerLocks(ownerOf(spec), row.id, (locks) =>
+      writer(spec.scope).transact([
+        ...locks,
+        ...(spec.onConfirmed?.(outcome, guard, request) ?? []),
+        sql`UPDATE shipment_effects g SET applied_at = now() WHERE ${unapplied} AND ${agrees} RETURNING g.id`,
+      ])
+    );
+  } catch (error) {
+    // Phase B §3: another owner committed this id while the adoption waited on the unique index.
+    if (!bindingIndexRefused(error)) throw error;
+    return refuse(`Amphora id ${outcome.externalId} was bound to another owner while this adoption was applied`);
+  }
   // A member joined the parcel after the freeze: nothing applied; the next invocation does it.
   if (!applied.ok) return { status: "waiting", reason: MEMBERSHIP_CHANGED };
   const results = applied.value;

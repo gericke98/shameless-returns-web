@@ -141,6 +141,7 @@ export async function GET(req: Request) {
     stale: count("stale-observation"),
     membershipChanged: count("membership-changed"),
     numberClaimLost: count("number-claim-lost"),
+    contested: count("contested"),
     unreadable: health.missed.length,
     absent: absent.length,
     budgetExhausted: budget.exhausted(),

@@ -105,7 +105,13 @@ export type WaitReason =
   /** Admission refused for a passing reason (budget spent, a lost race, a cancellation in progress). */
   | "admission-retry"
   /** This run's refresh of the parcel was refused: its stored facts are not this run's (F4-4a round 4). */
-  | "observation-refused";
+  | "observation-refused"
+  /**
+   * R1-A4 (D6-A): an undecided provider identity conflict is recorded against
+   * the parcel. The conflict row is its durable disposition (alerted when it
+   * was recorded); an operator decides it, then the parcel is read again.
+   */
+  | "identity-contested";
 
 export type Hold =
   | { kind: "wait"; wait: WaitReason; reason: string }
@@ -160,6 +166,12 @@ export function decideAutoApprove(input: GateInput): GateVerdict {
   if (pending.length === 0) throw new Error("decideAutoApprove: a candidate has at least one uncovered line");
   const facts = input.facts;
 
+  // R1-A4 (D6-A): a parcel whose Amphora identity is contested has facts that
+  // may be another record's — nothing below is decided from them. First, so a
+  // fresh read (dry) and the stored facts (armed) decide the same.
+  const contested = pending.find((l) => l.receipt === "identity_contested");
+  if (contested) return wait("identity-contested", `receipt:identity_contested:${contested.id}`);
+
   // D6: facts a human must reconcile first are no basis for anything below.
   // The refresh opened the investigation; the hold re-observes it.
   if (facts?.disputed) return investigate(facts.disputed, `receipt:facts-disputed:${facts.disputed}`);
@@ -179,6 +191,7 @@ export function decideAutoApprove(input: GateInput): GateVerdict {
     const reason = `receipt:${outcome}:${line.id}`;
     if (outcome === "short") return { settle: false, hold: { kind: "shortfall", reason } };
     if (outcome === "not_in_warehouse") return beforeReceipt(input, reason);
+    if (outcome === "identity_contested") return wait("identity-contested", reason); // decided above
     return investigate(outcome, reason);
   }
 
@@ -267,7 +280,9 @@ export function admissionHold(refusal: AdmissionRefusal, reason: string): Hold |
         ? { kind: "settlement-hold", reason }
         : investigation("admission_refused", reason);
     case "receipt":
-      return refusal.outcome === "short" ? { kind: "shortfall", reason } : investigation(refusal.outcome as InvestigationCause, reason);
+      if (refusal.outcome === "short") return { kind: "shortfall", reason };
+      if (refusal.outcome === "identity_contested") return { kind: "wait", wait: "identity-contested", reason };
+      return investigation(refusal.outcome as InvestigationCause, reason);
     case "closed-without-reservation":
       return investigation("closed_in_shopify_with_payable_lines", reason);
     case "shopify-unreadable":

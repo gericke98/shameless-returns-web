@@ -39,7 +39,15 @@ export type ReceiptOutcome =
   | "awaiting_registration"
   | "no_registration_record"
   /** R1-A1: the latest authoritative read is FINISHED with no usable count — an older count never stands in. */
-  | "unreadable_count";
+  | "unreadable_count"
+  /**
+   * R1-A4 (D6-A): an undecided provider identity conflict is recorded against
+   * the parcel (drizzle/0032). Its facts may be another record's: nothing is
+   * paid from them until an operator decides the conflict
+   * (scripts/resolve-identity-conflict.ts). The conflict row is the
+   * disposition — no investigation is opened for it.
+   */
+  | "identity_contested";
 
 export const RECEIPT_OUTCOMES: readonly ReceiptOutcome[] = [
   "covered",
@@ -49,6 +57,7 @@ export const RECEIPT_OUTCOMES: readonly ReceiptOutcome[] = [
   "awaiting_registration",
   "no_registration_record",
   "unreadable_count",
+  "identity_contested",
 ];
 
 /**
@@ -112,6 +121,10 @@ export function coverageSql(pos: readonly number[], overlay: CoverageOverlay = [
            CASE
              WHEN rv.productsorder_id IS NOT NULL THEN 'covered'
              WHEN l.registration_id IS NULL THEN 'no_registration_record'
+             -- R1-A4: the parcel's identity is contested — its facts prove nothing.
+             WHEN EXISTS (SELECT 1 FROM provider_identity_conflicts pic
+                           WHERE pic.registration_id = l.registration_id AND pic.resolved_at IS NULL)
+               THEN 'identity_contested'
              WHEN ${counted} IS NULL AND r.amphora_return_id IS NULL
                   AND r.awaiting_registration_since IS NOT NULL THEN 'awaiting_registration'
              WHEN ${counted} IS NULL AND r.amphora_return_id IS NULL THEN 'no_registration_record'

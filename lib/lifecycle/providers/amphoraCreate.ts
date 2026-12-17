@@ -33,7 +33,7 @@ import { ServiceNotConfigured } from "@/lib/server/serviceEnv";
 import { planCollectionStatement } from "@/lib/collection/plan";
 import { collectible } from "@/lib/collection/predicates";
 import { opsAlertRowsInsert } from "@/db/opsAlertInsert";
-import { againstBinding, bindingConflictInsert, conflictInsert, correlate, describeConflict, describeIncomplete } from "@/lib/server/amphoraIdentity";
+import { againstBinding, conflictInsert, ownerBinding, correlate, describeConflict, describeIncomplete } from "@/lib/server/amphoraIdentity";
 import { providerConfig } from "./config";
 import { classifyTransportError, describeBody, httpAnswerOf, PROVIDER_TIMEOUT_MS, rowsOf, type ProviderEffect } from "./common";
 
@@ -200,28 +200,18 @@ export function amphoraCreateEffect(scope: LifecycleScope, shipmentId: string): 
       return { externalId: seen.providerId, evidence: amphoraEvidence(seen.record) };
     },
 
-    // D6-A: the parcel is unbound or bound to exactly this id, and no other parcel holds it.
-    binding(externalId) {
-      const mismatch = sql`EXISTS (SELECT 1 FROM parcel_registrations b
-                                    WHERE b.id = (${registration}) AND b.amphora_return_id IS NOT NULL
-                                      AND b.amphora_return_id IS DISTINCT FROM ${externalId}::text)`;
-      const taken = sql`EXISTS (SELECT 1 FROM parcel_registrations b
-                                 WHERE b.amphora_return_id = ${externalId}::text AND b.id <> (${registration}))`;
-      return {
-        agrees: sql`(${externalId}::text IS NOT NULL AND NOT ${mismatch} AND NOT ${taken})`,
-        conflict: (when, effectId) =>
-          bindingConflictInsert({
-            subject: { registrationId: registration },
-            resource: "returns",
-            correlationKey: submissionId,
-            observedId: externalId ?? "(none)",
-            mismatch,
-            source: "amphora-create",
-            effectId,
-            when,
-          }),
-      };
-    },
+    // D6-A, the one identity predicate (amphoraIdentity.ts `ownerBinding`): an id
+    // is named, the parcel is unbound or bound to exactly it, no other parcel
+    // holds it, and no undecided conflict is recorded against the parcel.
+    binding: (externalId) =>
+      ownerBinding({
+        subject: { registrationId: registration },
+        resource: "returns",
+        correlationKey: submissionId,
+        externalId,
+        idRequired: true,
+        source: "amphora-create",
+      }),
 
     identityConflict: (conflict, _request, effectId, when) =>
       conflictInsert({

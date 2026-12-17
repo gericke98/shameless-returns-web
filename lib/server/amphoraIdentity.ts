@@ -180,27 +180,61 @@ export function conflictInsert(args: {
 }
 
 /**
- * At a confirmation that would bind `observedId` and whose binding check
- * failed (lib/lifecycle/effects.ts `BindingCheck`): `mismatch` when the owner
- * is bound to another id, else `taken` (another owner holds this one).
+ * THE identity predicate at a confirmation, adoption or release that binds or
+ * relies on `externalId` for one owner (R1-A4, D6-A). One definition for holds
+ * and parcels, used by every effect that touches a provider id
+ * (lib/lifecycle/effects.ts `BindingCheck`):
+ *
+ *   agrees    the id is present (when the contract requires one), the owner is
+ *             unbound or bound to exactly this id (no mismatch), no OTHER owner
+ *             holds it (exclusive ownership), AND no undecided conflict is
+ *             recorded against the owner (uncontested). Self-contained SQL
+ *             (over no alias), evaluated after the locks in the same
+ *             statement as the write it guards.
+ *   conflict  the durable row written when the BINDING itself disagrees:
+ *             `mismatch` when the owner is bound to another id, else `taken`.
+ *             An owner that disagrees only because it is contested already
+ *             has its undecided row: that row is the disposition, and nothing
+ *             new is written (the effect still becomes `unknown`).
  */
-export function bindingConflictInsert(args: {
+export function ownerBinding(args: {
   subject: ConflictSubject;
   resource: "orders" | "returns";
   correlationKey: string;
-  observedId: string;
-  /** The owner is bound to an id other than `observedId`. */
-  mismatch: SQL;
+  externalId: string | null;
+  /** A return's creation must name its Amphora id; a reservation's 201 may not (drizzle/0029). */
+  idRequired: boolean;
   source: ConflictSource;
-  effectId?: string | null;
-  when: SQL;
-}): SQL {
-  return insertConflict({
-    ...args,
-    kind: sql`(CASE WHEN ${args.mismatch} THEN 'mismatch' ELSE 'taken' END)`,
-    fallbackBound: null,
-    observedIds: [args.observedId],
-  });
+}): { agrees: SQL; conflict: (when: SQL, effectId: string) => SQL } {
+  const { owner } = ownerSql(args.subject);
+  const id = args.externalId;
+  const [table, column] = "stockHoldId" in args.subject
+    ? [sql.raw("amphora_stock_holds"), sql.raw("amphora_order_id")]
+    : [sql.raw("parcel_registrations"), sql.raw("amphora_return_id")];
+  const mismatch = sql`EXISTS (SELECT 1 FROM ${table} b
+                                WHERE b.id = ${owner} AND b.${column} IS NOT NULL
+                                  AND b.${column} IS DISTINCT FROM ${id}::text)`;
+  const taken = sql`EXISTS (SELECT 1 FROM ${table} b WHERE b.${column} = ${id}::text AND b.id <> ${owner})`;
+  const present = args.idRequired ? sql`${id}::text IS NOT NULL` : sql`true`;
+  const bindingAgrees = sql`(${present} AND NOT ${mismatch} AND NOT ${taken})`;
+  const uncontested = "stockHoldId" in args.subject
+    ? sql`NOT EXISTS (SELECT 1 FROM provider_identity_conflicts pic WHERE pic.stock_hold_id = ${owner} AND pic.resolved_at IS NULL)`
+    : sql`NOT EXISTS (SELECT 1 FROM provider_identity_conflicts pic WHERE pic.registration_id = ${owner} AND pic.resolved_at IS NULL)`;
+  return {
+    agrees: sql`(${bindingAgrees} AND ${uncontested})`,
+    conflict: (when, effectId) =>
+      insertConflict({
+        subject: args.subject,
+        resource: args.resource,
+        correlationKey: args.correlationKey,
+        kind: sql`(CASE WHEN ${mismatch} THEN 'mismatch' ELSE 'taken' END)`,
+        fallbackBound: null,
+        observedIds: [id ?? "(none)"],
+        source: args.source,
+        effectId,
+        when: sql`((${when}) AND NOT ${bindingAgrees})`,
+      }),
+  };
 }
 
 /**
@@ -215,3 +249,34 @@ export const holdUncontested = (h: SQL) =>
 /** No undecided conflict is recorded against this parcel (over a registration alias). */
 export const registrationUncontested = (r: SQL) =>
   sql`NOT EXISTS (SELECT 1 FROM provider_identity_conflicts pic WHERE pic.registration_id = ${r}.id AND pic.resolved_at IS NULL)`;
+
+/**
+ * R1-A4 (D6-A) at the CLAIM: the effect acts on a provider identity whose
+ * owner has no undecided conflict — its stock hold (`stock_hold_id`), or, for
+ * a parcel's Amphora effects (create, approve, pickup), its registration
+ * (the effect's own, or its shipment's). Over an effect alias. A contested
+ * owner's effect WAITS (never refused): the operator's decision wakes it
+ * (lib/server/identityConflicts.ts).
+ */
+export const IDENTITY_EFFECT_KINDS = ["amphora_create", "amphora_approve", "amphora_pickup", "amphora_reserve", "amphora_reserve_release"] as const;
+export const effectOwnerUncontested = (e: SQL) => sql`NOT EXISTS (
+  SELECT 1 FROM provider_identity_conflicts pic
+   WHERE pic.resolved_at IS NULL
+     AND ((${e}.stock_hold_id IS NOT NULL AND pic.stock_hold_id = ${e}.stock_hold_id)
+          OR (${e}.kind IN ('amphora_create', 'amphora_approve', 'amphora_pickup')
+              AND pic.registration_id = COALESCE(${e}.registration_id,
+                    (SELECT xsh.registration_id FROM return_shipments xsh WHERE xsh.id = ${e}.shipment_id)))))`;
+
+/**
+ * R1-A4 (Phase B §3): the database's exclusive-ownership invariant refused a
+ * binding — another owner COMMITTED this provider id while the write waited
+ * on the unique index (drizzle/0032 for holds, drizzle/0018 for parcels).
+ * Proof that the id is taken: the caller persists it as a `taken` conflict at
+ * once (a fresh statement, its guard re-evaluated against the winner's
+ * commit) — never left for another invocation to rediscover.
+ */
+export function bindingIndexRefused(error: any): boolean {
+  const code = error?.code ?? error?.cause?.code;
+  const constraint = error?.constraint ?? error?.cause?.constraint;
+  return code === "23505" && (constraint === "amphora_stock_holds_amphora_order_uq" || constraint === "parcel_registrations_amphora_return_id_key");
+}

@@ -160,3 +160,33 @@ describe("refreshRegistration", () => {
     expect(await registrationsToRefresh(10)).toEqual([b.registrationId, a.registrationId]);
   });
 });
+
+describe("R1-A4 (D6-A): a parcel with an undecided identity conflict", () => {
+  const contest = async (registrationId: string) =>
+    String(
+      (
+        await q(
+          `INSERT INTO provider_identity_conflicts (registration_id, resource, correlation_key, kind, bound_id, observed_ids, source)
+           VALUES ($1, 'returns', 'sub-key', 'ambiguous', $2, $3, 'amphora-create') RETURNING id`,
+          [registrationId, `RET ${registrationId}`, [`RET ${registrationId}`, "RET OTHER"]]
+        )
+      )[0].id
+    );
+
+  it("refresh writes no fact, status, count or milestone (typed `contested`); its coverage is identity_contested; decided → refreshed", async () => {
+    const s = await seedSubmission(env.pg, { lines: [line(1)], parcel: { received: "none", method: "AMPHORA" } });
+    const id = s.registrationId!;
+    const conflictId = await contest(id);
+    const before = await reg(id);
+    record(id, { internal_status: "FINISHED", carrier: "UPS", carrier_number: "1Z9", items: [] });
+    expect(await refresh(id)).toEqual({ kind: "contested", registrationId: id, orderId: s.orderId });
+    expect(await reg(id)).toEqual(before);
+    expect(await effects(id)).toEqual([]);
+    const { receiptCoverage } = await import("@/lib/parcels/receipt");
+    expect((await receiptCoverage([1]))[0]).toMatchObject({ outcome: "identity_contested", registrationId: id });
+    // Decided: the same read is written.
+    await q(`UPDATE provider_identity_conflicts SET resolution = 'binding-stands', resolved_by = 'santi', resolution_evidence = 'ours', resolved_at = now() WHERE id = $1`, [conflictId]);
+    expect(await refresh(id)).toMatchObject({ kind: "refreshed" });
+    expect(await reg(id)).toMatchObject({ status: "FINISHED", fact_version: before.fact_version + 1 });
+  });
+});

@@ -28,6 +28,7 @@ import { parseAmphoraStamp } from "@/lib/autoApproveGate";
 import { decideFacts, UNKNOWN_CARRIER, type FactDecision } from "@/lib/registrationFacts";
 import { collectionClaimable } from "@/lib/parcels/collectionFact";
 import { getAmphoraReturnsByIds } from "@/lib/server/amphora";
+import { registrationUncontested } from "@/lib/server/amphoraIdentity";
 import { AmphoraReadFailed, type ListedReturn, type ListingFailure } from "@/lib/server/amphoraListing";
 import type { WriteCapability } from "@/lib/server/identity";
 import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
@@ -60,6 +61,14 @@ export type RefreshOutcome =
    */
   | { kind: "number-claim-lost"; registrationId: string; orderId: string }
   | { kind: typeof MEMBERSHIP_CHANGED; registrationId: string; orderId: string }
+  /**
+   * R1-A4 (D6-A): an undecided provider identity conflict is recorded against
+   * the parcel — the read may be another record's, so no fact, status,
+   * milestone or count of it is written. Decided under the parcel's locks, in
+   * the write's own statement. The conflict row is the disposition; an
+   * operator decides it (scripts/resolve-identity-conflict.ts).
+   */
+  | { kind: "contested"; registrationId: string; orderId: string }
   | { kind: "absent"; registrationId: string; orderId: string; amphoraReturnId: string }
   /**
    * The by-id read failed, so nothing is known about the record — never
@@ -541,6 +550,7 @@ export async function persistObservation(job: WriteCapability, o: Observation): 
                      refreshed_at = now()
                WHERE r.id = ${s.id} AND r.order_id = ${s.orderId} AND r.state = 'live'
                  AND r.amphora_return_id = ${s.amphoraReturnId} AND r.fact_version = ${s.factVersion}
+                 AND ${registrationUncontested(sql`r`)}
               RETURNING r.id, r.order_id
             ),
             ms AS (
@@ -598,6 +608,8 @@ export async function persistObservation(job: WriteCapability, o: Observation): 
               RETURNING mc.id
             )
             SELECT (SELECT count(*) FROM up)::int AS written,
+                   EXISTS (SELECT 1 FROM provider_identity_conflicts pic
+                            WHERE pic.registration_id = ${s.id}::uuid AND pic.resolved_at IS NULL) AS contested,
                    (SELECT state FROM ov) AS override_state,
                    (SELECT count(*) FROM seff)::int AS approvals_superseded,
                    (SELECT count(*) FROM sal)::int AS superseded_alerted,
@@ -615,6 +627,7 @@ export async function persistObservation(job: WriteCapability, o: Observation): 
   }
   if (!results.ok) return { kind: MEMBERSHIP_CHANGED, registrationId: s.id, orderId: s.orderId };
   const [row] = results.value[results.value.length - 1] ?? [];
+  if (row && Number(row.written) !== 1 && row.contested === true) return { kind: "contested", registrationId: s.id, orderId: s.orderId };
   if (!row || Number(row.written) !== 1) return { kind: "stale-observation", registrationId: s.id, orderId: s.orderId };
   if (incidentAlert && Number(row.alerted) > 0) noteQueued(incidentAlert);
   if (supersededAlert && Number(row.superseded_alerted) > 0) noteQueued(supersededAlert);

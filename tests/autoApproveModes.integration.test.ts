@@ -662,3 +662,37 @@ describe("R1-A1 — a fresh read without a usable count never pays from an older
     );
   });
 });
+
+describe("R1-A4 — a parcel with an undecided identity conflict pays nothing, in either mode, until it is decided", () => {
+  const contest = (registrationId: string) =>
+    q(
+      `INSERT INTO provider_identity_conflicts (registration_id, resource, correlation_key, kind, bound_id, observed_ids, source)
+       VALUES ($1, 'returns', 'sub-key', 'ambiguous', NULL, '{"RET 1","RET 2"}', 'amphora-create') RETURNING id`,
+      [registrationId]
+    ).then((r) => String(r[0].id));
+
+  it("dry and armed agree: identity-contested, nothing admitted; the locked commit refuses it too; decided → admitted", async () => {
+    const s = await storedReceived();
+    world.amphora = [amphoraRecord(s.registrationId!, "SKU-1", "FINISHED")];
+    const { prepareAdmission, commitAdmission } = await import("@/lib/settlement/admission");
+    const prepared = await prepareAdmission(s.id, [1]);
+    if (prepared.kind !== "ready") throw new Error("not ready");
+    const conflictId = await contest(s.registrationId!);
+
+    const dry = await call(DRY);
+    const forecast = decisionOf(dry.body, s.id);
+    expect(forecast.gate).toEqual([{ registrationId: s.registrationId, verdict: "wait", reason: "receipt:identity_contested:1" }]);
+    const armed = await call();
+    expect(decided(decisionOf(armed.body, s.id))).toEqual(decided(forecast));
+    expect(armed.body.admitted).toBe(0);
+    // A commit prepared before the conflict is refused under the lock.
+    expect(await commitAdmission(sys, prepared, { admissionId: randomUUID(), runId: randomUUID() })).toMatchObject({
+      kind: "refused",
+      refusal: { kind: "receipt", outcome: "identity_contested", productsorderId: 1 },
+    });
+    expect(await q(`SELECT count(*)::int AS n FROM settlement_admissions`)).toEqual([{ n: 0 }]);
+
+    await q(`UPDATE provider_identity_conflicts SET resolution = 'binding-stands', resolved_by = 'santi', resolution_evidence = 'ours', resolved_at = now() WHERE id = $1`, [conflictId]);
+    expect((await call()).body.admitted).toBe(1);
+  });
+});

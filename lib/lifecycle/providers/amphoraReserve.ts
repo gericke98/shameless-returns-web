@@ -30,7 +30,7 @@ import type { LifecycleScope } from "@/lib/lifecycle/effects";
 import { Budget } from "@/lib/budget";
 import { buildReserveOrderBody, getAmphoraOrdersByNames, postAmphoraOrderBody } from "@/lib/server/amphora";
 import type { ListedOrder } from "@/lib/server/amphoraListing";
-import { againstBinding, bindingConflictInsert, conflictInsert, correlate, describeConflict, describeIncomplete, type Observation } from "@/lib/server/amphoraIdentity";
+import { againstBinding, conflictInsert, ownerBinding, correlate, describeConflict, describeIncomplete, type Observation } from "@/lib/server/amphoraIdentity";
 import { classifyAmphoraError } from "./amphoraCreate";
 import { providerConfig } from "./config";
 import { PROVIDER_TIMEOUT_MS, rowsOf, type ProviderEffect } from "./common";
@@ -73,26 +73,20 @@ export async function observeHoldOrder(
   return againstBinding(boundId, c, () => taken);
 }
 
-/** The hold's binding agrees with `externalId` (over no alias): unbound or that id, and no other hold has it. */
+/**
+ * D6-A, the one identity predicate for a hold (lib/server/amphoraIdentity.ts
+ * `ownerBinding`): unbound or bound to `externalId`, no other hold has it, and
+ * no undecided conflict is recorded against the hold.
+ */
 export function holdBinding(holdId: string, amphoraName: string, externalId: string | null, source: "amphora-reserve" | "amphora-reserve-release") {
-  const mismatch = sql`EXISTS (SELECT 1 FROM amphora_stock_holds b
-                                WHERE b.id = ${holdId}::uuid AND b.amphora_order_id IS NOT NULL
-                                  AND b.amphora_order_id IS DISTINCT FROM ${externalId}::text)`;
-  const taken = sql`EXISTS (SELECT 1 FROM amphora_stock_holds b WHERE b.amphora_order_id = ${externalId}::text AND b.id <> ${holdId}::uuid)`;
-  return {
-    agrees: sql`(NOT ${mismatch} AND NOT ${taken})`,
-    conflict: (when: ReturnType<typeof sql>, effectId: string) =>
-      bindingConflictInsert({
-        subject: { stockHoldId: holdId },
-        resource: "orders",
-        correlationKey: amphoraName,
-        observedId: externalId ?? "(none)",
-        mismatch,
-        source,
-        effectId,
-        when,
-      }),
-  };
+  return ownerBinding({
+    subject: { stockHoldId: holdId },
+    resource: "orders",
+    correlationKey: amphoraName,
+    externalId,
+    idRequired: false,
+    source,
+  });
 }
 
 /** A conflict a hold's read found, recorded on the hold. */

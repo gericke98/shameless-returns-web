@@ -170,13 +170,19 @@ export type CountObservation =
  * record in a warehouse status whose count is FINISHED (`time_processed`) is a
  * count; every SKU's received units must parse, or the whole count is
  * unreadable (never a partial supply).
+ *
+ * M6 (plan 2026-12-16, main #62 R9): a FINISHED count whose `items` list is
+ * empty names no SKU at all — it is not evidence that nothing came, so it is
+ * `unreadable_count: "no-received-items"`, never "zero received". (A record
+ * without `items` never gets here: the listing's read schema refuses it.)
  */
 export function observeCount(ret: Pick<ListedReturn, "internal_status" | "time_processed" | "items">): CountObservation {
   const status = String(ret.internal_status ?? "").trim().toUpperCase();
   if (!WAREHOUSE_STATUSES.has(status)) return { kind: "not_in_warehouse", status: status || "(empty)" };
   if (parseAmphoraStamp(ret.time_processed) == null) return { kind: "not_counted" };
+  if (!Array.isArray(ret.items) || ret.items.length === 0) return { kind: "unreadable_count", reason: "no-received-items" };
   const items: Record<string, number> = {};
-  for (const item of ret.items ?? []) {
+  for (const item of ret.items) {
     const sku = String(item.sku ?? "").trim();
     if (!sku) return { kind: "unreadable_count", reason: "an item with no SKU" };
     const units = amphoraCount(item.quantity_received);

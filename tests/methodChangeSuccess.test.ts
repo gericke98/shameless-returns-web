@@ -22,8 +22,14 @@ vi.mock("@/db/drizzle", async () =>
   } as any)
 );
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
+// The request the page renders for, as Next 16.4.6 hands it over: `cookies()`
+// and `headers()` are both async (next/dist/docs …/04-functions/headers.md,
+// cookies.md), and the page's language is decided from both by
+// lib/i18n/server.ts `requestLocale` (#61). This request chose English with
+// the switcher's cookie and sends no Accept-Language.
 vi.mock("next/headers", () => ({
-  cookies: () => ({ get: (name: string) => (name === "locale" ? { name, value: "en" } : undefined) }),
+  cookies: async () => ({ get: (name: string) => (name === "locale" ? { name, value: "en" } : undefined) }),
+  headers: async () => new Headers(),
 }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: () => {} }) }));
 vi.mock("@/lib/orderAccess", () => ({ currentOrderId: async () => "500" }));

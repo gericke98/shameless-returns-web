@@ -3,6 +3,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // Public route (middleware covers only /dashboard and /login): CRON_SECRET is
 // the only thing in front of it, so unset must mean closed. A sweep that keeps
 // failing detects nothing, so it must say so durably, once a day.
+//
+// The 502 below is the sweep THROWING — only a database read every parcel
+// depends on does (lib/server/receiptShortfallSweep.ts). A provider read that
+// fails is not an exception any more (main's AmphoraListingUnreadable branch
+// is gone): it is the sweep's typed evidence report, total or partial, with a
+// 200 — tests/receiptShortfallSweep.test.ts "R2-8: registration-read failures"
+// (codex_plan_r1 §P1-7).
 
 const state = { throws: false as false | "db", calls: 0, enqueueFails: 0 };
 const queued: any[] = [];

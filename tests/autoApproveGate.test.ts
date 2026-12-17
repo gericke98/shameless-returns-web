@@ -227,4 +227,10 @@ describe("observeCount — what one by-id Amphora read can say", () => {
     expect(observeCount(ret({ items: [{ sku: "A", quantity: "1", quantity_received: null }] }) as any).kind).toBe("unreadable_count");
     expect(observeCount(ret({ items: [{ sku: null, quantity: "1", quantity_received: "1" }] }) as any).kind).toBe("unreadable_count");
   });
+
+  it('M6: a finished count with an EMPTY items list is unreadable ("no-received-items"), never zero received', () => {
+    expect(observeCount(ret({ items: [] }) as any)).toEqual({ kind: "unreadable_count", reason: "no-received-items" });
+    // Not finished yet: an empty list is simply not a count.
+    expect(observeCount(ret({ items: [], time_processed: null }) as any)).toEqual({ kind: "not_counted" });
+  });
 });

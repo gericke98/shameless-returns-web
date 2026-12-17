@@ -53,7 +53,7 @@ vi.mock("next/navigation", () => ({
 }));
 vi.mock("next/headers", () => ({
   headers: async () => new Headers(),
-  cookies: () => ({ get: () => ({ name: "locale", value: "es" }) }),
+  cookies: async () => ({ get: () => ({ name: "locale", value: "es" }) }), // async, as in Next 16
 }));
 vi.mock("@/lib/orderAccess", () => ({ hasOrderAccess: async () => true }));
 vi.mock("@/lib/server/submissionScope", () => ({

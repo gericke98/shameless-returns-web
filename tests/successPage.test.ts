@@ -15,9 +15,11 @@ const successInputOf = vi.fn();
 // Locale pinned to English so the assertions read as prose, except where a
 // test sets another one.
 const request = { cookie: "en" as string | undefined, acceptLanguage: "" };
+// Next 16.4.6: `cookies()` and `headers()` are both async (next/dist/docs
+// …/04-functions/cookies.md, headers.md); lib/i18n/server.ts awaits both.
 vi.mock("next/headers", () => ({
   headers: async () => new Headers(request.acceptLanguage ? { "accept-language": request.acceptLanguage } : {}),
-  cookies: () => ({
+  cookies: async () => ({
     get: (name: string) =>
       name === "locale" && request.cookie ? { name, value: request.cookie } : undefined,
   }),
@@ -135,5 +137,18 @@ describe("the success page in the customer's portal language", () => {
 
     expect(html).toContain(dictionaries.de.success.title);
     expect(html).not.toContain(dictionaries.en.success.title);
+  });
+
+  it("M13: a confirmed collection's date is written in German too (longDate in the portal locale, not the email language)", async () => {
+    request.cookie = "de";
+    successInputOf.mockResolvedValue(input({ collection: { state: "confirmed", confirmedDate: "2027-01-12" } }));
+
+    const html = await render();
+
+    const german = longDate("de", "2027-01-12");
+    expect(german).toBe("Dienstag, 12. Januar");
+    expect(html).toContain(esc(dictionaries.de.success.collectionBookedFor.replace("{date}", german)));
+    expect(html).not.toContain(longDate("en", "2027-01-12"));
+    expect(html).not.toContain(longDate("es", "2027-01-12"));
   });
 });

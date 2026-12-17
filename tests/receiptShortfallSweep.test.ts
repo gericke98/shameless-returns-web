@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { Budget } from "@/lib/budget";
 import { sys } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
@@ -33,6 +33,8 @@ const world = {
   postmarkOk: true,
   shopifyFails: null as Error | null,
   onAmphora: null as null | (() => void),
+  /** Amphora's by-id read fails (a typed listing failure) on these calls, numbered from 1. */
+  amphoraFailsOn: null as null | ((call: number) => boolean),
 };
 const sent: string[] = [];
 
@@ -40,6 +42,14 @@ vi.mock("@/lib/server/amphora", () => ({
   getAmphoraReturnsByIds: async (ids: string[]) => {
     world.idCalls.push([...ids]);
     world.onAmphora?.();
+    if (world.amphoraFailsOn?.(world.idCalls.length)) {
+      // What the real reader throws for a provider that did not give a complete read (lib/server/amphoraListing.ts).
+      const { AmphoraListingUnreadable } = await import("@/lib/server/amphoraListing");
+      throw new AmphoraListingUnreadable({
+        kind: "http", status: 503, code: null, path: "/returns", page: 1, detail: "http 503 on /returns",
+        tenant: "Shameless", resource: "returns", caller: "parcel-refresh",
+      });
+    }
     return world.byId.filter((r) => ids.includes(r.id));
   },
 }));
@@ -92,6 +102,7 @@ beforeEach(async () => {
   world.postmarkOk = true;
   world.shopifyFails = null;
   world.onAmphora = null;
+  world.amphoraFailsOn = null;
   sent.length = 0;
 });
 
@@ -389,5 +400,85 @@ describe("D8-A: the route's one budget, exhausted part-way (the sweep runs insid
     await sweep();
     expect((await investigations()).map((i) => i.cause)).not.toContain("unreadable_shopify_read");
     expect(await healthAlerts()).toHaveLength(1);
+  });
+});
+
+// codex_plan_r1 §P1-7 (receiptShortfallsRoute): main's exception-only route
+// tests (the deleted AmphoraListingUnreadable branch) are replaced by the
+// sweep's own typed report of its REGISTRATION reads — a read that did not
+// answer decides nothing for its parcels, is reported with ids and failure
+// kind next to what the answered reads committed, and is alerted durably
+// once per UTC day (R2-8, D8-A). Through the real route: a failed provider
+// read is a 200 with that report, never the 502 kept for a database failure.
+describe("R2-8: registration-read failures, total and partial", () => {
+  // The answered parcels' milestones try to start their workflows (no Workflow
+  // world here: logged and left to recovery, as in production) — keep it quiet.
+  beforeEach(() => void vi.spyOn(console, "error").mockImplementation(() => {}));
+  afterEach(() => void vi.restoreAllMocks());
+  const healthAlerts = () =>
+    q(`SELECT dedupe_key, body FROM ops_alerts WHERE dedupe_key LIKE 'evidence-incomplete:receipt-shortfalls:amphora-registrations:%'`);
+  const route = async () => {
+    process.env.CRON_SECRET = "s3cret";
+    const { GET } = await import("@/app/api/cron/receipt-shortfalls/route");
+    const res = await GET(new Request("https://x.test/api/cron/receipt-shortfalls", { headers: { authorization: "Bearer s3cret" } }));
+    return { status: res.status, body: await res.json() };
+  };
+
+  it("total: every parcel read fails — unreadable, nothing decided for the parcel, one durable alert naming it; the route answers 200 with the report", async () => {
+    world.amphoraFailsOn = () => true;
+    const { status, body } = await route();
+    expect(status).toBe(200);
+    expect(body.evidence.amphora).toMatchObject({
+      status: "unreadable",
+      answered: 0,
+      missed: [{ registrationId: reg, class: "provider-unreadable", failure: "http" }],
+      unattempted: [],
+      committed: { refreshed: 0, absent: 0, notWritten: 0, projected: 0 },
+    });
+    // Nothing decided from a read that did not answer: no case, no investigation.
+    expect(await cases()).toEqual([]);
+    expect(await investigations()).toEqual([]);
+    const alerts = await healthAlerts();
+    expect(alerts.map((a) => a.dedupe_key)).toEqual([
+      `evidence-incomplete:receipt-shortfalls:amphora-registrations:unreadable:${new Date().toISOString().slice(0, 10)}`,
+    ]);
+    expect(alerts[0].body).toContain(`${reg} [http]`);
+    // Once per UTC day, not per run.
+    await route();
+    expect(await healthAlerts()).toHaveLength(1);
+  });
+
+  it("partial: the second page of parcel reads fails — partial, the answered parcels decided and committed, the missed one named and left alone", async () => {
+    // 51 parcels: the refresh reads by id in pages of 50 (lib/parcels/refresh.ts fetchEvidence).
+    for (let n = 0; n < 50; n++) {
+      const po = 10 + n;
+      const orderId = String(200 + n);
+      const seeded = await seedSubmission(env.pg, { orderId, lines: [line(po)], parcel: { received: "none" } });
+      world.byId.push({
+        id: `RET ${seeded.registrationId}`,
+        order_id: `SHP ${orderId}`,
+        external_id: orderId,
+        internal_status: "RECEIVED",
+        time_received: "2026-10-17T09:00:00",
+        time_processed: "2026-10-17T09:05:00",
+        items: [{ sku: `SKU-${po}`, quantity: "1", quantity_received: "1" }],
+      });
+    }
+    world.amphoraFailsOn = (call) => call === 2;
+    const report = await sweep();
+    expect(world.idCalls.map((c) => c.length)).toEqual([50, 1]);
+    const [missedId] = world.idCalls[1].map((amphoraId) => amphoraId.replace(/^RET /, ""));
+    expect(report.evidence.amphora).toMatchObject({
+      status: "partial",
+      answered: 50,
+      missed: [{ registrationId: missedId, class: "provider-unreadable", failure: "http" }],
+      committed: { refreshed: 50, absent: 0, notWritten: 0, projected: 0 },
+    });
+    // The missed parcel: nothing written from a read that did not answer.
+    expect((await q(`SELECT fact_version, status FROM parcel_registrations WHERE id = $1`, [missedId]))[0]).toMatchObject({ fact_version: 0, status: "PENDING" });
+    expect((await investigations()).filter((i) => i.registration_id === missedId)).toEqual([]);
+    expect((await healthAlerts()).map((a) => a.dedupe_key)).toEqual([
+      expect.stringMatching(/^evidence-incomplete:receipt-shortfalls:amphora-registrations:partial:/),
+    ]);
   });
 });

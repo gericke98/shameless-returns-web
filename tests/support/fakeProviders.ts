@@ -43,6 +43,15 @@ export type ProviderBehaviour = {
   amphoraCancelNotApplied?: boolean;
   /** Amphora answers every listing GET (/orders, /returns) with this HTTP status: an incomplete read. */
   amphoraListStatus?: number;
+  /**
+   * The order's delivery facts, as Shopify's `orderDeliveries` read returns them
+   * (db/queries.ts getOrderDeliveries: Admin GraphQL `Order.createdAt: DateTime!`,
+   * `Order.fulfillments: [Fulfillment!]!` with `status: FulfillmentStatus!` and
+   * `deliveredAt: DateTime`). The 15-day window counts from them
+   * (lib/returnWindow.ts). Unset: placed 5 days ago, delivered yesterday — the
+   * window is open.
+   */
+  orderDeliveries?: { createdAt: string; fulfillments: { status: string; deliveredAt: string | null }[] };
 };
 
 /**
@@ -137,6 +146,14 @@ export function fakeProviders() {
           };
       shopifyReturns.set(created.id, { ...created, order: { ...created.order, id: input.orderId } });
       return { returnCreate: { return: created, userErrors: [] } };
+    }
+    if (query.includes("orderDeliveries")) {
+      const day = 86_400_000;
+      const facts = behaviour.orderDeliveries ?? {
+        createdAt: new Date(Date.now() - 5 * day).toISOString(),
+        fulfillments: [{ status: "SUCCESS", deliveredAt: new Date(Date.now() - day).toISOString() }],
+      };
+      return { order: { id: variables.id, ...facts } };
     }
     if (query.includes("getVariantSkus")) {
       return {

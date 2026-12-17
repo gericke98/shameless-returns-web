@@ -134,13 +134,15 @@ async function dryDigest(a: TermsApprovalArgs): Promise<string> {
 const write = async (a: TermsApprovalArgs, terms: string) =>
   (await import("@/lib/settlement/legacyTermsApproval")).approveLegacyTerms(sys, { ...a, terms }, deps, { write: true });
 
+// One cluster for the whole file: both describes share it.
+beforeAll(async () => {
+  if (pg16Available) env = await startPg16();
+}, 120_000);
+afterAll(async () => {
+  await env?.stop();
+});
+
 describe.skipIf(!pg16Available)("W4 races on PostgreSQL 16", () => {
-  beforeAll(async () => {
-    env = await startPg16();
-  }, 60_000);
-  afterAll(async () => {
-    await env?.stop();
-  });
   beforeEach(async () => {
     await env.reset();
     shopifyReturns();
@@ -203,12 +205,6 @@ describe.skipIf(!pg16Available)("W4 races on PostgreSQL 16", () => {
 });
 
 describe.skipIf(!pg16Available)("W4 against the other writer of the same session budget (Codex W4 P1-5)", () => {
-  beforeAll(async () => {
-    env = await startPg16();
-  }, 60_000);
-  afterAll(async () => {
-    await env?.stop();
-  });
 
   /** Line 5 of order 100 was replaced by order 777 (a done reconciled exchange record), as fund-replacement-line needs it. */
   async function seedReplacement(): Promise<void> {

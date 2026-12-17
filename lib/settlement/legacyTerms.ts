@@ -524,6 +524,9 @@ export function statedTerms(
     basket,
     eligible,
     (r, returned) => {
+      // The submission_lines action domain (drizzle/0006), checked before a dry
+      // run can succeed: a row the write would refuse is refused here.
+      if (r.action !== "DEVOLUCIÓN" && r.action !== "CAMBIO") return { held: `unknown-action:${r.id}` };
       const p = pay.get(r.id);
       if (p === undefined) return { held: `not-approved:${r.id}` };
       if (!Number.isInteger(p) || p < 0) return { held: `invalid-input:${r.id}` };

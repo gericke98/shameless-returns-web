@@ -386,7 +386,7 @@ async function main() {
     const stripeSessions = async () => {
       if (!stripeRead) {
         const { listCheckoutSessions } = await import("@/lib/settlement/stripeSessions");
-        stripeRead = await listCheckoutSessions((await import("@/lib/stripe")).stripeClient());
+        stripeRead = await listCheckoutSessions(async () => (await import("@/lib/stripe")).stripeClient());
       }
       return stripeRead;
     };

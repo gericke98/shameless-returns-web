@@ -60,7 +60,7 @@ async function main() {
     },
     {
       variantFacts: uncachedLegacyDeps.variantFacts,
-      stripeSessions: async () => listCheckoutSessions((await import("@/lib/stripe")).stripeClient()),
+      stripeSessions: () => listCheckoutSessions(async () => (await import("@/lib/stripe")).stripeClient()),
       reference: uncachedLegacyDeps,
     },
     { write: !!values.write }

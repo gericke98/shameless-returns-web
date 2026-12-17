@@ -240,15 +240,22 @@ type StandingApproval = {
   stripe_sessions: string[];
   approved_by: string;
   evidence: string;
+  /** The frozen submission line's action. */
+  action: string;
+  /** Σ legacy_terms_funding of this row, as recorded. */
+  allocated_cents: number;
 };
 
 /** W4 approvals of these rows whose submission still stands (accepted). A cancelled one is history. */
 async function standingApprovalsOf(ids: readonly number[]): Promise<StandingApproval[]> {
   const result = await readQuery(sql`
     SELECT a.submission_id::text AS submission_id, a.productsorder_id, a.return_id, a.pay_cents,
-           a.stripe_funded_cents, a.stripe_sessions, a.approved_by, a.evidence
+           a.stripe_funded_cents, a.stripe_sessions, a.approved_by, a.evidence, sl.action,
+           (SELECT COALESCE(sum(f.funded_cents), 0) FROM legacy_terms_funding f
+             WHERE f.submission_id = a.submission_id AND f.productsorder_id = a.productsorder_id)::int AS allocated_cents
       FROM legacy_terms_approvals a
       JOIN return_submissions s ON s.id = a.submission_id AND s.state = 'accepted'
+      JOIN submission_lines sl ON sl.submission_id = a.submission_id AND sl.productsorder_id = a.productsorder_id
      WHERE a.submission_id IN (
              SELECT a2.submission_id FROM legacy_terms_approvals a2
                JOIN return_submissions s2 ON s2.id = a2.submission_id AND s2.state = 'accepted'
@@ -263,6 +270,8 @@ async function standingApprovalsOf(ids: readonly number[]): Promise<StandingAppr
     stripe_sessions: (Array.isArray(r.stripe_sessions) ? r.stripe_sessions : []).map(String).sort(),
     approved_by: String(r.approved_by),
     evidence: String(r.evidence),
+    action: String(r.action),
+    allocated_cents: Number(r.allocated_cents),
   }));
 }
 
@@ -280,6 +289,13 @@ function resumeOf(input: TermsApprovalInput, prior: StandingApproval[]): { ok: t
   }
   for (const id of ids) {
     const p = byLine.get(id)!;
+    // The recorded allocations are the row's stated funding, exactly.
+    if (p.allocated_cents !== p.stripe_funded_cents) return { ok: false, reason: `approval-inconsistent:${id}` };
+    // Funding membership, as the write required it (Codex W4 P2-1): with paid
+    // sessions every exchange row stated its funding (0 included); without,
+    // no row did. An omitted or extra `--funded` is a different approval.
+    const fundingStated = p.action === "CAMBIO" && p.stripe_sessions.length > 0;
+    if (input.funded.has(id) !== fundingStated) return { ok: false, reason: `approval-differs:${id}` };
     const same =
       p.pay_cents === input.pay.get(id) &&
       p.stripe_funded_cents === (input.funded.get(id) ?? 0) &&
@@ -294,6 +310,51 @@ function resumeOf(input: TermsApprovalInput, prior: StandingApproval[]): { ok: t
 
 // ── funding (rev 4.2 #6, rev 4.3 #5) ──────────────────────────────────────
 
+/**
+ * The human effect decisions the funding classification read (Codex W4
+ * P1-2): every decision on a named session, or binding one of the basket's
+ * exchange rows. The write re-reads exactly this scope inside its statement
+ * and refuses if it differs — a decision recorded meanwhile (binding a
+ * session elsewhere, excluding it, or binding a new session to a row) changes
+ * what was approved. `decideEffect` takes the same session lock and the row's
+ * lock, so the two serialize.
+ */
+export type DecisionScope = {
+  sessions: string[];
+  lines: number[];
+  rows: { effect_id: string; verdict: "binds" | "excludes"; productsorder_id: number | null }[];
+};
+
+const NO_DECISIONS: DecisionScope = { sessions: [], lines: [], rows: [] };
+
+function decisionScopeOf(
+  decisions: ReadonlyMap<string, { verdict: "binds" | "excludes"; productsorderId: number | null }>,
+  sessions: readonly string[],
+  lines: readonly number[]
+): DecisionScope {
+  const rows: DecisionScope["rows"] = [];
+  for (const [effectId, d] of Array.from(decisions.entries())) {
+    if (sessions.includes(effectId) || (d.productsorderId !== null && lines.includes(d.productsorderId))) {
+      rows.push({ effect_id: effectId, verdict: d.verdict, productsorder_id: d.productsorderId });
+    }
+  }
+  return { sessions: [...sessions], lines: [...lines], rows };
+}
+
+/** The decisions in `scope` are exactly the ones read (no more, none changed). */
+function decisionsUnchanged(scope: DecisionScope): SQL {
+  if (scope.sessions.length === 0 && scope.lines.length === 0) return sql`TRUE`;
+  const inScope = sql`(d.effect_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(scope.sessions)}::jsonb))
+                       OR d.productsorder_id IN (SELECT (jsonb_array_elements_text(${JSON.stringify(scope.lines)}::jsonb))::int))`;
+  return sql`(SELECT count(*) FROM reconciliation_effect_decisions d WHERE ${inScope}) = ${scope.rows.length}
+       AND (SELECT count(*) FROM reconciliation_effect_decisions d
+              JOIN jsonb_to_recordset(${JSON.stringify(scope.rows)}::jsonb) AS e(effect_id text, verdict text, productsorder_id integer)
+                ON e.effect_id = d.effect_id
+               AND e.verdict = d.verdict
+               AND e.productsorder_id IS NOT DISTINCT FROM d.productsorder_id
+             WHERE ${inScope}) = ${scope.rows.length}`;
+}
+
 /** What each named session has left: amount_total − both writers' allocations (cancelled W4 included). */
 async function sessionBudgets(sessions: readonly PaidLegacySession[]): Promise<Map<string, number>> {
   const ids = sessions.map((s) => s.id);
@@ -307,22 +368,77 @@ async function sessionBudgets(sessions: readonly PaidLegacySession[]): Promise<M
 }
 
 /**
+ * A COMPLETE allocation of stated funding to session capacity (Codex W4
+ * P1-1). Every session is either bound by a human decision to exactly one
+ * line (exclusive capacity: only that row may draw on it) or names the order
+ * only (shared capacity: any exchange row may). So a feasible allocation
+ * exists iff, after each row draws on its own exclusive capacity, the rows'
+ * remaining demand fits in the shared capacity — and the construction below
+ * finds one whenever it exists. Which feasible split is proposed is then a
+ * deterministic order over stable ids (rows and sessions by id); it is
+ * printed and digested, so Santi approves exactly that split. Feasibility
+ * never depends on the ids.
+ */
+export function allocateFunding(
+  rows: readonly { id: number; cents: number }[],
+  sessions: readonly { id: string; boundTo: number | null; amountTotal: number; left: number }[]
+): { ok: true; allocations: FundingAllocation[] } | { ok: false; reason: string } {
+  const byId = (a: { id: string }, b: { id: string }) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const left = new Map(sessions.map((s) => [s.id, Math.max(0, s.left)]));
+  const allocations: FundingAllocation[] = [];
+  const take = (rowId: number, s: { id: string; amountTotal: number }, want: number): number => {
+    const n = Math.min(want, left.get(s.id)!);
+    if (n > 0) {
+      allocations.push({ productsorderId: rowId, session: s.id, sessionAmountCents: s.amountTotal, fundedCents: n });
+      left.set(s.id, left.get(s.id)! - n);
+    }
+    return n;
+  };
+  const ordered = [...rows].sort((a, b) => a.id - b.id);
+  const remaining = new Map(ordered.map((r) => [r.id, r.cents]));
+  // 1. Exclusive capacity: a bound session serves its own row and nothing else.
+  for (const r of ordered) {
+    for (const s of sessions.filter((x) => x.boundTo === r.id).sort(byId)) {
+      remaining.set(r.id, remaining.get(r.id)! - take(r.id, s, remaining.get(r.id)!));
+    }
+  }
+  // 2. Shared capacity: feasible iff what is left fits in it, whatever the order.
+  const shared = sessions.filter((x) => x.boundTo === null).sort(byId);
+  const sharedLeft = sumCents(shared.map((s) => left.get(s.id)!));
+  const demand = sumCents(ordered.map((r) => remaining.get(r.id)!));
+  if (sharedLeft === null || demand === null) return { ok: false, reason: "invalid-input:funding" };
+  if (demand > sharedLeft) {
+    const short = ordered.find((r) => remaining.get(r.id)! > 0)!;
+    return { ok: false, reason: `funding-exceeds-paid:${short.id}` };
+  }
+  for (const r of ordered) {
+    for (const s of shared) {
+      if (remaining.get(r.id)! === 0) break;
+      remaining.set(r.id, remaining.get(r.id)! - take(r.id, s, remaining.get(r.id)!));
+    }
+  }
+  return { ok: true, allocations };
+}
+
+/**
  * The basket's funding: each exchange row's stated funded cents, allocated to
- * the paid pre-S1 sessions of its order — rows by ascending id, sessions by
- * ascending id, each row taking what each session it may draw on has left. A
- * session a human decision binds to one line funds only that line. The
- * allocation is printed and digested, so what Santi approves is exactly it.
+ * the paid pre-S1 sessions of its order by `allocateFunding`. A session a
+ * human decision binds to one line funds only that line. The allocation is
+ * printed and digested, so what Santi approves is exactly it.
  */
 async function fundingOf(
   input: TermsApprovalInput,
   order: Order,
   exchangeRows: readonly Row[],
   deps: TermsApprovalDeps
-): Promise<{ ok: true; funded: Map<number, number>; allocations: FundingAllocation[]; lines: string[] } | { ok: false; reason: string }> {
+): Promise<
+  | { ok: true; funded: Map<number, number>; allocations: FundingAllocation[]; decisions: DecisionScope; lines: string[] }
+  | { ok: false; reason: string }
+> {
   const funded = new Map<number, number>();
   if (exchangeRows.length === 0) {
     if (input.sessions.length > 0) return { ok: false, reason: "funding-sessions-mismatch: the basket has no exchange row" };
-    return { ok: true, funded, allocations: [], lines: ["funding: no exchange row"] };
+    return { ok: true, funded, allocations: [], decisions: NO_DECISIONS, lines: ["funding: no exchange row"] };
   }
   const listing = await deps.stripeSessions();
   const decisions = await effectDecisions();
@@ -337,6 +453,7 @@ async function fundingOf(
     for (const o of owners) orderOfLine.set(Number(o.id), String(o.order_id));
   }
   const verdict = legacyFundingOf(order.id, listing, decisions, (po) => orderOfLine.get(po) ?? null);
+  const scope = decisionScopeOf(decisions, input.sessions, exchangeRows.map((r) => r.id));
 
   if (verdict.ok) {
     // Proven: no paid legacy session names this order. The funding is 0, and
@@ -344,7 +461,7 @@ async function fundingOf(
     for (const id of Array.from(input.funded.keys())) return { ok: false, reason: `funding-not-paid:${id}` };
     if (input.sessions.length > 0) return { ok: false, reason: "funding-sessions-mismatch: no paid session for the order" };
     for (const r of exchangeRows) funded.set(r.id, 0);
-    return { ok: true, funded, allocations: [], lines: [`funding: 0 (${verdict.source})`] };
+    return { ok: true, funded, allocations: [], decisions: scope, lines: [`funding: 0 (${verdict.source})`] };
   }
   if (!("kind" in verdict)) return { ok: false, reason: `funding-unresolved: ${verdict.reason}` };
 
@@ -366,27 +483,18 @@ async function fundingOf(
     }
   }
   const left = await sessionBudgets(verdict.sessions);
-  const sessions = [...verdict.sessions].sort((a, b) => (a.id < b.id ? -1 : 1));
-  const allocations: FundingAllocation[] = [];
-  for (const r of [...exchangeRows].sort((a, b) => a.id - b.id)) {
-    let remaining = input.funded.get(r.id)!;
-    funded.set(r.id, remaining);
-    for (const s of sessions) {
-      if (remaining === 0) break;
-      if (s.boundTo !== null && s.boundTo !== r.id) continue;
-      const take = Math.min(remaining, Math.max(0, left.get(s.id) ?? 0));
-      if (take === 0) continue;
-      allocations.push({ productsorderId: r.id, session: s.id, sessionAmountCents: Number(s.amountTotal), fundedCents: take });
-      left.set(s.id, left.get(s.id)! - take);
-      remaining -= take;
-    }
-    if (remaining > 0) return { ok: false, reason: `funding-exceeds-paid:${r.id}` };
-  }
+  const allocated = allocateFunding(
+    exchangeRows.map((r) => ({ id: r.id, cents: input.funded.get(r.id)! })),
+    verdict.sessions.map((s) => ({ id: s.id, boundTo: s.boundTo, amountTotal: Number(s.amountTotal), left: left.get(s.id) ?? 0 }))
+  );
+  if (!allocated.ok) return { ok: false, reason: allocated.reason };
+  const allocations = allocated.allocations;
+  for (const r of exchangeRows) funded.set(r.id, input.funded.get(r.id)!);
   const lines = [
     `funding: paid sessions ${paidIds.join(", ")}`,
     ...allocations.map((f) => `  row ${f.productsorderId} ← ${f.fundedCents} from ${f.session} (amount_total ${f.sessionAmountCents})`),
   ];
-  return { ok: true, funded, allocations, lines };
+  return { ok: true, funded, allocations, decisions: scope, lines };
 }
 
 // ── the guarded write (rev 4.3 #4) ─────────────────────────────────────────
@@ -464,7 +572,8 @@ async function writeApproval(
   basket: Row[],
   snapshot: RowSnapshot[],
   terms: ApprovedLegacyTerms,
-  allocations: FundingAllocation[]
+  allocations: FundingAllocation[],
+  decisions: DecisionScope
 ): Promise<{ ok: true; submissionId: string } | { ok: false; reason: string }> {
   const ids = basket.map((r) => r.id).sort((a, b) => a - b);
   const approvals = terms.lines.map((l) => ({
@@ -481,16 +590,25 @@ async function writeApproval(
     session_amount_cents: a.sessionAmountCents,
     funded_cents: a.fundedCents,
   }));
-  const sessions = Array.from(new Set(allocations.map((a) => a.session))).sort();
+  // Every named session is locked (not only those drawn on): a decision about
+  // any of them changes the classification that was approved.
+  const sessions = Array.from(new Set([...input.sessions, ...allocations.map((a) => a.session)])).sort();
   const { submissionId, result } = await recordLegacyAcceptance(cap, {
     order,
     terms,
     locks: [
       sql`SELECT pg_advisory_xact_lock(hashtext(${`legacy-order:${order.id}`}))`,
+      // The parent order (Codex W4 P1-3): its return method is approved, and
+      // FOR UPDATE also waits out a concurrent child insert (productsorder FK).
+      sql`SELECT id FROM orders WHERE id = ${order.id} FOR UPDATE`,
       ...sessions.map(sessionLock),
       sql`SELECT id FROM productsorder WHERE order_id = ${order.id} ORDER BY id FOR UPDATE`,
     ],
-    guard: sql`${rowsUnchanged(snapshot)}
+    guard: sql`EXISTS (SELECT 1 FROM orders o
+                        WHERE o.id = ${order.id}
+                          AND o.return_method IS NOT DISTINCT FROM ${order.returnMethod ?? null}::text)
+       AND ${rowsUnchanged(snapshot)}
+       AND ${decisionsUnchanged(decisions)}
        AND ${noSiblingJoins(order.id, input.returnId, ids)}
        AND ${noAcceptedSubmission(ids)}
        AND ${noStandingReconciliation(ids)}
@@ -658,8 +776,10 @@ export async function approveLegacyTerms(
     report.push(
       `  row ${r.id} ${r.action} ${r.variant_id}` +
         (exchange ? ` → ${variantGid(r.new_variant_id)} (${statusOf.get(r.id)})` : "") +
-        ` ×${r.quantity}: returned ${l.returned_cents}, pay ${l.pay_cents}` +
-        (exchange ? `, replacement ${l.replacement_cents}, funded ${l.stripe_funded_cents}, refundable later ${l.carried_cents + l.stripe_funded_cents}` : "")
+        ` ×${r.quantity}: returned ${l.returned_cents}, pay ${l.pay_cents}, replacement ${l.replacement_cents}` +
+        (exchange
+          ? `, funded ${l.stripe_funded_cents}, refundable later ${l.carried_cents + l.stripe_funded_cents}`
+          : ` (the goods' value kept, nothing sent)`)
     );
   }
   const totalPay = sumCents(terms.lines.map((l) => l.pay_cents));
@@ -671,18 +791,24 @@ export async function approveLegacyTerms(
   // A REFERENCE only, never used: what today's valuation would say, on the
   // eligibility already read (no second read of the return).
   const reference = await legacyValuedTerms(order, rows, eligible.value, deps.reference);
-  report.push(
-    reference.ok
-      ? `reference only (today's valuation, NOT used): owed ${reference.terms.agreement.owedCents}, fee ${reference.terms.agreement.chargedFeeCents}`
-      : `reference only (today's valuation, NOT used): held ${reference.held}`
-  );
+  if (reference.ok) {
+    report.push(
+      `reference only (today's valuation, NOT used): owed ${reference.terms.agreement.owedCents}, ` +
+        `fee ${reference.terms.agreement.chargedFeeCents}, net ${reference.terms.agreement.netCents}`
+    );
+    for (const l of reference.terms.lines) {
+      report.push(`  reference row ${l.productsorder_id}: pay ${l.pay_cents}, replacement ${l.replacement_cents}`);
+    }
+  } else {
+    report.push(`reference only (today's valuation, NOT used): held ${reference.held}`);
+  }
 
   if (!options.write) {
     report.push(`--terms ${digest}`);
     return { ok: true, kind: "dry", digest, report };
   }
   if (input.terms !== digest) return refuse("terms-changed: re-run the dry run");
-  const written = await writeApproval(cap, input, order, rows, snapshot, terms, funding.allocations);
+  const written = await writeApproval(cap, input, order, rows, snapshot, terms, funding.allocations, funding.decisions);
   if (!written.ok) return refuse(written.reason);
   report.push(
     `written: submission ${written.submissionId}. The ledger settles it on receipt via auto-approve, or when an operator ` +

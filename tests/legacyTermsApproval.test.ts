@@ -754,3 +754,186 @@ describe("what the customer and the operator see", () => {
     );
   });
 });
+
+describe("Codex W4 review fixes", () => {
+  it("P1-1: allocation is complete — feasibility never depends on how sessions are named", async () => {
+    const { allocateFunding } = await import("@/lib/settlement/legacyTermsApproval");
+    // Row 1 may draw on its bound session and the shared one; row 2 only on the shared one.
+    const named = (shared: string, bound: string) =>
+      allocateFunding(
+        [{ id: 1, cents: 500 }, { id: 2, cents: 500 }],
+        [
+          { id: shared, boundTo: null, amountTotal: 500, left: 500 },
+          { id: bound, boundTo: 1, amountTotal: 500, left: 500 },
+        ]
+      );
+    for (const [shared, bound] of [["cs_a", "cs_z"], ["cs_z", "cs_a"]]) {
+      const out = named(shared, bound);
+      expect(out.ok).toBe(true);
+      if (!out.ok) continue;
+      expect(out.allocations).toEqual([
+        { productsorderId: 1, session: bound, sessionAmountCents: 500, fundedCents: 500 },
+        { productsorderId: 2, session: shared, sessionAmountCents: 500, fundedCents: 500 },
+      ]);
+    }
+    // Infeasible stays refused: shared capacity is 500 and 600 is left after row 1's own session.
+    expect(
+      allocateFunding(
+        [{ id: 1, cents: 600 }, { id: 2, cents: 500 }],
+        [
+          { id: "cs_a", boundTo: null, amountTotal: 500, left: 500 },
+          { id: "cs_z", boundTo: 1, amountTotal: 500, left: 500 },
+        ]
+      )
+    ).toEqual({ ok: false, reason: "funding-exceeds-paid:1" });
+  });
+
+  it("P1-1: end to end, a bound and a shared session fund two exchange rows that greedy-by-id refused", async () => {
+    await seedRow(1, { action: "CAMBIO" });
+    await seedRow(2, { action: "CAMBIO" });
+    shopifyReturn([{ id: 1 }, { id: 2 }]);
+    await q(
+      `INSERT INTO reconciliation_effect_decisions (effect_id, verdict, productsorder_id, decided_by, evidence)
+       VALUES ('cs_z', 'binds', 1, 'santi', 'paid row 1')`
+    );
+    world.sessions = { ok: true, sessions: [paidSession("cs_a", 500), paidSession("cs_z", 500, null)] };
+    const out = await approveAndWrite(base(["1=0", "2=0"], { funded: ["1=500", "2=500"], stripeSession: ["cs_a", "cs_z"] }));
+    expect(out).toMatchObject({ ok: true, kind: "written" });
+    expect(await q(`SELECT productsorder_id, stripe_session_id, funded_cents FROM legacy_terms_funding ORDER BY productsorder_id`)).toEqual([
+      { productsorder_id: 1, stripe_session_id: "cs_z", funded_cents: 500 },
+      { productsorder_id: 2, stripe_session_id: "cs_a", funded_cents: 500 },
+    ]);
+  });
+
+  it("P1-2: a decision recorded between the last read and the write → nothing written", async () => {
+    await seedRow(1, { action: "CAMBIO" });
+    await seedRow(2, { action: "CAMBIO" });
+    shopifyReturn([{ id: 1 }, { id: 2 }]);
+    world.sessions = { ok: true, sessions: [paidSession("cs_a", 1000)] };
+    const args = base(["1=0", "2=0"], { funded: ["1=500", "2=500"], stripeSession: ["cs_a"] });
+    for (const decision of [
+      `INSERT INTO reconciliation_effect_decisions (effect_id, verdict, productsorder_id, decided_by, evidence) VALUES ('cs_a', 'binds', 1, 's', 'x')`,
+      `INSERT INTO reconciliation_effect_decisions (effect_id, verdict, productsorder_id, decided_by, evidence) VALUES ('cs_a', 'excludes', NULL, 's', 'x')`,
+      `INSERT INTO reconciliation_effect_decisions (effect_id, verdict, productsorder_id, decided_by, evidence) VALUES ('cs_q', 'binds', 2, 's', 'x')`,
+    ]) {
+      const dry = await approve(args);
+      if (!dry.ok || dry.kind !== "dry") throw new Error("dry");
+      hooks.beforeTransact = async () => {
+        await q(decision);
+      };
+      expect(await approve({ ...args, terms: dry.digest }, true)).toMatchObject({
+        ok: false,
+        reason: "legacy-not-recorded: rows changed, re-run the dry run",
+      });
+      expect((await written()).submissions).toBe(0);
+      await q(`DELETE FROM reconciliation_effect_decisions`);
+    }
+  });
+
+  it("P1-2: once W4 allocated a session, decideEffect refuses to contradict it", async () => {
+    await seedRow(1, { action: "CAMBIO" });
+    await seedRow(2, { action: "CAMBIO" });
+    await seedRow(8, { ret: "gid://shopify/Return/10" });
+    shopifyReturn([{ id: 1 }, { id: 2 }]);
+    world.sessions = { ok: true, sessions: [paidSession("cs_a", 1000)] };
+    expect(await approveAndWrite(base(["1=0", "2=0"], { funded: ["1=600", "2=0"], stripeSession: ["cs_a"] }))).toMatchObject({ ok: true });
+    const { decideEffect } = await import("@/lib/settlement/effectDecisions");
+    const contradicts = { ok: false, reason: "contradicts a W4 approval's funding of this session or line: an operator resolves that approval first" };
+    expect(await decideEffect(sys, { effectId: "cs_a", verdict: "excludes", productsorderId: null, by: "s", evidence: "x" })).toEqual(contradicts);
+    expect(await decideEffect(sys, { effectId: "cs_a", verdict: "binds", productsorderId: 8, by: "s", evidence: "x" })).toEqual(contradicts);
+    // A new session bound to an approved line the approval did not name.
+    expect(await decideEffect(sys, { effectId: "cs_new", verdict: "binds", productsorderId: 2, by: "s", evidence: "x" })).toEqual(contradicts);
+    expect(Number((await q(`SELECT count(*)::int AS n FROM reconciliation_effect_decisions`))[0].n)).toBe(0);
+    // Consistent with the allocation: recorded.
+    expect(await decideEffect(sys, { effectId: "cs_a", verdict: "binds", productsorderId: 1, by: "s", evidence: "x" })).toEqual({ ok: true });
+    // Unrelated to any approval: recorded as before.
+    expect(await decideEffect(sys, { effectId: "cs_other", verdict: "excludes", productsorderId: null, by: "s", evidence: "x" })).toEqual({ ok: true });
+  });
+
+  it("P1-3: the order's return method changed between the last read and the write → nothing written", async () => {
+    await seedRow(1);
+    shopifyReturn([{ id: 1 }]);
+    const dry = await approve(base(["1=0"]));
+    if (!dry.ok || dry.kind !== "dry") throw new Error("dry");
+    hooks.beforeTransact = async () => {
+      await q(`UPDATE orders SET return_method = 'SELF' WHERE id = $1`, [ORDER]);
+    };
+    expect(await approve({ ...base(["1=0"]), terms: dry.digest }, true)).toMatchObject({
+      ok: false,
+      reason: "legacy-not-recorded: rows changed, re-run the dry run",
+    });
+    expect(await written()).toMatchObject({ submissions: 0, lines: 0, approvals: 0 });
+  });
+
+  it("P1-4: unreadable return evidence is never a proven zero", async () => {
+    await seedRow(1);
+    const refused = async (mutate: (ret: any) => void) => {
+      shopifyReturn([{ id: 1 }]);
+      const inner = answers.SettlementAdmissionReturn;
+      answers.SettlementAdmissionReturn = (v: any) => {
+        const body = inner(v);
+        mutate(body.data.return);
+        return body;
+      };
+      const out = await approve(base(["1=0"]));
+      expect(out.ok).toBe(false);
+      if (!out.ok) expect(out.reason).toMatch(/^shopify-unreadable/);
+      expect((await written()).submissions).toBe(0);
+    };
+    await refused((r) => delete r.returnLineItems.nodes[0].processedQuantity);
+    await refused((r) => (r.returnLineItems.nodes[0].processedQuantity = "1"));
+    await refused((r) => (r.returnLineItems.nodes[0].quantity = null));
+    await refused((r) => (r.returnLineItems.nodes[0].processedQuantity = 2));
+    // The same line answered twice — processed, then unprocessed — is not "unprocessed".
+    await refused((r) => r.returnLineItems.nodes.unshift({ ...r.returnLineItems.nodes[0], processedQuantity: 1 }));
+    await refused((r) => delete r.exchangeLineItems);
+  });
+
+  it("P2-1: resume requires the exact funding membership the write required", async () => {
+    await seedRow(1);
+    await seedRow(2, { action: "CAMBIO" });
+    shopifyReturn([{ id: 1 }, { id: 2 }]);
+    // No paid session: no row states funding.
+    expect(await approveAndWrite(base(["1=4000", "2=0"]))).toMatchObject({ ok: true, kind: "written" });
+    expect(await approve(base(["1=4000", "2=0"], { funded: ["1=0"] }))).toMatchObject({ ok: false, reason: "approval-differs:1" });
+    expect(await approve(base(["1=4000", "2=0"], { funded: ["2=0"] }))).toMatchObject({ ok: false, reason: "approval-differs:2" });
+    expect(await approve(base(["1=4000", "2=0"]))).toMatchObject({ ok: true, kind: "resumed" });
+  });
+
+  it("P2-1: with paid sessions every exchange row's funding is part of the identity, and the allocations must add up", async () => {
+    await seedRow(1, { action: "CAMBIO" });
+    await seedRow(2, { action: "CAMBIO" });
+    shopifyReturn([{ id: 1 }, { id: 2 }]);
+    world.sessions = { ok: true, sessions: [paidSession("cs_a", 1000)] };
+    const args = base(["1=0", "2=0"], { funded: ["1=600", "2=0"], stripeSession: ["cs_a"] });
+    expect(await approveAndWrite(args)).toMatchObject({ ok: true, kind: "written" });
+    // The explicit zero omitted is a different approval.
+    expect(await approve({ ...args, funded: ["1=600"] })).toMatchObject({ ok: false, reason: "approval-differs:2" });
+    expect(await approve(args)).toMatchObject({ ok: true, kind: "resumed" });
+    // A recorded allocation that no longer adds up to the row's funding is refused, not resumed.
+    await q(`UPDATE legacy_terms_funding SET funded_cents = 599 WHERE productsorder_id = 1`);
+    expect(await approve(args)).toMatchObject({ ok: false, reason: "approval-inconsistent:1" });
+  });
+
+  it("P2-2: a Stripe client that cannot be built is an unreadable listing, not an escaped exception", async () => {
+    const { listCheckoutSessions } = await import("@/lib/settlement/stripeSessions");
+    const out = await listCheckoutSessions(() => {
+      throw new Error("ServiceNotConfigured: STRIPE_SECRET_KEY");
+    });
+    expect(out.ok).toBe(false);
+    if (!out.ok) expect(out.error).toMatch(/ServiceNotConfigured/);
+  });
+
+  it("P2-3: the dry run shows every row's replacement, and refuses an action the write would refuse", async () => {
+    await seedRow(1);
+    shopifyReturn([{ id: 1 }]);
+    const dry = await approve(base(["1=4000"]));
+    expect(dry.ok).toBe(true);
+    expect(dry.report.join("\n")).toMatch(/row 1 DEVOLUCIÓN .*returned 5000, pay 4000, replacement 1000 \(the goods' value kept, nothing sent\)/);
+    await q(`UPDATE productsorder SET action = 'REEMBOLSO' WHERE id = 1`);
+    const out = await approve(base(["1=4000"]));
+    expect(out).toMatchObject({ ok: false });
+    if (!out.ok) expect(out.reason).toBe("unknown-action:1");
+    expect((await written()).submissions).toBe(0);
+  });
+});

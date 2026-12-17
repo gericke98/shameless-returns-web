@@ -23,9 +23,17 @@ export type CheckoutSessionLister = {
   };
 };
 
-/** Every checkout session, every page — or `{ ok: false }`, never a partial list. */
-export async function listCheckoutSessions(stripe: CheckoutSessionLister): Promise<StripeSessions> {
+/**
+ * Every checkout session, every page — or `{ ok: false }`, never a partial
+ * list. The client is ACQUIRED inside the same failure boundary: a missing key
+ * (`stripeClient()` throws ServiceNotConfigured) is an unreadable listing,
+ * never an escaped exception.
+ */
+export async function listCheckoutSessions(
+  acquire: () => CheckoutSessionLister | Promise<CheckoutSessionLister>
+): Promise<StripeSessions> {
   try {
+    const stripe = await acquire();
     const sessions: StripeSession[] = [];
     for await (const s of stripe.checkout.sessions.list({ limit: 100 })) {
       sessions.push({

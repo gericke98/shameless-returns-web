@@ -68,6 +68,7 @@ const M = {
   m0034: "0034_receipt_count_authority.sql",
   m0035: "0035_admission_run_slots.sql",
   m0036: "0036_recovery_rotation.sql",
+  m0037: "0037_notification_dispositions.sql",
 } as const;
 
 /** Every migration from 0017 on is applied in the pause (psql --single-transaction, ON_ERROR_STOP). */
@@ -207,6 +208,7 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
   migration(M.m0034, "exit 0; every registration with a stored count is `counted` (the census in its header)"),
   migration(M.m0035, "the census in its header returns 0 first"),
   migration(M.m0036),
+  migration(M.m0037),
   {
     kind: "step",
     id: "residual-decisions",
@@ -229,6 +231,18 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     needs: [M.m0020, M.m0023],
     checks: "postconditions j and k empty: every submission in a paid state has a bound payment or an evidenced free",
     aborts: "exit 1 (a refused binding, or j / k returns a row)",
+  },
+  {
+    // Rev 4, Santi 17 Dec (A7 remainder = B): a mapped historical notification
+    // `bind` could not attach to any parcel gets an audited disposition
+    // (parcel_dispositions kind `notification`, drizzle/0037).
+    kind: "step",
+    id: "notification-dispositions",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/cutover-registrations.ts --phase final (postcondition l lists every mapped notification neither bound nor disposed); per row that no parcel can be bound to: ${TSX} scripts/registration-ops.ts dispose-notification --notification <order id> --by <name> --evidence <why> (dry), then the same with --write`,
+    needs: [M.m0018, M.m0020, M.m0037],
+    checks: "postcondition l empty: every mapped notification bound to its parcel or disposed as unbindable, by whom and why",
+    aborts: "a refused disposition (exit 1): bind the row, or decide it again",
   },
   {
     kind: "step",
@@ -254,7 +268,7 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     sha: "f4@cutover",
     runs: `${TSX} scripts/cutover-registrations.ts --phase final`,
     needs: [M.m0033],
-    checks: "every postcondition a–k empty",
+    checks: "every postcondition a–l empty",
     aborts: "exit 1",
   },
   {
@@ -281,8 +295,8 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     sha: "f4@cutover",
     runs: `${TSX} scripts/f4-activation-inventory.ts --draft <cutover-record.json>; a person reviews every item, removes what must not run (and gives it its native disposition), signs it (by, evidence); then --expected <cutover-record.json>`,
     needs: [M.m0033],
-    checks: "D4-A: every cron's executable population read completely; every item named in the signed record; Rev 4: no undecided ownership (postcondition j)",
-    aborts: "exit ≠ 0: an unnamed executable item, an incomplete population, or a paid-state submission with no bound payment",
+    checks: "D4-A: every cron's executable population read completely; every item named in the signed record; Rev 4: no undecided ownership (postconditions j and l)",
+    aborts: "exit ≠ 0: an unnamed executable item, an incomplete population, a paid-state submission with no bound payment, or a mapped notification neither bound nor disposed",
   },
   {
     kind: "step",

@@ -812,6 +812,8 @@ export const parcelDispositions = pgTable("parcel_dispositions", {
   evidence: jsonb("evidence").notNull(),
   decidedBy: text("decided_by").notNull(),
   decidedAt: timestamp("decided_at", { withTimezone: true }).notNull().defaultNow(),
+  // Rev 4 A7 (drizzle/0037): the notification_history row a `notification` disposition decides.
+  notificationOrderId: text("notification_order_id"),
 });
 
 export const cutoverEvidence = pgTable("cutover_evidence", {

@@ -14,6 +14,9 @@ import "server-only";
 //   link                   join a submission to an existing parcel (a decision)
 //   dispose                a row (`line_dispositions`) or a discovered subject
 //                          (`parcel_dispositions`) — terminal, with evidence
+//   dispose-notification   a mapped historical notification no parcel can be
+//                          bound to (`parcel_dispositions` kind `notification`,
+//                          drizzle/0037) — terminal, with evidence
 //   allocate               split a short SKU: explicit reservations (trigger-capped)
 //   awaiting-registration  starts the §4 investigation clock
 //   release-stale          a stale `awaiting_payment` holder, abandoned only on
@@ -42,7 +45,7 @@ import {
 } from "@/lib/submissionStates";
 import { rowNotHeldBySettlement } from "@/lib/server/submissionScope";
 import { recordParcelDecision, type ParcelDecisionPayload } from "./legacyParcel";
-import { bindLegacyPayment, bindNotificationHistory, recordPendingDecisions } from "./cutover";
+import { bindLegacyPayment, bindNotificationHistory, isMappedTrackingKey, recordPendingDecisions } from "./cutover";
 import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, rowHolders, rowLocks, withFrozenMembers } from "./locks";
 import { cancellationHeld } from "@/lib/cancellation/held";
 import { targetLostAlerts, targetLostStatement } from "@/lib/methodChange/target";
@@ -589,6 +592,62 @@ export async function disposeSubject(
     VALUES (${input.orderId}, ${input.kind}, ${input.subjectId}, ${input.disposition}, ${JSON.stringify({ note: input.evidence })}::jsonb, ${input.by})
     ON CONFLICT (subject_kind, subject_id) DO NOTHING`);
   return `disposed ${input.kind} ${input.subjectId} as ${input.disposition}`;
+}
+
+/**
+ * Rev 4 A7 (Santi 17 Dec: B): a mapped historical notification that cannot be
+ * bound to any parcel, disposed with who decided it and why — a
+ * `parcel_dispositions` row of kind `notification` referencing the
+ * `notification_history` row by its id (`order_id`, its primary key;
+ * drizzle/0037). Postcondition l and the activation gate count an unbound
+ * mapped notification as resolved only through such a row.
+ *
+ * Refused (nothing written): an unknown id; a row with no key or an unmapped
+ * key (it suppresses nothing, so it is no gate item); a row already bound;
+ * a row already disposed. The write locks the history row first, as the
+ * binding does (lib/parcels/cutover.ts bindNotificationHistory), and its
+ * insert re-checks under that lock, so a row is bound XOR disposed.
+ */
+export const NOTIFICATION_DISPOSITION = "unbindable" as const;
+
+export async function disposeNotification(
+  job: SystemTarget,
+  input: { notificationId: string; by: string; evidence: string },
+  opts: { write: boolean }
+): Promise<string> {
+  need(input.by, "--by");
+  need(input.evidence, "--evidence");
+  const id = need(input.notificationId, "--notification");
+  const [n] = rowsOf(await readQuery(sql`SELECT order_id, key, locator, nudge_stage, copied_at, registration_id FROM notification_history WHERE order_id = ${id}`));
+  if (!n) return `refused: no notification_history row ${id}`;
+  if (n.key === null || !isMappedTrackingKey(String(n.key))) {
+    return `refused: notification ${id} has ${n.key === null ? "no key" : `the unmapped key ${n.key}`}: it suppresses nothing, so there is nothing to dispose`;
+  }
+  if (n.registration_id !== null) return `refused: notification ${id} is bound to registration ${n.registration_id}`;
+  const [prior] = rowsOf(await readQuery(sql`
+    SELECT id, decided_by, decided_at FROM parcel_dispositions WHERE subject_kind = 'notification' AND notification_order_id = ${id}`));
+  if (prior) return `refused: notification ${id} is already disposed (${prior.id}, by ${prior.decided_by})`;
+  if (!opts.write) return `would dispose notification ${id} (key ${n.key}) as ${NOTIFICATION_DISPOSITION}`;
+  const evidence = { note: input.evidence, key: n.key, locator: n.locator, nudge_stage: n.nudge_stage, copied_at: n.copied_at };
+  try {
+    await writeDb(job).transact([
+      sql`SELECT order_id FROM notification_history WHERE order_id = ${id} FOR UPDATE`,
+      sql`
+        WITH ins AS (
+          INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, notification_order_id, disposition, evidence, decided_by)
+          SELECT n.order_id, 'notification', n.order_id, n.order_id, ${NOTIFICATION_DISPOSITION}, ${JSON.stringify(evidence)}::jsonb, ${input.by}
+            FROM notification_history n
+           WHERE n.order_id = ${id} AND n.registration_id IS NULL
+          ON CONFLICT (subject_kind, subject_id) DO NOTHING
+          RETURNING id)
+        SELECT assert_true(EXISTS (SELECT 1 FROM ins), ${`notification-not-disposable:${id}`})`,
+    ]);
+  } catch (error: any) {
+    const pg = error?.cause?.code ? error.cause : error;
+    if (pg?.code === "RG001") return `refused: ${pg.message}`;
+    throw error;
+  }
+  return `disposed notification ${id} as ${NOTIFICATION_DISPOSITION}`;
 }
 
 /**

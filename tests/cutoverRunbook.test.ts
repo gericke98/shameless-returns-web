@@ -43,6 +43,14 @@ describe("the F4 cutover runbook (D1-A)", () => {
     expect(step.runs).not.toMatch(/approve-file/);
   });
 
+  it("Rev 4 (A7 = B): notification dispositions run after 0037 and before the final check and the activation gate", () => {
+    expect(stepAt("notification-dispositions")).toBeGreaterThan(migrationAt("0037_notification_dispositions.sql"));
+    expect(stepAt("notification-dispositions")).toBeLessThan(stepAt("final-postconditions"));
+    expect(stepAt("notification-dispositions")).toBeLessThan(stepAt("activation-inventory"));
+    const step = CUTOVER_RUNBOOK[stepAt("notification-dispositions")] as Extract<RunbookStep, { kind: "step" }>;
+    expect(step.runs).toMatch(/registration-ops\.ts dispose-notification --notification/);
+  });
+
   it("D4-A: the activation inventory runs after the last authorized writer and again immediately before resume", () => {
     const ids = CUTOVER_RUNBOOK.flatMap((s) => (s.kind === "step" ? [s.id] : []));
     expect(ids.slice(-5)).toEqual(["activation-inventory", "verify-activation", "deploy", "activation-inventory-final", "resume"]);

@@ -26,7 +26,10 @@ import "server-only";
 // postconditions a person decides after the last writer — a submission in a
 // paid state with neither a bound payment nor `free` (postcondition j, the
 // one definition in lib/parcels/cutover.ts). A residual approval creates such
-// a submission; the runbook's `residual-payments` step binds it. Any row
+// a submission; the runbook's `residual-payments` step binds it. And (A7
+// remainder = B) a mapped historical notification neither bound to a parcel
+// nor disposed as unbindable (postcondition l, drizzle/0037): an unbound one
+// counts as resolved only through its `notification` disposition. Any row
 // blocks resume, whatever the signed record says.
 //
 // NOT "use server".
@@ -303,10 +306,11 @@ export type PopulationRead = { id: PopulationId; cron: CronPath; authority: stri
 
 /**
  * Rev 4: the cutover postconditions of OWNERSHIP a person decides (who paid
- * for a submission), re-read by the gate. Each is the postcondition's own
+ * for a submission; which parcel a past notification was about, or that none
+ * can be), re-read by the gate. Each is the postcondition's own
  * query (lib/parcels/cutover.ts POSTCONDITIONS), never a second definition.
  */
-export const OWNERSHIP_POSTCONDITIONS = ["j"] as const satisfies ReadonlyArray<keyof typeof POSTCONDITIONS>;
+export const OWNERSHIP_POSTCONDITIONS = ["j", "l"] as const satisfies ReadonlyArray<keyof typeof POSTCONDITIONS>;
 export type OwnershipGap = { postcondition: (typeof OWNERSHIP_POSTCONDITIONS)[number]; problem: string; id: string };
 
 export type Inventory = { takenAt: string; populations: PopulationRead[]; ownershipGaps: OwnershipGap[] };
@@ -370,7 +374,7 @@ export type ActivationVerdict = {
   unexpected: Array<{ population: PopulationId; id: string; authority: string }>;
   /** Named items no longer in their population (disposed or finished): listed, never blocking. */
   gone: Array<{ population: PopulationId; id: string }>;
-  /** Rev 4: ownership a person has not decided yet (postcondition j): blocks, whatever the record names. */
+  /** Rev 4: ownership a person has not decided yet (postconditions j, l): blocks, whatever the record names. */
   ownershipGaps: OwnershipGap[];
 };
 

@@ -19,6 +19,9 @@
  *   dispose (a row)       --row <productsorder id> --disposition not-a-return|paid-outside|no-payment-decided --by --evidence
  *   dispose (a subject)   --order <id> --kind shopify_return|amphora_record|label --subject <id>
  *                         --disposition never-shipped|historical-settled|duplicate-record --by --evidence
+ *   dispose-notification  --notification <notification_history id = its order id> --by --evidence
+ *                         Rev 4 A7, after drizzle/0037: a mapped historical notification no
+ *                         parcel can be bound to (postcondition l); a refusal exits 1
  *   allocate              --registration <id> --sku <sku> --rows <po,po>  (each row's whole quantity) --by --evidence
  *   awaiting-registration --registration <id> --by
  *   release-stale         --submission <id> --by
@@ -64,6 +67,7 @@ async function main() {
       locator: { type: "string" },
       carrier: { type: "string" },
       investigation: { type: "string" },
+      notification: { type: "string" },
       resolution: { type: "string" },
       command: { type: "string" },
       confirmed: { type: "boolean" },
@@ -104,6 +108,10 @@ async function main() {
       result = v.row
         ? await ops.disposeRow(job, { productsorderId: Number(v.row), disposition: need(v.disposition, "disposition"), by, evidence }, write)
         : await ops.disposeSubject(job, { orderId: need(v.order, "order"), kind: need(v.kind, "kind"), subjectId: need(v.subject, "subject"), disposition: need(v.disposition, "disposition"), by, evidence }, write);
+      break;
+    case "dispose-notification":
+      result = await ops.disposeNotification(job, { notificationId: need(v.notification, "notification"), by, evidence }, write);
+      if (typeof result === "string" && result.startsWith("refused")) process.exitCode = 1;
       break;
     case "allocate":
       result = await ops.allocate(job, {

@@ -314,7 +314,7 @@ describe("cutover-registrations — the decided cutover", () => {
     expect(gate.postconditions).toEqual({ b: [], c: [], d: [], e: [], f: [], g: [], h: [] });
     expect(gate.ok).toBe(true);
     expect(paid.postconditions).toEqual({ j: [], k: [] });
-    expect(report.postconditions).toEqual({ a: [], b: [], c: [], d: [], e: [], f: [], g: [], h: [], i: [], j: [], k: [] });
+    expect(report.postconditions).toEqual({ a: [], b: [], c: [], d: [], e: [], f: [], g: [], h: [], i: [], j: [], k: [], l: [] });
     expect(report.ok).toBe(true);
 
     const s = await state();
@@ -577,7 +577,10 @@ describe("cutover-registrations — the decided cutover", () => {
     const rows = parseSheet(await operatorSheet()).map((r) => (r.order_id === "300" ? { ...r, notification: "" } : r));
     expect(parseSheet(await sheet()).filter((r) => r.order_id === "300" && r.subject_kind !== "submission").map((r) => r.notification)).toEqual(["received", "received"]);
     await bind(sys as any, await csvOf(rows), "santi", { write: true });
+    // The final check runs on the final schema (D1-A; postcondition l needs drizzle/0037).
+    await advanceThrough(lastMigration());
     const report = await final();
+    expect(report.postconditions.l).toEqual([{ problem: "mapped notification neither bound nor disposed", id: "300" }]);
     expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE registration_id IS NOT NULL`)).toEqual([{ n: 0 }]);
     expect(report.opsItems.unmappedHistory).toEqual([
       { order_id: "200", key: "devuelto", locator: "PQ200", registration_id: expect.any(String) },
@@ -586,6 +589,67 @@ describe("cutover-registrations — the decided cutover", () => {
     // 400's nudge-only row is evidence, not an item.
     expect(await q(`SELECT key, nudge_stage FROM notification_history WHERE order_id = '400'`)).toEqual([{ key: null, nudge_stage: 1 }]);
   });
+
+  it("Rev 4 (A7 = B): a mapped notification no parcel can be bound to blocks (l) and the gate until disposed — audited, once, never with a binding", async () => {
+    await q(`UPDATE orders SET last_tracking_key = 'received', last_tracking_locator = 'X' WHERE id = '300'`);
+    await q(`UPDATE orders SET last_tracking_key = 'devuelto' WHERE id = '410'`);
+    await decideAndImport();
+    await (await ops()).disposeRow(sys as any, { productsorderId: 51, disposition: "not-a-return", by: "santi", evidence: "e" }, { write: true });
+    await (await ops()).disposeRow(sys as any, { productsorderId: 71, disposition: "paid-outside", by: "santi", evidence: "e" }, { write: true });
+    await (await ops()).disposeSubject(sys as any, { orderId: "700", kind: "shopify_return", subjectId: gid("700"), disposition: "historical-settled", by: "santi", evidence: "e" }, { write: true });
+    await toPayments();
+    const { bind, parseSheet, disposeNotification } = await ops();
+    // 300's history is not bound (the operator cleared the prefilled confirmation).
+    await bind(sys as any, await csvOf(parseSheet(await operatorSheet()).map((r) => (r.order_id === "300" ? { ...r, notification: "" } : r))), "santi", { write: true });
+    await advanceThrough(lastMigration());
+    const L = { problem: "mapped notification neither bound nor disposed", id: "300" };
+    expect((await final()).postconditions.l).toEqual([L]);
+    const { judgeActivation, takeInventory, draftRecord } = await import("@/lib/cutover/activation");
+    const record = { ...draftRecord(await takeInventory()), signedBy: "santi", evidence: "e" };
+    for (const e of Object.values(record.expected)) e!.why = "reviewed";
+    expect(judgeActivation(await takeInventory(), record).ownershipGaps).toEqual([{ postcondition: "l", ...L }]);
+
+    const dispose = (notificationId: string, write = true) =>
+      disposeNotification(sys as any, { notificationId, by: "santi", evidence: "two parcels, customer told about neither by number" }, { write });
+    // Refusals: unknown id, an unmapped key, a bound row — nothing written.
+    expect(await dispose("999")).toBe("refused: no notification_history row 999");
+    expect(await dispose("410")).toMatch(/^refused: notification 410 has the unmapped key devuelto/);
+    expect(await dispose("200")).toMatch(/^refused: notification 200 is bound to registration /);
+    // Dry by default.
+    expect(await dispose("300", false)).toBe("would dispose notification 300 (key received) as unbindable");
+    expect(await q(`SELECT count(*)::int AS n FROM parcel_dispositions WHERE subject_kind = 'notification'`)).toEqual([{ n: 0 }]);
+    expect(await dispose("300")).toBe("disposed notification 300 as unbindable");
+    expect(await q(`SELECT order_id, subject_id, notification_order_id, disposition, decided_by, evidence ->> 'note' AS note, evidence ->> 'key' AS key
+                      FROM parcel_dispositions WHERE subject_kind = 'notification'`)).toEqual([
+      { order_id: "300", subject_id: "300", notification_order_id: "300", disposition: "unbindable", decided_by: "santi",
+        note: "two parcels, customer told about neither by number", key: "received" },
+    ]);
+    // A duplicate is refused.
+    expect(await dispose("300")).toMatch(/^refused: notification 300 is already disposed/);
+    expect((await final()).postconditions.l).toEqual([]);
+    expect((await final()).opsItems.unboundHistory).toEqual([]);
+    expect(judgeActivation(await takeInventory(), record).pass).toBe(true);
+    // Bound XOR disposed: the disposed row can no longer be bound.
+    const [reg] = await q(`SELECT id FROM parcel_registrations WHERE order_id = '300'`);
+    const { bindNotificationHistory } = await import("@/lib/parcels/cutover");
+    expect(await bindNotificationHistory(sys as any, { orderId: "300", registrationId: reg.id, key: "received", by: "bea" })).toBe("refused: history-disposed:300");
+    expect(await q(`SELECT registration_id FROM notification_history WHERE order_id = '300'`)).toEqual([{ registration_id: null }]);
+  }, 30_000);
+
+  it("Rev 4 (0037): a disposition has exactly one target per kind", async () => {
+    await advanceThrough(lastMigration());
+    await q(`INSERT INTO notification_history (order_id, key, nudge_stage, source) VALUES ('300', 'received', 0, 'orders')`);
+    const bad = (sql: string) => expect(q(sql)).rejects.toThrow(/parcel_dispositions_(target|disposition|notification)/);
+    // A notification disposition must name its row, as its subject too.
+    await bad(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by) VALUES ('300', 'notification', '300', 'unbindable', '{}', 's')`);
+    await bad(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, notification_order_id, disposition, evidence, decided_by) VALUES ('300', 'notification', '301', '300', 'unbindable', '{}', 's')`);
+    // Another kind names no notification, and only its own dispositions.
+    await bad(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, notification_order_id, disposition, evidence, decided_by) VALUES ('300', 'label', '7', '300', 'never-shipped', '{}', 's')`);
+    await bad(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by) VALUES ('300', 'label', '7', 'unbindable', '{}', 's')`);
+    // The reference is a real history row.
+    await bad(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, notification_order_id, disposition, evidence, decided_by) VALUES ('999', 'notification', '999', '999', 'unbindable', '{}', 's')`);
+    await q(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, notification_order_id, disposition, evidence, decided_by) VALUES ('300', 'notification', '300', '300', 'unbindable', '{}', 's')`);
+  }, 30_000);
 
   it("Q4: history bound to one parcel cannot be bound to another of the order", async () => {
     await cutOver();

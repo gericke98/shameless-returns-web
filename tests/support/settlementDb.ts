@@ -62,6 +62,7 @@ export const MIGRATIONS = [
   "drizzle/0034_receipt_count_authority.sql",
   "drizzle/0035_admission_run_slots.sql",
   "drizzle/0036_recovery_rotation.sql",
+  "drizzle/0037_notification_dispositions.sql",
 ];
 
 /**

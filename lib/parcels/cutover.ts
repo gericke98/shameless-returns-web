@@ -19,7 +19,9 @@ import "server-only";
 //             `notification` columns are bound by `registration-ops bind`
 //             (needs 0020's binding columns and 0023's relation). Gate: j, k.
 //   final     AFTER every migration, the residual decisions and the stock
-//             backfill: EVERY postcondition a–k, read-only, before activation.
+//             backfill: EVERY postcondition a–l, read-only, before activation
+//             (l, Rev 4 A7: mapped notification history bound or disposed —
+//             the `notification` kind exists from drizzle/0037).
 //
 //   census       every order with any return state (confirmed rows, a
 //                shipment, a label, a locator) — enumerated from the tables,
@@ -42,11 +44,12 @@ import "server-only";
 //   history      (Q4) the census sheet's `notification` column binds an
 //                order's notification history to a registration; a mapped
 //                key becomes ONE `historical` effect (LEGACY_TRACKING_KEYS).
-//   postconditions a–k: SQL, every one must return zero rows; (i) reads the
+//   postconditions a–l: SQL, every one must return zero rows; (i) reads the
 //                persisted residual census (residual_census), never a file.
-//   ops items    unbound Stripe payments, unmapped / unbound notification
-//                history, legacy SELF returns awaiting tracking (A3): listed
-//                for a person, nothing sent.
+//   ops items    unbound Stripe payments, unmapped / unbound (undisposed)
+//                notification history, legacy SELF returns awaiting tracking
+//                (A3): listed for a person, nothing sent. Unbound MAPPED
+//                history also blocks at final (l) until bound or disposed.
 //
 // Providers are injected: the script passes the real Shopify/Amphora reads,
 // the tests pass fakes. `write: false` (the default) reads and reports and
@@ -452,6 +455,18 @@ export const LEGACY_TRACKING_KEYS = {
 
 export const isMappedTrackingKey = (key: string): key is TrackingKey => Object.hasOwn(LEGACY_TRACKING_KEYS, key);
 
+/** The mapped keys, as a SQL set (`n.key IN ${MAPPED_KEYS}`). */
+const MAPPED_KEYS = sql`(SELECT jsonb_array_elements_text(${JSON.stringify(Object.keys(LEGACY_TRACKING_KEYS))}::jsonb))`;
+
+/**
+ * Rev 4 A7 (drizzle/0037): a history row an operator disposed as unbindable.
+ * Read through `subject_id`, which 0037's target CHECK ties to
+ * `notification_order_id`, so readers at the 0018 boundary (the import's ops
+ * items, the binding) need no column 0018 lacks.
+ */
+const notificationDisposed = (orderId: SQL) =>
+  sql`EXISTS (SELECT 1 FROM parcel_dispositions d WHERE d.subject_kind = 'notification' AND d.subject_id = ${orderId})`;
+
 /**
  * The census sheet's `notification` confirmation → the order's notification
  * history bound to ONE registration (`bound_by`/`bound_at`), and, for a mapped
@@ -474,6 +489,10 @@ export async function bindNotificationHistory(
     : mapped.kind === "journey"
       ? sql`${milestoneKey(mapped.milestone)}::text`
       : sql`'incident:' || reg.fact_version::text`;
+  // Rev 4 A7: the history row is locked first, in its own statement, so this
+  // statement's fresh snapshot sees a disposition committed by
+  // `dispose-notification` (which takes the same lock): a row is bound XOR disposed.
+  const lock = sql`SELECT order_id FROM notification_history WHERE order_id = ${input.orderId} FOR UPDATE`;
   const statement = sql`
     WITH reg AS (
       SELECT r.id, r.order_id, r.fact_version FROM parcel_registrations r
@@ -483,6 +502,7 @@ export async function bindNotificationHistory(
       UPDATE notification_history n SET registration_id = reg.id, bound_by = ${input.by}, bound_at = now()
         FROM reg
        WHERE n.order_id = reg.order_id AND n.key = ${input.key} AND n.registration_id IS NULL
+         AND NOT ${notificationDisposed(sql`n.order_id`)}
       RETURNING n.order_id, n.key, n.locator, n.nudge_stage, n.copied_at),
     already AS (
       SELECT n.order_id, n.key, n.locator, n.nudge_stage, n.copied_at FROM notification_history n, reg
@@ -501,17 +521,19 @@ export async function bindNotificationHistory(
         FROM reg, h
       ON CONFLICT (registration_id, command_key) WHERE registration_id IS NOT NULL DO NOTHING
       RETURNING id)
-    SELECT assert_true(EXISTS (SELECT 1 FROM h), ${`history-not-bindable:${input.orderId}`}),
+    SELECT assert_true(NOT ${notificationDisposed(sql`${input.orderId}`)}, ${`history-disposed:${input.orderId}`}),
+           assert_true(EXISTS (SELECT 1 FROM h), ${`history-not-bindable:${input.orderId}`}),
            assert_true(EXISTS (SELECT 1 FROM ins)
                        OR EXISTS (SELECT 1 FROM shipment_effects e, reg
                                    WHERE e.registration_id = reg.id AND e.command_key = ${commandKey}
                                      AND e.state IN ('historical', 'confirmed')),
                        ${`history-milestone-already-planned:${input.orderId}`})`
         : sql`
-    SELECT assert_true(EXISTS (SELECT 1 FROM h), ${`history-not-bindable:${input.orderId}`})`
+    SELECT assert_true(NOT ${notificationDisposed(sql`${input.orderId}`)}, ${`history-disposed:${input.orderId}`}),
+           assert_true(EXISTS (SELECT 1 FROM h), ${`history-not-bindable:${input.orderId}`})`
     }`;
   try {
-    await writeDb(job).transact([statement]);
+    await writeDb(job).transact([lock, statement]);
     return mapped ? `bound (${mapped.kind === "journey" ? milestoneKey(mapped.milestone) : "incident"} historical)` : "bound (unmapped: raw, ops item)";
   } catch (error) {
     const refused = refusal(error);
@@ -718,6 +740,14 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
         JOIN return_submissions s ON s.id = sp.submission_id
        WHERE sp.role = 'original' AND s.payment_id IS DISTINCT FROM sp.payment_id`,
   },
+  l: {
+    what: "notification history (Q4; Rev 4 A7, drizzle/0037): a mapped key neither bound to a registration nor disposed as unbindable (registration-ops dispose-notification)",
+    query: () => sql`
+      SELECT 'mapped notification neither bound nor disposed' AS problem, n.order_id AS id FROM notification_history n
+       WHERE n.key IN ${MAPPED_KEYS} AND n.registration_id IS NULL
+         AND NOT EXISTS (SELECT 1 FROM parcel_dispositions d
+                          WHERE d.subject_kind = 'notification' AND d.notification_order_id = n.order_id)`,
+  },
 };
 
 /**
@@ -728,12 +758,13 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
  *             drizzle/0018 schema. (a) and (i) wait for the residual
  *             decisions, which write admissions and holds (0029/0031).
  *   payments  j, k: payment ownership (0020) and its relation (0023).
- *   final     every one, before activation.
+ *   final     every one, before activation; (l) only here — an unbindable
+ *             notification's disposition needs drizzle/0037.
  */
 export const PHASE_POSTCONDITIONS = {
   import: ["b", "c", "d", "e", "f", "g", "h"],
   payments: ["j", "k"],
-  final: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"],
+  final: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"],
 } as const satisfies Record<string, ReadonlyArray<keyof typeof POSTCONDITIONS>>;
 export type CutoverPhase = keyof typeof PHASE_POSTCONDITIONS;
 
@@ -749,7 +780,7 @@ export type CutoverPhase = keyof typeof PHASE_POSTCONDITIONS;
  * drizzle/0018 schema only (the import phase).
  */
 export async function importOpsItems(): Promise<Record<string, any[]>> {
-  const mapped = sql`(SELECT jsonb_array_elements_text(${JSON.stringify(Object.keys(LEGACY_TRACKING_KEYS))}::jsonb))`;
+  const mapped = MAPPED_KEYS;
   return {
     unmappedHistory: rowsOf(
       await readQuery(sql`
@@ -760,7 +791,7 @@ export async function importOpsItems(): Promise<Record<string, any[]>> {
     unboundHistory: rowsOf(
       await readQuery(sql`
         SELECT n.order_id, n.key, n.locator FROM notification_history n
-         WHERE n.key IN ${mapped} AND n.registration_id IS NULL
+         WHERE n.key IN ${mapped} AND n.registration_id IS NULL AND NOT ${notificationDisposed(sql`n.order_id`)}
          ORDER BY n.order_id`)
     ),
     legacySelfAwaitingTracking: rowsOf(

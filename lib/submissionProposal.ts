@@ -32,7 +32,9 @@ export type ProposalRefusal =
   /** FX §#1: Amphora could not be read; nothing was saved. */
   | "stock-unreadable"
   /** R5: the terms the customer was shown are not the server's. */
-  | "terms-changed";
+  | "terms-changed"
+  /** Rev 4.5 F2: an amount of the agreement does not fit an integer column; nothing was saved. */
+  | "invalid-input";
 
 export type ProposalOutcome =
   | { ok: true; proposal: Proposal }
@@ -68,6 +70,8 @@ async function currentAgreement(
   // through resolveReturnMethod on the server, so it cannot be a client
   // claiming SELF where SELF is not offered.
   const terms = selectionTerms(valuation, loaded.legs, method, tenderFromIsCredit(isCredit));
+  // Refused before anything is saved or charged (rev 4.5 F2).
+  if ("refused" in terms) return { ok: false as const, reason: terms.refused };
   // The payout is the customer's choice, never a default (#312385).
   if (!terms.agreement) return { ok: false as const, reason: "payout-required" as const };
   const agreement = terms.agreement;

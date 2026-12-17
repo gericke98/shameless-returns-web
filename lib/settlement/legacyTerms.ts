@@ -264,7 +264,7 @@ export async function legacyValuedTerms(
   }
   const legs = feeLegsForOrder(await deps.feeTable(), order);
   const fee = resolveFee(legs, valued);
-  const agreement = buildAgreement({
+  const built = buildAgreement({
     lines: valued.lines,
     returnLegCents: fee.returnLegCents,
     outboundLegCents: fee.outboundLegCents,
@@ -272,6 +272,10 @@ export async function legacyValuedTerms(
     selfBooked: order.returnMethod === "SELF",
     tender: eligible.tender,
   });
+  // An amount that does not fit an integer column (rev 4.5 F2): the same hold
+  // as a line whose own amount does not.
+  if (!built.ok) return { ok: false, held: `unpriceable:${built.reason}`, failures: [] };
+  const agreement = built.agreement;
 
   const byId = new Map(basket.map((r) => [r.id, r]));
   const lines: LegacyLine[] = agreement.lines.map((line) => {

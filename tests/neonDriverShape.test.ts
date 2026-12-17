@@ -73,11 +73,11 @@ describe("db/drizzle on the real Neon driver (network stubbed)", () => {
   // driver's error (and its Postgres code) on `.cause`.
   it("a unique violation still reads as proposeSubmission's conflict", async () => {
     const { proposeSubmission } = await import("@/lib/server/submissionScope");
-    const { buildAgreement } = await import("@/lib/agreement");
+    const { agreed } = await import("./support/agreed");
     const lines = [{ id: 1, action: "DEVOLUCIÓN" as const, quantity: 1, returnedCents: 5000, replacementCents: 0, degraded: false }];
     const input = {
       returnMethod: "CORREOS",
-      agreement: buildAgreement({ lines, returnLegCents: 500, outboundLegCents: 0, feeCents: 500, selfBooked: false, tender: "refund" }),
+      agreement: agreed({ lines, returnLegCents: 500, outboundLegCents: 0, feeCents: 500, selfBooked: false, tender: "refund" }),
       lines: [{ productsorderId: 1, shopifyLineItemId: "li-1", fulfillmentLineItemId: "fli-1", newVariantId: null, reason: "size", notes: null }],
     };
 

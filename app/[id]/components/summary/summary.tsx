@@ -14,7 +14,7 @@ import { useFeeLegs } from "../../feesContext";
 import { usePortalWizard } from "../../wizardContext";
 import { centsToEuros } from "@/lib/fees";
 import { shownTotalEuros, type Tender } from "@/lib/agreement";
-import { selectionTerms } from "@/lib/selectionTerms";
+import { selectionTerms, termsOrNull } from "@/lib/selectionTerms";
 import { replacementDisplay, unpriceableNote } from "@/lib/valuationDisplay";
 import { useLocale, useT } from "@/lib/i18n/context";
 import { formatEuros } from "@/lib/i18n";
@@ -75,8 +75,9 @@ export const SummaryComponent = ({
   // The terms the server agrees the submit from (lib/selectionTerms), so the
   // box, the paragraph under it and the charge cannot disagree. None while a
   // selected line cannot be valued: no total is shown then.
-  const terms =
-    valuation.kind === "complete" ? selectionTerms(valuation, legs, method ?? "CORREOS", payout) : null;
+  const terms = termsOrNull(
+    valuation.kind === "complete" ? selectionTerms(valuation, legs, method ?? "CORREOS", payout) : null
+  );
   const totalPriceDevolver = valuation.kind === "complete" ? valuation.returnPrice : 0;
   const totalPriceCambio = valuation.kind === "complete" ? valuation.exchangePrice : 0;
   const returnLegCents = terms?.fee.returnLegCents ?? 0;

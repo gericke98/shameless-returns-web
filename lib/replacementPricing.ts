@@ -35,8 +35,8 @@ export type UnpriceableReason =
   /** A different-product valuation needs a compare-at price Shopify gave in a form we cannot read. */
   | "compare-at-unreadable";
 
-/** Which fact the reason is about. */
-export type FactRole = "original" | "replacement" | "line";
+/** Which fact the reason is about: a variant, the line itself, or the basket's total (rev 4.5 F2). */
+export type FactRole = "original" | "replacement" | "line" | "basket";
 
 export type LineFailure = {
   readonly reason: UnpriceableReason;

@@ -21,7 +21,7 @@ import {
   type WizardContext,
 } from "@/lib/portalWizard";
 import type { ReturnMethod } from "@/lib/returnMethods";
-import { selectionTerms, type SelectionTerms } from "@/lib/selectionTerms";
+import { selectionTerms, termsOrNull, type SelectionTerms } from "@/lib/selectionTerms";
 import type { OrderItem, Product } from "@/types";
 import { useDeliveryDraft, useFeeLegs } from "./feesContext";
 
@@ -44,7 +44,8 @@ export type PortalWizard = {
   confirmedAmount(productsorderId: number): ConfirmedAmount;
   /**
    * The same terms the server agrees the submit from (lib/selectionTerms).
-   * Null while any selected line cannot be valued: there are no terms then.
+   * Null while any selected line cannot be valued, or when its amounts do not
+   * fit (`invalid-input`, rev 4.5 F2): there are no terms then.
    */
   readonly terms: SelectionTerms | null;
   /** What the submit sends as `shownTerms` (R5); null until there is an agreement. */
@@ -114,7 +115,7 @@ export function PortalWizardProvider({
   );
   const valuation = useMemo(() => valueBasket(items, facts), [items, facts]);
   const terms = useMemo(
-    () => (valuation.kind === "complete" ? selectionTerms(valuation, legs, state.method, state.payout) : null),
+    () => termsOrNull(valuation.kind === "complete" ? selectionTerms(valuation, legs, state.method, state.payout) : null),
     [valuation, legs, state.method, state.payout]
   );
   const shownTerms = useMemo(() => {
@@ -132,7 +133,8 @@ export function PortalWizardProvider({
     [confirmedAmounts]
   );
   const hasItems = valuation.hasItems;
-  const priceable = valuation.kind === "complete";
+  // Priceable means terms exist: a complete basket whose agreement fits (rev 4.5 F2).
+  const priceable = terms !== null;
   // React's "adjusting state when a prop changes": the selection arrives as
   // props after the server saves it, so the moment it becomes empty is seen
   // here, during render, not in an effect (which would paint the stale step

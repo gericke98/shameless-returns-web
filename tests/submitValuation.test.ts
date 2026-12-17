@@ -224,13 +224,14 @@ async function portalTerms(isCredit: boolean | null, method: "CORREOS" | "AMPHOR
   const { readVariantFacts } = await import("@/db/queries");
   const { factIdsFor, valueBasket } = await import("@/lib/basket");
   const { offerFacts, withDirectFacts } = await import("@/lib/variantFacts");
-  const { selectionTerms, tenderFromIsCredit } = await import("@/lib/selectionTerms");
+  const { selectionTerms, tenderFromIsCredit, termsOrNull } = await import("@/lib/selectionTerms");
   const { shownTermsOf } = await import("@/lib/shownTerms");
   const { feeLegsForOrder } = await import("@/lib/feeLegs");
   const facts = withDirectFacts(offerFacts(offerList()), await readVariantFacts(factIdsFor(order.products)));
   const valuation = valueBasket(order.products, facts);
   if (valuation.kind !== "complete") return { valuation, shown: null };
-  const terms = selectionTerms(valuation, feeLegsForOrder(FEE_TABLE as any, order as any), method, tenderFromIsCredit(isCredit));
+  const terms = termsOrNull(selectionTerms(valuation, feeLegsForOrder(FEE_TABLE as any, order as any), method, tenderFromIsCredit(isCredit)));
+  if (!terms) throw new Error("terms refused");
   const rows = new Map<number, string | null>(order.products.map((r: any) => [Number(r.id), r.new_variant_id]));
   return { valuation, shown: terms.agreement && shownTermsOf(terms.agreement, method, (id) => rows.get(id)) };
 }
@@ -465,6 +466,32 @@ describe("a line that cannot be valued is refused before anything is saved or ch
     const offerWithoutOrange = offerList().slice(0, 1);
     const facts = withDirectFacts(offerFacts(offerWithoutOrange), await readVariantFacts(factIdsFor(order.products)));
     expect(valueBasket(order.products, facts)).toMatchObject({ kind: "complete", lines: [{ replacementCents: 2660 }] });
+  });
+});
+
+describe("amounts that do not fit an integer column are refused before any insert (rev 4.5 F2)", () => {
+  it("two valid €12m refund lines: the basket total is invalid-input, no submission row, no Stripe", async () => {
+    order.products = [
+      { ...garnetRow(), action: "DEVOLUCIÓN", new_variant_id: null, price: "12000000.00" },
+      { ...hoodieRow(), action: "DEVOLUCIÓN", price: "12000000.00" },
+    ];
+    expect(await submit(null, "refund")).toEqual({ ok: false, reason: "unpriceable" });
+    expect(queued.map((a) => a.dedupeKey)).toEqual([
+      `unpriceable:${C.orderId}:1:-:basket:invalid-input`,
+      `unpriceable:${C.orderId}:2:-:basket:invalid-input`,
+    ]);
+    expect(sessions).toHaveLength(0);
+    expect(await submissions()).toEqual([]);
+    expect(await submissionLines()).toEqual([]);
+  });
+
+  it("one €19m refund: it fits in cash, its 115 % credit does not, so the selection has no terms (invalid-input)", async () => {
+    order.products = [{ ...hoodieRow(), action: "DEVOLUCIÓN", price: "19000000.00" }];
+    for (const payout of ["credit", "refund"] as const) {
+      expect(await submit(null, payout)).toEqual({ ok: false, reason: "invalid-input" });
+    }
+    expect(sessions).toHaveLength(0);
+    expect(await submissions()).toEqual([]);
   });
 });
 

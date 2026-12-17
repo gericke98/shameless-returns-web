@@ -15,7 +15,7 @@ import type { OrderItem } from "@/types";
 import { productGid } from "@/lib/shopifyIds";
 import { factKey, factOf, type VariantFacts } from "@/lib/variantFacts";
 import { replacementCents, type LineFailure } from "@/lib/replacementPricing";
-import { decimalCents, roundHalfUp, toCents, type CentsFraction } from "@/lib/exactMoney";
+import { decimalCents, roundHalfUp, sumCents, toCents, type CentsFraction } from "@/lib/exactMoney";
 
 /** One basket line, valued in integer cents. */
 export type ValuedLine = {
@@ -97,10 +97,23 @@ export function valueSelection(active: readonly OrderItem[], facts: VariantFacts
 
   const valued = results as Extract<LineValuation, { ok: true }>[];
   const lines = valued.map((r) => r.line);
-  // Summed in integer cents, converted once. Every line is exact cents, so a
-  // same-product swap nets to exactly 0.
-  const returnedCents = lines.reduce((sum, line) => sum + line.returnedCents, 0);
-  const replacementCentsTotal = lines.reduce((sum, line) => sum + line.replacementCents, 0);
+  // Summed exactly in integer cents (lib/exactMoney.ts `sumCents`), converted
+  // once. Every line is exact cents, so a same-product swap nets to exactly 0.
+  // A line that fits is no proof its sum does (two €12m lines, rev 4.5 F2): a
+  // total that does not fit an integer column refuses the basket, every line
+  // named, before any agreement or row can be built from it. Each line keeps
+  // its own valuation: it is the sum that has no value.
+  const returnedCents = sumCents(lines.map((line) => line.returnedCents));
+  const replacementCentsTotal = sumCents(lines.map((line) => line.replacementCents));
+  if (returnedCents === null || replacementCentsTotal === null) {
+    const failure: LineFailure = { reason: "invalid-input", role: "basket", variantId: null };
+    return {
+      kind: "incomplete",
+      hasItems: true,
+      results,
+      failures: lines.map((line) => ({ id: line.id, failure })),
+    };
+  }
   return {
     kind: "complete",
     hasItems: active.length > 0,

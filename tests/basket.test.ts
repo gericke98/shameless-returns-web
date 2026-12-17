@@ -6,7 +6,7 @@
 // is now `weight-absent`, the basket is `incomplete`, and it carries no money.
 import { describe, expect, it } from "vitest";
 import { valueBasket, valueSelection, type BasketValuation } from "@/lib/basket";
-import { buildAgreement } from "@/lib/agreement";
+import { agreed } from "./support/agreed";
 import { resolveFee, sameZone, UNBOUNDED_MAX_GRAMS } from "@/lib/fees";
 import { absent, fact, factsOf, orderLine, CASE_313055, case313055Facts } from "./support/facts";
 
@@ -119,9 +119,38 @@ describe("line totals: quantity 2 costs twice quantity 1", () => {
     expect(two.lines[1].replacementCents).toBe(2 * one.lines[1].replacementCents);
     expect(two.lines[1].replacementCents).toBeGreaterThan(0);
 
-    const agreement = buildAgreement({ lines: two.lines, returnLegCents: 500, outboundLegCents: 350, feeCents: 850, selfBooked: false, tender: "refund" });
+    const agreement = agreed({ lines: two.lines, returnLegCents: 500, outboundLegCents: 350, feeCents: 850, selfBooked: false, tender: "refund" });
     expect(agreement.returnedValueCents).toBe(5990 + 8550);
     expect(agreement.netCents).toBe(5990 + 8550 - two.lines[1].replacementCents - 850);
+  });
+});
+
+describe("a basket total that does not fit an integer column (rev 4.5 F2)", () => {
+  it("two valid €12m lines: each line keeps its value, the basket is invalid-input on every line, no total", () => {
+    const facts = factsOf(fact(11, 1), fact(21, 2));
+    const lines = [
+      orderLine({ id: 1, productId: 1, variant: 11, action: "DEVOLUCIÓN", price: "12000000.00" }),
+      orderLine({ id: 2, productId: 2, variant: 21, action: "DEVOLUCIÓN", price: "12000000.00" }),
+    ];
+    const b = valueBasket(lines, facts);
+    const failure = { reason: "invalid-input", role: "basket", variantId: null };
+    expect(b).toMatchObject({ kind: "incomplete", failures: [{ id: 1, failure }, { id: 2, failure }] });
+    expect(b.results.every((r) => r.ok)).toBe(true);
+    expect("netCents" in b).toBe(false);
+  });
+
+  it("the largest total that fits is kept exactly", () => {
+    const facts = factsOf(fact(11, 1), fact(21, 2));
+    const b = complete(
+      valueBasket(
+        [
+          orderLine({ id: 1, productId: 1, variant: 11, action: "DEVOLUCIÓN", price: "21474836.00" }),
+          orderLine({ id: 2, productId: 2, variant: 21, action: "DEVOLUCIÓN", price: "0.47" }),
+        ],
+        facts
+      )
+    );
+    expect(b.netCents).toBe(2147483647);
   });
 });
 

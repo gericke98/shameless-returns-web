@@ -9,7 +9,6 @@ import RegaloWhite from "@/public/giftWhite.svg";
 import RegaloBlack from "@/public/giftBlack.svg";
 import CardWhite from "@/public/cardWhite.svg";
 import CardBlack from "@/public/cardBlack.svg";
-import { creditTotal } from "@/lib/agreement";
 import { usePortalWizard } from "../wizardContext";
 import { useLocale, useT } from "@/lib/i18n/context";
 import { formatEuros, type Dictionary, type PortalLocale } from "@/lib/i18n";
@@ -154,17 +153,18 @@ const ThirdWindowBase = () => {
 
   // The cash value coming back, from the same terms the server agrees the
   // submit from (lib/selectionTerms) — including the return method, which the
-  // old inline valuation here ignored. Credit is the server's own rounding
-  // (creditTotal: 115%, half up, in cents), not `total * 1.15` in floats.
-  const netCents = wizard.terms?.netCents ?? null;
+  // old inline valuation here ignored. Each tender's amount is the agreement
+  // the server would build for it (owedByTender: credit at 115%, half up, in
+  // cents), not `total * 1.15` in floats.
+  const owed = wizard.terms?.owedByTender ?? null;
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
   // Unreachable without terms (currentStep keeps an unpriceable basket on the
   // items step): never render a payout that is not one.
-  if (netCents === null) return null;
-  const refundTotal = netCents / 100;
-  const creditTotalEuros = creditTotal(netCents) / 100;
+  if (owed === null) return null;
+  const refundTotal = owed.refund / 100;
+  const creditTotalEuros = owed.credit / 100;
 
   return (
     // Use a container with max-w to keep things narrow on large screens,

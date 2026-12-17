@@ -76,7 +76,7 @@ function termsOf(
   valued: { lines: readonly ValuedLine[]; hasItems: boolean; netAmount: number; grams: number }
 ): Agreement {
   const fee = resolveFee(feeLegsForOrder(feeTable, order), valued);
-  return buildAgreement({
+  const built = buildAgreement({
     lines: valued.lines,
     returnLegCents: fee.returnLegCents,
     outboundLegCents: fee.outboundLegCents,
@@ -84,6 +84,10 @@ function termsOf(
     selfBooked: order.returnMethod === "SELF",
     tender,
   });
+  // A read-only report: terms that do not fit an integer column (rev 4.5 F2)
+  // have no view to compare, so the report stops and says so.
+  if (!built.ok) throw new Error(`historical terms refused: ${built.reason}`);
+  return built.agreement;
 }
 
 /** The old code's valuation of `basket`, its median taken over every row of the order (`all`), as legacyTerms did. */

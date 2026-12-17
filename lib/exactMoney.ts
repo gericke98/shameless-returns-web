@@ -77,3 +77,73 @@ export function shopifyMoneyCents(value: unknown): number | null {
   if (!parsed || parsed.decimals > 2 || parsed.d !== ONE) return null;
   return toCents(parsed.n);
 }
+
+/**
+ * The exact sum of whole-cent amounts, or null when it does not fit an
+ * integer column (plan rev 4.5 F2). Every basket and agreement total goes
+ * through here: a line that fits is no proof its sum does (two €12m lines).
+ */
+export function sumCents(values: readonly number[]): number | null {
+  let total = ZERO;
+  for (const v of values) {
+    if (!Number.isSafeInteger(v) || v < 0) return null;
+    total += BigInt(v);
+  }
+  return toCents(total);
+}
+
+/**
+ * `cents × percent / 100`, half-up, exact — store credit at 115 % (plan rev
+ * 4.5 F2). Null when the result does not fit an integer column.
+ */
+export function percentCents(cents: number, percent: number): number | null {
+  if (!Number.isSafeInteger(cents) || cents < 0 || !Number.isSafeInteger(percent) || percent < 0) return null;
+  return toCents(roundHalfUp(BigInt(cents) * BigInt(percent), HUNDRED));
+}
+
+/** One line's claim on an allocation: its stable id and its weight in cents. */
+export type AllocationWeight = { readonly id: number; readonly weight: number };
+
+/**
+ * Split `total` cents across lines in proportion to their weights, exactly,
+ * giving out every cent (plan rev 4.5 F6): each line gets the floor of its
+ * exact quota `total × w / Σw`, and the cents left over (fewer than the
+ * number of lines) go one each to the largest remainders, ties by ascending
+ * line id. Never by array position: the same lines in any order get the same
+ * shares. When Σ weights is 0 no cent is any line's share and the whole
+ * total is `unallocated` (a Stripe charge on a basket with no replacement
+ * funds no replacement). Null when a weight or the total is not a
+ * non-negative whole number of cents that fits an integer column.
+ */
+export function allocateCents(
+  total: number,
+  lines: readonly AllocationWeight[]
+): { shares: Map<number, number>; unallocated: number } | null {
+  if (!Number.isSafeInteger(total) || toCents(BigInt(total)) === null) return null;
+  const ids = new Set<number>();
+  for (const l of lines) {
+    if (!Number.isSafeInteger(l.id) || ids.has(l.id)) return null;
+    if (!Number.isSafeInteger(l.weight) || l.weight < 0) return null;
+    ids.add(l.id);
+  }
+  const T = BigInt(total);
+  const sum = lines.reduce((s, l) => s + BigInt(l.weight), ZERO);
+  const shares = new Map<number, number>(lines.map((l) => [l.id, 0]));
+  if (T === ZERO || sum === ZERO) return { shares, unallocated: total };
+  const quotas = lines.map((l) => {
+    const exact = T * BigInt(l.weight);
+    return { id: l.id, floor: exact / sum, remainder: exact % sum };
+  });
+  let left = T - quotas.reduce((s, q) => s + q.floor, ZERO);
+  const byRemainder = [...quotas].sort((a, b) =>
+    a.remainder === b.remainder ? a.id - b.id : a.remainder > b.remainder ? -1 : 1
+  );
+  const extra = new Set<number>();
+  for (const q of byRemainder) {
+    if (left === ZERO) break;
+    extra.add(q.id);
+    left -= ONE;
+  }
+  for (const q of quotas) shares.set(q.id, Number(q.floor + (extra.has(q.id) ? ONE : ZERO)));
+  return { shares, unallocated: 0 };
+}

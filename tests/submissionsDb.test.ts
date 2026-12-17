@@ -3,7 +3,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import * as schema from "@/db/schema";
-import { buildAgreement } from "@/lib/agreement";
+import { agreed } from "./support/agreed";
 import type { ValuedLine } from "@/lib/basket";
 import type { VerifiedSubmission } from "@/lib/server/identity";
 import { vid, vsub, sys } from "./support/verified";
@@ -35,7 +35,7 @@ const meta = (id: number, newVariantId: string | null = null) => ({
   notes: null,
 });
 const agreementFor = (lines: ValuedLine[]) =>
-  buildAgreement({
+  agreed({
     lines,
     returnLegCents: 500,
     outboundLegCents: 0,

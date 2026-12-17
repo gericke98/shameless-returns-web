@@ -4,7 +4,8 @@ import type { ValuedLine } from "@/lib/basket";
 import type { FeeLegs } from "@/lib/fees";
 import type { PricedBasket } from "@/lib/loadBasket";
 import type { ReturnMethod } from "@/lib/returnMethods";
-import { selectionTerms, tenderFromIsCredit } from "@/lib/selectionTerms";
+import { tenderFromIsCredit } from "@/lib/selectionTerms";
+import { termsFor } from "./agreed";
 import { shownTermsOf, type ShownTerms } from "@/lib/shownTerms";
 
 /** A valued line; an exchange's replacement is `gid://shopify/ProductVariant/<9000 + id>` on its row. */
@@ -66,7 +67,7 @@ export function pricedBasket(
  * server refuses `payout-required` before it compares anything.
  */
 export function shownFor(loaded: PricedBasket, isCredit: boolean | null, method: ReturnMethod): ShownTerms {
-  const terms = selectionTerms(loaded.valuation, loaded.legs, method, tenderFromIsCredit(isCredit) ?? "refund");
+  const terms = termsFor(loaded.valuation, loaded.legs, method, tenderFromIsCredit(isCredit) ?? "refund");
   const rows = new Map(
     ((loaded.order.products ?? []) as Array<{ id: number; new_variant_id: string | null }>).map((r) => [Number(r.id), r])
   );

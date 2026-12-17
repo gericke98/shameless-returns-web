@@ -882,3 +882,99 @@ merged valuation holds those fixtures `unpriceable`. W1 replaces that path.
    against the selling price → "carried discount wins with original on sale" (and "both on sale") fail; the old
    float `round2(list × depth)` → €2.01 at depth ½, `"10.005"` and the 100.5 / 100.4999 cases fail; float
    `lineTotalCents` → returned `"1.005"` fails.
+
+## Rev 4.5 — Codex code review fixes (17 Dec 2026, `codex_pricing_code.md`: NOT READY, 2 × P1, 3 × P2, 1 existing money defect)
+
+Codex judged the W1/W2 mechanisms FOUNDATION except the five findings below, and found one money defect that predates
+this diff but that W2's sale repricing can now reach. Each fix is a root fix; none adds a flag, a special case or a
+per-caller check. Where rev 4.5 and the sections above differ, rev 4.5 wins.
+
+**F1 (P1) — classification before the cap, one path for the cron and the preview.**
+`app/api/cron/auto-approve/route.ts:195-198` checks `capReached` at the top of the order loop, so with cap 1 an order
+after the one that fills the cap is never classified: a legacy-unapproved basket there gets no durable alert that run
+(armed), and no `WOULD hold` line (unarmed), though the preview reports its hold. Rev 4.3 #8 and rev 4.4 W1 #4 say
+classification happens before the cap.
+- One classifier, `classifyRows(orderId, rowIds)` (new, `lib/settlement/legacy.ts`, beside `submissionForRow`): each
+  gate-eligible row is `owned` (its accepted submission's id) or `held` (the reason), by `submissionForRow` and
+  nothing else. The cron and `previewAutoApprove` both call it; the preview's own `submissionOfRow` loop is deleted.
+  A row two accepted submissions claim still throws (an order error), in both.
+- The armed and unarmed run become two passes over the same order list. Pass 1 (classification, every order, neither
+  capped nor budgeted, as the preview already is): the gate, then `classifyRows`; every hold is recorded, and the
+  armed run queues its durable alert (`legacy-unapproved:<return>`) or `alertNotSettled`, the unarmed run logs
+  `WOULD hold`. Pass 2 (settlement): only `owned` rows, in the same order, under the cap and the budget, with the
+  existing `admitUnderCap` / `countsAgainstCap` rules. The unarmed run still queues nothing (rev 4.3 #8: "armed mode
+  still enqueues its durable alert"; the manual and unarmed dry runs raise nothing).
+- A throw while classifying an order is held `threw` with the "NO MONEY MOVED" alert, as today; a throw while
+  settling keeps the "AUTO-APPROVE FAILED" alert.
+- Test: cap 1, order 1 settles, order 2 legacy-unapproved → armed queues order 2's alert in that run and settles only
+  order 1; unarmed logs `WOULD hold` for order 2; the preview, the armed and the unarmed run make the same lookups.
+  Revert-to-prove: the cap check back at the top of the loop fails it.
+
+**F2 (P1) — overflow is refused at the totals, in the exact-money layer.**
+Line amounts were range-checked (`toCents`), sums and the credit total were not: two valid €12m lines sum to 2.4bn
+cents, a €19m credit is 2.2bn — both reach the `integer` columns (`lib/server/submissionScope.ts:68-75`). Rev 4.3 #1
+says results above 2^31−1 cents are `invalid-input` before persistence.
+- `lib/exactMoney.ts` gains checked arithmetic, exact in BigInt, that answers null when a result leaves
+  `[0, MAX_CENTS]`: `sumCents(values)`, `percentCents(cents, percent)` (half-up), and `allocateCents` (F6). Nothing
+  above the exact-money layer adds, scales or splits cents itself.
+- `valueSelection` (lib/basket.ts) sums returned and replacement cents with `sumCents`; a total that does not fit is
+  `incomplete`, every line failing `{ reason: "invalid-input", role: "basket" }` (new role: the basket's total, not a
+  fact of one line). Submit answers `unpriceable` (the existing customer refusal for an `invalid-input` line); legacy
+  valuation holds `unpriceable:invalid-input`.
+- `buildAgreement` (lib/agreement.ts) computes the charged fee, net, Stripe charge, owed (credit through
+  `percentCents`) and the two allocations through the same layer, and returns
+  `{ ok: true, agreement } | { ok: false, reason: "invalid-input" }` when any of them does not fit (the fee is not
+  part of the basket, so the agreement is the first place the charge and the credit total exist).
+  `selectionTerms` passes the refusal on as `{ kind: "invalid-input" }`; the portal shows no terms for it (as for an
+  incomplete basket), the server refuses the submit `invalid-input` before anything is saved or charged, and legacy
+  valuation holds `unpriceable:invalid-input`.
+- Tests: two lines at €12m each → `invalid-input`, no row inserted; one €19m refund in credit → `invalid-input`;
+  revert-to-prove: plain `reduce` sums / float credit let them through.
+
+**F3 (P2) — one offer authority per variant.**
+`wizardContext.tsx:107-112` projects `[...allProducts, ...newp]` through `offerFacts`, so a page-loaded `newp`
+product overwrote the catalogue's product for the same variants in array order, while the picker
+(`lib/exchangeSelection.ts resolveIntent`) shows the catalogue's product first. A sale changing between the two reads
+gave an unsaved size a preview from a product the picker was not showing.
+- One function, `offerProducts(catalogue, loaded)` (lib/exchangeSelection.ts): the product each product id resolves
+  to — the catalogue's, else the page-loaded original's. `resolveIntent` looks products up through it, and the wizard
+  projects exactly its result. Each variant then has one offer source, the product the picker shows; direct reads stay
+  the authority on top (R3).
+- Test: the catalogue and `newp` disagree on the same variant's sale; the preview prices from the catalogue's product.
+  Revert-to-prove: the old concatenation fails it.
+
+**F4 (P2) — rendered parity for a sale on a different product, through the real offer projection.**
+A test renders the picker preview, the saved card and the summary for an exchange into a different product on sale,
+with the catalogue read by `getProducts()` over the GraphQL-aware fake (it answers only the selected fields). It fails
+if `compareAtPrice` is removed from `PRODUCT_FIELDS` (the compare-at becomes unreadable and every surface refuses).
+
+**F5 (P2) — the later-return test exercises the real funding lookup.**
+`tests/submitValuation.test.ts` records the exchange's `replacement_lines` from the persisted submission line, then
+values the replacement order through `planReplacementOrder` → `replacementFundingOf` → `unitPriceOf`, and the later
+return through `valueBasket` over the real facts reader. Revert-to-prove: dropping `stripe_funded_cents` from
+`fundingFrom` fails it.
+
+**F6 (existing money defect) — an exact allocation that gives out every cent.**
+`splitProportionally` (lib/agreement.ts:66) floors each share and keeps the rest as the submission's residual. When
+two positive lines share a 1-cent payout, each gets 0, the whole cent is residual, and admission holds
+`residual-without-paying-line` (lib/settlement/plan.ts:378-380): a paid customer stuck by a cent. W2's sale repricing
+makes small nets reachable. Its multiplication `total × weight` is also a float past 2^53.
+- `allocateCents(total, lines)` (lib/exactMoney.ts): exact largest remainder (Hamilton) in BigInt over the lines'
+  weights, each line keyed by its stable `productsorder.id`. Every line gets the floor of its exact quota; the cents
+  left over (fewer than the number of lines) go one each to the lines with the largest remainders, ties by ascending
+  line id. Never by array position. Σ shares = total whenever Σ weights > 0. With Σ weights = 0 nothing is a line's
+  share (a Stripe charge on a basket with no replacement funds no replacement), as today.
+- `buildAgreement` uses it for `payCents` and `stripeFundedCents`. `residualCents` is therefore 0 for every agreement
+  built from now on (owed > 0 implies Σ returned > 0). The column, `plan.ts`'s residual operation and its hold stay:
+  they settle submissions already persisted with a residual, whose stored amounts are never recomputed (frozen).
+- Persisted amounts: none change. The allocation runs only when an agreement is built (portal and submit, before
+  saving); settlement reads the stored `pay_cents`, `stripe_funded_cents` and `residual_cents`. Legacy valued terms are
+  never written (W1). A persisted submission with residual > 0 and no paying line (if any exists) stays held as before;
+  it is not repaired here (prod not read).
+- The one rule chosen, and not a policy on amounts: the remainder order (largest remainder, then line id). Each line's
+  share stays within one cent of its exact quota, as before.
+- Tests: two lines 1 cent → one line gets it (the lower id on a tie), residual 0; allocation independent of array
+  order; Σ shares = total on random cases; a 2^31-scale total exact. Revert-to-prove: the floor split fails them.
+
+**Completion:** `npx tsc --noEmit` 0, `npx next build` passes, the full suite (single fork) green, each fix's
+revert-to-prove recorded in the report.

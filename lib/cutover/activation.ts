@@ -33,6 +33,8 @@ import { correosParcelsToTrack } from "@/lib/parcels/correosTracking";
 import { awaitingPayment } from "@/lib/submissionStates";
 import { changeAwaitingPayment } from "@/lib/methodChange/states";
 import { undecidedConflicts } from "@/lib/server/identityConflicts";
+import { registrationsToObserve } from "@/lib/parcels/receipt";
+import { collectionTargetCurrent } from "@/lib/collection/predicates";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -55,6 +57,8 @@ export type PopulationId =
   | "registrations-to-refresh"
   | "queued-communications"
   | "open-shortfalls"
+  | "open-investigations"
+  | "receipt-sweep-parcels"
   | "approvals-awaiting-admission"
   | "settlement-operations"
   | "payment-refunds"
@@ -63,6 +67,7 @@ export type PopulationId =
   | "lifecycle-runs"
   | "change-wakes"
   | "stock-holds"
+  | "collection-chases"
   | "identity-conflicts"
   | "settlement-candidates"
   | "correos-parcels"
@@ -109,6 +114,23 @@ export const POPULATIONS: readonly Population[] = [
     cron: "/api/cron/receipt-shortfalls",
     authority: "lib/server/receiptShortfallSweep.ts sweepReceiptShortfalls; registration-ops resolve-shortfall",
     read: (limit) => ids(sql`SELECT id FROM receipt_shortfalls WHERE resolved_at IS NULL ORDER BY id LIMIT ${limit}`),
+  },
+  {
+    // R1-A12: an open investigation is a communication producer on its own —
+    // the sweep advances its stages and queues its due alert, with or without
+    // an outbox row today (superset: every open one, due or not).
+    id: "open-investigations",
+    cron: "/api/cron/receipt-shortfalls",
+    authority: "lib/server/receiptShortfallSweep.ts advanceInvestigationStages → investigationAlert (superset: every open investigation, due or not); registration-ops resolve-investigation",
+    read: (limit) => ids(sql`SELECT id FROM parcel_investigations WHERE resolved_at IS NULL ORDER BY id LIMIT ${limit}`),
+  },
+  {
+    // R1-A12: the parcels the sweep observes — it opens investigations (and
+    // their immediate alerts) and shortfalls from them: its own selection.
+    id: "receipt-sweep-parcels",
+    cron: "/api/cron/receipt-shortfalls",
+    authority: "lib/server/receiptShortfallSweep.ts sweepReceiptShortfalls over lib/parcels/receipt.ts registrationsToObserve (opens investigations, shortfalls and their alerts)",
+    read: async (limit) => (await registrationsToObserve([])).slice(0, limit),
   },
   {
     id: "approvals-awaiting-admission",
@@ -164,6 +186,20 @@ export const POPULATIONS: readonly Population[] = [
     read: (limit) => ids(sql`SELECT id FROM amphora_stock_holds WHERE state <> 'released' ORDER BY created_at, id LIMIT ${limit}`),
   },
   {
+    // R1-A12: a collection asked and not confirmed is chased by an alert
+    // (superset: every asked request whose target is current and not yet
+    // chased — the 3-day age only selects).
+    id: "collection-chases",
+    cron: "/api/cron/lifecycle-recovery",
+    authority: "lib/collection/unconfirmed.ts alertUnconfirmedCollections (superset: age not applied); scripts/collection.ts confirm",
+    read: (limit) =>
+      ids(sql`
+        SELECT c.id FROM collection_requests c
+         WHERE c.state = 'asked' AND ${collectionTargetCurrent(sql`c`)}
+           AND NOT EXISTS (SELECT 1 FROM ops_alerts a WHERE a.dedupe_key = 'collection-unconfirmed:' || c.registration_id::text)
+         ORDER BY c.asked_at, c.id LIMIT ${limit}`),
+  },
+  {
     id: "identity-conflicts",
     cron: "/api/cron/lifecycle-recovery",
     authority: "an UNDECIDED conflict blocks its owner's release and status moves (lib/server/amphoraIdentity.ts); scripts/resolve-identity-conflict.ts",
@@ -209,10 +245,51 @@ export const WRITERS: ReadonlyArray<{ table: string; writers: string; listedBy: 
   { table: "provider_identity_conflicts (drizzle/0032, B4)", writers: "amphora create/reserve/release confirmations, stock-hold observe and attach", listedBy: ["identity-conflicts"] },
   { table: "ops_alerts", writers: "every alert, evidence-health alerts (B5), identity-conflict alerts (B4)", listedBy: ["queued-communications"] },
   { table: "receipt_shortfalls", writers: "receipt sweep", listedBy: ["open-shortfalls"] },
-  { table: "collection_requests", writers: "collection apply (cutover), method change", listedBy: ["lifecycle-effects"] },
+  { table: "parcel_investigations", writers: "refresh (D1/D6 causes), receipt sweep, auto-approve holds", listedBy: ["open-investigations"] },
+  { table: "collection_requests", writers: "collection apply (cutover), method change", listedBy: ["lifecycle-effects", "collection-chases"] },
   { table: "tracking_attempts", writers: "portal SELF tracking, legacy SELF attempts (cutover)", listedBy: ["tracking-attempts"] },
-  { table: "parcel_registrations", writers: "lifecycle intent, legacy import (cutover)", listedBy: ["registrations-to-refresh", "correos-parcels"] },
+  { table: "parcel_registrations", writers: "lifecycle intent, legacy import (cutover)", listedBy: ["registrations-to-refresh", "correos-parcels", "receipt-sweep-parcels"] },
 ];
+
+/**
+ * R1-A12: every module that queues an operational communication, and what
+ * starts it — the populations whose items it alerts about (a cron's work,
+ * so the inventory lists it), or an inbound request (a webhook, the portal,
+ * an operator's command: nothing runs it on resume by itself). A module that
+ * queues alerts and is not here fails tests/activationInventory.test.ts.
+ */
+export const ALERT_PRODUCERS: Readonly<Record<string, readonly PopulationId[] | "request">> = {
+  "app/api/client-error/route.ts": "request",
+  "app/api/cron/amphora-sync/route.ts": ["registrations-to-refresh", "stale-proposals", "pay-links"],
+  "app/api/cron/receipt-shortfalls/route.ts": ["receipt-sweep-parcels", "open-shortfalls", "open-investigations"],
+  "app/api/webhooks/amphora/route.ts": "request",
+  "app/api/webhooks/stripe/route.ts": "request",
+  "lib/cancellation/commands.ts": ["cancel-commands"],
+  "lib/cancellation/customer.ts": "request",
+  "lib/collection/unconfirmed.ts": ["collection-chases"],
+  "lib/gateway/fence.ts": "request",
+  "lib/lifecycle/effects.ts": ["lifecycle-effects"],
+  "lib/lifecycle/providers/correosLabel.ts": ["lifecycle-effects"],
+  "lib/lifecycle/recovery.ts": ["lifecycle-runs", "lifecycle-effects"],
+  "lib/lifecycle/steps.ts": ["lifecycle-runs"],
+  "lib/methodChange/payment.ts": ["pay-links"],
+  "lib/parcels/legacyParcel.ts": "request",
+  "lib/parcels/refresh.ts": ["registrations-to-refresh"],
+  "lib/payments/refundLedger.ts": ["payment-refunds"],
+  "lib/selfTracking.ts": "request",
+  "lib/server/actions.ts": "request",
+  "lib/server/checkoutSettlement.ts": ["stale-proposals"],
+  "lib/server/handlers/customer/submitReturn.ts": "request",
+  "lib/server/opsAlert.ts": "request",
+  "lib/server/opsAlertOutbox.ts": ["queued-communications"],
+  "lib/server/receiptShortfallSweep.ts": ["receipt-sweep-parcels", "open-shortfalls", "open-investigations"],
+  "lib/settlement/autoApproveCapabilities.ts": ["settlement-candidates"],
+  "lib/settlement/recovery.ts": ["settlement-operations", "approvals-awaiting-admission"],
+  "lib/stockHolds/backfill.ts": "request",
+  "lib/stockHolds/blocked.ts": ["settlement-operations", "stock-holds"],
+  "lib/stockHolds/observe.ts": ["stock-holds"],
+  "lib/track17Check.ts": ["tracking-attempts"],
+};
 
 export type PopulationRead = { id: PopulationId; cron: CronPath; authority: string; items: string[]; complete: boolean };
 export type Inventory = { takenAt: string; populations: PopulationRead[] };

@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
 import { seedSubmission } from "./support/settlementSeed";
+import { line } from "./support/planFixtures";
 
 // F4 cutover B6 (R2-5, D4-A): the activation inventory lists EVERY cron's
 // executable population with its native authority, completely and by stable
@@ -173,5 +174,56 @@ describe("activation inventory (D4-A)", () => {
         "nope: ids must be a list of ids",
       ],
     });
+  });
+});
+
+describe("R1-A12: alert producers' own populations", () => {
+  it("every module that queues an alert is classified: the populations it alerts from, or an inbound request", async () => {
+    const { ALERT_PRODUCERS, POPULATIONS } = await activation();
+    const { execFileSync } = await import("node:child_process");
+    const found = execFileSync("/usr/bin/grep", ["-rlE", "enqueueOpsAlerts?\\(|opsAlertStatement\\(", "lib", "app", "--include=*.ts"], { encoding: "utf8" })
+      .split("\n")
+      .filter(Boolean)
+      .sort();
+    expect(found.filter((f) => !(f in ALERT_PRODUCERS))).toEqual([]);
+    const ids = new Set(POPULATIONS.map((p) => p.id));
+    for (const listed of Object.values(ALERT_PRODUCERS)) if (listed !== "request") for (const p of listed) expect(ids.has(p)).toBe(true);
+  });
+
+  it("an open investigation with no outbox row yet, and an asked collection not yet chased, are inventoried — and block an unsigned resume", async () => {
+    const { judgeActivation, takeInventory } = await activation();
+    const s = await seedSubmission(env.pg, { lines: [line(1)], parcel: { received: "none", method: "AMPHORA" } });
+    const reg = String(s.registrationId);
+    const [inv] = await q(
+      `INSERT INTO parcel_investigations (subject_key, registration_id, order_id, cause, detail, blocked_since)
+       VALUES ('reg:' || $1, $1::uuid, $2, 'stalled_before_receipt', 'x', now()) RETURNING id`,
+      [reg, s.orderId]
+    );
+    await q(`UPDATE parcel_registrations SET amphora_return_id = 'RET 1', amphora_order_id = 'SHP 1' WHERE id = $1`, [reg]);
+    const [req] = await q(
+      `INSERT INTO collection_requests (id, registration_id, order_id, owner, amphora_return_id, amphora_order_id, members, state, ticket_id, asked_at)
+       SELECT gen_random_uuid(), r.id, r.order_id, 'normal', r.amphora_return_id, r.amphora_order_id,
+              (SELECT array_agg(m.id ORDER BY m.id) FROM return_shipments m WHERE m.registration_id = r.id AND m.cancelled_at IS NULL),
+              'asked', 'order ticket', now()
+         FROM parcel_registrations r WHERE r.id = $1 RETURNING id`,
+      [reg]
+    );
+    expect(await q(`SELECT count(*)::int AS n FROM ops_alerts`)).toEqual([{ n: 0 }]);
+    const invn = await takeInventory();
+    const items = (id: string) => invn.populations.find((p) => p.id === id)!.items;
+    expect(items("open-investigations")).toEqual([String(inv.id)]);
+    expect(items("collection-chases")).toEqual([String(req.id)]);
+    expect(items("receipt-sweep-parcels")).toContain(reg);
+    const verdict = judgeActivation(invn, { signedBy: "santi", evidence: "e", expected: {} });
+    expect(verdict.pass).toBe(false);
+    expect(verdict.unexpected).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ population: "open-investigations", id: String(inv.id) }),
+        expect.objectContaining({ population: "collection-chases", id: String(req.id) }),
+      ])
+    );
+    // Chased once: the chase leaves its population.
+    await q(`INSERT INTO ops_alerts (dedupe_key, subject, body) VALUES ('collection-unconfirmed:' || $1, 's', 'b')`, [reg]);
+    expect((await takeInventory()).populations.find((p) => p.id === "collection-chases")!.items).toEqual([]);
   });
 });

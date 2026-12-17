@@ -134,7 +134,8 @@ export type SubmissionDecision = {
   commit?:
     | { kind: "admitted"; admissionId: string; operationIds: string[]; readBack: boolean }
     | { kind: "refused"; refusal: AdmissionRefusal; reason: string }
-    | { kind: "not-committed"; admissionId: string; error: string };
+    /** R1-A2: no record visible after a lost answer — it may still commit; its slot stays spent. */
+    | { kind: "commit-unknown"; admissionId: string; slot: number; error: string };
 };
 
 export type AutoApproveReport = {
@@ -286,10 +287,12 @@ export async function runAutoApprove(budget: Budget, caps: Capabilities, options
 
   const ctx: Context = {
     budget, caps, options, coverage, facts, statuses, observed, view, report, journal, amphoraCallId, shopifyCallId,
-    runAdmissions: 0, prospective: 0,
+    runAdmissions: 0, slotsSpent: 0, prospective: 0,
   };
   for (const candidate of candidates) {
-    if (caps.mode === "armed" && (ctx.runAdmissions >= options.cap || report.capped)) {
+    // R1-A2: capacity is the run's slots — spent by every committed admission
+    // AND every commit whose outcome is unknown (it may still commit).
+    if (caps.mode === "armed" && (ctx.slotsSpent >= options.cap || report.capped)) {
       report.capped = true;
       break;
     }
@@ -408,6 +411,12 @@ type Context = {
   report: AutoApproveReport;
   /** Armed: admissions committed under this run — from the commits' own count (the admission records). */
   runAdmissions: number;
+  /**
+   * Armed, R1-A2: the run's slots spent — every committed admission and every
+   * commit whose outcome is unknown. A slot is never given to a second
+   * admission, so an in-flight commit can never be overtaken past the cap.
+   */
+  slotsSpent: number;
   /** Dry: submissions prepare would admit, in candidate order. */
   prospective: number;
   journal: Journal;
@@ -507,15 +516,17 @@ async function decideCandidate(candidate: SettlementCandidate, ctx: Context, now
     } else {
       if (missing.length > 0) decision.evidence = { kind: "incomplete", missing };
       step.enteredCommit = true;
+      const slot = { index: ctx.slotsSpent + 1, cap: ctx.options.cap };
       const committed = await ctx.caps.settle.commit(prepared, {
         admissionId: randomUUID(),
         runId: ctx.report.runId,
-        runCap: ctx.options.cap,
+        slot,
         authority,
       });
       if (committed.kind === "admitted") {
         // D2-A: counted from the commit (the admission records), BEFORE any dispatch.
         ctx.runAdmissions = committed.runAdmissions;
+        ctx.slotsSpent = slot.index;
         decision.commit = { kind: "admitted", admissionId: committed.admissionId, operationIds: committed.operationIds, readBack: committed.readBack };
         ctx.report.decisions.push(decision);
         await ctx.caps.settle.recordCheck(candidate, holds.map(recorded));
@@ -537,9 +548,12 @@ async function decideCandidate(candidate: SettlementCandidate, ctx: Context, now
         }
         holds.push({ registrationId: null, hold: refusalHold(committed.refusal, ctx) });
       } else {
-        decision.commit = { kind: "not-committed", admissionId: committed.admissionId, error: committed.error };
+        // R1-A2: the slot stays spent before anything else happens — an
+        // invisible record is not proof the commit failed.
+        ctx.slotsSpent = slot.index;
+        decision.commit = { kind: "commit-unknown", admissionId: committed.admissionId, slot: slot.index, error: committed.error };
         ctx.report.decisions.push(decision);
-        throw new Error(`admission ${committed.admissionId} did not commit (read back: no record): ${committed.error}`);
+        throw new Error(`admission ${committed.admissionId}: outcome unknown (no record visible yet; slot ${slot.index} stays spent): ${committed.error}`);
       }
     }
   }

@@ -497,6 +497,25 @@ export type AdmissionGuard =
   | { kind: "cap-reached"; runAdmissions: number }
   | { kind: "contention" };
 
+/** R1-A2: a capped run's slot (drizzle/0035): `index` in 1..`cap`, spent by at most one admission of the run. */
+export type RunSlot = { index: number; cap: number };
+
+/**
+ * R1-A2: the database's own definitive refusal of a slot — the server
+ * answered and rolled the whole admission back: the slot is another
+ * admission's (its unique index, after waiting for an in-flight holder), or
+ * it lies past the run's cap (its CHECK). Read from the error's SQLSTATE and
+ * constraint name, never its text.
+ */
+export function slotRefused(error: any): boolean {
+  const code = error?.code ?? error?.cause?.code;
+  const constraint = error?.constraint ?? error?.cause?.constraint;
+  return (
+    (code === "23505" && constraint === "settlement_admissions_run_slot_uq") ||
+    (code === "23514" && constraint === "settlement_admissions_run_slot_check")
+  );
+}
+
 export type InsertAdmissionResult =
   | {
       admitted: true;
@@ -536,8 +555,14 @@ export async function insertAdmission(cap: WriteCapability, input: {
   admissionId: string;
   /** D2-A: the run this admission belongs to (what the cap counts). */
   runId: string;
-  /** The run's cap: refuse when `runId` already committed this many. Absent: no cap (manual paths). */
-  runCap?: number;
+  /**
+   * R1-A2 (drizzle/0035): the run's slot this admission spends, 1..cap, chosen
+   * by the caller before the commit — unique per run, so an in-flight
+   * admission holding a slot makes Postgres wait and refuse a second holder.
+   * The commit also refuses once `runId` committed `cap`. Absent: no cap
+   * (manual paths).
+   */
+  slot?: RunSlot;
   submissionId: string;
   seenSeq: number;
   /** The EXPANDED admission unit (admission.ts expandAdmission): every row whose goods it admits. */
@@ -554,7 +579,7 @@ export async function insertAdmission(cap: WriteCapability, input: {
   const all = [...input.rows, ...(input.reservedOnly ?? [])];
   const allIds = intArray(all);
   const reservedOnly = intArray(input.reservedOnly ?? []);
-  const runCap = input.runCap ?? null;
+  const runCap = input.slot?.cap ?? null;
   const results = await writeDb(cap).transact([
     ...admissionLocks(input.submissionId, all),
     sql`
@@ -633,9 +658,10 @@ export async function insertAdmission(cap: WriteCapability, input: {
     -- D2-A: the admission's own record, in its own statement: it commits with
     -- the CAS, the reservations and the operations, or not at all.
     adm AS (
-      INSERT INTO settlement_admissions (id, run_id, submission_id, admission_seq, members, operation_ids)
+      INSERT INTO settlement_admissions (id, run_id, submission_id, admission_seq, members, operation_ids, run_slot, run_cap)
       SELECT ${input.admissionId}::uuid, ${input.runId}::uuid, s.id, s.admission_seq, ${allIds},
-             COALESCE((SELECT array_agg(ins.id ORDER BY ins.id) FROM ins), '{}'::uuid[])
+             COALESCE((SELECT array_agg(ins.id ORDER BY ins.id) FROM ins), '{}'::uuid[]),
+             ${input.slot?.index ?? null}::int, ${runCap}::int
         FROM s
       RETURNING id, admission_seq, operation_ids
     ),

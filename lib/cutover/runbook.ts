@@ -64,6 +64,7 @@ const M = {
   m0032: "0032_provider_identity.sql",
   m0033: "0033_identity_conflict_resolution.sql",
   m0034: "0034_receipt_count_authority.sql",
+  m0035: "0035_admission_run_slots.sql",
 } as const;
 
 /** Every migration from 0017 on is applied in the pause (psql --single-transaction, ON_ERROR_STOP). */
@@ -201,12 +202,13 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
   migration(M.m0032, "the census in its header returns zero rows first"),
   migration(M.m0033),
   migration(M.m0034, "exit 0; every registration with a stored count is `counted` (the census in its header)"),
+  migration(M.m0035, "the census in its header returns 0 first"),
   {
     kind: "step",
     id: "residual-decisions",
     sha: "f4@cutover",
     runs: `${TSX} scripts/reconcile-legacy.ts --population residual-census --by <name> --write; then each admitted residual's approval or no-payment-decided disposition`,
-    needs: [M.m0018, M.m0029, M.m0030, M.m0031, M.m0034],
+    needs: [M.m0018, M.m0029, M.m0030, M.m0031, M.m0034, M.m0035],
     checks: "postconditions a and i empty (cutover-registrations --phase final shows them)",
     aborts: "an undecided residual",
   },

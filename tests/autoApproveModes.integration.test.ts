@@ -371,8 +371,8 @@ describe("R2-2 / D2-A — the cap is counted at commit, from the admission recor
     const pa = await prepareAdmission(a.id, [1]);
     const pb = await prepareAdmission(b.id, [2]);
     if (pa.kind !== "ready" || pb.kind !== "ready") throw new Error("not ready");
-    expect(await commitAdmission(sys, pa, { admissionId: randomUUID(), runId, runCap: 1 })).toMatchObject({ kind: "admitted", runAdmissions: 1 });
-    expect(await commitAdmission(sys, pb, { admissionId: randomUUID(), runId, runCap: 1 })).toEqual({
+    expect(await commitAdmission(sys, pa, { admissionId: randomUUID(), runId, slot: { index: 1, cap: 1 } })).toMatchObject({ kind: "admitted", runAdmissions: 1 });
+    expect(await commitAdmission(sys, pb, { admissionId: randomUUID(), runId, slot: { index: 1, cap: 1 } })).toEqual({
       kind: "refused", submissionId: b.id, refusal: { kind: "cap-reached" }, runAdmissions: 1,
     });
     expect(await q(`SELECT count(*)::int AS n FROM settlement_operations WHERE submission_id = $1`, [b.id])).toEqual([{ n: 0 }]);
@@ -412,7 +412,7 @@ describe("D2-A — an uncertain commit is resolved from the admission record", (
     expect(world.commits).toBe(1);
   });
 
-  it("the commit fails BEFORE committing, while an EARLIER admission's operations exist for the submission: not counted, not admitted", async () => {
+  it("the commit fails, no record visible, while an EARLIER admission's operations exist for the submission: outcome unknown — never admitted, never called not-committed", async () => {
     // Line 1 was admitted by an earlier run; line 2 is this run's.
     const s = await seedSubmission(env.pg, { lines: [line(1), line(2)], parcel: { received: "all" } });
     world.lines.push(...s.lines);
@@ -426,7 +426,7 @@ describe("D2-A — an uncertain commit is resolved from the admission record", (
     };
     const run = await call();
     expect(run.body.admitted).toBe(0);
-    expect(decisionOf(run.body, s.id).commit).toMatchObject({ kind: "not-committed" });
+    expect(decisionOf(run.body, s.id).commit).toMatchObject({ kind: "commit-unknown", slot: 1 });
     expect(run.body.held).toEqual([{ order: "#100", submission: s.id, reason: "threw", kind: "wait" }]);
     expect(await q(`SELECT subject, body FROM ops_alerts WHERE dedupe_key = $1`, [`auto-approve-threw:${run.body.runId}`])).toEqual([
       { subject: expect.stringMatching(/^\[returns\] AUTO-APPROVE (FAILED|HELD) — 1 submission/), body: expect.stringContaining("#100") },
@@ -434,7 +434,7 @@ describe("D2-A — an uncertain commit is resolved from the admission record", (
     expect(await q(`SELECT count(*)::int AS n FROM settlement_admissions`)).toEqual([{ n: 1 }]); // the earlier one only
   });
 
-  it("a competing hold moves the fence and the answer is lost: the record decides — nothing of this admission committed", async () => {
+  it("a competing hold moves the fence and the answer is lost: no record — unknown, nothing of this admission in the ledger", async () => {
     const s = await storedReceived();
     world.amphora = [amphoraRecord(s.registrationId!, "SKU-1", "RECEIVED")];
     world.aroundCommit = async (commit) => {
@@ -445,8 +445,23 @@ describe("D2-A — an uncertain commit is resolved from the admission record", (
     };
     const run = await call();
     expect(run.body.admitted).toBe(0);
-    expect(decisionOf(run.body, s.id).commit).toMatchObject({ kind: "not-committed" });
+    expect(decisionOf(run.body, s.id).commit).toMatchObject({ kind: "commit-unknown" });
     expect(await q(`SELECT count(*)::int AS n FROM settlement_operations`)).toEqual([{ n: 0 }]);
+  });
+
+  it("R1-A2: cap 1, the first commit's outcome is unknown — its slot stays spent, the second candidate is never committed", async () => {
+    process.env.AUTO_APPROVE_MAX_PER_RUN = "1";
+    const a = await storedReceived("100", 1);
+    const b = await storedReceived("100", 2);
+    world.amphora = [amphoraRecord(a.registrationId!, "SKU-1", "RECEIVED"), amphoraRecord(b.registrationId!, "SKU-2", "RECEIVED")];
+    world.aroundCommit = async () => {
+      throw new Error("connection terminated while the transaction was in flight");
+    };
+    const run = await call();
+    expect(world.commits).toBe(1);
+    expect(run.body).toMatchObject({ admitted: 0, capped: true });
+    const tried = run.body.decisions.filter((d: any) => d.commit);
+    expect(tried).toEqual([expect.objectContaining({ commit: expect.objectContaining({ kind: "commit-unknown", slot: 1 }) })]);
   });
 });
 

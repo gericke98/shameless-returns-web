@@ -42,8 +42,10 @@ import {
   type NewOperation,
   type ObservationAuthority,
   operationsOf,
+  type RunSlot,
   runAdmissionCount,
   type ShortfallDetail,
+  slotRefused,
   standingReconciliations,
 } from "./ledger";
 import { exchangeCoverage } from "./stockGate";
@@ -401,8 +403,8 @@ async function prepareWithin(
 export type CommitIdentity = {
   admissionId: string;
   runId: string;
-  /** The run's cap (auto-approve): the commit refuses once `runId` committed this many. */
-  runCap?: number;
+  /** R1-A2: the run's slot this commit spends (auto-approve); none on manual paths. */
+  slot?: RunSlot;
   /** F1: an automatic admission's observation authority (none for manual paths). */
   authority?: ObservationAuthority;
 };
@@ -425,8 +427,13 @@ export type Committed =
       readBack: boolean;
     }
   | { kind: "refused"; submissionId: string; refusal: AdmissionRefusal; runAdmissions: number | null }
-  /** The commit failed and its record does not exist: nothing of this admission committed. */
-  | { kind: "not-committed"; submissionId: string; admissionId: string; error: string };
+  /**
+   * R1-A2: the commit threw and its record is not visible. That proves
+   * nothing: a transaction still in flight is invisible too, and may yet
+   * commit. Its slot stays SPENT (the caller never gives it to another
+   * admission); if it committed, settlement recovery runs its operations.
+   */
+  | { kind: "commit-unknown"; submissionId: string; admissionId: string; error: string };
 
 /** A commit whose answer was lost AND whose record could not be read: the caller must stop (D2-A). */
 export class AdmissionCommitUnknown extends Error {
@@ -462,7 +469,7 @@ export async function commitAdmission(
     written = await insertAdmission(cap, {
       admissionId: identity.admissionId,
       runId: identity.runId,
-      runCap: identity.runCap,
+      slot: identity.slot,
       submissionId,
       seenSeq: prepared.seenSeq,
       rows: prepared.rows,
@@ -472,6 +479,9 @@ export async function commitAdmission(
       authority: identity.authority,
     });
   } catch (error) {
+    // R1-A2: the server's definitive answer that this run's slot is not
+    // ours to spend — nothing of this admission committed.
+    if (slotRefused(error)) return { kind: "refused", submissionId, refusal: { kind: "cap-reached" }, runAdmissions: null };
     return resolveUncertainCommit(prepared, identity, error);
   }
   if (written.admitted) {
@@ -522,10 +532,11 @@ function refusalOfGuard(g: AdmissionGuard): AdmissionRefusal {
 }
 
 /**
- * D2-A: the commit threw — before sending, or after COMMIT with its answer
- * lost. Only the admission's own record decides which: present → this
- * admission committed (its operations from the record); absent → nothing of
- * it committed. An unreadable record stops the caller.
+ * D2-A: the commit threw — before sending, mid-flight, or after COMMIT with
+ * its answer lost. The admission's own record decides only what it can:
+ * present → this admission committed (its operations from the record);
+ * absent → UNKNOWN (R1-A2: an in-flight transaction is invisible to this
+ * read, and may still commit). An unreadable record stops the caller.
  */
 async function resolveUncertainCommit(
   prepared: Extract<Prepared, { kind: "ready" }>,
@@ -540,7 +551,7 @@ async function resolveUncertainCommit(
   } catch (readError) {
     throw new AdmissionCommitUnknown(identity.admissionId, readError);
   }
-  if (!record) return { kind: "not-committed", submissionId: prepared.submissionId, admissionId: identity.admissionId, error: describeError(error) };
+  if (!record) return { kind: "commit-unknown", submissionId: prepared.submissionId, admissionId: identity.admissionId, error: describeError(error) };
   return {
     kind: "admitted",
     admissionId: record.admissionId,
@@ -599,7 +610,9 @@ export async function admit(
   if (prepared.kind === "refused") return refused(prepared.refusal);
   const committed = await commitAdmission(cap, prepared, { admissionId: randomUUID(), runId, authority });
   if (committed.kind === "refused") return refused(committed.refusal);
-  if (committed.kind === "not-committed") throw new Error(`admission of ${submissionId} failed: ${committed.error}`);
+  if (committed.kind === "commit-unknown") {
+    throw new Error(`admission ${committed.admissionId} of ${submissionId}: outcome unknown (no record visible yet; recovery runs it if it committed): ${committed.error}`);
+  }
   if (mintOrder) await startReleases(mintOrder, committed);
   return { ok: true, admitted: committed.admitted, admissionId: committed.admissionId, operationIds: committed.operationIds };
 }

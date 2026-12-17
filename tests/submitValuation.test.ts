@@ -29,7 +29,18 @@ vi.mock("react", async (importOriginal) => {
 
 const pg = new PGlite();
 const db = drizzle(pg, { schema });
-vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).drizzleModule({ default: db }));
+// Reads that go through `readQuery` (the replacement-funding lookup) are
+// compiled by production's own wrapper (db/transactions.ts) and run on the
+// same PGlite.
+vi.mock("@/db/drizzle", async () => {
+  const { transactionsOver } = await import("@/db/transactions");
+  const { readQuery } = transactionsOver(async (statements) => {
+    const out: any[][] = [];
+    for (const s of statements) out.push((await pg.query<any>(s.sql, s.params as any[])).rows);
+    return out;
+  });
+  return (await import("./support/drizzleMock")).drizzleModule({ default: db, readQuery });
+});
 
 const C = CASE_313055;
 
@@ -174,7 +185,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  await pg.exec("DELETE FROM submission_lines; DELETE FROM return_submissions");
+  await pg.exec("DELETE FROM replacement_lines; DELETE FROM settlement_operations; DELETE FROM submission_lines; DELETE FROM return_submissions");
   shop = shopState();
   shopifyDown = false;
   order.products = [garnetRow(), hoodieRow()];
@@ -290,9 +301,44 @@ describe("#313055 end to end: a DRAFT original exchanged for an ACTIVE product",
       returned_cents: 2660, replacement_cents: 2660, stripe_funded_cents: 850,
     });
 
-    // A later return of the Orange is valued at what it cost: 26.60 + 8.50.
-    const { unitPriceOf } = await import("@/db/replacementLines");
-    expect(unitPriceOf({ totalCents: lines[0].returned_cents + lines[0].stripe_funded_cents, quantity: 1 })).toBe("35.1");
+    // A later return of the Orange is valued at what it cost: 26.60 + 8.50
+    // (rev 4.5 F5) — through the real funding lookup, never hand-added. The
+    // exchange order is recorded as settlement records it (lib/settlement/
+    // ledger.ts recordDone): its operation done, and one replacement line
+    // carrying the persisted line's Stripe funding.
+    const opId = "6f1e2d3c-0000-4000-8000-000000000001";
+    await pg.query("UPDATE return_submissions SET state = 'accepted'");
+    await pg.query(
+      `INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request, state, effect_ref)
+       VALUES ($1, $2, 'exchange_order', $3, '{1}', '{"kind":"exchange_order"}'::jsonb, 'done', 'gid://shopify/Order/555')`,
+      [opId, row.id, `exchange:${row.id}`]
+    );
+    await pg.query(
+      `INSERT INTO replacement_lines (exchange_operation_id, source_submission_id, source_productsorder_id, order_id,
+         line_item_id, variant_id, quantity, stripe_funded_cents)
+       SELECT $1, submission_id, productsorder_id, '555', 'gid://shopify/LineItem/900', new_variant_id, quantity, stripe_funded_cents
+         FROM submission_lines WHERE productsorder_id = 1`,
+      [opId]
+    );
+    const { planReplacementOrder } = await import("@/lib/server/replacementOrder");
+    const plan = await planReplacementOrder({
+      id: "555", name: "#R555", source_identifier: opId, line_items: [{ id: 900, quantity: 1 }],
+    } as any);
+    expect(plan).toEqual({ kind: "replacement", exchangeOf: C.orderId, priceByLineItem: { "900": "35.1" } });
+
+    // The replacement order's row, as the portal stores it, valued for its own return.
+    const { valueBasket } = await import("@/lib/basket");
+    const { readVariantFacts } = await import("@/db/queries");
+    const laterReturn = {
+      id: 50, orderId: "555", lineItemId: "gid://shopify/LineItem/900", productId: String(C.orange.product),
+      variant_id: String(C.orange.variant), price: plan.kind === "replacement" ? plan.priceByLineItem["900"] : null,
+      quantity: 1, action: "DEVOLUCIÓN", confirmed: false, new_variant_id: null,
+    };
+    const facts = await readVariantFacts([String(C.orange.variant)]);
+    expect(valueBasket([laterReturn as any], facts)).toMatchObject({
+      kind: "complete",
+      lines: [{ id: 50, returnedCents: 2660 + 850 }],
+    });
   });
 
   it("a saved agreement is frozen: Shopify changing afterwards touches none of it", async () => {

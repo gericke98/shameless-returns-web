@@ -62,7 +62,9 @@
  * would be wrong.
  *
  *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/reconcile-legacy.ts \
- *     --out <file.csv> [--write] [--approve-file <approvals.csv>] [--census] [--by <name>] [--order <orders.id>]
+ *     --out <file.csv> [--population settled|unrefunded-unowned|residual-census] [--write]
+ *     [--approve-file <approvals.csv>] [--census] [--by <name>] [--order <orders.id>]
+ *   (the argument contract: lib/settlement/reconcileArgs.ts)
  *
  * `--conditions=react-server`: it reaches lib/server/ modules, which start with
  * `import "server-only"`; that package throws outside the react-server condition.
@@ -70,7 +72,6 @@
 import "dotenv/config";
 import { readFileSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
-import { parseArgs } from "node:util";
 import React from "react";
 import { describeError, describeErrorWithStack } from "@/lib/describeError";
 
@@ -109,24 +110,18 @@ const COLUMNS = [
 ] as const;
 
 async function main() {
-  const { values } = parseArgs({
-    options: {
-      out: { type: "string" },
-      write: { type: "boolean", default: false },
-      "approve-file": { type: "string" },
-      census: { type: "boolean", default: false },
-      by: { type: "string" },
-      order: { type: "string" },
-      // F4-4a §6.3: `settled` (R1, default) or `unrefunded-unowned`.
-      population: { type: "string", default: "settled" },
-    },
-  });
-  if (!["settled", "unrefunded-unowned", "residual-census"].includes(String(values.population))) {
-    throw new Error(`--population must be settled, unrefunded-unowned or residual-census (got ${values.population})`);
-  }
-  if (!values.out) {
-    throw new Error("usage: --out <file.csv> [--write] [--approve-file <csv>] [--by <name>] [--order <id>]");
-  }
+  // R1-A6a: one argument contract, shared with the runbook's tests.
+  const { parseReconcileLegacyArgs } = await import("@/lib/settlement/reconcileArgs");
+  const args = parseReconcileLegacyArgs(process.argv.slice(2));
+  const values = {
+    out: args.out,
+    write: args.write,
+    "approve-file": args.approveFile ?? undefined,
+    census: args.replacementCensus,
+    by: args.by ?? undefined,
+    order: args.order ?? undefined,
+    population: args.population,
+  };
   const by = values.by ?? userInfo().username;
   const { parseApprovalFile } = await import("@/lib/settlement/reconcile");
   let approvalRows: { productsorderId: number; amountCents: number; approvedBy: string }[] = [];
@@ -382,6 +377,61 @@ async function main() {
   const counts = out.reduce<Record<string, number>>((m, o) => ((m[o.c.cls] = (m[o.c.cls] ?? 0) + 1), m), {});
   console.error(`CSV: ${values.out} — ${JSON.stringify(counts)}`);
 
+  // The approval file's rows, decided on THIS run's population and fresh
+  // reads. Run by the R1 populations at the end, and by the residual census's
+  // approval invocation (R1-A6a), never after its census branch has returned.
+  const runApprovals = async () => {
+    if (approvalRows.length > 0) {
+      const { approvalProblem, recordApprovedLegacySubmission } = await import("@/lib/settlement/legacy");
+      const byId = new Map(out.map((o) => [o.line.productsorderId, o]));
+      type Approval = import("@/lib/settlement/legacy").ApprovalInput;
+      const approvals: Approval[] = [];
+      const refused: string[] = [];
+      for (const a of approvalRows) {
+        const o = byId.get(a.productsorderId);
+        if (!o) {
+          refused.push(`${a.productsorderId}: not in this run's population`);
+          continue;
+        }
+        const basis = rec.approvalBasisOf(o.line, o.c);
+        if (!basis.ok) {
+          refused.push(`${a.productsorderId}: ${basis.reason}`);
+          continue;
+        }
+        const approval: Approval = { ...a, basis: basis.basis, capCents: basis.capCents };
+        const problem = approvalProblem(approval);
+        if (problem) refused.push(`${a.productsorderId}: ${problem}`);
+        else approvals.push(approval);
+      }
+      if (refused.length > 0) throw new Error(`--approve-file refused, nothing approved:\n  ${refused.join("\n  ")}`);
+
+      const byGroup = new Map<string, Approval[]>();
+      for (const a of approvals) {
+        const k = rec.groupKey(byId.get(a.productsorderId)!.line);
+        (byGroup.get(k) ?? byGroup.set(k, []).get(k)!).push(a);
+      }
+      const { admit, renderRefusal } = await import("@/lib/settlement/admission");
+      for (const group of Array.from(byGroup.values())) {
+        const ids = group.map((a) => a.productsorderId);
+        const label = group.map((a) => `${a.productsorderId}=${a.amountCents} (${a.basis}, by ${a.approvedBy})`).join(", ");
+        if (!values.write) {
+          console.error(`DRY: would record and admit ${label}`);
+          continue;
+        }
+        const sub = await recordApprovedLegacySubmission(job, group);
+        if (!sub.ok) {
+          console.error(`approved ${label} NOT recorded: ${sub.held}`);
+          continue;
+        }
+        const admitted = await admit(job, sub.submissionId, ids);
+        console.error(
+          `approved ${label}: submission ${sub.submissionId}, ` +
+            (admitted.ok ? `admitted ${admitted.admitted.join(",")} — recovery sends it` : `held: ${renderRefusal(admitted.refusal)}`)
+        );
+      }
+    }
+  };
+
   if (census) {
     // F4-4a R3-3 / S2 (Codex F3): every unowned, undisposed confirmed row,
     // classified; --write persists the census the cutover's postcondition (i)
@@ -391,6 +441,12 @@ async function main() {
     const admitting = records.filter((r) => r.admits);
     console.error(`residual census: ${records.length} rows classified, ${admitting.length} admit a payment`);
     for (const r of admitting) console.error(`  row ${r.productsorderId} (order ${r.orderId}): ${r.basis}, up to ${r.capCents} cents`);
+    if (approvalRows.length > 0) {
+      // The approval invocation (runbook residual-decisions, second command):
+      // the census was recorded by the first; this one decides admitted rows.
+      await runApprovals();
+      return;
+    }
     if (values.write) {
       const { recordResidualCensus } = await import("@/lib/parcels/cutover");
       const n = await recordResidualCensus(job, records, by);
@@ -481,55 +537,7 @@ async function main() {
     }
   }
 
-  if (approvalRows.length > 0) {
-    const { approvalProblem, recordApprovedLegacySubmission } = await import("@/lib/settlement/legacy");
-    const byId = new Map(out.map((o) => [o.line.productsorderId, o]));
-    type Approval = import("@/lib/settlement/legacy").ApprovalInput;
-    const approvals: Approval[] = [];
-    const refused: string[] = [];
-    for (const a of approvalRows) {
-      const o = byId.get(a.productsorderId);
-      if (!o) {
-        refused.push(`${a.productsorderId}: not in this run's population`);
-        continue;
-      }
-      const basis = rec.approvalBasisOf(o.line, o.c);
-      if (!basis.ok) {
-        refused.push(`${a.productsorderId}: ${basis.reason}`);
-        continue;
-      }
-      const approval: Approval = { ...a, basis: basis.basis, capCents: basis.capCents };
-      const problem = approvalProblem(approval);
-      if (problem) refused.push(`${a.productsorderId}: ${problem}`);
-      else approvals.push(approval);
-    }
-    if (refused.length > 0) throw new Error(`--approve-file refused, nothing approved:\n  ${refused.join("\n  ")}`);
-
-    const byGroup = new Map<string, Approval[]>();
-    for (const a of approvals) {
-      const k = rec.groupKey(byId.get(a.productsorderId)!.line);
-      (byGroup.get(k) ?? byGroup.set(k, []).get(k)!).push(a);
-    }
-    const { admit, renderRefusal } = await import("@/lib/settlement/admission");
-    for (const group of Array.from(byGroup.values())) {
-      const ids = group.map((a) => a.productsorderId);
-      const label = group.map((a) => `${a.productsorderId}=${a.amountCents} (${a.basis}, by ${a.approvedBy})`).join(", ");
-      if (!values.write) {
-        console.error(`DRY: would record and admit ${label}`);
-        continue;
-      }
-      const sub = await recordApprovedLegacySubmission(job, group);
-      if (!sub.ok) {
-        console.error(`approved ${label} NOT recorded: ${sub.held}`);
-        continue;
-      }
-      const admitted = await admit(job, sub.submissionId, ids);
-      console.error(
-        `approved ${label}: submission ${sub.submissionId}, ` +
-          (admitted.ok ? `admitted ${admitted.admitted.join(",")} — recovery sends it` : `held: ${renderRefusal(admitted.refusal)}`)
-      );
-    }
-  }
+  await runApprovals();
 }
 
 main()

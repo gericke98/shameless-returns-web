@@ -207,7 +207,7 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     kind: "step",
     id: "residual-decisions",
     sha: "f4@cutover",
-    runs: `${TSX} scripts/reconcile-legacy.ts --population residual-census --by <name> --write; then each admitted residual's approval or no-payment-decided disposition`,
+    runs: `${TSX} scripts/reconcile-legacy.ts --population residual-census --out <residual.csv> --by <name> --write; a person writes approvals.csv for the admitted rows they approve; ${TSX} scripts/reconcile-legacy.ts --population residual-census --out <residual-approved.csv> --approve-file <approvals.csv> --by <name> --write; every other admitted row: registration-ops dispose --disposition no-payment-decided`,
     needs: [M.m0018, M.m0029, M.m0030, M.m0031, M.m0034, M.m0035],
     checks: "postconditions a and i empty (cutover-registrations --phase final shows them)",
     aborts: "an undecided residual",

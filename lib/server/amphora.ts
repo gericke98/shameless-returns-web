@@ -305,8 +305,16 @@ export type AmphoraTicket = {
 
 /** Every ticket on one Amphora entity (an order id), open and closed. Read-only. */
 export async function getAmphoraTickets(entityId: string, opts: { timeout?: number } = {}): Promise<AmphoraTicket[]> {
-  const data = await amphoraRequest<{ tickets?: AmphoraTicket[] }>("POST", "/tickets/get", { body: { entity_id: entityId }, ...opts });
-  return data?.tickets ?? [];
+  const data = await amphoraRequest<{ tickets?: unknown }>("POST", "/tickets/get", { body: { entity_id: entityId }, ...opts });
+  // R1-A8: TicketsGetOutput (company-api.yaml) is `{ tickets: [object] }`. A
+  // 2xx without that list is NOT "no tickets": an empty list is proof of
+  // none, a missing or malformed one is an unreadable answer (a throw), so a
+  // caller never creates a ticket on the strength of a malformed read.
+  const tickets = data && typeof data === "object" ? (data as { tickets?: unknown }).tickets : undefined;
+  if (!Array.isArray(tickets) || tickets.some((t) => !t || typeof t !== "object" || Array.isArray(t))) {
+    throw new Error(`tickets/get ${entityId}: malformed answer (expected { tickets: [object] }, got ${JSON.stringify(data)?.slice(0, 200)})`);
+  }
+  return tickets as AmphoraTicket[];
 }
 
 /** `tickets/create` on an Amphora order, as our company user. One-way: a sent ticket cannot be unsent. */

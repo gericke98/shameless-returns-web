@@ -145,7 +145,13 @@ export async function collectionCensus(readAmphora: AmphoraReturnReader): Promis
   return rows.map((r): CensusEntry => {
     const returnId = String(r.amphora_return_id);
     const back = read.get(returnId) ?? null;
-    const orderOfReturn = r.amphora_order_id ? String(r.amphora_order_id) : back?.order_id ? String(back.order_id).trim() || null : null;
+    // R1-A8 (D6-A): the order the collection targets is the one Amphora's own
+    // read-back names for this return — observed, never replaced by a stored
+    // value. A stored order id is a binding to check against it: when the
+    // two disagree, nothing is planned.
+    const stored = r.amphora_order_id ? String(r.amphora_order_id) : null;
+    const observed = back?.order_id ? String(back.order_id).trim() || null : null;
+    const orderOfReturn = observed;
     const notice = typeof r.notice === "string" ? JSON.parse(r.notice) : r.notice ?? null;
     const members = (Array.isArray(r.members) ? r.members : []).map(String);
     const reason = !back
@@ -154,6 +160,8 @@ export async function collectionCensus(readAmphora: AmphoraReturnReader): Promis
       ? `not-collectible: Amphora status ${r.status} or a movement fact`
       : !orderOfReturn
         ? "order-unknown: Amphora's read-back names no order for this return"
+        : stored !== null && stored !== orderOfReturn
+          ? `order-mismatch: stored Amphora order ${stored}, but Amphora's read-back of ${returnId} names ${orderOfReturn}`
         : members.length === 0
           ? "no-live-member"
           : null;

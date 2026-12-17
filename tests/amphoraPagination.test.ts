@@ -21,6 +21,7 @@ import {
   getAmphoraReturnsByIds,
   getAmphoraReturnsByOrderName,
   getAmphoraReturnsByOrderNames,
+  getAmphoraTickets,
 } from "@/lib/server/amphora";
 import { AmphoraBudgetExhausted, AmphoraListingUnreadable, AmphoraReadFailed } from "@/lib/server/amphoraListing";
 
@@ -158,5 +159,25 @@ describe("GET /orders by name (the #RSV- read-back)", () => {
       expect(error).toBeInstanceOf(AmphoraListingUnreadable);
       expect(error.failure).toMatchObject({ kind: "shape", resource: "orders", caller: "lifecycle-amphora-reserve" });
     }
+  });
+});
+
+describe("R1-A8: tickets/get — an empty list is proof of none, a malformed answer is unreadable", () => {
+  it("a 2xx {tickets: []} is no tickets; {tickets: [object]} is returned as read", async () => {
+    http.request.mockResolvedValueOnce({ data: { tickets: [] } });
+    expect(await getAmphoraTickets("SHP 1")).toEqual([]);
+    const t = { gap: "order SHP 1 web", scope: "order", entity_id: "SHP 1", is_closed: false };
+    http.request.mockResolvedValueOnce({ data: { tickets: [t] } });
+    expect(await getAmphoraTickets("SHP 1")).toEqual([t]);
+  });
+
+  it.each([
+    ["no body", undefined],
+    ["no tickets field", {}],
+    ["tickets not a list", { tickets: "none" }],
+    ["a non-object entry", { tickets: [null] }],
+  ])("%s → throws (never read as 'no tickets', so no ticket is created on it)", async (_label, body) => {
+    http.request.mockResolvedValueOnce({ data: body });
+    await expect(getAmphoraTickets("SHP 1")).rejects.toThrow(/tickets\/get SHP 1: malformed answer/);
   });
 });

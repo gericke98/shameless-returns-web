@@ -122,6 +122,26 @@ describe("the census (read-only)", () => {
     expect(await collectionCensus(amphora({ order_id: null }))).toEqual([expect.objectContaining({ disposition: "skip", reason: expect.stringMatching(/^order-unknown/) })]);
   });
 
+  it("R1-A8: stored Amphora order A, Amphora's read-back names B → order-mismatch, nothing planned; agreeing or unbound → planned with the OBSERVED order", async () => {
+    const { registrationId } = await preN1Parcel();
+    await q(`UPDATE parcel_registrations SET amphora_order_id = 'SHP STORED-A' WHERE id = $1`, [registrationId]);
+    const census = await collectionCensus(amphora({ order_id: "SHP OBSERVED-B" }));
+    expect(census).toEqual([
+      expect.objectContaining({
+        disposition: "skip",
+        amphoraOrderId: "SHP OBSERVED-B",
+        reason: `order-mismatch: stored Amphora order SHP STORED-A, but Amphora's read-back of RET ${ORDER}1 names SHP OBSERVED-B`,
+      }),
+    ]);
+    // Even handed to apply, a skipped entry plans nothing and contacts no one.
+    expect(await apply(census)).toEqual([expect.objectContaining({ outcome: "skipped" })]);
+    expect(await requests()).toEqual([]);
+    expect(await q(`SELECT amphora_order_id FROM parcel_registrations WHERE id = $1`, [registrationId])).toEqual([{ amphora_order_id: "SHP STORED-A" }]);
+    // The stored id agrees with the read-back: planned, on that order.
+    await q(`UPDATE parcel_registrations SET amphora_order_id = $2 WHERE id = $1`, [registrationId, SHP]);
+    expect(await collectionCensus(amphora())).toEqual([expect.objectContaining({ disposition: "plan", amphoraOrderId: SHP })]);
+  });
+
   it("pinned unchanged: CORREOS and SELF parcels are never censused; a received one is not either", async () => {
     await preN1Parcel("CORREOS", "701");
     await preN1Parcel("SELF", "702");

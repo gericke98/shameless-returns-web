@@ -7,7 +7,10 @@ import "server-only";
 //   sheet                  census CSV, one row per discovered return / Amphora
 //                          record / label, with a SUGGESTED parcel (suggestion only)
 //   decide                 the operator's edited sheet → one decision per parcel
-//                          → recordLegacyParcel (nothing links without it)
+//                          (nothing links without it; recorded by the import
+//                          phase in the pause, by `record` afterwards)
+//   record                 after the cutover: pending decisions → recordLegacyParcel
+//   bind                   after drizzle/0023: the sheet's payment / notification
 //   link                   join a submission to an existing parcel (a decision)
 //   dispose                a row (`line_dispositions`) or a discovered subject
 //                          (`parcel_dispositions`) — terminal, with evidence
@@ -38,8 +41,8 @@ import {
   ownsItsLines,
 } from "@/lib/submissionStates";
 import { rowNotHeldBySettlement } from "@/lib/server/submissionScope";
-import { recordLegacyParcel, recordParcelDecision, type ParcelDecisionPayload } from "./legacyParcel";
-import { bindLegacyPayment, bindNotificationHistory } from "./cutover";
+import { recordParcelDecision, type ParcelDecisionPayload } from "./legacyParcel";
+import { bindLegacyPayment, bindNotificationHistory, recordPendingDecisions } from "./cutover";
 import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, rowHolders, rowLocks, withFrozenMembers } from "./locks";
 import { cancellationHeld } from "@/lib/cancellation/held";
 import { targetLostAlerts, targetLostStatement } from "@/lib/methodChange/target";
@@ -224,33 +227,121 @@ export function parseSheet(text: string): Array<Record<(typeof SHEET_COLUMNS)[nu
 
 export type DecideOutcome = { parcel: string; orderId: string; decisionId: string | null; result: string };
 
-/**
- * The operator's sheet → decisions. Rows with an empty `parcel` are not
- * decided (listed). Rows sharing a `parcel` value are ONE parcel: its Shopify
- * returns, and at most one Amphora record, label, method. One decision per
- * parcel, then recordLegacyParcel. A parcel whose rows disagree refuses.
- */
-export async function decide(job: SystemTarget, text: string, by: string, opts: { write: boolean }): Promise<DecideOutcome[]> {
-  need(by, "--by");
+/** The operator's sheet, grouped by its `parcel` column (rows with no parcel are not decided). */
+function sheetParcels(text: string): Map<string, Array<Record<(typeof SHEET_COLUMNS)[number], string>>> {
   const rows = parseSheet(text);
   const parcels = new Map<string, typeof rows>();
   for (const r of rows) if (r.parcel) parcels.set(r.parcel, [...(parcels.get(r.parcel) ?? []), r]);
+  return parcels as any;
+}
+
+const distinct = (members: Array<Record<string, string>>, k: (typeof SHEET_COLUMNS)[number]) =>
+  Array.from(new Set(members.map((m) => m[k]).filter(Boolean)));
+
+/** One sheet parcel's decision payload, or why the rows disagree. */
+function payloadOf(members: Array<Record<string, string>>): { ok: true; orderId: string; payload: ParcelDecisionPayload } | { ok: false; orderId: string; problems: string[] } {
+  const orders = new Set(members.map((m) => m.order_id));
+  const one = (k: (typeof SHEET_COLUMNS)[number]) => distinct(members, k);
+  const problems: string[] = [];
+  if (orders.size !== 1) problems.push("rows of several orders");
+  // locator / carrier / carrier_url / status are shown for the operator only:
+  // the registration's facts come from the evidence (R3-4, Codex F16).
+  for (const k of ["method", "amphora_return_id", "label_id"] as const) {
+    if (one(k).length > 1) problems.push(`several ${k} values`);
+  }
+  const method = one("method")[0];
+  if (!method || !["CORREOS", "AMPHORA", "SELF"].includes(method)) problems.push(`method ${method ?? "(none)"}`);
+  const returns = members.filter((m) => m.subject_kind === "shopify_return").map((m) => m.subject_id);
+  if (returns.length === 0) problems.push("no Shopify return");
+  const orderId = members[0].order_id;
+  if (problems.length) return { ok: false, orderId, problems };
+  return {
+    ok: true,
+    orderId,
+    payload: {
+      returns: returns.sort(),
+      method: method as ParcelDecisionPayload["method"],
+      amphoraReturnId: one("amphora_return_id")[0] ?? null,
+      labelId: one("label_id")[0] ? Number(one("label_id")[0]) : null,
+    },
+  };
+}
+
+/** The decision a sheet parcel was recorded as (idempotent per sheet parcel), or null. */
+async function decisionOfSheetParcel(orderId: string, payload: ParcelDecisionPayload, parcel: string): Promise<string | null> {
+  const [existing] = rowsOf(
+    await readQuery(sql`SELECT id FROM parcel_decisions WHERE order_id = ${orderId} AND payload @> ${JSON.stringify(payload)}::jsonb
+                         AND evidence ->> 'sheetParcel' = ${parcel}`)
+  );
+  return existing ? String(existing.id) : null;
+}
+
+/**
+ * The operator's sheet → decisions (F4 cutover B6, D1-A: deciding is
+ * separated from recording and from binding). Rows sharing a `parcel` value
+ * are ONE parcel: its Shopify returns, and at most one Amphora record, label,
+ * method. One decision per parcel; a parcel whose rows disagree refuses.
+ * Nothing is recorded here: inside the cutover pause the import phase
+ * records every pending decision through the historical import writer
+ * (`cutover-registrations --phase import --write`); after the cutover,
+ * `record` does it through the live writer. drizzle/0018 schema only.
+ */
+export async function decide(job: SystemTarget, text: string, by: string, opts: { write: boolean }): Promise<DecideOutcome[]> {
+  need(by, "--by");
   const out: DecideOutcome[] = [];
-  for (const [parcel, members] of Array.from(parcels)) {
-    const orders = new Set(members.map((m) => m.order_id));
-    const one = (k: (typeof SHEET_COLUMNS)[number]) => Array.from(new Set(members.map((m) => m[k]).filter(Boolean)));
-    const problems: string[] = [];
-    if (orders.size !== 1) problems.push("rows of several orders");
-    // locator / carrier / carrier_url / status are shown for the operator only:
-    // the registration's facts come from the evidence (R3-4, Codex F16).
-    for (const k of ["method", "amphora_return_id", "label_id"] as const) {
-      if (one(k).length > 1) problems.push(`several ${k} values`);
+  for (const [parcel, members] of Array.from(sheetParcels(text))) {
+    const decided = payloadOf(members);
+    if (!decided.ok) {
+      out.push({ parcel, orderId: decided.orderId, decisionId: null, result: `refused: ${decided.problems.join("; ")}` });
+      continue;
     }
-    const method = one("method")[0];
-    if (!method || !["CORREOS", "AMPHORA", "SELF"].includes(method)) problems.push(`method ${method ?? "(none)"}`);
-    const returns = members.filter((m) => m.subject_kind === "shopify_return").map((m) => m.subject_id);
-    if (returns.length === 0) problems.push("no Shopify return");
-    const orderId = members[0].order_id;
+    const { orderId, payload } = decided;
+    if (!opts.write) {
+      out.push({ parcel, orderId, decisionId: null, result: `would decide ${JSON.stringify(payload)}` });
+      continue;
+    }
+    // Idempotent per sheet parcel: the same parcel decided again is found, not duplicated.
+    const decisionId =
+      (await decisionOfSheetParcel(orderId, payload, parcel)) ??
+      (await recordParcelDecision(job as any, {
+        orderId,
+        payload,
+        decidedBy: by,
+        evidence: { sheetParcel: parcel, subjects: members.map((m) => `${m.subject_kind}:${m.subject_id}`), note: distinct(members, "evidence_note") },
+      }));
+    out.push({ parcel, orderId, decisionId, result: "decided" });
+  }
+  return out;
+}
+
+/** After the cutover (final schema): every pending decision recorded through the LIVE writer. */
+export async function record(job: SystemTarget, only?: string): Promise<Array<{ decisionId: string; outcome: string }>> {
+  return recordPendingDecisions(job, only);
+}
+
+/**
+ * The sheet's human bindings, AFTER drizzle/0023 (D1-A: payment ownership
+ * needs 0020's columns and 0023's relation; a notification's historical
+ * effect needs 0020's registration-owned effects):
+ *   `payment`       on a `submission` row (one per legacy submission, listed
+ *                   by `sheet` once the import recorded the parcels): the
+ *                   PaymentIntent (cutover evidence) THAT submission was paid
+ *                   with, or `free` (Q1/F4);
+ *   `notification`  the order's notification-history key, on the rows of the
+ *                   ONE parcel the customer was told about (Q4).
+ * The parcel must already be recorded (its decision has a registration).
+ */
+export async function bind(job: SystemTarget, text: string, by: string, opts: { write: boolean }): Promise<DecideOutcome[]> {
+  need(by, "--by");
+  const out: DecideOutcome[] = [];
+  for (const [parcel, members] of Array.from(sheetParcels(text))) {
+    const decided = payloadOf(members);
+    if (!decided.ok) {
+      out.push({ parcel, orderId: decided.orderId, decisionId: null, result: `refused: ${decided.problems.join("; ")}` });
+      continue;
+    }
+    const { orderId, payload } = decided;
+    const problems: string[] = [];
     // Q1 / F4: a payment is bound per SUBMISSION, on its own row (its id):
     // `free` or a PaymentIntent this order's Stripe evidence holds. The
     // submission must be a legacy one travelling in one of THIS parcel's
@@ -268,7 +359,7 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
               SELECT s.id FROM return_submissions s
                 JOIN registration_links k ON k.submission_id = s.id AND k.order_id = s.order_id
                WHERE s.order_id = ${orderId} AND s.provenance = 'legacy'
-                 AND k.shopify_return_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(returns)}::jsonb))`)
+                 AND k.shopify_return_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(payload.returns)}::jsonb))`)
           ).map((r) => String(r.id))
     );
     for (const m of members) {
@@ -280,59 +371,39 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
       else if (m.payment !== "free" && !intents.has(m.payment)) problems.push(`payment ${m.payment} is not a Stripe payment read for order ${orderId}`);
     }
     // Q4: the notification confirmation names the order's recorded key exactly.
-    const notified = one("notification");
+    const notified = distinct(members, "notification");
     if (notified.length > 1) problems.push("several notification values");
     if (notified.length === 1) {
       const [h] = rowsOf(await readQuery(sql`SELECT key FROM notification_history WHERE order_id = ${orderId}`));
       if (!h || h.key !== notified[0]) problems.push(`notification ${notified[0]} is not order ${orderId}'s recorded key`);
     }
+    const decisionId = await decisionOfSheetParcel(orderId, payload, parcel);
+    const [registration] = decisionId
+      ? rowsOf(await readQuery(sql`SELECT id FROM parcel_registrations WHERE decision_id = ${decisionId}::uuid`))
+      : [];
+    if (!registration) problems.push("the parcel is not recorded yet (decide, then the import phase or `record`)");
     if (problems.length) {
-      out.push({ parcel, orderId, decisionId: null, result: `refused: ${problems.join("; ")}` });
+      out.push({ parcel, orderId, decisionId, result: `refused: ${problems.join("; ")}` });
       continue;
     }
-    const payload: ParcelDecisionPayload = {
-      returns: returns.sort(),
-      method: method as ParcelDecisionPayload["method"],
-      amphoraReturnId: one("amphora_return_id")[0] ?? null,
-      labelId: one("label_id")[0] ? Number(one("label_id")[0]) : null,
-    };
     const paymentsOf = members.filter((m) => m.payment).map((m) => ({ submissionId: m.subject_id, payment: m.payment }));
     if (!opts.write) {
       const extra = [
         ...paymentsOf.map((p) => `payment ${p.submissionId}: would bind ${p.payment}`),
         ...notified.map((k) => `notification: would bind ${k}`),
       ];
-      out.push({ parcel, orderId, decisionId: null, result: [`would decide ${JSON.stringify(payload)}`, ...extra].join("; ") });
+      out.push({ parcel, orderId, decisionId, result: extra.join("; ") || "nothing to bind" });
       continue;
     }
-    // Idempotent per sheet parcel: the same parcel decided again is found, not duplicated.
-    const [existing] = rowsOf(
-      await readQuery(sql`SELECT id FROM parcel_decisions WHERE order_id = ${orderId} AND payload @> ${JSON.stringify(payload)}::jsonb
-                           AND evidence ->> 'sheetParcel' = ${parcel}`)
-    );
-    const decisionId = existing
-      ? String(existing.id)
-      : await recordParcelDecision(job as any, {
-          orderId,
-          payload,
-          decidedBy: by,
-          evidence: { sheetParcel: parcel, subjects: members.map((m) => `${m.subject_kind}:${m.subject_id}`), note: one("evidence_note") },
-        });
-    const result = await recordLegacyParcel(job as any, decisionId);
-    if (!result.ok) {
-      out.push({ parcel, orderId, decisionId, result: `held:${result.held}` });
-      continue;
-    }
-    // Bound only once the parcel (and the submissions travelling in it) exist.
     const bindings: string[] = [];
     for (const p of paymentsOf) {
-      const evidence = { sheetParcel: parcel, decisionId, note: one("evidence_note")[0] ?? null };
+      const evidence = { sheetParcel: parcel, decisionId, note: distinct(members, "evidence_note")[0] ?? null };
       bindings.push(`payment ${p.submissionId}: ${await bindLegacyPayment(job, { orderId, submissionId: p.submissionId, payment: p.payment, by, evidence })}`);
     }
     if (notified.length === 1) {
-      bindings.push(`notification: ${await bindNotificationHistory(job, { orderId, registrationId: result.registrationId, key: notified[0], by })}`);
+      bindings.push(`notification: ${await bindNotificationHistory(job, { orderId, registrationId: String(registration.id), key: notified[0], by })}`);
     }
-    out.push({ parcel, orderId, decisionId, result: [`recorded ${result.registrationId}`, ...bindings].join("; ") });
+    out.push({ parcel, orderId, decisionId, result: bindings.join("; ") || "nothing to bind" });
   }
   return out;
 }

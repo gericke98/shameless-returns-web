@@ -203,10 +203,15 @@ export function bindingConflictInsert(args: {
   });
 }
 
-/** No conflict is recorded against this hold (over a hold alias). Release and status changes require it. */
+/**
+ * No UNDECIDED conflict is recorded against this hold (over a hold alias).
+ * Release and status changes require it. A conflict an operator decided
+ * (drizzle/0033, lib/server/identityConflicts.ts) no longer blocks; a new
+ * sighting of DIFFERENT evidence is a new, undecided row.
+ */
 export const holdUncontested = (h: SQL) =>
-  sql`NOT EXISTS (SELECT 1 FROM provider_identity_conflicts pic WHERE pic.stock_hold_id = ${h}.id)`;
+  sql`NOT EXISTS (SELECT 1 FROM provider_identity_conflicts pic WHERE pic.stock_hold_id = ${h}.id AND pic.resolved_at IS NULL)`;
 
-/** No conflict is recorded against this parcel (over a registration alias). */
+/** No undecided conflict is recorded against this parcel (over a registration alias). */
 export const registrationUncontested = (r: SQL) =>
-  sql`NOT EXISTS (SELECT 1 FROM provider_identity_conflicts pic WHERE pic.registration_id = ${r}.id)`;
+  sql`NOT EXISTS (SELECT 1 FROM provider_identity_conflicts pic WHERE pic.registration_id = ${r}.id AND pic.resolved_at IS NULL)`;

@@ -50,6 +50,7 @@ import { holdReleaseStatement } from "./release";
 import { HOLD_EXPIRY_MARGIN_DAYS } from "./start";
 import { classifyReserveStatus } from "./status";
 import { stockHoldCommands } from "./commands";
+import { conflictCommands } from "@/lib/server/identityConflicts";
 import { againstBinding, conflictInsert, correlateRecords, describeConflict, holdUncontested, type IdentityConflict } from "@/lib/server/amphoraIdentity";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -315,7 +316,9 @@ async function recordConflict(deps: ObserverDeps, o: Owner, name: string, confli
       `Submission:  ${o.submissionId}`,
       `Stock hold:  ${o.holdId} (our name ${name}, bound to ${conflict.boundId ?? "nothing"})`,
       ``,
-      `Check Amphora: which order (if any) is this hold's? Cancel the others there by hand, then decide it:`,
+      `Check Amphora: which order (if any) is this hold's? Decide the conflict (until then the hold's release waits):`,
+      ...conflictCommands(String(written[0].id)),
+      `Or decide the hold itself:`,
       ...stockHoldCommands(o.holdId),
     ].join("\n"),
   });

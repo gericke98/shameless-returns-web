@@ -28,9 +28,13 @@
  *       received with no request, its order id read back from Amphora, its
  *       existing collection notice and a disposition (plan | skip + reason).
  *       Review it; delete any entry ops do not approve.
- *   … scripts/collection.ts apply --census <file.json> --approved-by <name> [--write]
+ *   … scripts/collection.ts apply --census <file.json> --approved-by <name> [--write] [--record <applied.json>]
  *       plans each approved `plan` entry under the parcel's locks, re-checking
  *       its target and that it is still collectible; a rerun changes nothing.
+ *       F4 cutover B6 (D5-A): it starts NOTHING. Each planned request, ask
+ *       (undispatched) and notice is read back by id and written to --record
+ *       for the cutover record; the asks are dispatched after resume by
+ *       lifecycle recovery, never by this script.
  */
 import "dotenv/config";
 import { randomUUID } from "node:crypto";
@@ -49,6 +53,7 @@ async function main() {
       key: { type: "string" },
       out: { type: "string" },
       census: { type: "string" },
+      record: { type: "string" },
       "approved-by": { type: "string" },
       write: { type: "boolean", default: false },
     },
@@ -125,12 +130,15 @@ async function cutover(verb: "census" | "apply", values: Record<string, string |
     return;
   }
   // Its write capability, minted here (F1 spec §11): the operator applying the approved census, per order.
+  // D5-A: apply PLANS durable work and starts nothing; the asks run after resume, by lifecycle recovery.
   const { systemTarget } = await import("@/lib/server/identity");
-  const { startEffectDispatch } = await import("@/lib/lifecycle/run");
+  const { verifyCollectionApply } = await import("@/lib/collection/cutover");
   const actor = `collection-cutover:${values["approved-by"]}`;
-  const out = await applyCollectionCutover((orderId) => systemTarget(orderId, actor), approved, startEffectDispatch);
-  console.log(JSON.stringify(out, null, 2));
-  if (out.some((o) => o.outcome === "refused")) process.exitCode = 1;
+  const out = await applyCollectionCutover((orderId) => systemTarget(orderId, actor), approved);
+  const checks = await verifyCollectionApply(out);
+  console.log(JSON.stringify({ outcomes: out, checks }, null, 2));
+  if (typeof values.record === "string") writeFileSync(values.record, JSON.stringify({ outcomes: out, checks }, null, 2));
+  if (out.some((o) => o.outcome === "refused") || checks.some((c) => !c.ok)) process.exitCode = 1;
 }
 
 main()

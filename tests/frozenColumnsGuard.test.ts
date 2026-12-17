@@ -25,6 +25,11 @@ import { FROZEN_ORDER_COLUMNS, orders } from "@/db/schema";
 const ROOTS = ["lib", "app", "db", "workflows", "actions"];
 const SOURCE = /\.(ts|tsx)$/;
 const CUTOVER = join("lib", "parcels", "cutover.ts");
+// F4 cutover B6: the frozen lane (`return_method`, and only it) has its own
+// module, so the cutover phases and the legacy writers both read it without a
+// value-import cycle between cutover.ts and legacyParcel.ts. Same rule: the
+// cutover's own reads, nowhere else.
+const FROZEN_LANE = join("lib", "parcels", "frozenReturnMethod.ts");
 const SCHEMA = join("db", "schema.ts");
 
 function walk(dir: string): string[] {
@@ -269,13 +274,17 @@ describe("frozen order columns (§9)", () => {
     );
   });
 
-  it("no runtime code reads them by SQL outside lib/parcels/cutover.ts", () => {
-    const files = ROOTS.flatMap(walk).filter((p) => p !== CUTOVER && p !== SCHEMA);
+  it("no runtime code reads them by SQL outside lib/parcels/cutover.ts (and its frozen-lane reader)", () => {
+    const files = ROOTS.flatMap(walk).filter((p) => p !== CUTOVER && p !== FROZEN_LANE && p !== SCHEMA);
     expect(files.length).toBeGreaterThan(100);
     const offenders = files.flatMap((p) =>
       frozenOrderReads(readFileSync(p, "utf8")).map((h) => `${p}:${h.line}: ${h.column}`)
     );
     expect(offenders).toEqual([]);
+  });
+
+  it("the frozen-lane reader reads return_method and nothing else frozen", () => {
+    expect(sortedSet(frozenOrderReads(readFileSync(FROZEN_LANE, "utf8")).map((h) => h.column))).toEqual(["return_method"]);
   });
 
   it("the cutover module is where they are read (the scanner sees it)", () => {

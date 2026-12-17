@@ -138,10 +138,10 @@ async function attachRefusal(job: SystemTarget, hold: any, amphoraOrderId: strin
   const holdId = String(hold.id);
   const name = String(hold.amphora_name);
   const [contested] = rowsOf(
-    await readQuery(sql`SELECT count(*)::int AS n FROM provider_identity_conflicts WHERE stock_hold_id = ${holdId}::uuid`)
+    await readQuery(sql`SELECT count(*)::int AS n FROM provider_identity_conflicts WHERE stock_hold_id = ${holdId}::uuid AND resolved_at IS NULL`)
   );
   if (Number(contested?.n ?? 0) > 0) {
-    return `hold ${holdId} has a recorded identity conflict at Amphora: decide it by hand (--cancelled-by-hand once cancelled there)`;
+    return `hold ${holdId} has an undecided identity conflict at Amphora: decide it first (scripts/resolve-identity-conflict.ts), or --cancelled-by-hand once cancelled there`;
   }
   const c = await correlate(
     () => getAmphoraOrdersByNames([name], { caller: "stock-hold-attach", budget: Budget.of(LISTING_BUDGET_MS) }),

@@ -4,7 +4,7 @@
 // `orders`, `productsorder` and `return_labels` predate the hand-written migrations, so their
 // columns are generated from db/schema.ts (names and types only — no FKs, no
 // defaults beyond the primary key). Everything settlement owns comes from the
-// migration files themselves: 0004 (ops_alerts), 0006–0012, 0014, 0016, 0016a, 0017–0032 (0015 is
+// migration files themselves: 0004 (ops_alerts), 0006–0012, 0014, 0016, 0016a, 0017–0033 (0015 is
 // applied only by the test that proves it).
 import { readFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
@@ -58,7 +58,25 @@ export const MIGRATIONS = [
   "drizzle/0030_email_language_and_command_payload.sql",
   "drizzle/0031_settlement_admissions.sql",
   "drizzle/0032_provider_identity.sql",
+  "drizzle/0033_identity_conflict_resolution.sql",
 ];
+
+/**
+ * F4 cutover B6 (D1-A): apply migration files to an existing PGlite, as the
+ * runbook applies them — for a test that runs a cutover step AT its boundary
+ * and then moves the schema on (tests/cutoverRegistrations.test.ts, its D1-A sequence).
+ */
+export async function applyMigrations(pg: PGlite, files: readonly string[]): Promise<void> {
+  // Each file as ONE transaction (`psql --single-transaction`): a failing guard changes nothing.
+  for (const file of files) {
+    try {
+      await pg.exec(`BEGIN;\n${readFileSync(file.startsWith("drizzle/") ? file : `drizzle/${file}`, "utf8")}\nCOMMIT;`);
+    } catch (error) {
+      await pg.exec("ROLLBACK;").catch(() => undefined);
+      throw error;
+    }
+  }
+}
 
 /** drizzle/0032: provider identity conflicts — they name holds, parcels and effects, so emptied first. */
 export const PROVIDER_CONFLICTS_RESET = `DELETE FROM provider_identity_conflicts;`;

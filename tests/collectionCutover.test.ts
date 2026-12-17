@@ -31,12 +31,14 @@ vi.mock("@/lib/server/postmark", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/server/postmark")>()),
   sendPostmark: async (m: any) => (sent.messages.push(m), { kind: "accepted", messageId: `pm-${sent.messages.length}` }),
 }));
+// D5-A: every Workflow start an apply could make is recorded — there must be none.
+const launched = vi.hoisted(() => ({ ids: [] as string[] }));
 vi.mock("@/lib/lifecycle/run", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/lifecycle/run")>()),
-  startEffectDispatch: async (_job: unknown, effectId: string) => ({ runId: `run-${effectId}` }),
+  startEffectDispatch: async (_job: unknown, effectId: string) => (launched.ids.push(effectId), { runId: `run-${effectId}` }),
 }));
 
-import { applyCollectionCutover, collectionCensus, type CensusEntry } from "@/lib/collection/cutover";
+import { applyCollectionCutover, collectionCensus, verifyCollectionApply, type CensusEntry } from "@/lib/collection/cutover";
 import { confirmCollection } from "@/lib/collection/confirm";
 import { dispatchEffect } from "@/lib/lifecycle/dispatch";
 import { resolveEffect } from "@/lib/lifecycle/resolveEffect";
@@ -48,8 +50,7 @@ const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(t
 const ORDER = "700";
 const SHP = "SHP 700";
 const mint = (orderId: string) => systemTarget(orderId, "test");
-const started: string[] = [];
-const start = async (_job: unknown, id: string) => void started.push(id);
+const started = launched.ids;
 const reads: string[][] = [];
 const amphora = (over: Record<string, unknown> = {}) => async (ids: readonly string[]) => {
   reads.push([...ids]);
@@ -99,7 +100,7 @@ const notice = async (registrationId: string, state: "undispatched" | "historica
   );
 const requests = () => q(`SELECT id, registration_id, owner, state FROM collection_requests`);
 const effectRow = async (id: string) => (await q(`SELECT state, collection_request_id, collection_confirmation_id FROM shipment_effects WHERE id = $1`, [id]))[0];
-const apply = (census: CensusEntry[]) => applyCollectionCutover(mint, census, start);
+const apply = (census: CensusEntry[]) => applyCollectionCutover(mint, census);
 
 describe("the census (read-only)", () => {
   it("lists live AMPHORA parcels past approve and not received with no request, reading their order id back from Amphora; writes nothing", async () => {
@@ -132,7 +133,7 @@ describe("the census (read-only)", () => {
 });
 
 describe("apply the approved census (R2-4, R3-b)", () => {
-  it("a queued unconfirmed milestone: re-bound to the request (same row), it waits for the confirmation; nothing is sent; the ask is planned and started", async () => {
+  it("D5-A: a queued unconfirmed milestone: re-bound to the request (same row), it waits for the confirmation; nothing is sent; the ask is planned as durable work and NOT started", async () => {
     const { registrationId } = await preN1Parcel();
     const queued = await notice(registrationId, "undispatched");
     const census = await collectionCensus(amphora());
@@ -144,7 +145,12 @@ describe("apply the approved census (R2-4, R3-b)", () => {
     expect(await q(`SELECT amphora_order_id FROM parcel_registrations WHERE id = $1`, [registrationId])).toEqual([{ amphora_order_id: SHP }]);
     expect(await effectRow(queued)).toEqual({ state: "undispatched", collection_request_id: req.id, collection_confirmation_id: null });
     expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE registration_id = $1 AND command_key = 'milestone:collection'`, [registrationId])).toEqual([{ n: 1 }]);
-    expect(started).toEqual([(out as any).askId]);
+    // D5-A: durable, verified by its ids, and nothing dispatched or started (activation runs it).
+    expect(started).toEqual([]);
+    expect(await verifyCollectionApply([out])).toEqual([
+      { registrationId, requestId: req.id, askId: (out as any).askId, noticeId: queued, ok: true, problems: [] },
+    ]);
+    expect(await effectRow((out as any).askId)).toMatchObject({ state: "undispatched" });
     expect(((await dispatchEffect(mint(ORDER), { effectId: queued, orderId: ORDER })) as any).status).toBe("waiting");
     expect(sent.messages).toEqual([]);
   });

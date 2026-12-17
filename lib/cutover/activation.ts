@@ -1,0 +1,304 @@
+import "server-only";
+// The ACTIVATION INVENTORY (F4 cutover B6: plan 2026-12-16 R2-5, Rev 3 D4-A).
+//
+// The barrier is the cutover pause itself: nothing executes until it ends,
+// and every cron runs whatever its own selection finds the moment it does —
+// `AUTO_APPROVE_ENABLED`, a deployment state or a settlement hold is NOT proof
+// that any other executor is controlled. So before resume, EVERY executable
+// population of EVERY cron (vercel.json) is read completely, by stable id,
+// with its native authority, and every item must be named in the signed
+// cutover record. Unexpected work is either named (it is meant to run on
+// resume) or given its native disposition by its own verb (resolve-effect,
+// resolve-hold, resolve-payment-refund, …) so it leaves its population —
+// never fenced by a new flag or a borrowed hold.
+//
+// Each population is its cron's own selection, or a SUPERSET of it where the
+// cron's selection carries a timing filter (a grace period, a send fence, an
+// age): an item excluded only by time now would still run minutes after
+// resume, so it is listed. Supersets only ever list more.
+//
+// The inventory runs after the last authorized writer (residual decisions,
+// stock backfill, collection apply — work the cutover itself created is in
+// these populations like any other) and again immediately before resume
+// (lib/cutover/runbook.ts). Read-only: nothing here writes, sends or starts.
+//
+// NOT "use server".
+import { sql } from "drizzle-orm";
+import { readQuery } from "@/db/drizzle";
+import { approvalsAwaitingAdmission, outstandingOperations, settlementCandidates } from "@/lib/settlement/ledger";
+import { openCancelCommands } from "@/lib/cancellation/recovery";
+import { lifecycleCandidates, owedChangeWakes } from "@/lib/lifecycle/recovery";
+import { registrationsToRefresh } from "@/lib/parcels/refresh";
+import { correosParcelsToTrack } from "@/lib/parcels/correosTracking";
+import { awaitingPayment } from "@/lib/submissionStates";
+import { changeAwaitingPayment } from "@/lib/methodChange/states";
+import { undecidedConflicts } from "@/lib/server/identityConflicts";
+
+const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
+
+/** Rows a population is read with; reaching it makes the population INCOMPLETE (blocks). */
+export const INVENTORY_LIMIT = 5000;
+
+export type CronPath =
+  | "/api/cron/amphora-sync"
+  | "/api/cron/ops-alerts"
+  | "/api/cron/receipt-shortfalls"
+  | "/api/cron/settlement-recovery"
+  | "/api/cron/lifecycle-recovery"
+  | "/api/cron/auto-approve"
+  | "/api/cron/tracking-sync"
+  | "/api/cron/tracking-verify";
+
+export type PopulationId =
+  | "stale-proposals"
+  | "pay-links"
+  | "registrations-to-refresh"
+  | "queued-communications"
+  | "open-shortfalls"
+  | "approvals-awaiting-admission"
+  | "settlement-operations"
+  | "payment-refunds"
+  | "cancel-commands"
+  | "lifecycle-effects"
+  | "lifecycle-runs"
+  | "change-wakes"
+  | "stock-holds"
+  | "identity-conflicts"
+  | "settlement-candidates"
+  | "correos-parcels"
+  | "tracking-attempts";
+
+export type Population = {
+  id: PopulationId;
+  cron: CronPath;
+  /** The native authority that acts on an item (file and function), and the verb that disposes of one. */
+  authority: string;
+  /** Stable ids of every item, at most `limit`. */
+  read: (limit: number) => Promise<string[]>;
+};
+
+const ids = async (query: ReturnType<typeof sql>) => rowsOf(await readQuery(query)).map((r) => String(r.id));
+
+export const POPULATIONS: readonly Population[] = [
+  {
+    id: "stale-proposals",
+    cron: "/api/cron/amphora-sync",
+    authority: "lib/server/checkoutSettlement.ts settleStaleProposals (superset: every awaiting_payment submission; age only selects); registration-ops release-stale",
+    read: (limit) => ids(sql`SELECT s.id FROM return_submissions s WHERE ${awaitingPayment(sql`s`)} ORDER BY s.created_at, s.id LIMIT ${limit}`),
+  },
+  {
+    id: "pay-links",
+    cron: "/api/cron/amphora-sync",
+    authority: "lib/methodChange/payment.ts reconcilePayLinks (attach / apply / expire); scripts/resolve-method-change.ts",
+    read: (limit) => ids(sql`SELECT mc.id FROM method_changes mc WHERE ${changeAwaitingPayment(sql`mc`)} ORDER BY mc.created_at, mc.id LIMIT ${limit}`),
+  },
+  {
+    id: "registrations-to-refresh",
+    cron: "/api/cron/amphora-sync",
+    authority: "lib/parcels/refresh.ts refreshRegistrations → lib/lifecycle/dispatch.ts startParcelEffects",
+    read: (limit) => registrationsToRefresh(limit),
+  },
+  {
+    id: "queued-communications",
+    cron: "/api/cron/ops-alerts",
+    authority: "lib/server/opsAlertOutbox.ts dispatchOpsAlerts (every pending outbox row, evidence-health and identity-conflict alerts included)",
+    read: (limit) => ids(sql`SELECT id FROM ops_alerts WHERE accepted_at IS NULL ORDER BY created_at, id LIMIT ${limit}`),
+  },
+  {
+    id: "open-shortfalls",
+    cron: "/api/cron/receipt-shortfalls",
+    authority: "lib/server/receiptShortfallSweep.ts sweepReceiptShortfalls; registration-ops resolve-shortfall",
+    read: (limit) => ids(sql`SELECT id FROM receipt_shortfalls WHERE resolved_at IS NULL ORDER BY id LIMIT ${limit}`),
+  },
+  {
+    id: "approvals-awaiting-admission",
+    cron: "/api/cron/settlement-recovery",
+    authority: "lib/settlement/recovery.ts recoverSettlements → admit (an approval with NO operation yet: an inventory of operations cannot see it)",
+    read: async () => (await approvalsAwaitingAdmission()).map((a) => a.submissionId),
+  },
+  {
+    id: "settlement-operations",
+    cron: "/api/cron/settlement-recovery",
+    authority: "lib/settlement/recovery.ts recoverSettlements (claim, execute, finalize); scripts/resolve-operation.ts, resolve-hold.ts",
+    read: async () => (await outstandingOperations()).map((o) => o.id),
+  },
+  {
+    id: "payment-refunds",
+    cron: "/api/cron/settlement-recovery",
+    authority: "lib/payments/refundLedger.ts recoverPaymentRefunds (superset: undispatched and dispatched, fence or not) — independent of any settlement hold; scripts/resolve-payment-refund.ts",
+    read: (limit) => ids(sql`SELECT payment_id AS id FROM payment_refunds WHERE state IN ('undispatched', 'dispatched') ORDER BY created_at, payment_id LIMIT ${limit}`),
+  },
+  {
+    id: "cancel-commands",
+    cron: "/api/cron/settlement-recovery",
+    authority: "lib/cancellation/recovery.ts recoverCancelCommands; registration-ops resolve-cancel",
+    read: async () => (await openCancelCommands()).map((c) => String(c.id)),
+  },
+  {
+    id: "lifecycle-effects",
+    cron: "/api/cron/lifecycle-recovery",
+    authority: "lib/lifecycle/recovery.ts unplannedEffectsToRecover → the effect engine (superset: every undispatched or dispatched effect, grace or not, and every operator confirmation not applied — emails, approvals, reserves, releases, collection asks); scripts/resolve-effect.ts",
+    read: (limit) =>
+      ids(sql`
+        SELECT e.id FROM shipment_effects e
+         WHERE e.state IN ('undispatched', 'dispatched')
+            OR (e.state = 'resolved' AND e.resolution = 'confirmed' AND e.applied_at IS NULL)
+         ORDER BY e.created_at, e.id LIMIT ${limit}`),
+  },
+  {
+    id: "lifecycle-runs",
+    cron: "/api/cron/lifecycle-recovery",
+    authority: "lib/lifecycle/recovery.ts lifecycleCandidates → Workflow start / wake",
+    read: async (limit) => (await lifecycleCandidates(limit)).map((c) => c.submissionId),
+  },
+  {
+    id: "change-wakes",
+    cron: "/api/cron/lifecycle-recovery",
+    authority: "lib/lifecycle/recovery.ts owedChangeWakes → Workflow resumeHook",
+    read: async (limit) => (await owedChangeWakes(limit)).map((w) => w.changeId),
+  },
+  {
+    id: "stock-holds",
+    cron: "/api/cron/lifecycle-recovery",
+    authority: "lib/stockHolds/observe.ts observeStockHolds (superset: every hold not released — ends, expiry, read-back, releases); scripts/resolve-stock-hold.ts",
+    read: (limit) => ids(sql`SELECT id FROM amphora_stock_holds WHERE state <> 'released' ORDER BY created_at, id LIMIT ${limit}`),
+  },
+  {
+    id: "identity-conflicts",
+    cron: "/api/cron/lifecycle-recovery",
+    authority: "an UNDECIDED conflict blocks its owner's release and status moves (lib/server/amphoraIdentity.ts); scripts/resolve-identity-conflict.ts",
+    read: async (limit) => (await undecidedConflicts(limit)).map((c) => c.id),
+  },
+  {
+    id: "settlement-candidates",
+    cron: "/api/cron/auto-approve",
+    authority: "lib/settlement/autoApprove.ts runAutoApprove (armed: observe, admit — settlement_admissions — execute); the pre-arm report decides each in manual-dry",
+    read: async () => (await settlementCandidates()).map((c) => c.submissionId),
+  },
+  {
+    id: "correos-parcels",
+    cron: "/api/cron/tracking-sync",
+    authority: "lib/parcels/correosTracking.ts recordCorreosMilestone → startParcelEffects",
+    read: async () => (await correosParcelsToTrack()).map((p) => p.registrationId),
+  },
+  {
+    id: "tracking-attempts",
+    cron: "/api/cron/tracking-verify",
+    authority: "lib/track17Check.ts runTrack17Check (register, check, confirm → approval dispatch and lifecycle wake)",
+    read: (limit) =>
+      ids(sql`SELECT t.id FROM tracking_attempts t WHERE t.auto_check AND t.state = 'submitted' ORDER BY t.submitted_at, t.id LIMIT ${limit}`),
+  },
+];
+
+/**
+ * Every durable writer of executable work in this tree, and the
+ * population(s) that list what it creates. A writer added without a
+ * population fails tests/activationInventory.test.ts.
+ */
+export const WRITERS: ReadonlyArray<{ table: string; writers: string; listedBy: readonly PopulationId[] }> = [
+  { table: "return_submissions (awaiting_payment)", writers: "portal submit; method change", listedBy: ["stale-proposals"] },
+  { table: "method_changes", writers: "gateway change route", listedBy: ["pay-links", "change-wakes"] },
+  { table: "settlement_approvals", writers: "dashboard approve, reconcile-legacy residual approvals (cutover)", listedBy: ["approvals-awaiting-admission"] },
+  { table: "settlement_admissions (drizzle/0031, B3)", writers: "admission commit (auto-approve, settlement-recovery, dashboard)", listedBy: ["settlement-operations", "settlement-candidates"] },
+  { table: "settlement_operations", writers: "admission commit", listedBy: ["settlement-operations"] },
+  { table: "payment_refunds", writers: "customer cancel, registration cancel, method change", listedBy: ["payment-refunds"] },
+  { table: "registration_commands", writers: "registration-ops cancel, customer cancel", listedBy: ["cancel-commands"] },
+  { table: "shipment_effects", writers: "lifecycle intent, refresh, tracking, collection apply (cutover), stock-hold start/release, notification binding", listedBy: ["lifecycle-effects"] },
+  { table: "lifecycle_wakes", writers: "method change, tracking confirm", listedBy: ["lifecycle-runs", "change-wakes"] },
+  { table: "amphora_stock_holds", writers: "acceptance, legacy record, backfill-stock-holds (cutover)", listedBy: ["stock-holds", "lifecycle-effects"] },
+  { table: "provider_identity_conflicts (drizzle/0032, B4)", writers: "amphora create/reserve/release confirmations, stock-hold observe and attach", listedBy: ["identity-conflicts"] },
+  { table: "ops_alerts", writers: "every alert, evidence-health alerts (B5), identity-conflict alerts (B4)", listedBy: ["queued-communications"] },
+  { table: "receipt_shortfalls", writers: "receipt sweep", listedBy: ["open-shortfalls"] },
+  { table: "collection_requests", writers: "collection apply (cutover), method change", listedBy: ["lifecycle-effects"] },
+  { table: "tracking_attempts", writers: "portal SELF tracking, legacy SELF attempts (cutover)", listedBy: ["tracking-attempts"] },
+  { table: "parcel_registrations", writers: "lifecycle intent, legacy import (cutover)", listedBy: ["registrations-to-refresh", "correos-parcels"] },
+];
+
+export type PopulationRead = { id: PopulationId; cron: CronPath; authority: string; items: string[]; complete: boolean };
+export type Inventory = { takenAt: string; populations: PopulationRead[] };
+
+/** Read every population (read-only). A read that reaches `limit` is INCOMPLETE. */
+export async function takeInventory(limit = INVENTORY_LIMIT, populations: readonly Population[] = POPULATIONS): Promise<Inventory> {
+  const out: PopulationRead[] = [];
+  for (const p of populations) {
+    const items = Array.from(new Set(await p.read(limit)));
+    out.push({ id: p.id, cron: p.cron, authority: p.authority, items, complete: items.length < limit });
+  }
+  return { takenAt: new Date().toISOString(), populations: out };
+}
+
+/**
+ * The signed cutover record: every item meant to run on resume, by
+ * population and stable id, with why. Written from a draft (`draftRecord`),
+ * reviewed and signed by a person.
+ */
+export type CutoverRecord = {
+  signedBy: string;
+  evidence: string;
+  expected: Partial<Record<PopulationId, { why: string; ids: string[] }>>;
+};
+
+export function draftRecord(inv: Inventory): CutoverRecord {
+  const expected: CutoverRecord["expected"] = {};
+  for (const p of inv.populations) if (p.items.length) expected[p.id] = { why: "", ids: [...p.items] };
+  return { signedBy: "", evidence: "", expected };
+}
+
+const blank = (v: unknown) => typeof v !== "string" || !/\S/.test(v);
+
+/** A signed record, or every reason it is not one. */
+export function parseCutoverRecord(raw: unknown): { ok: true; record: CutoverRecord } | { ok: false; problems: string[] } {
+  const problems: string[] = [];
+  const r = raw as CutoverRecord;
+  if (!r || typeof r !== "object") return { ok: false, problems: ["not an object"] };
+  if (blank(r.signedBy)) problems.push("signedBy: who signs the record");
+  if (blank(r.evidence)) problems.push("evidence: what was reviewed");
+  const known = new Set<string>(POPULATIONS.map((p) => p.id));
+  for (const [pop, entry] of Object.entries(r.expected ?? {})) {
+    if (!known.has(pop)) problems.push(`unknown population ${pop}`);
+    if (!entry || blank(entry.why)) problems.push(`${pop}: why these run on resume`);
+    if (!entry || !Array.isArray(entry.ids) || entry.ids.some((id) => blank(id))) problems.push(`${pop}: ids must be a list of ids`);
+  }
+  return problems.length ? { ok: false, problems } : { ok: true, record: r };
+}
+
+export type ActivationVerdict = {
+  pass: boolean;
+  /** Populations not read completely: resume is blocked until they are. */
+  incomplete: PopulationId[];
+  /** Executable items the record does not name: each needs its native disposition, or a signed entry. */
+  unexpected: Array<{ population: PopulationId; id: string; authority: string }>;
+  /** Named items no longer in their population (disposed or finished): listed, never blocking. */
+  gone: Array<{ population: PopulationId; id: string }>;
+};
+
+/** D4-A: the inventory against the signed record. Pure. */
+export function judgeActivation(inv: Inventory, record: CutoverRecord): ActivationVerdict {
+  const incomplete = inv.populations.filter((p) => !p.complete).map((p) => p.id);
+  const unexpected: ActivationVerdict["unexpected"] = [];
+  const gone: ActivationVerdict["gone"] = [];
+  for (const p of inv.populations) {
+    const named = new Set(record.expected[p.id]?.ids ?? []);
+    for (const id of p.items) if (!named.has(id)) unexpected.push({ population: p.id, id, authority: p.authority });
+    const present = new Set(p.items);
+    for (const id of named) if (!present.has(id)) gone.push({ population: p.id, id });
+  }
+  return { pass: incomplete.length === 0 && unexpected.length === 0, incomplete, unexpected, gone };
+}
+
+/** Presentation only. */
+export function renderActivation(inv: Inventory, verdict: ActivationVerdict | null): string {
+  const lines = [`F4 ACTIVATION INVENTORY ${inv.takenAt}${verdict ? `: ${verdict.pass ? "PASS" : "BLOCKED"}` : ""}`, ""];
+  for (const p of inv.populations) {
+    lines.push(`${p.complete ? "    " : "INCOMPLETE "}${p.cron} ${p.id}: ${p.items.length}`);
+    lines.push(`      ${p.authority}`);
+  }
+  if (verdict) {
+    if (verdict.incomplete.length) lines.push("", `Incomplete (blocks): ${verdict.incomplete.join(", ")}`);
+    lines.push("", `Unexpected executable items (block resume): ${verdict.unexpected.length}`);
+    for (const u of verdict.unexpected) lines.push(`  ${u.population} ${u.id}`);
+    lines.push("", `Named but gone (listed only): ${verdict.gone.length}`);
+    for (const g of verdict.gone) lines.push(`  ${g.population} ${g.id}`);
+  }
+  return lines.join("\n");
+}

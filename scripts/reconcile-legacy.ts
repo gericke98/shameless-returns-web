@@ -297,7 +297,7 @@ async function main() {
     if (!orderCache.has(id)) {
       const [o] = await db.select().from(ordersTable).where(eq(ordersTable.id, id));
       // The legacy lane is a frozen order column (§9): its one reader.
-      const { withFrozenReturnMethod } = await import("@/lib/parcels/cutover");
+      const { withFrozenReturnMethod } = await import("@/lib/parcels/frozenReturnMethod");
       orderCache.set(id, o ? await withFrozenReturnMethod(o) : null);
     }
     return orderCache.get(id);

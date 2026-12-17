@@ -5,10 +5,16 @@
  *
  *   sheet                 --out <file.csv> [--order <id>]
  *   decide                --file <edited sheet.csv> --by <name>
- *                         (also binds the `notification` confirmation, Q4, and each
- *                         `payment` — a PaymentIntent or `free` — on a `submission`
- *                         row, Q1/F4: run `sheet` again once `decide` has recorded the
- *                         parcels; it then lists one row per legacy submission, by id)
+ *                         one decision per sheet parcel; NOTHING is recorded here
+ *                         (F4 cutover B6, D1-A). In the pause the import phase
+ *                         records them (cutover-registrations --phase import --write).
+ *   record                [--order <id>] --write — AFTER the cutover only: every pending
+ *                         decision through the live writer (language + stock holds)
+ *   bind                  --file <edited sheet.csv> --by <name> — AFTER drizzle/0023:
+ *                         the `notification` confirmation (Q4) and each `payment` — a
+ *                         PaymentIntent or `free` — on a `submission` row (Q1/F4). Run
+ *                         `sheet` again once the parcels are recorded: it then lists one
+ *                         row per legacy submission, by id
  *   link                  --registration <id> --submission <id> --return <gid> --by --evidence
  *   dispose (a row)       --row <productsorder id> --disposition not-a-return|paid-outside|no-payment-decided --by --evidence
  *   dispose (a subject)   --order <id> --kind shopify_return|amphora_record|label --subject <id>
@@ -82,6 +88,14 @@ async function main() {
       break;
     case "decide":
       result = await ops.decide(job, readFileSync(need(v.file, "file"), "utf8"), by, write);
+      break;
+    case "record":
+      // After the cutover only (final schema): inside the pause the import phase records.
+      if (!write.write) throw new Error("record writes: pass --write (decide --file shows what a sheet would decide)");
+      result = await ops.record(job, v.order);
+      break;
+    case "bind":
+      result = await ops.bind(job, readFileSync(need(v.file, "file"), "utf8"), by, write);
       break;
     case "link":
       result = await ops.link(job, { registrationId: need(v.registration, "registration"), submissionId: need(v.submission, "submission"), shopifyReturnId: need(v.return, "return"), by, evidence }, write);

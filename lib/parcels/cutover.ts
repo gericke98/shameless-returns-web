@@ -2,6 +2,25 @@ import "server-only";
 // F4-4a §6 + R3-2/R3-3: the cutover to parcel registrations, as functions the
 // script (scripts/cutover-registrations.ts) runs and the tests drive on PGlite.
 //
+// F4 cutover B6 (plan 2026-12-16 R2-1, Rev 3 D1-A): split by REAL schema
+// dependency into phases, each run at its own boundary of the runbook
+// (lib/cutover/runbook.ts) and reading/writing ONLY the schema that exists
+// there — no caught undefined tables, no column sniffing:
+//
+//   import    AFTER drizzle/0018, BEFORE 0019: census, Shopify/Amphora/label
+//             evidence, snapshot + notification history (verbatim, unbound),
+//             legacy SELF attempts, every pending decision through the
+//             HISTORICAL IMPORT writer (lib/parcels/legacyParcel.ts
+//             importLegacyParcel: no language, no stock hold), shortfall
+//             binding. Gate: postconditions b–h (f is what 0019 validates).
+//   payments  AFTER drizzle/0023: each order's frozen PaymentIntent read at
+//             Stripe by id and stored (the `stripe_payment` evidence kind
+//             exists from 0020); the census sheet's `payment` and
+//             `notification` columns are bound by `registration-ops bind`
+//             (needs 0020's binding columns and 0023's relation). Gate: j, k.
+//   final     AFTER every migration, the residual decisions and the stock
+//             backfill: EVERY postcondition a–k, read-only, before activation.
+//
 //   census       every order with any return state (confirmed rows, a
 //                shipment, a label, a locator) — enumerated from the tables,
 //                never from one pointer.
@@ -40,7 +59,7 @@ import { paymentTaken, settlementEligible } from "@/lib/submissionStates";
 import { milestoneKey, type JourneyMilestone } from "@/lib/registrationFacts";
 import { acceptTrackingNumber } from "@/lib/trackingNumber";
 import type { TrackingKey } from "@/lib/trackingUpdate";
-import { recordLegacyParcel, type ManifestLine } from "./legacyParcel";
+import { importLegacyParcel, recordLegacyParcel, type ManifestLine } from "./legacyParcel";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -55,27 +74,22 @@ export type StripePaymentRead = {
   created: number;
   metadata: Record<string, string>;
 };
-export type CutoverProviders = {
+/** The import phase's reads (after drizzle/0018). */
+export type ImportProviders = {
   /** Every Shopify return of the order (all pages), each with its manifest; or why it could not be read. */
   orderReturns(orderGid: string): Promise<{ ok: true; returns: ShopifyReturnRead[] } | { ok: false; error: string }>;
   /** Complete reads (lib/server/amphoraListing.ts): every page, or a thrown typed failure. */
   amphoraByOrderNames(names: string[]): Promise<ListedReturn[]>;
   amphoraByIds(ids: string[]): Promise<ListedReturn[]>;
+};
+/** The payments phase's read (after drizzle/0023). */
+export type PaymentProviders = {
   /** Stripe's PaymentIntent, read by its id (Q1); or why it could not be read. */
   paymentIntent(id: string): Promise<{ ok: true; intent: StripePaymentRead } | { ok: false; error: string }>;
 };
+export type CutoverProviders = ImportProviders & PaymentProviders;
 
 export const orderGidOf = (orderId: string) => `gid://shopify/Order/${orderId}`;
-
-/**
- * The lane a legacy order recorded before cutover: `orders.return_method`,
- * FROZEN (§9 — no writer; this module is its one reader). The legacy
- * reconstruction (legacyTerms) prices and labels a legacy submission with it.
- */
-export async function withFrozenReturnMethod<T extends { id: string }>(order: T): Promise<T & { frozenReturnMethod: string | null }> {
-  const [row] = rowsOf(await readQuery(sql`SELECT return_method FROM orders WHERE id = ${order.id}`));
-  return { ...order, frozenReturnMethod: row?.return_method == null ? null : String(row.return_method) };
-}
 
 /** Every order with any return state. */
 export async function censusOrders(only?: string): Promise<Array<{ id: string; orderNumber: string | null }>> {
@@ -98,9 +112,13 @@ export type EvidenceItem = {
   payload: unknown;
 };
 
-/** Read one order's evidence. Throws when a read the decision depends on fails: no partial census. */
+/**
+ * Read one order's parcel evidence (import phase: Shopify returns, Amphora
+ * records, labels). Throws when a read the decision depends on fails: no
+ * partial census.
+ */
 export async function readEvidence(
-  providers: CutoverProviders,
+  providers: ImportProviders,
   order: { id: string; orderNumber: string | null }
 ): Promise<EvidenceItem[]> {
   const items: EvidenceItem[] = [];
@@ -134,17 +152,22 @@ export async function readEvidence(
       payload: { trackingNumber: l.tracking_number, shipmentId: l.shipment_id, createdAt: l.created_at },
     });
   }
-  // Q1: the order's frozen PaymentIntent (orders.stripe_payment_intent, no
-  // writer since F4-2), read at Stripe by id. Unreadable → no partial census.
-  const [paid] = rowsOf(await readQuery(sql`SELECT stripe_payment_intent FROM orders WHERE id = ${order.id}`));
-  if (paid?.stripe_payment_intent) {
-    const intent = String(paid.stripe_payment_intent);
-    const read = await providers.paymentIntent(intent);
-    if (!read.ok) throw new Error(`order ${order.id}: Stripe PaymentIntent ${intent} unreadable (${read.error})`);
-    if (read.intent.id !== intent) throw new Error(`order ${order.id}: Stripe answered ${read.intent.id} for ${intent}`);
-    items.push({ orderId: order.id, kind: "stripe_payment", id: intent, payload: read.intent });
-  }
   return items;
+}
+
+/**
+ * Q1, payments phase (after drizzle/0020 admits the `stripe_payment` evidence
+ * kind): the order's frozen PaymentIntent (orders.stripe_payment_intent, no
+ * writer since F4-2), read at Stripe by id. Unreadable → no partial census.
+ */
+export async function readPaymentEvidence(providers: PaymentProviders, order: { id: string }): Promise<EvidenceItem[]> {
+  const [paid] = rowsOf(await readQuery(sql`SELECT stripe_payment_intent FROM orders WHERE id = ${order.id}`));
+  if (!paid?.stripe_payment_intent) return [];
+  const intent = String(paid.stripe_payment_intent);
+  const read = await providers.paymentIntent(intent);
+  if (!read.ok) throw new Error(`order ${order.id}: Stripe PaymentIntent ${intent} unreadable (${read.error})`);
+  if (read.intent.id !== intent) throw new Error(`order ${order.id}: Stripe answered ${read.intent.id} for ${intent}`);
+  return [{ orderId: order.id, kind: "stripe_payment", id: intent, payload: read.intent }];
 }
 
 /** Store evidence write-once: a rerun keeps what was first read (the decision cites it). */
@@ -239,9 +262,22 @@ export async function recordSelfAttempts(job: SystemTarget, orderIds: readonly s
   }
 }
 
-/** Every decision with no registration yet, recorded (each its own transaction). */
-export async function recordPendingDecisions(
+/**
+ * Every decision with no registration yet, through the HISTORICAL IMPORT
+ * writer (each its own transaction) — the import phase, before drizzle/0019.
+ */
+export async function importPendingDecisions(job: SystemTarget, only?: string): Promise<Array<{ decisionId: string; outcome: string }>> {
+  return pendingDecisions(job, importLegacyParcel, only);
+}
+
+/** The same through the LIVE writer (final schema): `registration-ops record` after the cutover. */
+export async function recordPendingDecisions(job: SystemTarget, only?: string): Promise<Array<{ decisionId: string; outcome: string }>> {
+  return pendingDecisions(job, recordLegacyParcel, only);
+}
+
+async function pendingDecisions(
   job: SystemTarget,
+  writer: typeof recordLegacyParcel,
   only?: string
 ): Promise<Array<{ decisionId: string; outcome: string }>> {
   const pending = rowsOf(
@@ -254,7 +290,7 @@ export async function recordPendingDecisions(
   );
   const out: Array<{ decisionId: string; outcome: string }> = [];
   for (const d of pending) {
-    const result = await recordLegacyParcel(job as any, String(d.id));
+    const result = await writer(job as any, String(d.id));
     out.push({ decisionId: String(d.id), outcome: result.ok ? `recorded ${result.registrationId}` : `held:${result.held}` });
   }
   return out;
@@ -685,8 +721,24 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
 };
 
 /**
+ * Which postconditions each phase gates on (D1-A): only those whose schema
+ * exists at the phase's boundary and whose population that phase completes.
+ *   import    b–h: the parcels, their links and lines, the shortfall binding
+ *             0019 validates (f), snapshots, attempts and history — all
+ *             drizzle/0018 schema. (a) and (i) wait for the residual
+ *             decisions, which write admissions and holds (0029/0031).
+ *   payments  j, k: payment ownership (0020) and its relation (0023).
+ *   final     every one, before activation.
+ */
+export const PHASE_POSTCONDITIONS = {
+  import: ["b", "c", "d", "e", "f", "g", "h"],
+  payments: ["j", "k"],
+  final: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"],
+} as const satisfies Record<string, ReadonlyArray<keyof typeof POSTCONDITIONS>>;
+export type CutoverPhase = keyof typeof PHASE_POSTCONDITIONS;
+
+/**
  * What a person must look at, listed, never sent and never blocking:
- *   unboundPayments      a succeeded Stripe payment no submission owns (Q1);
  *   unmappedHistory      notification history whose key is not in
  *                        LEGACY_TRACKING_KEYS (raw, suppresses nothing — Q4);
  *   unboundHistory       mapped history no human bound to a registration;
@@ -694,20 +746,11 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
  *                        submitted with no tracking, whose live SELF shipment
  *                        has no tracking attempt — no automatic email.
  * Nudge-only history (no key) has no consumer (A3) and stays raw evidence.
+ * drizzle/0018 schema only (the import phase).
  */
-export async function cutoverOpsItems(): Promise<Record<string, any[]>> {
+export async function importOpsItems(): Promise<Record<string, any[]>> {
   const mapped = sql`(SELECT jsonb_array_elements_text(${JSON.stringify(Object.keys(LEGACY_TRACKING_KEYS))}::jsonb))`;
   return {
-    unboundPayments: rowsOf(
-      await readQuery(sql`
-        SELECT e.order_id, e.subject_id AS stripe_payment_intent, e.payload ->> 'amount' AS amount, e.payload ->> 'currency' AS currency
-          FROM cutover_evidence e
-         WHERE e.subject_kind = 'stripe_payment' AND e.payload ->> 'status' = 'succeeded'
-           AND NOT EXISTS (SELECT 1 FROM order_payments p
-                            JOIN submission_payments sp ON sp.payment_id = p.id
-                           WHERE p.stripe_payment_intent = e.subject_id)
-         ORDER BY e.order_id`)
-    ),
     unmappedHistory: rowsOf(
       await readQuery(sql`
         SELECT n.order_id, n.key, n.locator, n.registration_id FROM notification_history n
@@ -737,30 +780,55 @@ export async function cutoverOpsItems(): Promise<Record<string, any[]>> {
   };
 }
 
-export async function checkPostconditions(): Promise<Record<string, any[]>> {
+/** Q1, payments phase (0020 + 0023 schema): a succeeded Stripe payment no submission owns. Listed, never blocking. */
+export async function paymentOpsItems(): Promise<Record<string, any[]>> {
+  return {
+    unboundPayments: rowsOf(
+      await readQuery(sql`
+        SELECT e.order_id, e.subject_id AS stripe_payment_intent, e.payload ->> 'amount' AS amount, e.payload ->> 'currency' AS currency
+          FROM cutover_evidence e
+         WHERE e.subject_kind = 'stripe_payment' AND e.payload ->> 'status' = 'succeeded'
+           AND NOT EXISTS (SELECT 1 FROM order_payments p
+                            JOIN submission_payments sp ON sp.payment_id = p.id
+                           WHERE p.stripe_payment_intent = e.subject_id)
+         ORDER BY e.order_id`)
+    ),
+  };
+}
+
+/** The postconditions one phase gates on, each read on its own. */
+export async function checkPostconditions(phase: CutoverPhase): Promise<Record<string, any[]>> {
   const out: Record<string, any[]> = {};
-  for (const [key, pc] of Object.entries(POSTCONDITIONS)) out[key] = rowsOf(await readQuery(pc.query()));
+  for (const key of PHASE_POSTCONDITIONS[phase]) out[key] = rowsOf(await readQuery(POSTCONDITIONS[key].query()));
   return out;
 }
 
-export type CutoverReport = {
+export type PhaseReport = {
+  phase: CutoverPhase;
   orders: number;
   evidenceRead: number;
   evidenceWritten: number;
+  /** Import phase: each pending decision's outcome through the historical import writer. */
   decisions: Array<{ decisionId: string; outcome: string }>;
-  shortfalls: { bound: number; unmatched: string[] };
+  /** Import phase: open shortfalls bound by their stored Amphora id, and the rest. */
+  shortfalls: { bound: number; unmatched: string[] } | null;
   postconditions: Record<string, any[]>;
-  /** Listed for a person; they never block the cutover (cutoverOpsItems). */
+  /** Listed for a person; they never block the cutover. */
   opsItems: Record<string, any[]>;
   ok: boolean;
 };
 
-/** The whole cutover. `write: false` reads Shopify/Amphora and reports; it writes nothing. */
-export async function runCutover(
+const verdict = (postconditions: Record<string, any[]>) => Object.values(postconditions).every((rows) => rows.length === 0);
+
+/**
+ * IMPORT phase — after drizzle/0018, before 0019. `write: false` reads
+ * Shopify/Amphora and reports; it writes nothing.
+ */
+export async function runRegistrationImport(
   job: SystemTarget,
-  providers: CutoverProviders,
+  providers: ImportProviders,
   opts: { write: boolean; order?: string }
-): Promise<CutoverReport> {
+): Promise<PhaseReport> {
   const orders = await censusOrders(opts.order);
   let evidenceRead = 0;
   let evidenceWritten = 0;
@@ -776,7 +844,7 @@ export async function runCutover(
     evidenceWritten = await storeEvidence(job, items);
     // The snapshot first (§6.1): a decision's physical facts read it (R3-4).
     await snapshotOrders(job, orders.map((o) => o.id));
-    decisions = await recordPendingDecisions(job, opts.order);
+    decisions = await importPendingDecisions(job, opts.order);
     await recordSelfAttempts(job, orders.map((o) => o.id));
     shortfalls = await bindOpenShortfalls(job);
   } else {
@@ -784,8 +852,39 @@ export async function runCutover(
       await readQuery(sql`SELECT id FROM receipt_shortfalls WHERE registration_id IS NULL AND resolved_at IS NULL ORDER BY id`)
     ).map((r) => String(r.id));
   }
-  const postconditions = await checkPostconditions();
-  const ok = Object.values(postconditions).every((rows) => rows.length === 0);
-  const opsItems = await cutoverOpsItems();
-  return { orders: orders.length, evidenceRead, evidenceWritten, decisions, shortfalls, postconditions, opsItems, ok };
+  const postconditions = await checkPostconditions("import");
+  return {
+    phase: "import", orders: orders.length, evidenceRead, evidenceWritten, decisions, shortfalls, postconditions,
+    opsItems: await importOpsItems(), ok: verdict(postconditions),
+  };
+}
+
+/**
+ * PAYMENTS phase — after drizzle/0023: every census order's frozen
+ * PaymentIntent read at Stripe by id and stored write-once; then j and k.
+ * The bindings themselves are the operator's (`registration-ops bind`).
+ */
+export async function runPaymentEvidence(
+  job: SystemTarget,
+  providers: PaymentProviders,
+  opts: { write: boolean; order?: string }
+): Promise<PhaseReport> {
+  const orders = await censusOrders(opts.order);
+  const items: EvidenceItem[] = [];
+  for (const order of orders) items.push(...(await readPaymentEvidence(providers, order)));
+  const evidenceWritten = opts.write ? await storeEvidence(job, items) : 0;
+  const postconditions = await checkPostconditions("payments");
+  return {
+    phase: "payments", orders: orders.length, evidenceRead: items.length, evidenceWritten, decisions: [], shortfalls: null,
+    postconditions, opsItems: await paymentOpsItems(), ok: verdict(postconditions),
+  };
+}
+
+/** FINAL phase — read-only, after every migration, the residual decisions and the stock backfill. */
+export async function checkFinal(): Promise<PhaseReport> {
+  const postconditions = await checkPostconditions("final");
+  return {
+    phase: "final", orders: 0, evidenceRead: 0, evidenceWritten: 0, decisions: [], shortfalls: null, postconditions,
+    opsItems: { ...(await importOpsItems()), ...(await paymentOpsItems()) }, ok: verdict(postconditions),
+  };
 }

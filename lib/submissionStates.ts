@@ -78,6 +78,8 @@ const ACCEPTED_OR_RECONCILED: States = ["accepted", "reconciled"];
 const TRACKING: States = ["accepted"];
 /** Change-method C2 / R2-6: Shopify confirmed it (the lifecycle's `processing` is past). */
 const METHOD_CHANGEABLE: States = ["accepted"];
+/** F4 cutover B6 (D10-A): main's stray census reads accepted submissions (main lib/operator/strayEligibility.ts lacksReturnIdentity). */
+const STRAY_CENSUS: States = ["accepted"];
 /** F4 R1: the lifecycle may still send effects for it (confirm while processing, the rest once accepted). */
 const LIFECYCLE_ACTIVE: States = ["processing", "accepted"];
 /** B3: owns its lines by productsorder_id — no Shopify return line item exists yet. */
@@ -165,6 +167,8 @@ export const notVoided = (s: SQL) => stateNotIn(s, VOIDED);
 export const cancellableAccepted = (s: SQL) => stateIn(s, CANCELLABLE);
 /** The submission was cancelled (its shipment and parcel go with it, F4-4a Codex F5). */
 export const cancelledState = (s: SQL) => stateIn(s, CANCELLED);
+/** F4 cutover B6 (D10-A): the states main's stray census reads (lib/cutover/strayGate.ts, on main's schema). */
+export const strayCensusState = (s: SQL) => stateIn(s, STRAY_CENSUS);
 
 /**
  * F7 (Codex review 35f2719): the ONE effect a cancelled submission still

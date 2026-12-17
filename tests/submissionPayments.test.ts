@@ -162,9 +162,9 @@ describe("every binder writes the relation in the statement that binds", () => {
   it("cutover postcondition (k): a payment_id without its original row is listed", async () => {
     const { checkPostconditions } = await import("@/lib/parcels/cutover");
     const sub = await acceptedPaid();
-    expect((await checkPostconditions()).k).toEqual([]);
+    expect((await checkPostconditions("payments")).k).toEqual([]);
     await q(`DELETE FROM submission_payments WHERE submission_id = $1`, [sub.id]);
-    expect((await checkPostconditions()).k).toEqual([expect.objectContaining({ id: sub.id })]);
+    expect((await checkPostconditions("payments")).k).toEqual([expect.objectContaining({ id: sub.id })]);
   });
 });
 

@@ -251,7 +251,7 @@ export async function recordReconciliation(
             WHERE o.members && ARRAY${ids}
               AND NOT (${isReconciled(sql`s`)} AND o.state = 'rejected')
               AND ${notVoided(sql`s`)})`;
-  const ctes = legacySubmissionCtes(order, recordedTerms, "reconciled", guard, record.submissionId);
+  const ctes = legacySubmissionCtes(order, recordedTerms, "reconciled", guard, record.submissionId, "final");
   const [, main, settledLines] = await writeDb(cap).transact([
     sql`SELECT id FROM productsorder WHERE id IN ${ids} FOR UPDATE`,
     sql`

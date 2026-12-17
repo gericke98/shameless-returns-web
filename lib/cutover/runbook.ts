@@ -1,0 +1,328 @@
+// THE F4 cutover runbook, as data (F4 cutover B6: plan 2026-12-16 R2-1,
+// R2-5, R2-11, R2-13; Rev 3 D1-A, D4-A, D5-A, D10-A).
+//
+// D1-A: one complete dependency graph. Every step names the migrations whose
+// schema it reads or writes (`needs`) and, where a later migration depends on
+// what the step completes, the migration it must precede (`before`).
+// `runbookProblems` checks the graph against itself and against drizzle/ on
+// disk (tests/cutoverRunbook.test.ts); tests/cutoverRegistrations.test.ts
+// RUNS it on PGlite (its "D1-A: the cutover sequence") — every migration file
+// at its place, the command steps' code at their boundaries — and
+// tests/strayCancelMigration.test.ts runs main → 0016a → stray gate → 0017+.
+//
+// Historical import is separated from live acceptance (lib/cutover/
+// writerSchema.ts): the registration import writes only drizzle/0018 schema;
+// payment ownership is bound after 0023; historical stock initialization has
+// ONE owner after 0029 (the backfill), whose own plan must be empty before
+// activation; residual decisions (admissions, holds) run on the final schema.
+//
+// D4-A / D5-A: nothing executes until activation. Collection apply plans
+// durable work and starts nothing; the activation inventory is taken after the
+// last authorized writer and again immediately before resume, and any
+// executable item not named in the signed cutover record blocks resume.
+//
+// Pure data and a pure check. scripts/f4-cutover-runbook.ts prints it.
+
+/** A migration file, by its name in drizzle/. */
+export type MigrationFile = string;
+
+/** Which code a step runs: main pinned at the cutover sha, or the F4 build that ships. */
+export type Sha = "main@cutover" | "f4@cutover" | "none";
+
+export type RunbookStep =
+  | { kind: "migration"; file: MigrationFile; checks: string; aborts: string }
+  | {
+      kind: "step";
+      id: string;
+      sha: Sha;
+      runs: string;
+      /** Migrations whose schema this step reads or writes: each must be applied before it. */
+      needs: readonly MigrationFile[];
+      /** A migration that depends on what this step completes: it must come after the step. */
+      before?: MigrationFile;
+      checks: string;
+      aborts: string;
+    };
+
+const M = {
+  m0016a: "0016a_submission_cancel_audit.sql",
+  m0017: "0017_return_lifecycle.sql",
+  m0018: "0018_parcel_registrations.sql",
+  m0019: "0019_parcel_registrations_validate.sql",
+  m0020: "0020_customer_paths_and_observation.sql",
+  m0021: "0021_track17_auto_check.sql",
+  m0022: "0022_self_woken_attempt.sql",
+  m0023: "0023_submission_payments.sql",
+  m0024: "0024_payment_refunds.sql",
+  m0025: "0025_method_changes.sql",
+  m0026: "0026_cancel_commands_and_collection.sql",
+  m0027: "0027_collection_requests.sql",
+  m0028: "0028_gateway_key_fences.sql",
+  m0029: "0029_amphora_stock_holds.sql",
+  m0030: "0030_email_language_and_command_payload.sql",
+  m0031: "0031_settlement_admissions.sql",
+  m0032: "0032_provider_identity.sql",
+  m0033: "0033_identity_conflict_resolution.sql",
+} as const;
+
+/** Every migration from 0017 on is applied in the pause (psql --single-transaction, ON_ERROR_STOP). */
+const migration = (file: MigrationFile, checks = "exit 0, then its own information_schema check", aborts = "any error: the file rolled back; stop and decide"): RunbookStep => ({
+  kind: "migration",
+  file,
+  checks,
+  aborts,
+});
+
+const TSX = "npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json";
+
+export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
+  {
+    kind: "step",
+    id: "pause",
+    sha: "none",
+    runs: "PAUSE the Vercel project (the write barrier). Note who paused it and when (UTC).",
+    needs: [],
+    checks: "drain: the maximum function duration has passed since the pause; per the Vercel logs the crons are idle; the Stripe webhook is held by Stripe; the Amphora webhook is unregistered; no script runs; no preview points at prod",
+    aborts: "any writer still active",
+  },
+  {
+    kind: "step",
+    id: "verify-0016a",
+    sha: "none",
+    runs: "SELECT column_name FROM information_schema.columns WHERE table_name = 'return_submissions' AND column_name IN ('cancelled_by', 'cancel_evidence')",
+    needs: [M.m0016a],
+    checks: "2 rows (0016a applied by #58's runbook: documented, verified here)",
+    aborts: "fewer than 2 rows: apply drizzle/0016a first",
+  },
+  {
+    kind: "step",
+    id: "stray-command",
+    sha: "main@cutover",
+    runs: `${TSX} scripts/cancel-stray-submission.ts --list; per order to cancel: --order <id> --by --evidence (dry), then the same with --barrier "<pause evidence>" --write; keep every output`,
+    needs: [M.m0016a],
+    before: M.m0017,
+    checks: "main's own runbook steps 3–6: dry run, write, re-run prints already-cancelled, --list relisted",
+    aborts: "a refusal on an order meant to be cancelled: decide it by hand, record its disposition",
+  },
+  {
+    kind: "step",
+    id: "stray-gate",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/f4-stray-gate.ts --dispositions <stray dispositions.json>`,
+    needs: [M.m0016a],
+    before: M.m0017,
+    checks: "D10-A: main's COMPLETE census (every accepted submission lacking complete return identity, every lane) has zero rows or a named disposition for each; every operator-cancelled submission keeps both audit columns and its stray-cancelled alert; 0017's one-holder and (order_id, line_item) duplicate checks are empty",
+    aborts: "exit ≠ 0",
+  },
+  migration(M.m0017),
+  migration(M.m0018),
+  {
+    kind: "step",
+    id: "import-evidence",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/cutover-registrations.ts --phase import (dry), then --write`,
+    needs: [M.m0017, M.m0018],
+    before: M.m0019,
+    checks: "every census order's Shopify returns, Amphora records and labels read completely; evidence, snapshots and notification history stored write-once",
+    aborts: "any provider read fails (no partial census)",
+  },
+  {
+    kind: "step",
+    id: "decide",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/registration-ops.ts sheet --out <sheet.csv>; a person edits it; registration-ops.ts decide --file <sheet.csv> --by <name> --write`,
+    needs: [M.m0018],
+    before: M.m0019,
+    checks: "every sheet parcel decided or refused with its reason; nothing recorded yet",
+    aborts: "a refused parcel: fix the sheet and decide again",
+  },
+  {
+    kind: "step",
+    id: "import-record",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/cutover-registrations.ts --phase import --write; registration-ops link / dispose / awaiting-registration / bind-shortfall per remaining row; repeat until exit 0`,
+    needs: [M.m0017, M.m0018],
+    before: M.m0019,
+    checks: "every pending decision recorded through the HISTORICAL IMPORT writer (no language, no stock hold); postconditions b–h empty (f is what 0019 validates)",
+    aborts: "exit 1 (a postcondition returns a row)",
+  },
+  migration(M.m0019, "exit 0 (every open shortfall bound)", "an open shortfall is unbound: back to import-record"),
+  migration(M.m0020),
+  {
+    kind: "step",
+    id: "tracking-collisions",
+    sha: "none",
+    runs: "drizzle/0021's guard query, read-only: attempts claiming one carrier number under the canonical key",
+    needs: [M.m0017, M.m0020],
+    before: M.m0021,
+    checks: "zero rows",
+    aborts: "a collision: release or decide the number by hand (registration-ops release-number) before 0021",
+  },
+  migration(M.m0021),
+  migration(M.m0022),
+  migration(M.m0023),
+  {
+    kind: "step",
+    id: "payment-evidence",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/cutover-registrations.ts --phase payments (dry), then --write`,
+    needs: [M.m0020, M.m0023],
+    checks: "every census order's frozen PaymentIntent read at Stripe by id and stored",
+    aborts: "a PaymentIntent unreadable (no partial evidence)",
+  },
+  {
+    kind: "step",
+    id: "bind",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/registration-ops.ts sheet --out <sheet.csv> (now one row per legacy submission); a person fills payment / notification; registration-ops.ts bind --file <sheet.csv> --by <name> --write; then cutover-registrations --phase payments until exit 0`,
+    needs: [M.m0020, M.m0023],
+    checks: "postconditions j and k empty; unbound payments listed for a person",
+    aborts: "exit 1",
+  },
+  migration(M.m0024),
+  migration(M.m0025),
+  {
+    kind: "step",
+    id: "drain-registration-commands",
+    sha: "none",
+    runs: "SELECT id, kind, state FROM registration_commands WHERE state IN ('undispatched', 'dispatched', 'confirmed', 'unknown') (drizzle/0026's own guard)",
+    needs: [M.m0018],
+    before: M.m0026,
+    checks: "zero rows",
+    aborts: "an unfinished command: registration-ops resolve-cancel first",
+  },
+  migration(M.m0026),
+  migration(M.m0027),
+  migration(M.m0028),
+  migration(M.m0029),
+  migration(M.m0030, "exit 0; every submission and parcel has its language (the census rule for the historical import)"),
+  migration(M.m0031),
+  migration(M.m0032, "the census in its header returns zero rows first"),
+  migration(M.m0033),
+  {
+    kind: "step",
+    id: "residual-decisions",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/reconcile-legacy.ts --population residual-census --by <name> --write; then each admitted residual's approval or no-payment-decided disposition`,
+    needs: [M.m0018, M.m0029, M.m0030, M.m0031],
+    checks: "postconditions a and i empty (cutover-registrations --phase final shows them)",
+    aborts: "an undecided residual",
+  },
+  {
+    kind: "step",
+    id: "stock-backfill",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/backfill-stock-holds.ts (dry), then --write, then dry again`,
+    needs: [M.m0029, M.m0032],
+    checks: "historical stock initialization's completeness: the second dry run plans no HOLD and no SHORT line (only NO-SKU / too-old, each alerted)",
+    aborts: "Amphora unreadable, or the second dry run still plans a hold",
+  },
+  {
+    kind: "step",
+    id: "collection",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/collection.ts census --out <census.json>; Santi approves each entry; collection.ts apply --census <census.json> --approved-by <name> --write --record <applied.json>`,
+    needs: [M.m0027, M.m0030],
+    checks: "D5-A: each approved entry planned as DURABLE work (request + undispatched ask), nothing started; applied.json names every request, notice and ask id for the cutover record",
+    aborts: "a refused entry: re-run the census",
+  },
+  {
+    kind: "step",
+    id: "final-postconditions",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/cutover-registrations.ts --phase final`,
+    needs: [M.m0033],
+    checks: "every postcondition a–k empty",
+    aborts: "exit 1",
+  },
+  {
+    kind: "step",
+    id: "prearm-report",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/f4-prearm-report.ts --protected <protected.json> --json <prearm.json>`,
+    needs: [M.m0033],
+    checks: "COMPLETE: every source complete, the protected roster refused by its expected holds",
+    aborts: "exit 2 (INCOMPLETE)",
+  },
+  {
+    kind: "step",
+    id: "activation-inventory",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/f4-activation-inventory.ts --draft <cutover-record.json>; a person reviews every item, removes what must not run (and gives it its native disposition), signs it (by, evidence); then --expected <cutover-record.json>`,
+    needs: [M.m0033],
+    checks: "D4-A: every cron's executable population read completely; every item named in the signed record",
+    aborts: "exit ≠ 0: an unnamed executable item, or an incomplete population",
+  },
+  {
+    kind: "step",
+    id: "verify-activation",
+    sha: "f4@cutover",
+    runs: "R2-13: the 8 crons of vercel.json and their routes in the build; `npm ls` clean; every production env name the cutover code reads is set; AUTO_APPROVE_MAX_PER_RUN re-read from Vercel and set to 5; TRACK17_TOKEN and its quota; the live approve-without-carrier check; the Neon-branch #RSV- read-back (B8)",
+    needs: [M.m0033],
+    checks: "each item evidenced in the cutover record",
+    aborts: "any item missing",
+  },
+  {
+    kind: "step",
+    id: "deploy",
+    sha: "f4@cutover",
+    runs: "deploy the F4 build while the project is still paused",
+    needs: [M.m0033],
+    checks: "the deployment is the cutover sha",
+    aborts: "build failure",
+  },
+  {
+    kind: "step",
+    id: "activation-inventory-final",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/f4-activation-inventory.ts --expected <cutover-record.json> — after the LAST authorized writer, immediately before resume`,
+    needs: [M.m0033],
+    checks: "D4-A: still nothing executable outside the signed record",
+    aborts: "exit ≠ 0",
+  },
+  {
+    kind: "step",
+    id: "resume",
+    sha: "f4@cutover",
+    runs: "UNPAUSE the project; re-register the Amphora webhook; release Stripe's held webhook",
+    needs: [M.m0033],
+    checks: "the first cron runs read as expected",
+    aborts: "—",
+  },
+];
+
+/** The migration files the runbook applies, in its order. */
+export const runbookMigrations = (steps: readonly RunbookStep[] = CUTOVER_RUNBOOK): MigrationFile[] =>
+  steps.flatMap((s) => (s.kind === "migration" ? [s.file] : []));
+
+/**
+ * Every inconsistency of the graph (empty when it holds):
+ *   - every F4 migration on disk (0017 on) is applied exactly once, in file order;
+ *   - every step's `needs` is applied before it — 0016a (main's, applied by
+ *     #58's runbook) counts as applied before the pause;
+ *   - every step's `before` comes after it.
+ */
+export function runbookProblems(onDisk: readonly MigrationFile[], steps: readonly RunbookStep[] = CUTOVER_RUNBOOK): string[] {
+  const problems: string[] = [];
+  const f4OnDisk = onDisk.filter((f) => f >= "0017").sort();
+  const applied = runbookMigrations(steps);
+  if (JSON.stringify(applied) !== JSON.stringify(f4OnDisk)) {
+    problems.push(`the runbook applies [${applied.join(", ")}] but drizzle/ holds [${f4OnDisk.join(", ")}] from 0017 on`);
+  }
+  const preApplied = new Set<MigrationFile>(onDisk.filter((f) => f < "0017"));
+  const seen = new Set<MigrationFile>(preApplied);
+  const position = new Map<MigrationFile, number>(applied.map((f) => [f, steps.findIndex((s) => s.kind === "migration" && s.file === f)]));
+  steps.forEach((s, i) => {
+    if (s.kind === "migration") {
+      seen.add(s.file);
+      return;
+    }
+    for (const need of s.needs) if (!seen.has(need)) problems.push(`${s.id} needs ${need}, not applied before it`);
+    if (s.before !== undefined) {
+      const at = position.get(s.before);
+      if (at === undefined) problems.push(`${s.id} must precede ${s.before}, which the runbook never applies`);
+      else if (at < i) problems.push(`${s.id} must precede ${s.before}, applied before it`);
+    }
+  });
+  return problems;
+}

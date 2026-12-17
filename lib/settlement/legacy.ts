@@ -28,7 +28,7 @@ import { orders, productsOrder } from "@/db/schema";
 import type { Product } from "@/types";
 import { approvalsOf, standingReconciliations, submissionOfRow, type ApprovalBasis } from "./ledger";
 import { liveParcelOfRow, recordLegacyParcel } from "@/lib/parcels/legacyParcel";
-import { withFrozenReturnMethod } from "@/lib/parcels/cutover";
+import { withFrozenReturnMethod } from "@/lib/parcels/frozenReturnMethod";
 import { isReconciled } from "@/lib/submissionStates";
 import { holdStartStatement } from "@/lib/stockHolds/start";
 import { replacementsOf } from "@/lib/stockHolds/replacements";
@@ -179,7 +179,9 @@ export async function recordApprovedLegacySubmission(cap: WriteCapability, appro
         built.terms,
         "accepted",
         sql`${noOwningSubmission(ids)} AND ${stillHeld} AND ${noLineDisposition(ids)}`,
-        submissionId
+        submissionId,
+        // A residual approval runs after drizzle/0031 (lib/cutover/runbook.ts): the final schema.
+        "final"
       )},
         link AS (
           INSERT INTO registration_links (registration_id, submission_id, order_id, shopify_return_id, decided_by, decision_id)

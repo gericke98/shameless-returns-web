@@ -1,5 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { settlementDatabase } from "./support/settlementDb";
+import { applyMigrations, settlementDatabase } from "./support/settlementDb";
+import { runbookMigrations } from "@/lib/cutover/runbook";
 import { sys } from "./support/verified";
 
 // F4-4a §6/§8 + rev 3: the cutover on PGlite fixtures of each prod shape —
@@ -7,10 +8,16 @@ import { sys } from "./support/verified";
 // locator, an ancient row with no return identity, two Shopify returns in one
 // Amphora record, and a manifest mismatch. Shopify and Amphora are fakes
 // injected as providers; the legacy terms are a fixed price (tested on their
-// own). Real SQL for everything else (every migration through 0018).
+// own). Real SQL for everything else.
+//
+// F4 cutover B6 (D1-A): each phase runs AT its own schema boundary, as the
+// runbook runs it (lib/cutover/runbook.ts). Every test starts at drizzle/0018
+// (the import phase), then moves the schema on with the runbook's own files:
+// 0019–0023 before the payments phase and `registration-ops bind`, the rest
+// before the final check.
 
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
-const env = settlementDatabase();
+let env = settlementDatabase({ through: "0018" });
 vi.mock("@/db/drizzle", async () =>
   (await import("./support/drizzleMock")).drizzleModule({
     get default() {
@@ -20,6 +27,12 @@ vi.mock("@/db/drizzle", async () =>
     readQuery: (s: any) => env.readQuery(s),
   } as any)
 );
+// The stock backfill's reads (after 0029): Amphora's stock and Shopify's SKUs, at their module boundaries.
+const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, failure: null as any, reads: 0 }));
+vi.mock("@/lib/server/amphoraStock", async () => (await import("./support/amphoraStockMock")).amphoraStockModule(stock));
+vi.mock("@/lib/lifecycle/variantSkus", () => ({
+  variantSkus: async (ids: readonly string[]) => Object.fromEntries(ids.map((id) => [id, `SKU-${id.split("/").pop()}`])),
+}));
 vi.mock("@/lib/settlement/legacyTerms", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/settlement/legacyTerms")>();
   return {
@@ -35,7 +48,7 @@ vi.mock("@/lib/settlement/legacyTerms", async (importOriginal) => {
         },
         lines: basket.map((r) => ({
           productsorder_id: r.id, shopify_line_item_id: `li-${r.id}`, fulfillment_line_item_id: `gid://shopify/FulfillmentLineItem/${r.id}`,
-          return_line_item_id: r.return_line_item_id, quantity: r.quantity, action: r.action, new_variant_id: null,
+          return_line_item_id: r.return_line_item_id, quantity: r.quantity, action: r.action, new_variant_id: r.new_variant_id ?? null,
           reason: null, notes: null, returned_cents: 5000, replacement_cents: 0, pay_cents: 4500, stripe_funded_cents: 0,
         })),
       },
@@ -147,9 +160,43 @@ async function fixtures() {
   ];
 }
 
+/** The import phase (after 0018, before 0019). */
 const cutover = async (write: boolean) =>
-  (await import("@/lib/parcels/cutover")).runCutover(sys as any, providers, { write });
+  (await import("@/lib/parcels/cutover")).runRegistrationImport(sys as any, providers, { write });
+/** The payments phase (after 0023). */
+const payments = async (write: boolean) =>
+  (await import("@/lib/parcels/cutover")).runPaymentEvidence(sys as any, providers, { write });
+/** The final check (every migration applied). */
+const final = async () => (await import("@/lib/parcels/cutover")).checkFinal();
 const ops = () => import("@/lib/parcels/ops");
+
+/** The runbook's migrations after 0018, applied to this test's database as far as `prefix`. */
+const AFTER_0018 = runbookMigrations().slice(runbookMigrations().indexOf("0018_parcel_registrations.sql") + 1);
+let applied = 0;
+async function advanceThrough(prefix: string) {
+  const upto = AFTER_0018.findIndex((f) => f.startsWith(prefix));
+  if (upto < 0) throw new Error(`no migration ${prefix}`);
+  await applyMigrations(env.pg, AFTER_0018.slice(applied, upto + 1));
+  applied = Math.max(applied, upto + 1);
+}
+const lastMigration = () => AFTER_0018[AFTER_0018.length - 1].slice(0, 4);
+
+/** Import: evidence, the operator's decisions, then every decision recorded by the historical import writer. */
+async function decideAndImport() {
+  await cutover(true); // evidence first (the sheet reads it)
+  const decided = await (await ops()).decide(sys as any, await operatorSheet(), "santi", { write: true });
+  const imported = await cutover(true);
+  return { decided, imported };
+}
+/** On to 0023 and the payments phase's Stripe evidence. */
+async function toPayments() {
+  await advanceThrough("0023");
+  return payments(true);
+}
+const csvOf = async (rows: Array<Record<string, string>>) => {
+  const { SHEET_COLUMNS } = await ops();
+  return [SHEET_COLUMNS.join(","), ...rows.map((r) => SHEET_COLUMNS.map((c) => (r as any)[c]).join(","))].join("\n") + "\n";
+};
 
 /** The operator's sheet: the suggestion taken, edited where a human must decide. */
 async function operatorSheet(): Promise<string> {
@@ -185,24 +232,30 @@ const state = async () => ({
   labels: await q(`SELECT id, registration_id IS NOT NULL AS bound FROM return_labels ORDER BY id`),
 });
 
-/** The full cutover to a state where every postcondition holds. */
+/**
+ * The full cutover, phase by phase at each boundary, to a state where every
+ * postcondition holds: import (0018) → 0019–0023 → payments + bind → the
+ * rest → final.
+ */
 async function cutOver() {
-  await cutover(true); // evidence first (the sheet reads it)
-  // F4: two passes — the parcels (and their legacy submissions) first, then
-  // the sheet lists each submission and its payment is decided by its id.
-  await (await ops()).decide(sys as any, await operatorSheet(), "santi", { write: true });
-  const decided = await (await ops()).decide(sys as any, await operatorSheet(), "santi", { write: true });
+  const { decided, imported } = await decideAndImport();
   await (await ops()).disposeRow(sys as any, { productsorderId: 51, disposition: "not-a-return", by: "santi", evidence: "2023 order, never shipped" }, { write: true });
   await (await ops()).disposeRow(sys as any, { productsorderId: 71, disposition: "paid-outside", by: "santi", evidence: "refunded in admin 2025-03" }, { write: true });
   await (await ops()).disposeSubject(sys as any, { orderId: "700", kind: "shopify_return", subjectId: gid("700"), disposition: "historical-settled", by: "santi", evidence: "closed by hand" }, { write: true });
-  return { decided, report: await cutover(true) };
+  const gate = await cutover(true);
+  await toPayments();
+  // The sheet now lists each legacy submission: its payment is decided by its id.
+  const bound = await (await ops()).bind(sys as any, await operatorSheet(), "santi", { write: true });
+  const paid = await payments(true);
+  await advanceThrough(lastMigration());
+  return { decided, imported, gate, bound, paid, report: await final() };
 }
 
-beforeAll(async () => {
-  await env.ready;
-});
+beforeAll(() => undefined);
 beforeEach(async () => {
-  await env.reset();
+  env = settlementDatabase({ through: "0018" });
+  await env.ready;
+  applied = 0;
   world.returns = {};
   world.amphora = [];
   world.reads = 0;
@@ -216,24 +269,29 @@ describe("cutover-registrations — dry run", () => {
     expect(report.orders).toBe(8);
     expect(world.reads).toBe(8);
     expect(report.ok).toBe(false);
-    expect(report.postconditions.a.map((r: any) => Number(r.id)).sort((x: number, y: number) => x - y)).toEqual([21, 31, 41, 51, 61, 62, 71, 411, 421]);
+    // The import phase gates on b–h only (D1-A): every census order still lacks its snapshot.
+    expect(Object.keys(report.postconditions)).toEqual(["b", "c", "d", "e", "f", "g", "h"]);
+    expect(report.postconditions.g.filter((r: any) => r.problem === "no snapshot").map((r: any) => r.id).sort())
+      .toEqual(["200", "300", "400", "410", "420", "500", "600", "700"]);
     expect(await q(`SELECT count(*)::int AS n FROM cutover_evidence`)).toEqual([{ n: 0 }]);
     expect(await q(`SELECT count(*)::int AS n FROM parcel_registrations`)).toEqual([{ n: 0 }]);
   });
 });
 
 describe("cutover-registrations — the decided cutover", () => {
-  it("every shape ends in a parcel or a disposition, and every postcondition holds", async () => {
-    const { decided, report } = await cutOver();
-    expect(decided.map((d) => [d.parcel, d.result.split(" ")[0]])).toEqual([
-      ["200-1", "recorded"],
-      ["300-1", "recorded"],
-      ["400-1", "recorded"],
-      ["410-1", "recorded"],
-      ["420-1", "recorded"],
-      ["600-1", "recorded"],
-      ["700-1", `held:manifest-mismatch:${gid("700")}:${rli(79)}:0-rows`],
+  it("every shape ends in a parcel or a disposition, and every postcondition holds — each phase at its boundary", async () => {
+    const { decided, imported, gate, paid, report } = await cutOver();
+    // D1-A: deciding records nothing; the import phase records through the historical import writer.
+    expect(decided.map((d) => [d.parcel, d.result])).toEqual(
+      ["200-1", "300-1", "400-1", "410-1", "420-1", "600-1", "700-1"].map((p) => [p, "decided"])
+    );
+    expect(imported.decisions.map((d) => d.outcome.split(" ")[0])).toEqual([
+      "recorded", "recorded", "recorded", "recorded", "recorded", "recorded",
+      `held:manifest-mismatch:${gid("700")}:${rli(79)}:0-rows`,
     ]);
+    expect(gate.postconditions).toEqual({ b: [], c: [], d: [], e: [], f: [], g: [], h: [] });
+    expect(gate.ok).toBe(true);
+    expect(paid.postconditions).toEqual({ j: [], k: [] });
     expect(report.postconditions).toEqual({ a: [], b: [], c: [], d: [], e: [], f: [], g: [], h: [], i: [], j: [], k: [] });
     expect(report.ok).toBe(true);
 
@@ -292,17 +350,18 @@ describe("cutover-registrations — the decided cutover", () => {
       { order_id: "600", payment_provenance: "free", stripe_payment_intent: null, payment_bound_by: "santi", decision: "free" },
       { order_id: "600", payment_provenance: "free", stripe_payment_intent: null, payment_bound_by: "santi", decision: "free" },
     ]);
-    expect((await cutover(true)).opsItems.unboundPayments).toEqual([]);
+    expect((await payments(true)).opsItems.unboundPayments).toEqual([]);
   });
 
   it("Q1 / F4: the `payment` column is prefilled only on the submission row of an order with one legacy submission and one Stripe payment", async () => {
     world.intents.pi_600 = intent("pi_600");
     await q(`UPDATE orders SET stripe_payment_intent = 'pi_600' WHERE id = '600'`);
     await cutover(true);
-    const { sheet, parseSheet, decide } = await ops();
+    const { sheet, parseSheet } = await ops();
     // Before any parcel is recorded there are no submissions: no payment cell at all.
     expect(parseSheet(await sheet()).every((r) => r.payment === "" && r.subject_kind !== "submission")).toBe(true);
-    await decide(sys as any, await operatorSheet(), "santi", { write: true });
+    await decideAndImport();
+    await toPayments();
     const rows = parseSheet(await sheet());
     const pay = (o: string) => rows.filter((r) => r.order_id === o && r.subject_kind === "submission").map((r) => r.payment);
     expect(pay("300")).toEqual(["pi_300"]);
@@ -316,17 +375,17 @@ describe("cutover-registrations — the decided cutover", () => {
   });
 
   it("Codex F4 repro: refund and credit submissions sharing one registration and Shopify return each get their own binding", async () => {
-    await cutover(true);
-    const { decide, sheet, parseSheet, SHEET_COLUMNS } = await ops();
-    await decide(sys as any, await operatorSheet(), "santi", { write: true });
+    await decideAndImport();
+    await toPayments();
+    const { bind, sheet, parseSheet, SHEET_COLUMNS } = await ops();
     // Legacy reconstruction's mixed tender: a second (credit) submission in 300's return and registration.
     const [a] = await q(`SELECT s.id, k.registration_id, k.shopify_return_id FROM return_submissions s
                            JOIN registration_links k ON k.submission_id = s.id WHERE s.order_id = '300'`);
     const [b] = await q(
-      `INSERT INTO return_submissions (email_locale, email_locale_basis, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
+      `INSERT INTO return_submissions (order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
          charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
          owed_cents, residual_cents, accepted_at)
-       SELECT 'es', 'request', order_id, state, provenance, 'credit', return_method, return_leg_cents, outbound_leg_cents,
+       SELECT order_id, state, provenance, 'credit', return_method, return_leg_cents, outbound_leg_cents,
          charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
          owed_cents, residual_cents, accepted_at FROM return_submissions WHERE id = $1 RETURNING id`,
       [a.id]
@@ -341,7 +400,7 @@ describe("cutover-registrations — the decided cutover", () => {
     }
     expect(rows.filter((r) => r.subject_kind === "submission").map((r) => r.subject_id).sort()).toEqual([a.id, b.id].sort());
     const csv = [SHEET_COLUMNS.join(","), ...rows.map((r) => SHEET_COLUMNS.map((c) => r[c]).join(","))].join("\n") + "\n";
-    const [out] = await decide(sys as any, csv, "santi", { write: true });
+    const [out] = await bind(sys as any, csv, "santi", { write: true });
     expect(out.result).toContain(`payment ${a.id}: paid pi_300`);
     expect(out.result).toContain(`payment ${b.id}: free`);
     expect(await q(`SELECT s.tender, s.payment_provenance, p.stripe_payment_intent FROM return_submissions s
@@ -352,9 +411,9 @@ describe("cutover-registrations — the decided cutover", () => {
   });
 
   it("F4: a submission row that is not a legacy submission of the parcel's returns is refused", async () => {
-    await cutover(true);
-    const { decide, sheet, parseSheet, SHEET_COLUMNS } = await ops();
-    await decide(sys as any, await operatorSheet(), "santi", { write: true });
+    await decideAndImport();
+    await toPayments();
+    const { bind, sheet, parseSheet, SHEET_COLUMNS } = await ops();
     const [foreign] = await q(`SELECT id FROM return_submissions WHERE order_id = '200'`);
     const rows = parseSheet(await sheet()).filter((r) => r.order_id === "300");
     for (const r of rows) {
@@ -362,51 +421,59 @@ describe("cutover-registrations — the decided cutover", () => {
       if (r.subject_kind === "submission") Object.assign(r, { subject_id: foreign.id, payment: "free" });
     }
     const csv = [SHEET_COLUMNS.join(","), ...rows.map((r) => SHEET_COLUMNS.map((c) => r[c]).join(","))].join("\n") + "\n";
-    expect((await decide(sys as any, csv, "santi", { write: true }))[0].result).toMatch(/^refused: submission .* is not a legacy submission/);
+    expect((await bind(sys as any, csv, "santi", { write: true }))[0].result).toMatch(/^refused: submission .* is not a legacy submission/);
     expect(await q(`SELECT payment_provenance FROM return_submissions WHERE id = $1`, [foreign.id])).toEqual([{ payment_provenance: null }]);
   });
 
   it("Q1: a payment that is not this order's succeeded Stripe read is refused and writes nothing", async () => {
-    await cutover(true);
-    const { decide, parseSheet, SHEET_COLUMNS } = await ops();
-    const csv = (rs: Array<Record<string, string>>) => [SHEET_COLUMNS.join(","), ...rs.map((r) => SHEET_COLUMNS.map((c) => r[c]).join(","))].join("\n") + "\n";
+    await decideAndImport();
+    await toPayments();
+    const { bind, parseSheet } = await ops();
     // On a Shopify return row a payment is refused outright (F4: it is decided per submission).
     const onReturn = parseSheet(await operatorSheet()).filter((r) => r.order_id === "300");
     onReturn.forEach((r) => r.subject_kind === "shopify_return" && (r.payment = "pi_300"));
-    expect((await decide(sys as any, csv(onReturn), "santi", { write: true }))[0].result).toMatch(/^refused: payment on a shopify_return row/);
-    expect(await q(`SELECT count(*)::int AS n FROM parcel_registrations`)).toEqual([{ n: 0 }]);
-    await decide(sys as any, csv(parseSheet(await operatorSheet()).filter((r) => r.order_id === "300")), "santi", { write: true });
+    expect((await bind(sys as any, await csvOf(onReturn), "santi", { write: true }))[0].result).toMatch(/payment on a shopify_return row/);
     const rows = parseSheet(await operatorSheet()).filter((r) => r.order_id === "300");
     const [sub300] = await q(`SELECT id FROM return_submissions WHERE order_id = '300'`);
     rows.forEach((r) => r.subject_kind === "submission" && (r.payment = "pi_other"));
-    expect((await decide(sys as any, csv(rows), "santi", { write: true }))[0].result).toMatch(/^refused: payment pi_other is not a Stripe payment read/);
-    // Read, but not succeeded: the parcel is recorded, the binding refused.
+    expect((await bind(sys as any, await csvOf(rows), "santi", { write: true }))[0].result).toMatch(/^refused: payment pi_other is not a Stripe payment read/);
+    // Read, but not succeeded: the binding is refused.
     await q(`UPDATE cutover_evidence SET payload = jsonb_set(payload, '{status}', '"canceled"') WHERE subject_id = 'pi_300'`);
     rows.forEach((r) => r.subject_kind === "submission" && (r.payment = "pi_300"));
-    expect((await decide(sys as any, csv(rows), "santi", { write: true }))[0].result)
-      .toMatch(new RegExp(`^recorded .*; payment ${sub300.id}: refused: payment-no-succeeded-stripe-evidence:pi_300`));
+    expect((await bind(sys as any, await csvOf(rows), "santi", { write: true }))[0].result)
+      .toMatch(new RegExp(`^payment ${sub300.id}: refused: payment-no-succeeded-stripe-evidence:pi_300`));
     expect(await q(`SELECT count(*)::int AS n FROM order_payments`)).toEqual([{ n: 0 }]);
     expect(await q(`SELECT payment_provenance FROM return_submissions WHERE order_id = '300'`)).toEqual([{ payment_provenance: null }]);
-    expect((await cutover(true)).postconditions.j).toContainEqual(expect.objectContaining({ problem: "paid-state submission with no payment and not free" }));
+    expect((await payments(true)).postconditions.j).toContainEqual(expect.objectContaining({ problem: "paid-state submission with no payment and not free" }));
   });
 
-  it("Q1: an unreadable PaymentIntent stops the census (no partial evidence)", async () => {
+  it("D1-A: a binding before the parcel is recorded is refused (decide records nothing)", async () => {
+    await cutover(true);
+    await (await ops()).decide(sys as any, await operatorSheet(), "santi", { write: true });
+    await toPayments();
+    const [out] = await (await ops()).bind(sys as any, await csvOf((await ops()).parseSheet(await operatorSheet()).filter((r) => r.order_id === "300")), "santi", { write: true });
+    expect(out.result).toMatch(/the parcel is not recorded yet/);
+  });
+
+  it("Q1: an unreadable PaymentIntent stops the payments phase (no partial evidence)", async () => {
     world.intents.pi_300 = "unreadable";
-    await expect(cutover(true)).rejects.toThrow(/Stripe PaymentIntent pi_300 unreadable/);
-    expect(await q(`SELECT count(*)::int AS n FROM cutover_evidence`)).toEqual([{ n: 0 }]);
+    await decideAndImport();
+    await advanceThrough("0023");
+    await expect(payments(true)).rejects.toThrow(/Stripe PaymentIntent pi_300 unreadable/);
+    expect(await q(`SELECT count(*)::int AS n FROM cutover_evidence WHERE subject_kind = 'stripe_payment'`)).toEqual([{ n: 0 }]);
   });
 
   it("Q1: a succeeded payment no submission owns is an ops item", async () => {
     world.intents.pi_400 = intent("pi_400");
     await q(`UPDATE orders SET stripe_payment_intent = 'pi_400' WHERE id = '400'`);
-    await cutover(true);
+    await decideAndImport();
+    await toPayments();
     // The operator decides 400's submission took no portal payment (the prefill is a suggestion).
-    const { decide, parseSheet, SHEET_COLUMNS } = await ops();
-    await decide(sys as any, await operatorSheet(), "santi", { write: true });
+    const { bind, parseSheet } = await ops();
     const rows = parseSheet(await operatorSheet()).map((r) => (r.order_id === "400" && r.subject_kind === "submission" ? { ...r, payment: "free" } : r));
-    await decide(sys as any, [SHEET_COLUMNS.join(","), ...rows.map((r) => SHEET_COLUMNS.map((c) => (r as any)[c]).join(","))].join("\n") + "\n", "santi", { write: true });
+    await bind(sys as any, await csvOf(rows), "santi", { write: true });
     expect(await q(`SELECT payment_provenance FROM return_submissions WHERE order_id = '400'`)).toEqual([{ payment_provenance: "free" }]);
-    expect((await cutover(true)).opsItems.unboundPayments).toEqual([
+    expect((await payments(true)).opsItems.unboundPayments).toEqual([
       { order_id: "400", stripe_payment_intent: "pi_400", amount: "500", currency: "eur" },
     ]);
   });
@@ -449,13 +516,14 @@ describe("cutover-registrations — the decided cutover", () => {
     await q(`UPDATE orders SET last_tracking_key = 'devuelto' WHERE id = '200'`);
     await q(`UPDATE orders SET last_tracking_key = 'received', last_tracking_locator = 'X' WHERE id = '300'`);
     await q(`UPDATE orders SET tracking_nudge_stage = 1 WHERE id = '400'`);
-    await cutover(true);
-    const { decide, sheet, parseSheet, SHEET_COLUMNS } = await ops();
+    await decideAndImport();
+    await toPayments();
+    const { bind, sheet, parseSheet } = await ops();
     // 300's prefilled confirmation is cleared by the operator: left unbound.
     const rows = parseSheet(await operatorSheet()).map((r) => (r.order_id === "300" ? { ...r, notification: "" } : r));
-    expect(parseSheet(await sheet()).filter((r) => r.order_id === "300").map((r) => r.notification)).toEqual(["received", "received"]);
-    await decide(sys as any, [SHEET_COLUMNS.join(","), ...rows.map((r) => SHEET_COLUMNS.map((c) => (r as any)[c]).join(","))].join("\n") + "\n", "santi", { write: true });
-    const report = await cutover(true);
+    expect(parseSheet(await sheet()).filter((r) => r.order_id === "300" && r.subject_kind !== "submission").map((r) => r.notification)).toEqual(["received", "received"]);
+    await bind(sys as any, await csvOf(rows), "santi", { write: true });
+    const report = await final();
     expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE registration_id IS NOT NULL`)).toEqual([{ n: 0 }]);
     expect(report.opsItems.unmappedHistory).toEqual([
       { order_id: "200", key: "devuelto", locator: "PQ200", registration_id: expect.any(String) },
@@ -490,8 +558,8 @@ describe("cutover-registrations — the decided cutover", () => {
     expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE kind = 'notify'`)).toEqual([{ n: 1 }]); // 200's historical only
   });
 
-  it("--write twice is identical", async () => {
-    await cutOver();
+  it("--write twice is identical (the import phase, at its boundary)", async () => {
+    await decideAndImport();
     const first = await state();
     const again = await cutover(true);
     expect(again.evidenceWritten).toBe(0);
@@ -503,7 +571,7 @@ describe("cutover-registrations — the decided cutover", () => {
 
 describe("cutover-registrations — each postcondition fails on its seeded violation", () => {
   const failsOn = async (letter: string) => {
-    const report = await cutover(true);
+    const report = await final();
     expect(report.ok).toBe(false);
     expect(report.postconditions[letter].length).toBeGreaterThan(0);
   };
@@ -542,7 +610,7 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
     await q(`UPDATE cutover_evidence SET payload = jsonb_set(payload, '{lines}', payload -> 'lines' || $1::jsonb)
               WHERE subject_kind = 'shopify_return' AND subject_id = $2`,
       [JSON.stringify([{ returnLineItemId: rli(39), quantity: 1, sku: "SKU-39" }]), gid("300")]);
-    const report = await cutover(true);
+    const report = await final();
     expect(report.postconditions.c).toContainEqual(expect.objectContaining({ problem: "manifest line with 0 local rows", detail: rli(39) }));
   });
 
@@ -557,13 +625,13 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
                  VALUES ('es', 'order-record', '99999999-9999-4999-8999-999999999999', '300', 'legacy', 'live', $1)`, [d.id]);
       });
     await q(`UPDATE parcel_lines SET registration_id = '99999999-9999-4999-8999-999999999999', submission_id = NULL WHERE productsorder_id = 31`);
-    const report = await cutover(true);
+    const report = await final();
     expect(report.postconditions.c).toContainEqual(expect.objectContaining({ problem: "manifest line not in its return's registration", detail: rli(31) }));
   });
 
   it("(c) Codex F7: a return in a registration AND disposed is not exactly one", async () => {
     await (await ops()).disposeSubject(sys as any, { orderId: "300", kind: "shopify_return", subjectId: gid("300"), disposition: "duplicate-record", by: "santi", evidence: "x" }, { write: true });
-    const report = await cutover(true);
+    const report = await final();
     expect(report.postconditions.c).toContainEqual(expect.objectContaining({ problem: "shopify return: 1 registrations + 1 dispositions", subject: gid("300") }));
   });
 
@@ -596,7 +664,7 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
     await order("800");
     await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64) VALUES ('800', 'PQ800', 'x')`);
     // The census reads it but this run is a dry run of the snapshot: read-only check.
-    const report = await cutover(false);
+    const report = await final();
     expect(report.postconditions.g.length).toBeGreaterThan(0);
   });
 
@@ -620,7 +688,7 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
     // (A rerun would read Stripe again and store it: check the database as it stands.)
     await q(`DELETE FROM cutover_evidence WHERE subject_kind = 'stripe_payment'`);
     const { checkPostconditions } = await import("@/lib/parcels/cutover");
-    expect((await checkPostconditions()).j).toEqual([{ problem: "snapshot PaymentIntent with no Stripe evidence", id: "300" }]);
+    expect((await checkPostconditions("final")).j).toEqual([{ problem: "snapshot PaymentIntent with no Stripe evidence", id: "300" }]);
   });
 
   it("(i) Codex F3: a done exchange's residual is enumerated from the database, classified, and must be decided", async () => {
@@ -636,7 +704,7 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
     await q(`INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request, state)
              VALUES (gen_random_uuid(), '66666666-6666-4666-8666-000000000001', 'exchange_order', 'exchange:i', '{25}', '{}', 'done')`);
     // Unclassified: the census never saw it.
-    let report = await cutover(true);
+    let report = await final();
     expect(report.postconditions.i).toEqual([{ problem: "not classified", id: 25 }]);
     // The census (reconcile-legacy --population residual-census --write) finds €40 admissible.
     const { residualCensusPopulation } = await import("@/lib/settlement/reconcile");
@@ -644,12 +712,107 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
       .toEqual([{ productsorderId: 25 }]);
     const { recordResidualCensus } = await import("@/lib/parcels/cutover");
     await recordResidualCensus(sys as any, [{ productsorderId: 25, orderId: "200", admits: true, basis: "swap", capCents: 4000, cls: "paid", reason: null }], "santi");
-    report = await cutover(true);
+    report = await final();
     expect(report.postconditions.i).toEqual([{ problem: "admitted residual undecided", id: 25 }]);
     // Decided: no payment, recorded with evidence.
     expect(await (await ops()).disposeRow(sys as any, { productsorderId: 25, disposition: "no-payment-decided", by: "santi", evidence: "customer agreed" }, { write: true }))
       .toMatch(/^disposed/);
-    report = await cutover(true);
+    report = await final();
     expect(report.postconditions.i).toEqual([]);
+  });
+});
+
+// ── D1-A: the cutover SEQUENCE, each step at its schema boundary ─────────────
+// The runbook (lib/cutover/runbook.ts) run on PGlite with the files that ship:
+// legacy paid and free submissions, a legacy EXCHANGE basket (no hold at import;
+// the ONE owner of historical stock initialization, the backfill after 0029,
+// plans it and is complete afterwards), historical notifications bound after
+// 0023, a tracking collision stopped before 0021, and the activation inventory
+// seeing the cutover's own durable work.
+describe("D1-A: the cutover sequence, step by step", () => {
+  const V = "gid://shopify/ProductVariant/88";
+  /** A legacy exchange: Amphora record, Shopify return, a CAMBIO row. */
+  async function legacyExchange() {
+    await order("800");
+    await q(
+      `INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price, quantity, changed,
+         action, confirmed, return_id, return_line_item_id, refunded, credit, new_variant_id)
+       VALUES (81, '800', 'li-81', 'p', 't', 'M', 'v', '50.00', 1, true, 'CAMBIO', true, $1, $2, false, false, $3)`,
+      [gid("800"), rli(81), V]
+    );
+    world.returns["800"] = [{ id: gid("800"), status: "OPEN", lines: manifestOf([81]) }];
+    world.amphora.push(record("RET 800", "800"));
+  }
+  const tableExists = async (t: string) => (await q(`SELECT to_regclass($1) IS NOT NULL AS ok`, [t]))[0].ok;
+
+  it("import at 0018 starts no stock hold; after 0029 the backfill plans the legacy exchange's hold, writes it, and plans nothing more", async () => {
+    await legacyExchange();
+    stock.available = {};
+    const { imported } = await decideAndImport();
+    expect(imported.decisions.map((d: any) => d.outcome.split(" ")[0]).filter((o: string) => o === "recorded")).toHaveLength(7);
+    expect(await q(`SELECT count(*)::int AS n FROM return_submissions WHERE order_id = '800'`)).toEqual([{ n: 1 }]);
+    // The import writer runs on 0018's schema: there is no hold table to write, and it wrote no language.
+    expect(await tableExists("amphora_stock_holds")).toBe(false);
+    expect(await q(`SELECT column_name FROM information_schema.columns WHERE table_name = 'return_submissions' AND column_name = 'email_locale'`)).toEqual([]);
+
+    await (await ops()).disposeRow(sys as any, { productsorderId: 51, disposition: "not-a-return", by: "santi", evidence: "e" }, { write: true });
+    await (await ops()).disposeRow(sys as any, { productsorderId: 71, disposition: "paid-outside", by: "santi", evidence: "e" }, { write: true });
+    await (await ops()).disposeSubject(sys as any, { orderId: "700", kind: "shopify_return", subjectId: gid("700"), disposition: "historical-settled", by: "santi", evidence: "e" }, { write: true });
+    expect((await cutover(true)).ok).toBe(true);
+    await toPayments();
+    await (await ops()).bind(sys as any, await operatorSheet(), "santi", { write: true });
+    expect((await payments(true)).ok).toBe(true);
+    await advanceThrough(lastMigration());
+
+    // 0030's census gave every imported submission its language.
+    expect(await q(`SELECT count(*)::int AS n FROM return_submissions WHERE email_locale IS NULL`)).toEqual([{ n: 0 }]);
+    // stock-backfill: ONE owner of historical stock initialization.
+    const { planBackfill, writeBackfill } = await import("@/lib/stockHolds/backfill");
+    const { systemTarget } = await import("@/lib/server/identity");
+    const [exchange] = await q(`SELECT id FROM return_submissions WHERE order_id = '800'`);
+    expect(await q(`SELECT count(*)::int AS n FROM amphora_stock_holds`)).toEqual([{ n: 0 }]);
+    const plan = await planBackfill();
+    expect(plan).toMatchObject({ ok: true, decisions: [{ verdict: "hold", line: { submissionId: exchange.id, productsorderId: 81 } }] });
+    await writeBackfill((o) => systemTarget(o, "backfill-stock-holds"), (plan as any).decisions);
+    // Completeness postcondition: the second dry run plans nothing.
+    expect(await planBackfill()).toEqual({ ok: true, decisions: [] });
+    // The hold's reserve is durable work, undispatched: nothing executed.
+    const [hold] = await q(`SELECT id, state FROM amphora_stock_holds WHERE submission_id = $1`, [exchange.id]);
+    expect(hold.state).toBe("requested");
+    const [reserve] = await q(`SELECT id, state FROM shipment_effects WHERE stock_hold_id = $1 AND kind = 'amphora_reserve'`, [hold.id]);
+    expect(reserve.state).toBe("undispatched");
+
+    expect((await final()).ok).toBe(true);
+
+    // D4-A: the activation inventory sees the cutover's own work; unsigned, it blocks resume.
+    const { judgeActivation, takeInventory, draftRecord } = await import("@/lib/cutover/activation");
+    const inv = await takeInventory();
+    expect(inv.populations.find((p) => p.id === "stock-holds")!.items).toContain(String(hold.id));
+    expect(inv.populations.find((p) => p.id === "lifecycle-effects")!.items).toContain(String(reserve.id));
+    expect(judgeActivation(inv, { signedBy: "santi", evidence: "e", expected: {} }).pass).toBe(false);
+    const record = draftRecord(inv);
+    for (const e of Object.values(record.expected)) e!.why = "reviewed";
+    expect(judgeActivation(await takeInventory(), { ...record, signedBy: "santi", evidence: "e" }).pass).toBe(true);
+  });
+
+  it("a tracking collision under 0021's canonical key stops 0021 (nothing changed); releasing the number by hand lets it apply", async () => {
+    await decideAndImport();
+    await advanceThrough("0020");
+    // Order 410's attempt verified as NACEX "TRK-400": 0020's key (whitespace only) differs from
+    // order 400's TRK400, 0021's canonical key collides.
+    expect(await q(`SELECT count(*)::int AS n FROM tracking_attempts WHERE locator = 'TRK400' AND state = 'verified'`)).toEqual([{ n: 1 }]);
+    const [other] = await q(
+      `UPDATE tracking_attempts SET locator = 'TRK-400', carrier = 'NACEX', state = 'verified', decided_by = 'ops', decided_at = now()
+        WHERE locator = 'TRK410' RETURNING id`
+    );
+    await expect(advanceThrough("0021")).rejects.toThrow(/0021: two attempts claim the same carrier number/);
+    expect(await q(`SELECT column_name FROM information_schema.columns WHERE table_name = 'tracking_attempts' AND column_name = 'auto_check'`)).toEqual([]);
+
+    // The runbook's abort: registration-ops release-number, then 0021 again.
+    const { releaseTrackingNumber } = await import("@/lib/selfTracking");
+    const { systemTarget } = await import("@/lib/server/identity");
+    expect(await releaseTrackingNumber(systemTarget("410", "registration-ops"), String(other.id), "santi", "duplicate spelling of TRK400")).toBe(true);
+    await advanceThrough("0021");
+    expect(await q(`SELECT column_name FROM information_schema.columns WHERE table_name = 'tracking_attempts' AND column_name = 'auto_check'`)).toHaveLength(1);
   });
 });

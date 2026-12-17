@@ -1,0 +1,75 @@
+import { readdirSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { CUTOVER_RUNBOOK, runbookMigrations, runbookProblems, type RunbookStep } from "@/lib/cutover/runbook";
+
+// F4 cutover B6 (D1-A): the runbook is one complete dependency graph, checked
+// against itself and against the migrations that ship (drizzle/).
+
+const onDisk = readdirSync("drizzle").filter((f) => f.endsWith(".sql")).sort();
+const stepAt = (id: string) => CUTOVER_RUNBOOK.findIndex((s) => s.kind === "step" && s.id === id);
+const migrationAt = (file: string) => CUTOVER_RUNBOOK.findIndex((s) => s.kind === "migration" && s.file === file);
+
+describe("the F4 cutover runbook (D1-A)", () => {
+  it("holds against drizzle/ on disk: every F4 migration once, in file order; every need before; every `before` after", () => {
+    expect(runbookProblems(onDisk)).toEqual([]);
+    expect(runbookMigrations()).toEqual(onDisk.filter((f) => f >= "0017"));
+  });
+
+  it("orders the D1 boundaries: stray gate before 0017, the import before 0019, bind after 0023, residuals and the backfill on the final schema", () => {
+    expect(stepAt("stray-command")).toBeLessThan(stepAt("stray-gate"));
+    expect(stepAt("stray-gate")).toBeLessThan(migrationAt("0017_return_lifecycle.sql"));
+    expect(migrationAt("0018_parcel_registrations.sql")).toBeLessThan(stepAt("import-evidence"));
+    expect(stepAt("import-record")).toBeLessThan(migrationAt("0019_parcel_registrations_validate.sql"));
+    expect(stepAt("tracking-collisions")).toBeLessThan(migrationAt("0021_track17_auto_check.sql"));
+    expect(migrationAt("0023_submission_payments.sql")).toBeLessThan(stepAt("payment-evidence"));
+    expect(stepAt("bind")).toBeLessThan(migrationAt("0024_payment_refunds.sql"));
+    expect(stepAt("drain-registration-commands")).toBeLessThan(migrationAt("0026_cancel_commands_and_collection.sql"));
+    const last = migrationAt(onDisk.at(-1)!);
+    for (const id of ["residual-decisions", "stock-backfill", "collection", "final-postconditions", "prearm-report"]) {
+      expect(stepAt(id)).toBeGreaterThan(last);
+    }
+  });
+
+  it("D4-A: the activation inventory runs after the last authorized writer and again immediately before resume", () => {
+    const ids = CUTOVER_RUNBOOK.flatMap((s) => (s.kind === "step" ? [s.id] : []));
+    expect(ids.slice(-5)).toEqual(["activation-inventory", "verify-activation", "deploy", "activation-inventory-final", "resume"]);
+    for (const writer of ["residual-decisions", "stock-backfill", "collection"]) {
+      expect(stepAt(writer)).toBeLessThan(stepAt("activation-inventory"));
+    }
+  });
+
+  it("every command step names the sha it runs, what it checks and what aborts it", () => {
+    for (const s of CUTOVER_RUNBOOK) {
+      expect(s.checks.trim()).not.toBe("");
+      expect(s.aborts.trim()).not.toBe("");
+      if (s.kind === "step") expect(["main@cutover", "f4@cutover", "none"]).toContain(s.sha);
+    }
+    // Main's stray command runs on main's code; everything after the pause on F4's.
+    expect((CUTOVER_RUNBOOK[stepAt("stray-command")] as Extract<RunbookStep, { kind: "step" }>).sha).toBe("main@cutover");
+    expect((CUTOVER_RUNBOOK[stepAt("stray-gate")] as Extract<RunbookStep, { kind: "step" }>).sha).toBe("f4@cutover");
+  });
+
+  it("finds a migration on disk the runbook never applies", () => {
+    expect(runbookProblems([...onDisk, "0099_future.sql"])[0]).toMatch(/drizzle\/ holds .*0099_future\.sql/);
+  });
+
+  it("finds a step that reads a migration applied after it", () => {
+    const steps = CUTOVER_RUNBOOK.map((s) =>
+      s.kind === "step" && s.id === "import-record" ? { ...s, needs: [...s.needs, "0029_amphora_stock_holds.sql"] } : s
+    );
+    expect(runbookProblems(onDisk, steps)).toEqual(["import-record needs 0029_amphora_stock_holds.sql, not applied before it"]);
+  });
+
+  it("finds a step placed after the migration it must precede", () => {
+    const i = stepAt("tracking-collisions");
+    const moved = [...CUTOVER_RUNBOOK];
+    const [step] = moved.splice(i, 1);
+    moved.splice(migrationAt("0022_self_woken_attempt.sql"), 0, step); // now after 0021
+    expect(runbookProblems(onDisk, moved)).toEqual(["tracking-collisions must precede 0021_track17_auto_check.sql, applied before it"]);
+  });
+
+  it("finds a `before` the runbook never applies", () => {
+    const steps = CUTOVER_RUNBOOK.map((s) => (s.kind === "step" && s.id === "bind" ? { ...s, before: "0098_gone.sql" } : s));
+    expect(runbookProblems(onDisk, steps)).toEqual(["bind must precede 0098_gone.sql, which the runbook never applies"]);
+  });
+});

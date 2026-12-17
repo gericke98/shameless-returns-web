@@ -547,7 +547,7 @@ async function main() {
     ? await db.select().from(orders).where(inArray(orders.id, allOrderIds))
     : [];
   // The legacy lane is a frozen order column (F4-2 §9): read through its one reader.
-  const { withFrozenReturnMethod } = await import("@/lib/parcels/cutover");
+  const { withFrozenReturnMethod } = await import("@/lib/parcels/frozenReturnMethod");
   const orderMetaById = new Map(
     await Promise.all(orderMeta.map(async (o) => [o.id, await withFrozenReturnMethod(o)] as const))
   );

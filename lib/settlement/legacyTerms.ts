@@ -18,6 +18,7 @@ import { readReturnFacts } from "./facts";
 import { returnOwnerProblem } from "./returnOwnership";
 import { isReconciled, ownsItsLines } from "@/lib/submissionStates";
 import { orderRecordLanguage } from "@/lib/emailLanguage";
+import type { WriterSchema } from "@/lib/cutover/writerSchema";
 
 type Row = typeof productsOrder.$inferSelect;
 
@@ -29,7 +30,7 @@ function ownerProblem(basket: Row[], returnOrderGid: string): string | null {
 }
 /**
  * A legacy order with the lane it recorded before cutover — the frozen
- * `orders.return_method` (§9), read only by lib/parcels/cutover.ts
+ * `orders.return_method` (§9), read only by lib/parcels/frozenReturnMethod.ts
  * `withFrozenReturnMethod`. Required here so every legacy caller reads it
  * through that one reader (the compiler finds them).
  */
@@ -172,25 +173,28 @@ export function legacySubmissionCtes(
   state: "accepted" | "reconciled",
   guard: SQL,
   /** The submission's id when the caller must name it; Postgres picks one otherwise. */
-  id?: string
+  id: string | undefined,
+  /** The schema this insert runs against (lib/cutover/writerSchema.ts). */
+  schema: WriterSchema
 ): SQL {
   const a = terms.agreement;
   // D11-A (drizzle/0030): a legacy submission records a return made before
   // the portal stored a language per agreement — it takes the census rule,
-  // the order's stored language (lib/emailLanguage.ts).
+  // the order's stored language (lib/emailLanguage.ts). D1-A: the historical
+  // import runs before 0030 exists; 0030's census assigns that same rule.
   const language = orderRecordLanguage(sql`${order.id}`);
+  const languageColumns = schema === "final" ? sql`, email_locale, email_locale_basis` : sql``;
+  const languageValues = schema === "final" ? sql`, ${language.locale}, ${language.basis}` : sql``;
   return sql`
       ins AS (
         INSERT INTO return_submissions (
           id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
           charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
-          stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at,
-          email_locale, email_locale_basis)
+          stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at${languageColumns})
         SELECT ${id ? sql`${id}::uuid` : sql`gen_random_uuid()`}, ${order.id}, ${state}, 'legacy', ${terms.tender}, ${order.frozenReturnMethod ?? "LEGACY"},
                ${a.returnLegCents}, ${a.outboundLegCents}, ${a.chargedFeeCents},
                ${a.returnedValueCents}, ${a.replacementValueCents}, ${a.netCents},
-               ${a.stripeChargeCents}, ${a.waivedCents}, ${a.owedCents}, ${a.residualCents}, now(),
-               ${language.locale}, ${language.basis}
+               ${a.stripeChargeCents}, ${a.waivedCents}, ${a.owedCents}, ${a.residualCents}, now()${languageValues}
          WHERE ${guard}
         RETURNING id, state
       ),

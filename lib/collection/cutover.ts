@@ -81,7 +81,7 @@ export type CensusEntry = {
 };
 
 export type ApplyOutcome =
-  | { registrationId: string; outcome: "planned"; requestId: string; askId: string }
+  | { registrationId: string; outcome: "planned"; requestId: string; askId: string; noticeId: string | null }
   | { registrationId: string; outcome: "already-requested" }
   | { registrationId: string; outcome: "refused"; reason: string }
   | { registrationId: string; outcome: "skipped"; reason: string };
@@ -177,13 +177,19 @@ export async function collectionCensus(readAmphora: AmphoraReturnReader): Promis
 /**
  * Apply the APPROVED census. Each `plan` entry: one transaction under the
  * parcel's frozen-member locks (see the head). `mint`: the entry point's
- * credential per order. `start`: the ask's executor after the commit (a
- * failed start is recovery's).
+ * credential per order.
+ *
+ * F4 cutover B6 (plan 2026-12-16 R2-5, Rev 3 D5-A): apply PLANS durable work
+ * and starts NOTHING. It runs inside the cutover pause, before the activation
+ * inventory: the request and its ask are written (the ask `undispatched`),
+ * verified by `verifyCollectionApply`, named in the cutover record, and the
+ * ask is dispatched only after resume, by F4's existing recovery machinery
+ * (lifecycle-recovery's unplanned phase, lib/lifecycle/recovery.ts
+ * unplannedEffectsToRecover) — never by Workflow `start()` from this script.
  */
 export async function applyCollectionCutover(
   mint: (orderId: string) => VerifiedOrderId,
-  approved: readonly CensusEntry[],
-  start: (job: VerifiedOrderId, effectId: string) => Promise<unknown>
+  approved: readonly CensusEntry[]
 ): Promise<ApplyOutcome[]> {
   const out: ApplyOutcome[] = [];
   for (const entry of approved) {
@@ -234,12 +240,13 @@ export async function applyCollectionCutover(
     const [plan] = results[results.length - 2] ?? [];
     const [state] = results[results.length - 1] ?? [];
     if (plan?.request_id) {
-      out.push({ registrationId: entry.registrationId, outcome: "planned", requestId: String(plan.request_id), askId: String(plan.ask_id) });
-      try {
-        await start(job, String(plan.ask_id));
-      } catch (error) {
-        console.error(`[collection-cutover] ask ${plan.ask_id} not started (recovery will):`, error);
-      }
+      out.push({
+        registrationId: entry.registrationId,
+        outcome: "planned",
+        requestId: String(plan.request_id),
+        askId: String(plan.ask_id),
+        noticeId: plan.notice_id ? String(plan.notice_id) : null,
+      });
       continue;
     }
     const truthy = (v: unknown) => v === true || v === "t";
@@ -250,6 +257,45 @@ export async function applyCollectionCutover(
     else if (!truthy(state.same_order)) out.push({ registrationId: entry.registrationId, outcome: "refused", reason: "order-id-differs" });
     else if (!truthy(state.collectible)) out.push({ registrationId: entry.registrationId, outcome: "refused", reason: "not-collectible" });
     else out.push({ registrationId: entry.registrationId, outcome: "refused", reason: "not-planned" });
+  }
+  return out;
+}
+
+/** One planned entry, read back by its ids (D5-A): durable, and nothing dispatched. */
+export type AppliedCheck = {
+  registrationId: string;
+  requestId: string;
+  askId: string;
+  noticeId: string | null;
+  /** The request exists for this parcel; the ask is its, undispatched, never dispatched; the notice (if any) is the parcel's. */
+  ok: boolean;
+  problems: string[];
+};
+
+/** Read back every `planned` outcome by its request, ask and notice ids. Read-only. */
+export async function verifyCollectionApply(outcomes: readonly ApplyOutcome[]): Promise<AppliedCheck[]> {
+  const out: AppliedCheck[] = [];
+  for (const o of outcomes) {
+    if (o.outcome !== "planned") continue;
+    const problems: string[] = [];
+    const [request] = rowsOf(
+      await readQuery(sql`SELECT id, registration_id FROM collection_requests WHERE id = ${o.requestId}::uuid`)
+    );
+    if (!request) problems.push(`no request ${o.requestId}`);
+    else if (String(request.registration_id) !== o.registrationId) problems.push(`request ${o.requestId} is parcel ${request.registration_id}'s`);
+    const [ask] = rowsOf(
+      await readQuery(sql`SELECT id, state, dispatched_at, collection_request_id FROM shipment_effects WHERE id = ${o.askId}::uuid`)
+    );
+    if (!ask) problems.push(`no ask ${o.askId}`);
+    else {
+      if (String(ask.collection_request_id) !== o.requestId) problems.push(`ask ${o.askId} is not request ${o.requestId}'s`);
+      if (ask.state !== "undispatched" || ask.dispatched_at !== null) problems.push(`ask ${o.askId} is ${ask.state}${ask.dispatched_at ? " (dispatched)" : ""}: it must wait for activation`);
+    }
+    if (o.noticeId) {
+      const [notice] = rowsOf(await readQuery(sql`SELECT registration_id FROM shipment_effects WHERE id = ${o.noticeId}::uuid`));
+      if (!notice || String(notice.registration_id) !== o.registrationId) problems.push(`notice ${o.noticeId} is not parcel ${o.registrationId}'s`);
+    }
+    out.push({ registrationId: o.registrationId, requestId: o.requestId, askId: o.askId, noticeId: o.noticeId, ok: problems.length === 0, problems });
   }
   return out;
 }

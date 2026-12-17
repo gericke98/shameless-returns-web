@@ -267,7 +267,7 @@ describe("operator attachment (the same identity rule)", () => {
     expect(await attach(hold.id, "API 9")).toMatchObject({ ok: false });
     expect(await conflicts()).toMatchObject([{ kind: "ambiguous", observed_ids: ["API 8", "API 9"], source: "stock-hold-attach" }]);
     providers.amphoraOrders.delete("API 8");
-    expect(await attach(hold.id, "API 9")).toMatchObject({ ok: false, reason: expect.stringMatching(/recorded identity conflict/) });
+    expect(await attach(hold.id, "API 9")).toMatchObject({ ok: false, reason: expect.stringMatching(/undecided identity conflict/) });
   });
 
   it("the order is already another hold's: taken — refused, recorded; the unique index backs it", async () => {

@@ -31,7 +31,7 @@ import { getProducts } from "@/db/queries";
 import { orders, productsOrder } from "@/db/schema";
 import type { WriteCapability } from "@/lib/server/identity";
 import { rowHolders, rowLocks, withFrozenMembers } from "./locks";
-import { withFrozenReturnMethod } from "./cutover";
+import { withFrozenReturnMethod } from "./frozenReturnMethod";
 import { standingReconciliations, submissionOfRow } from "@/lib/settlement/ledger";
 import type { Product } from "@/types";
 import { holdStartStatement, type Replacement } from "@/lib/stockHolds/start";
@@ -47,6 +47,7 @@ import {
   type LegacyDeps,
 } from "@/lib/settlement/legacyTerms";
 import { orderRecordLanguage } from "@/lib/emailLanguage";
+import type { WriterSchema } from "@/lib/cutover/writerSchema";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -160,7 +161,29 @@ async function settledRows(ids: number[]): Promise<Set<number>> {
   return new Set(rows.map((r) => Number(r.id)));
 }
 
+/**
+ * The LIVE writer (final schema): an operator's decision recorded after the
+ * cutover (`registration-ops record`). Each new accepted submission's
+ * exchange lines are held at Amphora in the same transaction, and the parcel
+ * and its submissions record their email language.
+ */
 export async function recordLegacyParcel(cap: WriteCapability, decisionId: string): Promise<LegacyParcelResult> {
+  return legacyParcel(cap, decisionId, "final");
+}
+
+/**
+ * The HISTORICAL IMPORT (F4 cutover B6, D1-A): the same decision recorded by
+ * the registration import, between drizzle/0018 and 0019 (lib/cutover/
+ * runbook.ts). It writes only what exists at that boundary — no language
+ * (0030's census assigns the same rule), no stock hold (the backfill after
+ * 0029 is the one owner of historical stock initialization). See
+ * lib/cutover/writerSchema.ts.
+ */
+export async function importLegacyParcel(cap: WriteCapability, decisionId: string): Promise<LegacyParcelResult> {
+  return legacyParcel(cap, decisionId, "historical-import");
+}
+
+async function legacyParcel(cap: WriteCapability, decisionId: string, schema: WriterSchema): Promise<LegacyParcelResult> {
   const [decision] = rowsOf(
     await readQuery(sql`SELECT id, order_id, payload, decided_by FROM parcel_decisions WHERE id = ${decisionId}`)
   );
@@ -243,17 +266,22 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
       quantity: manifest.get(po)!.line.quantity,
     }));
     submissions.push(submissionId);
-    const { replacements, noSku } = await replacementsOf(
-      built.terms.lines.map((l) => ({ productsorderId: l.productsorder_id, action: l.action, newVariantId: l.new_variant_id }))
-    );
-    unheld.push(...noSku);
-    holdStarts.push(holdStartStatement(submissionId, orderId, replacements satisfies Replacement[], sql`true`));
+    // The historical import holds nothing: the backfill after drizzle/0029 owns
+    // historical stock initialization (lib/cutover/writerSchema.ts).
+    if (schema === "final") {
+      const { replacements, noSku } = await replacementsOf(
+        built.terms.lines.map((l) => ({ productsorderId: l.productsorder_id, action: l.action, newVariantId: l.new_variant_id }))
+      );
+      unheld.push(...noSku);
+      holdStarts.push(holdStartStatement(submissionId, orderId, replacements satisfies Replacement[], sql`true`));
+    }
     writes.push(sql`WITH ${legacySubmissionCtes(
       order,
       built.terms,
       "accepted",
       sql`${noOwningSubmission(basketIds)} AND ${noStandingReconciliation(basketIds)} AND ${noLineDisposition(basketIds)}`,
-      submissionId
+      submissionId,
+      schema
     )},
       link AS (
         INSERT INTO registration_links (registration_id, submission_id, order_id, shopify_return_id, decided_by, decision_id)
@@ -315,12 +343,13 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
       // (the rows' live ones and this decision's), then the rows themselves.
       ...rowLocks(ids, holders, [registrationId]),
       sql`
-        INSERT INTO parcel_registrations (id, order_id, origin, decision_id, amphora_return_id, locator, carrier, carrier_url, status,
-                                          email_locale, email_locale_basis)
+        INSERT INTO parcel_registrations (id, order_id, origin, decision_id, amphora_return_id, locator, carrier, carrier_url, status
+                                          ${schema === "final" ? sql`, email_locale, email_locale_basis` : sql``})
         VALUES (${registrationId}, ${orderId}, 'legacy', ${decisionId}, ${payload.amphoraReturnId}, ${facts.locator},
-                ${facts.carrier}, ${facts.carrierUrl}, ${facts.status},
-                -- D11-A (drizzle/0030): a legacy parcel's language is the census rule's.
-                ${legacyLanguage.locale}, ${legacyLanguage.basis})
+                ${facts.carrier}, ${facts.carrierUrl}, ${facts.status}
+                -- D11-A (drizzle/0030): a legacy parcel's language is the census rule's
+                -- (the historical import leaves it to 0030's census: the same rule).
+                ${schema === "final" ? sql`, ${legacyLanguage.locale}, ${legacyLanguage.basis}` : sql``})
         ON CONFLICT (id) DO NOTHING`,
       sql`SELECT id FROM parcel_registrations WHERE id = ${registrationId} AND decision_id = ${decisionId} FOR UPDATE`,
       ...writes,

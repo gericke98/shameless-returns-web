@@ -391,3 +391,52 @@ commands.** The approval file does NOT name a payment.
   that cannot be bound, `dispose-notification` dry, then `--write`.
 
 **Open after Rev 4:** none for Santi. Then: the B8 rehearsal on a Neon branch restored from prod.
+
+### Rev 4, round 2 — after Codex's review of `b1dad22..d585f6c` (17 Dec)
+
+The review is saved as `2026-12-16-f4-merge-main/codex_r2_review.md` (final answer after the last `codex` line).
+Verdict NOT READY: three P1 and three P2 findings, all PATCH. Each is fixed by the rule it names.
+
+**R2-P1-1. The sheet separates suggestions from decisions.**
+- New columns `suggested_payment` and `suggested_notification`. The old prefills move there, next to `suggested_parcel`.
+- `payment` and `notification` are now decision columns only. `sheet` fills them only from what is RECORDED:
+  - `payment` on a submission row: `free`, or the PaymentIntent of its bound `order_payments` row;
+  - `notification` on the evidence rows of the parcel whose registration the history row is bound to.
+- An unbound, undisposed history row is only ever a suggestion. A person copies it into `notification` to accept it.
+  A cleared or rejected suggestion therefore never comes back as a decision.
+- *Supersedes:* the Q1/Q4 prefills in the `payment` / `notification` columns (`sheet` doc, Rev 4 A6b step 2 wording).
+
+**R2-P1-2. The sheet exports the recorded parcel, never a re-derivation.**
+- Once a parcel decision is recorded, its evidence rows carry the recorded payload's `method`, `amphora_return_id` and
+  `label_id`. They are no longer the evidence-based suggestion, which made a SELF parcel with an Amphora ticket come
+  back as AMPHORA.
+
+**R2-P1-3. Refusals are typed, and any refusal exits 1.**
+- Every sheet command outcome (`decide`, `bind`) and `dispose-notification` carries `refused: string[]`.
+- The binding writers return `{ ok: true, text } | { ok: false, refusal }`. A nested binding refusal (a payment bound
+  otherwise, a disposed notification) lands in its parcel's `refused`.
+- `registration-ops` exits 1 when any outcome has a refusal (`unresolvedOf` reads the typed field). No text matching.
+- Not changed: the other single-row verbs (`link`, `dispose`, `allocate`, …) still return text and exit 0 on refusal.
+
+**R2-P2-1. Bound XOR disposed is a database invariant.**
+- `drizzle/0037` (not yet applied anywhere, so it is amended in place) adds two triggers:
+  - a `notification` disposition of a bound history row is refused;
+  - binding (`registration_id` set) a disposed history row is refused.
+- Each trigger locks or reads the other table's row in its own statement, so concurrent writers serialize. The error is
+  RG001, the refusal code the writers already map.
+- Postcondition l (and so the activation gate) also returns any row that is both bound and disposed.
+
+**R2-P2-2. The dry run makes the write's decision.**
+- Each binding has ONE refusal predicate in SQL (`paymentBindingVerdict`, `notificationBindingVerdict`,
+  `lib/parcels/cutover.ts`).
+- The dry run reads it. The write asserts it after locking the rows it writes, then runs its statement.
+
+**R2-P2-3.** `reconcile-legacy --approve-file --write` exits 1 when an approved group is refused at recording (typed
+`ok: false`). A recorded group whose admission is held is NOT a refusal: it is durable state that recovery owns.
+
+**R2 integration proof.**
+- `scripts/registration-ops.ts` and `scripts/cutover-registrations.ts` become thin. Their argv parsing and dispatch move
+  to `lib/parcels/registrationOpsCli.ts` and `lib/parcels/cutoverRegistrationsCli.ts`, with providers injected.
+- One PGlite test runs the runbook through those parsers: full sheets, not filtered. Its census holds a SELF parcel with
+  an Amphora ticket, a deliberately unbound mapped notification (later disposed) and an approved residual. The approval
+  command is parsed by `reconcileArgs`, and its write is the script's writer (`recordApprovedLegacySubmission`).

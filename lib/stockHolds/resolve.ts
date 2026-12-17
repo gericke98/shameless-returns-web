@@ -21,6 +21,23 @@ import "server-only";
 //   nothing-at-amphora  Amphora holds NO order under our name (the reserve
 //                       never landed): the hold is released (not-reserved).
 //
+// R1-A3: each decision is an explicit TRANSITION of the hold and its
+// reserve's phase (lib/stockHolds/predicates.ts reservePhase), decided under
+// the same locks a reserve's claim takes:
+//
+//   decision            allowed only while the reserve is …
+//   nothing-at-amphora  sendable (superseded here, never sent) or not-sent —
+//                       never in flight (a POST may still land) nor landed
+//                       (Amphora took it: that contradicts "nothing");
+//   cancelled-by-hand   landed AND bound to Amphora's order — the one order
+//                       a hold's reserve can have made, the one cancelled by
+//                       hand; never while a reserve is in flight;
+//   attach              anything but sendable — attaching an order while the
+//                       reserve could still be sent would give the hold a
+//                       second order.
+// An in-flight reserve is decided first through its own effect
+// (scripts/resolve-effect.ts, send fence included).
+//
 // Every write takes the hold's submission → shipment → registration prefix
 // (R3-5), the one a reserve's or release's claim takes. Undispatched effects
 // of a hold that ends are superseded (never sent).
@@ -33,6 +50,7 @@ import { Budget } from "@/lib/budget";
 import { getAmphoraOrdersByNames } from "@/lib/server/amphora";
 import { LISTING_BUDGET_MS } from "@/lib/server/amphoraListing";
 import { againstBinding, conflictInsert, correlate, describeConflict, describeIncomplete, holdUncontested } from "@/lib/server/amphoraIdentity";
+import { reservePhase, type ReservePhase } from "./predicates";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -57,7 +75,8 @@ export async function resolveStockHold(
   if (d.verb === "attach" && !d.amphoraOrderId.trim()) return { ok: false, reason: "--attach takes --amphora-order-id <id>" };
   const [hold] = rowsOf(
     await readQuery(sql`
-      SELECT h.id, h.submission_id, h.order_id, h.state, h.amphora_name, h.amphora_order_id, h.release_reason, sh.id AS shipment_id
+      SELECT h.id, h.submission_id, h.order_id, h.state, h.amphora_name, h.amphora_order_id, h.release_reason, sh.id AS shipment_id,
+             ${reservePhase(sql`h`)} AS reserve_phase
         FROM amphora_stock_holds h
         JOIN return_shipments sh ON sh.submission_id = h.submission_id AND sh.order_id = h.order_id
        WHERE h.id = ${holdId}`)
@@ -67,6 +86,8 @@ export async function resolveStockHold(
   if (d.verb !== "cancelled-by-hand" && hold.amphora_order_id) {
     return { ok: false, reason: `hold ${holdId} already names Amphora order ${hold.amphora_order_id}: use --cancelled-by-hand once it is cancelled there` };
   }
+  const phaseRefusal = transitionRefusal(d.verb, hold.reserve_phase as ReservePhase, holdId, hold.amphora_order_id ? String(hold.amphora_order_id) : null);
+  if (phaseRefusal) return { ok: false, reason: phaseRefusal };
   if (d.verb === "attach") {
     const refusal = await attachRefusal(job, hold, d.amphoraOrderId, opts.write);
     if (refusal) return { ok: false, reason: refusal };
@@ -88,6 +109,8 @@ export async function resolveStockHold(
         FROM amphora_stock_holds h
        WHERE h.id = ${holdId} AND h.state <> 'released'
          AND (${d.verb === "cancelled-by-hand"} OR h.amphora_order_id IS NULL)
+         AND ${reservePhase(sql`h`)} = ANY (${`{${ALLOWED[d.verb].join(",")}}`}::text[])
+         ${d.verb === "cancelled-by-hand" ? sql`AND h.amphora_order_id IS NOT NULL` : sql``}
          ${d.verb === "attach"
            ? sql`AND ${holdUncontested(sql`h`)}
                  AND NOT EXISTS (SELECT 1 FROM amphora_stock_holds o WHERE o.amphora_order_id = ${d.amphoraOrderId} AND o.id <> h.id)`
@@ -124,8 +147,32 @@ export async function resolveStockHold(
   const locks = lifecycleLockPrefix({ submissionId: String(hold.submission_id), orderId: String(hold.order_id) }, String(hold.shipment_id));
   const results = await writeDb(job).transact([...locks, statement]);
   const decidedRows = Number(rowsOf(results[results.length - 1])[0]?.decided ?? 0);
-  if (decidedRows !== 1) return { ok: false, reason: `hold ${holdId} changed while deciding; read it again` };
+  if (decidedRows !== 1) return { ok: false, reason: `hold ${holdId} changed while deciding (its state or its reserve moved); read it again` };
   return { ok: true, written: true, summary, decisionId };
+}
+
+/** R1-A3: the reserve phases each decision is a valid transition from. */
+const ALLOWED: Record<StockHoldDecision["verb"], readonly ReservePhase[]> = {
+  "nothing-at-amphora": ["sendable", "not-sent"],
+  "cancelled-by-hand": ["landed"],
+  attach: ["in-flight", "landed", "not-sent"],
+};
+
+/** Why `verb` is not a transition from the hold's reserve phase (null: it is). Re-decided under the locks. */
+export function transitionRefusal(verb: StockHoldDecision["verb"], phase: ReservePhase, holdId: string, boundId: string | null): string | null {
+  if (ALLOWED[verb].includes(phase) && (verb !== "cancelled-by-hand" || boundId !== null)) return null;
+  if (phase === "in-flight") {
+    return `hold ${holdId}: its reserve was sent and its outcome is not decided — a reservation may still land at Amphora. Decide the reserve effect first (scripts/resolve-effect.ts), then this hold`;
+  }
+  if (verb === "nothing-at-amphora") {
+    return `hold ${holdId}: Amphora took its reserve (confirmed, acknowledged or bound) — "nothing at Amphora" contradicts that. Attach the order (--attach) and cancel it there, then --cancelled-by-hand`;
+  }
+  if (verb === "cancelled-by-hand") {
+    return phase === "landed"
+      ? `hold ${holdId}: its reserve landed but no Amphora order is bound to it — attach the order you cancelled first (--attach --amphora-order-id <id>)`
+      : `hold ${holdId}: its reserve never reached Amphora — nothing to cancel by hand; use --nothing-at-amphora`;
+  }
+  return `hold ${holdId}: its reserve has not been sent yet and could still be — attaching an order now would give the hold a second one. End it (--nothing-at-amphora) or let the reserve run`;
 }
 
 /**

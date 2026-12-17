@@ -48,3 +48,30 @@ export const holdLive = (h: SQL) => sql`${h}.state <> 'released'`;
  */
 export const stockHoldRelease = (e: SQL) =>
   sql`(${e}.seq IS NULL AND ${e}.kind = 'amphora_reserve_release' AND ${e}.stock_hold_id IS NOT NULL)`;
+
+/**
+ * R1-A3: where a hold's reserve (its ONE `amphora_reserve` effect) stands, as
+ * the explicit effect and hold rows say — the state an operator's ending or
+ * attachment of the hold is a transition of:
+ *   - `in-flight`  sent, outcome not decided (dispatched / unknown): a reserve
+ *                  may still land at Amphora;
+ *   - `landed`     Amphora took it: confirmed (or confirmed by an operator),
+ *                  acknowledged (`201 {}`), or its order bound to the hold;
+ *   - `sendable`   undispatched: the engine may still send it;
+ *   - `not-sent`   never sent or proved not to have happened (refused,
+ *                  rejected, superseded, an operator's rejection), or the
+ *                  hold has no reserve effect.
+ */
+export type ReservePhase = "in-flight" | "landed" | "sendable" | "not-sent";
+
+export const reservePhase = (h: SQL) => {
+  const reserve = (state: SQL) => sql`EXISTS (SELECT 1 FROM shipment_effects rp
+                                              WHERE rp.stock_hold_id = ${h}.id AND rp.kind = 'amphora_reserve' AND ${state})`;
+  return sql`(CASE
+    WHEN ${reserve(sql`rp.state IN ('dispatched', 'unknown')`)} THEN 'in-flight'
+    WHEN ${h}.amphora_order_id IS NOT NULL OR ${h}.reserve_acknowledged_at IS NOT NULL
+         OR ${reserve(sql`(rp.state = 'confirmed' OR (rp.state = 'resolved' AND rp.resolution = 'confirmed'))`)} THEN 'landed'
+    WHEN ${reserve(sql`rp.state = 'undispatched'`)} THEN 'sendable'
+    ELSE 'not-sent'
+  END)`;
+};

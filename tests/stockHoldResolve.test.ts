@@ -155,11 +155,31 @@ describe("P1-2: an unknown hold with no Amphora id", () => {
     expect(await decide(hold.id, { verb: "attach", amphoraOrderId: "API 10" })).toMatchObject({ ok: false });
   });
 
-  it("nothing-at-amphora: released (not-reserved) with its evidence; its waiting release superseded", async () => {
+  it("R1-A3: nothing-at-amphora is refused while the reserve's outcome is undecided; the reserve's own decision (resolve-effect --rejected) ends the hold", async () => {
     const { hold } = await unknownNoId();
+    const refused = await decide(hold.id, { verb: "nothing-at-amphora" });
+    expect(refused).toMatchObject({ ok: false, reason: expect.stringContaining("a reservation may still land") });
+    expect(await holdOf(hold.submission_id)).toMatchObject({ state: "unknown" });
+    expect(await q(`SELECT count(*)::int AS n FROM stock_hold_decisions`)).toEqual([{ n: 0 }]);
+
+    const { resolveEffect } = await import("@/lib/lifecycle/resolveEffect");
+    const reserve = await effectOf(hold.id, "amphora_reserve");
+    expect(await resolveEffect(ops, reserve.id, { verb: "rejected", by: "santi", evidence: "no #RSV order at Amphora" }, { write: true })).toMatchObject({ ok: true });
+    // Released; its reason stays the one decided first (the line was cancelled).
+    expect(await q(`SELECT state, release_reason FROM amphora_stock_holds`)).toEqual([{ state: "released", release_reason: "cancelled" }]);
+    expect(await effectOf(hold.id, "amphora_reserve_release")).toMatchObject({ state: "superseded" });
+  });
+
+  it("nothing-at-amphora on a reserve never sent: released (not-reserved) with its evidence; the reserve superseded in the same statement", async () => {
+    const s = await accepted();
+    await env.transact([holdStartStatement(s.id, s.orderId, [{ productsorderId: 1, variantId: V, sku: "SKU-REPL" }], sql`true`)]);
+    const hold = await holdOf(s.id);
     expect(await decide(hold.id, { verb: "nothing-at-amphora" })).toMatchObject({ ok: true, written: true });
     expect(await q(`SELECT state, release_reason FROM amphora_stock_holds`)).toEqual([{ state: "released", release_reason: "not-reserved" }]);
-    expect(await effectOf(hold.id, "amphora_reserve_release")).toMatchObject({ state: "superseded" });
+    expect(await effectOf(hold.id, "amphora_reserve")).toMatchObject({ state: "superseded" });
+    // The superseded reserve can never be claimed: nothing reaches Amphora.
+    expect(await run(s, await effectOf(hold.id, "amphora_reserve"))).not.toMatchObject({ status: "confirmed" });
+    expect(providers.count("amphora", "reserve")).toBe(0);
   });
 
   it("a decision without who or evidence is refused", async () => {
@@ -188,5 +208,71 @@ describe("P1-2: an exchange blocked by a hold for over 6 h is alerted once per o
     expect(alerts[0].body).toContain(`--hold ${hold.id} --cancelled-by-hand`);
     await decide(hold.id, { verb: "cancelled-by-hand" });
     expect(await alertExchangesBlockedByHolds()).toEqual([]);
+  });
+});
+
+describe("R1-A3 — an operator's ending is a transition of the hold AND its reserve: nothing orphans a reservation", () => {
+  async function startedHold() {
+    const s = await accepted();
+    await env.transact([holdStartStatement(s.id, s.orderId, [{ productsorderId: 1, variantId: V, sku: "SKU-REPL" }], sql`true`)]);
+    return { s, hold: await holdOf(s.id) };
+  }
+  /** The reserve claimed and its POST outstanding: dispatched, no outcome yet. */
+  async function inFlight() {
+    const { s, hold } = await startedHold();
+    providers.behaviour.amphoraReserveStatus = 502;
+    await run(s, await effectOf(hold.id, "amphora_reserve")); // unknown
+    await q(`UPDATE shipment_effects SET state = 'dispatched', outcome_at = NULL, last_error = NULL WHERE stock_hold_id = $1 AND kind = 'amphora_reserve'`, [hold.id]);
+    return { s, hold };
+  }
+  const liveHolds = async (submissionId: string) =>
+    (await q(`SELECT count(*)::int AS n FROM amphora_stock_holds WHERE submission_id = $1 AND state <> 'released'`, [submissionId]))[0].n;
+
+  for (const verb of ["nothing-at-amphora", "cancelled-by-hand"] as const) {
+    it(`${verb} against an outstanding reserve is refused: the hold stays live, so the exchange stays blocked`, async () => {
+      const { s, hold } = await inFlight();
+      expect(await decide(hold.id, { verb })).toMatchObject({ ok: false, reason: expect.stringContaining("may still land") });
+      expect(await liveHolds(s.id)).toBe(1);
+      expect(await q(`SELECT count(*)::int AS n FROM stock_hold_decisions`)).toEqual([{ n: 0 }]);
+    });
+  }
+
+  it("the reserve is claimed between the operator's read and the decision: the decision, re-decided under the locks, writes nothing", async () => {
+    const { s, hold } = await startedHold();
+    // The operator's read sees a sendable reserve (nothing-at-amphora allowed) …
+    const realTransact = env.transact;
+    let raced = false;
+    (env as any).transact = async (statements: any[]) => {
+      if (!raced) {
+        raced = true;
+        // … and the reserve's claim lands first (the same locks; its commit is the boundary).
+        await q(`UPDATE shipment_effects SET state = 'dispatched', claim_token = gen_random_uuid(), generation = 1, dispatched_at = now(), request = '{}'::jsonb
+                  WHERE stock_hold_id = $1 AND kind = 'amphora_reserve'`, [hold.id]);
+      }
+      return realTransact(statements);
+    };
+    try {
+      expect(await decide(hold.id, { verb: "nothing-at-amphora" })).toMatchObject({ ok: false, reason: expect.stringContaining("changed while deciding") });
+    } finally {
+      (env as any).transact = realTransact;
+    }
+    expect(await liveHolds(s.id)).toBe(1);
+    expect(await effectOf(hold.id, "amphora_reserve")).toMatchObject({ state: "dispatched" });
+  });
+
+  it("a reserve Amphora acknowledged (201 {}) contradicts nothing-at-amphora; cancelled-by-hand needs the order bound first", async () => {
+    const { s, hold } = await startedHold();
+    await run(s, await effectOf(hold.id, "amphora_reserve")); // confirmed, acknowledged-unbound
+    expect(await holdOf(s.id)).toMatchObject({ amphora_order_id: null });
+    expect(await decide(hold.id, { verb: "nothing-at-amphora" })).toMatchObject({ ok: false, reason: expect.stringContaining("contradicts") });
+    expect(await decide(hold.id, { verb: "cancelled-by-hand" })).toMatchObject({ ok: false, reason: expect.stringContaining("attach the order") });
+    expect(await liveHolds(s.id)).toBe(1);
+  });
+
+  it("attach is refused while the reserve could still be sent (it would give the hold a second order)", async () => {
+    const { s, hold } = await startedHold();
+    providers.amphoraOrders.set("API 9", { id: "API 9", name: hold.amphora_name, internal_status: "NEW" });
+    expect(await decide(hold.id, { verb: "attach", amphoraOrderId: "API 9" })).toMatchObject({ ok: false, reason: expect.stringContaining("second one") });
+    expect(await holdOf(s.id)).toMatchObject({ amphora_order_id: null });
   });
 });

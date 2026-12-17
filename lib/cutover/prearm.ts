@@ -99,6 +99,8 @@ export type RosterSection =
 
 export type PrearmReport = {
   generatedAt: string;
+  /** R1-A11: the configuration this forecast was made under — the activation record's (lib/cutover/activationConfig.ts). */
+  config: AutoApproveConfig;
   status: "COMPLETE" | "INCOMPLETE";
   sources: SourceCompleteness[];
   /** The manual-dry auto-approve run, or why it refused (a provider unreadable). */
@@ -147,6 +149,7 @@ export async function prearmReport(
 
   const report: Omit<PrearmReport, "status" | "sources"> = {
     generatedAt: now.toISOString(),
+    config: input.config,
     autoApprove,
     reachability: autoApprove.kind === "ran" ? reachabilityOf(autoApprove.report, input.config.cap) : null,
     roster,

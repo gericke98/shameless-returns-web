@@ -4,7 +4,12 @@
  * the auto-approve decision in manual-dry mode, with read capabilities only).
  *
  *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/f4-prearm-report.ts \
- *     --protected <path to the protected list JSON> [--json <path to write the full report>]
+ *     --config <activation-config.json> --protected <path to the protected list JSON> [--json <path to write the full report>]
+ *
+ * R1-A11: the forecast is made under the RECORDED activation configuration
+ * (lib/cutover/activationConfig.ts: every knob set, cap 5) — never under the
+ * environment this CLI happens to inherit. The report names it, and
+ * scripts/f4-verify-config.ts checks the deployment against the same record.
  *
  * The protected list: [{ "submissionId": "<uuid>", "expectedHoldId": "<uuid>" }, ...] — every
  * submission settled by hand since 2026-11-25T17:39:24Z. Without it the roster gate cannot pass.
@@ -18,15 +23,16 @@ import { parseArgs } from "node:util";
 import { describeErrorWithStack } from "@/lib/describeError";
 
 async function main() {
-  const { values } = parseArgs({ options: { protected: { type: "string" }, json: { type: "string" } } });
+  const { values } = parseArgs({ options: { config: { type: "string" }, protected: { type: "string" }, json: { type: "string" } } });
   const { prearmReport, renderPrearm } = await import("@/lib/cutover/prearm");
   const { parseProtectedList } = await import("@/lib/server/protectedSubmissions");
-  const { autoApproveConfig } = await import("@/lib/server/autoApproveConfig");
+  const { readActivationConfig } = await import("@/lib/cutover/activationConfig");
   const { Budget } = await import("@/lib/budget");
   const { LISTING_BUDGET_MS } = await import("@/lib/server/amphoraListing");
 
-  const knobs = autoApproveConfig();
-  if (!knobs.ok) throw new Error(`invalid auto-approve configuration: ${knobs.invalid.map((k) => `${k.name}=${k.value}`).join(", ")}`);
+  if (!values.config) throw new Error("--config <activation-config.json> is required: the forecast is made under the recorded activation configuration");
+  const knobs = readActivationConfig(JSON.parse(readFileSync(values.config, "utf8")));
+  if (!knobs.ok) throw new Error(`the activation record is refused:\n  ${knobs.problems.join("\n  ")}`);
   const protectedList = values.protected ? parseProtectedList(JSON.parse(readFileSync(values.protected, "utf8"))) : null;
   // A CLI read's budget (plan 2026-12-14 R4), for the run's reads and every prepare.
   const report = await prearmReport({ budget: Budget.of(LISTING_BUDGET_MS * 4), config: knobs.config, protectedList });

@@ -16,7 +16,9 @@ import { decideAutoApprove, type GateLine } from "@/lib/autoApproveGate";
 import type { ReturnMatch } from "@/lib/amphoraReturnMatch";
 import type { ListedReturn } from "./amphoraListing";
 import { prepareAdmission, type PreparedAdmission } from "@/lib/settlement/admission";
-import { operationsTouchingRows, submissionOfRow, type NewOperation } from "@/lib/settlement/ledger";
+import { operationsTouchingRows, type NewOperation } from "@/lib/settlement/ledger";
+import { classifyRows } from "@/lib/settlement/classify";
+import { systemTarget } from "@/lib/server/identity";
 import type { EvidenceGap, EvidenceRead } from "@/lib/settlement/legacyTerms";
 import type { OpKind, Operation } from "@/lib/settlement/types";
 import type { Readiness } from "@/lib/settlement/readiness";
@@ -486,13 +488,11 @@ export async function previewAutoApprove(input: {
       if (verdict.settle) {
         const ids = verdict.lines.map((l) => Number(l.id));
         verdicts.set(orderId, ids);
-        // The armed run's own lookup, row by row: it THROWS on a row two
+        // The armed run's own classifier (lib/settlement/classify.ts, rev 4.5
+        // F1), for every order before the cap: it THROWS on a row two
         // accepted submissions claim, and so does the preview (review F6).
-        const submissionOf = new Map<number, string>();
-        for (const id of ids) {
-          const owner = await submissionOfRow(id);
-          if (owner) submissionOf.set(id, owner);
-        }
+        const classified = await classifyRows(systemTarget(orderId, "auto-approve"), ids);
+        const submissionOf = new Map(classified.owned.map((o) => [o.id, o.submissionId] as const));
         submissionOfByOrder.set(orderId, submissionOf);
         preview.submissions = await admissionsFor(orderId, ids, submissionOf, ask, observe);
       }

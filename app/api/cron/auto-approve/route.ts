@@ -14,7 +14,8 @@ import {
 import { matchConflictAlert, matchReturnsToOrderIds, autoApproveReportableConflicts } from "@/lib/amphoraReturnMatch";
 import { decideAutoApprove, type GateLine } from "@/lib/autoApproveGate";
 import { admitUnderCap, capReached, countsAgainstCap } from "@/lib/autoApproveCap";
-import { LEGACY_UNAPPROVED, submissionForRow } from "@/lib/settlement/legacy";
+import { LEGACY_UNAPPROVED } from "@/lib/settlement/legacy";
+import { classifyRows } from "@/lib/settlement/classify";
 import { systemTarget } from "@/lib/server/identity";
 import { settleSubmission } from "@/lib/settlement/settle";
 import { alertOps } from "@/lib/server/opsAlert";
@@ -184,29 +185,57 @@ export async function GET(req: Request) {
   const held: Array<{ order: string; reason: string }> = [];
   /** Admitted, not yet paid: in flight, goods pending, or unresolved. */
   const unfinished: Array<{ order: string; row: number; status: string }> = [];
+  /** Orders classified (pass 1: every outstanding order). */
   let scanned = 0;
+  /** Orders whose owned rows pass 2 reached before the cap or the budget stopped it. */
+  let entered = 0;
   let settledCount = 0;
   let capped = false;
   let budgetExhausted = false;
   const startedAt = Date.now();
 
-  // The capacity rules are shared with the preview's capped forecast (lib/autoApproveCap.ts).
+  // Named for the alerts below: only a throw AFTER `settleSubmission` was
+  // entered may claim money might have moved.
+  const alertThrow = async (label: string, enteredSettle: boolean, error: unknown) => {
+    // One bad order must not stop the sweep — the rest are still owed their
+    // money.
+    console.error(`[auto-approve] ${label} failed:`, describeError(error));
+    held.push({ order: label, reason: "threw" });
+    // Say only what is true. A throw BEFORE the first `settleSubmission`
+    // cannot have moved a cent, and an alert that says otherwise sends
+    // whoever is on call hunting a refund that never happened — this repo
+    // has already done that once.
+    await alertOps(
+      enteredSettle
+        ? `[returns] AUTO-APPROVE FAILED — order ${label}`
+        : `[returns] AUTO-APPROVE HELD — order ${label}`,
+      enteredSettle
+        ? [
+            `The auto-approve run threw while settling ${label}.`,
+            `Every effect is an operation in the settlement ledger, so nothing is paid twice: anything dispatched is judged from Shopify's evidence by the recovery cron.`,
+            `Check the order's settlement operations if this repeats.`,
+            `Error: ${describeError(error)}`,
+          ].join("\n")
+        : [
+            `The auto-approve run threw while EVALUATING ${label}, before any payout was attempted.`,
+            `NO MONEY MOVED and nothing was written. The order is simply held for the next run.`,
+            `Error: ${describeError(error)}`,
+          ].join("\n")
+    );
+  };
+
+  // Pass 1 — classification, for EVERY order, before the cap (plan rev 4.5
+  // F1, rev 4.3 #8): the gate, then the one classifier the preview also uses
+  // (lib/settlement/classify.ts). `classifyRows` writes nothing (D4 = A), so
+  // dry and armed make the SAME lookups. Every hold is recorded here, and the
+  // armed run raises its alert in this run, whichever order fills the cap: a
+  // held line (a legacy row with no approved terms, or any other admission
+  // hold) never takes a place under the cap and is never counted settled.
+  // Neither capped nor budgeted: it reads only our database, as the preview.
+  const toSettle: Array<{ label: string; owned: Array<{ id: number; submissionId: string }> }> = [];
   for (const order of orders as any[]) {
-    if (capReached(cap, settledCount)) {
-      capped = true;
-      break;
-    }
-    if (Date.now() - startedAt >= BUDGET_MS) {
-      budgetExhausted = true;
-      break;
-    }
     scanned += 1;
-
-    // Named for the alert below: only a throw AFTER this flips may claim money
-    // might have moved.
-    let enteredSettle = false;
     const label = order.orderNumber ?? String(order.id);
-
     try {
       const lines: GateLine[] = order.products.map((p: any) => ({
         id: String(p.id),
@@ -231,35 +260,48 @@ export async function GET(req: Request) {
         continue;
       }
 
-      // Group the eligible lines by the agreement they belong to: settlement
-      // executes a SUBMISSION, never a row. `submissionForRow` writes nothing
-      // (D4 = A, plan 2026-12-15 rev 4, W1), so dry and armed make the SAME
-      // lookup, for every line, BEFORE the cap: a held line (a legacy row
-      // with no approved terms or evidence, or any other admission hold)
-      // never takes a place under the cap and is never counted settled.
-      const bySubmission = new Map<string, number[]>();
-      const owned: Array<{ id: number; submissionId: string }> = [];
+      const classified = await classifyRows(
+        systemTarget(String(order.id), "auto-approve"),
+        verdict.lines.map((line) => Number(line.id))
+      );
       const unapproved: number[] = [];
-      for (const line of verdict.lines) {
-        const id = Number(line.id);
-        const found = await submissionForRow(systemTarget(String(order.id), "auto-approve"), id);
-        if (found.ok) {
-          owned.push({ id, submissionId: found.submissionId });
-          continue;
-        }
-        held.push({ order: label, reason: `held:${found.held}` });
-        if (found.held === LEGACY_UNAPPROVED) {
+      for (const { id, held: why } of classified.held) {
+        held.push({ order: label, reason: `held:${why}` });
+        if (why === LEGACY_UNAPPROVED) {
           unapproved.push(id);
           if (dry) console.log(`[auto-approve] WOULD hold ${label} / row ${id} (${LEGACY_UNAPPROVED})`);
         } else if (!dry) {
-          await alertNotSettled(label, `held:${found.held}`);
+          await alertNotSettled(label, `held:${why}`);
         }
       }
       if (!dry && unapproved.length) {
         const { failed } = await enqueueOpsAlerts(legacyUnapprovedAlerts(order, label, unapproved));
         alertsNotQueued += failed;
       }
+      if (classified.owned.length) toSettle.push({ label, owned: classified.owned });
+    } catch (error: any) {
+      await alertThrow(label, false, error);
+    }
+  }
 
+  // Pass 2 — settlement: only owned rows, in the same order, under the cap
+  // and the budget. The capacity rules are shared with the preview's capped
+  // forecast (lib/autoApproveCap.ts). Settlement executes a SUBMISSION, never
+  // a row: the admitted rows are grouped by the agreement they belong to.
+  for (const { label, owned } of toSettle) {
+    if (capReached(cap, settledCount)) {
+      capped = true;
+      break;
+    }
+    if (Date.now() - startedAt >= BUDGET_MS) {
+      budgetExhausted = true;
+      break;
+    }
+    entered += 1;
+
+    let enteredSettle = false;
+    try {
+      const bySubmission = new Map<string, number[]>();
       const { take, cut } = admitUnderCap(owned.map((o) => o.id), cap, settledCount);
       if (cut) capped = true;
       const ownerOf = new Map(owned.map((o) => [o.id, o.submissionId]));
@@ -302,31 +344,7 @@ export async function GET(req: Request) {
         }
       }
     } catch (error: any) {
-      // One bad order must not stop the sweep — the rest are still owed their
-      // money.
-      console.error(`[auto-approve] ${label} failed:`, describeError(error));
-      held.push({ order: label, reason: "threw" });
-      // Say only what is true. A throw BEFORE the first `settleSubmission`
-      // cannot have moved a cent, and an alert that says otherwise sends
-      // whoever is on call hunting a refund that never happened — this repo
-      // has already done that once.
-      await alertOps(
-        enteredSettle
-          ? `[returns] AUTO-APPROVE FAILED — order ${label}`
-          : `[returns] AUTO-APPROVE HELD — order ${label}`,
-        enteredSettle
-          ? [
-              `The auto-approve run threw while settling ${label}.`,
-              `Every effect is an operation in the settlement ledger, so nothing is paid twice: anything dispatched is judged from Shopify's evidence by the recovery cron.`,
-              `Check the order's settlement operations if this repeats.`,
-              `Error: ${describeError(error)}`,
-            ].join("\n")
-          : [
-              `The auto-approve run threw while EVALUATING ${label}, before any payout was attempted.`,
-              `NO MONEY MOVED and nothing was written. The order is simply held for the next run.`,
-              `Error: ${describeError(error)}`,
-            ].join("\n")
-      );
+      await alertThrow(label, enteredSettle, error);
     }
   }
 
@@ -341,7 +359,7 @@ export async function GET(req: Request) {
 
   if (budgetExhausted) {
     console.warn(
-      `[auto-approve] stopped at the ${BUDGET_MS}ms budget after ${scanned} orders; the rest wait for the next run.`
+      `[auto-approve] stopped at the ${BUDGET_MS}ms budget after settling ${entered} of ${toSettle.length} orders (${scanned} classified); the rest wait for the next run.`
     );
   }
 

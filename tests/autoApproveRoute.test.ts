@@ -107,7 +107,9 @@ vi.mock("@/lib/settlement/legacy", () => ({
     if (state.lookupThrowsOn === id) throw new Error("database blip");
     // The cron mints the order the row was selected under (F1 §10).
     if (String(orderId) !== String(rowOrder[id])) return { ok: false, held: "no-such-line" };
-    if (state.unapproved.includes(id)) return { ok: false, held: "legacy-unapproved" };
+    // As the real one: the owner lookup first (it throws on two owners), then the D4 hold.
+    if (state.ownerThrowsOn === id) throw new Error(`row ${id} belongs to 2 accepted submissions`);
+    if (state.unowned || state.unapproved.includes(id)) return { ok: false, held: "legacy-unapproved" };
     return { ok: true, submissionId: `sub-${rowOrder[id]}` };
   },
 }));
@@ -1175,5 +1177,45 @@ describe("auto-approve cron — D4 = A: a legacy row with no approved terms is h
     expect(alerts).toEqual([]);
     expect(log).toHaveBeenCalledWith("[auto-approve] WOULD hold #1001 / row 10011 (legacy-unapproved)");
     expect(log).toHaveBeenCalledWith("[auto-approve] WOULD settle #1001 / row 10012 (submission sub-1001)");
+  });
+
+  it("REVERT-TO-PROVE (rev 4.5 F1): cap 1, the first order settles and fills the cap; the second, legacy-unapproved, is still classified and alerted in the SAME run — armed, unarmed and the preview alike", async () => {
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "1");
+    state.orders = [order("1001", ["v1"]), order("1002", ["v2"])];
+    state.returns = [amphoraReturn("1001", ["SKU1"]), amphoraReturn("1002", ["SKU2"])];
+    state.shopifyStatuses = { "gid://shopify/Return/v1": "OPEN", "gid://shopify/Return/v2": "OPEN" };
+    state.skus = { v1: "SKU1", v2: "SKU2" };
+    state.unapproved = [10022];
+
+    // Armed: order 1 is settled and fills the cap; order 2's hold is known and
+    // its durable alert queued in this run.
+    const armed = await (await call({ authorization: "Bearer s3cret" })).json();
+    expect(settled).toEqual(["v1"]);
+    expect(armed).toMatchObject({ settled: 1 });
+    expect(armed.held).toContainEqual({ order: "#1002", reason: "held:legacy-unapproved" });
+    expect(legacyKeys().map((a) => a.dedupeKey)).toEqual(["legacy-unapproved:gid://shopify/Return/v2"]);
+    const armedLookups = [...lookups];
+    expect(armedLookups).toEqual([10011, 10022]);
+
+    // Unarmed: the same lookups and holds, a WOULD hold for order 2, nothing queued.
+    lookups.length = 0;
+    queued.length = 0;
+    vi.stubEnv("AUTO_APPROVE_ENABLED", "false");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const unarmed = await (await call({ authorization: "Bearer s3cret" })).json();
+    expect(lookups).toEqual(armedLookups);
+    expect(unarmed.held).toEqual(armed.held);
+    expect(unarmed.settled).toBe(1);
+    expect(queued).toEqual([]);
+    expect(log).toHaveBeenCalledWith("[auto-approve] WOULD hold #1002 / row 10022 (legacy-unapproved)");
+
+    // The preview: the same classifier, the same lookups and the same hold.
+    lookups.length = 0;
+    const preview = await (await call({ authorization: "Bearer s3cret" }, "?dry=1")).json();
+    expect(lookups).toEqual(armedLookups);
+    expect(preview.forecast.admissions.map((a: any) => [a.order, a.submission.outcome, a.submission.heldReason])).toEqual([
+      ["#1001", "plan", null],
+      ["#1002", "held", "legacy-unapproved"],
+    ]);
   });
 });

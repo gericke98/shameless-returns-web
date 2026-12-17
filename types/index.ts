@@ -21,6 +21,9 @@ export type DiscountAllocation = {
 export type ProductVariant = {
   id: string;
   price: string;
+  /** Shopify's Money string, or null when the variant has no compare-at
+   *  price. Read only through lib/variantFacts.ts `toCompareAt`. */
+  compareAtPrice: string | null;
   title: string;
   inventoryQuantity: number;
   /** Variant weight in grams, normalised from whatever unit Shopify reports.

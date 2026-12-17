@@ -124,12 +124,14 @@ export function buildAgreement(input: {
 
 /**
  * The single number the portal shows as the total, in euros: what the
- * customer gets back (in tender units) when positive, what they pay when
- * negative. Credit applies only to money coming BACK — it never inflates a
- * charge, which the old `totalPrice * 1.15` did on a negative total.
+ * customer gets back (in tender units) when positive, what they PAY when
+ * negative — the real Stripe charge (plan rev 4.1 #5), so a 1–49 c shortfall
+ * the server waives (`waivedCents`) shows the free path it will take, not a
+ * charge that never happens. Accounting net is unchanged. Credit applies only
+ * to money coming BACK — it never inflates a charge, which the old
+ * `totalPrice * 1.15` did on a negative total.
  */
 export function shownTotalEuros(agreement: Agreement): number {
-  return agreement.netCents > 0
-    ? agreement.owedCents / 100
-    : agreement.netCents / 100;
+  if (agreement.netCents > 0) return agreement.owedCents / 100;
+  return agreement.stripeChargeCents === 0 ? 0 : -agreement.stripeChargeCents / 100;
 }

@@ -90,6 +90,29 @@ describe("buildAgreement", () => {
     expect(small.waivedCents).toBe(30);
   });
 
+  it("the total shown is the real charge: a waived 1–49 c shortfall shows the free path, 50 c is charged (rev 4.1 #5)", () => {
+    const at = (shortfall: number) =>
+      buildAgreement({
+        returnLegCents: 0,
+        outboundLegCents: 0,
+        feeCents: 0,
+        selfBooked: false,
+        lines: [swap(1, 4000, 4000 + shortfall)],
+        tender: "refund",
+      });
+    for (const cents of [1, 49]) {
+      const a = at(cents);
+      expect(a.netCents).toBe(-cents); // accounting net unchanged
+      expect(a.stripeChargeCents).toBe(0);
+      expect(shownTotalEuros(a)).toBe(0);
+    }
+    const charged = at(50);
+    expect(charged.stripeChargeCents).toBe(50);
+    expect(shownTotalEuros(charged)).toBe(-0.5);
+    // An even swap shows exactly 0 (never -0).
+    expect(Object.is(shownTotalEuros(at(0)), 0)).toBe(true);
+  });
+
   it("charges a self-booked return only the outbound leg", () => {
     const a = buildAgreement({
       returnLegCents: 500,

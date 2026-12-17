@@ -50,6 +50,7 @@ function product(id: string, variants: { id: string; price: string }[]): Product
           id: vgid(v.id),
           price: v.price,
           title: v.id,
+          compareAtPrice: null,
           inventoryQuantity: 5,
           grams: 400,
         },
@@ -249,7 +250,7 @@ describe("ProductLineClient — a confirmed line's amounts come from the record,
     const titleless = new Map([
       [vgid("54623384437062"), {
         kind: "found" as const, variantGid: vgid("54623384437062"), productGid: "gid://shopify/Product/14958568177990",
-        status: "ACTIVE", priceCents: 6900, grams: 400, productTitle: null,
+        status: "ACTIVE", priceCents: 6900, compareAt: { kind: "none" as const }, grams: 400, productTitle: null,
       }],
     ]);
     const { listCard, dialogCard } = both(confirmed({}), {
@@ -264,7 +265,7 @@ describe("ProductLineClient — a confirmed line's amounts come from the record,
     const sameSize = new Map([
       [vgid("55598268973399"), {
         kind: "found" as const, variantGid: vgid("55598268973399"), productGid: "gid://shopify/Product/15296978026822",
-        status: "ACTIVE", priceCents: 5500, grams: 400, productTitle: "Product 15296978026822",
+        status: "ACTIVE", priceCents: 5500, compareAt: { kind: "none" as const }, grams: 400, productTitle: "Product 15296978026822",
       }],
     ]);
     const line = confirmed({ new_variant_id: vgid("55598268973399"), new_variant_title: "M" });

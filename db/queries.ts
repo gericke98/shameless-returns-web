@@ -542,6 +542,9 @@ const PRODUCT_FIELDS = `
       node {
         id
         price
+        # Today's regular price: what a carried discount is measured against
+        # (plan 2026-12-15 Q1 = A). A scalar: no extra cost points.
+        compareAtPrice
         title
         inventoryQuantity
         # Drives the weight band a return is priced in. Lives under
@@ -724,6 +727,7 @@ const VARIANT_FACTS_QUERY = `
         ... on ProductVariant {
           id
           price
+          compareAtPrice
           product {
             id
             status
@@ -789,6 +793,7 @@ export async function readVariantFacts(ids: readonly (string | number | null | u
       const fact = toVariantFact({
         id: node?.id,
         price: node?.price,
+        compareAtPrice: node?.compareAtPrice,
         productId: node?.product?.id,
         status: node?.product?.status,
         productTitle: node?.product?.title,

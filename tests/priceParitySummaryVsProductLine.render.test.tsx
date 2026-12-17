@@ -64,6 +64,7 @@ function product(id: string, variants: { id: string; price: string }[]): Product
           id: vgid(v.id),
           price: v.price,
           title: v.id,
+          compareAtPrice: null,
           inventoryQuantity: 5,
           grams: 400,
         },

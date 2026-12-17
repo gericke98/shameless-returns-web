@@ -10,7 +10,30 @@
 // product 250, or past variant 50) had no price and no weight, and the
 // valuation borrowed another garment's discount and a 500 g guess (#313055).
 import { productGid, variantGid } from "@/lib/shopifyIds";
+import { shopifyMoneyCents } from "@/lib/exactMoney";
 import type { Product } from "@/types";
+
+/**
+ * A variant's `compareAtPrice` (its regular price outside a sale), tri-state
+ * (plan rev 4.1 #4, rev 4.3 #1):
+ *  - `none`: Shopify answered JSON null — the variant has no compare-at;
+ *  - `cents`: a valid non-negative decimal with at most 2 decimals;
+ *  - `unreadable`: the field was omitted, malformed, negative or had more
+ *    than 2 decimals. Only a different-product valuation reads it, and it
+ *    refuses (`compare-at-unreadable`); a refund or a same-product swap never
+ *    looks at it.
+ */
+export type CompareAt =
+  | { readonly kind: "none" }
+  | { readonly kind: "cents"; readonly cents: number }
+  | { readonly kind: "unreadable" };
+
+/** A Shopify `compareAtPrice` as a `CompareAt`, through the one money parser. */
+export function toCompareAt(value: unknown): CompareAt {
+  if (value === null) return { kind: "none" };
+  const cents = shopifyMoneyCents(value);
+  return cents === null ? { kind: "unreadable" } : { kind: "cents", cents };
+}
 
 export type VariantFact =
   /** Shopify returned the variant. Price and weight are each independently
@@ -22,7 +45,10 @@ export type VariantFact =
       readonly productGid: string;
       /** Shopify product status ("ACTIVE", "DRAFT", "ARCHIVED"). */
       readonly status: string | null;
+      /** Today's selling price; null when Shopify gave none or an unreadable one. */
       readonly priceCents: number | null;
+      /** Today's compare-at (regular) price: what a carried discount is measured against. */
+      readonly compareAt: CompareAt;
       readonly grams: number | null;
       /** Display only (a saved replacement outside the offer list still has a
        *  name to show). No valuation reads it. */
@@ -83,16 +109,6 @@ export function toGrams(weight: { value: number; unit: string } | null | undefin
   }
 }
 
-/** A Shopify Money string ("55.00") in integer cents; null when it is not a finite, non-negative amount. */
-export function priceToCents(price: unknown): number | null {
-  if (price === null || price === undefined) return null;
-  const text = String(price).trim();
-  if (text === "") return null;
-  const value = Number(text);
-  if (!Number.isFinite(value) || value < 0) return null;
-  return Math.round(value * 100);
-}
-
 /**
  * THE fact mapper. Both the direct reader (db/queries.ts `readVariantFacts`)
  * and the offer projection (`offerFacts`) build facts with it, so a variant
@@ -102,6 +118,8 @@ export function priceToCents(price: unknown): number | null {
 export function toVariantFact(node: {
   id: unknown;
   price: unknown;
+  /** `compareAtPrice` as Shopify sent it; `undefined` (the field omitted) is unreadable. */
+  compareAtPrice: unknown;
   productId: unknown;
   status: unknown;
   productTitle?: unknown;
@@ -116,7 +134,8 @@ export function toVariantFact(node: {
     variantGid: gid,
     productGid: owner,
     status: typeof node.status === "string" ? node.status : null,
-    priceCents: priceToCents(node.price),
+    priceCents: shopifyMoneyCents(node.price),
+    compareAt: toCompareAt(node.compareAtPrice),
     grams,
     productTitle: typeof node.productTitle === "string" ? node.productTitle : null,
   };
@@ -124,9 +143,9 @@ export function toVariantFact(node: {
 
 /**
  * The offer list's variants as facts, through the same mapper. The offer query
- * already selects each variant's id, price and weight and its product's id
- * and status (db/queries.ts PRODUCT_FIELDS), so the picker can price every
- * size without a second read (rev 3 R3).
+ * already selects each variant's id, price, compare-at price and weight and
+ * its product's id and status (db/queries.ts PRODUCT_FIELDS), so the picker
+ * can price every size without a second read (rev 3 R3).
  */
 export function offerFacts(products: readonly Product[]): Map<string, VariantFact> {
   const out = new Map<string, VariantFact>();
@@ -135,6 +154,7 @@ export function offerFacts(products: readonly Product[]): Map<string, VariantFac
       const fact = toVariantFact({
         id: edge.node.id,
         price: edge.node.price,
+        compareAtPrice: edge.node.compareAtPrice,
         productId: product.id,
         status: product.status,
         productTitle: product.title,
@@ -146,7 +166,11 @@ export function offerFacts(products: readonly Product[]): Map<string, VariantFac
   return out;
 }
 
-/** The offer projection with every directly-read fact on top: a direct read is the authority for its id (R3). */
+/**
+ * The offer projection with every directly-read fact on top: a direct read is
+ * the authority for its id (R3) and replaces the offer's fact WHOLE — a direct
+ * `compareAt: none` wins over a stale offer compare-at (rev 4.1 #4).
+ */
 export function withDirectFacts(offer: VariantFacts, direct: VariantFacts): VariantFacts {
   return new Map([...offer, ...direct]);
 }

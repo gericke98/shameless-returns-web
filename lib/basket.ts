@@ -15,6 +15,7 @@ import type { OrderItem } from "@/types";
 import { productGid } from "@/lib/shopifyIds";
 import { factKey, factOf, type VariantFacts } from "@/lib/variantFacts";
 import { replacementCents, type LineFailure } from "@/lib/replacementPricing";
+import { decimalCents, roundHalfUp, toCents, type CentsFraction } from "@/lib/exactMoney";
 
 /** One basket line, valued in integer cents. */
 export type ValuedLine = {
@@ -113,13 +114,16 @@ export function valueSelection(active: readonly OrderItem[], facts: VariantFacts
   };
 }
 
-/** The paid unit price `productsorder.price` stores, or null when it is not a finite, non-negative number. */
-export function paidUnitOf(price: string | number | null | undefined): number | null {
-  if (price === null || price === undefined) return null;
-  const text = String(price).trim();
-  if (text === "") return null;
-  const value = Number(text);
-  return Number.isFinite(value) && value >= 0 ? value : null;
+/**
+ * The paid unit price `productsorder.price` stores, as an exact fraction of a
+ * cent (`P / Pd`): "26.6" → 2660/1, "10.005" → 2001/2 (1000.5 cents). THE
+ * parser for stored paid units (plan rev 4.2 Q1, rev 4.3 #1) — every amount
+ * derived from a paid unit starts here. Null when it is not a finite,
+ * non-negative decimal: the line is `invalid-input`, never coerced.
+ */
+export function paidUnitFraction(price: string | number | null | undefined): CentsFraction | null {
+  const parsed = decimalCents(price);
+  return parsed ? { n: parsed.n, d: parsed.d } : null;
 }
 
 /** A quantity a line can be valued at: an integer of at least 1 (rev 3.1 #1). */
@@ -130,21 +134,23 @@ export function validQuantity(quantity: unknown): number | null {
 
 /**
  * A stored line's exact total in cents: `price` is the UNROUNDED per-unit
- * price, so the total is rounded once, from price × quantity — never the unit
- * first (3101 cents over 2 units is stored "15.505": 3101, not 3102).
- * Null when the price or the quantity is not valid: never coerced to 0 or 1.
+ * price, so the total is rounded once, half-up, from the exact price ×
+ * quantity — never the unit first (3101 cents over 2 units is stored
+ * "15.505": 3101, not 3102; "1.005" × 1 is 101, where a float gives 100).
+ * Null when the price or the quantity is not valid (never coerced to 0 or 1),
+ * or when the total does not fit an integer column.
  */
 export function lineTotalCents(price: string | number | null | undefined, quantity: unknown): number | null {
-  const unit = paidUnitOf(price);
+  const unit = paidUnitFraction(price);
   const q = validQuantity(quantity);
   if (unit === null || q === null) return null;
-  return Math.round(unit * q * 100);
+  return toCents(roundHalfUp(unit.n * BigInt(q), unit.d));
 }
 
 /**
  * Value one line from its own facts.
  *
- * 1. Returned value: the stored paid line total, unchanged.
+ * 1. Returned value: the stored paid line total (`lineTotalCents`), exact.
  * 2. The original variant must be found, owned by the line's product (by
  *    explicit GID, rev 3 R2) and weigh something: the parcel weight is every
  *    selected original's grams × quantity, for refunds too.
@@ -155,12 +161,12 @@ export function valueLine(item: OrderItem, facts: VariantFacts): LineValuation {
   const refuse = (failure: LineFailure): LineValuation => ({ ok: false, id, failure });
 
   const quantity = validQuantity(item.quantity);
-  const paidUnit = paidUnitOf(item.price);
+  const paidUnit = paidUnitFraction(item.price);
+  const returnedCents = lineTotalCents(item.price, item.quantity);
   const lineProduct = productGid(item.productId);
-  if (quantity === null || paidUnit === null || lineProduct === null) {
+  if (quantity === null || paidUnit === null || returnedCents === null || lineProduct === null) {
     return refuse({ reason: "invalid-input", role: "line", variantId: null });
   }
-  const returnedCents = Math.round(paidUnit * quantity * 100);
 
   const originalId = factKey(item.variant_id);
   // A stored order line always names its variant: none is malformed stored

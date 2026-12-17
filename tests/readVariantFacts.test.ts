@@ -17,12 +17,17 @@ const V = (n: number | string) => `gid://shopify/ProductVariant/${n}`;
 const P = (n: number | string) => `gid://shopify/Product/${n}`;
 
 /** A ProductVariant as Shopify holds it, with more fields than any query selects. */
-function variant(n: number, product: number, opts: { status?: string; price?: string | null; weight?: { value: number; unit: string } | null } = {}) {
+function variant(
+  n: number,
+  product: number,
+  opts: { status?: string; price?: string | null; compareAt?: unknown; omitCompareAt?: boolean; weight?: { value: number; unit: string } | null } = {}
+) {
   return {
     id: V(n),
     title: `size ${n}`,
     sku: `SKU-${n}`,
     price: opts.price === undefined ? "55.00" : opts.price,
+    ...(opts.omitCompareAt ? {} : { compareAtPrice: opts.compareAt === undefined ? null : opts.compareAt }),
     inventoryQuantity: 3,
     product: { id: P(product), status: opts.status ?? "ACTIVE", title: `Product ${product}`, vendor: "Shameless" },
     inventoryItem: {
@@ -58,6 +63,7 @@ describe("readVariantFacts", () => {
       productGid: P(10),
       status: "DRAFT",
       priceCents: 5500,
+      compareAt: { kind: "none" },
       grams: 900,
       productTitle: "Product 10",
     });
@@ -110,6 +116,39 @@ describe("readVariantFacts", () => {
     const facts = await (await reader())(["1", "2"]);
     expect(facts.get(V(1))!).toMatchObject({ priceCents: 1000, productGid: P(1), grams: null });
     expect(facts.get(V(2))!).toMatchObject({ priceCents: 2000, productGid: P(2) });
+  });
+
+  it("compareAtPrice is read through the one money parser, tri-state (rev 4.1 #4, rev 4.3 #1)", async () => {
+    const shop = fakeShopifyNodes({
+      [V(1)]: variant(1, 10, { compareAt: null }),
+      [V(2)]: variant(2, 20, { compareAt: "72.00" }),
+      [V(3)]: variant(3, 30, { compareAt: "72.5" }),
+      [V(4)]: variant(4, 40, { compareAt: "-1.00" }),
+      [V(5)]: variant(5, 50, { compareAt: "72.005" }),
+      [V(6)]: variant(6, 60, { compareAt: "abc" }),
+      [V(7)]: variant(7, 70, { omitCompareAt: true }),
+    });
+    vi.stubGlobal("fetch", shop.fetch);
+    const facts = await (await reader())(["1", "2", "3", "4", "5", "6", "7"]);
+    const compareAt = (n: number) => (facts.get(V(n)) as any).compareAt;
+    expect(compareAt(1)).toEqual({ kind: "none" });
+    expect(compareAt(2)).toEqual({ kind: "cents", cents: 7200 });
+    expect(compareAt(3)).toEqual({ kind: "cents", cents: 7250 });
+    // Negative, more than 2 decimals, malformed, or the field omitted: unreadable — never a number guessed.
+    for (const n of [4, 5, 6, 7]) expect(compareAt(n)).toEqual({ kind: "unreadable" });
+  });
+
+  it("price goes through the same parser: a malformed, negative or 3-decimal price is no price", async () => {
+    const shop = fakeShopifyNodes({
+      [V(1)]: variant(1, 10, { price: "55.005" }),
+      [V(2)]: variant(2, 20, { price: "-5.00" }),
+      [V(3)]: variant(3, 30, { price: "55.5" }),
+    });
+    vi.stubGlobal("fetch", shop.fetch);
+    const facts = await (await reader())(["1", "2", "3"]);
+    expect(facts.get(V(1))!).toMatchObject({ priceCents: null });
+    expect(facts.get(V(2))!).toMatchObject({ priceCents: null });
+    expect(facts.get(V(3))!).toMatchObject({ priceCents: 5550 });
   });
 
   it("price and weight are each nullable on their own", async () => {

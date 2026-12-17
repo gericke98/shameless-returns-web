@@ -10,7 +10,13 @@
 // (€37.01 instead of €26.60); it is gone, and so is pricing an unknown
 // replacement as a free swap. A fact that is needed and missing is a typed
 // refusal, never a guess.
+//
+// P-B = A, Q1 = A (Santi, 15 Dec 2026; plan rev 4 W2, rev 4.2): a different
+// product carries the customer's OWN discount, measured against today's full
+// price of the original, and never stacks it on a sale the replacement has
+// today. Exact integer arithmetic (lib/exactMoney.ts), no float.
 import { isOfferedProduct } from "@/lib/replacementCatalogue";
+import { roundHalfUp, toCents, type CentsFraction } from "@/lib/exactMoney";
 import type { VariantFact } from "@/lib/variantFacts";
 
 /** Why a line cannot be valued. Every value names the missing or wrong fact. */
@@ -25,7 +31,9 @@ export type UnpriceableReason =
   | "ownership-mismatch"
   | "weight-absent"
   | "invalid-input"
-  | "no-depth";
+  | "no-depth"
+  /** A different-product valuation needs a compare-at price Shopify gave in a form we cannot read. */
+  | "compare-at-unreadable";
 
 /** Which fact the reason is about. */
 export type FactRole = "original" | "replacement" | "line";
@@ -37,36 +45,49 @@ export type LineFailure = {
   readonly variantId: string | null;
 };
 
-/**
- * Round to cents, in euros. The different-product rule rounds the unit price
- * once, here, exactly as it always has (rev 3 R2).
- */
-export const round2 = (n: number) => Math.round(n * 100) / 100;
-
 type Found = Extract<VariantFact, { kind: "found" }>;
+
+/**
+ * A variant's full price today (plan rev 4.2 Q1): the larger of its selling
+ * price and its compare-at price. Null when either is needed and unreadable:
+ * `price` null → no list; `compareAt` unreadable → no list. A compare-at at
+ * or below the price is the same as none.
+ */
+function listCents(v: Found): number | null {
+  if (v.priceCents === null || v.compareAt.kind === "unreadable") return null;
+  return v.compareAt.kind === "cents" ? Math.max(v.priceCents, v.compareAt.cents) : v.priceCents;
+}
 
 /**
  * What the replacement for one line costs, as a whole-line amount in cents.
  *
  * - Same product (proven by the replacement's own `productGid` equalling the
- *   line's product): exactly the returned line total. No list price needed.
- * - Different product: its own current price × the line's own depth (paid
- *   unit ÷ the ORIGINAL variant's own current price), capped at 1, rounded
- *   to cents per unit, × quantity. The policy is unchanged (P-B is open).
+ *   line's product): exactly the returned line total. No price is read.
+ * - Different product (P-B = A, Q1 = A): with P/Pd the paid unit in exact
+ *   cents, L = list(original), R = list(replacement), S = the replacement's
+ *   selling price today —
+ *     depth ≥ 1 (P ≥ L·Pd) → unit = S;
+ *     otherwise unit = min(S, roundHalfUp(R·P / (L·Pd))):
+ *   the customer's own discount carried to the replacement's full price, or
+ *   today's price if that is lower — never both. × quantity.
+ *   Refusals, in this order: replacement-no-price (S null or 0) →
+ *   compare-at-unreadable (replacement) → original-no-price →
+ *   compare-at-unreadable (original) → no-depth (L = 0 or P = 0).
  *
  * The replacement must exist and be offered (`isOfferedProduct`): a saved
  * replacement whose product left ACTIVE has to be chosen again.
  */
 export function replacementCents(input: {
   lineProductGid: string;
-  paidUnit: number;
+  /** The paid unit in exact cents (lib/basket.ts `paidUnitFraction`). */
+  paidUnit: CentsFraction;
   quantity: number;
   returnedCents: number;
   original: Found;
   replacementId: string | null;
   replacement: VariantFact | undefined;
 }): { ok: true; cents: number } | { ok: false; failure: LineFailure } {
-  const { replacement } = input;
+  const { replacement, original } = input;
   const fail = (reason: UnpriceableReason): { ok: false; failure: LineFailure } => ({
     ok: false,
     failure: {
@@ -74,6 +95,10 @@ export function replacementCents(input: {
       role: "replacement",
       variantId: replacement && replacement.kind !== "invalid" ? replacement.variantGid : input.replacementId,
     },
+  });
+  const failOriginal = (reason: UnpriceableReason): { ok: false; failure: LineFailure } => ({
+    ok: false,
+    failure: { reason, role: "original", variantId: original.variantGid },
   });
 
   if (input.replacementId === null) return fail("replacement-unselected");
@@ -85,18 +110,25 @@ export function replacementCents(input: {
     return { ok: true, cents: input.returnedCents };
   }
 
-  if (replacement.priceCents === null) return fail("replacement-no-price");
-  if (input.original.priceCents === null) {
-    return {
-      ok: false,
-      failure: { reason: "original-no-price", role: "original", variantId: input.original.variantGid },
-    };
-  }
+  // A €0 garment is a catalogue error, never free goods (rev 4.1 #4).
+  const S = replacement.priceCents;
+  if (S === null || S === 0) return fail("replacement-no-price");
+  const R = listCents(replacement);
+  if (R === null) return fail("compare-at-unreadable");
+  if (original.priceCents === null) return failOriginal("original-no-price");
+  const L = listCents(original);
+  if (L === null) return failOriginal("compare-at-unreadable");
+  const { n: P, d: Pd } = input.paidUnit;
   // An undefined depth is refused, never made free (rev 3 R2).
-  if (input.original.priceCents === 0 || input.paidUnit === 0) {
+  if (L === 0 || P === BigInt(0)) {
     return { ok: false, failure: { reason: "no-depth", role: "line", variantId: null } };
   }
-  const depth = Math.min(1, input.paidUnit / (input.original.priceCents / 100));
-  const unit = round2((replacement.priceCents / 100) * depth);
-  return { ok: true, cents: Math.round(unit * 100) * input.quantity };
+
+  const fullDepth = P >= BigInt(L) * Pd;
+  const unit = fullDepth ? BigInt(S) : minBig(BigInt(S), roundHalfUp(BigInt(R) * P, BigInt(L) * Pd));
+  const cents = toCents(unit * BigInt(input.quantity));
+  if (cents === null) return { ok: false, failure: { reason: "invalid-input", role: "line", variantId: null } };
+  return { ok: true, cents };
 }
+
+const minBig = (a: bigint, b: bigint) => (a < b ? a : b);

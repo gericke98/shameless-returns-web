@@ -861,3 +861,24 @@ merged valuation holds those fixtures `unpriceable`. W1 replaces that path.
    asked first and listed in `admissions` with `countsLines: 0`; only owned rows are sliced by the cap.
 5. The D4 alert's dedupe key is `legacy-unapproved:<Shopify return gid>`; one alert per return, naming order, return
    and rows. It does not print W4's command line yet: W4 is not built (it waits for S1–S3).
+
+**W2.**
+1. The one parser lives in a new pure module, `lib/exactMoney.ts` (`decimalCents`, `roundHalfUp`, `toCents`,
+   `shopifyMoneyCents`, `MAX_CENTS`), not in `lib/basket.ts`: `lib/variantFacts.ts` needs it for Shopify's money
+   fields and `lib/basket.ts` already imports `lib/variantFacts.ts`, so placing it in basket would make an import
+   cycle. `paidUnitFraction` stays in `lib/basket.ts` as rev 4.2 says and is a thin wrapper over `decimalCents`.
+   `paidUnitOf` is deleted (rev 4.3 #1 rebuilds `lineTotalCents` on `paidUnitFraction`; no consumer was left).
+2. `VariantFact` (found) carries `compareAt: { kind: "none" } | { kind: "cents"; cents } | { kind: "unreadable" }`
+   (rev 4.3's tri-state, in place of rev 4's `compareAtCents: number | null`), built by `toCompareAt` inside the one
+   mapper. `ProductVariant` (types/index.ts) gains `compareAtPrice: string | null`, so `offerFacts` reads it from
+   `PRODUCT_FIELDS`. A field omitted from a response (`undefined`) is `unreadable`, as rev 4.3 #1 says; test
+   fixtures that build offer or reader nodes therefore state `compareAtPrice` explicitly (`null` or a price).
+3. `shownTotalEuros` (rev 4.1 #5): net > 0 → what comes back, as before; otherwise `−stripeChargeCents / 100`, and
+   exactly 0 when nothing is charged (a waived 1–49 c shortfall or an even swap), never `-0`.
+4. A sale that turns a paid basket into money owed back answers `payout-required` before `terms-changed` (the
+   server's existing order: the customer has to pick a payout first). Tested as its own case; nothing is charged or
+   saved either way.
+5. Revert-to-prove, run 17 Dec: drop `min` → "today's sale is cheaper" (and the quantity-2 sale case) fail; depth
+   against the selling price → "carried discount wins with original on sale" (and "both on sale") fail; the old
+   float `round2(list × depth)` → €2.01 at depth ½, `"10.005"` and the 100.5 / 100.4999 cases fail; float
+   `lineTotalCents` → returned `"1.005"` fails.

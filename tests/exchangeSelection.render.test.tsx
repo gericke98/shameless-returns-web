@@ -57,7 +57,7 @@ function product(
     image: { src: "/placeholder.jpg" },
     variants: {
       edges: variants.map(([t, qty]) => ({
-        node: { id: vgid(`${id}${t}`), price: "55.00", title: t, inventoryQuantity: qty, grams: 400 },
+        node: { id: vgid(`${id}${t}`), price: "55.00", compareAtPrice: null, title: t, inventoryQuantity: qty, grams: 400 },
       })),
     },
   };

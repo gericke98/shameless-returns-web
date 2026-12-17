@@ -8,6 +8,7 @@
 // now a typed refusal, asserted below.
 import { describe, expect, it } from "vitest";
 import { factIdsFor, valueLine, valueBasket } from "@/lib/basket";
+import { withDirectFacts } from "@/lib/variantFacts";
 import { absent, fact, factsOf, orderLine, vgid, CASE_313055, case313055Facts } from "./support/facts";
 
 const cents = (r: ReturnType<typeof valueLine>) => (r.ok ? r.line.replacementCents : r.failure.reason);
@@ -202,5 +203,153 @@ describe("the picker prices each size from that size's own variant", () => {
     const line = orderLine({ productId: 1, variant: 11, price: "25.00", replacement: null });
     const quote = (size: number) => cents(valueLine({ ...line, new_variant_id: vgid(size) } as never, facts));
     expect([quote(21), quote(22)]).toEqual([2000, 3000]);
+  });
+});
+
+// P-B = A with Q1 = A (plan rev 4 W2, rev 4.2 Q1, rev 4.3 #1): a different
+// product carries the customer's own discount, measured against TODAY's full
+// price of the original (list = max(price, compare-at)), and never stacks it
+// on a sale the replacement has today: unit = min(S, halfUp(R·P / (L·Pd))).
+describe("P-B = A: the customer's own discount, never stacked on a new sale", () => {
+  // Paid 26.60 for a garment listed at 55.00 (#313055's numbers).
+  const line = (o: Partial<Parameters<typeof orderLine>[0]> = {}) =>
+    orderLine({ productId: 1, variant: 11, replacement: 21, price: "26.60", ...o });
+
+  it("no sale anywhere: the old result (compare-at none, or equal to the price)", () => {
+    expect(cents(valueLine(line(), factsOf(fact(11, 1), fact(21, 2))))).toBe(2660);
+    const equal = factsOf(fact(11, 1, { compareAt: "55.00" }), fact(21, 2, { compareAt: "55.00" }));
+    expect(cents(valueLine(line(), equal))).toBe(2660);
+  });
+
+  it("today's sale is cheaper: the replacement's sale price wins", () => {
+    const facts = factsOf(fact(11, 1), fact(21, 2, { price: "20.00", compareAt: "55.00" }));
+    expect(cents(valueLine(line(), facts))).toBe(2000);
+  });
+
+  it("the carried discount is cheaper: it applies to the replacement's FULL price, never on top of its sale", () => {
+    // Stacked would be 40.00 × 26.60/55 = 19.35; carried is 55 × 26.60/55 = 26.60 < 40.00.
+    const facts = factsOf(fact(11, 1), fact(21, 2, { price: "40.00", compareAt: "55.00" }));
+    expect(cents(valueLine(line(), facts))).toBe(2660);
+  });
+
+  it("carried discount wins with original on sale: depth is measured against the original's list, not its sale price", () => {
+    // Against the sale price the depth would be 26.60/40 and the unit 36.58.
+    const facts = factsOf(fact(11, 1, { price: "40.00", compareAt: "55.00" }), fact(21, 2));
+    expect(cents(valueLine(line(), facts))).toBe(2660);
+  });
+
+  it("both on sale: min(today's 35.00, carried 60 × 27.50/55 = 30.00)", () => {
+    const facts = factsOf(fact(11, 1, { price: "40.00", compareAt: "55.00" }), fact(21, 2, { price: "35.00", compareAt: "60.00" }));
+    expect(cents(valueLine(line({ price: "27.50" }), facts))).toBe(3000);
+  });
+
+  it("a compare-at below the price is the same as none, on either side", () => {
+    const facts = factsOf(fact(11, 1, { compareAt: "40.00" }), fact(21, 2, { compareAt: "30.00" }));
+    expect(cents(valueLine(line(), facts))).toBe(2660);
+  });
+
+  it("depth exactly 1 (and above) gives today's selling price S, never the list", () => {
+    const facts = factsOf(fact(11, 1), fact(21, 2, { price: "40.00", compareAt: "60.00" }));
+    expect(cents(valueLine(line({ price: "55.00" }), facts))).toBe(4000);
+    expect(cents(valueLine(line({ price: "70.00" }), facts))).toBe(4000);
+  });
+
+  it("quantity 2 with a sale: the unit is rounded once, then multiplied", () => {
+    const facts = factsOf(fact(11, 1), fact(21, 2, { price: "20.00", compareAt: "55.00" }));
+    expect(cents(valueLine(line({ quantity: 2 }), facts))).toBe(4000);
+    const carried = factsOf(fact(11, 1), fact(21, 2, { price: "69.00", compareAt: "69.00" }));
+    // 69 × 26.60/55 = 33.371 → 33.37 per unit.
+    expect(cents(valueLine(line({ quantity: 2 }), carried))).toBe(3337 * 2);
+  });
+
+  it("an original priced 0 with a positive compare-at is valued against its list", () => {
+    const facts = factsOf(fact(11, 1, { price: "0.00", compareAt: "55.00" }), fact(21, 2));
+    expect(cents(valueLine(line(), facts))).toBe(2660);
+  });
+
+  it("a replacement priced 0 is a catalogue error, never free goods: replacement-no-price", () => {
+    const facts = factsOf(fact(11, 1), fact(21, 2, { price: "0.00", compareAt: "55.00" }));
+    expect(valueLine(line(), facts)).toMatchObject({
+      ok: false,
+      failure: { reason: "replacement-no-price", role: "replacement", variantId: vgid(21) },
+    });
+  });
+
+  it("a compare-at Shopify sent in a form we cannot read refuses the different-product line, naming its side", () => {
+    expect(valueLine(line(), factsOf(fact(11, 1), fact(21, 2, { compareAt: "55.005" })))).toMatchObject({
+      ok: false,
+      failure: { reason: "compare-at-unreadable", role: "replacement", variantId: vgid(21) },
+    });
+    expect(valueLine(line(), factsOf(fact(11, 1, { compareAt: "abc" }), fact(21, 2)))).toMatchObject({
+      ok: false,
+      failure: { reason: "compare-at-unreadable", role: "original", variantId: vgid(11) },
+    });
+  });
+
+  it("an unreadable compare-at refuses neither a refund nor a same-product swap of the same line", () => {
+    const facts = factsOf(fact(11, 1, { compareAt: "abc" }), fact(12, 1, { compareAt: "abc" }));
+    expect(cents(valueLine(line({ replacement: 12 }), facts))).toBe(2660);
+    const refund = valueLine(line({ action: "DEVOLUCIÓN", replacement: null }), facts);
+    expect(refund.ok && refund.line.returnedCents).toBe(2660);
+  });
+
+  it("refuses in the order replacement-no-price → compare-at (replacement) → original-no-price → compare-at (original) → no-depth", () => {
+    const reason = (o: Parameters<typeof fact>[2], r: Parameters<typeof fact>[2], paid = "26.60") =>
+      cents(valueLine(line({ price: paid }), factsOf(fact(11, 1, o), fact(21, 2, r))));
+    const bad = "abc";
+    expect(reason({ price: null, compareAt: bad }, { price: null, compareAt: bad }, "0")).toBe("replacement-no-price");
+    expect(reason({ price: null, compareAt: bad }, { compareAt: bad }, "0")).toBe("compare-at-unreadable");
+    expect(cents(valueLine(line({ price: "0" }), factsOf(fact(11, 1, { price: null, compareAt: bad }), fact(21, 2, { compareAt: bad })))))
+      .toBe("compare-at-unreadable");
+    const r1 = valueLine(line({ price: "0" }), factsOf(fact(11, 1, { price: null, compareAt: bad }), fact(21, 2, { compareAt: bad })));
+    expect(r1.ok === false && r1.failure.role).toBe("replacement");
+    expect(reason({ price: null, compareAt: bad }, {}, "0")).toBe("original-no-price");
+    const r2 = valueLine(line({ price: "0" }), factsOf(fact(11, 1, { price: "0.00", compareAt: bad }), fact(21, 2)));
+    expect(r2).toMatchObject({ ok: false, failure: { reason: "compare-at-unreadable", role: "original" } });
+    expect(reason({ price: "0.00" }, {}, "26.60")).toBe("no-depth");
+  });
+});
+
+describe("exact money: one parser, one half-up rounding, no float (rev 4.2 Q1, rev 4.3 #1)", () => {
+  it("€2.01 at depth ½ is 100.5 cents → 101", () => {
+    const facts = factsOf(fact(11, 1, { price: "10.00" }), fact(21, 2, { price: "2.01" }));
+    expect(cents(valueLine(orderLine({ productId: 1, variant: 11, replacement: 21, price: "5.00" }), facts))).toBe(101);
+  });
+
+  it('a returned "1.005" is 100.5 cents → 101 (float gave 100)', () => {
+    const r = valueLine(orderLine({ productId: 1, variant: 11, action: "DEVOLUCIÓN", price: "1.005" }), factsOf(fact(11, 1)));
+    expect(r.ok && r.line.returnedCents).toBe(101);
+  });
+
+  it('a fractional paid unit "10.005" (1000.5 cents) is exact: returned 1001, depth exactly ½ of 20.01', () => {
+    const facts = factsOf(fact(11, 1, { price: "20.01" }), fact(21, 2, { price: "2.01" }));
+    const r = valueLine(orderLine({ productId: 1, variant: 11, replacement: 21, price: "10.005" }), facts);
+    expect(r.ok && [r.line.returnedCents, r.line.replacementCents]).toEqual([1001, 101]);
+  });
+
+  it("100.5 rounds up; 100.4999 (exact P/Pd) rounds down", () => {
+    const facts = factsOf(fact(11, 1, { price: "20.00" }), fact(21, 2, { price: "2.00" }));
+    const quote = (paid: string) => cents(valueLine(orderLine({ productId: 1, variant: 11, replacement: 21, price: paid }), facts));
+    expect(quote("10.05")).toBe(101); // 200 × 1005 / 2000 = 100.5
+    expect(quote("10.04999")).toBe(100); // 200 × 1004.999 / 2000 = 100.4999
+  });
+
+  it("an amount above an integer column (2^31−1 cents) is invalid-input, never persisted", () => {
+    // Paid 0.99 of a €1.00 list; the replacement lists at €20,000,000: 1.98e9 per unit × 2 overflows.
+    const facts = factsOf(fact(11, 1, { price: "1.00" }), fact(21, 2, { price: "20000000.00" }));
+    const r = valueLine(orderLine({ productId: 1, variant: 11, replacement: 21, price: "0.99", quantity: 2 }), facts);
+    expect(r).toMatchObject({ ok: false, failure: { reason: "invalid-input", role: "line" } });
+    expect(cents(valueLine(orderLine({ productId: 1, variant: 11, replacement: 21, price: "0.99" }), facts))).toBe(1980000000);
+  });
+});
+
+describe("a direct read replaces the offer's fact whole (rev 4.1 #4)", () => {
+  it("a stale offer compare-at is overridden by the direct read's none", () => {
+    const offer = factsOf(fact(21, 2, { price: "40.00", compareAt: "80.00" }));
+    const direct = factsOf(fact(11, 1), fact(21, 2, { price: "40.00", compareAt: null }));
+    const l = orderLine({ productId: 1, variant: 11, replacement: 21, price: "27.50" });
+    // With the stale 80.00 list the carried unit would be 40.00; today's list is 40.00 → 20.00.
+    expect(cents(valueLine(l, withDirectFacts(offer, direct)))).toBe(2000);
+    expect(cents(valueLine(l, withDirectFacts(direct, offer)))).toBe(4000);
   });
 });

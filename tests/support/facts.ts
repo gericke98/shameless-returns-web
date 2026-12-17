@@ -1,6 +1,7 @@
 // Variant facts and order lines for valuation tests (lib/variantFacts.ts,
 // lib/basket.ts). Ids are numeric, as Shopify's are.
-import type { VariantFact, VariantFacts } from "@/lib/variantFacts";
+import { toCompareAt, type VariantFact, type VariantFacts } from "@/lib/variantFacts";
+import { shopifyMoneyCents } from "@/lib/exactMoney";
 import type { OrderItem } from "@/types";
 
 export const vgid = (n: string | number) => `gid://shopify/ProductVariant/${n}`;
@@ -10,7 +11,14 @@ export const pgid = (n: string | number) => `gid://shopify/Product/${n}`;
 export function fact(
   variant: string | number,
   product: string | number,
-  opts: { price?: string | null; grams?: number | null; status?: string; title?: string } = {}
+  opts: {
+    price?: string | null;
+    grams?: number | null;
+    status?: string;
+    title?: string;
+    /** Shopify's compareAtPrice as sent: a Money string, or null (none, the default). */
+    compareAt?: string | null;
+  } = {}
 ): Extract<VariantFact, { kind: "found" }> {
   const price = opts.price === undefined ? "55.00" : opts.price;
   return {
@@ -18,7 +26,8 @@ export function fact(
     variantGid: vgid(variant),
     productGid: pgid(product),
     status: opts.status ?? "ACTIVE",
-    priceCents: price === null ? null : Math.round(Number(price) * 100),
+    priceCents: price === null ? null : shopifyMoneyCents(price),
+    compareAt: toCompareAt(opts.compareAt === undefined ? null : opts.compareAt),
     grams: opts.grams === undefined ? 400 : opts.grams,
     productTitle: opts.title ?? `Product ${product}`,
   };

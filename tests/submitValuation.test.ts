@@ -37,13 +37,15 @@ const C = CASE_313055;
 function shopifyVariant(
   variant: number,
   product: number,
-  opts: { price: string | null; grams: number | null; status?: string; title: string }
+  opts: { price: string | null; compareAt?: string | null; grams: number | null; status?: string; title: string }
 ) {
   return {
     id: vgid(variant),
     title: `size of ${variant}`,
     sku: `SKU-${variant}`,
     price: opts.price,
+    // Shameless sets compare-at = price outside a sale (Garnet 55/55, hoodie 72/72).
+    compareAtPrice: opts.compareAt === undefined ? opts.price : opts.compareAt,
     inventoryQuantity: 4,
     product: { id: pgid(product), status: opts.status ?? "ACTIVE", title: opts.title, vendor: "Shameless" },
     inventoryItem: { measurement: { weight: opts.grams === null ? null : { value: opts.grams, unit: "GRAMS" } } },
@@ -204,7 +206,7 @@ function offerList() {
   const product = (gid: number, title: string, variants: number[], price: string, grams: number) => ({
     id: pgid(gid), title, status: "ACTIVE", handle: title, description: "",
     images: { edges: [] }, image: { src: "" },
-    variants: { edges: variants.map((v) => ({ node: { id: vgid(v), title: String(v), price, inventoryQuantity: 4, grams } })) },
+    variants: { edges: variants.map((v) => ({ node: { id: vgid(v), title: String(v), price, compareAtPrice: price, inventoryQuantity: 4, grams } })) },
   });
   return [
     product(C.hoodie.product, "Block Grey Zipper Hoodie", [C.hoodie.variant], C.hoodie.list, C.hoodie.grams),
@@ -514,6 +516,57 @@ describe("terms the customer has not seen are never accepted (R5, rev 3.1 #3)", 
     expect(shipments).toEqual(["CORREOS"]);
     const [row] = await submissions();
     expect(row).toMatchObject({ net_cents: 4345, stripe_charge_cents: 0 });
+  });
+
+  const orangeAt = (price: string, compareAt: string) => {
+    shop[vgid(C.orange.variant)] = shopifyVariant(C.orange.variant, C.orange.product, {
+      price, compareAt, grams: C.orange.grams, title: "Orange Crewneck",
+    });
+  };
+
+  it("paid path: the replacement goes on sale between show and submit → terms-changed at today's price, nothing charged", async () => {
+    orangeAt("69.00", "69.00");
+    const { shown } = await portalTerms(null);
+    // 69 × 26.60/55 = 33.37: they pay the difference.
+    expect(shown).toMatchObject({ lines: [{ replacementCents: 3337 }] });
+    expect(shown!.netCents).toBeLessThan(0);
+    orangeAt("30.00", "69.00");
+
+    const result = await submit(shown);
+
+    expect(result).toMatchObject({ ok: false, reason: "terms-changed" });
+    expect((result as any).detail.terms.lines[0]).toMatchObject({ replacementCents: 3000 });
+    expect(sessions).toHaveLength(0);
+    expect(await submissions()).toEqual([]);
+  });
+
+  it("a sale that turns a paid basket into money owed back → payout-required, nothing charged or saved", async () => {
+    const { shown } = await portalTerms(null);
+    expect(shown).toMatchObject({ lines: [{ replacementCents: 2660 }] });
+    orangeAt("20.00", C.orange.list);
+
+    expect(await submit(shown)).toMatchObject({ ok: false, reason: "payout-required" });
+    expect(sessions).toHaveLength(0);
+    expect(await submissions()).toEqual([]);
+  });
+
+  it("free path: a sale that deepens between show and submit → terms-changed, nothing accepted or booked", async () => {
+    shop[vgid(C.orange.variant)] = shopifyVariant(C.orange.variant, C.orange.product, {
+      price: "20.00", compareAt: C.orange.list, grams: C.orange.grams, title: "Orange Crewneck",
+    });
+    order.products = [garnetRow()];
+    const { shown } = await portalTerms(false);
+    expect(shown).toMatchObject({ netCents: 160, payoutCents: 160, lines: [{ replacementCents: 2000 }] });
+    shop[vgid(C.orange.variant)] = shopifyVariant(C.orange.variant, C.orange.product, {
+      price: "15.00", compareAt: C.orange.list, grams: C.orange.grams, title: "Orange Crewneck",
+    });
+
+    const result = await submit(shown, "refund");
+
+    expect(result).toMatchObject({ ok: false, reason: "terms-changed" });
+    expect((result as any).detail.terms.lines[0]).toMatchObject({ replacementCents: 1500 });
+    expect(await submissions()).toEqual([]);
+    expect(shipments).toEqual([]);
   });
 
   it("the action boundary carries the server's terms back to the browser", async () => {

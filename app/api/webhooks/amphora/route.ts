@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "crypto";
 import { NextResponse } from "next/server";
-import { Budget } from "@/lib/budget";
+import type { Budget } from "@/lib/budget";
+import { routeBudget } from "@/lib/routeBudgets";
 import { describeError } from "@/lib/describeError";
 import { refreshRegistration } from "@/lib/parcels/refresh";
 import { startParcelEffects } from "@/lib/lifecycle/dispatch";
@@ -9,6 +10,9 @@ import { registrationOfAmphoraReturn } from "@/lib/server/amphoraReturnOf";
 import { verifiedByAmphoraSecret } from "@/lib/server/identity";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import { amphoraWebhookEnv, ServiceNotConfigured } from "@/lib/server/serviceEnv";
+
+/** D8-A: its limit and its one budget are lib/routeBudgets.ts "webhooks/amphora" (Next reads this literal from the AST). */
+export const maxDuration = 30;
 
 /** The webhook body's return: only `id` is used (the rest is logged for an orphan). */
 type AmphoraWebhookReturn = { id?: string | null; name?: string | null; internal_status?: string | null };
@@ -81,8 +85,8 @@ async function unstoredReturn(returnId: string, budget: Budget): Promise<string 
 }
 
 export async function POST(req: Request) {
-  // The handler's ONE budget: its by-id read (orphan or refresh) and the write.
-  const budget = Budget.of(WEBHOOK_BUDGET_MS);
+  // The handler's ONE budget (lib/routeBudgets.ts): its by-id read (orphan or refresh) and the write.
+  const budget = routeBudget("webhooks/amphora");
   const auth = authorize(req);
   if (auth instanceof ServiceNotConfigured) {
     console.error(`[amphora-webhook] refusing every request: ${auth.message}`);
@@ -157,5 +161,3 @@ export async function POST(req: Request) {
   }
 }
 
-/** The webhook's whole budget: its by-id read and the write. */
-const WEBHOOK_BUDGET_MS = 20_000;

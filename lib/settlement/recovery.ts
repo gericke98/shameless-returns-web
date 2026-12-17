@@ -7,7 +7,7 @@
 // NOT "use server".
 import { randomUUID } from "node:crypto";
 import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
-import { admit } from "./admission";
+import { admit, renderRefusal } from "./admission";
 import {
   approvalsAwaitingAdmission,
   finalize,
@@ -17,14 +17,15 @@ import {
   submissionsToFinalize,
   takenHoldsNotDone,
 } from "./ledger";
-import { recoverDispatchedOutcome, runOutcome, type RunResult } from "./run";
+import { recoverDispatchedOutcome, runOutcome, type RunOutcome } from "./run";
+import { stockFailureReason } from "@/lib/stockCoverage";
 import type { SystemTarget, VerifiedOrderId } from "@/lib/server/identity";
 import { recoverCancelCommands, type CancelRecoveryDeps, type CancelRecoveryRun } from "@/lib/cancellation/recovery";
 import { recoverPaymentRefunds, type RefundRun } from "@/lib/payments/refundLedger";
 
 export type RecoveryReport = {
   /** `reason`: why a fresh exchange send waits (A1: Amphora unreadable). */
-  ran: Array<{ op: string; kind: string; from: string; result: RunResult; reason?: string }>;
+  ran: Array<{ op: string; kind: string; from: string } & RunOutcome>;
   /** Approved legacy payments whose admission never ran or was held (S3). */
   admittedApprovals: Array<{ submission: string; lines: number[]; outcome: string }>;
   finalized: Array<{ submission: string; lines: number[] }>;
@@ -77,9 +78,9 @@ export async function recoverSettlements(
     report.admittedApprovals.push({
       submission: awaiting.submissionId,
       lines: awaiting.lines,
-      outcome: outcome.ok ? "admitted" : `held:${outcome.held}`,
+      outcome: outcome.ok ? "admitted" : `held:${renderRefusal(outcome.refusal)}`,
     });
-    if (!outcome.ok) heldApprovals.push({ submission: awaiting.submissionId, held: outcome.held });
+    if (!outcome.ok) heldApprovals.push({ submission: awaiting.submissionId, held: renderRefusal(outcome.refusal) });
   }
   await enqueueOpsAlerts(
     heldApprovals.map((h) => ({
@@ -124,7 +125,7 @@ export async function recoverSettlements(
   // read is transient — no hold — but it must reach a human while it repeats:
   // once a day per operation, through this digest, as the taken-hold one below.
   const day = new Date().toISOString().slice(0, 10);
-  const unreadable = report.ran.filter((r) => r.result === "wait");
+  const unreadable = report.ran.flatMap((r) => (r.result === "wait" ? [{ ...r, reason: stockFailureReason(r.stock) }] : []));
   await enqueueOpsAlerts(
     unreadable.map((r) => ({
       dedupeKey: `exchange-stock-unreadable:${r.op}:${day}`,
@@ -141,7 +142,7 @@ export async function recoverSettlements(
   // F2a: an environment without Shopify keys runs nothing; every operation is
   // left as it was. Once a day, one alert says so: in production that is a
   // missing key, and no money moves until it is set.
-  const notConfigured = report.ran.filter((r) => r.result === "not-configured");
+  const notConfigured = report.ran.flatMap((r) => (r.result === "not-configured" ? [{ ...r, reason: r.detail }] : []));
   if (notConfigured.length > 0) {
     await enqueueOpsAlerts([
       {

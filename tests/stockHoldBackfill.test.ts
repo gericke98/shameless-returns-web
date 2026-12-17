@@ -92,7 +92,7 @@ describe("R2-6 backfill", () => {
     expect((await q(`SELECT dedupe_key FROM ops_alerts`)).map((r) => r.dedupe_key)).toEqual(["stock-hold-no-sku:100:1"]);
     skus.missing.clear();
     stock.failure = { kind: "amphora-http", status: 503 };
-    expect(await planBackfill()).toEqual({ ok: false, reason: "amphora-unreadable:amphora-http:503" });
+    expect(await planBackfill()).toEqual({ ok: false, refusal: { kind: "amphora-unreadable", failure: { kind: "amphora-http", status: 503 } } });
   });
 
   it("P2-3: earlier open demand — an ADMITTED line with no hold, accepted earlier — is subtracted first", async () => {

@@ -24,30 +24,30 @@ describe("admission creates obligations only against an OPEN Shopify return", ()
     const lines = [line(1)];
     const input = planInput(lines);
     input.returns.set(RETURN, returnFacts(lines, { status: "OPEN", orderGid: "gid://shopify/Order/11700404060486" }));
-    expect(planAdmission(input)).toEqual({ ok: false, held: "return-of-other-order:gid://shopify/Order/11700404060486" });
+    expect(planAdmission(input)).toEqual({ ok: false, refusal: { kind: "return-of-other-order", returnOrderGid: "gid://shopify/Order/11700404060486" } });
   });
 
   it.each(["CLOSED", "CANCELED", "DECLINED", "REQUESTED"])("holds a %s return: no operation at all", (status) => {
-    expect(onReturn(status)).toEqual({ ok: false, held: `return-not-open:${status}` });
+    expect(onReturn(status)).toEqual({ ok: false, refusal: { kind: "return-not-open", status } });
   });
 
   it("holds a credit-tender line (gift card) on a CLOSED return", () => {
     expect(onReturn("CLOSED", [line(1)], { submission: { ...planInput([]).submission, tender: "credit" } })).toEqual({
       ok: false,
-      held: "return-not-open:CLOSED",
+      refusal: { kind: "return-not-open", status: "CLOSED" },
     });
   });
 
   it("holds a replacement order's root refund on a CANCELED return", () => {
     expect(onReturn("CANCELED", [line(1)], { isReplacement: true })).toEqual({
       ok: false,
-      held: "return-not-open:CANCELED",
+      refusal: { kind: "return-not-open", status: "CANCELED" },
     });
   });
 
   it("holds a new exchange order on a CLOSED return", () => {
     const cambio = line(1, { action: "CAMBIO", newVariantId: "gid://shopify/ProductVariant/11", payCents: 0 });
-    expect(onReturn("CLOSED", [cambio])).toEqual({ ok: false, held: "return-not-open:CLOSED" });
+    expect(onReturn("CLOSED", [cambio])).toEqual({ ok: false, refusal: { kind: "return-not-open", status: "CLOSED" } });
   });
 
   it("re-admitting work that already exists is not a new obligation: nothing new, nothing held", () => {
@@ -62,7 +62,7 @@ describe("admission creates obligations only against an OPEN Shopify return", ()
     const submission = { ...planInput([]).submission, residualCents: 1 };
     expect(onReturn("CLOSED", [line(1)], { existing, submission })).toEqual({
       ok: false,
-      held: "return-not-open:CLOSED",
+      refusal: { kind: "return-not-open", status: "CLOSED" },
     });
   });
 });
@@ -110,7 +110,7 @@ describe("an approved legacy payment passes the OPEN gate on its approval alone"
 
   it("a partly processed line waits for a human", () => {
     const l = line(1, { quantity: 2, payCents: 4500 });
-    expect(plan("OPEN", 1, { approved: approved(1) }, [l])).toEqual({ ok: false, held: "approval-partly-processed:1" });
+    expect(plan("OPEN", 1, { approved: approved(1) }, [l])).toEqual({ ok: false, refusal: { kind: "approval-partly-processed", productsorderId: 1 } });
   });
 
   it("credit tender: a gift card for exactly the amount", () => {
@@ -121,7 +121,7 @@ describe("an approved legacy payment passes the OPEN gate on its approval alone"
   });
 
   it("the line must pay exactly the approved amount", () => {
-    expect(plan("CLOSED", 1, { approved: approved(1, 4400) })).toEqual({ ok: false, held: "approval-amount:1" });
+    expect(plan("CLOSED", 1, { approved: approved(1, 4400) })).toEqual({ ok: false, refusal: { kind: "approval-amount", productsorderId: 1 } });
   });
 
   it("an approved CAMBIO is money only: never a second replacement order", () => {
@@ -131,6 +131,6 @@ describe("an approved legacy payment passes the OPEN gate on its approval alone"
 
   it("only the approved line passes: an unapproved one beside it is still held", () => {
     const p = plan("CLOSED", 1, { approved: approved(1) }, [line(1), line(2)]);
-    expect(p).toEqual({ ok: false, held: "return-not-open:CLOSED" });
+    expect(p).toEqual({ ok: false, refusal: { kind: "return-not-open", status: "CLOSED" } });
   });
 });

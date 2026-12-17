@@ -107,7 +107,10 @@ export type ExchangeLineInput = {
 
 export type ExchangeOrderBuild =
   | { ok: true; variables: { order: Record<string, unknown>; options: Record<string, unknown> } }
-  | { ok: false; reason: string };
+  | { ok: false; refusal: ExchangeInputRefusal };
+
+/** Why the replacement order cannot be built — typed (F4 cutover D9-A). */
+export type ExchangeInputRefusal = { kind: "unresolvable-country" } | { kind: "bad-replacement-variant"; productsorderId: number };
 
 export function buildExchangeOrderVariables(input: {
   opId: string;
@@ -120,13 +123,13 @@ export function buildExchangeOrderVariables(input: {
   const countryCode = normalizeCountry(delivery.country);
   const billingCountryCode = normalizeCountry(order.shippingCountry);
   if (!countryCode || !billingCountryCode) {
-    return { ok: false, reason: "unresolvable-country" };
+    return { ok: false, refusal: { kind: "unresolvable-country" } };
   }
 
   const lineItems = [];
   for (const line of input.lines) {
     const variantId = variantGid(line.newVariantId);
-    if (!variantId) return { ok: false, reason: `bad-replacement-variant:${line.productsorderId}` };
+    if (!variantId) return { ok: false, refusal: { kind: "bad-replacement-variant", productsorderId: line.productsorderId } };
     lineItems.push({
       variantId,
       quantity: line.quantity,

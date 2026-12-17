@@ -10,7 +10,7 @@
 //
 // NOT "use server".
 import { randomUUID } from "node:crypto";
-import { admit } from "./admission";
+import { admit, renderRefusal } from "./admission";
 import { loadSubmission, operationsOf, type ObservationAuthority } from "./ledger";
 import { run } from "./run";
 import { readyNow, SETTLE_PASSES } from "./readiness";
@@ -32,15 +32,32 @@ export function lineStatus(
   settledAt: Date | null,
   ops: Operation[]
 ): LineStatus {
-  if (settledAt) return "paid";
+  if (settledAt) return { kind: "paid" };
   const mine = ops.filter((o) => o.members.includes(productsorderId));
-  if (mine.length === 0) return "held:not-admitted";
-  if (mine.some((o) => o.state === "unresolved")) return "unresolved";
+  if (mine.length === 0) return { kind: "not-admitted" };
+  if (mine.some((o) => o.state === "unresolved")) return { kind: "unresolved" };
   const rejected = mine.find((o) => o.state === "rejected");
-  if (rejected) return `held:rejected:${rejected.kind}`;
+  if (rejected) return { kind: "rejected", opKind: rejected.kind };
   const money = mine.filter((o) => MONEY_KINDS.has(o.kind));
-  if (money.every((o) => o.state === "done")) return "goods-pending";
-  return "in-flight";
+  if (money.every((o) => o.state === "done")) return { kind: "goods-pending" };
+  return { kind: "in-flight" };
+}
+
+/** The status as the dashboard has always shown it — presentation only. */
+export function renderLineStatus(s: LineStatus): string {
+  switch (s.kind) {
+    case "paid":
+    case "goods-pending":
+    case "in-flight":
+    case "unresolved":
+      return s.kind;
+    case "not-admitted":
+      return "held:not-admitted";
+    case "rejected":
+      return `held:rejected:${s.opKind}`;
+    case "refused":
+      return `held:${renderRefusal(s.refusal)}`;
+  }
 }
 
 export async function settleSubmission(
@@ -67,7 +84,7 @@ export async function settleSubmission(
   if (!admitted.ok) {
     return {
       submissionId,
-      lines: productsorderIds.map((id) => ({ productsorderId: id, status: `held:${admitted.held}` as LineStatus })),
+      lines: productsorderIds.map((id) => ({ productsorderId: id, status: { kind: "refused", refusal: admitted.refusal } })),
     };
   }
   return executeAdmission(cap, submissionId, admitted.admitted, options);

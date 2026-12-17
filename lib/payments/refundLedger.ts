@@ -409,6 +409,21 @@ export async function dispatchPaymentRefunds(
 }
 
 /**
+ * The obligations recovery would move now (read-only): the ONE selection
+ * `recoverPaymentRefunds` runs on, and the pre-arm report reads (R2-9).
+ */
+export async function recoverablePaymentRefunds(limit: number): Promise<string[]> {
+  return rowsOf(
+    await readQuery(sql`
+      SELECT payment_id FROM payment_refunds
+       WHERE state = 'undispatched'
+          OR (state = 'dispatched' AND dispatched_at + make_interval(secs => ${SEND_FENCE_SECONDS}) <= now())
+       ORDER BY created_at, payment_id
+       LIMIT ${limit}`)
+  ).map((r) => String(r.payment_id));
+}
+
+/**
  * The `settlement-recovery` cron's part: every obligation nobody finished —
  * `undispatched` (a crash between the planner's commit and the send, or a
  * not-sent answer), and `dispatched` past its send fence (→ `unknown`).
@@ -418,18 +433,10 @@ export async function recoverPaymentRefunds(
   options: { deadline: number; limit?: number },
   send: RefundSender = stripeRefundSender
 ): Promise<{ runs: RefundRun[]; budgetExhausted: boolean }> {
-  const open = rowsOf(
-    await readQuery(sql`
-      SELECT payment_id FROM payment_refunds
-       WHERE state = 'undispatched'
-          OR (state = 'dispatched' AND dispatched_at + make_interval(secs => ${SEND_FENCE_SECONDS}) <= now())
-       ORDER BY created_at, payment_id
-       LIMIT ${options.limit ?? 50}`)
-  );
   const runs: RefundRun[] = [];
-  for (const r of open) {
+  for (const paymentId of await recoverablePaymentRefunds(options.limit ?? 50)) {
     if (Date.now() >= options.deadline) return { runs, budgetExhausted: true };
-    runs.push(await runPaymentRefund(cap, String(r.payment_id), send));
+    runs.push(await runPaymentRefund(cap, paymentId, send));
   }
   return { runs, budgetExhausted: false };
 }

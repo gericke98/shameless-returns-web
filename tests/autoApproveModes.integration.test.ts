@@ -42,9 +42,13 @@ const world = vi.hoisted(() => ({
   /** What `run` does to each admitted operation. */
   runs: "pending" as "pending" | "reject" | "throw" | "hold",
   lines: [] as SubmissionLineRow[],
+  onAmphora: null as null | (() => void),
 }));
 vi.mock("@/lib/server/amphora", () => ({
-  getAmphoraReturnsByIds: async (ids: string[]) => world.amphora.filter((r) => ids.includes(r.id)),
+  getAmphoraReturnsByIds: async (ids: string[]) => {
+    world.onAmphora?.();
+    return world.amphora.filter((r) => ids.includes(r.id));
+  },
 }));
 vi.mock("@/db/queries", async () => ({
   getReturnStatusesByIds: async (ids: string[]) => {
@@ -210,7 +214,7 @@ beforeEach(async () => {
   await env.reset();
   Object.assign(world, {
     amphora: [], shopifyThrows: false, prepareThrows: false, alerts: [], parcelEffectStarts: 0, workflowStarts: 0,
-    commits: 0, aroundCommit: null, runs: "pending", lines: [],
+    commits: 0, aroundCommit: null, runs: "pending", lines: [], onAmphora: null,
   });
   process.env.CRON_SECRET = "s3cret";
   process.env.AUTO_APPROVE_ENABLED = "true";
@@ -240,7 +244,9 @@ describe("P1-7 / R2-3 — the same frozen evidence through dry and armed gives t
 
     const armed = await call();
     const actual = decisionOf(armed.body, s.id);
-    expect(decided(actual)).toEqual({ ...decided(forecast), prepare: stripIds(forecast.prepare) });
+    expect({ ...decided(actual), prepare: stripIds(actual.prepare) }).toEqual({ ...decided(forecast), prepare: stripIds(forecast.prepare) });
+    // The operations the armed report names are the ones it committed (D9 correlation).
+    expect(actual.prepare.operations.map((o: any) => o.id)).toEqual(actual.commit.operationIds);
     expect(actual.commit).toMatchObject({ kind: "admitted", readBack: false });
     expect(armed.body).toMatchObject({ mode: "armed", admitted: 1 });
     // What armed committed is exactly what dry forecast.
@@ -279,7 +285,7 @@ describe("P1-7 / R2-3 — the same frozen evidence through dry and armed gives t
     const dry = await call(DRY);
     expect(decisionOf(dry.body, s.id).evidence).toEqual({
       kind: "incomplete",
-      missing: [{ source: "amphora", registrationId: s.registrationId, reason: "absent" }],
+      missing: [{ source: "amphora", registrationId: s.registrationId, reason: "absent", callId: expect.any(String) }],
     });
   });
 });
@@ -309,7 +315,11 @@ describe("M2 / D3 — manual-dry has read capabilities only, including on except
     delete process.env.AUTO_APPROVE_ENABLED;
     const unarmed = await call();
     expect(unarmed.body.mode).toBe("unarmed");
-    expect(world.alerts).toEqual(["[returns] AUTO-APPROVE HELD — order #100"]);
+    // ONE durable alert per run for every candidate that threw (never a direct send).
+    expect(world.alerts).toEqual([]);
+    expect(await q(`SELECT dedupe_key, subject FROM ops_alerts`)).toEqual([
+      { dedupe_key: `auto-approve-threw:${unarmed.body.runId}`, subject: "[returns] AUTO-APPROVE HELD — 1 submission(s) failed before any payout" },
+    ]);
   });
 
   it("a Shopify failure: manual-dry answers 502 with no outbox entry; unarmed queues the refusal", async () => {
@@ -418,7 +428,9 @@ describe("D2-A — an uncertain commit is resolved from the admission record", (
     expect(run.body.admitted).toBe(0);
     expect(decisionOf(run.body, s.id).commit).toMatchObject({ kind: "not-committed" });
     expect(run.body.held).toEqual([{ order: "#100", submission: s.id, reason: "threw", kind: "wait" }]);
-    expect(world.alerts).toEqual(["[returns] AUTO-APPROVE FAILED — order #100"]);
+    expect(await q(`SELECT subject, body FROM ops_alerts WHERE dedupe_key = $1`, [`auto-approve-threw:${run.body.runId}`])).toEqual([
+      { subject: expect.stringMatching(/^\[returns\] AUTO-APPROVE (FAILED|HELD) — 1 submission/), body: expect.stringContaining("#100") },
+    ]);
     expect(await q(`SELECT count(*)::int AS n FROM settlement_admissions`)).toEqual([{ n: 1 }]); // the earlier one only
   });
 
@@ -486,5 +498,65 @@ describe("R2-3 / P1-3 — contention is typed, never retried; the commit revalid
     const run = await call();
     expect(decisionOf(run.body, s.id).commit).toMatchObject({ kind: "refused", refusal: { kind: "disposed", productsorderId: 1, disposition: "not-a-return" } });
     expect(await q(`SELECT count(*)::int AS n FROM settlement_admissions`)).toEqual([{ n: 0 }]);
+  });
+});
+
+describe("D8-A — the route-wide deadline runs out before Shopify is read", () => {
+  it("armed: Shopify never asked, nothing decided or admitted, budget-exhausted reported and alerted durably", async () => {
+    const s = await storedReceived();
+    world.amphora = [amphoraRecord(s.registrationId!, "SKU-1", "RECEIVED")];
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      world.onAmphora = () => vi.setSystemTime(Date.now() + 61_000); // the Amphora read spends the 60 s work budget
+      const run = await call();
+      expect(run.status).toBe(200);
+      expect(run.body).toMatchObject({ mode: "armed", admitted: 0, scanned: 0, budgetExhausted: true, decisions: [] });
+      expect(run.body.evidence.shopify).toMatchObject({ status: "budget-exhausted", requested: 1 });
+      expect(run.body.evidenceCalls.map((c: any) => [c.source, c.outcome, c.evidence])).toEqual([
+        ["amphora-registrations", "answered", "complete"],
+        ["shopify-return-statuses", "answered", "incomplete"],
+      ]);
+      expect(world.commits).toBe(0);
+      expect(await q(`SELECT dedupe_key FROM ops_alerts`)).toEqual([
+        { dedupe_key: expect.stringMatching(/^evidence-incomplete:auto-approve:shopify-return-statuses:budget-exhausted:/) },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("D9-A — stable correlation after serialization (ids, never object identity)", () => {
+  it("dry: every decision, observation and gap names its evidence call by id, and the JSON round-trip keeps it", async () => {
+    const ready = await storedPending("100", 1);
+    const gone = await storedReceived("101", 2);
+    world.amphora = [amphoraRecord(ready.registrationId!, "SKU-1", "FINISHED")]; // the second parcel's record is absent
+    const dry = await call(DRY);
+    const body = JSON.parse(JSON.stringify(dry.body));
+    expect(body).toEqual(dry.body);
+
+    const calls = new Map(body.evidenceCalls.map((c: any) => [c.callId, c]));
+    expect(calls.size).toBe(body.evidenceCalls.length); // ids are unique
+    const amphoraCall = body.evidenceCalls.find((c: any) => c.source === "amphora-registrations");
+    expect(amphoraCall.subjects.sort()).toEqual([ready.registrationId, gone.registrationId].sort());
+    for (const o of body.observations) expect(o.callId).toBe(amphoraCall.callId);
+
+    const d = decisionOf(body, ready.id);
+    expect(calls.get(d.prepareCallId)).toMatchObject({ source: "admission-prepare", subjects: [ready.id], outcome: "answered", evidence: "complete" });
+    const missing = decisionOf(body, gone.id).evidence;
+    expect(missing).toEqual({ kind: "incomplete", missing: [{ source: "amphora", registrationId: gone.registrationId, reason: "absent", callId: amphoraCall.callId }] });
+  });
+
+  it("armed: the operation ids the report names are the ids committed, in the admission record and the ledger", async () => {
+    const s = await storedPending();
+    world.amphora = [amphoraRecord(s.registrationId!, "SKU-1", "FINISHED")];
+    const armed = await call();
+    const d = decisionOf(JSON.parse(JSON.stringify(armed.body)), s.id);
+    const named = d.prepare.operations.map((o: any) => o.id);
+    expect(d.commit.operationIds).toEqual(named);
+    const [record] = await q(`SELECT id, operation_ids FROM settlement_admissions`);
+    expect(record).toEqual({ id: d.commit.admissionId, operation_ids: named });
+    expect((await q(`SELECT id FROM settlement_operations ORDER BY id`)).map((r) => r.id)).toEqual([...named].sort());
+    expect(armed.body.evidenceCalls.find((c: any) => c.callId === d.prepareCallId)).toMatchObject({ source: "admission-prepare" });
   });
 });

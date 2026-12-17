@@ -40,12 +40,12 @@ export type CancelRecoveryDeps = {
 
 export type CancelRecoveryRun = { command: string; kind: string; from: string; result: string };
 
-export async function recoverCancelCommands(
-  job: SystemTarget,
-  deps: CancelRecoveryDeps,
-  options: { deadline: number }
-): Promise<{ runs: CancelRecoveryRun[]; budgetExhausted: boolean }> {
-  const rows = rowsOf(
+/**
+ * Every cancel command not finished, with its fences — the ONE selection
+ * `recoverCancelCommands` runs on and the pre-arm report reads (R2-9). Read-only.
+ */
+export async function openCancelCommands(): Promise<any[]> {
+  return rowsOf(
     await readQuery(sql`
       SELECT c.*,
              COALESCE(c.dispatched_at + make_interval(secs => ${SEND_FENCE_SECONDS}) <= now(), false) AS sent_past_fence,
@@ -54,6 +54,14 @@ export async function recoverCancelCommands(
        WHERE c.state IN ('undispatched', 'dispatched', 'confirmed')
        ORDER BY c.created_at, c.id`)
   );
+}
+
+export async function recoverCancelCommands(
+  job: SystemTarget,
+  deps: CancelRecoveryDeps,
+  options: { deadline: number }
+): Promise<{ runs: CancelRecoveryRun[]; budgetExhausted: boolean }> {
+  const rows = await openCancelCommands();
   const runs: CancelRecoveryRun[] = [];
   for (const row of rows) {
     if (Date.now() >= options.deadline) return { runs, budgetExhausted: true };

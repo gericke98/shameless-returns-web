@@ -1,10 +1,22 @@
 import { randomUUID } from "node:crypto";
-import { BudgetExhausted, type Budget } from "@/lib/budget";
+import type { Budget } from "@/lib/budget";
 import { admissionHold, decideAutoApprove, type GateLine, type Hold } from "@/lib/autoApproveGate";
 import { MEMBERSHIP_CHANGED } from "@/lib/parcels/locks";
 import { observe, type Observation, type RefreshOutcome } from "@/lib/parcels/refresh";
 import { projectStoredFacts, type CoverageOverlay, type LineCoverage, type StoredParcelFacts } from "@/lib/parcels/receipt";
+import { renderLineStatus } from "./settle";
 import { describeError } from "@/lib/describeError";
+import {
+  healthAlert,
+  readStatuses,
+  registrationReadHealth,
+  shopifyStatusHealth,
+  type HealthAlert,
+  type RegistrationReadHealth,
+  type ShopifyStatusHealth,
+} from "@/lib/evidenceHealth";
+import type { StockFailure } from "@/lib/stockCoverage";
+import type { LineStatus } from "./types";
 import { AdmissionCommitUnknown, renderRefusal, STORED_VIEW, type AdmissionRefusal, type AdmissionView, type Prepared } from "./admission";
 import type { SettlementCandidate, ShortfallDetail } from "./ledger";
 import type { Capabilities, RecordedHold } from "./autoApproveCapabilities";
@@ -42,19 +54,76 @@ export type CommitDependence =
   /** The run's cap is counted at commit. */
   | "run-cap";
 
+/**
+ * One piece of evidence a decision lacks (D9-A), by source and stable id, and
+ * the evidence call that tried to obtain it (`callId`, the journal's). A
+ * PROVEN fact (an `exchange_of` cycle, a return that answered CLOSED) is a
+ * decision, never a gap.
+ */
 export type MissingEvidence =
-  | { source: "amphora"; registrationId: string; reason: "unreadable" | "absent" | "not-refreshable" | "observation-refused" }
-  | { source: "shopify"; returnId: string };
+  | { source: "amphora"; registrationId: string; reason: "unreadable" | "absent" | "not-refreshable" | "observation-refused"; callId: string }
+  | { source: "shopify"; returnId: string; callId: string }
+  /** Admission's own reads (prepare): a Shopify return, the paying order, the payment root, Amphora's stock, the budget. */
+  | { source: "shopify-return"; subject: string; callId: string }
+  | { source: "shopify-paying-order"; orderId: string; callId: string }
+  | { source: "db-payment-root"; callId: string }
+  | { source: "amphora-stock"; failure: StockFailure; callId: string }
+  | { source: "budget"; callId: string };
+
+/** Which source an evidence call reads. */
+export type EvidenceSource = "amphora-registrations" | "shopify-return-statuses" | "admission-prepare";
+
+/**
+ * D9-A: every evidence call of the run, with an id minted when it STARTS and
+ * recorded when it ends (answered or threw) — so a decision names the call its
+ * evidence came from, and a serialized report still correlates (ids, never
+ * object identity). How a call ended (`outcome`) is kept apart from whether
+ * it obtained its evidence (`evidence`).
+ */
+export type EvidenceCall = {
+  callId: string;
+  source: EvidenceSource;
+  /** The stable ids it asked about (registrations, return gids, the submission). */
+  subjects: string[];
+  startedAt: string;
+  endedAt: string;
+  outcome: "answered" | "threw";
+  evidence: "complete" | "incomplete";
+};
+
+/** The facts a decision reads, before (stored) and after (fresh) this run's observation. */
+export type FactsSummary = {
+  factVersion: number;
+  status: string | null;
+  statusException: string | null;
+  receivedAt: string | null;
+  disputed: string | null;
+  locator: string | null;
+};
+
+/** R2-9 / R2-3: one parcel's stored facts against this run's fresh read. */
+export type ParcelObservation = {
+  registrationId: string;
+  callId: string;
+  outcome: Observed["kind"];
+  stored: FactsSummary | null;
+  /** Armed: the facts read back after the write; dry: the projection of the same write. Null when nothing was observed. */
+  fresh: FactsSummary | null;
+  changed: Array<keyof FactsSummary>;
+};
 
 export type SubmissionDecision = {
   order: string;
   submission: string;
+  /** D9-A correlation: the evidence call of this decision's admission prepare (null: not prepared). */
+  prepareCallId: string | null;
   evidence: { kind: "complete" } | { kind: "incomplete"; missing: MissingEvidence[] };
   /** One verdict per parcel the uncovered lines travel in. */
   gate: Array<{ registrationId: string | null; verdict: "settle" | Hold["kind"]; reason: string | null }>;
   prepare:
     | { kind: "not-evaluated" }
-    | { kind: "ready"; operations: Array<{ kind: string; amountCents: number; currency: string; members: number[] }> }
+    /** `id`: the operation id prepare chose — the id the commit writes (correlation: commit.operationIds). */
+    | { kind: "ready"; operations: Array<{ id: string; kind: string; amountCents: number; currency: string; members: number[] }> }
     | { kind: "short"; short: ShortfallDetail }
     | { kind: "refused"; refusal: AdmissionRefusal; reason: string };
   /** Whether this admission falls beyond the run's cap (dry: prospective; armed: refused at commit). */
@@ -76,11 +145,19 @@ export type AutoApproveReport = {
   admitted: number;
   held: Array<{ order: string; submission: string; reason: string; kind: Hold["kind"] | "settlement-hold" }>;
   /** Admitted, not yet paid: in flight, goods pending, or unresolved (the ledger owns them). */
-  unfinished: Array<{ order: string; row: number; status: string }>;
+  unfinished: Array<{ order: string; row: number; status: LineStatus }>;
   capped: boolean;
   budgetExhausted: boolean;
   dry: boolean;
   decisions: SubmissionDecision[];
+  /** D8-A / R2-8: each source's completeness this run. */
+  evidence: { amphora: RegistrationReadHealth; shopify: ShopifyStatusHealth };
+  /** D9-A: every evidence call, by its id. */
+  evidenceCalls: EvidenceCall[];
+  /** R2-3: stored vs fresh facts, per parcel. */
+  observations: ParcelObservation[];
+  /** D8-A: the candidates whose evaluation threw (one aggregated alert per run). */
+  threw: Array<{ order: string; submission: string; enteredCommit: boolean; error: string }>;
 };
 
 export type AutoApproveOptions = {
@@ -109,7 +186,15 @@ export async function runAutoApprove(budget: Budget, caps: Capabilities, options
     budgetExhausted: false,
     dry: caps.mode !== "armed",
     decisions: [],
+    evidence: {
+      amphora: registrationReadHealth([]),
+      shopify: shopifyStatusHealth([], { kind: "answered", statuses: {} }),
+    },
+    evidenceCalls: [],
+    observations: [],
+    threw: [],
   };
+  const journal = new Journal(report.evidenceCalls, now);
   const candidates = await caps.read.candidates();
   if (candidates.length === 0) return report;
 
@@ -123,11 +208,16 @@ export async function runAutoApprove(budget: Budget, caps: Capabilities, options
   // refreshed (or projected) observation authorizes deciding from them.
   const observed = new Map<string, Observed>();
   const projections: Observation["projection"][] = [];
+  let amphoraCallId = "";
+  const storedBefore = registrations.length > 0 ? await caps.read.storedFacts(registrations) : new Map<string, StoredParcelFacts>();
   if (registrations.length > 0) {
-    const evidence = await caps.read.fetchEvidence(registrations, budget);
-    if (evidence.length > 0 && evidence.every((e) => e.kind === "unreadable")) {
-      throw new AmphoraUnreachable((evidence[0] as { error?: string }).error ?? "unreadable");
-    }
+    const { callId, value: evidence } = await journal.call(
+      "amphora-registrations",
+      registrations,
+      () => caps.read.fetchEvidence(registrations, budget),
+      (ev) => ev.every((e) => e.kind === "read" || e.kind === "absent" || e.kind === "not-refreshable")
+    );
+    amphoraCallId = callId;
     const refreshed: Array<{ orderId: string; effects: readonly string[] }> = [];
     for (const e of evidence) {
       if (e.kind !== "read") {
@@ -146,17 +236,26 @@ export async function runAutoApprove(budget: Budget, caps: Capabilities, options
     }
     if (caps.mode === "armed") await caps.settle.startParcelEffects(refreshed);
   }
+  // R2-8 / D8-A: the reads' completeness, typed. Every read failing at the
+  // PROVIDER refuses the run (paid cannot be told from unpaid); a spent budget
+  // is not the provider's fault — the run decides nothing more and says so.
+  report.evidence.amphora = registrationReadHealth(Array.from(observed.values()));
+  if (report.evidence.amphora.status === "unreadable") {
+    const first = Array.from(observed.values()).find((o) => o.kind === "unreadable") as Extract<Observed, { kind: "unreadable" }> | undefined;
+    throw new AmphoraUnreachable(first?.error ?? "unreadable");
+  }
 
   const allLines = candidates.flatMap((c) => c.lines.map((l) => l.productsorderId));
   const overlay: CoverageOverlay = projections.map((p) => ({ registrationId: p.registrationId, receivedItems: p.receivedItems, status: p.status }));
   const view: AdmissionView =
     caps.mode === "armed" ? STORED_VIEW : { coverage: (pos) => caps.read.projectedCoverage(pos, overlay) };
   const coverage = new Map((await view.coverage(allLines)).map((c) => [c.productsorderId, c]));
-  const facts = await caps.read.storedFacts(registrations);
+  const facts = caps.mode === "armed" ? await caps.read.storedFacts(registrations) : new Map(storedBefore);
   for (const p of projections) {
     const stored = facts.get(p.registrationId);
     if (stored) facts.set(p.registrationId, projectStoredFacts(stored, p));
   }
+  report.observations = registrations.map((id) => parcelObservation(id, amphoraCallId, observed.get(id), storedBefore.get(id) ?? null, facts.get(id) ?? null));
 
   // The Shopify returns of every line that needs one, paginated under the
   // Budget. A spent budget decides nothing (a wait); a failed read refuses
@@ -165,18 +264,25 @@ export async function runAutoApprove(budget: Budget, caps: Capabilities, options
   const returnIds = Array.from(
     new Set(candidates.flatMap((c) => c.lines.filter((l) => !l.approvedReserved && l.shopifyReturnId).map((l) => l.shopifyReturnId!)))
   );
-  let statuses: Record<string, string | undefined>;
-  try {
-    statuses = await caps.read.returnStatuses(returnIds, budget);
-  } catch (error) {
-    if (error instanceof BudgetExhausted) {
-      report.budgetExhausted = true;
-      return report;
-    }
-    throw new ShopifyUnreachable(describeError(error));
+  const { callId: shopifyCallId, value: statusRead } = await journal.call(
+    "shopify-return-statuses",
+    returnIds,
+    () => readStatuses(caps.read.returnStatuses, returnIds, budget),
+    (r) => r.kind === "answered"
+  );
+  report.evidence.shopify = shopifyStatusHealth(returnIds, statusRead);
+  if (statusRead.kind === "budget-exhausted") {
+    report.budgetExhausted = true;
+    await reportHealth(caps, report, now());
+    return report;
   }
+  if (statusRead.kind === "unreadable") throw new ShopifyUnreachable(statusRead.detail);
+  const statuses = statusRead.statuses;
 
-  const ctx: Context = { budget, caps, options, coverage, facts, statuses, observed, view, report, runAdmissions: 0, prospective: 0 };
+  const ctx: Context = {
+    budget, caps, options, coverage, facts, statuses, observed, view, report, journal, amphoraCallId, shopifyCallId,
+    runAdmissions: 0, prospective: 0,
+  };
   for (const candidate of candidates) {
     if (caps.mode === "armed" && (ctx.runAdmissions >= options.cap || report.capped)) {
       report.capped = true;
@@ -195,32 +301,94 @@ export async function runAutoApprove(budget: Budget, caps: Capabilities, options
       // the cap could not be counted, so nothing more is admitted.
       if (error instanceof AdmissionCommitUnknown) throw error;
       // One bad submission must not stop the sweep — the rest are still owed.
-      // Say only what is true: a throw before the commit moved nothing.
+      // Say only what is true: a throw before the commit moved nothing. D8-A:
+      // collected, and alerted ONCE for the run (below), not one alert each.
       const label = candidate.orderNumber ?? candidate.orderId;
       console.error(`[auto-approve] ${label} / submission ${candidate.submissionId} failed:`, describeError(error));
       report.held.push({ order: label, submission: candidate.submissionId, reason: "threw", kind: "wait" });
-      if (caps.mode !== "manual-dry") {
-        await caps.alert.alertOps(
-          step.enteredCommit ? `[returns] AUTO-APPROVE FAILED — order ${label}` : `[returns] AUTO-APPROVE HELD — order ${label}`,
-          (step.enteredCommit
-            ? [
-                `The auto-approve run threw while settling submission ${candidate.submissionId} of ${label}.`,
-                `Every effect is an operation in the settlement ledger, so nothing is paid twice: anything dispatched is judged from Shopify's evidence by the recovery cron.`,
-              ]
-            : [
-                `The auto-approve run threw while EVALUATING submission ${candidate.submissionId} of ${label}, before any payout was attempted.`,
-                `NO MONEY MOVED. It is looked at again next run.`,
-              ]
-          )
-            .concat(`Mode: ${caps.mode}`, `Error: ${describeError(error)}`)
-            .join("\n")
-        );
-      }
+      report.threw.push({ order: label, submission: candidate.submissionId, enteredCommit: step.enteredCommit, error: describeError(error) });
     }
   }
   report.admitted = caps.mode === "armed" ? ctx.runAdmissions : Math.min(ctx.prospective, options.cap);
   if (caps.mode !== "armed" && ctx.prospective > options.cap) report.capped = true;
+  await reportHealth(caps, report, now());
   return report;
+}
+
+/**
+ * D8-A: the run's aggregate health, durably — each incomplete source once per
+ * UTC day, and every candidate that threw in ONE alert for the run. A manual
+ * dry run holds no alert capability: it reports, and sends nothing.
+ */
+async function reportHealth(caps: Capabilities, report: AutoApproveReport, now: Date): Promise<void> {
+  if (caps.mode === "manual-dry") return;
+  const alerts: HealthAlert[] = [healthAlert("auto-approve", report.evidence.amphora, now), healthAlert("auto-approve", report.evidence.shopify, now)].filter(
+    (a): a is HealthAlert => a !== null
+  );
+  if (report.threw.length > 0) alerts.push(threwAlert(report));
+  if (alerts.length > 0) await caps.alert.enqueue(alerts);
+}
+
+export function threwAlert(report: Pick<AutoApproveReport, "runId" | "mode" | "threw">): HealthAlert {
+  const moved = report.threw.filter((t) => t.enteredCommit);
+  return {
+    dedupeKey: `auto-approve-threw:${report.runId}`,
+    subject: moved.length
+      ? `[returns] AUTO-APPROVE FAILED — ${report.threw.length} submission(s), ${moved.length} after admission`
+      : `[returns] AUTO-APPROVE HELD — ${report.threw.length} submission(s) failed before any payout`,
+    body: [
+      `The auto-approve run ${report.runId} (${report.mode}) threw on ${report.threw.length} submission(s).`,
+      moved.length
+        ? `Every effect is an operation in the settlement ledger, so nothing is paid twice: anything dispatched is judged from Shopify's evidence by the recovery cron.`
+        : `NO MONEY MOVED: every one failed while being EVALUATED. They are looked at again next run.`,
+      ``,
+      ...report.threw.map((t) => `${t.order} / submission ${t.submission}: ${t.enteredCommit ? "after admission" : "before any payout"} — ${t.error}`),
+    ].join("\n"),
+  };
+}
+
+const summary = (f: StoredParcelFacts | null): FactsSummary | null =>
+  f
+    ? {
+        factVersion: f.factVersion,
+        status: f.status,
+        statusException: f.statusException,
+        receivedAt: f.receivedAt ? f.receivedAt.toISOString() : null,
+        disputed: f.disputed,
+        locator: f.locator,
+      }
+    : null;
+
+function parcelObservation(
+  registrationId: string,
+  callId: string,
+  outcome: Observed | undefined,
+  before: StoredParcelFacts | null,
+  after: StoredParcelFacts | null
+): ParcelObservation {
+  if (!outcome) throw new Error(`auto-approve: parcel ${registrationId} has no observation outcome this run`);
+  const stored = summary(before);
+  const fresh = outcome.kind === "refreshed" || outcome.kind === "projected" ? summary(after) : null;
+  const changed = stored && fresh ? (Object.keys(stored) as Array<keyof FactsSummary>).filter((k) => stored[k] !== fresh[k]) : [];
+  return { registrationId, callId, outcome: outcome.kind, stored, fresh, changed };
+}
+
+/** The run's evidence journal: an id minted when a call starts, its end recorded whatever happens. */
+class Journal {
+  constructor(private readonly calls: EvidenceCall[], private readonly now: () => Date) {}
+
+  async call<T>(source: EvidenceSource, subjects: readonly string[], fn: () => Promise<T>, complete: (value: T) => boolean): Promise<{ callId: string; value: T }> {
+    const callId = randomUUID();
+    const startedAt = this.now().toISOString();
+    try {
+      const value = await fn();
+      this.calls.push({ callId, source, subjects: [...subjects], startedAt, endedAt: this.now().toISOString(), outcome: "answered", evidence: complete(value) ? "complete" : "incomplete" });
+      return { callId, value };
+    } catch (error) {
+      this.calls.push({ callId, source, subjects: [...subjects], startedAt, endedAt: this.now().toISOString(), outcome: "threw", evidence: "incomplete" });
+      throw error;
+    }
+  }
 }
 
 type Context = {
@@ -237,6 +405,9 @@ type Context = {
   runAdmissions: number;
   /** Dry: submissions prepare would admit, in candidate order. */
   prospective: number;
+  journal: Journal;
+  amphoraCallId: string;
+  shopifyCallId: string;
 };
 
 type CandidateHold = { registrationId: string | null; hold: Hold | { kind: "settlement-hold"; reason: string } };
@@ -248,6 +419,7 @@ async function decideCandidate(candidate: SettlementCandidate, ctx: Context, now
   const decision: SubmissionDecision = {
     order: label,
     submission: candidate.submissionId,
+    prepareCallId: null,
     evidence: { kind: "complete" },
     gate: [],
     prepare: { kind: "not-evaluated" },
@@ -271,7 +443,7 @@ async function decideCandidate(candidate: SettlementCandidate, ctx: Context, now
       },
     ]);
     if (!line.approvedReserved && line.shopifyReturnId && ctx.statuses[line.shopifyReturnId] === undefined) {
-      missing.push({ source: "shopify", returnId: line.shopifyReturnId });
+      missing.push({ source: "shopify", returnId: line.shopifyReturnId, callId: ctx.shopifyCallId });
     }
   }
   // F1: the facts each approved parcel was decided from — the commit
@@ -285,7 +457,7 @@ async function decideCandidate(candidate: SettlementCandidate, ctx: Context, now
       if (outcome.kind === "projected") projected = true;
       const blocked = observationHold(outcome);
       if (blocked) {
-        missing.push({ source: "amphora", registrationId, reason: evidenceGap(outcome) });
+        missing.push({ source: "amphora", registrationId, reason: evidenceGap(outcome), callId: ctx.amphoraCallId });
         holds.push({ registrationId, hold: blocked });
         decision.gate.push({ registrationId, verdict: blocked.kind, reason: blocked.reason });
         continue;
@@ -302,11 +474,16 @@ async function decideCandidate(candidate: SettlementCandidate, ctx: Context, now
       decision.gate.push({ registrationId, verdict: verdict.hold.kind, reason: verdict.hold.reason });
     }
   }
-  if (missing.length > 0) decision.evidence = { kind: "incomplete", missing };
-
   if (eligible.length > 0) {
-    const prepared = await ctx.caps.read.prepare(candidate.submissionId, eligible, ctx.view, ctx.budget);
+    const { callId, value: prepared } = await ctx.journal.call(
+      "admission-prepare",
+      [candidate.submissionId],
+      () => ctx.caps.read.prepare(candidate.submissionId, eligible, ctx.view, ctx.budget),
+      (p) => p.kind !== "refused" || prepareGaps(p.refusal, "").length === 0
+    );
+    decision.prepareCallId = callId;
     decision.prepare = prepareVerdict(prepared);
+    if (prepared.kind === "refused") missing.push(...prepareGaps(prepared.refusal, callId));
     if (prepared.kind === "refused") {
       holds.push({ registrationId: null, hold: refusalHold(prepared.refusal, ctx) });
     } else if (ctx.caps.mode !== "armed") {
@@ -323,6 +500,7 @@ async function decideCandidate(candidate: SettlementCandidate, ctx: Context, now
       }
       decision.commitDependent = dependent;
     } else {
+      if (missing.length > 0) decision.evidence = { kind: "incomplete", missing };
       step.enteredCommit = true;
       const committed = await ctx.caps.settle.commit(prepared, {
         admissionId: randomUUID(),
@@ -339,8 +517,8 @@ async function decideCandidate(candidate: SettlementCandidate, ctx: Context, now
         await ctx.caps.settle.startReleases(committed);
         const settled = await ctx.caps.settle.execute(candidate.submissionId, committed.admitted, ctx.budget);
         for (const line of settled.lines) {
-          if (line.status !== "paid") ctx.report.unfinished.push({ order: label, row: line.productsorderId, status: line.status });
-          console.log(`[auto-approve] ${label} / row ${line.productsorderId}: ${line.status}`);
+          if (line.status.kind !== "paid") ctx.report.unfinished.push({ order: label, row: line.productsorderId, status: line.status });
+          console.log(`[auto-approve] ${label} / row ${line.productsorderId}: ${renderLineStatus(line.status)}`);
         }
         reportHolds(ctx, label, candidate, holds);
         return;
@@ -361,9 +539,32 @@ async function decideCandidate(candidate: SettlementCandidate, ctx: Context, now
     }
   }
 
+  if (missing.length > 0) decision.evidence = { kind: "incomplete", missing };
   ctx.report.decisions.push(decision);
   reportHolds(ctx, label, candidate, holds);
   if (ctx.caps.mode === "armed") await ctx.caps.settle.recordCheck(candidate, holds.map(recorded));
+}
+
+/**
+ * D9-A: the evidence a refused prepare did not obtain, by source — from the
+ * refusal's typed fields, never its text. A PROVEN-invalid payment root is a
+ * decision (complete evidence), not a gap.
+ */
+export function prepareGaps(refusal: AdmissionRefusal, callId: string): MissingEvidence[] {
+  switch (refusal.kind) {
+    case "shopify-unreadable":
+      return refusal.read.kind === "paying-order"
+        ? [{ source: "shopify-paying-order", orderId: refusal.read.orderId, callId }]
+        : [{ source: "shopify-return", subject: refusal.read.kind === "return" ? refusal.read.returnId : refusal.read.kind, callId }];
+    case "root-unresolvable":
+      return refusal.root.kind === "unreadable" ? [{ source: "db-payment-root", callId }] : [];
+    case "stock-unreadable":
+      return [{ source: "amphora-stock", failure: refusal.failure, callId }];
+    case "budget-exhausted":
+      return [{ source: "budget", callId }];
+    default:
+      return [];
+  }
 }
 
 function reportHolds(ctx: Context, label: string, candidate: SettlementCandidate, holds: readonly CandidateHold[]) {
@@ -386,7 +587,7 @@ function prepareVerdict(p: Prepared): SubmissionDecision["prepare"] {
     case "ready":
       return {
         kind: "ready",
-        operations: p.ops.map((o) => ({ kind: o.kind, amountCents: o.amount_cents, currency: o.currency, members: o.members })),
+        operations: p.ops.map((o) => ({ id: o.id, kind: o.kind, amountCents: o.amount_cents, currency: o.currency, members: o.members })),
       };
   }
 }

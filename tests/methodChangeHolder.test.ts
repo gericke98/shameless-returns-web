@@ -82,7 +82,7 @@ const holderOf = async (sub: string) => (await q(`SELECT holder, holder_method_c
 describe("a submission held by a method change is refused `held` (R3-7)", () => {
   it("settlement admission: held method-change, nothing written", async () => {
     const { submissionId, lines } = await held();
-    expect(await admit(sys, submissionId, lines)).toMatchObject({ ok: false, held: "method-change" });
+    expect(await admit(sys, submissionId, lines)).toMatchObject({ ok: false, refusal: { kind: "method-change" } });
     expect(await q(`SELECT count(*)::int AS n FROM settlement_operations WHERE submission_id = $1`, [submissionId])).toEqual([{ n: 0 }]);
   });
 

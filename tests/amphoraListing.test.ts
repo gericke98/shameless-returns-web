@@ -503,17 +503,24 @@ describe("reader — the caller's TOTAL deadline (R2-7)", () => {
 describe("reader — budget-exhausted and provider-unreadable are distinct (R2-7)", () => {
   it("a timeout that ran into the caller's deadline is budget-exhausted; the same timeout with time left is the provider's (http)", async () => {
     let t = NOW;
+    // 8 s left: the request's timeout IS the caller's deadline (under the 10 s call cap), and it ran into it.
     http.request.mockImplementationOnce(async () => {
-      t += 25_000; // the request used all the time there was
-      throw Object.assign(new Error("timeout of 25000ms exceeded"), { code: "ECONNABORTED" });
+      t += 8_000;
+      throw Object.assign(new Error("timeout of 8000ms exceeded"), { code: "ECONNABORTED" });
     });
-    expect(await readAmphoraReturns({ kind: "all" }, opts({ budget: Budget.of(25_000, () => t) }))).toEqual({
+    expect(await readAmphoraReturns({ kind: "all" }, opts({ budget: Budget.of(8_000, () => t) }))).toEqual({
       ok: false,
       failure: expect.objectContaining({ kind: "budget-exhausted", page: 1 }),
     });
 
-    http.request.mockRejectedValueOnce(Object.assign(new Error("timeout of 10000ms exceeded"), { code: "ECONNABORTED" }));
-    expect(await readAmphoraReturns({ kind: "all" }, opts())).toEqual({
+    // Time left beyond the 10 s cap: the cap set the timeout, so a time-out is the provider's — even if
+    // the clock has since moved close to the deadline (D8-A: decided by which limit set it, not by what is left).
+    let u = NOW;
+    http.request.mockImplementationOnce(async () => {
+      u += 10_000;
+      throw Object.assign(new Error("timeout of 10000ms exceeded"), { code: "ECONNABORTED" });
+    });
+    expect(await readAmphoraReturns({ kind: "all" }, opts({ budget: Budget.of(10_500, () => u) }))).toEqual({
       ok: false,
       failure: expect.objectContaining({ kind: "http", status: null, code: "ECONNABORTED", detail: expect.stringMatching(/no answer within/) }),
     });

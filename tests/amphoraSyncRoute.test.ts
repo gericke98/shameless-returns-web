@@ -100,18 +100,67 @@ describe("amphora-sync — refresh every live registration", () => {
 });
 
 describe("amphora-sync — failures are not silent", () => {
-  it("every read failing alerts ops; some failing does not", async () => {
-    world.outcome = (id: string) => ({ kind: "unreadable", registrationId: id, orderId: "100", error: "503" });
-    await call();
-    expect(alerts.map((a) => a.subject)).toEqual(["[returns] AMPHORA SYNC FAILING — 3/3 parcels unreadable"]);
+  const http503 = { kind: "http", status: 503, code: null, path: "/returns", page: 1, detail: "503", tenant: null };
+  const outOfTime = { kind: "budget-exhausted", page: 1, detail: "the request ran into the deadline", tenant: null };
+  const health = () => queued.filter((a) => a.dedupeKey.startsWith("evidence-incomplete:amphora-sync:"));
 
-    alerts.length = 0;
+  it("every read failing: unreadable, alerted DURABLY once per UTC day with the ids and failure kinds", async () => {
+    world.outcome = (id: string) => ({ kind: "unreadable", registrationId: id, orderId: "100", error: "503", failure: http503 });
+    const body = await (await call()).json();
+    expect(body.evidence).toMatchObject({ status: "unreadable", answered: 0, unattempted: [] });
+    expect(body.evidence.missed).toEqual(ids(3).map((registrationId) => ({ registrationId, class: "provider-unreadable", failure: "http" })));
+    const day = new Date().toISOString().slice(0, 10);
+    expect(health().map((a) => a.dedupeKey)).toEqual([`evidence-incomplete:amphora-sync:amphora-registrations:unreadable:${day}`]);
+    expect(health()[0].body).toContain("reg-000 [http]");
+    expect(alerts).toEqual([]); // never the per-run direct send
+  });
+
+  it("some failing: partial, with what the answered reads committed", async () => {
     world.outcome = (id: string) =>
       id === "reg-000"
-        ? { kind: "unreadable", registrationId: id, orderId: "100", error: "503" }
+        ? { kind: "unreadable", registrationId: id, orderId: "100", error: "503", failure: http503 }
         : { kind: "refreshed", registrationId: id, orderId: "100", record: {}, decision: { status: null, tracking: null }, effects: [] };
-    await call();
-    expect(alerts).toEqual([]);
+    const body = await (await call()).json();
+    expect(body.evidence).toMatchObject({ status: "partial", answered: 2, committed: { refreshed: 2, absent: 0, notWritten: 0, projected: 0 } });
+    expect(health()).toHaveLength(1);
+  });
+
+  it("every read answering: complete, nothing alerted", async () => {
+    const body = await (await call()).json();
+    expect(body.evidence).toMatchObject({ status: "complete", answered: 3, missed: [], unattempted: [] });
+    expect(health()).toEqual([]);
+  });
+
+  it("D8: a read the deadline cut is budget-exhausted, never 'unreadable'", async () => {
+    world.outcome = (id: string) => ({ kind: "unreadable", registrationId: id, orderId: "100", error: "deadline", failure: outOfTime });
+    const body = await (await call()).json();
+    expect(body.evidence.status).toBe("budget-exhausted");
+    expect(body.evidence.missed.every((m: any) => m.class === "budget-exhausted")).toBe(true);
+    expect(health()[0].dedupeKey).toMatch(/:budget-exhausted:/);
+  });
+
+  it("D8: the route-wide deadline runs out mid-pagination — the next page is reported unattempted, and the report still goes out", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      world.live = ids(120);
+      const refresh = world.outcome;
+      world.outcome = (id: string) => {
+        // The first page spends the whole work budget.
+        if (id === "reg-049") vi.setSystemTime(Date.now() + 60_000);
+        return refresh(id);
+      };
+      const res = await call();
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(world.calls.map((p) => p.length)).toEqual([50]);
+      expect(body.budgetExhausted).toBe(true);
+      expect(body.evidence).toMatchObject({ status: "partial", answered: 50, missed: [] });
+      // At least the next page, by id (the route reads one more page of ids to name them).
+      expect(body.evidence.unattempted).toEqual(ids(120).slice(50, 100));
+      expect(health()[0].body).toContain("were not reached");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a registration list that cannot be read is a 500", async () => {

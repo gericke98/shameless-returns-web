@@ -259,7 +259,7 @@ describe.skipIf(!pg16Available)("method change races under two connections (Post
     expect(resumed.admitted).toBe(false);
     expect(await q(`SELECT count(*)::int AS n FROM settlement_operations`)).toEqual([{ n: 0 }]);
     expect(await q(`SELECT holder FROM return_submissions WHERE id = $1`, [submissionId])).toEqual([{ holder: "method_change" }]);
-    expect(await admit(systemTarget("test"), submissionId, rows)).toMatchObject({ ok: false, refusal: { kind: "method-change" }, held: "method-change" });
+    expect(await admit(systemTarget("test"), submissionId, rows)).toMatchObject({ ok: false, refusal: { kind: "method-change" } });
   });
 
   // cm-plan N1 R2-2: the parcel's UNIQUE is the one-ask guard — it holds even

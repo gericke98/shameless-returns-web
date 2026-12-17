@@ -7,6 +7,7 @@ import { startParcelEffects } from "@/lib/lifecycle/dispatch";
 import { alertOps } from "@/lib/server/opsAlert";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { describeError } from "@/lib/describeError";
+import { routeBudget } from "@/lib/routeBudgets";
 
 /**
  * Tell customers where their return has got to — Correos's side (F4-3 §7, Q4).
@@ -40,6 +41,9 @@ function intEnv(name: string, fallback: number): number {
 }
 
 export async function GET(req: Request) {
+  // D8-A: one budget (lib/routeBudgets.ts): a parcel is looked up only while it
+  // lasts (each Correos lookup can take 10 s); the rest are reported unattempted.
+  const budget = routeBudget("cron/tracking-sync");
   if (!verifyCronRequest(req)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
@@ -62,6 +66,7 @@ export async function GET(req: Request) {
   let lookupFailures = 0;
   let refused = 0;
   let capped = false;
+  let budgetExhausted = false;
   const inserted: Array<{ orderId: string; effects: string[] }> = [];
 
   for (const parcel of parcels) {
@@ -69,6 +74,10 @@ export async function GET(req: Request) {
       capped = true;
       // A dry run is the operator's pre-flight: it shows the whole blast radius.
       if (!dry) break;
+    }
+    if (budget.exhausted()) {
+      budgetExhausted = true;
+      break;
     }
     considered += 1;
     scanned += 1;
@@ -108,15 +117,19 @@ export async function GET(req: Request) {
   const mode = dry ? "dry" : "live";
 
   if (!dry) {
-    if (capped) {
+    if (capped || budgetExhausted) {
       await alertOps(
         `[returns] TRACKING SWEEP TRUNCATED — ${remaining} parcels not reached`,
         [
-          `The daily tracking sweep stopped at the per-run cap of ${cap} emails.`,
+          capped
+            ? `The daily tracking sweep stopped at the per-run cap of ${cap} emails.`
+            : `The daily tracking sweep ran out of its time budget (each Correos lookup can take 10 s).`,
           `Reached ${considered} of ${total} parcels; ${remaining} were not looked at.`,
           `The sweep is ordered oldest-first, so the SAME parcels are skipped every`,
           `day until the backlog clears — the newest ones are the live parcels.`,
-          `Raise TRACKING_MAX_EMAILS_PER_RUN, or check why so many milestones landed at once.`,
+          capped
+            ? `Raise TRACKING_MAX_EMAILS_PER_RUN, or check why so many milestones landed at once.`
+            : `Check whether the localizador is slow; the next run starts again from the oldest.`,
         ].join("\n")
       );
     }
@@ -144,6 +157,7 @@ export async function GET(req: Request) {
     refused,
     lookupFailures,
     capped,
+    budgetExhausted,
     mode,
     dry,
   });

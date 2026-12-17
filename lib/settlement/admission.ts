@@ -27,7 +27,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { eq, inArray, sql } from "drizzle-orm";
 import db, { readQuery } from "@/db/drizzle";
 import { orders, productsOrder } from "@/db/schema";
-import { rootOrderIdOf } from "@/lib/server/replacementOrder";
+import { readPaymentRoot, type PaymentRoot } from "@/lib/server/replacementOrder";
 import { readPayingOrder, readReturnFacts } from "./facts";
 import {
   type AdmissionGuard,
@@ -49,7 +49,7 @@ import {
 import { exchangeCoverage } from "./stockGate";
 import { stockFailureReason, type StockFailure } from "@/lib/stockCoverage";
 import { receiptCoverage, reservationOf, type LineCoverage, type ReceiptOutcome } from "@/lib/parcels/receipt";
-import { planAdmission, type PayingOrder, type ReturnFacts } from "./plan";
+import { planAdmission, renderPlanRefusal, type PayingOrder, type PlanRefusal, type ReturnFacts, type ReturnSubject } from "./plan";
 import type { VerifiedOrderId, WriteCapability } from "@/lib/server/identity";
 import { BudgetExhausted, type Budget } from "@/lib/budget";
 import { isSettlementEligible } from "@/lib/submissionStates";
@@ -74,15 +74,21 @@ export type AdmissionRefusal =
   | { kind: "reconciliation"; state: string; productsorderId: number }
   | { kind: "disposed"; disposition: string; productsorderId: number }
   | { kind: "no-order" }
-  /** A Shopify read that failed (a return gid, `order-<id>`, or the plan's named subject). */
-  | { kind: "shopify-unreadable"; subject: string }
+  /** A Shopify read that failed: a return, the paying order, or the return the plan needed for the exchange or the residual. */
+  | { kind: "shopify-unreadable"; read: ShopifyRead }
   /** R3-1: an approved money-only line on a closed/processed return whose goods hold no reservation. */
   | { kind: "closed-without-reservation"; registrationId: string | null; sku: string | null; productsorderId: number }
   | { kind: "receipt"; outcome: ReceiptOutcome; registrationId: string | null; sku: string | null; productsorderId: number }
-  | { kind: "root-unresolvable" }
+  /**
+   * R2-8: the payment root could not be established — PROVEN invalid (the
+   * stored `exchange_of` links form a cycle: complete evidence, a decision)
+   * or unreadable (a database read failed: evidence not obtained). The
+   * refusal is the same; the evidence differs.
+   */
+  | { kind: "root-unresolvable"; root: Exclude<PaymentRoot, { kind: "resolved" }> }
   | { kind: "refund-parents"; count: number }
-  /** planAdmission's own refusal (its reason is presentation only). */
-  | { kind: "plan"; reason: string }
+  /** planAdmission's own refusal, typed (lib/settlement/plan.ts). */
+  | { kind: "plan"; refusal: Exclude<PlanRefusal, { kind: "return-facts-missing" }> }
   /** F4-3 R2-9: the run's budget is spent; nothing was written. */
   | { kind: "budget-exhausted" }
   | { kind: "stock-unreadable"; failure: StockFailure }
@@ -119,7 +125,7 @@ export function renderRefusal(r: AdmissionRefusal): string {
     case "disposed":
       return `disposed:${r.disposition}:${r.productsorderId}`;
     case "shopify-unreadable":
-      return `shopify-unreadable:${r.subject}`;
+      return `shopify-unreadable:${shopifySubject(r.read)}`;
     case "closed-without-reservation":
       return `receipt:closed_in_shopify_with_payable_lines:${r.registrationId ?? "-"}:${r.sku ?? "-"}:${r.productsorderId}`;
     case "receipt":
@@ -127,7 +133,7 @@ export function renderRefusal(r: AdmissionRefusal): string {
     case "refund-parents":
       return `refund-parents:${r.count}`;
     case "plan":
-      return r.reason;
+      return renderPlanRefusal(r.refusal);
     case "stock-unreadable":
       return `stock-unreadable:${stockFailureReason(r.failure)}`;
     case "stock-short":
@@ -144,6 +150,12 @@ export function renderRefusal(r: AdmissionRefusal): string {
 function unreachable(x: never): never {
   throw new Error(`admission: unhandled value ${JSON.stringify(x)}`);
 }
+
+/** Which Shopify read failed: explicit data (D9-A), never a parsed string. */
+export type ShopifyRead = ReturnSubject | { kind: "paying-order"; orderId: string };
+
+const shopifySubject = (r: ShopifyRead): string =>
+  r.kind === "return" ? r.returnId : r.kind === "paying-order" ? `order-${r.orderId}` : r.kind;
 
 /** 16 characters from an unambiguous alphabet: the gift card's code, frozen at admission. */
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -279,7 +291,7 @@ async function prepareWithin(
   const returns = new Map<string, ReturnFacts>();
   for (const returnId of Array.from(new Set(admitIds.map((id) => rows.get(id)?.returnId).filter(Boolean))) as string[]) {
     const facts = await readReturnFacts(returnId, budget);
-    if (!facts.ok) return refused({ kind: "shopify-unreadable", subject: returnId });
+    if (!facts.ok) return refused({ kind: "shopify-unreadable", read: { kind: "return", returnId } });
     if (facts.value) returns.set(returnId, facts.value);
   }
 
@@ -324,18 +336,16 @@ async function prepareWithin(
     let payingOrderId = order.id;
     let parent: string | null = null;
     if (isReplacement) {
-      try {
-        payingOrderId = await rootOrderIdOf(order.id);
-      } catch {
-        return refused({ kind: "root-unresolvable" });
-      }
+      const root = await readPaymentRoot(order.id);
+      if (root.kind !== "resolved") return refused({ kind: "root-unresolvable", root });
+      payingOrderId = root.orderId;
     } else {
       const parents = new Set(lines.map((l) => rows.get(l.productsorderId)?.transactionId).filter(Boolean) as string[]);
       if (parents.size !== 1) return refused({ kind: "refund-parents", count: parents.size });
       parent = Array.from(parents)[0];
     }
     const read = await readPayingOrder(payingOrderId, parent, budget);
-    if (!read.ok) return refused({ kind: "shopify-unreadable", subject: `order-${payingOrderId}` });
+    if (!read.ok) return refused({ kind: "shopify-unreadable", read: { kind: "paying-order", orderId: payingOrderId } });
     paying = read.value;
   }
 
@@ -354,9 +364,8 @@ async function prepareWithin(
     newGiftCardCode,
   });
   if (!plan.ok) {
-    return refused(
-      plan.shopifyUnreadable !== undefined ? { kind: "shopify-unreadable", subject: plan.shopifyUnreadable } : { kind: "plan", reason: plan.held }
-    );
+    const r = plan.refusal;
+    return refused(r.kind === "return-facts-missing" ? { kind: "shopify-unreadable", read: r.subject } : { kind: "plan", refusal: r });
   }
 
   // FX §#4 (d): the replacement order is about to be planned — Amphora must
@@ -568,7 +577,8 @@ export async function startReleases(
 
 export type AdmitOutcome =
   | { ok: true; admitted: number[]; admissionId: string; operationIds: string[] }
-  | { ok: false; refusal: AdmissionRefusal; held: string };
+  /** Typed; a caller that shows it renders it (`renderRefusal`) at its own edge. */
+  | { ok: false; refusal: AdmissionRefusal };
 
 /**
  * Manual paths (dashboard, recovery, reconcile-legacy): prepare from the
@@ -584,7 +594,7 @@ export async function admit(
   mintOrder?: (orderId: string) => VerifiedOrderId,
   runId: string = randomUUID()
 ): Promise<AdmitOutcome> {
-  const refused = (refusal: AdmissionRefusal): AdmitOutcome => ({ ok: false, refusal, held: renderRefusal(refusal) });
+  const refused = (refusal: AdmissionRefusal): AdmitOutcome => ({ ok: false, refusal });
   const prepared = await prepareAdmission(submissionId, requested, STORED_VIEW, budget);
   if (prepared.kind === "refused") return refused(prepared.refusal);
   const committed = await commitAdmission(cap, prepared, { admissionId: randomUUID(), runId, authority });

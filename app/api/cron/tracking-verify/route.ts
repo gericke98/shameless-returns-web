@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { Budget } from "@/lib/budget";
+import { routeBudget } from "@/lib/routeBudgets";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { systemTarget } from "@/lib/server/identity";
 import { runTrack17Check } from "@/lib/track17Check";
@@ -13,16 +13,15 @@ import { runTrack17Check } from "@/lib/track17Check";
 export const maxDuration = 90;
 export const dynamic = "force-dynamic";
 
-/** R4-5: one budget, at most 60 s, for every step and every 17track call. */
-const BUDGET_MS = 60_000;
-
 export async function GET(req: Request) {
+  // R4-5 / D8-A: one budget (lib/routeBudgets.ts) for every step and every 17track call.
+  const budget = routeBudget("cron/tracking-verify");
   if (!verifyCronRequest(req)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
   try {
     // Each attempt's write capability is minted HERE (F1 boundary), per order.
-    const report = await runTrack17Check((orderId) => systemTarget(orderId, "tracking-verify"), Budget.of(BUDGET_MS));
+    const report = await runTrack17Check((orderId) => systemTarget(orderId, "tracking-verify"), budget);
     return NextResponse.json(report);
   } catch (error: any) {
     console.error("[tracking-verify] failed:", error?.message || error);

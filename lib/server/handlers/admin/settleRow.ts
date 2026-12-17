@@ -10,7 +10,7 @@ import { revalidatePath } from "next/cache";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { readQuery } from "@/db/drizzle";
-import { settleSubmission } from "@/lib/settlement/settle";
+import { renderLineStatus, settleSubmission } from "@/lib/settlement/settle";
 import { ok, refuse, type HandlerResult } from "@/lib/actionResult";
 import type { AdminContext } from "@/lib/server/actions";
 
@@ -45,8 +45,8 @@ export async function settleRowHandler(
   });
   console.log(
     `settleRow: submission ${input.submissionId}: ` +
-      report.lines.map((l) => `row ${l.productsorderId} ${l.status}`).join(", ")
+      report.lines.map((l) => `row ${l.productsorderId} ${renderLineStatus(l.status)}`).join(", ")
   );
   revalidatePath("/", "layout");
-  return ok({ lines: report.lines.map((l) => ({ rowId: l.productsorderId, status: String(l.status) })) });
+  return ok({ lines: report.lines.map((l) => ({ rowId: l.productsorderId, status: renderLineStatus(l.status) })) });
 }

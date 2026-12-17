@@ -206,7 +206,7 @@ async function paidFor(selfBooked: boolean, tender: "refund" | "credit") {
       submission: submission({ tender, residualCents: agreement.residualCents }),
     })
   );
-  if (!plan.ok) throw new Error(plan.held);
+  if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
   return plan.ops.filter((o) => o.amount_cents > 0).map((o) => [o.kind, o.amount_cents]);
 }
 

@@ -11,7 +11,7 @@ import { line, ORDER, planInput, submission } from "./support/planFixtures";
 
 const card = () => {
   const p = planAdmission(planInput([line(1)], { submission: submission({ tender: "credit" }) }));
-  if (!p.ok) throw new Error(p.held);
+  if (!p.ok) throw new Error(JSON.stringify(p.refusal));
   return p.ops.find((o) => o.kind === "gift_card")!;
 };
 

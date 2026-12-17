@@ -4,6 +4,7 @@ import { verifyCronRequest } from "@/lib/server/cron";
 import { systemTarget } from "@/lib/server/identity";
 import { cancelRecoveryDeps } from "@/lib/parcels/providers";
 import { describeError } from "@/lib/describeError";
+import { routeBudget } from "@/lib/routeBudgets";
 
 /**
  * Move every settlement operation nobody is moving (S2 plan L5): pending ones
@@ -20,17 +21,16 @@ import { describeError } from "@/lib/describeError";
 export const maxDuration = 300;
 export const dynamic = "force-dynamic";
 
-/** Stop starting new operations this far in, so the one in flight can record. */
-const BUDGET_MS = 200_000;
-
 export async function GET(req: Request) {
+  // D8-A: stop starting new operations this far in (lib/routeBudgets.ts), so the one in flight can record.
+  const budget = routeBudget("cron/settlement-recovery");
   if (!verifyCronRequest(req)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
   try {
     return NextResponse.json(
       await recoverSettlements(systemTarget("settlement-recovery"), {
-        deadline: Date.now() + BUDGET_MS,
+        deadline: budget.deadlineAt(),
         cancellation: cancelRecoveryDeps((orderId) => systemTarget(orderId, "settlement-recovery")),
         mintOrder: (orderId) => systemTarget(orderId, "settlement-recovery"),
       })

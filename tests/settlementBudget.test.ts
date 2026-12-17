@@ -76,7 +76,7 @@ describe("admission under the Budget", () => {
     const s = await seedSubmission(env.pg, { lines: [line(1)] });
     const { admit } = await import("@/lib/settlement/admission");
     const out = await admit(sys, s.id, [1], budget(0));
-    expect(out).toMatchObject({ ok: false, held: "budget-exhausted" });
+    expect(out).toMatchObject({ ok: false, refusal: { kind: "budget-exhausted" } });
     expect(sent).toEqual([]);
     expect(await count("settlement_operations")).toBe(0);
     expect(await count("receipt_reservations WHERE source <> 'historical'")).toBe(0);

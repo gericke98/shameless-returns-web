@@ -123,7 +123,7 @@ export function planFor(
       ...rest,
     })
   );
-  if (!plan.ok) throw new Error(plan.held);
+  if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
   return plan;
 }
 

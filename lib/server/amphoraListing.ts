@@ -494,6 +494,8 @@ export async function readAmphoraListing<R extends Record<string, unknown>>(
     }
     // This request's timeout: what remains of the total, at most one call's share.
     const timeout = Math.min(remaining, CALL_TIMEOUT_MS);
+    // Which limit set it: the caller's deadline (its time-out is the budget's) or the per-call cap (the provider's).
+    const deadlineBound = remaining <= CALL_TIMEOUT_MS;
     const path = new URL(url).pathname;
     let body: unknown;
     try {
@@ -510,8 +512,8 @@ export async function readAmphoraListing<R extends Record<string, unknown>>(
         status === null &&
         (TIMEOUT_CODES.has(code ?? "") || error?.name === "CanceledError" || error?.name === "AbortError" || error?.name === "TimeoutError");
       // A request cut off by the caller's own deadline is the budget's; one
-      // the provider was too slow to answer while time remained is the provider's.
-      if (timedOut && budget.remaining() < MIN_REQUEST_MS) {
+      // the provider was too slow to answer within the per-call cap is the provider's.
+      if (timedOut && deadlineBound) {
         return fail({ kind: "budget-exhausted", page, detail: `the request ran into the deadline (${code ?? error?.name})`, tenant, ...where });
       }
       return fail({

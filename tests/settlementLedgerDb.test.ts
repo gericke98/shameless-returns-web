@@ -310,7 +310,7 @@ describe("finalization", () => {
     expect(await q("SELECT id FROM productsorder WHERE refunded")).toEqual([]);
     const { lineStatus } = await import("@/lib/settlement/settle");
     const ops = await (await ledger()).operationsOf(seeded.id);
-    expect([1, 2].map((id) => lineStatus(id, null, ops))).toEqual(["in-flight", "in-flight"]);
+    expect([1, 2].map((id) => lineStatus(id, null, ops))).toEqual([{ kind: "in-flight" }, { kind: "in-flight" }]);
 
     answers.SettlementRefundCreate = () => ({
       data: { refundCreate: { refund: refundObject(residual.request.check), userErrors: [] } },
@@ -647,7 +647,7 @@ describe("F2a: an environment without Shopify keys runs nothing", () => {
 
       expect(outcome).toEqual({
         result: "not-configured",
-        reason: expect.stringContaining("Shopify not configured in this environment"),
+        detail: expect.stringContaining("Shopify not configured in this environment"),
       });
       expect(await row(op.id)).toEqual(before);
       expect(before).toMatchObject({ state: "pending", dispatched_at: null });
@@ -672,7 +672,7 @@ describe("F2a: an environment without Shopify keys runs nothing", () => {
       const report = await withoutShopify(() => recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() }));
 
       expect(report.ran).toEqual([
-        expect.objectContaining({ op: op.id, result: "not-configured", reason: expect.stringContaining("Shopify not configured") }),
+        expect.objectContaining({ op: op.id, result: "not-configured", detail: expect.stringContaining("Shopify not configured") }),
       ]);
       expect(await row(op.id)).toEqual(before);
       expect(sent).toEqual([]);

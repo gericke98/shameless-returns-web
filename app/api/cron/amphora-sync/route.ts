@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
-import { Budget } from "@/lib/budget";
+import { routeBudget, shareOf } from "@/lib/routeBudgets";
+import { healthAlert, registrationReadHealth } from "@/lib/evidenceHealth";
 import { refreshRegistrations, registrationsToRefresh, type RefreshOutcome } from "@/lib/parcels/refresh";
-import { alertOps } from "@/lib/server/opsAlert";
 import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
 import { settleStaleProposals } from "@/lib/server/checkoutSettlement";
 import { reconcilePayLinks } from "@/lib/methodChange/payment";
@@ -17,20 +17,20 @@ import { describeError } from "@/lib/describeError";
  * is matched by order: a record no registration stores is not ours to apply.
  * The webhook is the same trigger; whichever refreshes first writes, the other
  * finds the version moved (stale-observation) or nothing new.
+ *
+ * D8-A: ONE budget for the whole run (lib/routeBudgets.ts "cron/amphora-sync";
+ * the literal below must equal it — Next reads it from the AST): the stale
+ * proposals and the pay links each take at most their share of it, the
+ * refresh the rest; the reserve after it is the emails' start and the report.
  */
 export const maxDuration = 60;
 
-/** The share of this run that settling stale proposals may take (Stripe reads); the rest is Amphora's. */
-const STALE_PROPOSAL_BUDGET_MS = 15_000;
-/** Change-method R2-3: the share the pay-link reconcile may take (Stripe reads). */
-const PAY_LINK_BUDGET_MS = 5_000;
-/** The refresh's budget: what is left of maxDuration after the proposals and pay links, with room to report. */
-const REFRESH_BUDGET_MS = 30_000;
 const PAGE = 50;
 // Always hit Amphora; a cached response would defeat the point.
 export const dynamic = "force-dynamic";
 
 export async function GET(req: Request) {
+  const budget = routeBudget("cron/amphora-sync");
   if (!verifyCronRequest(req)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
@@ -46,7 +46,7 @@ export async function GET(req: Request) {
   let abandonedSubmissions = 0;
   try {
     const settled = await settleStaleProposals((orderId) => systemTarget(orderId, "amphora-sync"), {
-      deadline: Date.now() + STALE_PROPOSAL_BUDGET_MS,
+      deadline: shareOf(budget, "cron/amphora-sync", "staleProposals").deadlineAt(),
     });
     abandonedSubmissions = settled.released.length;
     for (const f of settled.failed) {
@@ -65,16 +65,16 @@ export async function GET(req: Request) {
   // change, a link never attached is attached. Its own budget.
   try {
     const links = await reconcilePayLinks((orderId) => systemTarget(orderId, "amphora-sync"), {
-      deadline: Date.now() + PAY_LINK_BUDGET_MS,
+      deadline: shareOf(budget, "cron/amphora-sync", "payLinks").deadlineAt(),
     });
     for (const f of links.failed) console.error(`[amphora-sync] method change ${f.change} not reconciled: ${f.error}`);
   } catch (error: any) {
     console.error("[amphora-sync] could not reconcile method-change pay links:", describeError(error));
   }
 
-  const budget = Budget.of(REFRESH_BUDGET_MS);
   const seen = new Set<string>();
   const outcomes: RefreshOutcome[] = [];
+  let unattempted: string[] = [];
   try {
     while (!budget.exhausted()) {
       const page = (await registrationsToRefresh(seen.size + PAGE)).filter((id) => !seen.has(id)).slice(0, PAGE);
@@ -82,6 +82,8 @@ export async function GET(req: Request) {
       for (const id of page) seen.add(id);
       outcomes.push(...(await refreshRegistrations(job, page, budget)));
     }
+    // D8-A: what the budget did not reach (the next page), reported apart from what it could not read.
+    if (budget.exhausted()) unattempted = (await registrationsToRefresh(seen.size + PAGE)).filter((id) => !seen.has(id));
   } catch (error) {
     console.error("[amphora-sync] could not list registrations:", describeError(error));
     return NextResponse.json({ error: "registrations unreadable" }, { status: 500 });
@@ -95,7 +97,6 @@ export async function GET(req: Request) {
   );
 
   const count = (kind: RefreshOutcome["kind"]) => outcomes.filter((o) => o.kind === kind).length;
-  const unreadable = outcomes.filter((o): o is Extract<RefreshOutcome, { kind: "unreadable" }> => o.kind === "unreadable");
   const absent = outcomes.filter((o): o is Extract<RefreshOutcome, { kind: "absent" }> => o.kind === "absent");
   const changed = outcomes.filter(
     (o): o is Extract<RefreshOutcome, { kind: "refreshed" }> =>
@@ -118,18 +119,13 @@ export async function GET(req: Request) {
     ].join("\n"),
   }));
 
-  // Every read failing is not a bad row, it is a broken sync (2026-09-03:
-  // ~15 h of silence). Partial failures stay quiet; the next run reads again.
-  if (unreadable.length > 0 && unreadable.length === outcomes.length) {
-    await alertOps(
-      `[returns] AMPHORA SYNC FAILING — ${unreadable.length}/${outcomes.length} parcels unreadable`,
-      [
-        `Every parcel this run tried to refresh could not be read, so the sync did nothing.`,
-        ``,
-        `First error: ${unreadable[0].error}`,
-      ].join("\n")
-    );
-  }
+  // R2-8: the reads' completeness, aggregated with registration ids, failure
+  // kinds and the work committed — complete, partial, unreadable or
+  // budget-exhausted — and alerted DURABLY once per UTC day when incomplete
+  // (2026-09-03: ~15 h of silence was an every-read failure nobody heard).
+  const health = registrationReadHealth(outcomes, unattempted);
+  const healthAlertDue = healthAlert("amphora-sync", health, new Date());
+  if (healthAlertDue) alertsToQueue.push(healthAlertDue);
 
   // F4-2 §9 / A3: no order-level SELF sweep. A lifecycle SELF return is
   // reminded and alerted by its own run (lib/lifecycle/lanes.ts); a legacy
@@ -145,9 +141,10 @@ export async function GET(req: Request) {
     stale: count("stale-observation"),
     membershipChanged: count("membership-changed"),
     numberClaimLost: count("number-claim-lost"),
-    unreadable: unreadable.length,
+    unreadable: health.missed.length,
     absent: absent.length,
     budgetExhausted: budget.exhausted(),
+    evidence: health,
     alertsQueued: alertsToQueue.length - alertsNotQueued,
     alertsNotQueued,
     abandonedSubmissions,

@@ -24,7 +24,7 @@ import { lifecycleLockPrefix } from "@/lib/lifecycle/effects";
 import { readAvailable } from "@/lib/server/amphoraStock";
 import { earlierExchangeDemand, exchangeLineEnded, openExchangeDemand } from "@/lib/settlement/ledger";
 import { settlementEligible } from "@/lib/submissionStates";
-import { assess, stockFailureReason } from "@/lib/stockCoverage";
+import { assess, stockFailureReason, type StockFailure } from "@/lib/stockCoverage";
 import { noSkuAlert, replacementsOf } from "./replacements";
 import { holdStartStatement, HOLD_MAX_AGE_DAYS, HOLD_UNBLOCK_DAYS } from "./start";
 
@@ -45,7 +45,14 @@ export type BackfillDecision =
   | { line: BackfillLine; verdict: "short"; sku: string; available: number }
   | { line: BackfillLine; verdict: "no-sku" }
   | { line: BackfillLine; verdict: "too-old" };
-export type BackfillPlan = { ok: true; decisions: BackfillDecision[] } | { ok: false; reason: string };
+/** Why nothing was planned — typed (R2-8): the stock failure stays structured and redacted to the script's edge. */
+export type BackfillRefusal = { kind: "amphora-unreadable"; failure: StockFailure } | { kind: "no-accepted-at"; submissionId: string };
+export type BackfillPlan = { ok: true; decisions: BackfillDecision[] } | { ok: false; refusal: BackfillRefusal };
+
+/** The refusal as the operator reads it (presentation only). */
+export function renderBackfillRefusal(r: BackfillRefusal): string {
+  return r.kind === "amphora-unreadable" ? `amphora-unreadable:${stockFailureReason(r.failure)}` : `no-accepted-at:${r.submissionId}`;
+}
 
 /** The open accepted exchange lines with no hold ever, oldest acceptance first. */
 async function candidates(): Promise<BackfillLine[]> {
@@ -88,7 +95,7 @@ export async function planBackfill(): Promise<BackfillPlan> {
     Array.from(new Set(lines.map((l) => l.newVariantId))),
     Array.from(new Set(open.map((d) => d.variantGid)))
   );
-  if (!read.ok) return { ok: false, reason: `amphora-unreadable:${stockFailureReason(read.failure)}` };
+  if (!read.ok) return { ok: false, refusal: { kind: "amphora-unreadable", failure: read.failure } };
   const decisions: BackfillDecision[] = [];
   for (const line of lines) {
     if (line.tooOld) {
@@ -104,11 +111,11 @@ export async function planBackfill(): Promise<BackfillPlan> {
     // or before this one (in SQL, to the microsecond), and this submission's
     // own earlier lines.
     const others = await earlierExchangeDemand(line.submissionId);
-    if (!others) return { ok: false, reason: `no-accepted-at:${line.submissionId}` };
+    if (!others) return { ok: false, refusal: { kind: "no-accepted-at", submissionId: line.submissionId } };
     const siblings = open.filter((d) => d.submissionId === line.submissionId && d.productsorderId < line.productsorderId);
     const earlier = [...others, ...siblings].map((d) => ({ variantGid: d.variantGid, quantity: d.quantity }));
     const verdict = assess(read, [{ variantGid: line.newVariantId, quantity: line.units }], earlier);
-    if (verdict.kind === "unreadable") return { ok: false, reason: `amphora-unreadable:${stockFailureReason(verdict.failure)}` };
+    if (verdict.kind === "unreadable") return { ok: false, refusal: { kind: "amphora-unreadable", failure: verdict.failure } };
     if (verdict.kind === "covered") decisions.push({ line, verdict: "hold", sku });
     else decisions.push({ line, verdict: "short", sku, available: Math.max(0, verdict.short[0].available - verdict.short[0].earlier) });
   }

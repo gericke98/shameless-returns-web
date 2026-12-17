@@ -510,7 +510,7 @@ async function main() {
       const k = rec.groupKey(byId.get(a.productsorderId)!.line);
       (byGroup.get(k) ?? byGroup.set(k, []).get(k)!).push(a);
     }
-    const { admit } = await import("@/lib/settlement/admission");
+    const { admit, renderRefusal } = await import("@/lib/settlement/admission");
     for (const group of Array.from(byGroup.values())) {
       const ids = group.map((a) => a.productsorderId);
       const label = group.map((a) => `${a.productsorderId}=${a.amountCents} (${a.basis}, by ${a.approvedBy})`).join(", ");
@@ -526,7 +526,7 @@ async function main() {
       const admitted = await admit(job, sub.submissionId, ids);
       console.error(
         `approved ${label}: submission ${sub.submissionId}, ` +
-          (admitted.ok ? `admitted ${admitted.admitted.join(",")} — recovery sends it` : `held: ${admitted.held}`)
+          (admitted.ok ? `admitted ${admitted.admitted.join(",")} — recovery sends it` : `held: ${renderRefusal(admitted.refusal)}`)
       );
     }
   }

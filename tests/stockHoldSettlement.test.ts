@@ -227,7 +227,35 @@ describe("P2-6 (Santi, 2026-12-07): the customer whose unit was held keeps it", 
          shipping_province='Madrid', shipping_country='Spain', shipping_phone='600000001', email='e@example.com' WHERE id='200'`
     );
     shopifyReturn([exchangeLine(3)], "200");
-    expect(await admit(earlier.id, [3])).toMatchObject({ ok: false, held: expect.stringMatching(/^stock-short:/) });
+    expect(await admit(earlier.id, [3])).toMatchObject({ ok: false, refusal: { kind: "stock-short" } });
   });
 });
 
+
+describe("D9-A: the pre-arm report's execution eligibility is claim's own predicates, as data", () => {
+  it("an exchange blocked by an unreleased stock hold: named by id, not claimable — and the claim agrees; released → the block is gone", async () => {
+    const s = await seeded();
+    expect(await admit(s.id, [1, 2])).toMatchObject({ ok: true });
+    const op = await exchangeOp(s.id);
+    const { outstandingOperations } = await import("@/lib/settlement/ledger");
+    const eligibilityOf = async () => (await outstandingOperations()).find((o) => o.id === op.id)!.eligibility;
+
+    expect(await eligibilityOf()).toMatchObject({
+      claimableState: true,
+      dependencyDone: true,
+      blockingHolds: [],
+      takenByHand: false,
+      unreleasedStockHolds: [s.holdId],
+      legacyShape: false,
+      claimable: false,
+    });
+    // The report and the claim cannot disagree: the claim refuses the same op.
+    expect(await runOp(op.id)).toBe("not-claimed");
+
+    [...providers.amphoraOrders.values()][0].internal_status = "CANCELLED";
+    expect(await runRelease(s)).toMatchObject({ status: "confirmed" });
+    expect(await eligibilityOf()).toMatchObject({ unreleasedStockHolds: [], claimable: true });
+    // Readiness is reported apart from eligibility (lib/settlement/readiness.ts), never folded into it.
+    expect(Object.keys(await eligibilityOf())).not.toContain("readiness");
+  });
+});

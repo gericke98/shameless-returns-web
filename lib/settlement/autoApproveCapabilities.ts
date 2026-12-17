@@ -36,7 +36,6 @@ import {
   type StoredParcelFacts,
 } from "@/lib/parcels/receipt";
 import type { SystemTarget, VerifiedOrderId } from "@/lib/server/identity";
-import { alertOps } from "@/lib/server/opsAlert";
 import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
 import {
   commitAdmission,
@@ -65,9 +64,10 @@ export type ReadCapabilities = {
 
 /** unarmed and armed: operational alerts only. */
 export type AlertCapabilities = {
-  alertOps(subject: string, body: string): Promise<void>;
   /** D9: a refused run is never silent — one durable alert per UTC day. */
   alertRefused(now: Date, cause: "Shopify" | "Amphora" | "configuration", detail: string): Promise<void>;
+  /** D8-A: the run's aggregate health (incomplete sources, the candidates that threw), durably, each under its own dedupe key. */
+  enqueue(alerts: ReadonlyArray<{ dedupeKey: string; subject: string; body: string }>): Promise<void>;
 };
 
 /** A hold the run records (an investigation when `investigate`). */
@@ -102,7 +102,10 @@ export function readCapabilities(): ReadCapabilities {
 
 export function alertCapabilities(): AlertCapabilities {
   return {
-    alertOps,
+    enqueue: async (alerts) => {
+      const { failed } = await enqueueOpsAlerts([...alerts]);
+      if (failed > 0) console.error(`[auto-approve] ${failed} health alert(s) could not be queued`);
+    },
     alertRefused: async (now, cause, detail) => {
       const day = now.toISOString().slice(0, 10);
       const what = cause === "configuration" ? "its configuration is invalid" : `${cause} unreadable`;

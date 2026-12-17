@@ -19,7 +19,16 @@ import {
   shortfallAlertKey,
   type ShortfallRow,
 } from "@/db/receiptShortfalls";
-import { Budget } from "@/lib/budget";
+import type { Budget } from "@/lib/budget";
+import { shareOf } from "@/lib/routeBudgets";
+import {
+  healthAlert,
+  readStatuses,
+  registrationReadHealth,
+  shopifyStatusHealth,
+  type RegistrationReadHealth,
+  type ShopifyStatusHealth,
+} from "@/lib/evidenceHealth";
 import { refreshRegistrations } from "@/lib/parcels/refresh";
 import {
   advanceInvestigationStages,
@@ -49,9 +58,15 @@ export type ShortfallSweepReport = {
   short: number;
   resolved: number;
   investigations: number;
+  /** Parcels whose decision threw (a database write or read). */
   failed: number;
   alertsQueued: number;
   alertsNotQueued: number;
+  /** D8-A / R2-8: how complete each source's evidence was. */
+  evidence: { amphora: RegistrationReadHealth; shopify: ShopifyStatusHealth };
+  /** Parcels the run's work budget did not reach: decided by the next run. */
+  unattempted: string[];
+  budgetExhausted: boolean;
 };
 
 type OrderLabel = { id: string; orderNumber: string | null; email: string | null };
@@ -74,9 +89,6 @@ async function awaitingSince(registrationId: string): Promise<Date | null> {
   return row?.awaiting_registration_since ? new Date(row.awaiting_registration_since) : null;
 }
 
-/** The refresh share of the sweep (its cron has the default 300 s; this leaves the rest to Shopify and alerts). */
-const SWEEP_REFRESH_BUDGET_MS = 120_000;
-
 /**
  * One sweep, per PARCEL (F4-4a §4): every live registration with an
  * unreserved line, plus every registration with an open shortfall. Each is
@@ -85,18 +97,26 @@ const SWEEP_REFRESH_BUDGET_MS = 120_000;
  * `short` → a shortfall case (registration, SKU); anything else uncovered → an
  * investigation (R3-6). A CLOSED/CANCELED Shopify return alone never resolves
  * anything: an unreserved payable line on one is itself an investigation.
- * Throws only when a read every parcel depends on fails (Amphora by id,
- * Shopify statuses); a per-parcel failure is counted and the rest go ahead.
+ *
+ * D8-A: ONE budget, the route's (lib/routeBudgets.ts), through every external
+ * read: the parcel reads take at most their share, the Shopify read its own,
+ * and a parcel is decided only while the budget lasts — the rest are
+ * `unattempted`. A read that did not answer decides nothing: no parcel is
+ * judged from an Amphora read that failed, and no line is investigated on a
+ * Shopify read that failed (only on one that answered without its return).
+ * Throws only when a database read every parcel depends on fails.
  */
 export async function sweepReceiptShortfalls(
   job: SystemTarget,
   /** The route's credential per order, to start the parcel emails a refresh recorded (F1: minted by the caller). */
   mint: (orderId: string) => VerifiedOrderId,
-  now: Date = new Date(),
-  budget: Budget = Budget.of(SWEEP_REFRESH_BUDGET_MS)
+  /** The route's ONE work budget (routeBudget("cron/receipt-shortfalls")). */
+  budget: Budget,
+  now: Date = new Date()
 ): Promise<ShortfallSweepReport> {
-  const report: ShortfallSweepReport = {
+  const report: Omit<ShortfallSweepReport, "evidence"> = {
     scanned: 0, short: 0, resolved: 0, investigations: 0, failed: 0, alertsQueued: 0, alertsNotQueued: 0,
+    unattempted: [], budgetExhausted: false,
   };
 
   const openBefore = await listOpenShortfalls();
@@ -105,16 +125,31 @@ export async function sweepReceiptShortfalls(
   );
   const parcels = await registrationsByIds(ids);
   // Each parcel's facts, refreshed by the one writer (F4-3 §7, R1), from its own record read by its stored id.
-  const outcomes = await refreshRegistrations(job, parcels.filter((p) => p.amphoraReturnId).map((p) => p.id), budget);
+  const outcomes = await refreshRegistrations(
+    job,
+    parcels.filter((p) => p.amphoraReturnId).map((p) => p.id),
+    shareOf(budget, "cron/receipt-shortfalls", "refresh")
+  );
   await startParcelEffects(mint, outcomes.flatMap((o) => (o.kind === "refreshed" ? [o] : [])));
   const refreshed = new Map(outcomes.map((o) => [o.registrationId, o]));
   const linesOf = new Map<string, Awaited<ReturnType<typeof unreservedLines>>>();
   for (const parcel of parcels) linesOf.set(parcel.id, await unreservedLines(parcel.id));
-  const shopifyStatus = await getReturnStatusesByIds(
-    Array.from(new Set(Array.from(linesOf.values()).flatMap((ls) => ls.map((l) => l.returnId).filter((r): r is string => !!r))))
+  const returnIds = Array.from(
+    new Set(Array.from(linesOf.values()).flatMap((ls) => ls.map((l) => l.returnId).filter((r): r is string => !!r)))
   );
+  const statusRead = await readStatuses(
+    (ids, b) => getReturnStatusesByIds([...ids], b),
+    returnIds,
+    shareOf(budget, "cron/receipt-shortfalls", "shopify")
+  );
+  const shopifyStatus = statusRead.kind === "answered" ? statusRead.statuses : null;
 
   for (const parcel of parcels) {
+    if (budget.exhausted()) {
+      report.budgetExhausted = true;
+      report.unattempted.push(parcel.id);
+      continue;
+    }
     report.scanned += 1;
     try {
       const lines = linesOf.get(parcel.id) ?? [];
@@ -126,9 +161,9 @@ export async function sweepReceiptShortfalls(
       // The parcel's own record, by its stored id.
       if (parcel.amphoraReturnId) {
         const observed = refreshed.get(parcel.id);
-        if (!observed || observed.kind === "unreadable") {
-          throw new Error(`Amphora record ${parcel.amphoraReturnId} unreadable${observed ? `: ${observed.error}` : ""}`);
-        }
+        // Not read (no outcome, or the read did not answer): nothing is decided
+        // for this parcel; the evidence report names it and its failure.
+        if (!observed || observed.kind === "unreadable") continue;
         if (observed.kind === "absent") {
           if (lines.length > 0) await investigate("no_registration_record", null, `Amphora returned no record for ${parcel.amphoraReturnId}`);
         } else if (observed.kind === "refreshed") {
@@ -175,12 +210,14 @@ export async function sweepReceiptShortfalls(
       // unreserved demand left at all).
       report.resolved += await resolveShortfallsForRegistration(job, parcel.id, Array.from(shortSkus));
 
-      // Shopify's word on each unreserved payable line.
+      // Shopify's word on each unreserved payable line — only from a read
+      // that answered: a gid absent from a complete answer is that line's gap.
       for (const line of lines) {
         if (!line.returnId) {
           await investigate("missing_return_identity", line.submissionId, `row ${line.productsorderId} has no Shopify return id`);
           continue;
         }
+        if (shopifyStatus === null) continue;
         const status = shopifyStatus[line.returnId];
         if (status === undefined) {
           await investigate("unreadable_shopify_read", line.submissionId, `${line.returnId} could not be read`);
@@ -196,6 +233,11 @@ export async function sweepReceiptShortfalls(
     }
   }
   report.resolved += await resolveSettledInvestigations(job);
+
+  const evidence = {
+    amphora: registrationReadHealth(outcomes),
+    shopify: shopifyStatusHealth(returnIds, statusRead),
+  };
 
   // Stages advance only on what Postmark accepted (read from the outbox), then
   // whatever is due is queued. Re-queuing an already-queued key is a no-op.
@@ -215,12 +257,16 @@ export async function sweepReceiptShortfalls(
       const stage = dueInvestigationStage(row, now);
       return stage ? [investigationAlert(row, labels.get(row.orderId) ?? null, stage)] : [];
     }),
+    // R2-8: an incomplete source is alerted durably, once per UTC day.
+    ...[healthAlert("receipt-shortfalls", evidence.amphora, now), healthAlert("receipt-shortfalls", evidence.shopify, now)].filter(
+      (a): a is NonNullable<typeof a> => a !== null
+    ),
   ];
   const { failed } = await enqueueOpsAlerts(due);
   report.alertsQueued = due.length - failed;
   report.alertsNotQueued = failed;
 
-  return report;
+  return { ...report, evidence };
 }
 
 export function investigationAlert(

@@ -32,10 +32,34 @@ export class Budget {
     return this.remaining() <= 0;
   }
 
+  /** The absolute deadline (epoch ms): for callees that take `{ deadline }` instead of a Budget. */
+  deadlineAt(): number {
+    return this.deadline;
+  }
+
+  /**
+   * A share of THIS budget (F4 cutover D8-A): at most `ms` from now, never
+   * past this budget's own deadline — so a phase's cap can only shorten the
+   * route's one end-to-end budget, never extend it.
+   */
+  share(ms: number): Budget {
+    return new Budget(Math.min(this.clock() + ms, this.deadline), this.clock);
+  }
+
   /** The timeout for ONE external call: min(remaining, 10 s). Throws when nothing is left. */
   call(what: string): number {
+    return this.timeoutFor(what).ms;
+  }
+
+  /**
+   * The same timeout, with WHICH limit set it (D8-A): `deadline` when this
+   * budget's remainder was the smaller — a call that then times out ran into
+   * the caller's own deadline (the budget's, never the provider's fault);
+   * `call-cap` when the per-call 10 s cap was — a time-out is the provider's.
+   */
+  timeoutFor(what: string): { ms: number; setBy: "deadline" | "call-cap" } {
     const left = this.remaining();
     if (left <= 0) throw new BudgetExhausted(what);
-    return Math.min(left, CALL_TIMEOUT_MS);
+    return left <= CALL_TIMEOUT_MS ? { ms: left, setBy: "deadline" } : { ms: CALL_TIMEOUT_MS, setBy: "call-cap" };
   }
 }

@@ -162,59 +162,108 @@ export async function operationsOf(submissionId: string): Promise<Operation[]> {
 }
 
 /**
- * Every operation that touches these rows, whatever submission holds it and
- * whatever that submission's state (review F6): by the operation's own
- * members, and by membership of its submission's lines. Unlike
- * `submissionsOfRows` it does not depend on the row's CURRENT accepted
- * binding, so a historical reconciliation record, a cancelled submission's
- * operations and an ambiguous binding's operations all show. Read-only.
+ * `claim`'s authorization, as NAMED predicates (F4 cutover D9-A: "reuse the
+ * ledger's authorization predicates"): `claim` evaluates them in its UPDATE,
+ * and `outstandingOperations` reads each of them as data for the pre-arm
+ * report — one definition, so the report can never disagree with the claim.
+ * `o` is the settlement_operations alias.
  */
+const claimableState = (o: SQL) => sql`(${o}.state IN ('pending', 'rejected')
+  OR (${o}.state = 'claimed' AND ${o}.lease_until < now() AND ${o}.dispatched_at IS NULL))`;
+/** Its predecessor (`after`) is done, or it has none. */
+const dependencyDone = (o: SQL) => sql`(${o}.after IS NULL
+  OR EXISTS (SELECT 1 FROM settlement_operations d WHERE d.id = ${o}.after AND d.state = 'done'))`;
 /**
- * What `claim` checks beyond the op's own state and its predecessor (Codex
- * P1), read with the SAME SQL predicates, as data: the submission's blocking
- * holds (open, or resolved by hand), its holder, and whether the op's frozen
- * request is a shape `claim` refuses (A3, `legacyShape`). Read-only. Its
- * main-side consumer was removed by the F4 merge (plan 2026-12-16 R2-9).
+ * Exchange reservation plan R2-5/R3-2: the replacement order is claimed only
+ * once every Amphora stock hold of its submission is released (its cancel
+ * read back CANCELLED): the unit is back in available before orderCreate
+ * takes it.
+ */
+const unreleasedStockHold = (o: SQL) => sql`(${o}.kind = 'exchange_order'
+  AND EXISTS (SELECT 1 FROM amphora_stock_holds sh_h WHERE sh_h.submission_id = ${o}.submission_id AND sh_h.state <> 'released'))`;
+
+/**
+ * What `claim` decides about an operation, each predicate as data (D9-A,
+ * R2-9): its execution eligibility — separate from settlement's dependency
+ * READINESS (lib/settlement/readiness.ts), which the report shows apart.
+ * `claimable` is exactly `claim`'s conjunction; a dispatched op is never
+ * claimed (recovery re-enters it through evidence, `takeOver`).
  */
 export type ExecutionEligibility = {
+  claimableState: boolean;
+  /** S3: a record of a payment made before the ledger: never claimed. */
+  reconciliationRecord: boolean;
+  dependencyDone: boolean;
   blockingHolds: Array<{ id: string; cause: string; resolution: string | null }>;
-  holder: string | null;
+  takenByHand: boolean;
+  /** An exchange_order's submission's stock holds not yet released (ids). */
+  unreleasedStockHolds: string[];
+  /** A3: frozen in a shape `claim` refuses (and holds the submission for). */
   legacyShape: boolean;
+  claimable: boolean;
 };
 
-export async function operationsTouchingRows(
-  productsorderIds: readonly number[]
-): Promise<Array<Operation & { submissionState: string; submissionProvenance: string | null; eligibility: ExecutionEligibility }>> {
-  if (productsorderIds.length === 0) return [];
-  const ids = JSON.stringify(productsorderIds);
+export type OutstandingOperation = Operation & { submissionState: string; submissionHolder: string | null; eligibility: ExecutionEligibility };
+
+/** Every operation not finished (not done, not void), with `claim`'s own predicates as data. Read-only. */
+export async function outstandingOperations(): Promise<OutstandingOperation[]> {
   const rows = rowsOf(
     await readQuery(sql`
-      SELECT o.*, s.state AS submission_state, s.provenance AS submission_provenance, s.holder AS submission_holder,
+      SELECT o.*, s.state AS submission_state, s.holder AS submission_holder,
+             ${claimableState(sql`o`)} AS claimable_state,
+             NOT ${notReconciliation} AS reconciliation_record,
+             ${dependencyDone(sql`o`)} AS dependency_done,
+             ${takenByHand(sql`o.submission_id`)} AS taken_by_hand,
              ${legacyShape(sql`o`)} AS legacy_shape,
              (SELECT COALESCE(jsonb_agg(jsonb_build_object('id', bh.id, 'cause', bh.cause, 'resolution', bh.resolution)
                                         ORDER BY bh.created_at, bh.id), '[]'::jsonb)
-                FROM settlement_holds bh WHERE ${blockingHoldOf(sql`bh`, sql`o.submission_id`)}) AS blocking_holds
+                FROM settlement_holds bh WHERE ${blockingHoldOf(sql`bh`, sql`o.submission_id`)}) AS blocking_holds,
+             (CASE WHEN o.kind = 'exchange_order'
+                   THEN (SELECT COALESCE(jsonb_agg(sh_h.id ORDER BY sh_h.id), '[]'::jsonb) FROM amphora_stock_holds sh_h
+                          WHERE sh_h.submission_id = o.submission_id AND sh_h.state <> 'released')
+                   ELSE '[]'::jsonb END) AS unreleased_stock_holds
         FROM settlement_operations o
         JOIN return_submissions s ON s.id = o.submission_id
-       WHERE o.members && ARRAY(SELECT (jsonb_array_elements_text(${ids}::jsonb))::int)
-          OR o.submission_id IN (
-               SELECT sl.submission_id FROM submission_lines sl
-                WHERE sl.productsorder_id IN (SELECT (jsonb_array_elements_text(${ids}::jsonb))::int))
-       ORDER BY o.submission_id, o.created_at, o.scope_key
+       WHERE o.state NOT IN ('done', 'void')
+       ORDER BY o.created_at, o.scope_key
     `)
   );
-  return rows.map((r) => ({
-    ...toOperation(r),
-    submissionState: String(r.submission_state),
-    submissionProvenance: r.submission_provenance == null ? null : String(r.submission_provenance),
-    eligibility: {
-      blockingHolds: (typeof r.blocking_holds === "string" ? JSON.parse(r.blocking_holds) : r.blocking_holds ?? []).map(
-        (h: any) => ({ id: String(h.id), cause: String(h.cause), resolution: h.resolution == null ? null : String(h.resolution) })
-      ),
-      holder: r.submission_holder == null ? null : String(r.submission_holder),
-      legacyShape: r.legacy_shape === true,
-    },
-  }));
+  const json = (v: unknown) => (typeof v === "string" ? JSON.parse(v) : v ?? []);
+  const yes = (v: unknown) => v === true || v === "t";
+  return rows.map((r) => {
+    const eligibility: Omit<ExecutionEligibility, "claimable"> = {
+      claimableState: yes(r.claimable_state),
+      reconciliationRecord: yes(r.reconciliation_record),
+      dependencyDone: yes(r.dependency_done),
+      blockingHolds: (json(r.blocking_holds) as any[]).map((h) => ({
+        id: String(h.id),
+        cause: String(h.cause),
+        resolution: h.resolution == null ? null : String(h.resolution),
+      })),
+      takenByHand: yes(r.taken_by_hand),
+      unreleasedStockHolds: (json(r.unreleased_stock_holds) as any[]).map(String),
+      legacyShape: yes(r.legacy_shape),
+    };
+    return {
+      ...toOperation(r),
+      submissionState: String(r.submission_state),
+      submissionHolder: r.submission_holder == null ? null : String(r.submission_holder),
+      eligibility: { ...eligibility, claimable: claimable(eligibility) },
+    };
+  });
+}
+
+/** `claim`'s conjunction over the predicates read as data. */
+export function claimable(e: Omit<ExecutionEligibility, "claimable">): boolean {
+  return (
+    e.claimableState &&
+    !e.reconciliationRecord &&
+    e.dependencyDone &&
+    e.blockingHolds.length === 0 &&
+    !e.takenByHand &&
+    e.unreleasedStockHolds.length === 0 &&
+    !e.legacyShape
+  );
 }
 
 export type SubmissionForAdmission = {
@@ -1069,8 +1118,7 @@ export async function claim(cap: WriteCapability, opId: string, me: string): Pro
       WITH legacy AS (
         SELECT o.id, o.submission_id FROM settlement_operations o
          WHERE o.id = ${opId}
-           AND (o.state IN ('pending', 'rejected')
-                OR (o.state = 'claimed' AND o.lease_until < now() AND o.dispatched_at IS NULL))
+           AND ${claimableState(sql`o`)}
            AND ${notReconciliation}
            AND ${legacyShape(sql`o`)}
       ),
@@ -1081,22 +1129,13 @@ export async function claim(cap: WriteCapability, opId: string, me: string): Pro
                dispatched_at = CASE WHEN o.state IN ('pending', 'rejected') THEN NULL ELSE o.dispatched_at END,
                lease_until = now() + ${lease}, updated_at = now()
          WHERE o.id = ${opId}
-           AND (o.state IN ('pending', 'rejected')
-                OR (o.state = 'claimed' AND o.lease_until < now() AND o.dispatched_at IS NULL))
+           AND ${claimableState(sql`o`)}
            AND ${notReconciliation}
-           AND (o.after IS NULL
-                OR EXISTS (SELECT 1 FROM settlement_operations d
-                            WHERE d.id = o.after AND d.state = 'done'))
+           AND ${dependencyDone(sql`o`)}
            AND NOT ${blockingHold(sql`o.submission_id`)}
            AND NOT ${takenByHand(sql`o.submission_id`)}
-           -- Exchange reservation plan R2-5/R3-2: the replacement order is
-           -- claimed only once every Amphora stock hold of its submission is
-           -- released (its cancel read back CANCELLED): the unit is back in
-           -- available before orderCreate takes it. Settlement resumes on
-           -- its next pass.
-           AND (o.kind <> 'exchange_order'
-                OR NOT EXISTS (SELECT 1 FROM amphora_stock_holds sh_h
-                                WHERE sh_h.submission_id = o.submission_id AND sh_h.state <> 'released'))
+           -- Settlement resumes on its next pass once the holds are released.
+           AND NOT ${unreleasedStockHold(sql`o`)}
            AND NOT EXISTS (SELECT 1 FROM legacy)
         RETURNING o.*
       ),

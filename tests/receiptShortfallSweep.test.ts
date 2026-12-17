@@ -1,4 +1,5 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { Budget } from "@/lib/budget";
 import { sys } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
 import { seedSubmission } from "./support/settlementSeed";
@@ -30,16 +31,24 @@ const world = {
   idCalls: [] as string[][],
   shopify: { "gid://shopify/Return/1": "OPEN" } as Record<string, string>,
   postmarkOk: true,
+  shopifyFails: null as Error | null,
+  onAmphora: null as null | (() => void),
 };
 const sent: string[] = [];
 
 vi.mock("@/lib/server/amphora", () => ({
   getAmphoraReturnsByIds: async (ids: string[]) => {
     world.idCalls.push([...ids]);
+    world.onAmphora?.();
     return world.byId.filter((r) => ids.includes(r.id));
   },
 }));
-vi.mock("@/db/queries", () => ({ getReturnStatusesByIds: async () => world.shopify }));
+vi.mock("@/db/queries", () => ({
+  getReturnStatusesByIds: async () => {
+    if (world.shopifyFails) throw world.shopifyFails;
+    return world.shopify;
+  },
+}));
 vi.mock("@/lib/server/opsAlert", () => ({
   alertOps: async () => {},
   sendOpsAlert: async (subject: string) => {
@@ -49,8 +58,8 @@ vi.mock("@/lib/server/opsAlert", () => ({
   },
 }));
 
-const sweep = async (now = new Date()) =>
-  (await import("@/lib/server/receiptShortfallSweep")).sweepReceiptShortfalls(sys, (o: string) => o as any, now);
+const sweep = async (now = new Date(), budget = Budget.of(45_000)) =>
+  (await import("@/lib/server/receiptShortfallSweep")).sweepReceiptShortfalls(sys, (o: string) => o as any, budget, now);
 const dispatch = async () => (await import("@/lib/server/opsAlertOutbox")).dispatchOpsAlerts();
 const expireLeases = () => env.pg.exec(`UPDATE ops_alerts SET last_attempt_at = now() - interval '1 hour'`);
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
@@ -81,6 +90,8 @@ beforeEach(async () => {
   world.idCalls = [];
   world.shopify = { "gid://shopify/Return/1": "OPEN" };
   world.postmarkOk = true;
+  world.shopifyFails = null;
+  world.onAmphora = null;
   sent.length = 0;
 });
 
@@ -336,5 +347,47 @@ describe("receipt sweep — what is not a count is an investigation, never a cas
     await sweep();
     expect(world.idCalls).toEqual([[`RET ${reg}`]]);
     expect((await cases()).map((r: any) => r.amphora_return_id)).toEqual([`RET ${reg}`]);
+  });
+});
+
+describe("D8-A: the route's one budget, exhausted part-way (the sweep runs inside a 60 s route)", () => {
+  const healthAlerts = () => q(`SELECT dedupe_key FROM ops_alerts WHERE dedupe_key LIKE 'evidence-incomplete:receipt-shortfalls:%' ORDER BY dedupe_key`);
+
+  it("the whole budget spent by the Amphora reads, before Shopify: Shopify never asked, no parcel decided, the report and its alert still out", async () => {
+    await sweep(); // a short case open, so the parcel is observed again
+    const before = (await investigations()).length;
+    let t = 0;
+    world.onAmphora = () => void (t = 45_000);
+    world.shopify = { "gid://shopify/Return/1": "CLOSED" };
+    const report = await sweep(new Date(), Budget.of(45_000, () => t));
+    expect(report.evidence.shopify).toMatchObject({ status: "budget-exhausted", requested: 1 });
+    expect(report).toMatchObject({ budgetExhausted: true, unattempted: [reg], scanned: 0, failed: 0 });
+    expect((await investigations()).length).toBe(before);
+    // Before final reporting: the reserve still writes the durable health alert.
+    expect((await healthAlerts()).map((r) => r.dedupe_key)).toEqual([
+      expect.stringMatching(/^evidence-incomplete:receipt-shortfalls:shopify-return-statuses:budget-exhausted:/),
+    ]);
+  });
+
+  it("the Shopify share cut by the deadline: budget-exhausted (never 'unreadable'), parcels still decided from Amphora, and no Shopify investigation from a read that did not answer", async () => {
+    const { BudgetExhausted } = await import("@/lib/budget");
+    world.shopifyFails = new BudgetExhausted("a Shopify return-status page");
+    world.shopify = { "gid://shopify/Return/1": "CLOSED" };
+    const report = await sweep();
+    expect(report.evidence.shopify.status).toBe("budget-exhausted");
+    expect(report.evidence.amphora.status).toBe("complete");
+    expect(report).toMatchObject({ short: 1, budgetExhausted: false, unattempted: [] });
+    const causes = (await investigations()).map((i) => i.cause);
+    expect(causes).not.toContain("closed_in_shopify_with_payable_lines");
+    expect(causes).not.toContain("unreadable_shopify_read");
+  });
+
+  it("Shopify failing is unreadable, alerted once per day — never an investigation per line", async () => {
+    world.shopifyFails = new Error("HTTP error! status: 503");
+    const report = await sweep();
+    expect(report.evidence.shopify).toMatchObject({ status: "unreadable", detail: expect.stringContaining("503") });
+    await sweep();
+    expect((await investigations()).map((i) => i.cause)).not.toContain("unreadable_shopify_read");
+    expect(await healthAlerts()).toHaveLength(1);
   });
 });

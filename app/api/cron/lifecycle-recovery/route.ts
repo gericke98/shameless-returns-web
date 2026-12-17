@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { recoverLifecycles } from "@/lib/lifecycle/recovery";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { systemTarget } from "@/lib/server/identity";
+import { routeBudget } from "@/lib/routeBudgets";
 
 /**
  * Restart every return lifecycle the data says is unfinished and nothing is
@@ -14,17 +15,16 @@ import { systemTarget } from "@/lib/server/identity";
 export const maxDuration = 120;
 export const dynamic = "force-dynamic";
 
-/** Stop checking new candidates this far in, so the one in flight can finish. */
-const BUDGET_MS = 80_000;
-
 export async function GET(req: Request) {
+  // D8-A: stop checking new candidates this far in (lib/routeBudgets.ts), so the one in flight can finish.
+  const budget = routeBudget("cron/lifecycle-recovery");
   if (!verifyCronRequest(req)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
   try {
     // Each candidate's write capability is minted HERE (F1 boundary), per order.
     const report = await recoverLifecycles((orderId) => systemTarget(orderId, "lifecycle-recovery"), {
-      deadline: Date.now() + BUDGET_MS,
+      deadline: budget.deadlineAt(),
     });
     return NextResponse.json(report);
   } catch (error: any) {

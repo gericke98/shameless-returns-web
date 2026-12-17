@@ -13,12 +13,12 @@ import { describeErrorWithStack } from "@/lib/describeError";
 
 async function main() {
   const { values } = parseArgs({ options: { write: { type: "boolean", default: false } } });
-  const { planBackfill, writeBackfill } = await import("@/lib/stockHolds/backfill");
+  const { planBackfill, renderBackfillRefusal, writeBackfill } = await import("@/lib/stockHolds/backfill");
   // Its write capability per order, minted here (F1 spec §11): the operator running it.
   const { systemTarget } = await import("@/lib/server/identity");
   const plan = await planBackfill();
   if (!plan.ok) {
-    console.log(`NOT planned: ${plan.reason} — nothing written`);
+    console.log(`NOT planned: ${renderBackfillRefusal(plan.refusal)} — nothing written`);
     process.exitCode = 1;
     return;
   }

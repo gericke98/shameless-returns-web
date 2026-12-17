@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { Budget } from "@/lib/budget";
+import { routeBudget, workMsOf } from "@/lib/routeBudgets";
 import { AmphoraUnreachable, ShopifyUnreachable, runAutoApprove } from "@/lib/settlement/autoApprove";
 import { capabilitiesFor, type AutoApproveMode } from "@/lib/settlement/autoApproveCapabilities";
 import { autoApproveConfig } from "@/lib/server/autoApproveConfig";
@@ -32,16 +32,13 @@ import { systemTarget } from "@/lib/server/identity";
 export const maxDuration = 300;
 export const dynamic = "force-dynamic";
 
-/**
- * F4-3 R2-9: the run's ONE budget (accepted: auto-approve 60 s), created on
- * the handler's first line and passed through the observation, the Shopify
- * reads, admission and every dispatch; once spent nothing new starts —
- * anything admitted and not yet run is /api/cron/settlement-recovery's.
- */
-const BUDGET_MS = 60_000;
-
 export async function GET(req: Request) {
-  const budget = Budget.of(BUDGET_MS);
+  // F4-3 R2-9 / D8-A: the run's ONE budget (lib/routeBudgets.ts
+  // "cron/auto-approve", accepted 60 s), created on the handler's first line
+  // and passed through the observation, the Shopify reads, admission and
+  // every dispatch; once spent nothing new starts — anything admitted and not
+  // yet run is /api/cron/settlement-recovery's.
+  const budget = routeBudget("cron/auto-approve");
   if (!verifyCronRequest(req)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
@@ -75,7 +72,7 @@ export async function GET(req: Request) {
       );
     }
     if (report.budgetExhausted) {
-      console.warn(`[auto-approve] stopped at the ${BUDGET_MS}ms budget after ${report.scanned} submissions; the rest wait for the next run.`);
+      console.warn(`[auto-approve] stopped at the ${workMsOf("cron/auto-approve")}ms budget after ${report.scanned} submissions; the rest wait for the next run.`);
     }
     return NextResponse.json(report);
   } catch (error) {

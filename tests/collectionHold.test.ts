@@ -88,7 +88,7 @@ describe("the ask in flight holds the parcel (R2-3, R3-a)", () => {
     it(`ask ${state}: admission, the customer's cancel, a reissue and a registration cancel all refuse held; nothing written`, async () => {
       const { submissionId, registrationId, lines, askId, requestId } = await requested();
       await askIs(askId, state);
-      expect(await admit(sys, submissionId, lines)).toMatchObject({ ok: false, held: "collection-ask" });
+      expect(await admit(sys, submissionId, lines)).toMatchObject({ ok: false, refusal: { kind: "collection-ask" } });
       expect(await q(`SELECT count(*)::int AS n FROM settlement_operations`)).toEqual([{ n: 0 }]);
       expect(await claimForCancellation(vsub(ORDER, submissionId))).toBe("held");
       expect(await ops.reissue(sys, reissueInput(registrationId), { write: false })).toMatch(/^refused: held/);

@@ -18,7 +18,7 @@
  *                     `registration-ops bind --file <sheet>` binds each
  *                     `payment` and `notification`; re-run until j, k hold.
  *   --phase final     AFTER every migration, the residual decisions and the
- *                     stock backfill. Read-only: every postcondition a–k.
+ *                     stock backfill. Read-only: every postcondition a–l.
  *
  * Exit 1 when any of the phase's postconditions returns a row; each is
  * printed. The ops items are printed for a person and never block; nothing is
@@ -28,47 +28,16 @@
  *     --phase import|payments|final [--write] [--order <orders.id>]
  */
 import "dotenv/config";
-import { parseArgs } from "node:util";
 import { describeErrorWithStack } from "@/lib/describeError";
 
 async function main() {
-  const { values } = parseArgs({
-    options: {
-      phase: { type: "string" },
-      write: { type: "boolean", default: false },
-      order: { type: "string" },
-    },
-  });
-  const cutover = await import("@/lib/parcels/cutover");
+  const { runCutoverRegistrations } = await import("@/lib/parcels/cutoverRegistrationsCli");
   const { cutoverProviders } = await import("@/lib/parcels/providers");
   const { systemTarget } = await import("@/lib/server/identity");
-  const job = systemTarget("cutover-registrations");
-  const opts = { write: values.write ?? false, order: values.order };
-  const report =
-    values.phase === "import"
-      ? await cutover.runRegistrationImport(job, cutoverProviders, opts)
-      : values.phase === "payments"
-        ? await cutover.runPaymentEvidence(job, cutoverProviders, opts)
-        : values.phase === "final" && !values.write
-          ? await cutover.checkFinal()
-          : null;
-  if (!report) throw new Error("--phase import|payments|final is required (final is read-only)");
-  console.log(`${report.phase.toUpperCase()} ${values.write ? "WRITE" : "DRY RUN"}: ${report.orders} orders, ${report.evidenceRead} evidence items read, ${report.evidenceWritten} stored`);
-  for (const d of report.decisions) console.log(`decision ${d.decisionId}: ${d.outcome}`);
-  if (report.shortfalls) console.log(`shortfalls bound: ${report.shortfalls.bound}; unmatched: ${report.shortfalls.unmatched.join(", ") || "none"}`);
-  for (const [key, rows] of Object.entries(report.postconditions)) {
-    console.log(`(${key}) ${cutover.POSTCONDITIONS[key].what}: ${rows.length}`);
-    for (const row of rows.slice(0, 50)) console.log(`    ${JSON.stringify(row)}`);
-  }
-  for (const [key, rows] of Object.entries(report.opsItems)) {
-    console.log(`ops item ${key}: ${rows.length}`);
-    for (const row of rows) console.log(`    ${JSON.stringify(row)}`);
-  }
-  if (!report.ok) {
-    console.error(`POSTCONDITIONS FAIL (${report.phase}) — fix each item with its registration-ops command and run again.`);
-    process.exit(1);
-  }
-  console.log(`all ${report.phase} postconditions hold`);
+  const run = await runCutoverRegistrations(process.argv.slice(2), systemTarget("cutover-registrations"), cutoverProviders);
+  for (const line of run.lines) console.log(line);
+  for (const line of run.errors) console.error(line);
+  process.exit(run.exitCode);
 }
 
 main().catch((error) => {

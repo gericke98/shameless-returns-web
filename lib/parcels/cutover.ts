@@ -347,10 +347,61 @@ export async function recordResidualCensus(
 /** What a refused binding statement says (assert_true → RG001); anything else is a real error. */
 const refusal = (error: any): string | null => {
   const pg = error?.cause?.code ? error.cause : error;
-  if (pg?.code === "RG001") return `refused: ${pg.message}`;
-  if (pg?.code === "23514") return `refused: ${pg.constraint ?? "a CHECK"} (${pg.message})`;
+  if (pg?.code === "RG001") return String(pg.message);
+  if (pg?.code === "23514") return `${pg.constraint ?? "a CHECK"} (${pg.message})`;
   return null;
 };
+
+/**
+ * R1 round 2 (P1-3): a binding's outcome, typed — a refusal is data, never a
+ * string to match.
+ */
+export type BindingOutcome = { ok: true; text: string } | { ok: false; refusal: string };
+
+/** The refusal a verdict expression returns now (null: the write would proceed). Read-only. */
+async function verdictNow(verdict: SQL): Promise<string | null> {
+  const [row] = rowsOf(await readQuery(sql`SELECT ${verdict} AS v`));
+  return row?.v ? String(row.v) : null;
+}
+/** The same verdict asserted inside the write, after its rows are locked. */
+const assertVerdict = (verdict: SQL) => sql`SELECT assert_true(x.v IS NULL, coalesce(x.v, '')) FROM (SELECT ${verdict} AS v) x`;
+
+/**
+ * R1 round 2 (P2-2): THE refusal predicate of a payment binding — what
+ * `bindLegacyPayment` refuses, as one SQL expression (null: it would bind or
+ * is already bound the same way). The dry run reads it; the write asserts it
+ * after locking the submission, so both decide the same.
+ */
+export function paymentBindingVerdict(input: { orderId: string; submissionId: string; payment: string }): SQL {
+  const sid = input.submissionId;
+  const sub = sql`
+    SELECT s.id, s.payment_id, s.payment_provenance FROM return_submissions s
+     WHERE s.id = ${sid}::uuid AND s.order_id = ${input.orderId}
+       AND EXISTS (SELECT 1 FROM registration_links k WHERE k.submission_id = s.id AND k.order_id = s.order_id)`;
+  return sql`(
+    WITH sub AS (${sub})
+    SELECT CASE
+      WHEN (SELECT count(*) FROM sub) <> 1 THEN ${`payment-no-such-legacy-submission:${sid}`}
+      ${
+        input.payment === "free"
+          ? sql`WHEN EXISTS (SELECT 1 FROM sub WHERE sub.payment_provenance IS NOT NULL AND sub.payment_provenance <> 'free')
+                THEN ${`payment-bound-otherwise:${sid}`}`
+          : sql`WHEN NOT EXISTS (SELECT 1 FROM cutover_evidence e
+                                  WHERE e.subject_kind = 'stripe_payment' AND e.subject_id = ${input.payment}
+                                    AND e.order_id = ${input.orderId} AND e.payload ->> 'status' = 'succeeded')
+                THEN ${`payment-no-succeeded-stripe-evidence:${input.payment}`}
+                WHEN EXISTS (SELECT 1 FROM sub WHERE sub.payment_provenance IS NOT NULL
+                               AND sub.payment_id IS DISTINCT FROM (SELECT p.id FROM order_payments p
+                                                                     WHERE p.stripe_payment_intent = ${input.payment}
+                                                                       AND p.order_id = ${input.orderId}))
+                THEN ${`payment-bound-otherwise:${sid}`}`
+      }
+    END)`;
+}
+
+/** The dry run's decision for a payment binding: exactly the write's. */
+export const paymentBindingRefusal = (input: { orderId: string; submissionId: string; payment: string }) =>
+  verdictNow(paymentBindingVerdict(input));
 
 /**
  * F4 (Codex review 35f2719): the census sheet's `payment` decision for ONE
@@ -370,7 +421,7 @@ const refusal = (error: any): string | null => {
 export async function bindLegacyPayment(
   job: SystemTarget,
   input: { orderId: string; submissionId: string; payment: string; by: string; evidence: Record<string, unknown> }
-): Promise<string> {
+): Promise<BindingOutcome> {
   if (!input.by.trim()) throw new Error("a payment binding names who decided it");
   const sub = sql`
     sub AS (
@@ -427,11 +478,15 @@ export async function bindLegacyPayment(
                  assert_true(EXISTS (SELECT 1 FROM upd) OR EXISTS (SELECT 1 FROM sub JOIN pay ON pay.id = sub.payment_id),
                              ${`payment-bound-otherwise:${input.submissionId}`})`;
   try {
-    await writeDb(job).transact([statement]);
-    return input.payment === "free" ? "free" : `paid ${input.payment}`;
+    await writeDb(job).transact([
+      sql`SELECT id FROM return_submissions WHERE id = ${input.submissionId}::uuid FOR UPDATE`,
+      assertVerdict(paymentBindingVerdict(input)),
+      statement,
+    ]);
+    return { ok: true, text: input.payment === "free" ? "free" : `paid ${input.payment}` };
   } catch (error) {
     const refused = refusal(error);
-    if (refused) return refused;
+    if (refused) return { ok: false, refusal: refused };
     throw error;
   }
 }
@@ -478,10 +533,46 @@ const notificationDisposed = (orderId: SQL) =>
  * and not historical/confirmed, refuses and writes nothing. Re-running is a
  * no-op.
  */
+/**
+ * R1 round 2 (P2-2): THE refusal predicate of a notification binding — what
+ * `bindNotificationHistory` refuses, as one SQL expression (null: it would
+ * bind, or is already bound to this registration). Read by the dry run,
+ * asserted by the write after it locks the history row.
+ */
+export function notificationBindingVerdict(input: { orderId: string; registrationId: string; key: string }): SQL {
+  const mapped = isMappedTrackingKey(input.key) ? LEGACY_TRACKING_KEYS[input.key] : null;
+  const reg = sql`${input.registrationId}::uuid`;
+  const commandKey = !mapped
+    ? null
+    : mapped.kind === "journey"
+      ? sql`${milestoneKey(mapped.milestone)}::text`
+      : sql`'incident:' || (SELECT r.fact_version::text FROM parcel_registrations r WHERE r.id = ${reg})`;
+  return sql`(SELECT CASE
+    WHEN ${notificationDisposed(sql`${input.orderId}`)} THEN ${`history-disposed:${input.orderId}`}
+    WHEN NOT EXISTS (SELECT 1 FROM parcel_registrations r WHERE r.id = ${reg} AND r.order_id = ${input.orderId})
+      OR NOT EXISTS (SELECT 1 FROM notification_history n
+                      WHERE n.order_id = ${input.orderId} AND n.key = ${input.key}
+                        AND (n.registration_id IS NULL OR n.registration_id = ${reg}))
+      THEN ${`history-not-bindable:${input.orderId}`}
+    ${
+      commandKey
+        ? sql`WHEN EXISTS (SELECT 1 FROM shipment_effects e
+                            WHERE e.registration_id = ${reg} AND e.command_key = ${commandKey}
+                              AND e.state NOT IN ('historical', 'confirmed'))
+      THEN ${`history-milestone-already-planned:${input.orderId}`}`
+        : sql``
+    }
+  END)`;
+}
+
+/** The dry run's decision for a notification binding: exactly the write's. */
+export const notificationBindingRefusal = (input: { orderId: string; registrationId: string; key: string }) =>
+  verdictNow(notificationBindingVerdict(input));
+
 export async function bindNotificationHistory(
   job: SystemTarget,
   input: { orderId: string; registrationId: string; key: string; by: string }
-): Promise<string> {
+): Promise<BindingOutcome> {
   if (!input.by.trim()) throw new Error("a notification binding names who decided it");
   const mapped = isMappedTrackingKey(input.key) ? LEGACY_TRACKING_KEYS[input.key] : null;
   const commandKey = !mapped
@@ -533,11 +624,14 @@ export async function bindNotificationHistory(
            assert_true(EXISTS (SELECT 1 FROM h), ${`history-not-bindable:${input.orderId}`})`
     }`;
   try {
-    await writeDb(job).transact([lock, statement]);
-    return mapped ? `bound (${mapped.kind === "journey" ? milestoneKey(mapped.milestone) : "incident"} historical)` : "bound (unmapped: raw, ops item)";
+    await writeDb(job).transact([lock, assertVerdict(notificationBindingVerdict(input)), statement]);
+    return {
+      ok: true,
+      text: mapped ? `bound (${mapped.kind === "journey" ? milestoneKey(mapped.milestone) : "incident"} historical)` : "bound (unmapped: raw, ops item)",
+    };
   } catch (error) {
     const refused = refusal(error);
-    if (refused) return refused;
+    if (refused) return { ok: false, refusal: refused };
     throw error;
   }
 }
@@ -741,12 +835,19 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
        WHERE sp.role = 'original' AND s.payment_id IS DISTINCT FROM sp.payment_id`,
   },
   l: {
-    what: "notification history (Q4; Rev 4 A7, drizzle/0037): a mapped key neither bound to a registration nor disposed as unbindable (registration-ops dispose-notification)",
+    what: "notification history (Q4; Rev 4 A7, drizzle/0037): a mapped key neither bound to a registration nor disposed as unbindable (registration-ops dispose-notification), or a row both bound and disposed",
     query: () => sql`
       SELECT 'mapped notification neither bound nor disposed' AS problem, n.order_id AS id FROM notification_history n
        WHERE n.key IN ${MAPPED_KEYS} AND n.registration_id IS NULL
          AND NOT EXISTS (SELECT 1 FROM parcel_dispositions d
-                          WHERE d.subject_kind = 'notification' AND d.notification_order_id = n.order_id)`,
+                          WHERE d.subject_kind = 'notification' AND d.notification_order_id = n.order_id)
+      UNION ALL
+      -- R1 round 2 (P2-1): a contradiction — bound AND disposed (0037's
+      -- triggers refuse it; the gate refuses it too, whatever wrote it).
+      SELECT 'notification both bound and disposed', n.order_id FROM notification_history n
+       WHERE n.registration_id IS NOT NULL
+         AND EXISTS (SELECT 1 FROM parcel_dispositions d
+                      WHERE d.subject_kind = 'notification' AND d.notification_order_id = n.order_id)`,
   },
 };
 

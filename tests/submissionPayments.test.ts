@@ -151,11 +151,11 @@ describe("every binder writes the relation in the statement that binds", () => {
     await q(`INSERT INTO registration_links (registration_id, submission_id, order_id, shopify_return_id, decided_by, decision_id)
              VALUES ($1, $2, $3, 'gid://shopify/Return/8', 'ops', $4)`, [registration_id, legacy, ORDER, decision]);
     await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ($1, 'stripe_payment', 'pi_legacy', '{"status":"succeeded"}')`, [ORDER]);
-    expect(await bindLegacyPayment(sys, { orderId: ORDER, submissionId: legacy, payment: "pi_legacy", by: "santi", evidence: {} })).toBe("paid pi_legacy");
+    expect(await bindLegacyPayment(sys, { orderId: ORDER, submissionId: legacy, payment: "pi_legacy", by: "santi", evidence: {} })).toEqual({ ok: true, text: "paid pi_legacy" });
     expect(await q(`SELECT sp.role, p.stripe_payment_intent FROM submission_payments sp JOIN order_payments p ON p.id = sp.payment_id
                      WHERE sp.submission_id = $1`, [legacy])).toEqual([{ role: "original", stripe_payment_intent: "pi_legacy" }]);
     // A re-run is a no-op (no second row).
-    expect(await bindLegacyPayment(sys, { orderId: ORDER, submissionId: legacy, payment: "pi_legacy", by: "santi", evidence: {} })).toBe("paid pi_legacy");
+    expect(await bindLegacyPayment(sys, { orderId: ORDER, submissionId: legacy, payment: "pi_legacy", by: "santi", evidence: {} })).toEqual({ ok: true, text: "paid pi_legacy" });
     expect(await q(`SELECT count(*)::int AS n FROM submission_payments WHERE submission_id = $1`, [legacy])).toEqual([{ n: 1 }]);
   });
 

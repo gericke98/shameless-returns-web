@@ -420,7 +420,11 @@ async function main() {
         }
         const sub = await recordApprovedLegacySubmission(job, group);
         if (!sub.ok) {
+          // R1 round 2 (P2-3): a refused approval is a refusal of this command — exit 1
+          // (typed `ok: false`). A recorded group whose admission is held is durable
+          // state recovery owns, not a refusal.
           console.error(`approved ${label} NOT recorded: ${sub.held}`);
+          process.exitCode = 1;
           continue;
         }
         const admitted = await admit(job, sub.submissionId, ids);

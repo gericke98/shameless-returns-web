@@ -37,8 +37,8 @@ describe("the F4 cutover runbook (D1-A)", () => {
     const step = CUTOVER_RUNBOOK[stepAt("residual-payments")] as Extract<RunbookStep, { kind: "step" }>;
     // The existing commands, in order: re-print the sheet, bind, the payments check.
     const at = (text: string) => step.runs.indexOf(text);
-    expect(at("registration-ops.ts sheet --out")).toBeGreaterThanOrEqual(0);
-    expect(at("registration-ops.ts sheet --out")).toBeLessThan(at("registration-ops.ts bind --file"));
+    expect(at("registration-ops.ts sheet --stage bind --out")).toBeGreaterThanOrEqual(0);
+    expect(at("registration-ops.ts sheet --stage bind --out")).toBeLessThan(at("registration-ops.ts bind --file"));
     expect(at("registration-ops.ts bind --file")).toBeLessThan(at("cutover-registrations.ts --phase payments"));
     expect(step.runs).not.toMatch(/approve-file/);
   });

@@ -22,14 +22,16 @@ describe("autoApproveConfig — the cron's semantics, shared", () => {
 });
 
 describe("uncachedLegacyDeps", () => {
-  it("reads the fee table through readFeeTable, never the cached getFeeTable", async () => {
+  it("reads the fee table through readFeeTable, never the cached getFeeTable, and the exact variants' facts", async () => {
     vi.resetModules();
     const fees = { getFeeTable: vi.fn(), readFeeTable: vi.fn() };
     vi.doMock("@/db/fees", () => fees);
     vi.doMock("@/db/drizzle", () => ({ default: {}, readQuery: vi.fn(), writeDb: vi.fn() }));
-    vi.doMock("@/db/queries", () => ({ readVariantFacts: vi.fn() }));
-    const { uncachedLegacyDeps, appDeps } = await import("@/lib/settlement/legacy");
-    expect(uncachedLegacyDeps.feeTable).toBe(fees.readFeeTable);
-    expect(appDeps.feeTable).toBe(fees.getFeeTable);
+    const queries = { readVariantFacts: vi.fn() };
+    vi.doMock("@/db/queries", () => queries);
+    const legacy = await import("@/lib/settlement/legacy");
+    expect(legacy.uncachedLegacyDeps).toEqual({ feeTable: fees.readFeeTable, variantFacts: queries.readVariantFacts });
+    // D4 = A: admission values nothing, so there is no cached reader set left to pass.
+    expect(legacy).not.toHaveProperty("appDeps");
   });
 });

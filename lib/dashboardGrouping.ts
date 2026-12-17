@@ -113,8 +113,9 @@ export function filterGroups<O extends GroupableOrder, P, S>(
  *
  * `settlementKey` is explicit data computed on the server
  * (`settlementKeyOf`): the accepted submission's id, or — for a row no
- * submission covers yet, which a click records as one legacy submission per
- * Shopify return — that return's id. Order of first appearance is kept.
+ * submission covers yet — one legacy basket per Shopify return, which a click
+ * holds `legacy-unapproved` until terms are approved (D4 = A) — that
+ * return's id. Order of first appearance is kept.
  *
  * Returns (DEVOLUCIÓN) are excluded — each is refunded individually and keeps
  * its own button. `changeAction` is passed in rather than imported so this

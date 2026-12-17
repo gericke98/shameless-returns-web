@@ -40,14 +40,11 @@ const csvCell = (v: unknown) => {
 async function main() {
   const { values } = parseArgs({ options: { out: { type: "string" }, order: { type: "string" } } });
 
-  const { readFeeTable } = await import("@/db/fees");
-  const { getProducts, readVariantFacts } = await import("@/db/queries");
+  const { getProducts } = await import("@/db/queries");
+  const { uncachedLegacyDeps } = await import("@/lib/settlement/legacy");
   const { legacyCensus } = await import("@/lib/settlement/legacyCensus");
 
-  const census = await legacyCensus(
-    { feeTable: readFeeTable, variantFacts: readVariantFacts, catalogue: getProducts },
-    { orderId: values.order }
-  );
+  const census = await legacyCensus({ ...uncachedLegacyDeps, catalogue: getProducts }, { orderId: values.order });
 
   const header = [
     "kind", "order_id", "order_number", "return_id", "productsorder_ids", "tender", "differs", "held", "failures",

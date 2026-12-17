@@ -14,9 +14,8 @@ import {
 import { matchConflictAlert, matchReturnsToOrderIds, autoApproveReportableConflicts } from "@/lib/amphoraReturnMatch";
 import { decideAutoApprove, type GateLine } from "@/lib/autoApproveGate";
 import { admitUnderCap, capReached, countsAgainstCap } from "@/lib/autoApproveCap";
-import { submissionForRow, uncachedLegacyDeps } from "@/lib/settlement/legacy";
+import { LEGACY_UNAPPROVED, submissionForRow } from "@/lib/settlement/legacy";
 import { systemTarget } from "@/lib/server/identity";
-import { submissionOfRow } from "@/lib/settlement/ledger";
 import { settleSubmission } from "@/lib/settlement/settle";
 import { alertOps } from "@/lib/server/opsAlert";
 import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
@@ -37,8 +36,8 @@ import { describeError } from "@/lib/describeError";
  *
  * Three explicit modes (plan 2026-12-14, D1–D4):
  *   · `manual-dry` (`?dry=1`): writes nothing and sends nothing — no conflict
- *     outbox entry, no alert, no legacy submission, no hold. It returns the
- *     real admission decisions for every outstanding order (D4).
+ *     outbox entry, no alert, no hold. It returns the real admission
+ *     decisions for every outstanding order (D4).
  *   · `unarmed` (the schedule while AUTO_APPROVE_ENABLED is not "true"):
  *     today's report, its conflict alerts, and the listing-failure alert, so
  *     a broken schedule is still heard.
@@ -118,7 +117,7 @@ export async function GET(req: Request) {
   // among Amphora's own records only when this run would otherwise settle it.
   const reportable = autoApproveReportableConflicts(conflicts, new Set(orders.map((o: any) => String(o.id))));
   // A manual dry run queues nothing: it lists what it WOULD have alerted.
-  const { failed: alertsNotQueued } =
+  let { failed: alertsNotQueued } =
     mode === "manual-dry" ? { failed: 0 } : await enqueueOpsAlerts(reportable.map(matchConflictAlert));
 
   // One batched Shopify read for the whole run, not one per order.
@@ -166,8 +165,6 @@ export async function GET(req: Request) {
       now: new Date(),
       graceDays,
       cap,
-      // Uncached (review F4): a cold fee cache must not be WRITTEN by a dry run.
-      deps: uncachedLegacyDeps,
     });
     return NextResponse.json({
       mode,
@@ -235,29 +232,45 @@ export async function GET(req: Request) {
       }
 
       // Group the eligible lines by the agreement they belong to: settlement
-      // executes a SUBMISSION, never a row. Rows confirmed before submissions
-      // existed get a legacy one recorded at admission (S2 plan, D1) — only
-      // when armed: a dry run writes nothing.
+      // executes a SUBMISSION, never a row. `submissionForRow` writes nothing
+      // (D4 = A, plan 2026-12-15 rev 4, W1), so dry and armed make the SAME
+      // lookup, for every line, BEFORE the cap: a held line (a legacy row
+      // with no approved terms or evidence, or any other admission hold)
+      // never takes a place under the cap and is never counted settled.
       const bySubmission = new Map<string, number[]>();
-      const lineIds = verdict.lines.map((line) => Number(line.id));
-      const { take, cut } = admitUnderCap(lineIds, cap, settledCount);
-      if (cut) capped = true;
-      for (const id of take) {
-        if (dry) {
-          const existing = await submissionOfRow(id);
-          settledCount += 1;
-          console.log(
-            `[auto-approve] WOULD settle ${label} / row ${id} (${existing ? `submission ${existing}` : "legacy submission to record"})`
-          );
-          continue;
-        }
+      const owned: Array<{ id: number; submissionId: string }> = [];
+      const unapproved: number[] = [];
+      for (const line of verdict.lines) {
+        const id = Number(line.id);
         const found = await submissionForRow(systemTarget(String(order.id), "auto-approve"), id);
-        if (!found.ok) {
-          held.push({ order: label, reason: `held:${found.held}` });
-          await alertNotSettled(label, `held:${found.held}`);
+        if (found.ok) {
+          owned.push({ id, submissionId: found.submissionId });
           continue;
         }
-        bySubmission.set(found.submissionId, [...(bySubmission.get(found.submissionId) ?? []), id]);
+        held.push({ order: label, reason: `held:${found.held}` });
+        if (found.held === LEGACY_UNAPPROVED) {
+          unapproved.push(id);
+          if (dry) console.log(`[auto-approve] WOULD hold ${label} / row ${id} (${LEGACY_UNAPPROVED})`);
+        } else if (!dry) {
+          await alertNotSettled(label, `held:${found.held}`);
+        }
+      }
+      if (!dry && unapproved.length) {
+        const { failed } = await enqueueOpsAlerts(legacyUnapprovedAlerts(order, label, unapproved));
+        alertsNotQueued += failed;
+      }
+
+      const { take, cut } = admitUnderCap(owned.map((o) => o.id), cap, settledCount);
+      if (cut) capped = true;
+      const ownerOf = new Map(owned.map((o) => [o.id, o.submissionId]));
+      for (const id of take) {
+        const submissionId = ownerOf.get(id)!;
+        if (dry) {
+          settledCount += 1;
+          console.log(`[auto-approve] WOULD settle ${label} / row ${id} (submission ${submissionId})`);
+          continue;
+        }
+        bySubmission.set(submissionId, [...(bySubmission.get(submissionId) ?? []), id]);
       }
 
       for (const [submissionId, ids] of Array.from(bySubmission)) {
@@ -344,6 +357,39 @@ export async function GET(req: Request) {
     conflicts: conflicts.length,
     alertsNotQueued,
   });
+}
+
+/**
+ * D4 = A (plan 2026-12-15 rev 4.1 #2): legacy rows the gate found ready that
+ * have no approved terms and no reconciliation evidence. One durable alert
+ * per Shopify return, keyed by that return, so it is raised once and never
+ * repeated each run. It says what the state proves — nothing approved, so
+ * nothing paid — and never claims the customer is owed: that is exactly what
+ * no record says yet.
+ */
+function legacyUnapprovedAlerts(
+  order: { id: unknown; products: Array<{ id: unknown; return_id?: string | null }> },
+  label: string,
+  rows: number[]
+): Array<{ dedupeKey: string; subject: string; body: string }> {
+  const returnOf = new Map(order.products.map((p) => [Number(p.id), p.return_id ?? null]));
+  const byReturn = new Map<string, number[]>();
+  for (const id of rows) {
+    const ret = String(returnOf.get(id) ?? "");
+    byReturn.set(ret, [...(byReturn.get(ret) ?? []), id]);
+  }
+  return Array.from(byReturn, ([ret, ids]) => ({
+    dedupeKey: `legacy-unapproved:${ret}`,
+    subject: `[returns] LEGACY RETURN HELD — order ${label} (no approved terms)`,
+    body: [
+      `Auto-approve found order ${label} (id ${String(order.id)}) ready in the warehouse and did not settle it.`,
+      `Shopify return: ${ret}`,
+      `Rows: ${ids.join(", ")}`,
+      ``,
+      `These rows were confirmed before submissions existed and have no approved terms or evidence (held ${LEGACY_UNAPPROVED}, D4 = A).`,
+      `Nothing was paid and nothing was written. They stay held until an operator records approved terms or reconciliation evidence for them.`,
+    ].join("\n"),
+  }));
 }
 
 /**

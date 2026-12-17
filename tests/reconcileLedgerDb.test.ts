@@ -85,6 +85,7 @@ const approval = (
 /** Terms satisfying 0006's CHECKs: returned − replacement − fee = net. */
 function terms(ids: number[], action = "DEVOLUCIÓN") {
   return {
+    basis: "recorded" as const,
     tender: "refund" as const,
     agreement: {
       tender: "refund",

@@ -139,8 +139,7 @@ async function main() {
   const { sql } = await import("drizzle-orm");
   const { orders: ordersTable } = await import("@/db/schema");
   const { eq } = await import("drizzle-orm");
-  const { readFeeTable } = await import("@/db/fees");
-  const { readVariantFacts } = await import("@/db/queries");
+  const { uncachedLegacyDeps: deps } = await import("@/lib/settlement/legacy");
   const { resolveRootOrderId } = await import("@/lib/replacementOrigin");
   const rec = await import("@/lib/settlement/reconcile");
   const reads = await import("@/lib/settlement/reconcileReads");
@@ -149,7 +148,6 @@ async function main() {
   const { recordReconciliation, reconciliationRecord, reconciliationCoverage } = await import(
     "@/lib/settlement/reconcileLedger"
   );
-  const deps = { feeTable: readFeeTable, variantFacts: readVariantFacts };
 
   const scopes = await reads.readScopes();
   if (!scopes.ok) throw new Error(`cannot read the app's scopes: ${scopes.error}`);
@@ -291,7 +289,7 @@ async function main() {
   };
   const { productsOrder } = await import("@/db/schema");
   const rowsOfOrder = async (id: string) => db.select().from(productsOrder).where(eq(productsOrder.orderId, id));
-  type Terms = import("@/lib/settlement/legacyTerms").LegacyTerms;
+  type Terms = import("@/lib/settlement/legacyTerms").RecordedLegacyTerms;
   const termsFor = async (
     members: Out[]
   ): Promise<{ ok: true; order: any; terms: Terms } | { ok: false; held: string }> => {

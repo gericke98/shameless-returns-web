@@ -17,7 +17,7 @@ import type { ReturnMatch } from "@/lib/amphoraReturnMatch";
 import type { ListedReturn } from "./amphoraListing";
 import { prepareAdmission, type PreparedAdmission } from "@/lib/settlement/admission";
 import { operationsTouchingRows, submissionOfRow, type NewOperation } from "@/lib/settlement/ledger";
-import type { EvidenceGap, EvidenceRead, LegacyDeps } from "@/lib/settlement/legacyTerms";
+import type { EvidenceGap, EvidenceRead } from "@/lib/settlement/legacyTerms";
 import type { OpKind, Operation } from "@/lib/settlement/types";
 import type { Readiness } from "@/lib/settlement/readiness";
 import { executionOf, type Execution, type ExecutionRefusal } from "@/lib/settlement/execution";
@@ -55,9 +55,9 @@ export type PreviewOp = {
   /**
    * How a planned operation is matched to the one a run persists (review F10):
    * `<submission>|<kind>|<sorted members>|<amount cents>|<currency>`. Planned
-   * ids cannot be compared — settlement mints a random id at admission. A
-   * prospective legacy submission has no id yet: its owner part is
-   * `prospective:<order id>`.
+   * ids cannot be compared — settlement mints a random id at admission. Only
+   * a persisted submission plans operations: rows no accepted submission owns
+   * are held (D4 = A) and plan none.
    */
   correlationKey: string;
 };
@@ -128,10 +128,10 @@ export type SubmissionPreview = {
   /** Every evidence read admission made for this outcome (Shopify, the payment root, Amphora stock), each with its own measured window (Codex P2). */
   reads: EvidenceRead[];
   /**
-   * Prospective only (Codex P1): the would-be legacy submissions the simulated
-   * run recorded before this one, in its acceptance order, whose replacement
-   * demand this stock check counted as already promised. Each is
-   * `prospective:<order id>:<its requested rows>`.
+   * Would-be legacy submissions a simulated run recorded before this one
+   * (Codex P1). Always empty since D4 = A (plan rev 4.3 #8): rows no accepted
+   * submission owns are held `legacy-unapproved`, so the run records none and
+   * there is no simulated demand.
    */
   simulatedEarlier: string[];
   /** The replacement demand this submission adds once recorded (admission's `acceptedDemand`). */
@@ -334,30 +334,17 @@ type Ask = (
 ) => Promise<SubmissionPreview>;
 
 /**
- * One simulated run's would-be legacy submissions (Codex P1). The armed run
- * records each prospective basket (`submissionForRow`) before it settles the
- * next, so its replacement demand is open — counted by every later stock check
- * — from then on, whatever admission decides for it. The ledger does not hold
- * a preview's, so each simulated run carries them explicitly, in acceptance
- * order: the uncapped walk and the capped forecast each their own.
- */
-type Scenario = { demand: DemandLine[]; recorded: string[] };
-
-const newScenario = (): Scenario => ({ demand: [], recorded: [] });
-
-/**
  * What admission would do for `rows` of one order: grouped by the accepted
  * submission each row belongs to, and, for rows with none, by the legacy
- * basket `submissionForRow` would record (one prospective agreement per
- * basket) — the same grouping the armed run makes.
+ * basket admission groups them in (lib/settlement/legacy.ts
+ * `legacyRefusalOf`), which since D4 = A is always a hold — the same lookup
+ * the armed run makes.
  */
 async function admissionsFor(
   orderId: string,
   rows: number[],
   submissionOf: ReadonlyMap<number, string>,
   ask: Ask,
-  deps: LegacyDeps | undefined,
-  scenario: Scenario,
   observe: (read: EvidenceRead) => void
 ): Promise<SubmissionPreview[]> {
   const out: SubmissionPreview[] = [];
@@ -371,27 +358,16 @@ async function admissionsFor(
   for (const [submissionId, ids] of Array.from(bySubmission)) {
     out.push(
       await ask("persisted", orderId, `p:${submissionId}:${ids.join(",")}`, [], () =>
-        prepareAdmission({ kind: "persisted", submissionId }, ids, deps, { observe })
+        prepareAdmission({ kind: "persisted", submissionId }, ids, { observe })
       )
     );
   }
   while (prospective.length) {
     const ids = prospective;
-    const earlier = [...scenario.recorded];
-    const simulatedDemand = [...scenario.demand];
-    const preview = await ask(
-      "prospective-legacy",
-      orderId,
-      // The answer depends on the demand simulated before it, so that is part of the key.
-      `l:${orderId}:${ids.join(",")}|${JSON.stringify(earlier)}`,
-      earlier,
-      () => prepareAdmission({ kind: "prospective-legacy", orderId, rowIds: ids }, ids, deps, { simulatedDemand, observe })
+    const preview = await ask("prospective-legacy", orderId, `l:${orderId}:${ids.join(",")}`, [], () =>
+      prepareAdmission({ kind: "prospective-legacy", orderId, rowIds: ids }, ids, { observe })
     );
     out.push(preview);
-    if (preview.acceptedDemand.length) {
-      scenario.demand.push(...preview.acceptedDemand);
-      scenario.recorded.push(`prospective:${orderId}:${preview.requested.join(",")}`);
-    }
     // Admission names the rows its outcome is about; the rest are another
     // agreement's, asked next. Always at least the first row, so this ends.
     const covered = new Set([ids[0], ...preview.requested]);
@@ -451,8 +427,6 @@ export async function previewAutoApprove(input: {
   now: Date;
   graceDays: number;
   cap: number;
-  /** Where legacy terms read fees and the catalogue; the app's cached readers by default. */
-  deps?: LegacyDeps;
 }): Promise<PreviewReport> {
   // One admission read per (source, requested set): the capped forecast reuses
   // the uncapped answer when it asks for the same lines.
@@ -468,7 +442,6 @@ export async function previewAutoApprove(input: {
   const orders: OrderPreview[] = [];
   const evidenceCalls: EvidenceRead[] = [];
   const observe = (read: EvidenceRead) => evidenceCalls.push(read);
-  const uncapped = newScenario();
   const verdicts = new Map<string, number[]>();
   const submissionOfByOrder = new Map<string, Map<number, string>>();
   for (const order of input.orders) {
@@ -521,7 +494,7 @@ export async function previewAutoApprove(input: {
           if (owner) submissionOf.set(id, owner);
         }
         submissionOfByOrder.set(orderId, submissionOf);
-        preview.submissions = await admissionsFor(orderId, ids, submissionOf, ask, input.deps, uncapped, observe);
+        preview.submissions = await admissionsFor(orderId, ids, submissionOf, ask, observe);
       }
     } catch (error) {
       // One order's failure is reported, never alerted or retried here.
@@ -542,18 +515,32 @@ export async function previewAutoApprove(input: {
     lines: 0,
     notReached: [],
   };
-  const capped = newScenario();
   for (const order of orders) {
     if (order.error || !order.gate.settle) continue;
     const ids = verdicts.get(order.orderId) ?? [];
     const submissionOf = submissionOfByOrder.get(order.orderId) ?? new Map<number, string>();
-    const countedOnEntry = forecast.lines;
-    const { take, cut } = capReached(input.cap, countedOnEntry) ? { take: [] as number[], cut: ids.length > 0 } : admitUnderCap(ids, input.cap, countedOnEntry);
-    if (cut) forecast.capped = true;
+    // D4 = A (plan rev 4.3 #8): a row no accepted submission owns is held by
+    // the armed run's own lookup BEFORE the cap is applied, so it never takes
+    // a place under the cap and is never counted.
+    const owned = ids.filter((id) => submissionOf.has(id));
+    const unowned = ids.filter((id) => !submissionOf.has(id));
     try {
-      const reached = new Set<number>(take);
+      const reached = new Set<number>();
+      if (unowned.length) {
+        for (const submission of await admissionsFor(order.orderId, unowned, submissionOf, ask, observe)) {
+          const existingExecution = existingExecutionOf(submission, order.existing);
+          forecast.admissions.push({ order: order.order, orderId: order.orderId, requested: unowned, submission, countsLines: 0, existingExecution });
+          for (const id of submission.requested) reached.add(id);
+        }
+      }
+      const countedOnEntry = forecast.lines;
+      const { take, cut } = capReached(input.cap, countedOnEntry)
+        ? { take: [] as number[], cut: owned.length > 0 }
+        : admitUnderCap(owned, input.cap, countedOnEntry);
+      if (cut) forecast.capped = true;
+      for (const id of take) reached.add(id);
       if (take.length) {
-        for (const submission of await admissionsFor(order.orderId, take, submissionOf, ask, input.deps, capped, observe)) {
+        for (const submission of await admissionsFor(order.orderId, take, submissionOf, ask, observe)) {
           const countsLines = countedOnSuccess(submission, order.existing);
           const existingExecution = existingExecutionOf(submission, order.existing);
           forecast.admissions.push({ order: order.order, orderId: order.orderId, requested: take, submission, countsLines, existingExecution });

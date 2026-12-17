@@ -1,17 +1,19 @@
-// D1 = A — rows confirmed before S1 have no accepted submission. At
-// admission (or at a cancellation, which needs the same claim) record one,
-// `provenance = 'legacy'`, from the current rows with `buildAgreement`: the
-// same arithmetic the portal showed (fee once per basket, credit ×1.15), the
-// path S1 already uses for pre-deploy Stripe sessions. The ledger then pays it,
-// so there is one writer.
+// D1 = A — rows confirmed before S1 have no accepted submission. Until D4
+// they got one at admission, from terms computed then. D4 = A (Santi, 15 Dec
+// 2026; plan 2026-12-15 rev 4, W1): NOTHING is admitted without evidence or
+// terms an operator approved. A legacy row no accepted submission owns is
+// held `legacy-unapproved` by every caller (settleRow, auto-approve,
+// cancellation), and admission never computes, reads Shopify for, or writes
+// its terms.
 //
-// S3 reuses the same terms twice (scripts/reconcile-legacy.ts):
-//  * a line Santi APPROVED for payment after the reconciliation found no
-//    payment for it (D1/D2 = A) gets its accepted legacy submission here —
+// The only ways a legacy row gets a submission are explicit (S3,
+// scripts/reconcile-legacy.ts):
+//  * a line Santi APPROVED for payment, with the amount he stated (D1/D2 =
+//    A), gets its accepted legacy submission here —
 //    `recordApprovedLegacySubmission` — even if `refunded` is already set,
 //    because `refunded` was never evidence of payment;
-//  * the reconciliation's own records (a `reconciled` submission) are built
-//    from `legacyTerms` too (lib/settlement/reconcileLedger.ts).
+//  * the reconciliation's own records (a `reconciled` submission, from its
+//    evidence: lib/settlement/reconcileLedger.ts).
 //
 // The basket is the rows of ONE Shopify return (one parcel): confirmed, not
 // yet settled, and not already part of an accepted submission.
@@ -22,20 +24,11 @@ import { and, eq, sql } from "drizzle-orm";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
-import { getFeeTable, readFeeTable } from "@/db/fees";
+import { readFeeTable } from "@/db/fees";
 import { readVariantFacts } from "@/db/queries";
 import { orders, productsOrder } from "@/db/schema";
 import { approvalsOf, standingReconciliations, submissionOfRow, type ApprovalBasis } from "./ledger";
-import {
-  approvedTerms,
-  idListOf,
-  legacySubmissionCtes,
-  legacyTerms,
-  noAcceptedSubmission,
-  noStandingReconciliation,
-  type LegacyDeps,
-  type LegacyTerms,
-} from "./legacyTerms";
+import { approvedTerms, idListOf, legacySubmissionCtes, noAcceptedSubmission, type LegacyDeps } from "./legacyTerms";
 
 export type { LegacyDeps } from "./legacyTerms";
 
@@ -43,41 +36,26 @@ export type SubmissionLookup = { ok: true; submissionId: string } | { ok: false;
 
 type Order = typeof orders.$inferSelect;
 
-export const appDeps: LegacyDeps = { feeTable: getFeeTable, variantFacts: readVariantFacts };
-
 /**
- * The same reads with NO cache in between (plan 2026-12-14, D2; review F4):
- * `getFeeTable` is Next's `unstable_cache`, and a miss WRITES the shared
- * cache. A preview (`?dry=1`, the reconciliation) must write nothing and must
- * read the fees as they stand, so it reads `readFeeTable` directly.
- * `readVariantFacts` is not cached.
+ * The reads a script outside Next values a legacy basket with — the census,
+ * the reference fee — with NO cache in between (plan 2026-12-14, D2; review
+ * F4): `getFeeTable` is Next's `unstable_cache`, and a miss WRITES the shared
+ * cache, so a read-only run reads `readFeeTable` directly. `readVariantFacts`
+ * is not cached. Admission itself reads neither (D4 = A).
  */
 export const uncachedLegacyDeps: LegacyDeps = { feeTable: readFeeTable, variantFacts: readVariantFacts };
 
-/**
- * Two statements, one transaction: lock the rows, then insert only if no
- * accepted submission and no standing reconciliation record covers any of
- * them. The insert takes a fresh snapshot after the lock, so two concurrent
- * recorders cannot both insert.
- */
-async function insertAccepted(orderId: VerifiedOrderId, order: Order, terms: LegacyTerms): Promise<void> {
-  if (order.id !== orderId) throw new Error(`legacy submission for order ${order.id} recorded under ${orderId}`);
-  const ids = terms.lines.map((l) => l.productsorder_id);
-  await writeDb(orderId).transact([
-    sql`SELECT id FROM productsorder WHERE id IN ${idListOf(ids)} FOR UPDATE`,
-    sql`WITH ${legacySubmissionCtes(
-      order,
-      terms,
-      "accepted",
-      sql`${noAcceptedSubmission(ids)} AND ${noStandingReconciliation(ids)}`
-    )} SELECT count(*)::int AS n FROM ins`,
-  ]);
-}
+/** The D4 refusal (plan rev 4, W1): a legacy basket with no approved terms and no evidence. */
+export const LEGACY_UNAPPROVED = "legacy-unapproved";
 
 /**
- * The accepted submission a row of `orderId` belongs to, recording a legacy
- * one if none does. A row of any other order is `no-such-line` (F1 §10): the
- * caller's credential is for the order, and the row id is only a filter.
+ * The accepted submission a row of `orderId` belongs to. A row of any other
+ * order is `no-such-line` (F1 §10): the caller's credential is for the order,
+ * and the row id is only a filter.
+ *
+ * Read-only (D4 = A): a row no accepted submission owns gets admission's
+ * DB-only holds (`legacyRefusalOf`) and is otherwise `legacy-unapproved`.
+ * Nothing is valued, no Shopify or fee table is read, nothing is written.
  */
 export async function submissionForRow(orderId: VerifiedOrderId, productsorderId: number): Promise<SubmissionLookup> {
   const [owned] = await db
@@ -87,7 +65,7 @@ export async function submissionForRow(orderId: VerifiedOrderId, productsorderId
   if (!owned) return { ok: false, held: "no-such-line" };
   const existing = await submissionOfRow(productsorderId);
   if (existing) return { ok: true, submissionId: existing };
-  return recordLegacySubmissionFor(orderId, productsorderId);
+  return { ok: false, held: (await legacyRefusalOf(orderId, productsorderId)).held };
 }
 
 type Row = typeof productsOrder.$inferSelect;
@@ -100,9 +78,9 @@ export type AdmissionBasket = { ok: true; order: Order; basket: Row[]; all: Row[
  * the row must be confirmed on a Shopify return line and not refunded, and
  * its basket is that Shopify return's confirmed, unsettled rows that are in
  * no accepted submission and no standing reconciliation record (S3). `all` is
- * every row of the order. Shared by admission (`recordLegacySubmissionFor`)
- * and the D4 census (lib/settlement/legacyCensus.ts), so both see the same
- * baskets and the same holds.
+ * every row of the order. Shared by admission's D4 refusal
+ * (`legacyRefusalOf`) and the D4 census (lib/settlement/legacyCensus.ts), so
+ * both see the same baskets and the same holds.
  */
 export async function admissionBasketOf(orderId: string, productsorderId: number): Promise<AdmissionBasket> {
   const [row] = await db
@@ -134,17 +112,22 @@ export async function admissionBasketOf(orderId: string, productsorderId: number
   return { ok: true, order, basket, all };
 }
 
-async function recordLegacySubmissionFor(orderId: VerifiedOrderId, productsorderId: number): Promise<SubmissionLookup> {
+/**
+ * What admission decides for a row of `orderId` that no accepted submission
+ * owns (D4 = A), from the database alone: admission's basket holds in their
+ * order (`admissionBasketOf`), else `legacy-unapproved` for the whole basket.
+ * `basket` is that basket's row ids (ascending) when it was found, so a
+ * preview names exactly the rows the refusal is about. Shared by
+ * `submissionForRow` (settleRow, auto-approve, cancellation) and admission's
+ * preview (lib/settlement/admission.ts), so they cannot drift.
+ */
+export async function legacyRefusalOf(
+  orderId: string,
+  productsorderId: number
+): Promise<{ held: string; basket: number[] | null }> {
   const found = await admissionBasketOf(orderId, productsorderId);
-  if (!found.ok) return found;
-  // The fees as they stand — the read the preview and the reconciliation make
-  // (uncachedLegacyDeps), so what they forecast is what gets recorded.
-  const built = await legacyTerms(found.order, found.basket, uncachedLegacyDeps);
-  if (!built.ok) return { ok: false, held: built.held };
-  await insertAccepted(orderId, found.order, built.terms);
-
-  const recorded = await submissionOfRow(productsorderId);
-  return recorded ? { ok: true, submissionId: recorded } : { ok: false, held: "legacy-not-recorded" };
+  if (!found.ok) return { held: found.held, basket: null };
+  return { held: LEGACY_UNAPPROVED, basket: found.basket.map((r) => r.id).sort((a, b) => a - b) };
 }
 
 /** One line Santi approved, with the amount HE stated (never computed). */

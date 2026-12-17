@@ -1,7 +1,10 @@
 // The legacy agreement (S2 D1 = A), as data: the terms a pre-S1 basket is
 // recorded with, and the CTEs that record them. Shared by lib/settlement/
-// legacy.ts (admission, and Santi's approved lines, S3 D1/D2 = A) and
-// lib/settlement/reconcileLedger.ts (the reconciliation's records, S3 R1).
+// legacy.ts (Santi's approved lines, S3 D1/D2 = A) and lib/settlement/
+// reconcileLedger.ts (the reconciliation's records, S3 R1). Since D4 = A
+// (plan 2026-12-15 rev 4, W1) admission records nothing from computed terms:
+// today's valuation (`legacyValuedTerms`) is a diagnostic for the census,
+// `legacyTermsCompare` and a reference fee, and no writer accepts it.
 //
 // Imports nothing request-bound: the fee table and the variant-facts reader
 // come in as `deps`, so a script outside Next can build the same terms.
@@ -155,7 +158,25 @@ export type LegacyLine = {
   stripe_funded_cents: number;
 };
 
-export type LegacyTerms = { agreement: Agreement; lines: LegacyLine[]; tender: "refund" | "credit" };
+/** What every legacy agreement carries: the money, its lines and the tender. */
+type TermsBody = { agreement: Agreement; lines: LegacyLine[]; tender: "refund" | "credit" };
+
+/**
+ * Where a legacy agreement's terms came from, as explicit data (plan rev 4.1
+ * #1, D4 = A). Only two may be WRITTEN, each in its own state
+ * (`legacySubmissionCtes`):
+ *  - `approved` — the amounts Santi stated (`approvedTerms`) → an accepted
+ *    submission the ledger pays;
+ *  - `recorded` — the reconciliation's evidence (`recordedTerms`) → a
+ *    reconciled submission, which pays nothing.
+ * `valued` — today's facts and fee table (`legacyValuedTerms`) — is a
+ * diagnostic only (the census, `legacyTermsCompare`, a reference fee): no
+ * writer accepts it, so computed terms can never become an obligation.
+ */
+export type ApprovedLegacyTerms = TermsBody & { readonly basis: "approved" };
+export type RecordedLegacyTerms = TermsBody & { readonly basis: "recorded" };
+export type ValuedLegacyTerms = TermsBody & { readonly basis: "valued" };
+export type LegacyTerms = ApprovedLegacyTerms | RecordedLegacyTerms | ValuedLegacyTerms;
 
 /**
  * A legacy refusal. `failures` is every line the valuation refused (rev 3 R7,
@@ -164,8 +185,6 @@ export type LegacyTerms = { agreement: Agreement; lines: LegacyLine[]; tender: "
 export type LegacyHold = {
   ok: false;
   held: string;
-  /** The return read that came back without its evidence (admission's forecast, review F1). */
-  unreadable?: EvidenceGap;
   failures?: ReadonlyArray<{ readonly id: number; readonly failure: LineFailure }>;
 };
 
@@ -193,11 +212,7 @@ export type LegacyEligible = { tender: "refund" | "credit"; fulfillmentOf: Reado
  * So a basket that fails both ways is held for its structure, and the facts
  * reader is never called (tests/legacyHoldPrecedence.test.ts).
  */
-export async function legacyEligibility(
-  basket: Row[],
-  /** Told of the return read this makes (a preview's source timings); nothing else changes. */
-  observe?: (read: EvidenceRead) => void
-): Promise<{ ok: true; value: LegacyEligible } | LegacyHold> {
+export async function legacyEligibility(basket: Row[]): Promise<{ ok: true; value: LegacyEligible } | LegacyHold> {
   if (basket.length === 0) return { ok: false, held: "empty-basket" };
   const returns = new Set(basket.map((r) => r.return_id));
   if (returns.size !== 1 || !basket[0].return_id) return { ok: false, held: "legacy-not-one-return" };
@@ -208,14 +223,8 @@ export async function legacyEligibility(
 
   // Fulfillment line items from the return itself, by its return line item.
   const returnId = String(basket[0].return_id);
-  const ret = await observed(observe, "shopify-return", [returnId], () => readReturnFacts(returnId), returnEvidence);
-  if (!ret.ok || !ret.value) {
-    return {
-      ok: false,
-      held: `shopify-unreadable:${returnId}`,
-      unreadable: { source: "shopify-return", id: returnId, gap: ret.ok ? "missing" : "unreadable" },
-    };
-  }
+  const ret = await readReturnFacts(returnId);
+  if (!ret.ok || !ret.value) return { ok: false, held: `shopify-unreadable:${returnId}` };
   const foreign = ownerProblem(basket, ret.value.orderGid);
   if (foreign) return { ok: false, held: foreign };
   for (const r of basket) {
@@ -241,7 +250,7 @@ export async function legacyValuedTerms(
   basket: Row[],
   eligible: LegacyEligible,
   deps: LegacyDeps
-): Promise<{ ok: true; terms: LegacyTerms; grams: number } | LegacyHold> {
+): Promise<{ ok: true; terms: ValuedLegacyTerms; grams: number } | LegacyHold> {
   let facts: VariantFacts;
   try {
     facts = await deps.variantFacts(factIdsFor(basket as unknown as OrderItem[]));
@@ -283,23 +292,23 @@ export async function legacyValuedTerms(
       stripe_funded_cents: line.stripeFundedCents,
     };
   });
-  return { ok: true, terms: { agreement, lines, tender: eligible.tender }, grams: valued.grams };
+  return { ok: true, terms: { basis: "valued", agreement, lines, tender: eligible.tender }, grams: valued.grams };
 }
 
 /**
- * The legacy agreement for `basket`: admission's eligibility, then its
- * valuation (`legacyEligibility`, `legacyValuedTerms`). The refusal is
- * through the same admission boundary every caller shares (settleRow,
- * auto-approve, cancellation).
+ * Today's valuation of `basket`: admission's eligibility, then
+ * `legacyValuedTerms`. A DIAGNOSTIC since D4 = A (plan rev 4, W1): admission
+ * never computes a legacy basket's terms (lib/settlement/legacy.ts
+ * `submissionForRow` holds it `legacy-unapproved`), and `ValuedLegacyTerms`
+ * is accepted by no writer. Consumers: the reference fee of
+ * scripts/reconcile-legacy.ts.
  */
 export async function legacyTerms(
   order: Order,
   basket: Row[],
-  deps: LegacyDeps,
-  /** Told of the evidence read this makes (a preview's source timings); nothing else changes. */
-  observe?: (read: EvidenceRead) => void
-): Promise<{ ok: true; terms: LegacyTerms; grams: number } | LegacyHold> {
-  const eligible = await legacyEligibility(basket, observe);
+  deps: LegacyDeps
+): Promise<{ ok: true; terms: ValuedLegacyTerms; grams: number } | LegacyHold> {
+  const eligible = await legacyEligibility(basket);
   if (!eligible.ok) return eligible;
   return legacyValuedTerms(order, basket, eligible.value, deps);
 }
@@ -313,21 +322,33 @@ export const noAcceptedSubmission = (ids: number[]) => sql`NOT EXISTS (
               AND s.state = 'accepted'
               AND sl.return_line_item_id = p.return_line_item_id)`;
 
-/** No standing reconciliation record (done or unresolved) covers any of these rows. */
-export const noStandingReconciliation = (ids: number[]) => sql`NOT EXISTS (
-           SELECT 1 FROM settlement_operations o
-             JOIN return_submissions s ON s.id = o.submission_id AND s.state = 'reconciled'
-            WHERE o.state <> 'rejected'
-              AND o.members && ARRAY${idListOf(ids)})`;
-
 /**
  * The `ins` and `lines` CTEs: the submission (in `state`) and its lines,
  * inserted only when `guard` holds. Callers follow them with their own CTEs
  * and a final SELECT.
+ *
+ * The write contract is split by the terms' basis (plan rev 4.1 #1): an
+ * ACCEPTED submission — one the ledger pays — is written only from approved
+ * terms, a RECONCILED one only from the reconciliation's recorded terms.
+ * Valued terms (today's arithmetic) type-check against neither.
  */
 export function legacySubmissionCtes(
   order: Order,
-  terms: LegacyTerms,
+  terms: ApprovedLegacyTerms,
+  state: "accepted",
+  guard: SQL,
+  id?: string
+): SQL;
+export function legacySubmissionCtes(
+  order: Order,
+  terms: RecordedLegacyTerms,
+  state: "reconciled",
+  guard: SQL,
+  id?: string
+): SQL;
+export function legacySubmissionCtes(
+  order: Order,
+  terms: ApprovedLegacyTerms | RecordedLegacyTerms,
   state: "accepted" | "reconciled",
   guard: SQL,
   /** The submission's id when the caller must name it; Postgres picks one otherwise. */
@@ -376,7 +397,7 @@ async function explicitTerms(
   basket: Row[],
   valueOf: (r: Row, returned: number) => { replacement: number; pay: number } | { held: string },
   owed: (net: number) => number
-): Promise<{ ok: true; terms: LegacyTerms } | { ok: false; held: string }> {
+): Promise<{ ok: true; terms: TermsBody } | { ok: false; held: string }> {
   const eligible = await legacyEligibility(basket);
   if (!eligible.ok) return eligible;
   const { tender, fulfillmentOf } = eligible.value;
@@ -433,9 +454,9 @@ async function explicitTerms(
 export async function approvedTerms(
   basket: Row[],
   approvals: ReadonlyArray<{ productsorderId: number; amountCents: number }>
-): Promise<{ ok: true; terms: LegacyTerms } | { ok: false; held: string }> {
+): Promise<{ ok: true; terms: ApprovedLegacyTerms } | { ok: false; held: string }> {
   const amount = new Map(approvals.map((a) => [a.productsorderId, a.amountCents]));
-  return explicitTerms(
+  const built = await explicitTerms(
     basket,
     (r, returned) => {
       const pay = amount.get(r.id);
@@ -443,6 +464,7 @@ export async function approvedTerms(
     },
     (net) => net
   );
+  return built.ok ? { ok: true, terms: { ...built.terms, basis: "approved" } } : built;
 }
 
 /**
@@ -452,6 +474,7 @@ export async function approvedTerms(
  * operations' evidence, and funding only in replacement_lines from a real
  * Stripe read. returned − 0 − 0 = net; owed 0.
  */
-export async function recordedTerms(basket: Row[]): Promise<{ ok: true; terms: LegacyTerms } | { ok: false; held: string }> {
-  return explicitTerms(basket, () => ({ replacement: 0, pay: 0 }), () => 0);
+export async function recordedTerms(basket: Row[]): Promise<{ ok: true; terms: RecordedLegacyTerms } | { ok: false; held: string }> {
+  const built = await explicitTerms(basket, () => ({ replacement: 0, pay: 0 }), () => 0);
+  return built.ok ? { ok: true, terms: { ...built.terms, basis: "recorded" } } : built;
 }

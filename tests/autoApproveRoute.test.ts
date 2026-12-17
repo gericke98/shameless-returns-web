@@ -33,6 +33,8 @@ const state = {
   ownerThrowsOn: null as number | null,
   /** Rows belong to no accepted submission: admission is asked about a prospective legacy one. */
   unowned: false,
+  /** Legacy rows no accepted submission owns, with no approved terms (D4 = A): the lookup holds them. */
+  unapproved: [] as number[],
   /** The kind of the one operation the mocked admission plans (a refund, or a credit's card). */
   prepareKind: "process_refund" as "process_refund" | "gift_card",
   orders: [] as any[],
@@ -96,15 +98,16 @@ const rowOrder: Record<number, string> = {};
 const settleCalls: Array<[string, number[]]> = [];
 const settleCaps: unknown[] = [];
 const lookups: number[] = [];
-/** Stands for lib/settlement/legacy.ts's uncached reads (its identity is what the route must pass). */
-const UNCACHED_DEPS = vi.hoisted(() => ({ feeTable: async () => ({}), catalogue: async () => [] }));
 vi.mock("@/lib/settlement/legacy", () => ({
-  uncachedLegacyDeps: UNCACHED_DEPS,
+  LEGACY_UNAPPROVED: "legacy-unapproved",
+  // Read-only since D4 = A (lib/settlement/legacy.ts): its own behaviour is
+  // proven in tests/legacyAdmissionUnapproved.test.ts; here it only answers.
   submissionForRow: async (orderId: string, id: number) => {
     lookups.push(id);
     if (state.lookupThrowsOn === id) throw new Error("database blip");
     // The cron mints the order the row was selected under (F1 §10).
     if (String(orderId) !== String(rowOrder[id])) return { ok: false, held: "no-such-line" };
+    if (state.unapproved.includes(id)) return { ok: false, held: "legacy-unapproved" };
     return { ok: true, submissionId: `sub-${rowOrder[id]}` };
   },
 }));
@@ -129,12 +132,17 @@ vi.mock("@/lib/settlement/ledger", () => ({
 // The preview's admission read (manual-dry). Its own behaviour is proven in
 // tests/prepareAdmission.test.ts; here it only answers.
 const prepareCalls: Array<[any, number[]]> = [];
-const prepareDeps: unknown[] = [];
+const prepareOptions: unknown[] = [];
 vi.mock("@/lib/settlement/admission", () => ({
-  prepareAdmission: async (source: any, requested: number[], deps?: unknown) => {
+  prepareAdmission: async (source: any, requested: number[], options?: unknown) => {
     prepareCalls.push([source, requested]);
-    prepareDeps.push(deps);
+    prepareOptions.push(options);
     if (state.prepareThrowsOn && source.submissionId === state.prepareThrowsOn) throw state.prepareThrowsWith ?? new Error("shopify timeout");
+    // As the real one (D4 = A): rows no accepted submission owns are held, never planned.
+    if (source.kind === "prospective-legacy") {
+      return { kind: "held", reason: "legacy-unapproved", submissionId: null, requested, expanded: null, basket: requested,
+        gaps: [], reads: [], acceptedDemand: [], stockSimulated: false, holdId: null };
+    }
     return (
       state.prepared[source.submissionId] ?? {
         kind: "plan", submissionId: source.submissionId ?? null, seenSeq: 0, requested, expanded: requested, basket: requested,
@@ -236,9 +244,10 @@ beforeEach(() => {
   state.eligibility = {};
   state.ownerThrowsOn = null;
   state.unowned = false;
+  state.unapproved = [];
   state.prepareKind = "process_refund";
   prepareCalls.length = 0;
-  prepareDeps.length = 0;
+  prepareOptions.length = 0;
   http.calls = 0;
   settled.length = 0;
   alerts.length = 0;
@@ -607,8 +616,9 @@ describe("auto-approve cron — a refused payout is not a quiet one", () => {
     await call({ authorization: "Bearer s3cret" });
 
     expect(alerts).toHaveLength(0);
-    // A dry run never records a legacy submission, and never settles.
-    expect(lookups).toHaveLength(0);
+    // A dry run makes the armed run's own lookup — read-only since D4 = A —
+    // and never settles.
+    expect(lookups).toEqual([10011]);
     expect(settleCalls).toHaveLength(0);
   });
 });
@@ -814,12 +824,12 @@ describe("auto-approve cron — manual-dry (?dry=1) writes and sends nothing (D2
   });
 });
 
-describe("auto-approve cron — manual-dry reads legacy fees uncached (review F4)", () => {
-  it("every admission read of the preview gets the uncached legacy deps", async () => {
+describe("auto-approve cron — manual-dry gives admission no legacy readers (D4 = A)", () => {
+  it("every admission read of the preview gets only its evidence observer: no fee table, no facts reader", async () => {
     const res = await call({ authorization: "Bearer s3cret" }, "?dry=1");
     expect(res.status).toBe(200);
-    expect(prepareDeps.length).toBeGreaterThan(0);
-    expect(prepareDeps.every((d) => d === UNCACHED_DEPS)).toBe(true);
+    expect(prepareOptions.length).toBeGreaterThan(0);
+    for (const o of prepareOptions) expect(Object.keys(o as object)).toEqual(["observe"]);
   });
 });
 
@@ -1058,10 +1068,112 @@ describe("auto-approve cron — planned and existing operations share a correlat
     expect(planned).not.toHaveProperty("id");
   });
 
-  it("a prospective legacy submission's key names the order, since it has no submission id yet", async () => {
+  it("rows no accepted submission owns are held legacy-unapproved and plan no operation (D4 = A)", async () => {
     state.unowned = true;
     const body = await (await dryCall()).json();
-    expect(body.orders[0].submissions[0]).toMatchObject({ source: "prospective-legacy", submissionId: null });
-    expect(body.orders[0].submissions[0].newOps[0].correlationKey).toBe("prospective:1001|process_refund|10011|4500|EUR");
+    expect(body.orders[0].submissions[0]).toMatchObject({
+      source: "prospective-legacy", submissionId: null, outcome: "held", heldReason: "legacy-unapproved", newOps: [],
+    });
+    expect(body.forecast).toMatchObject({ lines: 0, notReached: [] });
+    expect(body.totals.held).toEqual({ "legacy-unapproved": 1 });
+  });
+});
+
+describe("auto-approve cron — D4 = A: a legacy row with no approved terms is held before the cap (plan rev 4.1 #2)", () => {
+  const legacyKeys = () => queued.filter((a) => a.dedupeKey.startsWith("legacy-unapproved:"));
+
+  it("armed: held, never settled, one durable alert keyed by its Shopify return — no alertOps, never 'still owed'", async () => {
+    state.unapproved = [10011];
+
+    const body = await (await call({ authorization: "Bearer s3cret" })).json();
+
+    expect(body.held).toEqual([{ order: "#1001", reason: "held:legacy-unapproved" }]);
+    expect(body.settled).toBe(0);
+    expect(settleCalls).toEqual([]);
+    expect(alerts).toEqual([]);
+    expect(legacyKeys().map((a) => a.dedupeKey)).toEqual(["legacy-unapproved:gid://shopify/Return/v1"]);
+    const [alert] = legacyKeys();
+    expect(alert.body).toContain("Rows: 10011");
+    expect(alert.body).toContain("no approved terms or evidence");
+    expect(alert.body).not.toContain("still owed");
+  });
+
+  it("the alert's key is stable: a second armed run queues the same key, so the outbox delivers it once", async () => {
+    state.unapproved = [10011];
+    await call({ authorization: "Bearer s3cret" });
+    await call({ authorization: "Bearer s3cret" });
+    expect(legacyKeys().map((a) => a.dedupeKey)).toEqual([
+      "legacy-unapproved:gid://shopify/Return/v1",
+      "legacy-unapproved:gid://shopify/Return/v1",
+    ]);
+  });
+
+  it("one alert per Shopify return, naming that return's rows", async () => {
+    state.orders = [order("1001", ["v1", "v2"])];
+    state.returns = [amphoraReturn("1001", ["SKU1", "SKU2"])];
+    state.shopifyStatuses = { "gid://shopify/Return/v1": "OPEN", "gid://shopify/Return/v2": "OPEN" };
+    state.skus = { v1: "SKU1", v2: "SKU2" };
+    state.unapproved = [10011, 10012];
+
+    await call({ authorization: "Bearer s3cret" });
+
+    expect(legacyKeys().map((a) => [a.dedupeKey, a.body.includes("Rows: 10011") ? 10011 : 10012])).toEqual([
+      ["legacy-unapproved:gid://shopify/Return/v1", 10011],
+      ["legacy-unapproved:gid://shopify/Return/v2", 10012],
+    ]);
+  });
+
+  it("a held first row cannot eat an accepted row's place under the cap", async () => {
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "1");
+    state.orders = [order("1001", ["v1"]), order("1002", ["v2"])];
+    state.returns = [amphoraReturn("1001", ["SKU1"]), amphoraReturn("1002", ["SKU2"])];
+    state.shopifyStatuses = { "gid://shopify/Return/v1": "OPEN", "gid://shopify/Return/v2": "OPEN" };
+    state.skus = { v1: "SKU1", v2: "SKU2" };
+    state.unapproved = [10011];
+
+    const body = await (await call({ authorization: "Bearer s3cret" })).json();
+
+    expect(settled).toEqual(["v2"]);
+    expect(body.settled).toBe(1);
+    expect(body.held).toContainEqual({ order: "#1001", reason: "held:legacy-unapproved" });
+  });
+
+  it("within one order too: the held row is classified first and the owned sibling takes the one place", async () => {
+    vi.stubEnv("AUTO_APPROVE_MAX_PER_RUN", "1");
+    state.orders = [order("1001", ["v1", "v2"])];
+    state.returns = [amphoraReturn("1001", ["SKU1", "SKU2"])];
+    state.shopifyStatuses = { "gid://shopify/Return/v1": "OPEN", "gid://shopify/Return/v2": "OPEN" };
+    state.skus = { v1: "SKU1", v2: "SKU2" };
+    state.unapproved = [10011];
+
+    const body = await (await call({ authorization: "Bearer s3cret" })).json();
+
+    expect(settleCalls).toEqual([["sub-1001", [10012]]]);
+    expect(body).toMatchObject({ settled: 1, capped: false });
+  });
+
+  it("dry and armed classify alike: the same lookups and holds; dry raises nothing and logs WOULD hold", async () => {
+    state.orders = [order("1001", ["v1", "v2"])];
+    state.returns = [amphoraReturn("1001", ["SKU1", "SKU2"])];
+    state.shopifyStatuses = { "gid://shopify/Return/v1": "OPEN", "gid://shopify/Return/v2": "OPEN" };
+    state.skus = { v1: "SKU1", v2: "SKU2" };
+    state.unapproved = [10011];
+
+    const armed = await (await call({ authorization: "Bearer s3cret" })).json();
+    const armedLookups = [...lookups];
+    lookups.length = 0;
+    queued.length = 0;
+    alerts.length = 0;
+    vi.stubEnv("AUTO_APPROVE_ENABLED", "false");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const dry = await (await call({ authorization: "Bearer s3cret" })).json();
+
+    expect(lookups).toEqual(armedLookups);
+    expect(dry.held).toEqual(armed.held);
+    expect(dry.settled).toBe(armed.settled);
+    expect(queued).toEqual([]);
+    expect(alerts).toEqual([]);
+    expect(log).toHaveBeenCalledWith("[auto-approve] WOULD hold #1001 / row 10011 (legacy-unapproved)");
+    expect(log).toHaveBeenCalledWith("[auto-approve] WOULD settle #1001 / row 10012 (submission sub-1001)");
   });
 });

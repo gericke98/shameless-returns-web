@@ -827,3 +827,37 @@ the sections above differ, rev 4.3 wins.
     the plan's wording ("settles on receipt via auto-approve, or when an operator settles it"). A receipt check for
     W4 only would be a special case.
   - B: add a receipt requirement to `settleRow` for all submissions (changes today's behaviour).
+
+## Rev 4.4 — build notes for the rebase, W1 and W2 (17 Dec 2026)
+
+These record what building revealed. They do not change the design; where a choice was needed it follows the
+sections above.
+
+**Rebase onto `0e671df`.** One `admissionBasketOf` (main's `legacyBasketFor` renamed at its one caller,
+`prepareAdmission`). `LegacyDeps` = `{ feeTable, variantFacts }` everywhere (main's `catalogue` is gone; the census's
+`CensusDeps` keeps it). Main's evidence observation of the legacy return read was threaded through
+`legacyEligibility` for the rebase commit only; W1 removes it again because the D4 refusal reads nothing. At the
+rebase commit 9 of main's tests (prospective legacy planning, fixtures with variant `v` / product `p`) are red: the
+merged valuation holds those fixtures `unpriceable`. W1 replaces that path.
+
+**W1.**
+1. `submissionForRow` = ownership → `submissionOfRow` → `legacyRefusalOf(order, row)` (new, `lib/settlement/
+   legacy.ts`): `admissionBasketOf`'s holds verbatim, else `legacy-unapproved` with the basket's ids. The same function
+   answers admission's preview (`prepareProspective`), so the cron, settleRow, cancellation and the forecast cannot
+   drift. Deleted: `insertAccepted`, `appDeps`, `recordLegacySubmissionFor`, and `noStandingReconciliation` (no
+   consumer left; W4's guard brings its own).
+2. The write contract is a tagged union on explicit data: `LegacyTerms = ApprovedLegacyTerms | RecordedLegacyTerms |
+   ValuedLegacyTerms` with `basis: "approved" | "recorded" | "valued"`. `legacySubmissionCtes` has two overloads:
+   `(…, ApprovedLegacyTerms, "accepted", …)` and `(…, RecordedLegacyTerms, "reconciled", …)`; a `@ts-expect-error`
+   test pins that valued terms type-check against neither.
+3. `prepareAdmission(source, requested, options)` loses its `deps` parameter (no consumer once the prospective path
+   reads nothing), and so do `previewAutoApprove`, `readProtectedEvidence` and `scripts/reconcile-amphora-listing.ts`.
+   The simulation inputs that only fed a prospective PLAN are removed: `PrepareOptions.simulatedDemand`, the preview's
+   `Scenario`, and `acceptCoverage`'s second parameter. The report fields `stockSimulated`, `acceptedDemand` and
+   `simulatedEarlier` stay in the report's shape and are `false` / empty for a D4 refusal, as rev 4.3 #8 says.
+4. Classification before the cap covers EVERY `submissionForRow` hold, not only `legacy-unapproved`: the lookup runs
+   for every gate-eligible line before `admitUnderCap`, in both cron modes, so no held line takes a place. Non-D4
+   holds keep today's `alertNotSettled` (armed only). In the preview's forecast, rows no accepted submission owns are
+   asked first and listed in `admissions` with `countsLines: 0`; only owned rows are sliced by the cap.
+5. The D4 alert's dedupe key is `legacy-unapproved:<Shopify return gid>`; one alert per return, naming order, return
+   and rows. It does not print W4's command line yet: W4 is not built (it waits for S1–S3).

@@ -37,7 +37,7 @@ export type CancellationMember = {
     | { kind: "none" }
     /** The submission's own PaymentIntent, stored when its payment was verified. */
     | { kind: "intent"; paymentIntent: string }
-    /** A legacy submission (recorded at this cancellation, D1) has no payment
+    /** A legacy submission (recorded from approved terms, S3) has no payment
      *  of its own on record: the order's single portal payment is resolved
      *  from the order — allowed only when it is the ONE submission cancelled. */
     | { kind: "order-payment" };
@@ -100,8 +100,9 @@ async function membersOf(submissions: readonly VerifiedSubmission[]): Promise<
 /**
  * Establish the COMPLETE set of submissions behind the return being cancelled,
  * with each one's own Shopify return and payment, then take them all. Every
- * confirmed, unsettled row must belong to a submission (a legacy one is
- * recorded first, D1); a row that cannot be mapped refuses the whole cancel
+ * confirmed, unsettled row must belong to a submission (a legacy row with no
+ * approved terms is held `legacy-unapproved`, D4 = A, and nothing is
+ * recorded for it); a row that cannot be mapped refuses the whole cancel
  * rather than being left out of it. All or nothing on the claim too: when
  * settlement holds any of them, the ones already taken are given back.
  * Nothing external has happened when this refuses.

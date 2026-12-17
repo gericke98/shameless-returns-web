@@ -45,7 +45,6 @@ async function main() {
   const { default: db } = await import("@/db/drizzle");
   const { opsAlerts, receiptShortfalls } = await import("@/db/schema");
   const queries = await import("@/db/queries");
-  const { uncachedLegacyDeps } = await import("@/lib/settlement/legacy");
   const { autoApproveConfig } = await import("@/lib/server/autoApproveConfig");
   const { readAmphoraReturns, LISTING_BUDGET_MS } = await import("@/lib/server/amphoraListing");
   const { previewAutoApprove } = await import("@/lib/server/autoApprovePreview");
@@ -61,8 +60,9 @@ async function main() {
   // The same knobs the cron reads, through the cron's own resolver (review F3).
   const config = autoApproveConfig();
   const { cap, graceDays } = config;
-  // Legacy terms and fees read uncached: readFeeTable, not getFeeTable (review F4).
-  const deps = uncachedLegacyDeps;
+  // Admission reads no fee table and no legacy terms (D4 = A, plan rev 4.3 #8):
+  // rows no accepted submission owns are held legacy-unapproved from the
+  // database alone, so the preview needs no legacy readers.
 
   const commit = (() => {
     try {
@@ -96,11 +96,11 @@ async function main() {
           .where(inArray(opsAlerts.dedupeKey, keys));
         return new Map(rows.filter((r) => r.at).map((r) => [r.key, r.at as Date]));
       },
-      preview: (input) => previewAutoApprove({ ...input, graceDays, cap, deps }),
+      preview: (input) => previewAutoApprove({ ...input, graceDays, cap }),
       now: () => new Date(),
       config,
       protectedList,
-      readProtected: (entry) => readProtectedEvidence(entry, deps),
+      readProtected: (entry) => readProtectedEvidence(entry),
     operatorHoldRoster: readOperatorHoldRoster,
     },
     commit

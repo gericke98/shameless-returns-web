@@ -447,6 +447,38 @@ describe("cutover-registrations — the decided cutover", () => {
     expect((await payments(true)).postconditions.j).toContainEqual(expect.objectContaining({ problem: "paid-state submission with no payment and not free" }));
   });
 
+  it("R1-A7: the regenerated sheet carries each recorded decision by id with its grouping; bind acts on exactly that membership; refusals exit the CLI 1", async () => {
+    await cutOver();
+    const { sheet, parseSheet, bind, unresolvedOf } = await ops();
+    const rows = parseSheet(await sheet()).filter((r) => r.order_id === "600");
+    const [decision] = await q(`SELECT id::text AS id FROM parcel_decisions WHERE order_id = '600' AND evidence ->> 'sheetParcel' = '600-1'`);
+    // The operator grouped 600a and 600b (suggested 600-1 and 600-2) into ONE parcel: the sheet says so, by id.
+    const returns = rows.filter((r) => r.subject_kind === "shopify_return");
+    expect(returns.map((r) => [r.subject_id, r.parcel, r.suggested_parcel, r.decision_id])).toEqual([
+      [gid("600a"), "600-1", "600-1", decision.id],
+      [gid("600b"), "600-1", "600-1", decision.id],
+    ]);
+    expect(rows.filter((r) => r.subject_kind === "submission").every((r) => r.decision_id === decision.id)).toBe(true);
+
+    // A subset of the recorded parcel never binds as it (containment is not identity).
+    const subset = rows.filter((r) => r.subject_id !== gid("600b"));
+    const [partial] = await bind(sys as any, await csvOf(subset), "santi", { write: false });
+    expect(partial.result).toMatch(/^refused: .*membership differs from decision/);
+    // Rows without the decision's id are refused, never matched by position or content.
+    const [anonymous] = await bind(sys as any, await csvOf(rows.map((r) => ({ ...r, decision_id: "" }))), "santi", { write: false });
+    expect(anonymous.result).toMatch(/^refused: no decision_id on its rows/);
+    // Another parcel's id on these rows is refused.
+    const [other] = await q(`SELECT id::text AS id FROM parcel_decisions WHERE order_id = '300' LIMIT 1`);
+    const [wrong] = await bind(sys as any, await csvOf(rows.map((r) => ({ ...r, decision_id: other.id }))), "santi", { write: false });
+    expect(wrong.result).toMatch(/^refused: .*decision .* is order 300's/);
+    expect(unresolvedOf([partial, anonymous, wrong])).toEqual(["600-1", "600-1", "600-1"]);
+
+    // The exact rows, as the sheet gave them: accepted.
+    const [exact] = await bind(sys as any, await csvOf(rows), "santi", { write: false });
+    expect(exact.result).not.toMatch(/^refused/);
+    expect(unresolvedOf([exact])).toEqual([]);
+  });
+
   it("D1-A: a binding before the parcel is recorded is refused (decide records nothing)", async () => {
     await cutover(true);
     await (await ops()).decide(sys as any, await operatorSheet(), "santi", { write: true });

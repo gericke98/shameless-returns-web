@@ -82,6 +82,10 @@ export const SHEET_COLUMNS = [
   // parcel the customer was told about. Human-confirmed.
   "notification",
   "evidence_note",
+  // R1-A7: the recorded parcel decision these rows belong to (its stable id),
+  // filled by `sheet` once `decide` recorded it — never by position. `bind`
+  // acts on that decision by id, with its exact recorded membership.
+  "decision_id",
 ] as const;
 
 const csvCell = (v: unknown) => {
@@ -130,17 +134,37 @@ export async function sheet(order?: string): Promise<string> {
                             ${order ? sql`AND order_id = ${order}` : sql``}`)
     ).map((h) => [String(h.order_id), String(h.key)])
   );
-  // F4: the legacy submissions recorded so far, by the Shopify return they travel in.
-  const legacySubs = new Map<string, Array<{ id: string; returnId: string }>>();
+  // F4: the legacy submissions recorded so far, by the Shopify return they
+  // travel in — and (R1-A7) the parcel decision of the registration they are
+  // linked to.
+  const legacySubs = new Map<string, Array<{ id: string; returnId: string; decisionId: string | null }>>();
   for (const r of rowsOf(
     await readQuery(sql`
-      SELECT DISTINCT s.order_id, s.id, k.shopify_return_id FROM return_submissions s
+      SELECT DISTINCT s.order_id, s.id, k.shopify_return_id, pr.decision_id FROM return_submissions s
         JOIN registration_links k ON k.submission_id = s.id AND k.order_id = s.order_id
+        LEFT JOIN parcel_registrations pr ON pr.id = k.registration_id AND pr.order_id = k.order_id
        WHERE s.provenance = 'legacy' ${order ? sql`AND s.order_id = ${order}` : sql``}
        ORDER BY s.order_id, k.shopify_return_id, s.id`)
   )) {
     const o = String(r.order_id);
-    legacySubs.set(o, [...(legacySubs.get(o) ?? []), { id: String(r.id), returnId: String(r.shopify_return_id) }]);
+    legacySubs.set(o, [
+      ...(legacySubs.get(o) ?? []),
+      { id: String(r.id), returnId: String(r.shopify_return_id), decisionId: r.decision_id ? String(r.decision_id) : null },
+    ]);
+  }
+  // R1-A7: the operator's recorded decisions (`decide`), by the subjects they
+  // name — the sheet round-trips their grouping and ids, never re-derives it.
+  const decisions = new Map<string, { id: string; sheetParcel: string }>();
+  const decisionById = new Map<string, { id: string; sheetParcel: string }>();
+  for (const d of rowsOf(
+    await readQuery(sql`
+      SELECT id, order_id, evidence FROM parcel_decisions
+       WHERE evidence ? 'sheetParcel' AND evidence ? 'subjects' ${order ? sql`AND order_id = ${order}` : sql``}`)
+  )) {
+    const ev = typeof d.evidence === "string" ? JSON.parse(d.evidence) : d.evidence;
+    const entry = { id: String(d.id), sheetParcel: String(ev.sheetParcel) };
+    decisionById.set(entry.id, entry);
+    for (const subject of (ev.subjects ?? []) as string[]) decisions.set(`${d.order_id}|${subject}`, entry);
   }
   const lines = [SHEET_COLUMNS.join(",")];
   for (const [orderId, items] of Array.from(byOrder)) {
@@ -149,7 +173,8 @@ export async function sheet(order?: string): Promise<string> {
     const amphora = items.find((i) => i.subject_kind === "amphora_record");
     const label = items.find((i) => i.subject_kind === "label");
     items.forEach((item, n) => {
-      const suggestion = single ? `${orderId}-1` : `${orderId}-${n + 1}`;
+      const recorded = decisions.get(`${orderId}|${item.subject_kind}:${item.subject_id}`) ?? null;
+      const suggestion = recorded ? recorded.sheetParcel : single ? `${orderId}-1` : `${orderId}-${n + 1}`;
       const ret = single ? amphora?.payload : item.subject_kind === "amphora_record" ? item.payload : null;
       lines.push(
         [
@@ -157,7 +182,7 @@ export async function sheet(order?: string): Promise<string> {
           item.subject_kind,
           item.subject_id,
           suggestion,
-          "",
+          recorded ? recorded.sheetParcel : "",
           // Suggested lane: an Amphora record → AMPHORA; a Correos label alone → CORREOS.
           ret ? "AMPHORA" : label || item.subject_kind === "label" ? "CORREOS" : "",
           ret?.id ?? "",
@@ -169,6 +194,7 @@ export async function sheet(order?: string): Promise<string> {
           "",
           single ? history.get(orderId) ?? "" : "",
           "",
+          recorded ? recorded.id : "",
         ]
           .map(csvCell)
           .join(",")
@@ -176,11 +202,15 @@ export async function sheet(order?: string): Promise<string> {
     });
     const subs = legacySubs.get(orderId) ?? [];
     for (const sub of subs) {
+      // R1-A7: a submission row names the decision of the parcel it is linked to.
+      const recorded = sub.decisionId ? decisionById.get(sub.decisionId) ?? null : null;
       const n = items.findIndex((i) => i.subject_kind === "shopify_return" && String(i.subject_id) === sub.returnId);
-      const suggestion = single ? `${orderId}-1` : n >= 0 ? `${orderId}-${n + 1}` : "";
+      const suggestion = recorded ? recorded.sheetParcel : single ? `${orderId}-1` : n >= 0 ? `${orderId}-${n + 1}` : "";
       const prefill = subs.length === 1 && payments.get(orderId)?.length === 1 ? payments.get(orderId)![0] : "";
       lines.push(
-        [orderId, "submission", sub.id, suggestion, "", "", "", "", "", "", "", "", prefill, "", ""].map(csvCell).join(",")
+        [orderId, "submission", sub.id, suggestion, recorded ? recorded.sheetParcel : "", "", "", "", "", "", "", "", prefill, "", "", recorded ? recorded.id : ""]
+          .map(csvCell)
+          .join(",")
       );
     }
   }
@@ -267,13 +297,51 @@ function payloadOf(members: Array<Record<string, string>>): { ok: true; orderId:
   };
 }
 
-/** The decision a sheet parcel was recorded as (idempotent per sheet parcel), or null. */
+/**
+ * The decision a sheet parcel was recorded as (idempotent per sheet parcel),
+ * or null. R1-A7: the payload must be EQUAL to the recorded one — never
+ * contained in it (`@>` let a subset of a parcel's returns match it).
+ */
 async function decisionOfSheetParcel(orderId: string, payload: ParcelDecisionPayload, parcel: string): Promise<string | null> {
   const [existing] = rowsOf(
-    await readQuery(sql`SELECT id FROM parcel_decisions WHERE order_id = ${orderId} AND payload @> ${JSON.stringify(payload)}::jsonb
+    await readQuery(sql`SELECT id FROM parcel_decisions WHERE order_id = ${orderId} AND payload = ${JSON.stringify(payload)}::jsonb
                          AND evidence ->> 'sheetParcel' = ${parcel}`)
   );
   return existing ? String(existing.id) : null;
+}
+
+/**
+ * R1-A7: the recorded decision a bind sheet's parcel names, by its id (the
+ * sheet's `decision_id`), checked against EXACTLY what was recorded: the
+ * same order and sheet parcel, an equal payload, and the same subjects (the
+ * parcel's evidence rows; its submission rows must be linked to that
+ * decision's registration). Problems, or the decision id.
+ */
+async function recordedDecisionOf(
+  parcel: string,
+  members: Array<Record<string, string>>,
+  orderId: string,
+  payload: ParcelDecisionPayload
+): Promise<{ decisionId: string | null; problems: string[] }> {
+  const ids = distinct(members, "decision_id");
+  if (ids.length === 0) return { decisionId: null, problems: ["no decision_id on its rows (regenerate the sheet after the parcel was decided and recorded)"] };
+  if (ids.length > 1) return { decisionId: null, problems: [`several decision_id values (${ids.join(", ")})`] };
+  if (members.some((m) => !m.decision_id)) return { decisionId: null, problems: ["a row without the parcel's decision_id"] };
+  const [d] = rowsOf(await readQuery(sql`SELECT id, order_id, payload, evidence FROM parcel_decisions WHERE id::text = ${ids[0]}`));
+  if (!d) return { decisionId: null, problems: [`decision ${ids[0]} is not recorded`] };
+  const problems: string[] = [];
+  const ev = typeof d.evidence === "string" ? JSON.parse(d.evidence) : d.evidence ?? {};
+  const recordedPayload = typeof d.payload === "string" ? JSON.parse(d.payload) : d.payload;
+  if (String(d.order_id) !== orderId) problems.push(`decision ${ids[0]} is order ${d.order_id}'s`);
+  if (String(ev.sheetParcel) !== parcel) problems.push(`decision ${ids[0]} was recorded as parcel ${ev.sheetParcel}, not ${parcel}`);
+  const canon = (v: unknown) => JSON.stringify(v, Object.keys(v as object).sort());
+  if (canon(recordedPayload) !== canon(payload)) problems.push(`the rows' parcel differs from decision ${ids[0]} as recorded`);
+  const recordedSubjects = ((ev.subjects ?? []) as string[]).filter((x) => !x.startsWith("submission:")).sort();
+  const sheetSubjects = members.filter((m) => m.subject_kind !== "submission").map((m) => `${m.subject_kind}:${m.subject_id}`).sort();
+  if (JSON.stringify(recordedSubjects) !== JSON.stringify(sheetSubjects)) {
+    problems.push(`membership differs from decision ${ids[0]}: recorded ${recordedSubjects.join(" ") || "(none)"}, sheet ${sheetSubjects.join(" ") || "(none)"}`);
+  }
+  return { decisionId: String(d.id), problems };
 }
 
 /**
@@ -377,11 +445,13 @@ export async function bind(job: SystemTarget, text: string, by: string, opts: { 
       const [h] = rowsOf(await readQuery(sql`SELECT key FROM notification_history WHERE order_id = ${orderId}`));
       if (!h || h.key !== notified[0]) problems.push(`notification ${notified[0]} is not order ${orderId}'s recorded key`);
     }
-    const decisionId = await decisionOfSheetParcel(orderId, payload, parcel);
+    const recorded = await recordedDecisionOf(parcel, members, orderId, payload);
+    problems.push(...recorded.problems);
+    const decisionId = recorded.problems.length === 0 ? recorded.decisionId : null;
     const [registration] = decisionId
       ? rowsOf(await readQuery(sql`SELECT id FROM parcel_registrations WHERE decision_id = ${decisionId}::uuid`))
       : [];
-    if (!registration) problems.push("the parcel is not recorded yet (decide, then the import phase or `record`)");
+    if (decisionId && !registration) problems.push("the parcel is not recorded yet (decide, then the import phase or `record`)");
     if (problems.length) {
       out.push({ parcel, orderId, decisionId, result: `refused: ${problems.join("; ")}` });
       continue;
@@ -1217,4 +1287,13 @@ export async function resolveInvestigation(
       RETURNING id`)
   );
   return rows.length ? `resolved ${input.investigationId} as ${input.resolution}` : `not open: ${input.investigationId}`;
+}
+
+/** The parcels a decide / bind result refused (rows whose `result` starts with "refused"). */
+/** R1-A7: registration-ops exits 1 on any of these. */
+export function unresolvedOf(result: unknown): string[] {
+  if (!Array.isArray(result)) return [];
+  return result
+    .filter((r) => r && typeof r === "object" && typeof (r as any).result === "string" && (r as any).result.startsWith("refused"))
+    .map((r) => String((r as any).parcel ?? (r as any).decisionId ?? "?"));
 }

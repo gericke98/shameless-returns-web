@@ -170,9 +170,19 @@ async function main() {
   }
   console.log(typeof result === "string" ? result : JSON.stringify(result, null, 2));
   if (!write.write && command !== "sheet") console.log("(dry run — add --write to apply)");
+  // R1-A7: a refused parcel is an unresolved required decision or binding —
+  // the runbook's step aborts on it, so the command exits non-zero.
+  const { unresolvedOf } = await import("@/lib/parcels/ops");
+  const refused = unresolvedOf(result);
+  if (refused.length > 0) {
+    console.error(`${refused.length} parcel(s) refused: ${refused.join(", ")}`);
+    process.exitCode = 1;
+  }
 }
 
-main().catch((error) => {
-  console.error(describeErrorWithStack(error));
-  process.exit(1);
-});
+main()
+  .then(() => process.exit(process.exitCode ?? 0))
+  .catch((error) => {
+    console.error(describeErrorWithStack(error));
+    process.exit(1);
+  });

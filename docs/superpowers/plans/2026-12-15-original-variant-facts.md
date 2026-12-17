@@ -978,3 +978,15 @@ makes small nets reachable. Its multiplication `total × weight` is also a float
 
 **Completion:** `npx tsc --noEmit` 0, `npx next build` passes, the full suite (single fork) green, each fix's
 revert-to-prove recorded in the report.
+
+**Rev 4.5 build notes (17 Dec 2026).**
+- F1: `classifyRows` lives in its own module, `lib/settlement/classify.ts` (not `legacy.ts`), so it calls
+  `submissionForRow` across a module boundary. `previewAutoApprove` takes `orderTarget` from its caller: F1 spec §11
+  lets only cron routes and scripts mint `systemTarget` (`tests/actionBoundary.test.ts`), so the cron route and
+  `scripts/reconcile-amphora-listing.ts` mint it. The route's summary field `scanned` now counts every classified
+  order (pass 1); the budget log names how many orders pass 2 reached.
+- F2: `selectionTerms` returns `SelectionTerms | { refused: "invalid-input" }` and gains `owedByTender`, which the
+  payout step shows (it no longer calls `creditTotal` itself). A basket-total overflow reaches the customer as
+  `unpriceable` (the incomplete-basket refusal, alert role `basket`); an agreement overflow as `invalid-input`.
+- F3: the page reads each product once (`app/[id]/page.tsx`), so two lines of one garment share one `newp`.
+- Results: tsc 0, `next build` passes, full suite 188 files / 2345 passed / 1 skipped (single fork).

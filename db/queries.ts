@@ -2,7 +2,7 @@
 // anyone can call with arguments of their choosing, and these are internal
 // reads (customer emails, orders, tracking). Only server code imports them.
 import "@shopify/shopify-api/adapters/node";
-import { BudgetExhausted, type Budget } from "@/lib/budget";
+import { deadlineCut, type Budget } from "@/lib/budget";
 import { cache } from "react";
 import db, { writeDb } from "./drizzle";
 import { and, desc, eq, isNotNull, isNull, lt, ne, or } from "drizzle-orm";
@@ -670,12 +670,19 @@ export async function getVariantSkusByIds(
     // The auto-approve cron resolves every pending line of a whole sweep in one
     // call, so this list is a backlog, not a handful.
     for (let i = 0; i < gids.length; i += 40) {
-      const response = await fetch(shopifyGraphQLUrl, {
-        method: "POST",
-        headers: session.headers,
-        body: JSON.stringify({ query, variables: { ids: gids.slice(i, i + 40) } }),
-        ...(budget ? { signal: AbortSignal.timeout(budget.call("a Shopify SKU read")) } : {}),
-      });
+      const timeout = budget?.timeoutFor("a Shopify SKU read") ?? null;
+      let response: Response;
+      try {
+        response = await fetch(shopifyGraphQLUrl, {
+          method: "POST",
+          headers: session.headers,
+          body: JSON.stringify({ query, variables: { ids: gids.slice(i, i + 40) } }),
+          ...(timeout ? { signal: AbortSignal.timeout(timeout.ms) } : {}),
+        });
+      } catch (error) {
+        // D8-A: a page the caller's own deadline cut is the budget's, not Shopify's.
+        throw deadlineCut(timeout, error, "a Shopify SKU page") ?? error;
+      }
       if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
       const { data, errors } = await response.json();
       if (errors) {
@@ -797,11 +804,6 @@ export async function latestRegistrationLabel(orderId: string, registrationId: s
  * A return that cannot be read is ABSENT from the result, never defaulted —
  * `decideAutoApprove` treats absence as ineligible.
  */
-const isAbort = (error: unknown) => {
-  const name = (error as { name?: unknown } | null)?.name;
-  return name === "AbortError" || name === "TimeoutError";
-};
-
 export async function getReturnStatusesByIds(
   returnIds: string[],
   /** F4-3 R2-9: asked before every page (throws BudgetExhausted); its share is the page's timeout. */
@@ -835,8 +837,7 @@ export async function getReturnStatusesByIds(
     } catch (error) {
       // D8-A: a request whose timeout was the caller's own deadline (mid-
       // pagination) and that timed out is the budget's, not Shopify's.
-      if (timeout?.setBy === "deadline" && isAbort(error)) throw new BudgetExhausted("a Shopify return-status page");
-      throw error;
+      throw deadlineCut(timeout, error, "a Shopify return-status page") ?? error;
     }
     if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
     const { data, errors } = await response.json();

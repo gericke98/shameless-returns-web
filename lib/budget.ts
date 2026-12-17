@@ -13,6 +13,39 @@ export class BudgetExhausted extends Error {
 
 export const CALL_TIMEOUT_MS = 10_000;
 
+/** One external call's time limit, and which limit set it (`Budget.timeoutFor`). */
+export type CallTimeout = { ms: number; setBy: "deadline" | "call-cap" };
+
+/**
+ * Did this call end because its OWN time limit fired, with no answer from the
+ * provider? The one classifier of every budgeted reader (F4 cutover D8-A),
+ * from the error's typed fields only — never its message:
+ *   - fetch with `signal: AbortSignal.timeout(ms)`: rejects with a DOMException
+ *     named `TimeoutError` (`AbortError` for any other abort of that signal);
+ *   - axios `timeout` (node http adapter, axios 1.21 lib/adapters/http.js
+ *     createTimeoutError): code `ECONNABORTED`, or `ETIMEDOUT` with
+ *     `transitional.clarifyTimeoutError`;
+ *   - axios `signal`: a `CanceledError`, code `ERR_CANCELED`.
+ * An error that carries a response is an answer, never a time-out.
+ */
+export function timedOut(error: unknown): boolean {
+  const e = error as { name?: unknown; code?: unknown; response?: unknown } | null;
+  if (e === null || typeof e !== "object") return false;
+  if (e.response !== undefined && e.response !== null) return false;
+  if (e.name === "TimeoutError" || e.name === "AbortError" || e.name === "CanceledError") return true;
+  return e.code === "ECONNABORTED" || e.code === "ETIMEDOUT" || e.code === "ERR_CANCELED";
+}
+
+/**
+ * A failed call judged against the limit that set its time: cut by the
+ * caller's own deadline → `BudgetExhausted` (the budget's, never the
+ * provider's); anything else → null, and the failure stays the provider's —
+ * including a time-out at the 10 s per-call cap with deadline left.
+ */
+export function deadlineCut(timeout: CallTimeout | null | undefined, error: unknown, what: string): BudgetExhausted | null {
+  return timeout?.setBy === "deadline" && timedOut(error) ? new BudgetExhausted(what) : null;
+}
+
 export class Budget {
   constructor(
     private readonly deadline: number,
@@ -57,7 +90,7 @@ export class Budget {
    * the caller's own deadline (the budget's, never the provider's fault);
    * `call-cap` when the per-call 10 s cap was — a time-out is the provider's.
    */
-  timeoutFor(what: string): { ms: number; setBy: "deadline" | "call-cap" } {
+  timeoutFor(what: string): CallTimeout {
     const left = this.remaining();
     if (left <= 0) throw new BudgetExhausted(what);
     return left <= CALL_TIMEOUT_MS ? { ms: left, setBy: "deadline" } : { ms: CALL_TIMEOUT_MS, setBy: "call-cap" };

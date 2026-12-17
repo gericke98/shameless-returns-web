@@ -30,7 +30,7 @@ import type { StockFailure, StockRead, StockRow } from "@/lib/stockCoverage";
 import { amphoraEnv, ServiceNotConfigured, type AmphoraEnv } from "./serviceEnv";
 import { describeError } from "@/lib/describeError";
 import { safeErrorOf } from "./safeError";
-import { BudgetExhausted, type Budget } from "@/lib/budget";
+import { BudgetExhausted, deadlineCut, type Budget, type CallTimeout } from "@/lib/budget";
 
 /**
  * Decision 1 (Santi, 2026-11-26): the one Amphora warehouse that ships
@@ -42,9 +42,9 @@ export const SHOPIFY_WAREHOUSE_ID = "10";
 const numericOf = (gid: string) => gid.replace(/^gid:\/\/shopify\/ProductVariant\//, "");
 
 async function inventoryAtWarehouse(budget?: Budget): Promise<{ ok: true; rows: any[] } | { ok: false; failure: StockFailure }> {
-  let timeout: number | undefined;
+  let timeout: CallTimeout | undefined;
   try {
-    timeout = budget?.call("an Amphora stock read");
+    timeout = budget?.timeoutFor("an Amphora stock read");
   } catch (error) {
     if (error instanceof BudgetExhausted) return { ok: false, failure: { kind: "budget-exhausted" } };
     throw error;
@@ -61,12 +61,14 @@ async function inventoryAtWarehouse(budget?: Budget): Promise<{ ok: true; rows: 
     const res = await axios.get(`${cfg.base}/inventory/${encodeURIComponent(cfg.tenant)}`, {
       params: { warehouses: SHOPIFY_WAREHOUSE_ID, shop_name: cfg.shopName },
       headers: { "x-api-key": cfg.apiKey, Accept: "application/json" },
-      ...(timeout !== undefined ? { timeout } : {}),
+      ...(timeout !== undefined ? { timeout: timeout.ms } : {}),
     });
     const levels = res.data?.inventory_levels;
     if (!Array.isArray(levels)) return { ok: false, failure: { kind: "amphora-body" } };
     return { ok: true, rows: levels.filter((row) => String(row?.location_id) === SHOPIFY_WAREHOUSE_ID) };
   } catch (error: any) {
+    // D8-A: a read the caller's own deadline cut is the budget's, not Amphora's.
+    if (deadlineCut(timeout, error, "an Amphora stock read")) return { ok: false, failure: { kind: "budget-exhausted" } };
     // The detail (which may hold a response body) is logged, never returned.
     console.error("[amphora-stock] inventory read failed:", describeError(error));
     if (error?.response?.status) return { ok: false, failure: { kind: "amphora-http", status: Number(error.response.status) } };

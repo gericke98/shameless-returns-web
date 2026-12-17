@@ -38,7 +38,7 @@ import "server-only";
 import { isDeepStrictEqual } from "node:util";
 import axios from "axios";
 import { z } from "zod";
-import { CALL_TIMEOUT_MS, type Budget } from "@/lib/budget";
+import { deadlineCut, timedOut, type Budget } from "@/lib/budget";
 import { describeError } from "@/lib/describeError";
 import { amphoraCall } from "./amphoraTransport";
 import { amphoraEnv, type AmphoraEnv } from "./serviceEnv";
@@ -398,7 +398,6 @@ function pageKey(href: string): string {
 }
 
 const SAFE_CODE = /^[A-Z][A-Z0-9_]{1,40}$/;
-const TIMEOUT_CODES = new Set(["ECONNABORTED", "ETIMEDOUT", "ERR_CANCELED"]);
 
 /**
  * Where the next page is (R2): an absolute `https:` URL, or a `/`-path
@@ -492,29 +491,26 @@ export async function readAmphoraListing<R extends Record<string, unknown>>(
     if (remaining < MIN_REQUEST_MS) {
       return fail({ kind: "budget-exhausted", page, detail: `${remaining} ms left before the request`, tenant, ...where });
     }
-    // This request's timeout: what remains of the total, at most one call's share.
-    const timeout = Math.min(remaining, CALL_TIMEOUT_MS);
-    // Which limit set it: the caller's deadline (its time-out is the budget's) or the per-call cap (the provider's).
-    const deadlineBound = remaining <= CALL_TIMEOUT_MS;
+    // This request's timeout: what remains of the total, at most one call's
+    // share — and which limit set it (Budget.timeoutFor, D8-A).
+    const timeout = budget.timeoutFor("an Amphora listing page");
     const path = new URL(url).pathname;
     let body: unknown;
     try {
       body = await amphoraCall<unknown>(cfg, "GET", url, {
         ...(firstParams && Object.keys(firstParams).length ? { query: firstParams } : {}),
-        timeout,
-        signal: AbortSignal.timeout(timeout),
+        timeout: timeout.ms,
+        signal: AbortSignal.timeout(timeout.ms),
         maxRedirects: 0,
       });
     } catch (error: any) {
       const status = typeof error?.response?.status === "number" ? error.response.status : null;
       const code = typeof error?.code === "string" && SAFE_CODE.test(error.code) ? error.code : null;
-      const timedOut =
-        status === null &&
-        (TIMEOUT_CODES.has(code ?? "") || error?.name === "CanceledError" || error?.name === "AbortError" || error?.name === "TimeoutError");
-      // A request cut off by the caller's own deadline is the budget's; one
-      // the provider was too slow to answer within the per-call cap is the provider's.
-      if (timedOut && deadlineBound) {
-        return fail({ kind: "budget-exhausted", page, detail: `the request ran into the deadline (${code ?? error?.name})`, tenant, ...where });
+      // The one classifier (lib/budget.ts): a request cut off by the caller's
+      // own deadline is the budget's; one the provider was too slow to answer
+      // within the per-call cap is the provider's.
+      if (deadlineCut(timeout, error, "an Amphora listing page")) {
+        return fail({ kind: "budget-exhausted", page, detail: `the request ran into the deadline (${code ?? "timeout"})`, tenant, ...where });
       }
       return fail({
         kind: "http",
@@ -522,7 +518,7 @@ export async function readAmphoraListing<R extends Record<string, unknown>>(
         status,
         code: status === null ? (code ?? "UNKNOWN") : code,
         path,
-        detail: timedOut ? `no answer within ${timeout} ms on ${path}` : `http ${status ?? "no status"} on ${path}`,
+        detail: timedOut(error) ? `no answer within ${timeout.ms} ms on ${path}` : `http ${status ?? "no status"} on ${path}`,
         tenant,
         ...where,
       });

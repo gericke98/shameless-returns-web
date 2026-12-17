@@ -937,3 +937,92 @@ describe("Codex W4 review fixes", () => {
     expect((await written()).submissions).toBe(0);
   });
 });
+
+describe("the W4 lifecycle through the real ledger (Codex W4 P2-4)", () => {
+  /** Run every claimable op to done, as the worker records it (claim → dispatch → recordDone). */
+  async function runToDone(submissionId: string, exchangeOrderId = "555") {
+    const ledger = await import("@/lib/settlement/ledger");
+    const me = "6f1e2d3c-0000-4000-8000-0000000000aa";
+    for (let round = 0; round < 6; round += 1) {
+      const pending = (await ledger.operationsOf(submissionId)).filter((o) => o.state !== "done");
+      if (pending.length === 0) return;
+      for (const op of pending) {
+        const claimed = await ledger.claim(sys, op.id, me);
+        if (!claimed) continue;
+        expect(await ledger.dispatch(sys, claimed, me)).not.toBeNull();
+        const request: any = claimed.request;
+        const extras =
+          request.kind === "exchange_order"
+            ? {
+                replacementLines: {
+                  orderId: exchangeOrderId,
+                  lines: request.check.lines.map((l: any, i: number) => ({
+                    sourceProductsorderId: l.sourceProductsorderId,
+                    lineItemId: `gid://shopify/LineItem/${900 + i}`,
+                    variantGid: l.variantGid,
+                    quantity: l.quantity,
+                    stripeFundedCents: l.stripeFundedCents,
+                  })),
+                },
+              }
+            : {};
+        const effect = request.kind === "exchange_order" ? `gid://shopify/Order/${exchangeOrderId}` : `effect:${op.kind}:${op.id}`;
+        const done = await ledger.recordDone(sys, claimed, { state: "dispatched", owner: me, leaseGen: claimed.leaseGen }, effect, {}, extras);
+        expect(done.done).toBe(true);
+      }
+    }
+    throw new Error("ops never all done");
+  }
+
+  it("mixed basket: admitted for real, recordDone transfers the funding, every line settles, and a later return of the replacement is priced returned − pay + funded", async () => {
+    await seedRow(1, { action: "CAMBIO", price: "55.00" });
+    await seedRow(2);
+    shopifyReturn([{ id: 1 }, { id: 2 }]);
+    world.sessions = { ok: true, sessions: [paidSession("cs_a", 300)] };
+    const out = await approveAndWrite(base(["1=1000", "2=2500"], { funded: ["1=300"], stripeSession: ["cs_a"] }));
+    if (!out.ok || out.kind !== "written") throw new Error(JSON.stringify(out));
+
+    const { admit } = await import("@/lib/settlement/admission");
+    expect(await admit(sys, out.submissionId, [1, 2])).toMatchObject({ ok: true });
+    const ledger = await import("@/lib/settlement/ledger");
+    const ops = await ledger.operationsOf(out.submissionId);
+    expect(ops.map((o) => [o.kind, [...o.members].sort(), o.amountCents]).sort()).toEqual([
+      ["exchange_order", [1], 0],
+      ["process_refund", [1], 1000],
+      ["process_refund", [2], 2500],
+    ].sort());
+
+    await runToDone(out.submissionId);
+    expect(await q(`SELECT productsorder_id, settled_at IS NOT NULL AS settled FROM submission_lines ORDER BY productsorder_id`)).toEqual([
+      { productsorder_id: 1, settled: true },
+      { productsorder_id: 2, settled: true },
+    ]);
+    // recordDone wrote the replacement line from the frozen exchange check: the W4 funding, not re-derived.
+    expect(await q(`SELECT source_productsorder_id, order_id, stripe_funded_cents FROM replacement_lines`)).toEqual([
+      { source_productsorder_id: 1, order_id: "555", stripe_funded_cents: 300 },
+    ]);
+    const exchangeOp = ops.find((o) => o.kind === "exchange_order")!;
+    const { planReplacementOrder } = await import("@/lib/server/replacementOrder");
+    const plan = await planReplacementOrder({
+      id: "555", name: "#R555", source_identifier: exchangeOp.id, line_items: [{ id: 900, quantity: 1 }],
+    } as any);
+    // 5500 returned − 1000 paid + 300 funded = 4800 → the portal stores 48 for the later return.
+    expect(plan).toEqual({ kind: "replacement", exchangeOf: ORDER, priceByLineItem: { "900": "48" } });
+  });
+
+  it("credit basket: admission books ONE gift card of exactly Σ stated pay — no ×1.15", async () => {
+    await seedRow(1, { credit: true });
+    await seedRow(2, { credit: true });
+    shopifyReturn([{ id: 1 }, { id: 2 }]);
+    const out = await approveAndWrite(base(["1=4000", "2=1500"]));
+    if (!out.ok || out.kind !== "written") throw new Error(JSON.stringify(out));
+    const { admit } = await import("@/lib/settlement/admission");
+    expect(await admit(sys, out.submissionId, [1, 2])).toMatchObject({ ok: true });
+    const ops = await (await import("@/lib/settlement/ledger")).operationsOf(out.submissionId);
+    const cards = ops.filter((o) => o.kind === "gift_card");
+    expect(cards.map((o) => o.amountCents)).toEqual([5500]);
+    expect(ops.some((o) => o.kind === "process_refund" && o.amountCents > 0)).toBe(false);
+    await runToDone(out.submissionId);
+    expect(await q(`SELECT count(*)::int AS n FROM submission_lines WHERE settled_at IS NULL`)).toEqual([{ n: 0 }]);
+  });
+});

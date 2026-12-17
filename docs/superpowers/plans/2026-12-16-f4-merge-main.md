@@ -440,3 +440,15 @@ Verdict NOT READY: three P1 and three P2 findings, all PATCH. Each is fixed by t
 - One PGlite test runs the runbook through those parsers: full sheets, not filtered. Its census holds a SELF parcel with
   an Amphora ticket, a deliberately unbound mapped notification (later disposed) and an approved residual. The approval
   command is parsed by `reconcileArgs`, and its write is the script's writer (`recordApprovedLegacySubmission`).
+
+**Found while building round 2, recorded before the code commit.**
+- `registration-ops sheet` takes `--stage decide|bind`, which is required. The recorded payment exists only from 0020,
+  and the sheet is printed at the 0018 boundary (`decide`) as well as after 0023 (`bind`, `residual-payments`). The
+  caller names the step; the schema is never sniffed (D1-A). At `decide` the payment columns are empty. The runbook's
+  three sheet commands name their stage.
+- `bind` reads the WHOLE sheet. A parcel whose rows ask for nothing (no `payment`, no `notification`) is no binding
+  request: it is reported as "nothing to bind" and is not a refusal. An example is a decided parcel whose return was
+  then disposed, so it was never recorded. Every parcel that asks for a binding is validated and refused as before.
+- The CLI module does not mint identities. `runRegistrationOps(argv, mint)` takes the entry point's mint (rule 4,
+  `tests/actionBoundary.test.ts`); `runCutoverRegistrations(argv, job, providers)` takes its job and providers.
+- `unresolvedOf` lists one entry per refusal, labelled `<parcel>: <why>`, so a parcel with several problems has several entries.

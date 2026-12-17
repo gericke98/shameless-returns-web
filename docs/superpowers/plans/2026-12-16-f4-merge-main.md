@@ -452,3 +452,31 @@ Verdict NOT READY: three P1 and three P2 findings, all PATCH. Each is fixed by t
 - The CLI module does not mint identities. `runRegistrationOps(argv, mint)` takes the entry point's mint (rule 4,
   `tests/actionBoundary.test.ts`); `runCutoverRegistrations(argv, job, providers)` takes its job and providers.
 - `unresolvedOf` lists one entry per refusal, labelled `<parcel>: <why>`, so a parcel with several problems has several entries.
+
+---
+
+## B8 rehearsal — 17 Dec 2026: BLOCKED before any step (no Neon access to the prod project)
+
+Santi's go (17 Dec, chat): "run the B8 rehearsal on a Neon copy of production; it only reads production".
+Nothing was run and nothing was written anywhere: no branch, no migration, no provider call. Production was not touched
+(only the DATABASE_URL host was read from `.env`: endpoint `ep-tight-tooth-a2f2s899`, database `ShamelessReturns`).
+
+Why: no available credential can create a branch in Neon project `dry-firefly-81844312`.
+- Local `neonctl` is signed in as sgerickee@gmail.com. Its orgs (`org-winter-art-02294222` "Santiago",
+  `org-cool-river-15530001` "Vercel: gericke98's projects") hold no such project; `neonctl branches list
+  --project-id dry-firefly-81844312` answers "project not found".
+- The Neon console in Santi's Chrome is the same account (sgerickee@gmail.com): `/app/projects/dry-firefly-81844312`
+  answers "project not found".
+- The Vercel team that owns `shameless-returns-web` (`team_W5ukrlZYTtywP2OtTYdNoKNQ`) lists 21 storage stores, none of
+  them `dry-firefly-81844312`, so it is not a Vercel-managed Neon store (no SSO route).
+- No `NEON_API_KEY` in any `.env*` under `~/Proyectos` (depth 4).
+
+Not done, on purpose: a `pg_dump` of prod restored into another Neon project would be a copy, not the "child of main"
+branch the plan names (R2-1), and was ruled out as a workaround.
+
+To unblock (one of):
+1. Santi creates the branch in the Neon account that owns `dry-firefly-81844312` (child of `main`, data included, e.g.
+   name `b8-rehearsal`) and leaves its connection string (database `ShamelessReturns`) in a 0600 file in the scratchpad; or
+2. Santi invites sgerickee@gmail.com to that project/org, or puts a NEON_API_KEY scoped to it in a local file the agent
+   may read.
+Then B8 runs as written (runbook `lib/cutover/runbook.ts`, from `verify-0016a`).

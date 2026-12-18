@@ -824,3 +824,36 @@ A/B decisions still open after the round cap. **Taken on Santi's behalf to keep 
 Not verifiable by Codex (measured by me with `psql` on the rehearsal-1 branch, this session): 442/442 Amphora records
 owned by `order_id`; 0 nudge-only; 5 cancelled/abandoned-only; 0 census orders without a name.
 Correction (Codex): "416" was the `unboundHistory` ops item count, not a measured l.
+
+### Rev 5 — the ONE Codex code review (`7671214..59f3198`; `2026-12-16-f4-merge-main/codex_rev5_code.md`): NOT SHIP, 5 P1
+
+Before the review (commit after `59f3198`, this session): full suite 3178 passed, 1 failed, 2 skipped (281 files);
+`tsc` exit 0; `next build --webpack` exit 0. The one failure is `tests/selfBookedRouting.test.ts` "refuses a return
+received more than 15 days ago": the test's "20 days ago" (28 Nov) falls inside the Black Friday extension to 10 Jan
+(PR #60), so it passes again from 26 Jan. Not F4 code, not touched by this diff; a dated test, left for Santi.
+
+Codex judged every Rev 5 mechanism FOUNDATION or FOUNDATION/PATCH, and listed five P1 PATCHes. Each one is real; each is
+fixed at the write boundary in `3da1ebc` (one plan addendum, no redesign: they complete R5-3a, R5-4a, R5-4b and D2-B):
+
+| P1 | Finding | Fix (`3da1ebc`) | Test |
+|---|---|---|---|
+| 1 | a capture can publish its marker over a subject stored under ANOTHER order, a different payload, or stale members; the marker check ignored `order_id` | `captureOrder`: lock the `orders` row; insert; `assert_true` (the 0016a/0018 RG001 pattern) that every subject read is stored under this order with this payload, and that no stored subject of this order is missing from the read; then the marker, checked by `order_id` too. Any RG001 rolls the whole capture back → typed `capture-conflict` | 2 tests |
+| 2 | Amphora: an extra by-id record outside the census ignored; a cross-chunk owner disagreement failed one owner and kept the other; `JSON.stringify` equality is key-order sensitive | every observation of an id kept; equality is `isDeepStrictEqual` (the listing reader's own); a contradiction fails EVERY census owner it names, or, naming none, rejects the acquisition (`AmphoraAcquisitionContradiction`) | 2 tests |
+| 3 | the dry import printed "every census order captured" with an uncaptured new order; an order leaving the census was never seen | new read-only `--phase verify` (the runbook's `evidence-drift`): captured population vs census both ways (`not-captured`, `left-census`) plus drift. The import dry run now says "capturable". `--phase record` requires GLOBAL coverage even with `--order` (Codex P2) | 2 tests |
+| 4 | a decision or a disposition could name another order's subject; c counted dispositions by subject id only; a partially disposed decision stayed recordable | `recordParcelDecision` and `disposeSubject` prove, in the insert's transaction, that each subject was captured under the order (a label: its `return_labels` row) and is not disposed / not in a RECORDED registration; a repeated, different disposition is refused (was reported "disposed"); a partially disposed decision is `held:partially-disposed`; c counts per order and lists a disposition under the wrong order | 2 tests + 2 updated |
+| 5 | SKU transport failures were classified by the message `/fetch failed/` | `db/queries.ts readShopifyGraphQL`: configuration and the request body are built outside the boundary and throw; any throw of `fetch` or the body read is `no-answer` by WHERE it happened (Fetch spec), reported by the error's name only. GraphQL errors report their codes; invalid ids are unreadable without a request | 6 tests |
+
+P2/P3 also fixed: Shopify completeness (ids, whole quantities, the line connection's `pageInfo`, a cursor that moves; 2
+tests); drift facts include the Amphora item's `product_id` and `name`; the script and module headers describe
+import / record / verify; the runbook test pins capture → decide → record → verify → 0019; a pass that throws still
+writes its `--json`; `final-postconditions` runs with `--json`.
+
+Left open (each recorded, none blocks rehearsal 2 as a diagnostic, all block cutover authorization under D5 = B):
+- **Weight completeness in legacy pricing** (Codex P2): a missing ORIGINAL variant falls back to grams without a
+  degraded flag, so a fee band can be chosen on a fallback weight. Root fix = authoritative weight or explicit approved
+  pricing when the band is uncertain; it changes `lib/basket.ts` for the live portal too (HEAVY tier, money). With #63's
+  approved-only acceptance (Codex D3 = A for the merge) this path disappears; not built tonight.
+- **SKU absence downstream** (`amphoraStock`, `backfill`): genuine absence can still abort the second stock read before
+  the `no-sku` verdict (D5 = B, measured by the stock-backfill step).
+- **Proof gaps:** no two-connection test of concurrent captures (the row lock is the mechanism; PGlite is one
+  connection); the 429 test covers the name read only.

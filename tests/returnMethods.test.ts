@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { defaultMethodFor, methodClaimRefusal } from "@/lib/returnMethods";
+import { admitLaneClaims, defaultMethodFor } from "@/lib/returnMethods";
 
 describe("defaultMethodFor", () => {
   it("routes Spain to Correos", () => {
@@ -17,20 +17,24 @@ describe("defaultMethodFor", () => {
   });
 });
 
-describe("methodClaimRefusal", () => {
-  // Santi, 17 Dec 2026: SELF is no longer offered for a new return. A claim
-  // of it (a tab opened before the deploy, a crafted request) is refused, never
-  // quietly swapped for one of our lanes: that would book a real, uncancellable
-  // parcel the customer did not ask for.
-  it("refuses a SELF claim", () => {
-    expect(methodClaimRefusal("SELF")).toBe("self-booking-withdrawn");
+describe("admitLaneClaims", () => {
+  // Santi, 17 Dec 2026: SELF is no longer offered for a new return. A request
+  // names a lane in two places (the legacy claim, the shown terms); SELF in
+  // either is refused, never quietly swapped for one of our lanes: that would
+  // book a real, uncancellable parcel the customer did not ask for.
+  const terms = (method: "CORREOS" | "AMPHORA" | "SELF") => ({ method, feeCents: 850 });
+
+  it("refuses SELF claimed, shown, or both", () => {
+    expect(admitLaneClaims("SELF", terms("CORREOS"))).toEqual({ refusal: "self-booking-withdrawn" });
+    expect(admitLaneClaims(undefined, terms("SELF"))).toEqual({ refusal: "self-booking-withdrawn" });
+    expect(admitLaneClaims("CORREOS", terms("SELF"))).toEqual({ refusal: "self-booking-withdrawn" });
+    expect(admitLaneClaims("SELF", terms("SELF"))).toEqual({ refusal: "self-booking-withdrawn" });
   });
 
-  it("accepts no claim, and ignores any other claim: the address decides the lane", () => {
-    expect(methodClaimRefusal(undefined)).toBeNull();
-    expect(methodClaimRefusal("CORREOS")).toBeNull();
-    expect(methodClaimRefusal("AMPHORA")).toBeNull();
-    expect(methodClaimRefusal("FREE_PLEASE")).toBeNull();
-    expect(methodClaimRefusal({ method: "SELF" })).toBeNull();
+  it("admits any other claim unchanged: the address decides the lane, the comparison judges the terms", () => {
+    expect(admitLaneClaims(undefined, terms("CORREOS"))).toEqual({ shown: terms("CORREOS") });
+    expect(admitLaneClaims("CORREOS", terms("AMPHORA"))).toEqual({ shown: terms("AMPHORA") });
+    expect(admitLaneClaims("FREE_PLEASE", terms("AMPHORA"))).toEqual({ shown: terms("AMPHORA") });
+    expect(admitLaneClaims({ method: "SELF" }, terms("CORREOS"))).toEqual({ shown: terms("CORREOS") });
   });
 });

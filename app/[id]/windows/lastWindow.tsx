@@ -52,6 +52,13 @@ const LastWindowBase = ({ items, onItemChange, allProducts }: Props) => {
         )}
       </div>
       <span className="border-b border-slate-200 w-full" />
+      {/* The lane the customer confirms: the one the submit binds (shownTerms
+          method) and the server books. Shown here so a lane the server changed
+          (terms-changed) is visible on the screen they confirm again. */}
+      <p className="mt-2 text-xs sm:text-sm" data-testid="return-method">
+        <span className="font-semibold">{t.second.title}:</span>{" "}
+        {wizard.method === "AMPHORA" ? t.second.pickup : t.second.dropoff}
+      </p>
       <div className="w-full mt-2 flex flex-col">
         {items.some((item) => item.action !== null) && (
           <SummaryComponent

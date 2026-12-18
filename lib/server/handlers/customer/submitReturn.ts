@@ -7,7 +7,7 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { getOrderById, getOrderDeliveries } from "@/db/queries";
 import { returnWindow } from "@/lib/returnWindow";
-import { defaultMethodFor, methodClaimRefusal, type ReturnMethodRefusal } from "@/lib/returnMethods";
+import { admitLaneClaims, defaultMethodFor, type ReturnMethodRefusal } from "@/lib/returnMethods";
 import { loadBasket, type PricedBasket } from "@/lib/loadBasket";
 import type { IncompleteBasket } from "@/lib/basket";
 import { VariantFactsUnreadable } from "@/lib/variantFacts";
@@ -59,7 +59,7 @@ export const submitReturnInput = z.strictObject({
   /**
    * A claim, sent only by a tab opened before the method choice was removed
    * (17 Dec 2026): the address decides the lane, and "SELF" is refused
-   * (`methodClaimRefusal`). Kept in the schema so such a tab gets that clear
+   * (`admitLaneClaims`). Kept in the schema so such a tab gets that clear
    * refusal rather than `invalid-input`.
    */
   method: methodSchema.optional(),
@@ -202,13 +202,16 @@ export async function submitReturnHandler(
   const id = ctx.orderId;
   const isCredit = input.payout === null ? null : input.payout === "credit";
 
-  // A SELF claim (withdrawn 17 Dec 2026) is refused first: it is a rule about
-  // the request, so nothing is read, written, booked or charged for it.
-  const claimRefusal = methodClaimRefusal(input.method);
-  if (claimRefusal) {
-    await alertSubmitRefused(id, isCredit, claimRefusal);
-    return refuse(claimRefusal);
+  // The lanes the request names — the legacy claim AND the shown terms' — are
+  // judged first, in one decision (lib/returnMethods.ts `admitLaneClaims`).
+  // SELF (withdrawn 17 Dec 2026) in either place is refused before anything is
+  // read, written, booked or charged; the only write is the refusal alert.
+  const admitted = admitLaneClaims(input.method, input.shownTerms);
+  if ("refusal" in admitted) {
+    await alertSubmitRefused(id, isCredit, admitted.refusal);
+    return refuse(admitted.refusal);
   }
+  const shown: ShownTerms = admitted.shown;
 
   // The window, before anything is written, booked or charged. A failed
   // Shopify read throws: the customer is told to try again, never refused.
@@ -245,16 +248,6 @@ export async function submitReturnHandler(
     return refuse("unpriceable");
   }
   const priced = loaded as PricedBasket;
-
-  // The terms on screen name a method too: a screen showing SELF terms is the
-  // same withdrawn claim (a tab older than 17 Dec 2026, or a crafted request),
-  // refused before anything is written.
-  const shownMethod = input.shownTerms.method;
-  if (shownMethod === "SELF") {
-    await alertSubmitRefused(id, isCredit, "self-booking-withdrawn");
-    return refuse("self-booking-withdrawn");
-  }
-  const shown: ShownTerms = { ...input.shownTerms, method: shownMethod };
 
   // The lane of a new return: its address decides (lib/returnMethods). The
   // submission records the agreed lane (createStripeUrl), and the webhook

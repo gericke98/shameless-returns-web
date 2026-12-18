@@ -21,6 +21,8 @@ import * as schema from "@/db/schema";
 import { customerCtx } from "./support/verified";
 import { fakeShopifyNodes } from "./support/shopifyFake";
 import { CASE_313055, pgid, vgid } from "./support/facts";
+import { SOME_SHOWN_TERMS } from "./support/proposal";
+import type { ShownTerms } from "@/lib/shownTerms";
 
 vi.mock("react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react")>();
@@ -116,19 +118,32 @@ const queued: { dedupeKey: string; subject: string; body: string }[] = [];
 const alerts: { subject: string; body: string }[] = [];
 const sessions: any[] = [];
 const methodWrites: string[] = [];
+const localeWrites: string[] = [];
+/** Every read the submit makes of the order, its deliveries, Shopify and the fee table, in order. */
+const reads: string[] = [];
+let windowClosed = false;
 let methodPersists = true;
 const shipments: string[] = [];
 
 vi.mock("@/db/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/db/queries")>()),
-  getOrderById: async () => order,
-  getOrderDeliveries: async () => ({
-    orderedAt: new Date(),
-    fulfillments: [{ status: "SUCCESS", deliveredAt: new Date().toISOString() }],
-  }),
+  getOrderById: async () => {
+    reads.push("order");
+    return order;
+  },
+  getOrderDeliveries: async () => {
+    reads.push("deliveries");
+    const deliveredAt = windowClosed ? new Date(Date.now() - 400 * 86_400_000) : new Date();
+    return { orderedAt: deliveredAt, fulfillments: [{ status: "SUCCESS", deliveredAt: deliveredAt.toISOString() }] };
+  },
   getOrderTotal: async () => ({ id: order.id, fulfillments: [] }),
 }));
-vi.mock("@/db/fees", () => ({ getFeeTable: async () => FEE_TABLE }));
+vi.mock("@/db/fees", () => ({
+  getFeeTable: async () => {
+    reads.push("fees");
+    return FEE_TABLE;
+  },
+}));
 vi.mock("@/lib/settlement/stockGate", () => ({ acceptCoverage: async () => ({ kind: "covered" }) }));
 vi.mock("@/lib/fulfillmentLines", () => ({
   resolveFulfillmentLineItems: async (lines: Array<{ productsorderId: number }>) =>
@@ -136,7 +151,9 @@ vi.mock("@/lib/fulfillmentLines", () => ({
 }));
 vi.mock("@/lib/orderAccess", () => ({ currentOrderId: async () => order.id, hasOrderAccess: async () => true }));
 vi.mock("@/lib/server/returnSubmission", () => ({
-  persistOrderLocale: async () => {},
+  persistOrderLocale: async (id: string) => {
+    localeWrites.push(id);
+  },
   persistReturnMethod: async (_id: string, method: string) => {
     methodWrites.push(method);
     return methodPersists;
@@ -194,6 +211,9 @@ beforeEach(async () => {
   alerts.length = 0;
   sessions.length = 0;
   methodWrites.length = 0;
+  localeWrites.length = 0;
+  reads.length = 0;
+  windowClosed = false;
   methodPersists = true;
   shipments.length = 0;
   vi.stubEnv("SHOPIFY_SHOP_URL", "https://shop.invalid");
@@ -202,7 +222,7 @@ beforeEach(async () => {
   vi.stubEnv("AMPHORA_INTL_RETURNS_ENABLED", "true");
   // The fixture is read per request, so a test can change Shopify mid-flight.
   vi.stubGlobal("fetch", async (url: unknown, init?: { body?: string }) =>
-    shopifyDown ? new Response("upstream", { status: 502 }) : fakeShopifyNodes({ ...shop }).fetch(url, init)
+    (reads.push("shopify"), shopifyDown) ? new Response("upstream", { status: 502 }) : fakeShopifyNodes({ ...shop }).fetch(url, init)
   );
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
@@ -249,12 +269,14 @@ async function portalTerms(isCredit: boolean | null, method: "CORREOS" | "AMPHOR
 }
 
 /** `method` undefined: the current portal, which claims no lane. */
-async function submit(shown: unknown, payout: "refund" | "credit" | null = null, method?: "CORREOS" | "SELF") {
-  const { submitReturnHandler } = await import("@/lib/server/handlers/customer/submitReturn");
-  return submitReturnHandler(
-    await customerCtx(order.id),
-    method === undefined ? { payout, shownTerms: shown as any } : { payout, method, shownTerms: shown as any }
-  );
+/** The terms always parse as the wire schema requires (shown terms are mandatory; SELF is a schema-valid lane). */
+type WireShownTerms = Omit<ShownTerms, "method"> & { method: "CORREOS" | "AMPHORA" | "SELF" };
+async function submit(shown: WireShownTerms, payout: "refund" | "credit" | null = null, method?: "CORREOS" | "SELF") {
+  const { submitReturnHandler, submitReturnInput } = await import("@/lib/server/handlers/customer/submitReturn");
+  const input = method === undefined ? { payout, shownTerms: shown } : { payout, method, shownTerms: shown };
+  // The handler is called directly, so prove the input is one the public action would let through.
+  submitReturnInput.parse({ expectedOrderId: order.id, ...input });
+  return submitReturnHandler(await customerCtx(order.id), input);
 }
 
 const submissions = async () => (await pg.query<any>("SELECT * FROM return_submissions")).rows;
@@ -283,7 +305,7 @@ describe("#313055 end to end: a DRAFT original exchanged for an ACTIVE product",
       },
     ]);
 
-    const result = await submit(shown);
+    const result = await submit(shown!);
     expect(result).toEqual({ ok: true, value: { navigate: "https://stripe.test/1" } });
 
     // Stripe: the return leg and the outbound leg, no merchandise line.
@@ -348,7 +370,7 @@ describe("#313055 end to end: a DRAFT original exchanged for an ACTIVE product",
 
   it("a saved agreement is frozen: Shopify changing afterwards touches none of it", async () => {
     const { shown } = await portalTerms(null);
-    await submit(shown);
+    await submit(shown!);
     const before = { submissions: await submissions(), lines: await submissionLines() };
 
     // The Garnet disappears and the Orange is repriced in Shopify.
@@ -405,7 +427,7 @@ describe("a line that cannot be valued is refused before anything is saved or ch
     delete shop[vgid(C.garnet.variant)];
     order.products = [garnetRow(), { ...hoodieRow(), action: "DEVOLUCIÓN" }];
 
-    expect(await submit(null, "refund")).toEqual({ ok: false, reason: "unpriceable" });
+    expect(await submit(SOME_SHOWN_TERMS, "refund")).toEqual({ ok: false, reason: "unpriceable" });
 
     expect(queued).toHaveLength(1);
     expect(queued[0].dedupeKey).toBe(
@@ -443,8 +465,8 @@ describe("a line that cannot be valued is refused before anything is saved or ch
     });
     order.products = [garnetRow(), { ...hoodieRow(), action: "DEVOLUCIÓN" }];
 
-    await submit(null, "refund");
-    await submit(null, "refund");
+    await submit(SOME_SHOWN_TERMS, "refund");
+    await submit(SOME_SHOWN_TERMS, "refund");
 
     expect(queued.map((a) => a.dedupeKey)).toEqual([
       `unpriceable:${C.orderId}:1:${vgid(C.garnet.variant)}:original:original-absent`,
@@ -460,7 +482,7 @@ describe("a line that cannot be valued is refused before anything is saved or ch
     });
     order.products = [{ ...hoodieRow(), action: "DEVOLUCIÓN" }];
 
-    expect(await submit(null, "refund")).toEqual({ ok: false, reason: "unpriceable" });
+    expect(await submit(SOME_SHOWN_TERMS, "refund")).toEqual({ ok: false, reason: "unpriceable" });
     expect(queued.map((a) => a.dedupeKey)).toEqual([
       `unpriceable:${C.orderId}:2:${vgid(C.hoodie.variant)}:original:weight-absent`,
     ]);
@@ -489,7 +511,7 @@ describe("a line that cannot be valued is refused before anything is saved or ch
       price: C.orange.list, grams: C.orange.grams, status: "DRAFT", title: "Orange Crewneck",
     });
 
-    expect(await submit(null)).toEqual({ ok: false, reason: "unpriceable" });
+    expect(await submit(SOME_SHOWN_TERMS)).toEqual({ ok: false, reason: "unpriceable" });
     expect(queued.map((a) => a.dedupeKey)).toEqual([
       `unpriceable:${C.orderId}:1:${vgid(C.orange.variant)}:replacement:replacement-not-offerable`,
     ]);
@@ -502,7 +524,7 @@ describe("a line that cannot be valued is refused before anything is saved or ch
 
   it("a replacement that is gone is refused, never priced at the paid price", async () => {
     delete shop[vgid(C.orange.variant)];
-    expect(await submit(null)).toEqual({ ok: false, reason: "unpriceable" });
+    expect(await submit(SOME_SHOWN_TERMS)).toEqual({ ok: false, reason: "unpriceable" });
     expect(queued[0].dedupeKey).toBe(
       `unpriceable:${C.orderId}:1:${vgid(C.orange.variant)}:replacement:replacement-absent`
     );
@@ -526,7 +548,7 @@ describe("amounts that do not fit an integer column are refused before any inser
       { ...garnetRow(), action: "DEVOLUCIÓN", new_variant_id: null, price: "12000000.00" },
       { ...hoodieRow(), action: "DEVOLUCIÓN", price: "12000000.00" },
     ];
-    expect(await submit(null, "refund")).toEqual({ ok: false, reason: "unpriceable" });
+    expect(await submit(SOME_SHOWN_TERMS, "refund")).toEqual({ ok: false, reason: "unpriceable" });
     expect(queued.map((a) => a.dedupeKey)).toEqual([
       `unpriceable:${C.orderId}:1:-:basket:invalid-input`,
       `unpriceable:${C.orderId}:2:-:basket:invalid-input`,
@@ -540,7 +562,6 @@ describe("amounts that do not fit an integer column are refused before any inser
     order.products = [{ ...hoodieRow(), action: "DEVOLUCIÓN", price: "19000000.00" }];
     // The wire schema requires terms on screen; these are any well-formed ones
     // (the selection is refused before they are compared).
-    const { SOME_SHOWN_TERMS } = await import("./support/proposal");
     for (const payout of ["credit", "refund"] as const) {
       expect(await submit(SOME_SHOWN_TERMS, payout)).toEqual({ ok: false, reason: "invalid-input" });
     }
@@ -552,7 +573,7 @@ describe("amounts that do not fit an integer column are refused before any inser
 describe("Shopify cannot be read", () => {
   it("a temporary failure: facts-unreadable, no per-line alert, no fallback, nothing saved", async () => {
     shopifyDown = true;
-    expect(await submit(null)).toEqual({ ok: false, reason: "facts-unreadable" });
+    expect(await submit(SOME_SHOWN_TERMS)).toEqual({ ok: false, reason: "facts-unreadable" });
     expect(queued).toEqual([]);
     expect(sessions).toHaveLength(0);
     expect(await submissions()).toEqual([]);
@@ -564,7 +585,7 @@ describe("terms the customer has not seen are never accepted (R5, rev 3.1 #3)", 
     const { shown } = await portalTerms(null); // this tab shows Orange M
     order.products = [{ ...garnetRow(), new_variant_id: vgid(ORANGE_L), new_variant_title: "L" }];
 
-    const result = await submit(shown);
+    const result = await submit(shown!);
 
     expect(result).toMatchObject({ ok: false, reason: "terms-changed" });
     const terms = (result as any).detail.terms;
@@ -593,7 +614,7 @@ describe("terms the customer has not seen are never accepted (R5, rev 3.1 #3)", 
   it("free path: the same terms go through and are booked", async () => {
     order.products = [{ ...hoodieRow(), action: "DEVOLUCIÓN" }];
     const { shown } = await portalTerms(false);
-    expect(await submit(shown, "refund")).toEqual({ ok: true, value: { navigate: "/success" } });
+    expect(await submit(shown!, "refund")).toEqual({ ok: true, value: { navigate: "/success" } });
     expect(shipments).toEqual(["CORREOS"]);
     const [row] = await submissions();
     expect(row).toMatchObject({ net_cents: 4345, stripe_charge_cents: 0 });
@@ -613,7 +634,7 @@ describe("terms the customer has not seen are never accepted (R5, rev 3.1 #3)", 
     expect(shown!.netCents).toBeLessThan(0);
     orangeAt("30.00", "69.00");
 
-    const result = await submit(shown);
+    const result = await submit(shown!);
 
     expect(result).toMatchObject({ ok: false, reason: "terms-changed" });
     expect((result as any).detail.terms.lines[0]).toMatchObject({ replacementCents: 3000 });
@@ -626,7 +647,7 @@ describe("terms the customer has not seen are never accepted (R5, rev 3.1 #3)", 
     expect(shown).toMatchObject({ lines: [{ replacementCents: 2660 }] });
     orangeAt("20.00", C.orange.list);
 
-    expect(await submit(shown)).toMatchObject({ ok: false, reason: "payout-required" });
+    expect(await submit(shown!)).toMatchObject({ ok: false, reason: "payout-required" });
     expect(sessions).toHaveLength(0);
     expect(await submissions()).toEqual([]);
   });
@@ -642,7 +663,7 @@ describe("terms the customer has not seen are never accepted (R5, rev 3.1 #3)", 
       price: "15.00", compareAt: C.orange.list, grams: C.orange.grams, title: "Orange Crewneck",
     });
 
-    const result = await submit(shown, "refund");
+    const result = await submit(shown!, "refund");
 
     expect(result).toMatchObject({ ok: false, reason: "terms-changed" });
     expect((result as any).detail.terms.lines[0]).toMatchObject({ replacementCents: 1500 });
@@ -664,31 +685,50 @@ describe("terms the customer has not seen are never accepted (R5, rev 3.1 #3)", 
 });
 
 describe("SELF is withdrawn for new returns (17 Dec 2026); the lane is bound", () => {
-  it("a SELF claim is refused before anything is written, booked or charged", async () => {
-    const { shown } = await portalTerms(null);
-    expect(await submit(shown, null, "SELF")).toEqual({ ok: false, reason: "self-booking-withdrawn" });
-    expect(methodWrites).toEqual([]);
-    expect(sessions).toHaveLength(0);
-    expect(await submissions()).toEqual([]);
-  });
-
-  it("terms shown for SELF are the same claim: refused before anything is written", async () => {
-    const { shown } = await portalTerms(null);
-    expect(await submit({ ...shown, method: "SELF", feeCents: 350, netCents: -350 })).toEqual({
-      ok: false,
-      reason: "self-booking-withdrawn",
+  // SELF can be named in two places: the legacy `method` claim and the shown
+  // terms' method. Both are one claim, judged first (`admitLaneClaims`): no
+  // read of the window, the order, Shopify or the fee table, no locale or lane
+  // write, no submission, checkout or booking. The only write is the refusal
+  // alert. And the refusal wins over every later refusal those reads could give.
+  const claims = {
+    "claimed only": (shown: ShownTerms) => [shown, "SELF"] as const,
+    "shown only": (shown: ShownTerms) => [{ ...shown, method: "SELF" as const, feeCents: 350, netCents: -350 }, undefined] as const,
+    "claimed and shown": (shown: ShownTerms) => [{ ...shown, method: "SELF" as const }, "SELF"] as const,
+  };
+  for (const [where, build] of Object.entries(claims)) {
+    it(`SELF ${where}: refused before any read or write, with exactly the refusal alert`, async () => {
+      const { shown } = await portalTerms(null);
+      reads.length = 0; // portalTerms itself read Shopify; the submit starts here
+      const [terms, method] = build(shown!);
+      expect(await submit(terms, null, method)).toEqual({ ok: false, reason: "self-booking-withdrawn" });
+      expect(reads).toEqual([]);
+      expect(localeWrites).toEqual([]);
+      expect(methodWrites).toEqual([]);
+      expect(shipments).toEqual([]);
+      expect(sessions).toHaveLength(0);
+      expect(await submissions()).toEqual([]);
+      expect(queued.map((a) => a.dedupeKey)).toHaveLength(1);
+      expect(queued[0].body).toContain("self-booking-withdrawn");
     });
-    expect(methodWrites).toEqual([]);
-    expect(sessions).toHaveLength(0);
-    expect(await submissions()).toEqual([]);
-  });
+
+    it(`SELF ${where}: the same refusal when the window is closed or Shopify is down`, async () => {
+      const { shown } = await portalTerms(null);
+      const [terms, method] = build(shown!);
+      windowClosed = true;
+      expect(await submit(terms, null, method)).toEqual({ ok: false, reason: "self-booking-withdrawn" });
+      windowClosed = false;
+      shopifyDown = true;
+      expect(await submit(terms, null, method)).toEqual({ ok: false, reason: "self-booking-withdrawn" });
+      expect(localeWrites).toEqual([]);
+    });
+  }
 
   it("the whole method is bound: terms shown for CORREOS on an order the server books with AMPHORA are refused", async () => {
     const country = order.shippingCountry;
     order.shippingCountry = "France"; // international, and Amphora is enabled: the server's lane is AMPHORA
     try {
       const { shown } = await portalTerms(null, "CORREOS"); // a page that did not carry the server's lane
-      const result = await submit(shown);
+      const result = await submit(shown!);
       expect(result).toMatchObject({ ok: false, reason: "terms-changed", detail: { terms: { method: "AMPHORA" } } });
       // Every amount agrees: only the method differs.
       const terms = (result as any).detail.terms;
@@ -697,7 +737,7 @@ describe("SELF is withdrawn for new returns (17 Dec 2026); the lane is bound", (
       expect(await submissions()).toEqual([]);
       // The page's own lane (app/[id]/page.tsx) is the server's: those terms go through.
       const { shown: amphora } = await portalTerms(null, "AMPHORA");
-      expect(await submit(amphora)).toMatchObject({ ok: true });
+      expect(await submit(amphora!)).toMatchObject({ ok: true });
     } finally {
       order.shippingCountry = country;
     }

@@ -28,8 +28,8 @@ Confirm/Reject panel, nudges, receipt and settlement.
    `type NewReturnMethod = Exclude<ReturnMethod, "SELF">`. `ReturnMethod` keeps `"SELF"`: stored rows
    (`orders.return_method`, `return_submissions.return_method`) and every follow-up path still read it.
    `defaultMethodFor` returns `NewReturnMethod`. `selfBookingOffered` is deleted.
-2. **The server refuses, fail closed.** `methodClaimRefusal(claimed)` returns `"self-booking-withdrawn"` for a
-   `"SELF"` claim, else null; the lane of a new return is `defaultMethodFor` its address (any other claim is
+2. **The server refuses, fail closed.** `admitLaneClaims(claimed, shownTerms)` (was `methodClaimRefusal`, see
+   "Merged with #63") returns `"self-booking-withdrawn"` for SELF in either place a request names a lane; the lane of a new return is `defaultMethodFor` its address (any other claim is
    ignored, as before). `submitReturn` applies the refusal FIRST, before reading the window or the order and before
    anything is written, booked or charged (the durable ops alert is the only write). It is not silently swapped for
    a Correos/Amphora booking, because a label is a real uncancellable parcel the customer did not ask for. The
@@ -108,15 +108,30 @@ submit via `loadBasket`, `shownTerms` / `terms-changed`, `unpriceable` / `facts-
 refusals, `carried_cents`), and only the SELF withdrawal is re-applied on top.
 
 - `selectionTerms(basket, legs, payout)`: no method parameter; `selfBooked: false`. No non-SELF amount changes.
-- `submitReturn`: the `method` claim is refused first (`methodClaimRefusal`, before any read). #63's
-  `decideMethod` / `resolveReturnMethod` path is gone: the lane is `defaultMethodFor(country, amphoraEnabled)`.
-  The terms on screen (`shownTerms.method`) are checked too: SELF there is the same withdrawn claim and is refused
-  before any write.
+- `submitReturn`: a request names a lane in two places, the legacy `method` claim and `shownTerms.method`. Both
+  are judged FIRST, in one decision (`admitLaneClaims`, lib/returnMethods.ts), before the window, the order,
+  Shopify or the fee table are read and before the locale write; the durable refusal alert is the only write. The
+  admitted shown terms come back narrowed to `NewReturnMethod`. #63's `decideMethod` / `resolveReturnMethod` path is
+  gone: the lane is `defaultMethodFor(country, amphoraEnabled)`.
 - `ShownTerms.method`, the wizard's `method` and the page's `defaultMethod` are `NewReturnMethod`. The wizard has no
   `methodChanged` and no separate `lane`: its method is the server's lane, followed on `laneResolved` and adopted on
   `terms-changed`.
+- The screens describe that lane, never one re-derived from the country: the address step reads `wizard.method`
+  (it used `isInternationalOrder`, which ignored the Amphora switch), and the final step shows the lane being
+  confirmed ("Return method: …", existing strings), so a lane the server changed is visible before reconfirming.
 - The client sends `shownTerms` and no `method`.
-- #63's SELF tests are rewritten to the new contract (a SELF claim, or SELF shown terms, are refused before anything
-  is written; a lane change from the server is adopted), not deleted.
+- Tests. Removed, because the behaviour is gone: SELF makes a payout necessary (render), SELF could not be
+  persisted (submitValuation), the method-choice reducer events and `returnMethodChoice.render`. Rewritten: SELF
+  claimed / shown / both → refused with no read, no locale or lane write, no submission, checkout or booking, one
+  refusal alert, and the same refusal when the window is closed or Shopify is down; a lane changed by the server at
+  equal money is shown and confirmed; the address step follows the wizard's lane (AMPHORA on a Spanish order,
+  CORREOS on a French one). submitValuation's fixtures now send schema-valid shown terms (each call parses
+  `submitReturnInput`) instead of null.
+- Not fixed here (pre-existing, Codex P1-3): the lane is also written to the order (`orders.return_method`), so a
+  second return on an order with an open SELF return moves order-scoped readers (SELF tracking review, cancel) off
+  SELF. The root fix is submission-owned lane state (F4); see "Existing SELF returns" above.
+
+Codex code review of the merge (3528cb7): REJECT, money equivalent to #63; P1 late shown-SELF check, P1 lane not
+shown, P2 tests blind to the premature write, P2 lost visible-change assertion. All four fixed as above.
 
 Checks: tsc 0; suite 188 files, 2401 passed, 2 skipped; `next build --webpack` 0.

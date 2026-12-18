@@ -34,19 +34,31 @@ export function defaultMethodFor(
 }
 
 /**
- * Whether a submit's method claim must be refused. Needs no order data: it is
- * a rule about the request, so the submit applies it before reading anything.
+ * The ONE decision on the lanes a submit names. A request names a lane in two
+ * places: the optional legacy `method` claim, and the method of the terms it
+ * showed (`shownTerms.method`). Both are the same claim, so both are judged
+ * here, together, before the submit reads anything (no window, no basket, no
+ * locale write): it is a rule about the request, and needs no order data.
  *
  * No lane is the customer's to choose: the lane of a new return is
  * `defaultMethodFor` its address. A claim of "CORREOS" or "AMPHORA" is either a
  * tab from before the choice was removed or an attempt to book a lane we do not
- * run for that country, and is ignored.
+ * run for that country; it is not obeyed (the shown terms are still compared
+ * whole with the server's, so a different lane is `terms-changed`).
  *
- * A claim of "SELF" is refused, not ignored. It comes from a tab opened before
- * SELF was withdrawn (or a crafted request), and that customer expects to ship
- * the parcel themselves: booking one of our lanes instead would create a real,
- * uncancellable parcel they did not ask for.
+ * A claim of "SELF", in either place, is refused, not ignored. It comes from a
+ * tab opened before SELF was withdrawn (or a crafted request), and that
+ * customer expects to ship the parcel themselves: booking one of our lanes
+ * instead would create a real, uncancellable parcel they did not ask for.
+ *
+ * Admitted shown terms come back narrowed to `NewReturnMethod`, so nothing
+ * after this decision can carry SELF into a new agreement.
  */
-export function methodClaimRefusal(claimed: unknown): ReturnMethodRefusal | null {
-  return claimed === "SELF" ? "self-booking-withdrawn" : null;
+export function admitLaneClaims<T extends { method: ReturnMethod }>(
+  claimed: unknown,
+  shown: T
+): { refusal: ReturnMethodRefusal } | { shown: Omit<T, "method"> & { method: NewReturnMethod } } {
+  const shownMethod = shown.method;
+  if (claimed === "SELF" || shownMethod === "SELF") return { refusal: "self-booking-withdrawn" };
+  return { shown: { ...shown, method: shownMethod } };
 }

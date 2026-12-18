@@ -470,10 +470,16 @@ describe("terms-changed: the wizard adopts the server's terms", () => {
     await user.click(continueButton());
     await waitFor(() => expect(heading(en.last.title)).not.toBeNull());
 
+    // The lane on the screen being confirmed: Correos drop-off, at the same €8.50.
+    const methodLine = () => screen.getByTestId("return-method").textContent ?? "";
+    expect(methodLine()).toContain(en.second.dropoff);
     await user.click(submitButton()!);
     expect(lastShown()).toMatchObject({ shownTerms: { method: "CORREOS", feeCents: 850, netCents: -850 } });
 
     await waitFor(() => expect(screen.getByText(en.action.termsChanged)).not.toBeNull());
+    // Same money, a different lane: the change is visible before they confirm again.
+    expect(methodLine()).toContain(en.second.pickup);
+    expect(methodLine()).not.toContain(en.second.dropoff);
     await user.click(submitButton()!);
     expect(returnFunction).toHaveBeenCalledTimes(2);
     expect(lastShown()).toEqual({ expectedOrderId: ORDER_ID, payout: null, shownTerms: amphoraTerms });
@@ -533,10 +539,33 @@ describe("terms-changed: the wizard adopts the server's terms", () => {
       </FeesProvider>
     );
     await toAddress(user);
+    // The address screen describes the lane the server books, not one guessed from the country.
+    expect(page()).toContain(en.second.pickupTitle);
+    expect(page()).not.toContain(en.second.dropoffTitle);
     await user.click(continueButton());
     await waitFor(() => expect(heading(en.last.title)).not.toBeNull());
+    expect(screen.getByTestId("return-method").textContent).toContain(en.second.pickup);
     await user.click(submitButton()!);
     expect(lastShown()).toMatchObject({ shownTerms: { method: "AMPHORA" } });
     expect(lastShown()).not.toHaveProperty("method");
+  });
+
+  it("an international order the server books with CORREOS (Amphora off) is described as a Correos drop-off", async () => {
+    const user = userEvent.setup();
+    const france = { ...ORDER, shippingCountry: "France" };
+    render(
+      <FeesProvider table={EXCHANGE_TABLE} order={france}>
+        <ClientOrder name="Ana" items={[exchange(2)]} order={france} id={ORDER_ID} allProducts={[]}
+          facts={EXCHANGE_FACTS} confirmedAmounts={{}} statusPanel={null} defaultMethod="CORREOS" />
+      </FeesProvider>
+    );
+    await toAddress(user);
+    expect(page()).toContain(en.second.dropoffTitle);
+    expect(page()).not.toContain(en.second.pickupTitle);
+    await user.click(continueButton());
+    await waitFor(() => expect(heading(en.last.title)).not.toBeNull());
+    expect(screen.getByTestId("return-method").textContent).toContain(en.second.dropoff);
+    await user.click(submitButton()!);
+    expect(lastShown()).toMatchObject({ shownTerms: { method: "CORREOS" } });
   });
 });

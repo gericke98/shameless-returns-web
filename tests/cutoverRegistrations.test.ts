@@ -332,6 +332,89 @@ describe("cutover-registrations — dry run", () => {
   });
 });
 
+describe("Rev 5: the capture (import-evidence), ownership, drift and the record phase", () => {
+  const imp = async (write: boolean, order?: string) =>
+    (await import("@/lib/parcels/cutover")).runRegistrationImport(sys as any, providers, { write, order });
+  const rec = async (write: boolean) => (await import("@/lib/parcels/cutover")).runRegistrationRecord(sys as any, providers, { write });
+
+  it("R5-3: an order whose only return state is a sent notification (key, or nudge alone) is in the census and captured", async () => {
+    await q(`INSERT INTO orders (id, order_number, last_tracking_key) VALUES ('800', '#800', 'accepted')`);
+    await q(`INSERT INTO orders (id, order_number, tracking_nudge_stage) VALUES ('810', '#810', 1)`);
+    await q(`INSERT INTO orders (id, order_number) VALUES ('820', '#820')`); // nothing: not in the census
+    const report = await imp(true);
+    expect(report.ok).toBe(true);
+    const captured = (await q(`SELECT subject_id FROM cutover_evidence WHERE subject_kind = 'order_returns' ORDER BY 1`)).map((r) => r.subject_id);
+    expect(captured).toEqual(expect.arrayContaining(["800", "810"]));
+    expect(captured).not.toContain("820");
+    expect((await q(`SELECT order_id, key FROM notification_history WHERE order_id IN ('800', '810') ORDER BY 1`))).toEqual([
+      { order_id: "800", key: "accepted" }, { order_id: "810", key: null },
+    ]);
+  });
+
+  it("R5-4: Amphora is read ONCE for the census (all names, then all owned ids), owned by order_id only", async () => {
+    const calls: string[][] = [];
+    const spy = { ...providers, amphoraByOrderNames: async (names: string[]) => (calls.push(names), providers.amphoraByOrderNames(names)) };
+    // Listed under #300's name but another Amphora order's record: never captured; an external_id never routes.
+    world.amphora.push({ ...record("RET 999", "999"), name: "#300" }, { ...record("RET 301", "300"), external_id: "999" });
+    const report = await (await import("@/lib/parcels/cutover")).runRegistrationImport(sys as any, spy, { write: true });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual(["#200", "#300", "#400", "#410", "#420", "#500", "#600", "#700"]);
+    expect(report.ok).toBe(true);
+    expect((await q(`SELECT subject_id, order_id FROM cutover_evidence WHERE subject_kind = 'amphora_record' ORDER BY 1`))).toEqual([
+      { subject_id: "RET 300", order_id: "300" }, { subject_id: "RET 301", order_id: "300" }, { subject_id: "RET 400", order_id: "400" },
+      { subject_id: "RET 410", order_id: "410" }, { subject_id: "RET 420", order_id: "420" }, { subject_id: "RET 600", order_id: "600" },
+    ]);
+  });
+
+  it("R5-4a: a by-id read that does not answer an id asked fails ONLY its order's capture; the record refuses until it is captured", async () => {
+    const missing = { ...providers, amphoraByIds: async (ids: string[]) => (await providers.amphoraByIds(ids)).filter((r) => r.id !== "RET 300") };
+    const report = await (await import("@/lib/parcels/cutover")).runRegistrationImport(sys as any, missing, { write: true });
+    expect(report.ok).toBe(false);
+    expect(report.capture!.failed).toEqual([{ orderId: "300", reason: "amphora-by-id-mismatch", detail: "record RET 300 missing from its by-id read" }]);
+    expect((await q(`SELECT count(*)::int AS n FROM cutover_evidence WHERE order_id = '300'`))).toEqual([{ n: 0 }]);
+    expect((await q(`SELECT count(*)::int AS n FROM order_return_snapshots WHERE order_id = '300'`))).toEqual([{ n: 0 }]);
+    const blocked = await rec(true);
+    expect(blocked.ok).toBe(false);
+    expect(blocked.capture!.failed.map((f) => [f.orderId, f.reason])).toEqual([["300", "not-captured"]]);
+    // Re-run with a complete read: only 300 is captured now; the others are not rewritten.
+    const again = await imp(true);
+    expect(again.capture).toMatchObject({ captured: 1, alreadyCaptured: 7, failed: [], drift: [] });
+  });
+
+  it("R5-3a: an unreadable Shopify answer fails its order's capture and stores nothing for it", async () => {
+    const flaky = { ...providers, orderReturns: async (gidOf: string) => (gidOf.endsWith("/400") ? { ok: false as const, error: "HTTP 502" } : providers.orderReturns(gidOf)) };
+    const report = await (await import("@/lib/parcels/cutover")).runRegistrationImport(sys as any, flaky, { write: true });
+    expect(report.capture!.failed).toEqual([{ orderId: "400", reason: "shopify-unreadable", detail: "HTTP 502" }]);
+    expect((await q(`SELECT count(*)::int AS n FROM cutover_evidence WHERE order_id = '400'`))).toEqual([{ n: 0 }]);
+  });
+
+  it("R5-D1 = A: a throttled listing (http 429) is the reader's typed failure: the pass stops, nothing is stored", async () => {
+    const { AmphoraListingUnreadable } = await import("@/lib/server/amphoraListing");
+    const throttled = {
+      ...providers,
+      amphoraByOrderNames: async () => {
+        throw new AmphoraListingUnreadable({ kind: "http", status: 429, code: "ERR_BAD_REQUEST", path: "/returns", resource: "returns", page: 1, detail: "http 429", tenant: "t", caller: "parcel-cutover-census" });
+      },
+    };
+    await expect((await import("@/lib/parcels/cutover")).runRegistrationImport(sys as any, throttled, { write: true })).rejects.toThrow(/http 429/);
+    expect(await q(`SELECT count(*)::int AS n FROM cutover_evidence`)).toEqual([{ n: 0 }]);
+  });
+
+  it("R5-4b: drift is membership, ownership or a decision fact — a moved Amphora status is not", async () => {
+    expect((await imp(true)).ok).toBe(true);
+    world.amphora = world.amphora.map((r) => (r.id === "RET 300" ? { ...r, internal_status: "PROCESSED", carrier_number: "1Z" } : r));
+    expect((await imp(false)).capture!.drift).toEqual([]);
+    world.returns["200"] = [...world.returns["200"], { id: gid("201"), status: "OPEN", lines: manifestOf([21]) }];
+    world.amphora = world.amphora.map((r) => (r.id === "RET 400" ? { ...r, items: [{ sku: "X", product_id: null, quantity: 2, quantity_received: 0 }] } : r));
+    const drifted = await imp(false);
+    expect(drifted.ok).toBe(false);
+    expect(drifted.capture!.drift).toEqual([
+      { orderId: "200", drift: [`new shopify_return:${gid("201")}`] },
+      { orderId: "400", drift: ["changed amphora_record:RET 400"] },
+    ]);
+  });
+});
+
 describe("cutover-registrations — the decided cutover", () => {
   it("every shape ends in a parcel or a disposition, and every postcondition holds — each phase at its boundary", async () => {
     const { decided, imported, gate, paid, report } = await cutOver();

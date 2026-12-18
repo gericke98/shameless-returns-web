@@ -178,6 +178,8 @@ export function settlementDatabase(opts: { through?: string } = {}) {
     await pg.exec(FROZEN_ORDER_COLUMNS_DDL);
     await pg.exec(createTableFromSchema(schema.productsOrder));
     await pg.exec(createTableFromSchema(schema.returnLabels));
+    // Rev 5 R5-1a: the fee table the legacy terms price with (db/fees.ts readFeeTable).
+    await pg.exec(createTableFromSchema(schema.shippingFees));
     // Production keeps `gift_card_id` for history; db/schema.ts no longer
     // models it (S3 R4), and only the reconciliation reads it, by name.
     await pg.exec(`ALTER TABLE "productsorder" ADD COLUMN IF NOT EXISTS "gift_card_id" text`);

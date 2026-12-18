@@ -301,6 +301,22 @@ describe("recordLegacyParcel", () => {
     expect((await q(`SELECT dedupe_key FROM ops_alerts`)).map((r) => r.dedupe_key)).toEqual(["stock-hold-no-sku:100:1"]);
   });
 
+  it("Rev 5 R5-2a: a replacement SKU read that cannot answer holds the decision — never read as 'no SKU'; nothing written", async () => {
+    await row(1, { action: "CAMBIO", newVariantId: "gid://shopify/ProductVariant/57" });
+    await manifest(R1, [1]);
+    const original = skus.fn;
+    skus.fn = () => {
+      throw new Error("variantSkus: Shopify answered HTTP 503");
+    };
+    try {
+      expect(await record(await decide([R1]))).toEqual({ ok: false, held: "replacement-skus-unreadable:variantSkus: Shopify answered HTTP 503" });
+    } finally {
+      skus.fn = original;
+    }
+    expect(await q(`SELECT count(*)::int AS n FROM parcel_registrations`)).toEqual([{ n: 0 }]);
+    expect(await q(`SELECT count(*)::int AS n FROM ops_alerts`)).toEqual([{ n: 0 }]);
+  });
+
   it("an accepted submission recorded before parcels existed is LINKED by the decision, not duplicated", async () => {
     await row(1);
     await manifest(R1, [1]);

@@ -74,8 +74,7 @@ export const es = {
   second: {
     title: "Método de devolución",
     saveError: "No hemos podido guardar la dirección. Revisa los datos e inténtalo de nuevo.",
-    subtitle:
-      "Escoge el método de envío que quieres usar para devolver los productos seleccionados",
+    subtitle: "Así es como devolverás los productos seleccionados",
     // Two different flows, not two wordings for one: a Spanish parcel is
     // dropped at a Correos point, an international one is collected from the
     // customer's address by whoever Amphora routes it to.

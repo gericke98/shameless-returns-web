@@ -84,8 +84,9 @@ Confirm/Reject panel, nudges, receipt and settlement.
   second return overwrites `SELF`, and order-scoped SELF readers (nudges, ops review, Amphora reconciliation,
   cancel, legacy terms) stop seeing it. The root fix is lane ownership on the submission (F4 on feat/change-method),
   larger than this change.
-- The address step subtitle still says "Choose the shipping method…" in all six locales; rewording customer copy
-  waits for Santi's approval.
+- DECIDED (Santi, 17 Dec 2026): the address step subtitle no longer asks the customer to choose. EN "This is how
+  you'll return the selected items", ES "Así es como devolverás los productos seleccionados", and direct
+  translations in de/fr/it/nl.
 
 ## Interaction with change-method (feat/change-method, unmerged, 160 commits ahead)
 

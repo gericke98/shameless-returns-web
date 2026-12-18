@@ -70,8 +70,7 @@ export const it: Dictionary = {
     title: "Metodo di reso",
     saveError:
       "Non siamo riusciti a salvare l'indirizzo. Controlla i dati e riprova.",
-    subtitle:
-      "Scegli il metodo di spedizione che vuoi usare per restituire i prodotti selezionati",
+    subtitle: "Ecco come restituirai i prodotti selezionati",
     pickup: "Ritiro a domicilio",
     pickupTitle: "Ritiro a domicilio",
     pickupBody:

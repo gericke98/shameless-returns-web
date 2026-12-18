@@ -72,8 +72,7 @@ export const de: Dictionary = {
     title: "Rücksendeart",
     saveError:
       "Wir konnten die Adresse nicht speichern. Prüfe deine Angaben und versuch es noch einmal.",
-    subtitle:
-      "Wähle aus, wie du die ausgewählten Artikel zurücksenden möchtest",
+    subtitle: "So sendest du die ausgewählten Artikel zurück",
     pickup: "Abholung bei dir zu Hause",
     pickupTitle: "Abholung bei dir zu Hause",
     pickupBody:

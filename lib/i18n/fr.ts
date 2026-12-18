@@ -72,8 +72,7 @@ export const fr: Dictionary = {
     title: "Mode de retour",
     saveError:
       "Nous n'avons pas pu enregistrer l'adresse. Vérifiez les informations et réessayez.",
-    subtitle:
-      "Choisissez le mode d'envoi que vous souhaitez utiliser pour retourner les articles sélectionnés",
+    subtitle: "Voici comment retourner les articles sélectionnés",
     pickup: "Enlèvement à domicile",
     pickupTitle: "Enlèvement à domicile",
     pickupBody:

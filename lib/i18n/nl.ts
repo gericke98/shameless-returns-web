@@ -72,8 +72,7 @@ export const nl: Dictionary = {
     title: "Retourmethode",
     saveError:
       "We konden het adres niet opslaan. Controleer je gegevens en probeer het opnieuw.",
-    subtitle:
-      "Kies hoe je de geselecteerde artikelen wilt terugsturen",
+    subtitle: "Zo stuur je de geselecteerde artikelen terug",
     pickup: "Ophalen op je adres",
     pickupTitle: "Ophalen op je adres",
     pickupBody:

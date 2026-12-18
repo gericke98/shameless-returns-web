@@ -632,7 +632,8 @@ export function reconcilePopulation<T extends Pick<LineFacts, "productsorderId" 
   );
 }
 
-/** What the reconciliation read for a line, in cents: never what is owed. */
+/** What the reconciliation read for a line, in cents: never what is owed.
+ *  `returnedCents` is null when the stored price or quantity is invalid. */
 export function lineValues(line: Pick<LineFacts, "price" | "quantity">, c: Classification) {
   const returnedCents = lineTotalCents(line.price, line.quantity);
   const ev = c.evidence;
@@ -656,6 +657,8 @@ export function approvalBasisOf(
   c: Classification
 ): { ok: true; basis: "unpaid" | "swap"; capCents: number } | { ok: false; reason: string } {
   const { returnedCents, replacementCents } = lineValues(line, c);
+  // A line whose stored price or quantity is not a number has no value to cap.
+  if (returnedCents === null) return { ok: false, reason: "line price or quantity is invalid" };
   if (c.cls === "unpaid") return { ok: true, basis: "unpaid", capCents: returnedCents };
   if (c.cls === "paid" && replacementCents !== null) {
     // Delivery and the money difference are separate: a refund or gift card

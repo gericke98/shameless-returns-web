@@ -4,7 +4,47 @@
 // Shopify) and calls `main()` at module load — so that unit tests can import
 // only this file and never trigger a network call. See
 // tests/auditExchangeOvercharges.test.ts.
-import type { CatalogueIndex } from "@/lib/replacementPricing";
+import { variantGid } from "@/lib/shopifyIds";
+
+/**
+ * The per-item weight the PAST portal used for every parcel before commit
+ * bc374a7 (2026-09-01), when its catalogue lookup missed. This audit models
+ * that history, so it keeps its own copy: live valuation no longer has a
+ * default weight at all (plan 2026-12-15-original-variant-facts).
+ */
+export const HISTORICAL_FALLBACK_ITEM_GRAMS = 500;
+
+/** Which product owns a variant, as the audit's all-status catalogue read says. */
+export type OwnerIndex = { productOf(variantId: string | null | undefined): string | null };
+
+/**
+ * The audit's own ownership index over a catalogue read with every status
+ * (scripts/audit-exchange-overcharges.ts). Keys are canonical variant GIDs
+ * (an id variantGid refuses is compared verbatim); the value is the BARE
+ * product id, to compare against `productsorder.product_id`.
+ */
+export function ownerIndex(
+  catalogue: ReadonlyArray<{ id: string; variants: { edges: ReadonlyArray<{ node: { id: string } }> } }>
+): OwnerIndex {
+  const key = (id: string | null | undefined) => {
+    const raw = String(id ?? "").trim();
+    return raw ? variantGid(raw) ?? raw : null;
+  };
+  const owner = new Map<string, string>();
+  for (const product of catalogue) {
+    const bareProductId = product.id.split("/").pop() ?? "";
+    for (const edge of product.variants.edges) {
+      const k = key(edge.node.id);
+      if (k !== null) owner.set(k, bareProductId);
+    }
+  }
+  return {
+    productOf: (id) => {
+      const k = key(id);
+      return k === null ? null : owner.get(k) ?? null;
+    },
+  };
+}
 
 /** The minimal shape of a productsorder row this audit needs. */
 export type SwapLine = {
@@ -25,7 +65,7 @@ export type SwapLine = {
  */
 export function isAllSameProductExchange(
   swaps: SwapLine[],
-  index: Pick<CatalogueIndex, "productOf">
+  index: OwnerIndex
 ): boolean {
   if (swaps.length === 0) return false;
   return swaps.every(
@@ -47,7 +87,7 @@ export function isAllSameProductExchange(
  */
 export function isMixedSameProductExchange(
   swaps: SwapLine[],
-  index: Pick<CatalogueIndex, "productOf">
+  index: OwnerIndex
 ): boolean {
   if (swaps.length === 0) return false;
   const sameFlags = swaps.map(

@@ -76,6 +76,12 @@ vi.mock("@/lib/server/payments", () => ({
   createStripeUrl: async (orderId: string) => ({ ok: true, url: null, submission: { id: "sub-1", orderId } }),
 }));
 
+// The submit's one valuation: a priced pure return of this order.
+vi.mock("@/lib/loadBasket", async () => {
+  const { pricedBasket, valued } = await import("./support/proposal");
+  return { loadBasket: async () => pricedBasket([valued(1, 3000)], { order }) };
+});
+
 vi.mock("@/lib/submissionConfirmation", () => ({
   confirmSubmission: async () => {},
   revertFinalOrder: async () => {},
@@ -125,6 +131,7 @@ async function submit() {
   const result = await submitReturnHandler(await customerCtx(order.id), {
     payout: "refund",
     method: ("CORREOS") as any,
+    shownTerms: (await import("./support/proposal")).SOME_SHOWN_TERMS,
   });
   if (result.ok) redirects.push(result.value.navigate);
   return result;

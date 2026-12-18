@@ -1,4 +1,4 @@
-import { memo, useMemo } from "react";
+import { memo } from "react";
 import { Progress } from "@/components/ui/progress";
 import { productsOrder } from "@/db/schema";
 import { Product } from "@/types";
@@ -9,11 +9,6 @@ import { shownTotalEuros } from "@/lib/agreement";
 import { useLocale, useT } from "@/lib/i18n/context";
 import { formatEuros } from "@/lib/i18n";
 import { usePortalWizard } from "../wizardContext";
-import {
-  indexCatalogue,
-  orderRatio,
-  type PricedLine,
-} from "@/lib/replacementPricing";
 
 type Props = {
   items: (typeof productsOrder.$inferSelect & { newp?: Product })[];
@@ -29,21 +24,8 @@ const LastWindowBase = ({ items, onItemChange, allProducts }: Props) => {
   // The wizard never renders this step while a required payout is missing
   // (currentStep in lib/portalWizard), so the agreement exists here. The
   // number on screen is the number the server agrees and Stripe takes.
-  const agreement = wizard.terms.agreement;
+  const agreement = wizard.terms?.agreement ?? null;
   const finalTotal = agreement ? shownTotalEuros(agreement) : 0;
-
-  // Same value SummaryComponent derives internally for its own cards, threaded
-  // down to ProductLineClient so its "chosen replacement" card cannot show a
-  // different median-basis price than the summary/Stripe total two lines
-  // below it. See ProductLineProps.fallbackRatio.
-  const fallbackRatio = useMemo(
-    () =>
-      orderRatio(
-        items as unknown as PricedLine[],
-        indexCatalogue(allProducts)
-      ),
-    [items, allProducts]
-  );
 
   return (
     <div className="w-full h-full flex flex-col mb-3">
@@ -57,16 +39,14 @@ const LastWindowBase = ({ items, onItemChange, allProducts }: Props) => {
       <div className="w-full h-full mt-5 rounded-xl hover:cursor-pointer flex flex-col gap-4">
         {items.map(
           (product) =>
-            product.newp &&
             product.action &&
             !product.confirmed && (
               <ProductLineClient
                 key={product.id}
                 orderProduct={product}
-                product={product.newp}
+                product={product.newp ?? null}
                 onItemChange={onItemChange}
                 allProducts={allProducts}
-                fallbackRatio={fallbackRatio}
               />
             )
         )}

@@ -12,7 +12,13 @@ import { PortalWizardProvider, usePortalWizard } from "./wizardContext";
 export const ClientOrder = (props: ClientOrderProps) => (
   // The wizard (lib/portalWizard) lives here: the lowest common ancestor of
   // the windows that move through it and the buttons below them.
-  <PortalWizardProvider items={props.items} allProducts={props.allProducts}>
+  <PortalWizardProvider
+    items={props.items}
+    allProducts={props.allProducts}
+    facts={props.facts}
+    confirmedAmounts={props.confirmedAmounts}
+    defaultMethod={props.defaultMethod}
+  >
     <ClientOrderShell {...props} />
   </PortalWizardProvider>
 );
@@ -67,6 +73,11 @@ const ClientOrderShell = ({
             onItemChange={wizard.itemChanged}
             allProducts={allProducts}
           />
+          {wizard.termsNotice && (
+            <p role="alert" className="text-sm text-red-600 text-center mt-4">
+              {t.action.termsChanged}
+            </p>
+          )}
           <div className="w-full mt-4">
             {wizard.step === "summary" ? (
               <AsyncButton
@@ -76,8 +87,10 @@ const ClientOrderShell = ({
                 // which is the one case the server accepts it.
                 isCredit={wizard.payout === null ? null : wizard.payout === "credit"}
                 method={wizard.method}
-                disabled={!wizard.canSubmit}
+                shownTerms={wizard.shownTerms}
+                disabled={!wizard.canSubmit || wizard.shownTerms === null}
                 onPayoutRefused={wizard.payoutRefused}
+                onTermsChanged={wizard.termsChanged}
               />
             ) : wizard.step === "address" ? null : (
               // The address step submits its own form (SecondWindowForm).

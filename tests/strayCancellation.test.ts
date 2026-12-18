@@ -117,8 +117,8 @@ async function seedStray(over: Record<string, unknown> = {}, lines: LineSeed[] =
     const cambio = l.action === "CAMBIO";
     await q(
       `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action, new_variant_id,
-         returned_cents, replacement_cents, pay_cents, stripe_funded_cents, fulfillment_line_item_id, return_line_item_id)
-       VALUES ($1, $2, 'gid://shopify/LineItem/1', 1, $3, $4, 5000, 0, 5000, 0, $5, $6)`,
+         returned_cents, replacement_cents, pay_cents, stripe_funded_cents, fulfillment_line_item_id, return_line_item_id, carried_cents)
+       VALUES ($1, $2, 'gid://shopify/LineItem/1', 1, $3, $4, 5000, 0, 5000, 0, $5, $6, 5000)`,
       [id, l.po, l.action ?? "DEVOLUCIÓN", cambio ? V : null, l.fli === undefined ? FLI(l.po) : l.fli, l.rli ?? null]
     );
   }

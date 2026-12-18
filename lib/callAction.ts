@@ -13,18 +13,18 @@ import { useCallback } from "react";
 import { useRouter } from "next/navigation";
 import type { ActionResult } from "@/lib/actionResult";
 
-export type CallOutcome<V, R extends string> =
-  | { kind: "result"; result: ActionResult<V, R> }
+export type CallOutcome<V, R extends string, D = never> =
+  | { kind: "result"; result: ActionResult<V, R, D> }
   | { kind: "unknown"; error: unknown };
 
 export function useCallAction() {
   const router = useRouter();
   return useCallback(
-    async function callAction<I, V, R extends string>(
-      action: (input: I) => Promise<ActionResult<V, R>>,
+    async function callAction<I, V, R extends string, D = never>(
+      action: (input: I) => Promise<ActionResult<V, R, D>>,
       input: I
-    ): Promise<CallOutcome<V, R>> {
-      let result: ActionResult<V, R>;
+    ): Promise<CallOutcome<V, R, D>> {
+      let result: ActionResult<V, R, D>;
       try {
         result = await action(input);
       } catch (error) {

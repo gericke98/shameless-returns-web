@@ -12,7 +12,9 @@
 //   - the line is not funded yet;
 //   - the session, read from Stripe, is paid, pre-S1 (no submission id), and
 //     its metadata.id names the source order;
-//   - 0 < cents ≤ the session's amount_total − what earlier decisions took;
+//   - 0 < cents ≤ the session's amount_total − what earlier decisions AND W4's
+//     approved funding (legacy_terms_funding) took — one budget per session,
+//     under the session's advisory lock (plan rev 4.3 #5);
 //   - the replacement order, read from Shopify, passes judgeLegacyExchangeOrder
 //     for the operation's frozen check — its real line item is what is funded.
 // Then ONE statement writes the decision (who, why, the session and its
@@ -28,6 +30,7 @@ import { read } from "./reads";
 import { judgeLegacyExchangeOrder } from "./reconcile";
 import { RECONCILE_ORDER_QUERY } from "./reconcileReads";
 import { reconciliationRequestOf } from "./types";
+import { sessionLock } from "./stripeSessionLock";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -104,10 +107,13 @@ export async function fundReplacementLine(
   }
   const total = Number(s.session.amount_total);
   if (!Number.isInteger(total) || total <= 0) return { ok: false, reason: `session ${d.stripeSessionId} has no amount_total` };
+  // One budget per session, shared with W4's allocations (plan rev 4.3 #5).
   const [used] = rowsOf(
     await readQuery(sql`
-      SELECT COALESCE(sum(funded_cents), 0)::int AS used FROM replacement_funding_decisions
-       WHERE stripe_session_id = ${d.stripeSessionId}`)
+      SELECT ((SELECT COALESCE(sum(funded_cents), 0) FROM replacement_funding_decisions
+                WHERE stripe_session_id = ${d.stripeSessionId})
+            + (SELECT COALESCE(sum(funded_cents), 0) FROM legacy_terms_funding
+                WHERE stripe_session_id = ${d.stripeSessionId}))::int AS used`)
   );
   const left = total - Number(used?.used ?? 0);
   if (d.fundedCents > left) {
@@ -127,11 +133,16 @@ export async function fundReplacementLine(
     `from ${d.stripeSessionId} (${left} of ${total} left), by ${d.by}`;
   if (!options.write) return { ok: true, written: false, summary: `would ${summary}` };
 
-  const rows = rowsOf(
-    await writeDb(cap).execute(sql`
+  // The session's lock (shared with W4's writer), then the budget re-checked
+  // under the statement's own snapshot.
+  const [, written] = await writeDb(cap).transact([
+    sessionLock(d.stripeSessionId),
+    sql`
       WITH budget AS (
-        SELECT COALESCE(sum(funded_cents), 0) AS used FROM replacement_funding_decisions
-         WHERE stripe_session_id = ${d.stripeSessionId}
+        SELECT (SELECT COALESCE(sum(funded_cents), 0) FROM replacement_funding_decisions
+                 WHERE stripe_session_id = ${d.stripeSessionId})
+             + (SELECT COALESCE(sum(funded_cents), 0) FROM legacy_terms_funding
+                 WHERE stripe_session_id = ${d.stripeSessionId}) AS used
       ),
       decision AS (
         INSERT INTO replacement_funding_decisions
@@ -160,8 +171,9 @@ export async function fundReplacementLine(
           SET source_order_id = COALESCE(legacy_replacement_orders.source_order_id, EXCLUDED.source_order_id)
         RETURNING 1
       )
-      SELECT (SELECT count(*) FROM decision)::int AS decided, (SELECT count(*) FROM rl)::int AS lines`)
-  );
+      SELECT (SELECT count(*) FROM decision)::int AS decided, (SELECT count(*) FROM rl)::int AS lines`,
+  ]);
+  const rows = written ?? [];
   const decided = Number(rows[0]?.decided ?? 0) === 1 && Number(rows[0]?.lines ?? 0) === 1;
   return decided
     ? { ok: true, written: true, summary }

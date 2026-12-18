@@ -10,7 +10,8 @@ import {
   sameZone,
   type FeeTable,
 } from "@/lib/fees";
-import { FALLBACK_ITEM_GRAMS, valueBasket } from "@/lib/basket";
+import { valueBasket } from "@/lib/basket";
+import { absent, fact, factsOf, orderLine } from "./support/facts";
 
 /** A country priced the same at every weight — the pre-band behaviour. */
 const flat = (returnFeeCents: number, exchangeFeeCents: number) => [
@@ -334,128 +335,95 @@ describe("centsToEuros", () => {
   });
 });
 
-const product = (variantId: string, price: string, productId = "1") => ({
-  id: `gid://shopify/Product/${productId}`,
-  title: "T",
-  handle: "t",
-  description: "",
-  images: { edges: [] },
-  variants: { edges: [{ node: { id: variantId, price } }] },
-}) as any;
-
-const line = (over: Record<string, unknown>) => ({
-  id: 1, lineItemId: "1", orderId: "o", productId: "1", title: "T",
-  variant_title: "M", variant_id: "v1", price: "30.00", quantity: 1,
-  changed: false, action: null, reason: null, notes: null,
-  new_variant_title: null, new_variant_id: null, confirmed: false,
-  return_id: null, refunded: null, credit: null,
-  return_line_item_id: null, transaction_id: null, transaction_amount: null,
-  ...over,
-}) as any;
+// Valuation reads each variant's own facts (lib/variantFacts.ts): price,
+// owning product and grams, for the original and the replacement.
+const line = (o: Partial<Parameters<typeof orderLine>[0]> = {}) =>
+  orderLine({ id: 1, productId: 1, variant: 11, price: "30.00", action: null, ...o });
 
 describe("valueBasket", () => {
   it("reports an empty basket when nothing is selected", () => {
-    expect(valueBasket([line({})], [])).toMatchObject({ hasItems: false, netAmount: 0 });
+    expect(valueBasket([line()], factsOf())).toMatchObject({ kind: "complete", hasItems: false, netAmount: 0 });
   });
 
   it("ignores lines already confirmed", () => {
-    const b = valueBasket([line({ action: "DEVOLUCIÓN", confirmed: true })], []);
+    const b = valueBasket([line({ action: "DEVOLUCIÓN", confirmed: true })], factsOf());
     expect(b.hasItems).toBe(false);
   });
 
   it("values a pure return at the line price", () => {
-    const b = valueBasket([line({ action: "DEVOLUCIÓN" })], []);
-    expect(b).toMatchObject({ returnPrice: 30, exchangePrice: 0, netAmount: 30, hasItems: true });
+    const b = valueBasket([line({ action: "DEVOLUCIÓN" })], factsOf(fact(11, 1, { price: "40.00" })));
+    expect(b).toMatchObject({ kind: "complete", returnPrice: 30, exchangePrice: 0, netAmount: 30, hasItems: true });
   });
 
-  it("nets an exchange against the replacement variant price", () => {
-    // Cross-product exchange: the catalogue must also carry the ORIGINAL
-    // variant "v1" so lineRatio can resolve the line's own discount depth.
-    // Paid 30.00 against v1's list of 40.00 is a 0.75 ratio; applied to
-    // v2's list of 25.00 that is 18.75, netting 11.25.
+  it("nets an exchange against the replacement variant's own price, at the line's depth", () => {
+    // Paid 30.00 against the original's own 40.00 is a 0.75 depth; applied to
+    // the replacement's own 25.00 that is 18.75, netting 11.25.
     const b = valueBasket(
-      [line({ action: "CAMBIO", new_variant_id: "v2" })],
-      [product("v1", "40.00"), product("v2", "25.00", "2")]
+      [line({ action: "CAMBIO", replacement: 21 })],
+      factsOf(fact(11, 1, { price: "40.00" }), fact(21, 2, { price: "25.00" }))
     );
-    expect(b).toMatchObject({ returnPrice: 30, exchangePrice: 18.75, netAmount: 11.25 });
+    expect(b).toMatchObject({ kind: "complete", returnPrice: 30, exchangePrice: 18.75, netAmount: 11.25 });
   });
 
   it("charges nothing to swap size within the same product", () => {
-    // Same product id ("1") on both sides — a size swap, not a cross-product
-    // exchange. The old code charged the difference (25.00) here; the fix
-    // keeps the line at its paid price regardless of the catalogue.
     const b = valueBasket(
-      [line({ action: "CAMBIO", new_variant_id: "v2" })],
-      [product("v1", "40.00"), product("v2", "25.00")]
+      [line({ action: "CAMBIO", replacement: 12 })],
+      factsOf(fact(11, 1, { price: "40.00" }), fact(12, 1, { price: "25.00" }))
     );
-    expect(b).toMatchObject({ returnPrice: 30, exchangePrice: 30, netAmount: 0 });
+    expect(b).toMatchObject({ kind: "complete", returnPrice: 30, exchangePrice: 30, netAmount: 0 });
   });
 
-  it("falls back to the original price when the variant is missing", () => {
-    const b = valueBasket([line({ action: "CAMBIO", new_variant_id: "gone" })], []);
-    expect(b.netAmount).toBe(0);
+  it("a replacement that is gone leaves the line unpriceable, never priced at the paid price", () => {
+    const b = valueBasket([line({ action: "CAMBIO", replacement: 99 })], factsOf(fact(11, 1), absent(99)));
+    expect(b.kind).toBe("incomplete");
+    expect(b).not.toHaveProperty("netAmount");
   });
 });
 
-const weighted = (variantId: string, grams: number | null) => ({
-  id: "gid://shopify/Product/9",
-  title: "W",
-  handle: "w",
-  description: "",
-  images: { edges: [] },
-  variants: { edges: [{ node: { id: variantId, price: "30.00", grams } }] },
-}) as any;
-
 describe("parcel weight", () => {
+  const grams = (b: ReturnType<typeof valueBasket>) => (b.kind === "complete" ? b.grams : null);
+
   it("weighs nothing when no item is selected", () => {
-    expect(valueBasket([line({})], [weighted("v1", 400)]).grams).toBe(0);
+    expect(grams(valueBasket([line()], factsOf(fact(11, 1, { grams: 400 }))))).toBe(0);
   });
 
-  it("sums the catalogue weight of the selected items", () => {
+  it("sums each selected original's own weight", () => {
     const b = valueBasket(
-      [line({ action: "DEVOLUCIÓN" }), line({ variant_id: "v2", action: "DEVOLUCIÓN" })],
-      [weighted("v1", 400), weighted("v2", 900)]
+      [line({ action: "DEVOLUCIÓN" }), line({ id: 2, variant: 12, action: "DEVOLUCIÓN" })],
+      factsOf(fact(11, 1, { grams: 400 }), fact(12, 1, { grams: 900 }))
     );
-    expect(b.grams).toBe(1300);
+    expect(grams(b)).toBe(1300);
   });
 
   it("multiplies by quantity", () => {
-    const b = valueBasket(
-      [line({ action: "DEVOLUCIÓN", quantity: 3 })],
-      [weighted("v1", 400)]
-    );
-    expect(b.grams).toBe(1200);
+    const b = valueBasket([line({ action: "DEVOLUCIÓN", quantity: 3 })], factsOf(fact(11, 1, { grams: 400 })));
+    expect(grams(b)).toBe(1200);
   });
 
   it("weighs the ORIGINAL variant on an exchange, not the replacement", () => {
     // The customer ships back what they had; the replacement travels
     // separately and is not in this parcel.
     const b = valueBasket(
-      [line({ action: "CAMBIO", new_variant_id: "v2" })],
-      [weighted("v1", 400), weighted("v2", 900)]
+      [line({ action: "CAMBIO", replacement: 21 })],
+      factsOf(fact(11, 1, { grams: 400 }), fact(21, 2, { grams: 900 }))
     );
-    expect(b.grams).toBe(400);
+    expect(grams(b)).toBe(400);
   });
 
-  it("uses the fallback weight for a variant missing from the catalogue", () => {
-    // Zero would be the dangerous default — an unknown item would make the
-    // parcel look lighter and so make the return cheaper.
-    const b = valueBasket([line({ action: "DEVOLUCIÓN" })], []);
-    expect(b.grams).toBe(FALLBACK_ITEM_GRAMS);
+  it("an original Shopify no longer has makes the basket unpriceable: no weight is assumed", () => {
+    const b = valueBasket([line({ action: "DEVOLUCIÓN" })], factsOf(absent(11)));
+    expect(b.kind).toBe("incomplete");
+    expect(b).not.toHaveProperty("grams");
   });
 
-  it("uses the fallback weight for a variant with no weight set", () => {
-    const b = valueBasket([line({ action: "DEVOLUCIÓN" })], [weighted("v1", null)]);
-    expect(b.grams).toBe(FALLBACK_ITEM_GRAMS);
+  it("an original with no weight set makes the basket unpriceable: no weight is assumed", () => {
+    const b = valueBasket([line({ action: "DEVOLUCIÓN" })], factsOf(fact(11, 1, { grams: null })));
+    expect(b).toMatchObject({ kind: "incomplete", failures: [{ failure: { reason: "weight-absent" } }] });
   });
 
   it("puts a five-garment basket past the first kilo", () => {
-    // The regression that motivated weight bands: five average garments at
-    // the catalogue median weigh well over 1kg, so they must not be priced
-    // in the sub-1kg band.
-    const items = Array.from({ length: 5 }, () => line({ action: "DEVOLUCIÓN" }));
-    const b = valueBasket(items, [weighted("v1", 423)]);
-    expect(b.grams).toBeGreaterThan(2000);
+    const items = Array.from({ length: 5 }, (_, i) => line({ id: i + 1, action: "DEVOLUCIÓN" }));
+    expect(grams(valueBasket(items, factsOf(fact(11, 1, { grams: 423 }))))).toBeGreaterThan(2000);
   });
 });
 

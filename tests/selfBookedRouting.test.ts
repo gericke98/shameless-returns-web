@@ -68,7 +68,7 @@ vi.mock("@/lib/server/opsAlert", () => ({
 }));
 
 vi.mock("@/lib/server/payments", () => ({
-  createStripeUrl: async (_id: string, _c: boolean, method: string) => {
+  createStripeUrl: async (_id: string, _loaded: unknown, _c: boolean, method: string) => {
     events.push(`stripe:${method}`);
     stripeMethodSeen = method;
     return { ok: true, url: stripeUrl, submission: { id: "sub-1", orderId: _id } };
@@ -101,14 +101,12 @@ vi.mock("@/db/queries", () => ({
   getOrderByIdFresh: async () => order,
 }));
 
-vi.mock("@/db/fees", () => ({ getFeeTable: async () => ({ "*": bands }) }));
-vi.mock("@/lib/loadBasket", () => ({
-  loadBasket: async () => ({
-    order,
-    catalogue: [],
-    basket: { hasItems: true, netAmount: 52.5, grams: 500 },
-  }),
-}));
+// The submit's one valuation: a €52.50 pure return, legs from `bands` (V4).
+vi.mock("@/lib/loadBasket", async () => {
+  const { pricedBasket, valued } = await import("./support/proposal");
+  const { sameZone } = await import("@/lib/fees");
+  return { loadBasket: async () => pricedBasket([valued(1, 5250)], { order, legs: sameZone(bands) }) };
+});
 
 vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).drizzleModule(await (() => {
   const chain: any = {
@@ -137,6 +135,7 @@ async function submit(method?: unknown) {
   const result = await submitReturnHandler(await customerCtx(order.id), {
     payout: "refund",
     method: (method ?? "CORREOS") as any,
+    shownTerms: (await import("./support/proposal")).SOME_SHOWN_TERMS,
   });
   return result;
 }

@@ -32,10 +32,10 @@ import {
   type SubmissionForAdmission,
   type SubmissionLineRow,
 } from "./ledger";
-import { acceptCoverage, exchangeCoverage } from "./stockGate";
+import { exchangeCoverage } from "./stockGate";
 import { planAdmission, type PayingOrder, type ReturnFacts } from "./plan";
-import { appDeps, legacyBasketFor } from "./legacy";
-import { legacyTerms, observed, returnEvidence, type EvidenceGap, type EvidenceRead, type LegacyDeps } from "./legacyTerms";
+import { legacyRefusalOf } from "./legacy";
+import { observed, returnEvidence, type EvidenceGap, type EvidenceRead } from "./legacyTerms";
 import type { Operation } from "./types";
 import { stockFailureReason, type Assessment, type DemandLine } from "@/lib/stockCoverage";
 import type { WriteCapability } from "@/lib/server/identity";
@@ -78,10 +78,12 @@ export function expandAdmission(
  * Where the agreement being admitted comes from (plan 2026-12-14, D3):
  *   · `persisted` — an accepted submission in the ledger, the only source
  *     `admit` writes from;
- *   · `prospective-legacy` — rows confirmed before submissions existed, as
- *     the legacy submission `submissionForRow` WOULD record for them. Built in
- *     memory with the same checks (lib/settlement/legacy.ts `legacyBasketFor`,
- *     `legacyTerms`); nothing is inserted. Read-only previews only.
+ *   · `prospective-legacy` — rows confirmed before submissions existed, that
+ *     no accepted submission owns. Since D4 = A (plan 2026-12-15 rev 4, W1)
+ *     nothing records one: they get `submissionForRow`'s own DB-only
+ *     classification (lib/settlement/legacy.ts `legacyRefusalOf`) — a basket
+ *     hold, or `legacy-unapproved` — never valued, with no evidence read and
+ *     no demand. Read-only previews only.
  */
 export type AgreementSource =
   | { kind: "persisted"; submissionId: string }
@@ -173,13 +175,6 @@ type OrderRow = typeof orders.$inferSelect;
  */
 export type PrepareOptions = {
   /**
-   * A preview's simulation of the armed run (Codex P1): the replacement demand
-   * of prospective legacy submissions the simulated run accepted before this
-   * one, in its acceptance order. The ledger does not hold them, so a
-   * prospective stock check would otherwise reuse the units they promise.
-   */
-  simulatedDemand?: readonly DemandLine[];
-  /**
    * Told of every evidence call as it ends (Codex P2), independently of how
    * the preparation ends: a preparation that throws after a read still
    * reports that read here. The outcome's own `reads` lists the same calls.
@@ -190,11 +185,10 @@ export type PrepareOptions = {
 export async function prepareAdmission(
   source: AgreementSource,
   requested: readonly number[],
-  deps: LegacyDeps = appDeps,
   options: PrepareOptions = {}
 ): Promise<PreparedAdmission> {
   const asked = Array.from(new Set(requested)).sort((a, b) => a - b);
-  if (source.kind === "prospective-legacy") return prepareProspective(source, asked, deps, options);
+  if (source.kind === "prospective-legacy") return prepareProspective(source, asked);
 
   const submissionId = source.submissionId;
   const held = (
@@ -270,98 +264,36 @@ export async function prepareAdmission(
   });
 }
 
-/** The legacy submission `submissionForRow` would record, built in memory (D3). */
+/**
+ * Rows no accepted submission owns (D4 = A, plan rev 4.3 #8): the armed run's
+ * own classification (`submissionForRow` → `legacyRefusalOf`), from the
+ * database alone. A basket hold names only the row it was looked up from (no
+ * basket is known); `legacy-unapproved` names the asked rows of that basket.
+ * Never valued: no evidence read, no gap, no simulated or accepted demand.
+ */
 async function prepareProspective(
   source: { orderId: string; rowIds: readonly number[] },
-  asked: number[],
-  deps: LegacyDeps,
-  options: PrepareOptions
+  asked: number[]
 ): Promise<PreparedAdmission> {
-  const first = source.rowIds[0];
-  if (first === undefined) {
-    return { kind: "held", reason: "nothing-requested", submissionId: null, requested: [], expanded: null, basket: [], gaps: [], reads: [], acceptedDemand: [], stockSimulated: false, holdId: null };
-  }
-  const found = await legacyBasketFor(source.orderId, first);
-  // No basket yet: the refusal is about the row the basket was looked up from, and only it.
-  if (!found.ok) {
-    return { kind: "held", reason: found.held, submissionId: null, requested: [first], expanded: null, basket: [], gaps: [], reads: [], acceptedDemand: [], stockSimulated: false, holdId: null };
-  }
-  const basket = found.basket.map((r) => r.id).sort((a, b) => a - b);
-  // From here on the agreement's membership is known: only the asked rows of this basket.
-  const inBasket = asked.filter((id) => basket.includes(id));
-  const reads: EvidenceRead[] = [];
-  const built = await legacyTerms(found.order, found.basket, found.all, deps, (r) => {
-    reads.push(r);
-    options.observe?.(r);
-  });
-  if (!built.ok) {
-    return {
-      kind: "held",
-      reason: built.held,
-      submissionId: null,
-      requested: inBasket,
-      expanded: null,
-      basket,
-      gaps: built.unreadable ? [built.unreadable] : [],
-      reads,
-      acceptedDemand: [],
-      stockSimulated: false,
-      holdId: null,
-    };
-  }
-
-  const a = built.terms.agreement;
-  // The submission as legacySubmissionCtes would insert it: accepted,
-  // provenance legacy, the column defaults for currency and the fence.
-  const submission: SubmissionForAdmission = {
-    id: `prospective-legacy:${source.orderId}:${basket.join(",")}`,
-    orderId: found.order.id,
-    state: "accepted",
-    tender: built.terms.tender,
-    currency: "EUR",
-    residualCents: a.residualCents,
-    holder: null,
-    admissionSeq: 0,
-    provenance: "legacy",
-  };
-  const lines: SubmissionLineRow[] = built.terms.lines.map((l) => ({
-    productsorderId: l.productsorder_id,
-    shopifyLineItemId: l.shopify_line_item_id,
-    quantity: l.quantity,
-    action: l.action,
-    newVariantId: l.new_variant_id,
-    payCents: l.pay_cents,
-    stripeFundedCents: l.stripe_funded_cents,
-    returnedCents: l.returned_cents,
-    fulfillmentLineItemId: l.fulfillment_line_item_id,
-    returnLineItemId: l.return_line_item_id,
-    reverseFulfillmentLineItemId: null,
-    settledAt: null,
-  }));
-  // Only the requested rows of this basket; the caller asks again for the rest.
-  const admitIds = expandAdmission(lines, inBasket, new Set());
-  return planFromAgreement({
+  const held = (reason: string, requested: number[], basket: number[]): PreparedAdmission => ({
+    kind: "held",
+    reason,
     submissionId: null,
-    submission,
-    lines,
-    asked: inBasket,
-    admitIds,
-    approved: new Map(),
-    existing: [],
-    order: found.order,
-    rowList: found.all,
+    requested,
+    expanded: null,
     basket,
-    // Acceptance-time semantics (stockGate.ts acceptCoverage): the would-be
-    // submission is the newest, so every open accepted promise is earlier.
-    coverage: (check) => acceptCoverage(check, options.simulatedDemand ?? []),
-    stockSimulated: true,
-    reads,
-    observe: options.observe,
-    // What `openDemandWhere` (ledger.ts) will count for it once recorded: its CAMBIO lines.
-    acceptedDemand: built.terms.lines
-      .filter((l) => l.action === "CAMBIO")
-      .map((l) => ({ variantGid: String(l.new_variant_id), quantity: l.quantity })),
+    gaps: [],
+    reads: [],
+    acceptedDemand: [],
+    stockSimulated: false,
+    holdId: null,
   });
+  const first = source.rowIds[0];
+  if (first === undefined) return held("nothing-requested", [], []);
+  const refusal = await legacyRefusalOf(source.orderId, first);
+  if (!refusal.basket) return held(refusal.held, [first], []);
+  const basket = refusal.basket;
+  return held(refusal.held, asked.filter((id) => basket.includes(id)), basket);
 }
 
 async function planFromAgreement(input: {

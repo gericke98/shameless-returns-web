@@ -206,6 +206,15 @@ export const en: Dictionary = {
     noDeliveryDate: "Please contact hello@shamelesscollective.com with your order number to return items from this order.",
     incomplete: "Please fill in every required address field.",
     invalidDelivery: "Please check the delivery address for the exchange.",
+    unpriceable: "We can't price this return or exchange online. Write to hello@shamelesscollective.com with your order number and we'll handle it for you.",
+    factsUnreadable: "We could not check our product details just now. Please try again in a few minutes.",
+    termsChanged: "The amount or your selection changed since this page loaded. Please review the updated summary and confirm again.",
+  },
+  valuation: {
+    lineUnpriceable: "We can't price this item online. Write to hello@shamelesscollective.com with your order number.",
+    lineReselect: "This replacement is no longer available. Please choose another one.",
+    amountUnavailable: "Amount on record unavailable",
+    settledByOperator: "Settled by our team",
   },
   cancel: {
     heading: "Your return",

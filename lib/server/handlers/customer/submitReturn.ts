@@ -7,14 +7,15 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { getOrderById, getOrderDeliveries } from "@/db/queries";
 import { returnWindow } from "@/lib/returnWindow";
-import { getFeeTable } from "@/db/fees";
 import { defaultMethodFor, resolveReturnMethod, type ReturnMethod } from "@/lib/returnMethods";
-import { loadBasket } from "@/lib/loadBasket";
+import { loadBasket, type PricedBasket } from "@/lib/loadBasket";
+import type { IncompleteBasket } from "@/lib/basket";
 import { resolveFee } from "@/lib/fees";
-import { feeLegsForOrder } from "@/lib/feeLegs";
+import { VariantFactsUnreadable } from "@/lib/variantFacts";
+import type { ShownTerms } from "@/lib/shownTerms";
 import { confirmSubmission, revertFinalOrder } from "@/lib/submissionConfirmation";
 import type { ProposalRefusal } from "@/lib/submissionProposal";
-import { ok, refuse, type HandlerResult } from "@/lib/actionResult";
+import { ok, refuse, refuseWith, type HandlerResult } from "@/lib/actionResult";
 import type { CustomerContext } from "@/lib/server/actions";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import { alertOps } from "@/lib/server/opsAlert";
@@ -28,54 +29,98 @@ import {
 } from "@/lib/server/returnSubmission";
 import { describeError, describeErrorWithStack } from "@/lib/describeError";
 
+const cents = z.number().int();
+const methodSchema = z.enum(["CORREOS", "AMPHORA", "SELF"]);
+
+/** What the customer was shown when they pressed submit (lib/shownTerms.ts). It can only block. */
+const shownTermsSchema = z.strictObject({
+  method: methodSchema,
+  tender: z.enum(["refund", "credit"]),
+  returnLegCents: cents,
+  outboundLegCents: cents,
+  feeCents: cents,
+  payoutCents: cents,
+  netCents: cents,
+  lines: z.array(
+    z.strictObject({
+      productsorderId: z.number().int(),
+      action: z.string(),
+      quantity: z.number().int(),
+      replacementVariantGid: z.string().nullable(),
+      returnedCents: cents,
+      replacementCents: cents,
+    })
+  ),
+});
+
 export const submitReturnInput = z.strictObject({
   expectedOrderId: z.string(),
   /** Null when no payout step was shown (nothing comes back to the customer). */
   payout: z.enum(["refund", "credit"]).nullable(),
   /** A claim: the server resolves the real lane (`decideMethod`). */
-  method: z.enum(["CORREOS", "AMPHORA", "SELF"]),
+  method: methodSchema,
+  /** R5: the terms on screen. Any difference from the server's → `terms-changed`. */
+  shownTerms: shownTermsSchema,
 });
 
 /** `outside-window` / `no-delivery-date`: the return window (lib/returnWindow.ts)
  *  is checked again here, because a customer with an earlier return keeps
- *  portal access after the window closes and must not start a new one. */
-export type SubmitReturnRefusal = ProposalRefusal | "outside-window" | "no-delivery-date";
+ *  portal access after the window closes and must not start a new one.
+ *  `unpriceable`: a selected line lacks a fact its valuation needs (V4).
+ *  `facts-unreadable`: Shopify could not be read; try again. */
+export type SubmitReturnRefusal = ProposalRefusal | "outside-window" | "no-delivery-date" | "unpriceable" | "facts-unreadable";
 
 /**
- * What the customer's claimed method actually resolves to, and the return-leg
- * price that decides whether SELF was even on offer.
+ * What the customer's claimed method actually resolves to, from the ONE
+ * valuation this submit made (V4): the return-leg price that decides whether
+ * SELF was even on offer comes from the same basket, facts and fee table the
+ * agreement is built from, never from a second read.
  *
  * Derived server-side from the order and the fee table, never from the claim —
  * the same rule `createStripeUrl` applies to the amount.
- *
- * `resolveReturnMethod` only needs the fee table to arbitrate a SELF claim —
- * every other case, including no claim at all, resolves from the address
- * alone via `defaultMethodFor`. Short-circuiting there keeps every non-SELF
- * submit exactly as cheap (one `getOrderById`, no basket, no fee lookup) as it
- * was before self-booking existed.
  */
-async function decideMethod(id: VerifiedOrderId, claimed: ReturnMethod): Promise<ReturnMethod> {
+function decideMethod(loaded: PricedBasket, claimed: ReturnMethod): ReturnMethod {
   const amphoraEnabled = process.env.AMPHORA_INTL_RETURNS_ENABLED === "true";
-
-  if (claimed !== "SELF") {
-    const order = await getOrderById(id);
-    return defaultMethodFor(order?.shippingCountry, amphoraEnabled);
-  }
-
-  const loaded = await loadBasket(id);
-  if (!loaded) return "CORREOS";
-
-  const { order, basket } = loaded;
-  const feeTable = await getFeeTable();
+  const { order } = loaded;
+  if (claimed !== "SELF") return defaultMethodFor(order.shippingCountry, amphoraEnabled);
   // Only `returnLegCents` is read here — the return method is a decision about
-  // the parcel coming back, not about where the replacement goes — but the real
-  // legs are passed rather than sameZone so that a later reader of
-  // `outboundLegCents` on this path gets the truth rather than a plausible
-  // wrong number.
-  const legs = feeLegsForOrder(feeTable, order);
-  const { returnLegCents } = resolveFee(legs, basket);
-
+  // the parcel coming back, not about where the replacement goes.
+  const { returnLegCents } = resolveFee(loaded.legs, loaded.valuation);
   return resolveReturnMethod(claimed, order.shippingCountry, amphoraEnabled, returnLegCents);
+}
+
+/**
+ * A selected line cannot be valued from its own facts (V4, rev 3 R4): one
+ * durable alert per line and fact, through the outbox, keyed so a retry or a
+ * second tab does not repeat it. This REPLACES the generic "submit refused"
+ * alert for the case: nothing drifted, a fact is missing.
+ */
+async function alertUnpriceable(id: VerifiedOrderId, orderNumber: string | null, basket: IncompleteBasket) {
+  console.error(`submitReturn: order ${id} has lines that cannot be priced: ${JSON.stringify(basket.failures)}`);
+  for (const { id: lineId, failure } of basket.failures) {
+    const variant = failure.variantId ?? "-";
+    try {
+      await enqueueOpsAlert({
+        dedupeKey: `unpriceable:${id}:${lineId}:${variant}:${failure.role}:${failure.reason}`,
+        subject: `RETURN CANNOT BE PRICED — ${orderNumber ?? `order ${id}`}`,
+        body: [
+          `The customer pressed submit on order ${orderNumber ?? id} (id ${id}) and one`,
+          `selected line could not be valued from Shopify's facts, so nothing was`,
+          `booked, saved or charged. The portal asked them to write to us.`,
+          ``,
+          `Line (productsorder id): ${lineId}`,
+          `Variant:                 ${variant}`,
+          `Which fact:              ${failure.role}`,
+          `Reason:                  ${failure.reason}`,
+          ``,
+          `Nothing was guessed. Check the variant in Shopify (deleted? no weight?`,
+          `no price? moved to another product?) and handle the return by hand.`,
+        ].join("\n"),
+      });
+    } catch (alertError) {
+      console.error("Could not queue the unpriceable alert:", describeErrorWithStack(alertError));
+    }
+  }
 }
 
 /**
@@ -162,7 +207,7 @@ async function alertSubmitRefused(id: VerifiedOrderId, isCredit: boolean | null,
 export async function submitReturnHandler(
   ctx: CustomerContext,
   input: Omit<z.infer<typeof submitReturnInput>, "expectedOrderId">
-): Promise<HandlerResult<{ navigate: string }, SubmitReturnRefusal>> {
+): Promise<HandlerResult<{ navigate: string }, SubmitReturnRefusal, { terms: ShownTerms }>> {
   const id = ctx.orderId;
   const isCredit = input.payout === null ? null : input.payout === "credit";
 
@@ -177,24 +222,57 @@ export async function submitReturnHandler(
   // the webhook, which reads the column from the database.
   await persistOrderLocale(id);
 
+  // ONE valuation for this proposal (V4): the order, the facts of the exact
+  // variants selected, and one fee table. Every money decision below — SELF
+  // eligibility, the agreement, the charge — reads it.
+  let loaded;
+  try {
+    loaded = await loadBasket(id);
+  } catch (error) {
+    // Shopify could not answer: a temporary failure, never a fallback, and no
+    // per-line alert (no fact is known to be missing).
+    if (error instanceof VariantFactsUnreadable) {
+      console.error(`submitReturn: variant facts unreadable for order ${id}: ${error.message}`);
+      return refuse("facts-unreadable");
+    }
+    throw error;
+  }
+  if (!loaded || !loaded.valuation.hasItems) {
+    await alertSubmitRefused(id, isCredit, "nothing-selected");
+    return refuse("nothing-selected");
+  }
+  if (loaded.valuation.kind === "incomplete") {
+    await alertUnpriceable(id, loaded.order.orderNumber ?? null, loaded.valuation);
+    return refuse("unpriceable");
+  }
+  const priced = loaded as PricedBasket;
+
   // Resolved and persisted before createStripeUrl for the same reason as the
   // locale above: the webhook has no session and no client state, so the row
   // is the only channel that survives the redirect.
-  let method = await decideMethod(id, input.method);
+  let method = decideMethod(priced, input.method);
   // If the write did not land, the webhook cannot know the customer chose SELF
   // — it will read a null column and book the address-derived lane. Pricing
   // must follow the lane we will actually book, or the customer pays the
   // outbound leg only and then gets a full Correos/Amphora booking on top.
   if (!(await persistReturnMethod(id, method)) && method === "SELF") {
-    const order = await getOrderById(id);
-    method = defaultMethodFor(order?.shippingCountry, process.env.AMPHORA_INTL_RETURNS_ENABLED === "true");
+    method = defaultMethodFor(priced.order.shippingCountry, process.env.AMPHORA_INTL_RETURNS_ENABLED === "true");
   }
 
   // Whether the customer owes anything is decided server-side, inside
   // createStripeUrl, which also saves the agreement as a submission. A null
   // URL means nothing to pay; the submission is then accepted right here.
-  const checkout = await createStripeUrl(id, isCredit, method);
+  const checkout = await createStripeUrl(id, priced, isCredit, method, input.shownTerms);
   if (!checkout.ok) {
+    if (checkout.reason === "terms-changed") {
+      // Not drift: the customer's screen is older than the server's terms
+      // (another tab, a price change, a method SELF could not keep). Nothing
+      // was saved or charged. The page is revalidated so it re-renders the
+      // stored selection, and the server's terms travel back for the customer
+      // to confirm again.
+      revalidatePath("/", "layout");
+      return refuseWith("terms-changed", { terms: checkout.terms });
+    }
     await alertSubmitRefused(id, isCredit, checkout.reason);
     if (checkout.reason === "payout-required") {
       // The server's basket is the truth, and this tab's may be stale (another

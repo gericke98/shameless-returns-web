@@ -61,7 +61,7 @@ export type ReconcileSources = {
   shortfallRows: () => Promise<ShortfallRow[]>;
   /** ops_alerts.accepted_at by dedupe key, for the keys asked. */
   acceptedAlerts: (keys: string[]) => Promise<Map<string, Date>>;
-  /** previewAutoApprove with uncached legacy deps; reads Shopify and Amphora stock itself. */
+  /** previewAutoApprove; reads Shopify and Amphora stock itself. */
   preview: (input: {
     orders: ReconcileOrder[];
     amphoraByOrderId: ReadonlyMap<string, ReturnMatch<ListedReturn>>;
@@ -237,7 +237,7 @@ const TIMING_NOTES = {
 const OPERATION_IDENTITY = {
   plannedIds: "not knowable before the run: settlement mints a random id per operation at admission",
   correlationKey: "submission id | kind | sorted members | amount cents | currency, on planned and existing operations alike",
-  prospectiveLimit: "a prospective legacy submission has no id until admission records it, so its key starts 'prospective:<order id>' and is matched after the run by order, kind, members, amount and currency",
+  prospectiveLimit: "rows no accepted submission owns are held legacy-unapproved (D4 = A) and plan no operation, so every planned key names a persisted submission",
 } as const;
 
 /** Admission's own sources (lib/settlement/legacyTerms.ts EvidenceGap). */

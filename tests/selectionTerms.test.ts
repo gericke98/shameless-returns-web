@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { selectionTerms, tenderFromIsCredit, type ValuedBasket } from "@/lib/selectionTerms";
+import { tenderFromIsCredit, type ValuedBasket } from "@/lib/selectionTerms";
+import { termsFor } from "./support/agreed";
 import { sameZone, UNBOUNDED_MAX_GRAMS } from "@/lib/fees";
 import type { ValuedLine } from "@/lib/basket";
 
@@ -12,6 +13,8 @@ function basket(lines: ValuedLine[]): ValuedBasket {
   const returned = lines.reduce((s, l) => s + l.returnedCents, 0);
   const replacement = lines.reduce((s, l) => s + l.replacementCents, 0);
   return {
+    kind: "complete",
+    results: [],
     returnPrice: returned / 100,
     exchangePrice: replacement / 100,
     netAmount: (returned - replacement) / 100,
@@ -19,27 +22,26 @@ function basket(lines: ValuedLine[]): ValuedBasket {
     lines,
     hasItems: lines.length > 0,
     grams: 400,
-    degraded: false,
   };
 }
 const ret = (cents: number): ValuedLine => ({
-  id: 1, action: "DEVOLUCIÓN", quantity: 1, returnedCents: cents, replacementCents: 0, degraded: false,
+  id: 1, action: "DEVOLUCIÓN", quantity: 1, returnedCents: cents, replacementCents: 0,
 });
 const swap = (cents: number, replacement: number): ValuedLine => ({
-  id: 2, action: "CAMBIO", quantity: 1, returnedCents: cents, replacementCents: replacement, degraded: false,
+  id: 2, action: "CAMBIO", quantity: 1, returnedCents: cents, replacementCents: replacement,
 });
 
 describe("selectionTerms", () => {
   it("a €28 return owes €23 back, so a payout is required and no agreement exists until it is chosen", () => {
-    const t = selectionTerms(basket([ret(2800)]), legs, "CORREOS", null);
+    const t = termsFor(basket([ret(2800)]), legs, "CORREOS", null);
     expect(t.netCents).toBe(2300);
     expect(t.payoutRequired).toBe(true);
     expect(t.agreement).toBeNull();
   });
 
   it("agrees terms in the tender actually chosen", () => {
-    const refund = selectionTerms(basket([ret(2800)]), legs, "CORREOS", "refund");
-    const credit = selectionTerms(basket([ret(2800)]), legs, "CORREOS", "credit");
+    const refund = termsFor(basket([ret(2800)]), legs, "CORREOS", "refund");
+    const credit = termsFor(basket([ret(2800)]), legs, "CORREOS", "credit");
     expect(refund.agreement?.tender).toBe("refund");
     expect(refund.agreement?.owedCents).toBe(2300);
     expect(credit.agreement?.tender).toBe("credit");
@@ -47,7 +49,7 @@ describe("selectionTerms", () => {
   });
 
   it("an even swap owes nothing back: no payout, and the agreement exists without a choice", () => {
-    const t = selectionTerms(basket([swap(3000, 3000)]), legs, "CORREOS", null);
+    const t = termsFor(basket([swap(3000, 3000)]), legs, "CORREOS", null);
     expect(t.payoutRequired).toBe(false);
     expect(t.agreement).not.toBeNull();
     expect(t.agreement?.stripeChargeCents).toBe(700);
@@ -59,8 +61,8 @@ describe("selectionTerms", () => {
     // €3 cheaper swap: worth €3 back before the fee, so Rule A charges the
     // €5 return fee, which is all return leg.
     const b = basket([swap(3000, 2700)]);
-    const ours = selectionTerms(b, legs, "CORREOS", null);
-    const self = selectionTerms(b, legs, "SELF", null);
+    const ours = termsFor(b, legs, "CORREOS", null);
+    const self = termsFor(b, legs, "SELF", null);
     expect(ours.netCents).toBe(-200);
     expect(ours.payoutRequired).toBe(false);
     expect(self.netCents).toBe(300); // their own courier: no leg charged
@@ -69,7 +71,7 @@ describe("selectionTerms", () => {
   });
 
   it("an empty basket has no fee and nothing to choose", () => {
-    const t = selectionTerms(basket([]), legs, "CORREOS", null);
+    const t = termsFor(basket([]), legs, "CORREOS", null);
     expect(t.fee.feeCents).toBe(0);
     expect(t.payoutRequired).toBe(false);
   });

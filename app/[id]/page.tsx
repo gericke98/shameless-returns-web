@@ -1,4 +1,7 @@
-import { getOrderById, getProduct, getProducts } from "@/db/queries";
+import { getOrderById, getProduct, getProducts, readVariantFacts } from "@/db/queries";
+import { defaultMethodFor } from "@/lib/returnMethods";
+import { factIdsFor } from "@/lib/basket";
+import { readConfirmedAmounts } from "@/lib/server/confirmedAmounts";
 import { ClientOrder } from "./clientOrder";
 import { redirect } from "next/navigation";
 import { getFeeTable } from "@/db/fees";
@@ -37,12 +40,22 @@ async function fetchOrderWithProducts(orderId: string) {
     return null;
   }
 
+  // ONE read per product (rev 4.5 F3): two lines of the same garment share
+  // the same product, so the picker and its offer facts have one source for it.
+  const reads = new Map<string, ReturnType<typeof getProduct>>();
+  const productOf = (id: string) => {
+    if (!reads.has(id)) reads.set(id, getProduct(id));
+    return reads.get(id)!;
+  };
   const productsWithDetails = await Promise.all(
     order.products.map(async (product) => {
-      const productDetails = await getProduct(product.productId.toString());
+      // Display only (image, title, the picker's sizes of the same garment).
+      // Null when Shopify no longer has the product: the line still renders,
+      // and its valuation refuses it from the facts (original-absent).
+      const productDetails = await productOf(product.productId.toString());
       return {
         ...product,
-        newp: productDetails,
+        newp: productDetails ?? undefined,
       };
     })
   );
@@ -66,14 +79,29 @@ export default async function OrderPage(props: OrderPageProps) {
   }
 
   const orderData = await fetchOrderWithProducts(params.id);
-  // Raw catalogue. Replacement prices are per-line; see lib/replacementPricing.ts.
-  const allProducts = await getProducts();
 
   if (!orderData) {
     redirect("/");
   }
 
+  // The OFFER: what a customer may choose as a replacement (ACTIVE products).
+  // It feeds the picker only. Prices and weights come from the facts below.
+  const allProducts = await getProducts();
+  // The FACTS, read once, after the access check: every line's original
+  // variant and every saved replacement, by exact id (V5). Serializable, so
+  // the wizard values the basket with the same function the server charges
+  // from. A Shopify failure throws, as any other read here does.
+  const facts = await readVariantFacts(factIdsFor(orderData.products));
+  // A confirmed line shows what was persisted for it, never a live price (R6).
+  const confirmedAmounts = orderData.products.some((line: any) => line?.confirmed === true)
+    ? await readConfirmedAmounts(orderData.id)
+    : {};
+
   const feeTable = await getFeeTable();
+  // Our lane for this order, resolved here as submit resolves it
+  // (lib/server/handlers/customer/submitReturn.ts `decideMethod`), so the
+  // terms the customer confirms bind the method that will be booked (R5).
+  const defaultMethod = defaultMethodFor(orderData.shippingCountry, process.env.AMPHORA_INTL_RETURNS_ENABLED === "true");
 
   const locale = await requestLocale();
 
@@ -110,6 +138,9 @@ export default async function OrderPage(props: OrderPageProps) {
           order={orderData}
           id={orderData.id}
           allProducts={allProducts}
+          facts={facts}
+          confirmedAmounts={confirmedAmounts}
+          defaultMethod={defaultMethod}
           statusPanel={statusPanel}
         />
       </FeesProvider>

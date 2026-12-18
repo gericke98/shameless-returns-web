@@ -289,44 +289,68 @@ describe("prepareAdmission — prospective legacy source", () => {
       "300"
     );
   }
-  const deps = { feeTable: async () => ({}), catalogue: async () => [] };
+  /** Every Shopify call the preparation makes, by operation name. */
+  function countShopify(): string[] {
+    const calls: string[] = [];
+    const answer = answers.SettlementAdmissionReturn;
+    answers.SettlementAdmissionReturn = (v: any) => {
+      calls.push("SettlementAdmissionReturn");
+      return answer(v);
+    };
+    return calls;
+  }
 
-  it("builds the legacy terms in memory and plans from them, inserting nothing", async () => {
-    await legacyRows({ credit: true });
-    const before = await writes();
-    const { prepareAdmission } = await admission();
-    const prepared = await prepareAdmission({ kind: "prospective-legacy", orderId: "300", rowIds: [31] }, [31], deps);
-    expect(await writes()).toEqual(before);
-    expect(prepared).toMatchObject({ kind: "plan", submissionId: null, requested: [31], expanded: [31], basket: [31, 32], existing: [] });
-    expect(prepared.kind === "plan" && prepared.ops.map((o) => [o.kind, o.members])).toEqual([
-      ["process_goods", [31]],
-      ["gift_card", [31]],
-    ]);
+  it("D4 = A: a legacy basket with no approved terms is held legacy-unapproved from the database alone — no read, no gap, no demand, nothing written", async () => {
+    for (const credit of [true, false]) {
+      await env.reset();
+      await legacyRows({ credit });
+      const calls = countShopify();
+      const before = await writes();
+      const { prepareAdmission } = await admission();
+      const prepared = await prepareAdmission({ kind: "prospective-legacy", orderId: "300", rowIds: [31] }, [31]);
+      expect(await writes()).toEqual(before);
+      expect(prepared).toEqual({
+        kind: "held",
+        reason: "legacy-unapproved",
+        submissionId: null,
+        requested: [31],
+        expanded: null,
+        basket: [31, 32],
+        gaps: [],
+        reads: [],
+        acceptedDemand: [],
+        stockSimulated: false,
+        holdId: null,
+      });
+      expect(calls).toEqual([]);
+      expect(stock.reads).toBe(0);
+    }
   });
 
   it("refuses with legacy.ts's own reasons", async () => {
     await legacyRows();
     await q(`UPDATE productsorder SET refunded = true WHERE id = 31`);
     const { prepareAdmission } = await admission();
-    expect(await prepareAdmission({ kind: "prospective-legacy", orderId: "300", rowIds: [31] }, [31], deps)).toMatchObject({
+    expect(await prepareAdmission({ kind: "prospective-legacy", orderId: "300", rowIds: [31] }, [31])).toMatchObject({
       kind: "held",
       reason: "already-refunded",
       submissionId: null,
     });
-    expect(await prepareAdmission({ kind: "prospective-legacy", orderId: "999", rowIds: [32] }, [32], deps)).toMatchObject({
+    expect(await prepareAdmission({ kind: "prospective-legacy", orderId: "999", rowIds: [32] }, [32])).toMatchObject({
       kind: "held",
       reason: "no-such-line",
     });
   });
 
-  it("the stock check of a prospective exchange is a simulation of acceptance now, and writes no hold", async () => {
+  it("an exchange basket is held the same way: no stock check, no simulated or accepted demand, no hold written", async () => {
     await legacyRows();
     await q(`UPDATE productsorder SET action = 'CAMBIO', new_variant_id = $1 WHERE id = 31`, [V]);
     stock.available[V] = 0;
     const before = await writes();
     const { prepareAdmission } = await admission();
-    const prepared = await prepareAdmission({ kind: "prospective-legacy", orderId: "300", rowIds: [32] }, [32], deps);
-    expect(prepared).toMatchObject({ kind: "stock-short", submissionId: null, stockSimulated: true, expanded: [31, 32] });
+    const prepared = await prepareAdmission({ kind: "prospective-legacy", orderId: "300", rowIds: [32] }, [32]);
+    expect(prepared).toMatchObject({ kind: "held", reason: "legacy-unapproved", requested: [32], basket: [31, 32], expanded: null, stockSimulated: false, acceptedDemand: [] });
+    expect(stock.reads).toBe(0);
     expect(await writes()).toEqual(before);
   });
 });
@@ -361,10 +385,7 @@ describe("prepareAdmission — exact membership on every refusal (review F7)", (
     await reconciledRow("400", 41);
     const { prepareAdmission } = await admission();
     expect(
-      await prepareAdmission({ kind: "prospective-legacy", orderId: "400", rowIds: [41, 42] }, [41, 42], {
-        feeTable: async () => ({}),
-        catalogue: async () => [],
-      })
+      await prepareAdmission({ kind: "prospective-legacy", orderId: "400", rowIds: [41, 42] }, [41, 42])
     ).toEqual({ kind: "held", reason: "reconciliation-done", submissionId: null, requested: [41], expanded: null, basket: [], gaps: [], reads: [], acceptedDemand: [], stockSimulated: false, holdId: null });
   });
 
@@ -534,7 +555,6 @@ describe("operationsTouchingRows — the ledger's execution eligibility, read wi
 });
 
 describe("protected submissions — read by their own ids, even when the outstanding query drops them (review F2)", () => {
-  const deps = { feeTable: async () => ({}), catalogue: async () => [] };
   async function settledByHand(lines = [line(1)]) {
     const s = await seeded({ lines });
     const holds = await import("@/lib/settlement/holdResolution");
@@ -550,7 +570,7 @@ describe("protected submissions — read by their own ids, even when the outstan
   const judge = async (entry: { submissionId: string; expectedHoldId: string | null }) => {
     const { judgeProtection } = await import("@/lib/server/protectedSubmissions");
     const { readProtectedEvidence } = await import("@/lib/server/protectedSubmissionsRead");
-    return judgeProtection(entry, await readProtectedEvidence(entry, deps));
+    return judgeProtection(entry, await readProtectedEvidence(entry));
   };
 
   it("a hand-settled submission whose order the outstanding query no longer returns is shown, and protected", async () => {
@@ -601,7 +621,6 @@ describe("protected submissions — read by their own ids, even when the outstan
 });
 
 describe("Codex P0-1 — every required read's missing evidence reaches the reconciliation, which is then not COMPLETE", () => {
-  const deps = { feeTable: async () => ({}), catalogue: async () => [] };
   const listed = (orderId: string) => ({
     id: `RET ${orderId}1`, order_id: `SHP ${orderId}`, name: `#${orderId}`, external_id: orderId,
     internal_status: "RECEIVED",
@@ -609,9 +628,10 @@ describe("Codex P0-1 — every required read's missing evidence reaches the reco
     carrier: null, carrier_number: null, carrier_url: null, items: [{ sku: "SKU-V", product_id: null, quantity: "1", quantity_received: "1" }],
   });
   /** The real reconciliation over the real preview (real prepareAdmission on PGlite); only Amphora's listing and Shopify's batch reads are stubbed. */
-  async function reconcile(orderId: string, previewDeps: typeof deps = deps) {
+  async function reconcile(orderId: string) {
     const { runReconciliation } = await import("@/lib/server/amphoraReconciliation");
     const { previewAutoApprove } = await import("@/lib/server/autoApprovePreview");
+    const { systemTarget } = await import("@/lib/server/identity");
     const { getOrdersWithUnsettledReturns } = await import("@/db/queries");
     const record = listed(orderId) as any;
     return runReconciliation(
@@ -623,7 +643,7 @@ describe("Codex P0-1 — every required read's missing evidence reaches the reco
         shopifyReturnStatuses: async (ids) => Object.fromEntries(ids.map((id) => [id, "OPEN"])),
         shortfallRows: async () => [],
         acceptedAlerts: async () => new Map(),
-        preview: (input) => previewAutoApprove({ ...input, graceDays: 0, cap: 25, deps: previewDeps }),
+        preview: (input) => previewAutoApprove({ ...input, graceDays: 0, cap: 25, orderTarget: (orderId) => systemTarget(orderId, "test") }),
         now: () => new Date("2026-12-14T12:00:00Z"),
         config: { cap: 25, graceDays: 0 },
         protectedList: [],
@@ -636,24 +656,24 @@ describe("Codex P0-1 — every required read's missing evidence reaches the reco
   const admissionGaps = (report: Awaited<ReturnType<typeof reconcile>>) => report.incompleteBecause.filter((w) => w.startsWith("admission evidence"));
 
   it("Codex P2: a preparation that throws after its first read still reports that read, by its call id", async () => {
-    await q(`INSERT INTO orders (id, order_number, shipping_country, email) VALUES ('300', '#300', 'Spain', 'c@example.com')`);
-    await q(
-      `INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price, quantity,
-         changed, action, confirmed, return_id, return_line_item_id, transaction_id, credit)
-       VALUES (31, '300', '7031', 'p', 't', 'M', 'v', '50.00', 1, false, 'DEVOLUCIÓN', true, 'gid://shopify/Return/1',
-               'gid://shopify/ReturnLineItem/31', 'gid://shopify/OrderTransaction/7', false)`
-    );
-    shopifyReturn([{ productsorderId: 31, quantity: 1, returnLineItemId: "gid://shopify/ReturnLineItem/31", fulfillmentLineItemId: "gid://shopify/FulfillmentLineItem/31" }], "300");
+    // A persisted exchange: the return is read, then the stock read THROWS
+    // (not an unreadable answer) — the preparation fails after its first read.
+    const s = await seeded({ lines: [exchangeLine(1)] });
+    stock.available = new Proxy({} as Record<string, number>, {
+      get: () => {
+        throw new Error("stock reader crashed");
+      },
+    });
     const err = vi.spyOn(console, "error").mockImplementation(() => {});
-    const failingFees = { ...deps, feeTable: async (): Promise<never> => { throw new Error("fee table unreachable"); } };
-    const report = await reconcile("300", failingFees as any);
+    const report = await reconcile(s.orderId);
     err.mockRestore();
     expect(report.status).toBe("INCOMPLETE");
     expect(report.autoApprove!.orders[0].error).not.toBeNull();
     expect(report.autoApprove!.evidenceCalls.map((c) => [c.source, c.asked, c.outcome])).toEqual([
       ["shopify-return", ["gid://shopify/Return/1"], "answered"],
+      ["amphora-stock", [V], "threw"],
     ]);
-    expect(report.sources.find((s) => s.source === "admission:shopify-return")).toMatchObject({ required: true, attempted: true, calls: 1 });
+    expect(report.sources.find((x) => x.source === "admission:shopify-return")).toMatchObject({ required: true, attempted: true, calls: 1 });
   });
 
   it("a Shopify return that answered 'none' is a missing gap; the armed run still refuses", async () => {
@@ -695,7 +715,7 @@ describe("Codex P0-1 — every required read's missing evidence reaches the reco
     await q(`INSERT INTO orders (id, order_number, exchange_of) VALUES ('50', '#50', $1)`, [s.orderId]);
     await q(`UPDATE orders SET exchange_of = '50' WHERE id = $1`, [s.orderId]);
     const { prepareAdmission } = await admission();
-    expect(await prepareAdmission({ kind: "persisted", submissionId: s.id }, [1], deps)).toMatchObject({
+    expect(await prepareAdmission({ kind: "persisted", submissionId: s.id }, [1])).toMatchObject({
       kind: "held",
       reason: "root-unresolvable",
       gaps: [],
@@ -775,8 +795,7 @@ describe("readOperatorHoldRoster — the authoritative roster, from settlement_h
   });
 });
 
-describe("Codex P1 — a prospective exchange's stock check sees the demand the simulated run already accepted", () => {
-  const deps = { feeTable: async () => ({}), catalogue: async () => [] };
+describe("D4 = A in the preview — rows no accepted submission owns are held before the cap, with no simulated demand (plan rev 4.3 #8)", () => {
   /** One confirmed pre-S1 exchange row (CAMBIO for V) per order, each on its own Shopify return, no submission. */
   async function legacyExchange(orderId: string, po: number) {
     await q(`INSERT INTO orders (id, order_number, shipping_name, shipping_address1, shipping_zip, shipping_city, shipping_province,
@@ -823,6 +842,7 @@ describe("Codex P1 — a prospective exchange's stock check sees the demand the 
   });
   async function preview(cap: number) {
     const { previewAutoApprove } = await import("@/lib/server/autoApprovePreview");
+    const { systemTarget } = await import("@/lib/server/identity");
     const orders = [
       { id: "300", orderNumber: "#300", products: [{ id: 31, variant_id: "v", quantity: 1, return_id: "gid://shopify/Return/300", refunded: false, confirmed: true }] },
       { id: "400", orderNumber: "#400", products: [{ id: 41, variant_id: "v", quantity: 1, return_id: "gid://shopify/Return/400", refunded: false, confirmed: true }] },
@@ -835,7 +855,7 @@ describe("Codex P1 — a prospective exchange's stock check sees the demand the 
       now: new Date("2026-12-14T12:00:00Z"),
       graceDays: 0,
       cap,
-      deps,
+      orderTarget: (orderId) => systemTarget(orderId, "test"),
     });
   }
   beforeEach(async () => {
@@ -847,37 +867,32 @@ describe("Codex P1 — a prospective exchange's stock check sees the demand the 
     stock.available[V] = 1;
   });
 
-  it("uncapped: the second exchange for the last unit is short, because the first one's recorded submission promised it", async () => {
+  it("uncapped: each legacy exchange is held legacy-unapproved — no stock read, no simulated or accepted demand", async () => {
     const report = await preview(25);
-    const [first, second] = report.orders.map((o) => o.submissions[0]);
-    expect(first).toMatchObject({ outcome: "plan", simulatedEarlier: [], acceptedDemand: [{ variantGid: V, quantity: 1 }] });
-    expect(second).toMatchObject({ outcome: "stock-short", stockSimulated: true, simulatedEarlier: ["prospective:300:31"] });
-    expect(second.stockShort).toEqual([expect.objectContaining({ need: 1, available: 1, earlier: 1 })]);
-    // Each alone would plan: only the simulated acceptance order makes the second short.
-    const { prepareAdmission } = await admission();
-    expect(await prepareAdmission({ kind: "prospective-legacy", orderId: "400", rowIds: [41] }, [41], deps)).toMatchObject({ kind: "plan" });
-  });
-
-  it("capped: the forecast simulates its own acceptance order — with cap 1 only the first is admitted, and it alone holds the unit", async () => {
-    const report = await preview(1);
-    expect(report.forecast.admissions.map((a) => [a.orderId, a.submission.outcome, a.submission.simulatedEarlier])).toEqual([
-      ["300", "plan", []],
+    expect(report.orders.map((o) => o.submissions.map((x) => [x.source, x.outcome, x.heldReason, x.stockSimulated, x.simulatedEarlier, x.acceptedDemand]))).toEqual([
+      [["prospective-legacy", "held", "legacy-unapproved", false, [], []]],
+      [["prospective-legacy", "held", "legacy-unapproved", false, [], []]],
     ]);
-    // The uncapped walk's demand does not leak into the capped one, nor the reverse.
-    expect(report.orders[1].submissions[0]).toMatchObject({ outcome: "stock-short", simulatedEarlier: ["prospective:300:31"] });
+    expect(stock.reads).toBe(0);
+    expect(report.evidenceCalls).toEqual([]);
   });
 
-  it("a failed prospective stock read is held, and still says its coverage was simulated", async () => {
-    stock.failure = { kind: "amphora-http", status: 503 };
-    const report = await preview(25);
-    expect(report.orders[0].submissions[0]).toMatchObject({
-      source: "prospective-legacy", outcome: "held", heldReason: "stock-unreadable:amphora-http:503", stockSimulated: true,
-    });
-  });
-
-  it("capped: the row past the cap is listed as not reached, with no outcome predicted for it", async () => {
+  it("capped: held rows take no place under the cap — cap 1 still classifies both, counts nothing and leaves nothing unreached", async () => {
     const report = await preview(1);
-    expect(report.forecast.notReached).toEqual([{ order: "#400", orderId: "400", rows: [41] }]);
+    expect(report.forecast.admissions.map((a) => [a.orderId, a.requested, a.submission.outcome, a.submission.heldReason, a.countsLines])).toEqual([
+      ["300", [31], "held", "legacy-unapproved", 0],
+      ["400", [41], "held", "legacy-unapproved", 0],
+    ]);
+    expect(report.forecast).toMatchObject({ lines: 0, capped: false, notReached: [] });
     expect(report.forecast).not.toHaveProperty("contingent");
+  });
+
+  it("cap 0: a held row is still classified, never 'not reached'", async () => {
+    const report = await preview(0);
+    expect(report.forecast.admissions.map((a) => [a.orderId, a.submission.heldReason])).toEqual([
+      ["300", "legacy-unapproved"],
+      ["400", "legacy-unapproved"],
+    ]);
+    expect(report.forecast.notReached).toEqual([]);
   });
 });

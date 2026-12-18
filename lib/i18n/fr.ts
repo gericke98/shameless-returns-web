@@ -212,6 +212,15 @@ export const fr: Dictionary = {
       "Écrivez-nous à hello@shamelesscollective.com avec votre numéro de commande pour retourner des articles de cette commande.",
     incomplete: "Remplissez tous les champs obligatoires de l'adresse.",
     invalidDelivery: "Vérifiez l'adresse de livraison de l'échange.",
+    unpriceable: "Nous ne pouvons pas calculer le montant de ce retour ou de cet échange en ligne. Écrivez-nous à hello@shamelesscollective.com avec votre numéro de commande et nous nous en occupons.",
+    factsUnreadable: "Nous n'avons pas pu vérifier les informations produit pour le moment. Réessayez dans quelques minutes.",
+    termsChanged: "Le montant ou votre sélection a changé depuis le chargement de cette page. Vérifiez le récapitulatif mis à jour et confirmez à nouveau.",
+  },
+  valuation: {
+    lineUnpriceable: "Nous ne pouvons pas calculer le montant de cet article en ligne. Écrivez-nous à hello@shamelesscollective.com avec votre numéro de commande.",
+    lineReselect: "Cet article d'échange n'est plus disponible. Choisissez-en un autre.",
+    amountUnavailable: "Montant enregistré indisponible",
+    settledByOperator: "Traité par notre équipe",
   },
   cancel: {
     heading: "Votre retour",

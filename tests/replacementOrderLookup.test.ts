@@ -128,13 +128,12 @@ describe("planReplacementOrder", () => {
         const price = out.priceByLineItem["35000000000001"];
         // How every reader values a stored row (lib/basket.ts valueLine).
         const { valueLine } = await import("@/lib/basket");
-        const { indexCatalogue } = await import("@/lib/replacementPricing");
+        const { fact, factsOf } = await import("./support/facts");
         const valued = valueLine(
-          { id: 1, action: "DEVOLUCIÓN", price: String(Number(price)), quantity } as any,
-          indexCatalogue([] as any),
-          null
+          { id: 1, action: "DEVOLUCIÓN", productId: "1", variant_id: "11", price: String(Number(price)), quantity } as any,
+          factsOf(fact(11, 1))
         );
-        expect(valued.returnedCents).toBe(3101);
+        expect(valued.ok && valued.line.returnedCents).toBe(3101);
       }
     );
   });

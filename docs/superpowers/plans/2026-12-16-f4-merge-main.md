@@ -688,8 +688,9 @@ Checked in this session against the code (not the earlier write-up):
 - 429 (**A/B for Santi, R5-D1**). A (recommended): keep the reader's existing typed failure (`http 429`, unreadable),
   no automatic retry. The load that caused it is gone (about 31 requests a pass, read first, so a failure costs
   seconds and the operator re-runs). B: a new `throttled` failure kind with a bounded backoff that honours
-  Retry-After. Against B: the spec documents neither, the gateway's 429 carries no Retry-After in what we saw
-  (`amph-h.txt`), and a retry in the shared reader would also change every cron's reads.
+  Retry-After. Against B: the spec documents neither; whether the gateway's 429 carries Retry-After is UNKNOWN (no
+  429's headers were captured: `amph-h.txt` is a 200); and a retry in the shared reader would also change every
+  cron's reads.
 
 **Runbook.** `import-record` runs `cutover-registrations --phase record --write`. `tests/cutoverRunbook.test.ts` and
 the D1-A sequence test use the new phase.

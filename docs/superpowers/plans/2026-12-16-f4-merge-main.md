@@ -764,7 +764,17 @@ key-only and nudge-only orders in the census, typed held for unreadable SKUs and
 ## Main tonight (#63, #64) vs F4: conflicts (read-only, 18 Dec)
 
 Checked by `git merge-tree --write-tree --name-only` against `origin/fix/original-variant-facts` (#63, 26b5ec6) and
-`origin/feat/remove-self-option` (#64, a769c41); both fork from 0e671df. Nothing merged.
+`origin/feat/remove-self-option` (#64, a769c41); both fork from 0e671df. Nothing merged INTO F4.
+
+**Superseded in part (18 Dec, 06:50Z, `git fetch`; the rehearsal-2 branch):** both PRs are MERGED to main — #63 at
+`36d2844` (05:43Z), #64 at `c5d9f55` (06:18Z, after merging #63 into it at `3528cb7`). `origin/main` is `c5d9f55`. The
+"#63 and #64 conflict with each other" item is resolved on main. Production ALREADY HAS 0016b: the rehearsal-2 branch,
+created from prod `main` at about 06:00Z, has `submission_lines.carried_cents NOT NULL` and `legacy_terms_approvals`
+(read with `psql` on the branch). So F4's legacy writer fails on production data TODAY, not only after the merge:
+rehearsal 2's `import-record` threw `23502 null value in column "carried_cents"` (see "B8 rehearsal 2"). Main also
+fixed the dated window test (`a769c41`, "pin the clock in the 15-day refusal test"). Against `c5d9f55`
+(`git merge-tree --write-tree --name-only HEAD origin/main`, F4 at `b8de3f5`): 57 conflicted files, 43 content and 14
+modify/delete (the PR-head counts below are kept for the per-PR attribution).
 - **Text conflicts:** F4+#63: 56 files (42 content, 13 F4-deleted/#63-modified — strayEligibility, amphoraReconciliation,
   autoApprovePreview, protectedSubmissionsRead, reconcile-amphora-listing and 8 tests — and 1 #63-deleted/F4-modified
   test). F4+#64: 9 files (asyncButton, wizardContext, portalWizard, submitReturn, payments, returnSubmission,

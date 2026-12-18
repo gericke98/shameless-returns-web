@@ -867,3 +867,136 @@ Left open (each recorded, none blocks rehearsal 2 as a diagnostic, all block cut
   the `no-sku` verdict (D5 = B, measured by the stock-backfill step).
 - **Proof gaps:** no two-connection test of concurrent captures (the row lock is the mechanism; PGlite is one
   connection); the 429 test covers the name read only.
+
+
+## B8 rehearsal 2 — 18 Dec 2026, branch `b8-rehearsal-2`, code `3da1ebc` (diagnostic, D5 = B)
+
+**Branch and isolation.** `b8-rehearsal-2` = `br-super-cell-a2ugc9tl`, endpoint `ep-misty-cloud-a2fls48z`, child of
+prod `main` (`br-cold-leaf-a2sgy8rh`) created about 06:00Z. Kept for inspection, like `b8-rehearsal`
+(`br-shy-frost-a2itp9jk`, untouched). Same isolation as rehearsal 1: every command through a wrapper that refuses
+any `DATABASE_URL` host but the branch, and a Node preload guard that refuses any Neon target but the branch, any
+non-GET to a provider, any Shopify mutation, and Postmark / Correos / Gmail; it logs every outbound request. Self-test
+before any step: a Stripe POST, a Shopify mutation, an Amphora POST and PATCH, Postmark, Correos, the prod host and the
+rehearsal-1 branch were all refused. The env is a 0600 scratchpad file (prod's minus the senders, `DATABASE_URL` the
+branch); nothing was copied into the worktree. No deploy, no push, no Vercel change. Production was only read (the
+live Shopify / Amphora / Stripe APIs by GET and GraphQL queries).
+
+**Mechanical rules — REHEARSAL ONLY, NOT REAL DECISIONS** (each recorded on the branch with the evidence text "B8
+rehearsal 2 rule … (not a real decision)"; scripts in the scratchpad `b8r2/tools/`):
+- decide (rule v1, rehearsal 1's): accept a suggested method; else the order's one live-submission method; else
+  dispose each Shopify return (`historical-settled` if every row of the order is refunded, else `never-shipped`);
+  an orphan Amphora record / label merges into the order's single decided parcel, else is disposed
+  (`duplicate-record` / `never-shipped`).
+- fix-ups after the first recording (rule v2): a held decision on a CANCELED / DECLINED Shopify return → dispose the
+  return `never-shipped` (retires the decision); the one CLOSED held parcel → all three subjects
+  `historical-settled`; postcondition e → `awaiting-registration`; f → `bind-shortfall` to the order's registration
+  whose decision names the shortfall's Shopify return (or its only one); h → `dispose --row … no-payment-decided`.
+- bind: the sheet's suggested payment; else `free` when the order has no Stripe payment evidence; the suggested
+  notification on a recorded parcel.
+- **Rehearsal-only schema shim** (F-B8-5 below): a BEFORE INSERT trigger on `submission_lines` that sets
+  `carried_cents := returned_cents` when F4 leaves it NULL — exactly what main's 0016b backfill gave every pre-#63 row.
+  Branch only; the real fix is the main → F4 merge.
+
+**Steps** (outputs in the scratchpad `b8r2/out/`; times UTC):
+
+| # | Step | Result | Evidence |
+|---|---|---|---|
+| 1 | verify-0016a | PASS | 2 rows |
+| 2 | stray-command (main@0e671df) | PASS | `--list`: 0 eligible |
+| 3 | stray-gate | PASS | census 0, audit 0, 0017 duplicate checks 0 |
+| 4 | 0017, 0018 | PASS | `psql --single-transaction`, exit 0 |
+| 5 | import-evidence | PASS | dry (code before `3da1ebc`): 905 orders, 2574 items, 0 failed, 06:02:38–06:17:27; **28 Amphora GETs for the whole census** (rehearsal 1: about 1300 per pass). `--write` (`3da1ebc`): 905 captured, 2574 stored, 0 failed, 0 drift, exit 0, 06:17:57–06:37:26. 905 = rehearsal 1's 904 + #313438 (F-B8-2's notified-only order, now in the census) |
+| 6 | decide | PASS (mechanics) | sheet 1669 rows. Rule v1: 421 suggested methods accepted, 30 from a live submission, 19 orphans merged, 576 dispositions (346 returns `historical-settled`, 179 `never-shipped`, 40 records `duplicate-record`, 11 labels `never-shipped`). `decide` dry then `--write`: 451 decided, 0 refused; dispositions 576/576 exit 0 |
+| 7a | import-record, run 1 | **FAIL (F-B8-5)** | 6 recorded, then `23502 null value in column "carried_cents" of relation "submission_lines"` from `legacyParcel.ts:364`. Production has main's 0016b (#63) |
+| 7b | import-record, run 2 (with the rehearsal shim) | exit 1, as designed | 06:47–07:25:57 (39 min): 427 recorded, 24 `held:manifest-mismatch` (typed, the pass went on); b 0, c 26, d 0, e 13, f 2, g 0, h 33 |
+| 7c | fix-ups (rule v2) | PASS | 74 `registration-ops` commands, 0 non-zero: 24 returns + 1 record + 1 label disposed, 13 `awaiting-registration`, 33 rows disposed, 2 shortfalls bound |
+| 7d | import-record, run 3 | **PASS** | exit 0, 07:28:29–07:36:38 (8 min with nothing to record): b–h all 0; shortfalls unmatched: none |
+| 8 | evidence-drift (`--phase verify`, new) | **PASS** | 905 captured = census, 0 failed, 0 drift since the 06:18–06:37 capture; exit 0, 07:37:21–07:52:07 |
+| 9 | 0019, 0020 | PASS | 0019's VALIDATE passed (every shortfall bound) |
+| 10 | tracking-collisions | PASS | 0 rows |
+| 11 | 0021, 0022, 0023 | PASS | exit 0 |
+| 12 | payment-evidence | PASS | dry: 140 PaymentIntents read, j 178 (before the write); `--write`: 140 stored, j 38, k 0 |
+| 13 | bind | PASS | sheet rule: 11 suggested payments, 27 `free` (no Stripe evidence), notifications as suggested. Dry: 1 refused (the parcel whose decision rule v2 retired — its notification removed from the sheet); `--write`: 0 refused (363 parcels bound: 38 payments — 27 free, 11 paid — and 348 notifications; 88 nothing to bind), 08:13–08:21. `--phase payments`: j 0, k 0, exit 0 |
+| 14 | 0024, 0025 | PASS | exit 0 |
+| 15 | drain-registration-commands | PASS | 0 rows |
+| 16 | 0026 … 0031 | PASS | exit 0 each |
+| 17 | 0032 … 0037 | PASS | censuses first: 0032 duplicate holds 0; 0034 registrations with a stored count 0 (after: 0 stored, 0 counted); 0035 admissions 0. Exit 0 each |
+| 18 | residual-decisions: census | PASS | `reconcile-legacy --population residual-census --write`, 08:29:42–09:01: 632 settled lines (515 paid, 60 unpaid, 43 null-action, 9 ambiguous, 5 needs-human); **91 admit a payment** (60 unpaid, 31 swap); 632 recorded |
+| 18b | residual-decisions: approvals | PASS after a re-pick (finding F-B8-6) | Approvals v1 (rows 241, 249, 205) refused `no-parcel-decision`: **75 of the 91 rows that admit a payment sit on Shopify returns the decide rule disposed** (33 `historical-settled`, 42 `never-shipped`). Approvals v2 on rows whose return has a recorded parcel (944 = 6325 cents, 983 = 4500, 923 = 250): 3 recorded through `recordApprovedLegacySubmission` (09:32–09:58:58), so the second consumer of F-B8-1 is fixed. The other 88 disposed `no-payment-decided`, exit 0 |
+| 19 | residual-payments | PASS | bind of the 3 new submissions (2 `free`, 1 a PaymentIntent from the sheet); j 0, k 0 |
+| 20 | stock-backfill | PASS | dry: 63 lines (58 HOLD, 5 SHORT, 0 NO-SKU); `--write`: 58 holds, 5 short (alerts queued in the branch DB only, nothing sent); dry 2: 0 lines |
+| 21 | final-postconditions, round 1 | FAIL, as data | a 23 (unrefunded confirmed rows on returns disposed `never-shipped`, some with a "received" notification), l 69 (notifications on disposed or unrecorded parcels), the rest 0. Fixed by 23 `dispose --row … no-payment-decided` and 69 `dispose-notification` (92 commands, 0 non-zero). Same root as F-B8-6 |
+| 22 | collection | PASS (converges) | census: 92 parcels, 62 to plan; apply: 61 planned, 30 skipped, 1 refused `not-collectible` (the census planned from the DB status, the Amphora read-back said RECEIVED; apply stored that observation); census 2: 30 parcels, 0 to plan; apply 2: 30 skipped, exit 0 |
+| 23 | final-postconditions | **PASS** | `--phase final --json`, 10:10:57–10:11:03: a–l all 0; ops item `unboundPayments` 60 |
+| 24 | activation-config | recorded (local) | `out/activation-config.json`: `AUTO_APPROVE_MAX_PER_RUN` "5", `AUTO_APPROVE_GRACE_DAYS` "2". **Grace 2 is the code fallback (`lib/server/autoApproveConfig.ts:27`), rehearsal only; the real value is Santi's.** No Vercel change |
+| 25 | prearm-report | INCOMPLETE (exit 2), as expected | 10:11:15–10:12:59. Sources ok except `decisions` (20 decisions with evidence incomplete, 0 threw) and `protected-roster` (12 problems = the 3 unresolved operator holds × 4 checks: hold not resolved by hand, lines not marked refunded, admission refuses on a hold not resolved). 187 candidates: 106 wait, 46 investigate (evidence complete), 20 investigate (evidence incomplete), 2 settle (prepare ready: #314408, #314460), 1 shortfall. Recovery exposure on resume: 31 settlement ops, 120 unplanned effects, 0 refunds / cancels / runs / wakes |
+| 26 | activation-inventory `--draft` | PASS (read-only) | exit 0; draft record `out/44-cutover-record-draft.json` (unsigned). Items per cron: amphora-sync registrations-to-refresh 391; ops-alerts queued-communications 5; receipt-shortfalls open 2, sweep parcels 173; settlement-recovery operations 64; lifecycle-recovery effects 130, stock-holds 58; auto-approve candidates 187; tracking-sync correos-parcels 69; all others 0 |
+| 27 | verify-activation, deploy | NOT RUN | no deploy and no Vercel change allowed tonight; needs the signed record, the merge and Santi |
+
+**Postconditions a–l (row counts).**
+
+| Run | a | b | c | d | e | f | g | h | i | j | k | l |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| import-record run 2 (7b) | – | 0 | 26 | 0 | 13 | 2 | 0 | 33 | – | – | – | – |
+| import-record run 3 (7d) | – | 0 | 0 | 0 | 0 | 0 | 0 | 0 | – | – | – | – |
+| payments after the write (12) | – | – | – | – | – | – | – | – | – | 38 | 0 | – |
+| payments after bind (13) and residual (19) | – | – | – | – | – | – | – | – | – | 0 | 0 | – |
+| final round 1 (21) | 23 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 69 |
+| final (23) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+(– = the phase does not check it. c in run 2 = the 26 held decisions: 24 manifest mismatch + the 2 a fix-up retired.)
+
+**Provider traffic** (`b8r2/netlog.txt`, 9722 lines): outside the self-test, 8932 Shopify Admin GraphQL POSTs (queries;
+the guard refuses any mutation) and 654 HTTPS GETs (Amphora, Stripe). No POST, PATCH, PUT or DELETE to any other host.
+The only refusals in the log are the self-test's (pid 38263). Nothing was written to production.
+
+**Findings.**
+- **F-B8-5 (blocker, merge).** Production already has main's 0016b (#63, merged 18 Dec 05:43Z): `submission_lines.carried_cents`
+  is NOT NULL, and F4's legacy writer (`lib/parcels/legacyParcel.ts:364`) does not set it. Without the rehearsal shim the
+  record phase fails on the 7th order. Root fix: the main → F4 merge (M-1..M-4) carries #63's writer; it is not a
+  shim. The production cutover cannot run on F4 as it stands.
+- **F-B8-6 (design, decide ↔ residual).** The decide phase disposes Shopify returns before the residual census exists;
+  75 of the 91 residual rows that admit a payment, and the 23 a rows, sit on returns it disposed. A real operator would
+  decide those returns knowing the residual rows. Fix belongs in the runbook order or the decide sheet (show each
+  return's unsettled rows next to it); needs a plan, not done tonight.
+- **Collection census vs apply.** The census plans from the stored status; apply reads Amphora back and refuses a
+  parcel that has moved on. It converges on a second census (step 22). Working as designed; the runbook should say
+  "run census + apply until 0 to plan".
+- **Record pass time.** 39 min for 451 decisions (run 2), 8 min with nothing to record (run 3), 15 min each for capture
+  dry, capture write and verify. The cutover window needs about 2.5 h of commands plus the operator's decisions.
+- **CANCELED / DECLINED returns in the decide sheet.** 23 such returns were decided by the mechanical rule and then held
+  `manifest-mismatch`. The sheet should mark a return's Shopify status so an operator never decides one.
+- **F-B8-4 (still open).** On the branch: 3 unresolved operator holds, 22 resolved by hand since `ROSTER_SINCE`; the
+  pre-arm report cannot be COMPLETE until Santi settles the 3.
+
+**Real decisions the production cutover needs** (each was taken by a mechanical rule tonight; none was real):
+
+| # | Decision | Count on 18 Dec data |
+|---|---|---|
+| 1 | Merge main → F4 (M-1..M-4) including #63's writer (F-B8-5) | 1 |
+| 2 | Methods: suggestions to review | 421 |
+| 3 | Methods taken from a live submission, to confirm | 30 |
+| 4 | Shopify returns with no method: decide or dispose (23 of them CANCELED / DECLINED) | 525 |
+| 5 | Orphan Amphora records / labels: merge or dispose | 70 (19 merges + 51 disposals by rule) |
+| 6 | Manifest line with no local row (order 13411730325830, CLOSED return) | 1 |
+| 7 | e: parcels awaiting registration | 13 |
+| 8 | f: shortfalls to bind | 2 |
+| 9 | h: rows to dispose or settle | 33 |
+| 10 | Payments: suggested to confirm / no suggestion | 11 / 27 |
+| 11 | Residual rows: approve a payment or dispose (depends on 4, F-B8-6) | 91 (+ 541 that admit none) |
+| 12 | a: unrefunded confirmed rows on disposed returns | 23 |
+| 13 | l: notifications on disposed / unrecorded parcels | 69 |
+| 14 | Stock lines SHORT | 5 |
+| 15 | Collections to approve | 62 |
+| 16 | Operator holds to settle by hand (protected roster 25) | 3 |
+| 17 | Activation inventory: sign the record, give each item that must not run its disposition | 1 record, 1079 items |
+| 18 | `AUTO_APPROVE_GRACE_DAYS` value | 1 |
+
+About **1,383 row-level decisions** (rows 2–15) plus 4 structural ones (1, 16, 17, 18). Rows 2–5 dominate: the decide
+sheet is where the operator time goes.
+
+**Verdict.** The runbook now runs end to end on a copy of production, through 0037, the residual and payment phases,
+the stock backfill, the collection plan and the final postconditions (a–l all 0), with no provider write. The three
+B8 code findings are fixed and exercised on real data (capture, record, verify, residual approvals). **Not ready for
+the production cutover:** F-B8-5 needs the main → F4 merge first, F-B8-6 needs a decide-sheet change, and the real
+decisions above are Santi's. Next: merge main into F4 (its own plan), fix F-B8-6, rehearsal 3 on the merged code.

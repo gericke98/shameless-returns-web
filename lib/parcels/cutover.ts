@@ -1,4 +1,5 @@
 import "server-only";
+import { isDeepStrictEqual } from "node:util";
 // F4-4a §6 + R3-2/R3-3: the cutover to parcel registrations, as functions the
 // script (scripts/cutover-registrations.ts) runs and the tests drive on PGlite.
 //
@@ -7,12 +8,17 @@ import "server-only";
 // (lib/cutover/runbook.ts) and reading/writing ONLY the schema that exists
 // there — no caught undefined tables, no column sniffing:
 //
-//   import    AFTER drizzle/0018, BEFORE 0019: census, Shopify/Amphora/label
-//             evidence, snapshot + notification history (verbatim, unbound),
-//             legacy SELF attempts, every pending decision through the
-//             HISTORICAL IMPORT writer (lib/parcels/legacyParcel.ts
-//             importLegacyParcel: no language, no stock hold), shortfall
-//             binding. Gate: postconditions b–h (f is what 0019 validates).
+//   import    AFTER drizzle/0018, BEFORE 0019 (Rev 5): the CAPTURE — census,
+//             Shopify/Amphora/label evidence, snapshot + notification
+//             history (verbatim, unbound), one transaction per order. Records
+//             no decision. Gate: every census order captured, none failed.
+//   record    after the decisions, BEFORE 0019: legacy SELF attempts, every
+//             pending decision through the HISTORICAL IMPORT writer
+//             (lib/parcels/legacyParcel.ts importLegacyParcel: no language,
+//             no stock hold), shortfall binding. Gate: b–h (f is what 0019
+//             validates).
+//   verify    after record, BEFORE 0019, read-only: the captured population
+//             against the census now, both ways, and no drift.
 //   payments  AFTER drizzle/0023: each order's frozen PaymentIntent read at
 //             Stripe by id and stored (the `stripe_payment` evidence kind
 //             exists from 0020); the census sheet's `payment` and
@@ -126,7 +132,7 @@ export const RETURN_STATE = (o: SQL) => sql`(
 
 /** An order's capture (Rev 5 R5-3a): its `order_returns` item, committed in ONE transaction with everything read for it. */
 const CAPTURED = (orderId: SQL) =>
-  sql`EXISTS (SELECT 1 FROM cutover_evidence e WHERE e.subject_kind = 'order_returns' AND e.subject_id = ${orderId})`;
+  sql`EXISTS (SELECT 1 FROM cutover_evidence e WHERE e.subject_kind = 'order_returns' AND e.subject_id = ${orderId} AND e.order_id = ${orderId})`;
 
 /** Every order with any return state. */
 export async function censusOrders(only?: string): Promise<Array<{ id: string; orderNumber: string | null }>> {
@@ -147,7 +153,15 @@ export type EvidenceItem = {
 };
 
 /** Why one order could not be captured: typed, so the pass reports it and stores nothing for that order. */
-export type CaptureFailure = { orderId: string; reason: "shopify-unreadable" | "no-order-name" | "amphora-by-id-mismatch" | "not-captured"; detail: string };
+export type CaptureFailure = { orderId: string; reason: "shopify-unreadable" | "no-order-name" | "amphora-by-id-mismatch" | "not-captured" | "capture-conflict" | "left-census"; detail: string };
+
+/** Rev 5 code review (P1-2): an Amphora contradiction no census order can carry — the acquisition is rejected whole. */
+export class AmphoraAcquisitionContradiction extends Error {
+  constructor(detail: string) {
+    super(`Amphora acquisition rejected: ${detail}`);
+    this.name = "AmphoraAcquisitionContradiction";
+  }
+}
 
 /**
  * Rev 5 R5-4a: Amphora for the WHOLE census, in as few reads as the spec
@@ -169,50 +183,65 @@ export async function readAmphoraForCensus(
   const ownerOf = new Map(orders.map((o) => [amphoraOrderIdFromShopifyId(o.id), o.id] as const));
   const names = Array.from(new Set(orders.flatMap((o) => (o.orderNumber ? [o.orderNumber] : [])))).sort();
   const failed = new Map<string, CaptureFailure>();
-  const fail = (f: CaptureFailure) => {
-    if (!failed.has(f.orderId)) failed.set(f.orderId, f);
+  const fail = (orderId: string, detail: string, reason: CaptureFailure["reason"] = "amphora-by-id-mismatch") => {
+    if (!failed.has(orderId)) failed.set(orderId, { orderId, reason, detail });
   };
-  for (const o of orders) if (!o.orderNumber) fail({ orderId: o.id, reason: "no-order-name", detail: "orders.order_number is empty" });
-  const candidates = new Map<string, ListedReturn>();
+  // Rev 5 code review (P1-2): a contradiction fails EVERY census owner it
+  // names; one with no census owner to fail makes the acquisition untrustworthy.
+  const contradiction = (records: readonly ListedReturn[], detail: string) => {
+    const owners = Array.from(new Set(records.map((r) => ownerOf.get(String(r.order_id))).filter((o): o is string => !!o)));
+    if (owners.length === 0) throw new AmphoraAcquisitionContradiction(detail);
+    for (const owner of owners) fail(owner, detail);
+  };
+  for (const o of orders) if (!o.orderNumber) fail(o.id, "orders.order_number is empty", "no-order-name");
+  // Every observation of an id, across every name chunk. Equal = structurally
+  // equal (node:util isDeepStrictEqual, as the listing reader compares pages).
+  const seen = new Map<string, ListedReturn[]>();
   for (const r of names.length ? await providers.amphoraByOrderNames(names) : []) {
-    const owner = ownerOf.get(String(r.order_id));
-    if (!owner) continue; // listed under one of our names, but another Amphora order's record
-    const prior = candidates.get(String(r.id));
-    if (prior && JSON.stringify(prior) !== JSON.stringify(r)) {
-      fail({ orderId: owner, reason: "amphora-by-id-mismatch", detail: `record ${r.id} differs between two name reads` });
+    seen.set(String(r.id), [...(seen.get(String(r.id)) ?? []), r]);
+  }
+  const candidates = new Map<string, ListedReturn>();
+  for (const [id, observed] of Array.from(seen.entries())) {
+    if (observed.some((r) => !isDeepStrictEqual(r, observed[0]))) {
+      // Only a record one of OUR orders could own matters; another order's
+      // record listed under one of our names is not ours (owner by order_id).
+      if (observed.some((r) => ownerOf.has(String(r.order_id)))) contradiction(observed, `record ${id} differs between two name reads`);
+      continue;
     }
-    candidates.set(String(r.id), r);
+    if (ownerOf.has(String(observed[0].order_id))) candidates.set(id, observed[0]);
   }
   const ids = Array.from(candidates.keys()).sort();
-  const truth = new Map<string, ListedReturn>();
+  // The by-id read is the truth: it must answer EXACTLY the ids asked, each
+  // once (or identically), each with the owner its name read gave.
+  const truthSeen = new Map<string, ListedReturn[]>();
   for (const r of ids.length ? await providers.amphoraByIds(ids) : []) {
-    const prior = truth.get(String(r.id));
-    if (prior && JSON.stringify(prior) !== JSON.stringify(r)) {
-      const owner = ownerOf.get(String(candidates.get(String(r.id))?.order_id ?? r.order_id));
-      if (owner) fail({ orderId: owner, reason: "amphora-by-id-mismatch", detail: `record ${r.id} differs between two id reads` });
-    }
-    truth.set(String(r.id), r);
+    truthSeen.set(String(r.id), [...(truthSeen.get(String(r.id)) ?? []), r]);
   }
-  for (const id of Array.from(truth.keys())) {
-    if (!candidates.has(id)) {
-      const owner = ownerOf.get(String(truth.get(id)!.order_id));
-      if (owner) fail({ orderId: owner, reason: "amphora-by-id-mismatch", detail: `record ${id} answered but not asked` });
-    }
+  for (const [id, observed] of Array.from(truthSeen.entries())) {
+    if (!candidates.has(id)) contradiction(observed, `record ${id} answered by id but not asked`);
   }
   const byOrder = new Map<string, ListedReturn[]>();
   for (const id of ids) {
-    const owner = ownerOf.get(String(candidates.get(id)!.order_id))!;
-    const r = truth.get(id);
-    if (!r) {
-      fail({ orderId: owner, reason: "amphora-by-id-mismatch", detail: `record ${id} missing from its by-id read` });
+    const asked = candidates.get(id)!;
+    const observed = truthSeen.get(id) ?? [];
+    if (observed.length === 0) {
+      contradiction([asked], `record ${id} missing from its by-id read`);
       continue;
     }
-    if (String(r.order_id) !== String(candidates.get(id)!.order_id)) {
-      fail({ orderId: owner, reason: "amphora-by-id-mismatch", detail: `record ${id}: order_id ${candidates.get(id)!.order_id} by name, ${r.order_id} by id` });
+    if (observed.some((r) => !isDeepStrictEqual(r, observed[0]))) {
+      contradiction([asked, ...observed], `record ${id} differs between two id reads`);
       continue;
     }
+    const r = observed[0];
+    if (String(r.order_id) !== String(asked.order_id)) {
+      contradiction([asked, r], `record ${id}: order_id ${asked.order_id} by name, ${r.order_id} by id`);
+      continue;
+    }
+    const owner = ownerOf.get(String(r.order_id))!;
     byOrder.set(owner, [...(byOrder.get(owner) ?? []), r]);
   }
+  // A failed owner publishes nothing from this acquisition.
+  for (const orderId of Array.from(failed.keys())) byOrder.delete(orderId);
   return { byOrder, failed: Array.from(failed.values()) };
 }
 
@@ -260,7 +289,7 @@ export async function readEvidence(
  * now but not captured, or captured but no longer read), OWNERSHIP (the
  * return's order; the Amphora record's `order_id` / `external_id`) or a
  * DECISION-RELEVANT fact (a Shopify manifest; an Amphora record's items, by
- * SKU and quantity). Excluded, explicitly, only what refresh owns once the
+ * product, name, SKU and quantity). Excluded, explicitly, only what refresh owns once the
  * registration is live (lib/parcels/refresh.ts): the Amphora status, carrier,
  * carrier number and URL, the `time*` stamps and `quantity_received`; and the
  * Shopify return's status, which the live system reads at use.
@@ -273,7 +302,8 @@ export const DRIFT_FACTS = {
   amphora_record: (p: any) => ({
     order_id: p?.order_id ?? null,
     external_id: p?.external_id ?? null,
-    items: [...(p?.items ?? [])].map((i: any) => [i.sku ?? null, String(i.quantity)]).sort(),
+    // Rev 5 code review (P2): the item's whole identity — product, name, SKU, quantity.
+    items: [...(p?.items ?? [])].map((i: any) => [i.product_id ?? null, i.name ?? null, i.sku ?? null, String(i.quantity)].map(String)).sort(),
   }),
 } as const;
 
@@ -337,15 +367,55 @@ export async function storeEvidence(job: SystemTarget, items: readonly EvidenceI
  * captured is not rewritten (write-once): the caller reports its drift instead.
  */
 export async function captureOrder(job: SystemTarget, orderId: string, items: readonly EvidenceItem[]): Promise<number> {
-  const inserts = items.map(
-    (item) => sql`
+  const subjects = items.filter((i) => i.kind !== "order_returns");
+  const marker = items.filter((i) => i.kind === "order_returns");
+  if (marker.length !== 1 || marker[0].id !== orderId || items.some((i) => i.orderId !== orderId)) {
+    throw new Error(`captureOrder ${orderId}: the items are not one order's capture`);
+  }
+  const insert = (item: EvidenceItem) => sql`
       INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload)
       VALUES (${item.orderId}, ${item.kind}, ${item.id}, ${JSON.stringify(item.payload)}::jsonb)
       ON CONFLICT (subject_kind, subject_id) DO NOTHING
-      RETURNING id`
-  );
-  const results = await writeDb(job).transact([...inserts, ...snapshotStatements(orderId)]);
-  return (results as any[]).slice(0, inserts.length).reduce((n, r) => n + rowsOf(r).length, 0);
+      RETURNING id`;
+  // Rev 5 code review (P1-1): the marker is published only over a COMPLETE,
+  // CONSISTENT membership, checked inside the same transaction. Captures of
+  // one order are serialized on its orders row; every subject read must be
+  // stored under THIS order with THIS payload (a row first stored under
+  // another order, or with another payload, refuses the whole capture —
+  // nothing of it commits); and no subject of this order may be stored that
+  // this read did not see.
+  const read = subjects.map((i) => sql`(${i.kind}, ${i.id}, ${JSON.stringify(i.payload)}::jsonb)`);
+  const readSet = read.length ? sql`(VALUES ${sql.join(read, sql`, `)}) AS v(kind, id, payload)` : null;
+  const subjectInserts = subjects.map(insert);
+  const markerInsert = insert(marker[0]);
+  const statements = [
+    sql`SELECT id FROM orders WHERE id = ${orderId} FOR UPDATE`,
+    ...subjectInserts,
+    ...(readSet
+      ? [
+          sql`SELECT assert_true(NOT EXISTS (
+                SELECT 1 FROM ${readSet}
+                  LEFT JOIN cutover_evidence e ON e.subject_kind = v.kind AND e.subject_id = v.id
+                 WHERE e.order_id IS DISTINCT FROM ${orderId} OR e.payload IS DISTINCT FROM v.payload), ${`capture-conflict:${orderId}`})`,
+        ]
+      : []),
+    sql`SELECT assert_true(NOT EXISTS (
+          SELECT 1 FROM cutover_evidence e
+           WHERE e.order_id = ${orderId} AND e.subject_kind IN ('shopify_return', 'amphora_record', 'label')
+             ${readSet ? sql`AND NOT EXISTS (SELECT 1 FROM ${readSet} WHERE v.kind = e.subject_kind AND v.id = e.subject_id)` : sql``}), ${`capture-stale-member:${orderId}`})`,
+    markerInsert,
+    sql`SELECT assert_true(${CAPTURED(sql`${orderId}`)}, ${`capture-marker-conflict:${orderId}`})`,
+    ...snapshotStatements(orderId),
+  ];
+  const results = (await writeDb(job).transact(statements)) as any[];
+  return [...subjectInserts, markerInsert].reduce((n, st) => n + rowsOf(results[statements.indexOf(st)]).length, 0);
+}
+
+/** The capture conflicts `captureOrder` refuses (RG001), as a typed failure. */
+export function captureConflictOf(orderId: string, error: any): CaptureFailure | null {
+  const pg = error?.cause?.code ? error.cause : error;
+  if (pg?.code !== "RG001") return null;
+  return { orderId, reason: "capture-conflict", detail: String(pg.message) };
 }
 
 /** The order-level snapshot and notification history statements — each write-once (a rerun changes nothing). */
@@ -474,6 +544,15 @@ export const decisionTerminal = (d: SQL) => sql`(
        OR EXISTS (SELECT 1 FROM parcel_dispositions x
                    WHERE x.subject_kind = 'label' AND x.subject_id = ${d}.payload ->> 'labelId' AND x.order_id = ${d}.order_id)))`;
 
+/** Rev 5 code review (P1-4): ANY subject of the decision disposed (for its own order). */
+export const decisionTouched = (d: SQL) => sql`(
+  EXISTS (SELECT 1 FROM jsonb_array_elements_text(${d}.payload -> 'returns') AS ret(id)
+           JOIN parcel_dispositions x ON x.subject_kind = 'shopify_return' AND x.subject_id = ret.id AND x.order_id = ${d}.order_id)
+  OR EXISTS (SELECT 1 FROM parcel_dispositions x
+              WHERE x.subject_kind = 'amphora_record' AND x.subject_id = ${d}.payload ->> 'amphoraReturnId' AND x.order_id = ${d}.order_id)
+  OR EXISTS (SELECT 1 FROM parcel_dispositions x
+              WHERE x.subject_kind = 'label' AND x.subject_id = ${d}.payload ->> 'labelId' AND x.order_id = ${d}.order_id))`;
+
 /**
  * Rev 5 R5-2a: a decision is PENDING while it has no registration and is not
  * terminal (`decisionTerminal`).
@@ -491,7 +570,7 @@ async function pendingDecisions(
 ): Promise<DecisionOutcome[]> {
   const pending = rowsOf(
     await readQuery(sql`
-      SELECT d.id, d.order_id FROM parcel_decisions d
+      SELECT d.id, d.order_id, ${decisionTouched(sql`d`)} AS touched FROM parcel_decisions d
        WHERE NOT EXISTS (SELECT 1 FROM parcel_registrations r WHERE r.decision_id = d.id)
          AND d.payload ? 'method'
          AND NOT ${decisionTerminal(sql`d`)}
@@ -501,6 +580,12 @@ async function pendingDecisions(
   const out: DecisionOutcome[] = [];
   for (const d of pending) {
     const decisionId = String(d.id);
+    // Rev 5 code review (P1-4): a decision some (not all) of whose subjects
+    // were disposed is neither recordable nor retired — a person finishes it.
+    if (d.touched === true) {
+      out.push({ decisionId, orderId: String(d.order_id), kind: "held", registrationId: null, reason: "partially-disposed", outcome: "held:partially-disposed" });
+      continue;
+    }
     const result = await writer(job as any, decisionId, deps);
     out.push(
       result.ok
@@ -893,33 +978,43 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
         -- has no submission, so no link — the decision still names it).
         -- Every registration but a superseded one: superseded_at is set
         -- exactly for those (parcel_registrations_superseded_check).
-        SELECT k.shopify_return_id AS return_id, k.registration_id
+        -- Rev 5 code review (P1-4): with the registration's ORDER — a subject
+        -- counts only for the order its evidence was captured under.
+        SELECT k.shopify_return_id AS return_id, k.registration_id, r.order_id
           FROM registration_links k JOIN parcel_registrations r ON r.id = k.registration_id
          WHERE r.superseded_at IS NULL AND k.shopify_return_id IS NOT NULL
         UNION
-        SELECT jsonb_array_elements_text(d.payload -> 'returns'), r.id
+        SELECT jsonb_array_elements_text(d.payload -> 'returns'), r.id, r.order_id
           FROM parcel_registrations r JOIN parcel_decisions d ON d.id = r.decision_id
          WHERE r.superseded_at IS NULL AND jsonb_typeof(d.payload -> 'returns') = 'array'
       ),
       counted AS (
         SELECT 'shopify return' AS kind, e.subject_id, e.order_id,
-               (SELECT count(*) FROM regs WHERE regs.return_id = e.subject_id) AS n_reg,
-               (SELECT count(*) FROM parcel_dispositions d WHERE d.subject_kind = 'shopify_return' AND d.subject_id = e.subject_id) AS n_disp
+               (SELECT count(*) FROM regs WHERE regs.return_id = e.subject_id AND regs.order_id = e.order_id) AS n_reg,
+               (SELECT count(*) FROM parcel_dispositions d WHERE d.subject_kind = 'shopify_return' AND d.subject_id = e.subject_id AND d.order_id = e.order_id) AS n_disp
           FROM cutover_evidence e WHERE e.subject_kind = 'shopify_return'
         UNION ALL
         SELECT 'amphora record', e.subject_id, e.order_id,
-               (SELECT count(*) FROM parcel_registrations r WHERE r.amphora_return_id = e.subject_id AND r.superseded_at IS NULL),
-               (SELECT count(*) FROM parcel_dispositions d WHERE d.subject_kind = 'amphora_record' AND d.subject_id = e.subject_id)
+               (SELECT count(*) FROM parcel_registrations r WHERE r.amphora_return_id = e.subject_id AND r.order_id = e.order_id AND r.superseded_at IS NULL),
+               (SELECT count(*) FROM parcel_dispositions d WHERE d.subject_kind = 'amphora_record' AND d.subject_id = e.subject_id AND d.order_id = e.order_id)
           FROM cutover_evidence e WHERE e.subject_kind = 'amphora_record'
         UNION ALL
         SELECT 'label', l.id::text, l.order_id,
-               (SELECT count(*) FROM parcel_registrations r WHERE r.id = l.registration_id AND r.superseded_at IS NULL),
-               (SELECT count(*) FROM parcel_dispositions d WHERE d.subject_kind = 'label' AND d.subject_id = l.id::text)
+               (SELECT count(*) FROM parcel_registrations r WHERE r.id = l.registration_id AND r.order_id = l.order_id AND r.superseded_at IS NULL),
+               (SELECT count(*) FROM parcel_dispositions d WHERE d.subject_kind = 'label' AND d.subject_id = l.id::text AND d.order_id = l.order_id)
           FROM return_labels l
       )
       SELECT kind || ': ' || n_reg || ' registrations + ' || n_disp || ' dispositions' AS problem,
              subject_id AS subject, order_id AS detail
         FROM counted WHERE n_reg + n_disp <> 1
+      UNION ALL
+      -- a disposition recorded under an order its subject was not captured under
+      SELECT 'disposition under another order than its subject''s', d.subject_kind || ':' || d.subject_id, d.order_id
+        FROM parcel_dispositions d
+       WHERE (d.subject_kind IN ('shopify_return', 'amphora_record')
+              AND NOT EXISTS (SELECT 1 FROM cutover_evidence e WHERE e.subject_kind = d.subject_kind AND e.subject_id = d.subject_id AND e.order_id = d.order_id))
+          OR (d.subject_kind = 'label'
+              AND NOT EXISTS (SELECT 1 FROM return_labels l WHERE l.id::text = d.subject_id AND l.order_id = d.order_id))
       UNION ALL
       -- manifest → local row: exactly one row of the order carries the line
       SELECT 'manifest line with ' || (SELECT count(*) FROM productsorder p
@@ -1080,6 +1175,9 @@ export const PHASE_POSTCONDITIONS = {
   // Rev 5 R5-4: the import CAPTURES (its gate is the capture itself: every
   // census order captured, none failed, no drift); the record phase gates b–h.
   import: [],
+  // Rev 5 code review (P1-3): the cutoff check — its gate is the captured
+  // population against the census now, both ways, and no drift.
+  verify: [],
   record: ["b", "c", "d", "e", "f", "g", "h"],
   payments: ["j", "k"],
   final: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"],
@@ -1210,14 +1308,69 @@ export async function runRegistrationImport(
       continue;
     }
     if (opts.write) {
-      evidenceWritten += await captureOrder(job, order.id, read.items);
-      captured += 1;
+      try {
+        evidenceWritten += await captureOrder(job, order.id, read.items);
+        captured += 1;
+      } catch (error) {
+        const conflict = captureConflictOf(order.id, error);
+        if (!conflict) throw error;
+        failed.push(conflict);
+      }
     }
   }
   return {
     phase: "import", orders: orders.length, evidenceRead, evidenceWritten,
     capture: { captured, alreadyCaptured, failed, drift }, decisions: [], shortfalls: null, postconditions: {},
     opsItems: await importOpsItems(), ok: failed.length === 0 && drift.length === 0,
+  };
+}
+
+/**
+ * VERIFY phase (the runbook's `evidence-drift`, Rev 5 code review P1-3) —
+ * after `record`, before 0019, read-only. Not the import's feasibility dry
+ * run: here the population must already be captured. It compares the
+ * CAPTURED population with the census now, in both directions — a census
+ * order with no capture (`not-captured`) and a captured order no longer in
+ * the census (`left-census`) both fail — and every captured order's evidence
+ * with what the providers say now (`evidenceDrift`). ok = none of those.
+ * A failure is resolved by a person (re-capture with `--phase import
+ * --write`, or a decision about the drifted subject) and this check run again.
+ */
+export async function runEvidenceVerify(providers: ImportProviders, opts: { order?: string }): Promise<PhaseReport> {
+  const orders = await censusOrders(opts.order);
+  const census = new Set(orders.map((o) => o.id));
+  const captured = new Set(
+    rowsOf(
+      await readQuery(sql`SELECT order_id FROM cutover_evidence WHERE subject_kind = 'order_returns' AND subject_id = order_id
+                           ${opts.order ? sql`AND order_id = ${opts.order}` : sql``}`)
+    ).map((r) => String(r.order_id))
+  );
+  const failed: CaptureFailure[] = [];
+  for (const id of Array.from(captured).sort()) {
+    if (!census.has(id)) failed.push({ orderId: id, reason: "left-census", detail: "captured, but no longer has return state" });
+  }
+  for (const o of orders) if (!captured.has(o.id)) failed.push({ orderId: o.id, reason: "not-captured", detail: "in the census now, never captured" });
+  const toRead = orders.filter((o) => captured.has(o.id));
+  const amphora = await readAmphoraForCensus(providers, toRead);
+  failed.push(...amphora.failed);
+  const failedIds = new Set(amphora.failed.map((f) => f.orderId));
+  const drift: Array<{ orderId: string; drift: string[] }> = [];
+  let evidenceRead = 0;
+  for (const order of toRead) {
+    if (failedIds.has(order.id)) continue;
+    const read = await readEvidence(providers, order, amphora.byOrder.get(order.id) ?? []);
+    if (!read.ok) {
+      failed.push(read.failure);
+      continue;
+    }
+    evidenceRead += read.items.length;
+    const d = await evidenceDrift(order.id, read.items);
+    if (d.length) drift.push({ orderId: order.id, drift: d });
+  }
+  return {
+    phase: "verify", orders: orders.length, evidenceRead, evidenceWritten: 0,
+    capture: { captured: 0, alreadyCaptured: toRead.length, failed, drift }, decisions: [], shortfalls: null, postconditions: {},
+    opsItems: {}, ok: failed.length === 0 && drift.length === 0,
   };
 }
 
@@ -1248,7 +1401,10 @@ export async function runRegistrationRecord(
   opts: { write: boolean; order?: string }
 ): Promise<PhaseReport> {
   const orders = await censusOrders(opts.order);
-  const missing = await uncaptured(opts.order);
+  // Rev 5 code review (P2): coverage is GLOBAL even for `--order` — the
+  // shortfall binding and postcondition g are global, so no scoped run may
+  // write while any census order is uncaptured.
+  const missing = await uncaptured();
   if (missing.length > 0) {
     return {
       phase: "record", orders: orders.length, evidenceRead: 0, evidenceWritten: 0,

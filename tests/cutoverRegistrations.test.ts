@@ -415,6 +415,107 @@ describe("Rev 5: the capture (import-evidence), ownership, drift and the record 
   });
 });
 
+describe("Rev 5 code review: capture consistency, Amphora contradictions, the cutoff verify, decision ownership", () => {
+  const cut = async () => import("@/lib/parcels/cutover");
+  const imp = async (write: boolean, p: any = providers) => (await cut()).runRegistrationImport(sys as any, p, { write });
+  const verify = async (p: any = providers) => (await cut()).runEvidenceVerify(p, {});
+
+  it("P1-1: a subject already stored under ANOTHER order refuses the whole capture — no evidence, marker or snapshot commits", async () => {
+    await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ('999', 'shopify_return', $1, '{}'::jsonb)`, [gid("300")]);
+    const report = await imp(true);
+    expect(report.capture!.failed).toEqual([{ orderId: "300", reason: "capture-conflict", detail: "capture-conflict:300" }]);
+    expect(await q(`SELECT count(*)::int AS n FROM cutover_evidence WHERE order_id = '300'`)).toEqual([{ n: 0 }]);
+    expect(await q(`SELECT count(*)::int AS n FROM order_return_snapshots WHERE order_id = '300'`)).toEqual([{ n: 0 }]);
+    expect(report.ok).toBe(false);
+  });
+
+  it("P1-1: the same subject stored with a different payload, or a stored subject this read did not see, refuses the capture", async () => {
+    const [ret] = world.returns["200"];
+    await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ('200', 'shopify_return', $1, '{"stale":true}'::jsonb)`, [ret.id]);
+    await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ('400', 'amphora_record', 'RET 4999', '{}'::jsonb)`);
+    const report = await imp(true);
+    expect(report.capture!.failed.map((f) => [f.orderId, f.detail]).sort()).toEqual([["200", "capture-conflict:200"], ["400", "capture-stale-member:400"]]);
+    expect(await q(`SELECT subject_id FROM cutover_evidence WHERE subject_kind = 'order_returns' AND order_id IN ('200', '400')`)).toEqual([]);
+  });
+
+  it("P1-2: an id answered by id but not asked fails its census owner; one no census order owns rejects the acquisition", async () => {
+    const extra = (r: any) => ({ ...providers, amphoraByIds: async (ids: string[]) => [...(await providers.amphoraByIds(ids)), r] });
+    const owned = await imp(false, extra(record("RET 3001", "300")));
+    expect(owned.capture!.failed).toEqual([{ orderId: "300", reason: "amphora-by-id-mismatch", detail: "record RET 3001 answered by id but not asked" }]);
+    await expect(imp(false, extra(record("RET 9001", "9001")))).rejects.toThrow(/Amphora acquisition rejected: record RET 9001 answered by id but not asked/);
+  });
+
+  it("P1-2: one id seen with two owners across name reads fails BOTH owners; equal records in another key order are one record", async () => {
+    const split = {
+      ...providers,
+      amphoraByOrderNames: async (names: string[]) => {
+        const rows = await providers.amphoraByOrderNames(names);
+        const r300 = rows.find((r: any) => r.id === "RET 300")!;
+        const reordered = Object.fromEntries(Object.entries(r300).reverse());
+        return [...rows, reordered, { ...r300, order_id: "SHP 400" }];
+      },
+    };
+    const report = await imp(false, split);
+    expect(report.capture!.failed.map((f) => f.orderId).sort()).toEqual(["300", "400"]);
+    const reorderedOnly = {
+      ...providers,
+      amphoraByOrderNames: async (names: string[]) => {
+        const rows = await providers.amphoraByOrderNames(names);
+        return [...rows, Object.fromEntries(Object.entries(rows.find((r: any) => r.id === "RET 300")!).reverse())];
+      },
+    };
+    expect((await imp(false, reorderedOnly)).capture!.failed).toEqual([]);
+  });
+
+  it("P1-3: verify fails a census order never captured and a captured order that left the census; dry import does not certify it", async () => {
+    expect((await imp(true)).ok).toBe(true);
+    expect((await verify()).ok).toBe(true);
+    await q(`INSERT INTO orders (id, order_number, last_tracking_key) VALUES ('880', '#880', 'accepted')`);
+    await q(`UPDATE orders SET last_tracking_key = NULL, tracking_nudge_stage = 0, locator = NULL WHERE id = '500'`);
+    await q(`UPDATE productsorder SET confirmed = false WHERE order_id = '500'`);
+    await q(`DELETE FROM return_labels WHERE order_id = '500'`);
+    await q(`DELETE FROM return_shipments WHERE order_id = '500'`);
+    const report = await verify();
+    expect(report.ok).toBe(false);
+    expect(report.capture!.failed.map((f) => [f.orderId, f.reason]).sort()).toEqual([["500", "left-census"], ["880", "not-captured"]]);
+    const run = await (await import("@/lib/parcels/cutoverRegistrationsCli")).runCutoverRegistrations(["--phase", "verify"], sys as any, providers);
+    expect(run.exitCode).toBe(1);
+    await expect((await import("@/lib/parcels/cutoverRegistrationsCli")).runCutoverRegistrations(["--phase", "verify", "--write"], sys as any, providers)).rejects.toThrow(/verify and final are read-only/);
+  });
+
+  it("P2: a scoped record refuses while ANY census order is uncaptured", async () => {
+    const missing = { ...providers, orderReturns: async (g: string) => (g.endsWith("/400") ? { ok: false as const, error: "HTTP 502" } : providers.orderReturns(g)) };
+    await imp(true, missing);
+    const scoped = await (await cut()).runRegistrationRecord(sys as any, providers, { write: true, order: "200" });
+    expect(scoped.ok).toBe(false);
+    expect(scoped.capture!.failed.map((f) => [f.orderId, f.reason])).toEqual([["400", "not-captured"]]);
+    expect(await q(`SELECT count(*)::int AS n FROM parcel_registrations`)).toEqual([{ n: 0 }]);
+  });
+
+  it("P1-4: a disposition proves its subject is the order's; a second, different disposition is refused, not reported done", async () => {
+    await imp(true);
+    const o = await ops();
+    const by = { by: "santi", evidence: "x" };
+    expect(await o.disposeSubject(sys as any, { orderId: "200", kind: "amphora_record", subjectId: "RET 300", disposition: "duplicate-record", ...by }, { write: true }))
+      .toBe("refused: subject-not-of-order:amphora_record:RET 300");
+    expect(await o.disposeSubject(sys as any, { orderId: "300", kind: "amphora_record", subjectId: "RET 300", disposition: "duplicate-record", ...by }, { write: true }))
+      .toBe("disposed amphora_record RET 300 as duplicate-record");
+    expect(await o.disposeSubject(sys as any, { orderId: "300", kind: "amphora_record", subjectId: "RET 300", disposition: "never-shipped", ...by }, { write: true }))
+      .toBe("refused: amphora_record RET 300 is already disposed as duplicate-record");
+  });
+
+  it("P1-4: a decision some of whose subjects were disposed is held (partially-disposed), never recorded", async () => {
+    await imp(true);
+    const { recordParcelDecision } = await import("@/lib/parcels/legacyParcel");
+    await recordParcelDecision(sys as any, { orderId: "300", payload: { returns: [gid("300")], method: "AMPHORA", amphoraReturnId: "RET 300", labelId: null }, decidedBy: "santi", evidence: {} });
+    expect(await (await ops()).disposeSubject(sys as any, { orderId: "300", kind: "amphora_record", subjectId: "RET 300", disposition: "duplicate-record", by: "santi", evidence: "x" }, { write: true }))
+      .toBe("disposed amphora_record RET 300 as duplicate-record");
+    const report = await (await cut()).runRegistrationRecord(sys as any, providers, { write: true, order: "300" });
+    expect(report.decisions.map((d) => [d.orderId, d.outcome])).toEqual([["300", "held:partially-disposed"]]);
+    expect(report.ok).toBe(false);
+  });
+});
+
 describe("cutover-registrations — the decided cutover", () => {
   it("every shape ends in a parcel or a disposition, and every postcondition holds — each phase at its boundary", async () => {
     const { decided, imported, gate, paid, report } = await cutOver();
@@ -901,7 +1002,13 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
   });
 
   it("(c) Codex F7: a return in a registration AND disposed is not exactly one", async () => {
-    await (await ops()).disposeSubject(sys as any, { orderId: "300", kind: "shopify_return", subjectId: gid("300"), disposition: "duplicate-record", by: "santi", evidence: "x" }, { write: true });
+    // Rev 5 code review (P1-4): the command refuses it (the return travels in a recorded registration)…
+    expect(
+      await (await ops()).disposeSubject(sys as any, { orderId: "300", kind: "shopify_return", subjectId: gid("300"), disposition: "duplicate-record", by: "santi", evidence: "x" }, { write: true })
+    ).toMatch(/^refused: subject-registered/);
+    // …so the violation is seeded directly, and c still reports it.
+    await q(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by)
+             VALUES ('300', 'shopify_return', $1, 'duplicate-record', '{}'::jsonb, 'santi')`, [gid("300")]);
     const report = await final();
     expect(report.postconditions.c).toContainEqual(expect.objectContaining({ problem: "shopify return: 1 registrations + 1 dispositions", subject: gid("300") }));
   });

@@ -228,9 +228,33 @@ describe("recordLegacyParcel", () => {
     expect(await record(await decide([R1]))).toEqual({ ok: false, held: `manifest-mismatch:${R1}:${rli(9)}:0-rows` });
   });
 
-  it("no manifest read at cutover: refused", async () => {
+  it("no manifest read at cutover: the decision is refused at its write; a decision written without it is held", async () => {
     await row(1);
-    expect(await record(await decide([R1]))).toEqual({ ok: false, held: `no-manifest:${R1}` });
+    // Rev 5 code review (P1-4): a decision proves its subjects were captured under its order.
+    await expect(decide([R1])).rejects.toMatchObject({ code: "RG001" });
+    // Defense in depth: a decision row that bypassed the command is still held by the writer.
+    const [d] = await q(`INSERT INTO parcel_decisions (order_id, payload, decided_by, evidence)
+                         VALUES ('100', $1::jsonb, 'santi', '{}'::jsonb) RETURNING id`,
+      [JSON.stringify({ returns: [R1], method: "AMPHORA", amphoraReturnId: "RET 7", labelId: null })]);
+    expect(await record(d.id)).toEqual({ ok: false, held: `no-manifest:${R1}` });
+  });
+
+  it("Rev 5 code review (P1-4): a decision naming another order's subject, or a disposed one, is refused whole", async () => {
+    await row(1);
+    await manifest(R1, [1]);
+    await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ('999', 'amphora_record', 'RET 9', '{}'::jsonb)`);
+    const { recordParcelDecision } = await import("@/lib/parcels/legacyParcel");
+    const other = recordParcelDecision(sys as any, {
+      orderId: "100",
+      payload: { returns: [R1], method: "AMPHORA", amphoraReturnId: "RET 9", labelId: null },
+      decidedBy: "santi",
+      evidence: {},
+    });
+    await expect(other).rejects.toMatchObject({ code: "RG001" });
+    await q(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by)
+             VALUES ('100', 'shopify_return', $1, 'never-shipped', '{}'::jsonb, 'santi')`, [R1]);
+    await expect(decide([R1])).rejects.toMatchObject({ code: "RG001" });
+    expect(await q(`SELECT id FROM parcel_decisions`)).toEqual([]);
   });
 
   it("a disposed row travels unowned, gets no submission and nothing reserved", async () => {

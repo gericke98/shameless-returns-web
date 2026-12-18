@@ -435,9 +435,9 @@ async function recordedDecisionOf(
  * separated from recording and from binding). Rows sharing a `parcel` value
  * are ONE parcel: its Shopify returns, and at most one Amphora record, label,
  * method. One decision per parcel; a parcel whose rows disagree refuses.
- * Nothing is recorded here: inside the cutover pause the import phase
+ * Nothing is recorded here: inside the cutover pause the record phase
  * records every pending decision through the historical import writer
- * (`cutover-registrations --phase import --write`); after the cutover,
+ * (`cutover-registrations --phase record --write`); after the cutover,
  * `record` does it through the live writer. drizzle/0018 schema only.
  */
 export async function decide(job: SystemTarget, text: string, by: string, opts: { write: boolean }): Promise<DecideOutcome[]> {
@@ -455,14 +455,23 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
       continue;
     }
     // Idempotent per sheet parcel: the same parcel decided again is found, not duplicated.
-    const decisionId =
-      (await decisionOfSheetParcel(orderId, payload, parcel)) ??
-      (await recordParcelDecision(job as any, {
-        orderId,
-        payload,
-        decidedBy: by,
-        evidence: { sheetParcel: parcel, subjects: members.map((m) => `${m.subject_kind}:${m.subject_id}`), note: distinct(members, "evidence_note") },
-      }));
+    let decisionId = await decisionOfSheetParcel(orderId, payload, parcel);
+    if (!decisionId) {
+      try {
+        decisionId = await recordParcelDecision(job as any, {
+          orderId,
+          payload,
+          decidedBy: by,
+          evidence: { sheetParcel: parcel, subjects: members.map((m) => `${m.subject_kind}:${m.subject_id}`), note: distinct(members, "evidence_note") },
+        });
+      } catch (error: any) {
+        // Rev 5 code review (P1-4): a subject not of this order, or disposed.
+        const pg = error?.cause?.code ? error.cause : error;
+        if (pg?.code !== "RG001") throw error;
+        out.push({ parcel, orderId, decisionId: null, result: `refused: ${pg.message}`, refused: [String(pg.message)] });
+        continue;
+      }
+    }
     out.push({ parcel, orderId, decisionId, result: "decided", refused: [] });
   }
   return out;
@@ -691,11 +700,47 @@ export async function disposeSubject(
     return `refused: --disposition must be one of ${PARCEL_DISPOSITIONS.join(", ")}`;
   }
   if (!opts.write) return `would dispose ${input.kind} ${input.subjectId} as ${input.disposition}`;
-  await writeDb(job).execute(sql`
-    INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by)
-    VALUES (${input.orderId}, ${input.kind}, ${input.subjectId}, ${input.disposition}, ${JSON.stringify({ note: input.evidence })}::jsonb, ${input.by})
-    ON CONFLICT (subject_kind, subject_id) DO NOTHING`);
-  return `disposed ${input.kind} ${input.subjectId} as ${input.disposition}`;
+  // Rev 5 code review (P1-4): ownership and exclusion proven at the write, in
+  // one transaction — the subject was captured under THIS order (a label: the
+  // order's return_labels row), and no RECORDED registration's decision names
+  // it (a disposition retires a decision only before it is recorded).
+  const subject = sql`(SELECT ${input.kind}::text AS kind, ${input.subjectId}::text AS id) AS v`;
+  let results: any[];
+  try {
+    results = await writeDb(job).transact([
+      sql`SELECT assert_true(EXISTS (
+            SELECT 1 FROM ${subject}
+             WHERE CASE WHEN v.kind = 'label'
+                        THEN EXISTS (SELECT 1 FROM return_labels l WHERE l.id::text = v.id AND l.order_id = ${input.orderId})
+                        ELSE EXISTS (SELECT 1 FROM cutover_evidence e WHERE e.subject_kind = v.kind AND e.subject_id = v.id AND e.order_id = ${input.orderId}) END),
+            ${`subject-not-of-order:${input.kind}:${input.subjectId}`})`,
+      sql`SELECT assert_true(NOT EXISTS (
+            SELECT 1 FROM parcel_decisions d JOIN parcel_registrations r ON r.decision_id = d.id
+             WHERE d.order_id = ${input.orderId}
+               AND CASE ${input.kind}::text
+                     WHEN 'shopify_return' THEN d.payload -> 'returns' ? ${input.subjectId}
+                     WHEN 'amphora_record' THEN d.payload ->> 'amphoraReturnId' = ${input.subjectId}
+                     ELSE d.payload ->> 'labelId' = ${input.subjectId} END),
+            ${`subject-registered:${input.kind}:${input.subjectId}`})`,
+      sql`
+        INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by)
+        VALUES (${input.orderId}, ${input.kind}, ${input.subjectId}, ${input.disposition}, ${JSON.stringify({ note: input.evidence })}::jsonb, ${input.by})
+        ON CONFLICT (subject_kind, subject_id) DO NOTHING
+        RETURNING id`,
+    ]);
+  } catch (error: any) {
+    const pg = error?.cause?.code ? error.cause : error;
+    if (pg?.code === "RG001") return `refused: ${pg.message}`;
+    throw error;
+  }
+  if (rowsOf(results[2]).length) return `disposed ${input.kind} ${input.subjectId} as ${input.disposition}`;
+  // Already disposed: say what was recorded, never "disposed" (the subject's own order, by evidence above).
+  const [prior] = rowsOf(
+    await readQuery(sql`SELECT disposition FROM parcel_dispositions WHERE subject_kind = ${input.kind} AND subject_id = ${input.subjectId}`)
+  );
+  return prior?.disposition === input.disposition
+    ? `${input.kind} ${input.subjectId} was already disposed as ${input.disposition}`
+    : `refused: ${input.kind} ${input.subjectId} is already disposed as ${prior?.disposition}`;
 }
 
 /**

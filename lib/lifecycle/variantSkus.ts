@@ -17,7 +17,7 @@ import "server-only";
 // The legacy `getVariantSkusByIds` (db/queries.ts) and its callers
 // (auto-approve, amphoraStock, receiptShortfallSweep) are deliberately left as
 // they are.
-import { shopifyGraphQL } from "@/db/queries";
+import { readShopifyGraphQL } from "@/db/queries";
 
 const VARIANT_SKUS = `
   query getVariantSkus($ids: [ID!]!) {
@@ -36,9 +36,9 @@ const numeric = (id: string) => String(id).replace(/^gid:\/\/shopify\/ProductVar
 /** Rev 5 R5-2a: a SKU read's typed answer — authoritative (absence included) or unreadable. */
 export type VariantSkusRead = { ok: true; skus: Record<string, string> } | { ok: false; error: string };
 
-/** The transport's own failures (undici's `fetch failed`, a timeout or abort): the provider did not answer. */
-const transportFailure = (error: any) =>
-  (error instanceof TypeError && /fetch failed/.test(String(error.message))) || error?.name === "TimeoutError" || error?.name === "AbortError";
+/** The codes of a GraphQL `errors` array (extensions.code), never its messages. */
+const graphQLErrorCodes = (errors: unknown) =>
+  Array.isArray(errors) ? errors.map((e: any) => String(e?.extensions?.code ?? "UNCODED")).join(", ") : "malformed";
 
 /**
  * The SKU of each variant (numeric id or GID), keyed by the numeric id, as a
@@ -48,20 +48,22 @@ const transportFailure = (error: any) =>
  * errors still throw.
  */
 export async function readVariantSkus(variantIds: readonly string[]): Promise<VariantSkusRead> {
-  const ids = Array.from(new Set(variantIds.map(numeric))).filter(Boolean);
+  const ids = Array.from(new Set(variantIds.map(numeric)));
+  // An id that is no variant id is not "absent": nothing was asked (Rev 5 code review, P2).
+  const invalid = ids.filter((id) => !/^[1-9]\d*$/.test(id));
+  if (invalid.length) return { ok: false, error: `variantSkus: ${invalid.length} id(s) are not variant ids` };
   const skus: Record<string, string> = {};
   for (let i = 0; i < ids.length; i += PAGE) {
     const asked = ids.slice(i, i + PAGE).map((id) => `${GID}${id}`);
-    let answer: Awaited<ReturnType<typeof shopifyGraphQL>>;
-    try {
-      answer = await shopifyGraphQL(VARIANT_SKUS, { ids: asked });
-    } catch (error: any) {
-      if (transportFailure(error)) return { ok: false, error: `variantSkus: no answer (${error?.name ?? "error"}: ${error?.message ?? ""})` };
-      throw error;
-    }
+    // Rev 5 code review (P1-5): the typed read (db/queries.ts readShopifyGraphQL) —
+    // a transport failure is `no-answer` by where it happened, never by its
+    // wording. Provider text never enters the error (redaction): the status,
+    // the error codes, the counts.
+    const answer = await readShopifyGraphQL(VARIANT_SKUS, { ids: asked });
+    if (answer.kind === "no-answer") return { ok: false, error: `variantSkus: no answer (${answer.error})` };
     const { status, body } = answer;
     if (status < 200 || status >= 300) return { ok: false, error: `variantSkus: Shopify answered HTTP ${status}` };
-    if (body?.errors) return { ok: false, error: `variantSkus: GraphQL errors ${JSON.stringify(body.errors)}` };
+    if (body?.errors) return { ok: false, error: `variantSkus: GraphQL errors (${graphQLErrorCodes(body.errors)})` };
     const nodes = body?.data?.nodes;
     if (!Array.isArray(nodes) || nodes.length !== asked.length) {
       return { ok: false, error: `variantSkus: incomplete answer (asked ${asked.length} ids, got ${Array.isArray(nodes) ? nodes.length : "no"} nodes)` };
@@ -70,9 +72,9 @@ export async function readVariantSkus(variantIds: readonly string[]): Promise<Va
       const node: any = nodes[n];
       if (node === null) continue; // no node with this id
       if (node?.id === undefined) continue; // a node, but not a ProductVariant
-      if (node.id !== asked[n]) return { ok: false, error: `variantSkus: node ${n} answers ${JSON.stringify(node.id)}, asked ${asked[n]}` };
+      if (node.id !== asked[n]) return { ok: false, error: `variantSkus: node ${n} answers another id than ${asked[n]}` };
       if (node.sku === null || node.sku === "") continue; // the variant has no SKU
-      if (typeof node.sku !== "string") return { ok: false, error: `variantSkus: incomplete answer for ${asked[n]}: ${JSON.stringify(node)}` };
+      if (typeof node.sku !== "string") return { ok: false, error: `variantSkus: incomplete answer for ${asked[n]} (sku is ${typeof node.sku})` };
       skus[numeric(asked[n])] = node.sku;
     }
   }

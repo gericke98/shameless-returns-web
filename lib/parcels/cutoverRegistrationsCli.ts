@@ -27,9 +27,13 @@ export async function runCutoverRegistrations(
     },
   });
   const opts = { write: values.write ?? false, order: values.order };
-  const report =
+  let report: cutover.PhaseReport | null;
+  try {
+    report =
     values.phase === "import"
       ? await cutover.runRegistrationImport(job, providers, opts)
+      : values.phase === "verify" && !values.write
+        ? await cutover.runEvidenceVerify(providers, opts)
       : values.phase === "record"
         ? await cutover.runRegistrationRecord(job, providers, opts)
         : values.phase === "payments"
@@ -37,7 +41,12 @@ export async function runCutoverRegistrations(
         : values.phase === "final" && !values.write
           ? await cutover.checkFinal()
           : null;
-  if (!report) throw new Error("--phase import|record|payments|final is required (final is read-only)");
+  } catch (error: any) {
+    // Rev 5 code review (P3): a pass that throws still leaves its report for review.
+    if (values.json) writeFileSync(values.json, JSON.stringify({ phase: values.phase, write: values.write ?? false, threw: String(error?.name ?? "Error"), message: String(error?.message ?? error) }, null, 2));
+    throw error;
+  }
+  if (!report) throw new Error("--phase import|verify|record|payments|final is required (verify and final are read-only)");
   if (values.json) writeFileSync(values.json, JSON.stringify(report, null, 2));
   const lines: string[] = [];
   const errors: string[] = [];
@@ -61,12 +70,20 @@ export async function runCutoverRegistrations(
   if (!report.ok) {
     const held = report.decisions.filter((d) => d.kind === "held").length;
     errors.push(
-      report.phase === "import"
-        ? `CAPTURE INCOMPLETE — ${report.capture?.failed.length ?? 0} orders not captured, ${report.capture?.drift.length ?? 0} drifted.`
+      report.phase === "import" || report.phase === "verify"
+        ? `${report.phase === "verify" ? "VERIFY FAILS" : "CAPTURE INCOMPLETE"} — ${report.capture?.failed.length ?? 0} orders not captured, ${report.capture?.drift.length ?? 0} drifted.`
         : `${report.phase.toUpperCase()} FAILS — ${held} decisions held; postconditions: fix each item with its registration-ops command and run again.`
     );
     return { report, lines, errors, exitCode: 1 };
   }
-  lines.push(report.phase === "import" ? "every census order captured, no drift" : `all ${report.phase} postconditions hold`);
+  lines.push(
+    report.phase === "verify"
+      ? "the captured population is the census, no drift"
+      : report.phase === "import"
+        ? values.write
+          ? "every census order captured, no drift"
+          : "every uncaptured census order capturable, no drift"
+        : `all ${report.phase} postconditions hold`
+  );
   return { report, lines, errors, exitCode: 0 };
 }

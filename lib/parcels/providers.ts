@@ -60,21 +60,33 @@ async function orderReturns(orderGid: string): ReturnType<CutoverProviders["orde
     if (!page) return { ok: false, error: "order not found" };
     // Rev 5 (Codex round 2): an answer without its connection is not "no returns".
     if (!Array.isArray(page.nodes) || typeof page.pageInfo?.hasNextPage !== "boolean") return { ok: false, error: "returns connection missing from the answer" };
+    // Rev 5 code review (P2): a complete answer only — stable ids, a complete
+    // line connection, whole quantities, and a cursor that moves.
     for (const r of page.nodes) {
-      if (!Array.isArray(r?.returnLineItems?.nodes)) return { ok: false, error: `${r?.id}: return lines missing from the answer` };
-      if (r.returnLineItems?.pageInfo?.hasNextPage) return { ok: false, error: `${r.id}: more than 250 return lines` };
+      if (typeof r?.id !== "string" || !r.id.startsWith("gid://shopify/Return/")) return { ok: false, error: "a return without its id in the answer" };
+      if (typeof r.status !== "string") return { ok: false, error: `${r.id}: status missing from the answer` };
+      if (!Array.isArray(r.returnLineItems?.nodes) || typeof r.returnLineItems?.pageInfo?.hasNextPage !== "boolean") {
+        return { ok: false, error: `${r.id}: return lines missing from the answer` };
+      }
+      if (r.returnLineItems.pageInfo.hasNextPage) return { ok: false, error: `${r.id}: more than 250 return lines` };
+      for (const n of r.returnLineItems.nodes) {
+        if (typeof n?.id !== "string" || !n.id) return { ok: false, error: `${r.id}: a return line without its id` };
+        if (!Number.isInteger(n.quantity) || n.quantity < 0) return { ok: false, error: `${r.id}: line ${n.id} without a whole quantity` };
+      }
       returns.push({
-        id: String(r.id),
-        status: String(r.status),
+        id: r.id,
+        status: r.status,
         lines: r.returnLineItems.nodes.map((n: any) => ({
-          returnLineItemId: String(n.id),
-          quantity: Number(n.quantity),
+          returnLineItemId: n.id,
+          quantity: n.quantity,
           sku: String(n.fulfillmentLineItem?.lineItem?.sku ?? ""),
         })),
       });
     }
-    if (!page.pageInfo?.hasNextPage) return { ok: true, returns };
-    after = page.pageInfo.endCursor;
+    if (!page.pageInfo.hasNextPage) return { ok: true, returns };
+    const next = page.pageInfo.endCursor;
+    if (typeof next !== "string" || !next || next === after) return { ok: false, error: "the returns connection's cursor did not move" };
+    after = next;
   }
 }
 

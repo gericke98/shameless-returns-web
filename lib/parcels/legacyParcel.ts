@@ -128,10 +128,31 @@ export async function recordParcelDecision(
   if (!input.decidedBy.trim()) throw new Error("a parcel decision names who took it");
   if (input.payload.returns.length === 0) throw new Error("a parcel decision names the Shopify returns that travel in it");
   const id = randomUUID();
-  await writeDb(cap).execute(sql`
-    INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
-    VALUES (${id}, ${input.orderId}, ${JSON.stringify(input.payload)}::jsonb, ${input.decidedBy},
-            ${JSON.stringify(input.evidence ?? null)}::jsonb)`);
+  // Rev 5 code review (P1-4): the decision proves its subjects at the write —
+  // each was captured under THIS order (cutover_evidence; a label is the
+  // order's return_labels row) and none is disposed. Checked in the same
+  // transaction as the insert (RG001 refuses it whole).
+  const subjects: Array<{ kind: string; id: string }> = [
+    ...input.payload.returns.map((r) => ({ kind: "shopify_return", id: r })),
+    ...(input.payload.amphoraReturnId ? [{ kind: "amphora_record", id: input.payload.amphoraReturnId }] : []),
+    ...(input.payload.labelId !== null && input.payload.labelId !== undefined ? [{ kind: "label", id: String(input.payload.labelId) }] : []),
+  ];
+  const named = sql`(VALUES ${sql.join(subjects.map((x) => sql`(${x.kind}, ${x.id})`), sql`, `)}) AS v(kind, id)`;
+  await writeDb(cap).transact([
+    sql`SELECT assert_true(NOT EXISTS (
+          SELECT 1 FROM ${named}
+           WHERE NOT (CASE WHEN v.kind = 'label'
+                           THEN EXISTS (SELECT 1 FROM return_labels l WHERE l.id::text = v.id AND l.order_id = ${input.orderId})
+                           ELSE EXISTS (SELECT 1 FROM cutover_evidence e WHERE e.subject_kind = v.kind AND e.subject_id = v.id AND e.order_id = ${input.orderId}) END)),
+          ${`decision-subject-not-of-order:${input.orderId}`})`,
+    sql`SELECT assert_true(NOT EXISTS (
+          SELECT 1 FROM ${named} JOIN parcel_dispositions x ON x.subject_kind = v.kind AND x.subject_id = v.id),
+          ${`decision-subject-disposed:${input.orderId}`})`,
+    sql`
+      INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
+      VALUES (${id}, ${input.orderId}, ${JSON.stringify(input.payload)}::jsonb, ${input.decidedBy},
+              ${JSON.stringify(input.evidence ?? null)}::jsonb)`,
+  ]);
   return id;
 }
 

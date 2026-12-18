@@ -313,6 +313,41 @@ export async function shopifyGraphQL(
 }
 
 /**
+ * Rev 5 code review (P1-5): the same call as a READ with a typed outcome. The
+ * boundary is the transport itself, not an error's wording: the session (the
+ * configuration) and the request body are built OUTSIDE it and throw as
+ * before; anything `fetch` or the body read throws is, by the Fetch spec, a
+ * transport failure (network error, abort, timeout) — `no-answer`, reported
+ * by the error's NAME only (no provider text crosses this boundary).
+ */
+export type ShopifyGraphQLRead = ({ kind: "answer" } & ShopifyGraphQLResponse) | { kind: "no-answer"; error: string };
+
+export async function readShopifyGraphQL(query: string, variables: Record<string, unknown>): Promise<ShopifyGraphQLRead> {
+  const session = createSession();
+  const request = {
+    method: "POST",
+    headers: session.headers,
+    body: JSON.stringify({ query, variables }),
+  };
+  let status: number;
+  let text: string;
+  try {
+    const response = await fetch(`${session.shopUrl}/admin/api/${SHOPIFY_LIFECYCLE_API_VERSION}/graphql.json`, request);
+    status = response.status;
+    text = await response.text();
+  } catch (error: any) {
+    return { kind: "no-answer", error: String(error?.name ?? "Error") };
+  }
+  let body: any;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = undefined;
+  }
+  return { kind: "answer", status, body };
+}
+
+/**
  * Create ONE Shopify return for a whole submission.
  *
  * Was called once per line, which gave order #310756 two returns for one

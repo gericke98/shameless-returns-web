@@ -20,6 +20,15 @@ describe("the F4 cutover runbook (D1-A)", () => {
     expect(stepAt("stray-gate")).toBeLessThan(migrationAt("0017_return_lifecycle.sql"));
     expect(migrationAt("0018_parcel_registrations.sql")).toBeLessThan(stepAt("import-evidence"));
     expect(stepAt("import-record")).toBeLessThan(migrationAt("0019_parcel_registrations_validate.sql"));
+    // Rev 5: capture, then decide, then record, then the cutoff check — all before 0019.
+    expect(stepAt("import-evidence")).toBeLessThan(stepAt("decide"));
+    expect(stepAt("decide")).toBeLessThan(stepAt("import-record"));
+    expect(stepAt("import-record")).toBeLessThan(stepAt("evidence-drift"));
+    expect(stepAt("evidence-drift")).toBeLessThan(migrationAt("0019_parcel_registrations_validate.sql"));
+    const runs = (id: string) => (CUTOVER_RUNBOOK[stepAt(id)] as Extract<RunbookStep, { kind: "step" }>).runs;
+    expect(runs("import-evidence")).toContain("--phase import");
+    expect(runs("import-record")).toContain("--phase record --write");
+    expect(runs("evidence-drift")).toContain("--phase verify");
     expect(stepAt("tracking-collisions")).toBeLessThan(migrationAt("0021_track17_auto_check.sql"));
     expect(migrationAt("0023_submission_payments.sql")).toBeLessThan(stepAt("payment-evidence"));
     expect(stepAt("bind")).toBeLessThan(migrationAt("0024_payment_refunds.sql"));

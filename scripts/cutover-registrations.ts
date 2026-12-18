@@ -3,16 +3,26 @@
  * split by schema boundary (F4 cutover B6, plan 2026-12-16 R2-1 / D1-A; the
  * whole order is lib/cutover/runbook.ts, printed by scripts/f4-cutover-runbook.ts).
  *
- *   --phase import    AFTER 0018, BEFORE 0019. Dry run (default) reads the
- *                     census, Shopify `order.returns` (all pages) and Amphora
- *                     (by name, then each by id) and checks b–h. --write
- *                     stores the evidence (write-once), snapshots each order
- *                     (snapshot, notification history, legacy SELF tracking),
- *                     records every pending parcel decision through the
- *                     HISTORICAL IMPORT writer (no language: 0030's census;
- *                     no stock hold: the backfill after 0029), binds open
- *                     shortfalls by their stored Amphora id, then checks b–h.
- *                     Exit 0 → apply 0019.
+ *   --phase import    AFTER 0018, BEFORE 0019 (Rev 5). Reads the census,
+ *                     Amphora for the whole census (by name in batches of 50,
+ *                     then each by id, owned by order_id) and Shopify
+ *                     `order.returns` per order. Dry run (default): reports
+ *                     what --write would capture. --write CAPTURES each order
+ *                     not yet captured — its evidence, snapshot and
+ *                     notification history in ONE transaction, published only
+ *                     over a complete, consistent membership. It records NO
+ *                     decision. A captured order is compared, never rewritten.
+ *   --phase record    AFTER the decisions (`registration-ops decide`), BEFORE
+ *                     0019. Refuses while any census order is uncaptured.
+ *                     --write records every pending parcel decision through
+ *                     the HISTORICAL IMPORT writer from the captured evidence
+ *                     (no language, no stock hold), the legacy SELF attempts,
+ *                     binds open shortfalls by their stored Amphora id; then
+ *                     checks b–h. Exit 0 → `--phase verify`.
+ *   --phase verify    AFTER record, BEFORE 0019. Read-only cutoff check: the
+ *                     captured population against the census now, both ways,
+ *                     and every captured order re-read for drift. Exit 0 →
+ *                     apply 0019.
  *   --phase payments  AFTER 0023. Reads each census order's frozen
  *                     PaymentIntent at Stripe by id; --write stores it. Then
  *                     `registration-ops bind --file <sheet>` binds each
@@ -25,7 +35,7 @@
  * sent to a customer. Idempotent: a second --write writes nothing new.
  *
  *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/cutover-registrations.ts \
- *     --phase import|payments|final [--write] [--order <orders.id>]
+ *     --phase import|record|verify|payments|final [--write] [--order <orders.id>] [--json <file>]
  */
 import "dotenv/config";
 import { describeErrorWithStack } from "@/lib/describeError";

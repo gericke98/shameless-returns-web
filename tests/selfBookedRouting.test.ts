@@ -264,8 +264,13 @@ describe("the return window at submit", () => {
   // closes (lookup), so submit must refuse a NEW return on its own — before
   // anything is written, booked or charged.
   it("refuses a return received more than 15 days ago, touching nothing", async () => {
-    deliveredAt = new Date(Date.now() - 20 * 86_400_000).toISOString();
+    // A fixed clock: the fixture orders 30 days before "now", and a real
+    // clock lands that inside a return campaign (from 18 Dec 2026 it is
+    // Black Friday 2026), which rightly keeps the window open.
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-03-25T12:00:00Z") });
+    deliveredAt = "2026-03-05T09:00:00Z";
     expect(await submit("CORREOS")).toEqual({ ok: false, reason: "outside-window" });
+    vi.useRealTimers();
     expect(events).toEqual([]);
     expect(written).toEqual([]);
     expect(stripeMethodSeen).toBeNull();

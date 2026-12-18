@@ -792,3 +792,35 @@ Checked by `git merge-tree --write-tree --name-only` against `origin/fix/origina
 - F4 still offers SELF after a naive merge (`submitReturn.ts:35`, `decideMethod` :72-93 calls `resolveReturnMethod`,
   which #64 deletes): the merge takes #64's side for new returns and keeps F4's flows for existing SELF returns.
 - Inferred, not run: the combined set is about 57 files; the PGlite reset failure after 0016b.
+
+### Rev 5, round 2 — Codex's last plan round (NOT READY; `2026-12-16-f4-merge-main/codex_rev5_r2.md`) and the A/B decisions
+
+Codex: 2 of its 9 changes resolved (SKU consumers; 429 = A), 7 partly. Built in response, before rehearsal 2:
+- **Shopify completeness:** an answer without its `returns` connection or a return without its line connection is
+  unreadable (was read as "no returns") — `lib/parcels/providers.ts`.
+- **Pricing completeness:** a CAMBIO line whose replacement variant is absent from the catalogue read (the pricing
+  rule would silently price it at the paid price, basis `paid`) is held `valuation-incomplete:<rows>`, as is a
+  median/none valuation (`valuation-degraded`) — `lib/settlement/legacyTerms.ts`.
+- **Ownership:** `external_id` routes nothing and is not used to contradict ownership (Codex: no provenance). A census
+  order with no name fails its capture (`no-order-name`).
+- **Drift facts:** `DRIFT_FACTS` (`lib/parcels/cutover.ts`) names what is compared; only refresh-owned Amphora fields
+  are excluded (status, carrier, carrier number and URL, `time*`, `quantity_received`) and the Shopify return status.
+- **Outbox:** the no-SKU alert is a statement of the acceptance transaction (no post-commit path).
+
+A/B decisions still open after the round cap. **Taken on Santi's behalf to keep going; each is his to overturn:**
+
+| # | Decision | A | B | Taken |
+|---|---|---|---|---|
+| R5-D1 | 429 | typed `http 429`, no retry | new kind + backoff | **A** (Codex: A) |
+| R5-D2 / Codex D4 | drift in the pause | stop on membership / ownership / decision facts; Santi decides by hand | versioned captures, automatic invalidation | **A** |
+| Codex D1 | capture completeness | atomic per-order capture, owner = `order_id`, missing name refused, global pre-record coverage | versioned acquisition ledger | **A** (built) |
+| Codex D2 | terminal decisions and exits | typed reason OBJECTS, audited decision-resolution record | terminality from owner-validated dispositions of EVERY named subject | **B tonight**: A needs a new table before 0019 (a migration in the pause) and turns every `held` string into an object; B is explicit data (`decisionTerminal`). Both CLIs now exit 1 on a held decision. Reasons stay the writer's `<code>:<detail>` strings. Recommended A stays open for Santi. |
+| Codex D3 = #63 M-1 | historical import vs #63's D4 = A | adopt approved-only acceptance after the merge: record parcel membership, require W4 approval before a payable submission | revise D4 to allow valued acceptance with complete pricing | **A for the merge** (needs #63's code: not tonight). Tonight F4 keeps valued acceptance with the completeness holds above. |
+| Codex D5 | downstream contracts | close them all before rehearsal | rehearsal 2 is diagnostic; the open contracts block cutover authorization | **B**: rehearsal 2 measures each on prod data; any that fails goes back through plan → review → build. None is authorized for the real cutover by this rehearsal. |
+| M-2 | W4 writer vs F4's parcel-linked writer | one parcel-linked approval writer with #63's per-line funding | approval and parcel link separate, admission blocked until both | **A** (merge step) |
+| M-3 | SELF replay after #64 | replay a matching stored command first, refuse new SELF, absent claim explicit | refuse every SELF claim | **A** (merge step) |
+| M-4 | the 13 files F4 deleted | map each #63 invariant and test to its F4 replacement | rebase #63 onto F4 first | **A** (merge step) |
+
+Not verifiable by Codex (measured by me with `psql` on the rehearsal-1 branch, this session): 442/442 Amphora records
+owned by `order_id`; 0 nudge-only; 5 cancelled/abandoned-only; 0 census orders without a name.
+Correction (Codex): "416" was the `unboundHistory` ops item count, not a measured l.

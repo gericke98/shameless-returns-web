@@ -1000,3 +1000,193 @@ the stock backfill, the collection plan and the final postconditions (a–l all 
 B8 code findings are fixed and exercised on real data (capture, record, verify, residual approvals). **Not ready for
 the production cutover:** F-B8-5 needs the main → F4 merge first, F-B8-6 needs a decide-sheet change, and the real
 decisions above are Santi's. Next: merge main into F4 (its own plan), fix F-B8-6, rehearsal 3 on the merged code.
+
+---
+
+## Rev 6 — merge main (#63, #64) into F4, fix F-B8-6, close the Rev 5 review items (18 Dec, F4 at `8a4dacf`, main at `c5d9f55`)
+
+HEAVY tier (money, orders, migrations). Rules 1–2 above (verbatim, Santi's HARD RULES) apply to every mechanism; each is
+judged FOUNDATION or PATCH. Rule 4: identity, state and ownership are explicit data with stable ids. Official
+primitives: none new. Vercel Workflow 5.8.1 is untouched; PostgreSQL transactions, row locks and the existing outbox are
+the primitives every writer below already uses. Santi said "go" to this scope (merge, F-B8-6, rehearsal 3); M-1..M-4 are
+taken as **A** (table "Rev 5, round 2").
+
+Inputs read in this session: this plan (all of it), `conflict-map.txt` (39 files, written against `0e671df`: superseded
+by the 57-file list below), `codex_rev5_code.md`, main's `2026-12-15-original-variant-facts.md` (rev 1 → 4.7) and
+`2026-12-17-remove-self-option.md`, and the conflicts of `git merge origin/main` (a scratch worktree, `--no-commit`).
+Merge base `0e671df` (F4 already merged #58–#62). main's own change since then: 144 files, +11498/−3297, almost all #63.
+
+### R6-0. Ground rules of the merge
+
+1. **Money and lanes are main's.** #63's valuation (exact variant facts, `exactMoney`, `loadBasket` once per proposal,
+   `shownTerms` / `terms-changed`, `unpriceable` / `facts-unreadable`, W1 D4 = A, W2 P-B = A, W4, `carried_cents`) and
+   #64's lane rule (`admitLaneClaims`, `NewReturnMethod`, no method choice) win wherever F4 has the same concern.
+2. **Lifecycle, parcels, commands and settlement structure are F4's.** F4's command replay (D12-A), submission-owned
+   lane and language (R2-10, D11-A), lifecycle start, per-submission admission (prepare/commit, cap slots), parcels and
+   the cutover win wherever main has the same concern.
+3. **A file F4 deleted stays deleted**; main's change to it is mapped onto its F4 replacement (M-4, R6-4).
+4. No alias, cast, `@ts-ignore` or skipped test resolves a conflict. The merge commit is coherent (R2-12): tsc 0.
+
+### R6-1 (M-1 = A). The historical import records parcel MEMBERSHIP only; nothing becomes payable without approved terms
+
+D4 = A (#63): no writer accepts computed (`valued`) legacy terms. F4's `legacyParcel` (`lib/parcels/legacyParcel.ts:279-338`)
+writes ACCEPTED legacy submissions from `legacyTerms` — exactly what D4 forbids. Root fix:
+- `legacyParcel` (both `importLegacyParcel` and `recordLegacyParcel`) writes the registration, **every** manifest row as a
+  parcel line (a row no submission owns: `submission_id NULL`), the links / shipments / owned lines of rows a submission
+  ALREADY owns, the `historical` reservations of settled rows, and the decided label. It writes no submission, reads no
+  fee table, no variant facts and no SKUs, and holds no stock. `LegacyDeps` leaves the cutover path entirely
+  (`loadLegacyDeps`, `ImportProviders.legacyDeps`, `ops.record`'s deps): F-B8-1 has no object any more.
+- Its result names the rows it left **awaiting terms**: confirmed, not refunded, no `done` operation, no line
+  disposition, no standing reconciliation, no owning submission — main's `admissionBasketOf` population, now inside a
+  live parcel. New explicit predicate `AWAITING_TERMS(p)` (`lib/parcels/cutover.ts`): a live `parcel_lines` row with
+  `submission_id IS NULL` for such a row. It is DATA (a human's recorded parcel decision + no owner), not a guess.
+- Postcondition **a** no longer counts an `AWAITING_TERMS` row (it has a recorded owner-to-be: W4). New ops item
+  `awaitingTerms` (per order / Shopify return / rows) and a prearm-report source list them. They stay held exactly as
+  on main today (Santi's D4 rollout: "baskets Santi does not approve stay held"); W4 approvals are NOT a cutover step.
+- The residual census (`residualCensusPopulation`, postcondition i) is for SETTLED rows' money (#63 rev 4.2: a
+  `settlement_approvals` row means "money only, for a line the reconciliation found already settled"). i's "admitted
+  residual undecided" excludes `AWAITING_TERMS`, and `recordApprovedLegacySubmission` refuses an unsettled row
+  (`held: awaiting-terms:<id>` — its instrument is `approve-legacy-terms`).
+- FOUNDATION: one rule (D4) for every writer, enforced by the type system (`ApprovedLegacyTerms` only) and by data.
+
+### R6-2 (M-2 = A). One parcel-linked acceptance writer
+
+main's `recordLegacyAcceptance` (`lib/settlement/legacy.ts`) is the ONE writer of an accepted legacy submission; both
+`recordApprovedLegacySubmission` (residual approvals) and W4's `recordApprovedLegacyTerms`
+(`lib/settlement/legacyTermsApproval.ts`) call it. Under F4 it also, in the same transaction:
+- requires the rows to travel in exactly ONE live parcel (`liveParcelOfRow`; `no-parcel-decision:<id>`,
+  `approved-lines-span-parcels`), locks the registration, records the approval as a `parcel_decisions` row (kind
+  `approval`), and inserts `registration_links`, `return_shipments` (the parcel's method) and owns the rows' parcel lines;
+- guards `noOwningSubmission` (F4's `ownsItsLines`, replacing main's accepted-only `noAcceptedSubmission`),
+  `noLineDisposition`, plus each caller's own guard (main's `stillHeld`, W4's `rowsUnchanged` + advisory lock);
+- starts the stock holds of its exchange lines (`holdStartStatement`, R2-1 "every acceptance writer") and records the
+  submission's email language (0030), i.e. it always writes the FINAL schema;
+- maps only `submission_lines_one_holder` / `parcel_lines_one_live_parcel` 23505 to a typed hold (R5-2a); anything else throws.
+`legacySubmissionCtes` keeps main's two overloads (approved → accepted, recorded → reconciled), F4's `submission_state`
+column, and main's `carried_cents` (explicit terms: returned − pay). Its `WriterSchema` parameter is removed: after
+R6-1 no historical-import writer of submissions remains. Funding: W4's per-line Stripe funding (main) is the line's
+`stripe_funded_cents`; F4's `explicitTerms` hardcoded 0 is gone with main's file. Payment binding of a W4 / residual
+submission stays A6b = B (bound by `registration-ops bind`; postcondition j).
+S2 = A on F4: `lib/submissionCancellation.ts` (F4's command-based cancel) refuses `needs-support` for a member
+submission that `legacy_terms_approvals` names, before any claim (main's `termsApproved`).
+
+### R6-3 (M-3 = A). Submit: replay first, then the lane rule
+
+`submitReturn` order: (1) F4's replay of a stored command (`commandSubmission` → `replayCommand`, judged by the STORED
+canonical request); (2) #64's `admitLaneClaims(method, shownTerms)` — SELF in either place refused before any read;
+(3) the window; (4) F4's language (`agreementEmailLocale`, `persistOrderLocale`); (5) #63's `loadBasket` (one valuation;
+`facts-unreadable`, `unpriceable` + its alert); (6) lane = `defaultMethodFor(address)` — saved ON THE SUBMISSION by
+`createStripeUrl` (F4), so `persistReturnMethod` is not called from submit (#64's own "known limit" is exactly F4's root
+fix); (7) `createStripeUrl(id, priced, isCredit, method, shown, command)`; `terms-changed` (#63) and the duplicate
+command race (F4) both answered; (8) free → F4's `acceptFree` (lifecycle).
+- The canonical request (`lib/submitCommand.ts`) stores the claim EXPLICITLY (`method: null` when absent) and the
+  `shownTerms`: same command id + different shown terms = `command-reused`. F4 is not deployed, so no stored command of
+  the old shape exists. A command stored with a SELF claim (none can exist: F4 never ran in production) would still
+  replay from what it stored, by (1).
+- `createStripeUrl` / `proposeCurrentSelection` take main's `PricedBasket` + `ShownTerms` and F4's `SubmitCommand`.
+  `checkoutFor` keeps F4's stored-agreement SELF rule (an awaiting SELF agreement made before #64 is charged as agreed).
+- Client: the wizard sends `commandId` + `shownTerms`, never `method` (union of both sides in `wizardContext`,
+  `portalWizard`, `asyncButton`, `clientOrder`, `page`).
+
+### R6-4 (M-4 = A). The 13 files F4 deleted and #63/#64 modified
+
+| File(s) | main's change | Where the invariant lives under F4 |
+|---|---|---|
+| `lib/operator/strayEligibility.ts`; tests `strayCancellation`, `strayCancellationConcurrency`, `strayCommand` | "settlement-touched" also counts `legacy_terms_approvals` | The stray command runs from **main@cutover** before 0017 (M11, runbook `stray-command`), so main's own code enforces it there. F4 has no stray path. Stay deleted. |
+| `lib/server/amphoraReconciliation.ts`, `scripts/reconcile-amphora-listing.ts`, `tests/amphoraReconciliation.test.ts` | "rows no accepted submission owns plan no operation" | F4 admission's only source is a persisted submission (`lib/settlement/admission.ts` prepare/commit by submission id); R6-1 makes the import create none from valued terms. Test: an `AWAITING_TERMS` row is no candidate and plans nothing (new, `tests/legacyParcel.test.ts`). Stay deleted (R2-9). |
+| `lib/server/autoApprovePreview.ts`, tests `autoApproveManualDryChain`, `prepareAdmission` | legacy-unapproved classified before the cap; dry raises nothing; no fee/facts read | F4's candidates are submissions (a row with no submission takes no slot); manual-dry raises nothing (M2, `tests/autoApproveRoute.test.ts`); F4 admission reads no legacy terms. The operational list of held baskets is the census (`scripts/compare-legacy-terms.ts`, #63 rev 4.3 #11) plus R6-1's `awaitingTerms`. Stay deleted. |
+| `lib/server/protectedSubmissionsRead.ts` | `prepareAdmission` without deps | F4's `lib/server/protectedSubmissions.ts` (R2-4), whose prepare takes no deps. Stay deleted. |
+| tests `duplicateSubmit`, `freeReturnBookingAlert` | `shownTerms` added to calls | Stay deleted (M13); their F4 replacements (`submitCommand*`, lifecycle) get `shownTerms`. |
+| `tests/exchangeFallbackAlert.test.ts` (main deleted, F4 modified) | the degraded-price alert is gone (#63 V4: a degraded checkout cannot happen) | Deleted. |
+
+main's new modules with no consumer under F4 are deleted with their tests: `lib/settlement/classify.ts` (`classifyRows`,
+consumers were main's cron and preview) and `submissionForRow` (consumers: settleRow/cron/cancel on main; F4's cancel is
+command-based). `admissionBasketOf` / `legacyRefusalOf` stay (W4 and the census use them).
+
+### R6-5. The 57 conflicted files
+
+Content conflicts (43) — resolution:
+- **Union, money/lane from main + command/lifecycle/language from F4 (R6-3):** `app/[id]/clientOrder.tsx`,
+  `app/[id]/components/buttons/asyncButton.tsx`, `app/[id]/page.tsx`, `app/[id]/wizardContext.tsx`, `lib/portalWizard.ts`,
+  `lib/server/handlers/customer/submitReturn.ts`, `lib/server/payments.ts`, `lib/submissionProposal.ts`,
+  `lib/server/returnSubmission.ts` (`NewReturnMethod`; F4's language functions).
+- **Union of columns/guards:** `lib/server/submissionScope.ts` (F4's `submission_state`, `new_variant_title` + main's
+  `carried_cents = returned`), `lib/settlement/legacyTerms.ts` and `lib/settlement/legacy.ts` (R6-1/R6-2),
+  `lib/settlement/reconcileLedger.ts` (`RecordedLegacyTerms`), `lib/settlement/replacementFunding.ts` (F4's
+  `isReconciled` + main's `sessionLock`), `lib/settlement/reconcile.ts` (F4's populations + main's change),
+  `lib/submissionCancellation.ts` (F4 + S2), `lib/settlement/facts.ts` (main's unreadable-not-zero hardening + F4's budget),
+  `db/queries.ts` (main's shared `shopifyNodes` transport + F4's typed transport / deadline, Rev 5 P1-5: one transport),
+  `lib/dashboardGrouping.ts` (F4's explicit `submissionId`; main's `settlementKey` for a basket no submission owns is
+  kept for those rows).
+- **F4's (main's change has no object under F4):** `lib/settlement/admission.ts` (main removed the prospective-legacy
+  valuation F4 never had), `app/api/cron/auto-approve/route.ts` (main's two-pass row classification; F4 admits
+  submissions — R6-4).
+- **Tests (24):** each resolved to the merged code above: `actionFactories`, `autoApproveConfig`, `autoApproveRoute`,
+  `checkoutBinding`, `crashTelemetry`, `neonDriverShape`, `orderScopeDb`, `portalWizard.render`, `reconcileClassifier`,
+  `reconcileLedgerDb`, `secondWindowFormExchangeGate.render`, `selfBookedFee`, `selfBookedRouting` (main's dated-clock fix
+  `a769c41` kept), `stockFailureRedaction`, `strayCancelMigration` (main → 0016a → **0016b** → stray gate → 0017+),
+  `submissionProposalTender`, `submissionStockRefusal`, `submissionsDb`, `support/settlementDb` (0016 → 0016a → 0016b →
+  0017), `support/settlementSeed`, `thirdWindowPricing.render`, `trackingPanelGate.render`; every F4 test seed of
+  `submission_lines` states `carried_cents`.
+Modify/delete (14): R6-4.
+
+### R6-6 (F-B8-6). The residual census is recorded BEFORE `decide`, and the decide sheet carries it
+
+Root cause: `decide` disposed Shopify returns without the facts that decide what their rows still need (75 of the 91
+residual rows admitting a payment, a = 23, l = 69 — rehearsal 2). Two candidate foundations:
+- **Runbook reorder alone (rejected):** `decide` must precede 0019 (shortfalls bound before VALIDATE), and the APPROVALS
+  need the final schema (admissions 0031, holds 0029, a parcel to link to) — the approval step cannot move before decide.
+- **Taken: split the residual step by real schema dependency (D1-A), and carry the census in the sheet.** The census
+  itself (`reconcile-legacy --population residual-census --write`) writes only `residual_census` (drizzle/0018) and reads
+  Shopify, Stripe and the ledger. New runbook step **`residual-census`** after `import-evidence`, before `decide`
+  (needs 0017, 0018). Under R6-1 the import creates no submission, so the population recorded there is the population
+  after `import-record` (only rows a person disposes later leave it). The later `residual-decisions` step only approves
+  / disposes from the PERSISTED census (`--approve-file`); a second census `--write` is refused (`census-recorded`,
+  the census is write-once; i's "not classified" still catches any row it missed).
+- `registration-ops sheet --stage decide` gains three columns, filled from persisted data only:
+  `shopify_status` (a `shopify_return` row: the captured return's status), and, on new informational `row` lines (one
+  per local row claiming a captured return: `subject_kind = row`, `subject_id` = productsorder id) `row_state`
+  (`refunded` / `done` / `open`) and `residual` (`admits:<basis>:<cap>` or `none:<class>`, from `residual_census`).
+  `decide` ignores `row` lines (they are facts, not subjects) and refuses a parcel decision naming a CANCELED or
+  DECLINED Shopify return (`return-not-open:<status>`, from the capture: rehearsal 2's 23 `manifest-mismatch` holds).
+- FOUNDATION: the decision is made from the persisted facts that depend on it; no new mechanism decides for the person.
+- The runbook text of `decide` states the consequence a person now sees: a disposed return's admitting rows can only be
+  `no-payment-decided` later (an approval needs a parcel, R6-2), its unrefunded rows need a line disposition (a), and
+  its mapped notification a disposition (l).
+
+### R6-7. The Rev 5 code-review items that stayed open
+
+1. **Weight completeness in legacy pricing** — real; resolved by the merge: #63's valuation refuses `weight-absent`
+   (no 500 g fallback) and, after R6-1, no writer prices a legacy basket. Test: the import writes no submission and
+   calls neither the fee table nor the facts reader (spy), `tests/legacyParcel.test.ts`.
+2. **SKU absence downstream** — real. `planBackfill` passes a no-SKU replacement in `need`, so `readAvailable` fails
+   the whole plan (`no-sku`) before the line's own `no-sku` verdict (`lib/stockHolds/backfill.ts:98-121`,
+   `lib/server/amphoraStock.ts:110-113`). Fix: `need` holds only lines with a SKU (`replacementsOf`'s authoritative
+   answer); a DEMAND-only variant Shopify answered with no SKU draws on no Amphora SKU, so it is excluded from
+   attribution instead of failing the read (a `need` variant with no SKU still fails: settlement needs it). Tests:
+   backfill with one no-SKU line plans `no-sku` for it and `hold` for the others; settlement with a no-SKU open demand
+   line still reads stock.
+3. **Two connections at once** — real proof gap. New pg16 test: two concurrent `captureOrder` of one order (both past
+   their reads, transactions held open); exactly one marker and one set of subjects commit, the other gets
+   `capture-conflict` or `already-captured`, never a mixed capture.
+4. **429 behaviour** — the test matched the message. Rewritten through the real listing reader (axios answered 429,
+   by name AND by id): the failure is `AmphoraListingUnreadable` with `failure.kind === "http"` and `status === 429`,
+   exactly one request per chunk (no retry), and nothing stored (evidence, snapshots, markers counted).
+
+### R6-8. Migration numbering
+
+main's `0016b_legacy_terms_approvals.sql` sorts after 0016a and before F4's 0017; it is ALREADY in production (read on
+the rehearsal-2 branch). `runbookProblems` treats every file below 0017 as pre-applied, so the runbook gains
+**`verify-0016b`** after `verify-0016a` (checks: `submission_lines.carried_cents` NOT NULL, `legacy_terms_approvals` and
+`legacy_terms_funding` exist; abort: apply 0016b first). `tests/support/settlementDb.ts` and `pg16.ts` apply 0016 →
+0016a → 0016b → 0017…; the PGlite/pg16 resets include the two new tables. No F4 file renumbers. Rehearsal 2's trigger
+shim is not used.
+
+### R6-9. Build order and gates
+
+1. **B0 merge commit**: all 57 files resolved per R6-5/R6-4, R6-3 wired, R6-8 test support; tsc 0.
+2. **B1** R6-1 + R6-2 (+ S2 on F4's cancel), tests.
+3. **B2** R6-6 (runbook step, sheet columns, decide refusal, census write-once), tests.
+4. **B3** R6-7 items 2–4, tests.
+5. Full suite (single fork, dated test included), tsc 0, `next build --webpack`; ONE Codex code review; fix P0/P1 PATCH.
+6. Rehearsal 3 on a new branch `b8-rehearsal-3` (steps 1–26, not 27), same isolation as rehearsal 2.

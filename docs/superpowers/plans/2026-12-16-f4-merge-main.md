@@ -613,3 +613,86 @@ here:
 - the stock backfill, collection, final postconditions, activation config, the pre-arm report and the inventory.
 
 **Verdict: NOT READY for the real cutover.**
+
+---
+
+## Rev 5 — B8 fixes (18 Dec, from the code at 7671214)
+
+HEAVY tier (F-B8-1 prices legacy submissions). Rules 1–2 above apply to every mechanism; each is judged FOUNDATION or
+PATCH. Official primitives: none new. Next's `unstable_cache` stays the APP's fee cache; Vercel Workflow is untouched.
+
+Checked in this session against the code (not the earlier write-up):
+- `lib/settlement/legacy.ts:53` `appDeps` is **dead**: nothing in the file reads it. `recordApprovedLegacySubmission`
+  prices with `approvedTerms` (Santi's stated amounts, no fee table). So `reconcile-legacy --approve-file --write` does
+  NOT hit F-B8-1; the B8 run section's second bullet under F-B8-1 is wrong and is superseded here.
+- `legacyParcel` (`lib/parcels/legacyParcel.ts:126,258`) has no Next caller: its only callers are the cutover CLI
+  (`importLegacyParcel`) and `registration-ops record` (`recordLegacyParcel`). Only the CLI ever ran it, so it always failed.
+- Census vs g on the rehearsal-1 branch: 904 census orders; 1 order outside the census with `last_tracking_key`
+  (13592280072518); 0 with only a nudge; 5 with only abandoned/cancelled submissions (no row, shipment, label,
+  locator or notification: nothing to snapshot).
+- Amphora's spec (`shameless-agent/docs/amphora/company-api.yaml`) documents `order_names` and `ids` at max 50 and
+  documents NO 429 and NO Retry-After. The 429s come from the AWS API Gateway in front of it (`x-amz-apigw-id`).
+  The reader already returns a 429 as a typed failure: `kind: "http", status: 429`.
+
+**R5-1 (F-B8-1a) The entry point supplies the legacy pricing inputs.** FOUNDATION.
+- `legacyParcel`, `importLegacyParcel`, `recordLegacyParcel`, `pendingDecisions`, `importPendingDecisions`,
+  `recordPendingDecisions` take `deps: LegacyDeps` as a parameter. No module-level `appDeps`; `legacyParcel.ts` and
+  `legacy.ts` no longer import `db/fees` or `getProducts`. The dead `appDeps` in `legacy.ts` is deleted.
+- The CLI entry points build the deps ONCE per run, before any decision, in `lib/parcels/providers.ts`
+  `loadLegacyDeps()`: `readFeeTable()` (uncached, `db/fees.ts:17`) and `getProducts()`, each read once. A failed read
+  refuses the run before any decision (it is the pass's input, not a decision's). The whole pass prices from one
+  read, so two decisions in one pass never see two fee tables. `ImportProviders` gains `legacyDeps(): Promise<LegacyDeps>`;
+  `registration-ops record` calls the same loader.
+- Test: a new PGlite test runs `runCutoverRegistrations` (record phase) with the REAL `legacyTerms` (no mock of
+  `lib/settlement/legacyTerms`), the real `loadLegacyDeps` with only Shopify's product read faked at `getProducts`,
+  and `next/cache` NOT mocked. It records a CORREOS parcel and checks the submission's fee equals the seeded
+  `shipping_fees` row. A second assertion shows `getFeeTable()` itself throws under the test runtime, so the test
+  would have caught F-B8-1.
+
+**R5-2 (F-B8-1b) A decision's outcome is typed; the pass is resumable.** FOUNDATION.
+- Per-decision provider reads: Shopify's return (`readReturnFacts`, already typed → `held: shopify-unreadable:<gid>`);
+  the fee table and catalogue (R5-1: now pass inputs, no per-decision read); in the LIVE writer only, the replacement
+  SKUs (`replacementsOf` → `variantSkus`, which THROWS on a Shopify failure). `variantSkus` gets a typed form
+  `readVariantSkus(): {ok:true, skus} | {ok:false, error}` (the throwing `variantSkus` becomes its one caller-facing
+  wrapper for `agreementCheck`); `replacementsOf` returns the typed failure; `legacyParcel` maps it to
+  `held: replacement-skus-unreadable:<detail>`.
+- No catch-all around the writer. What still throws is the database or a programming error: it ends the pass. That is
+  correct, and cheap, because every decision commits in its own transaction, a re-run skips recorded decisions, and
+  the record pass (R5-4) reads no provider before the decisions.
+
+**R5-3 (F-B8-2) One definition of "an order with return state".** FOUNDATION.
+- `RETURN_STATE(o)` in `lib/parcels/cutover.ts`: a confirmed row, a shipment, a label, a locator, OR a notification
+  the old code recorded (`last_tracking_key IS NOT NULL OR tracking_nudge_stage > 0`, exactly `snapshotOrders`'
+  notification predicate, also exported as `NOTIFIED(o)`). `censusOrders` and postcondition g's snapshot clause use
+  `RETURN_STATE`; g's history clause uses `NOTIFIED`. A submission that was only abandoned or cancelled is not return
+  state (nothing to snapshot, verified above).
+- New g clause, same file: "census order with no evidence read" (no `order_returns` evidence item). It is the gate
+  that the record pass (R5-4) does not run on an incomplete import.
+- Effect on prod data: +1 census order (#313438). Its `accepted` history has no parcel, so the real cutover needs one
+  more `dispose-notification` (l) for it.
+
+**R5-4 (F-B8-3) Fewer Amphora reads; recording reads no provider.** FOUNDATION.
+- Batching: `runRegistrationImport` reads Amphora for the WHOLE census first: `amphoraByOrderNames(all names)` and
+  then `amphoraByIds(all ids)`; the provider chunks 50 per request (the spec's maximum), as `amphoraByIds` already
+  does. Each order keeps exactly the records it keeps today (`order_id = SHP <id>` or `external_id = <id>`). Then
+  Shopify per order. About 904 orders → about 19 + 12 listing requests instead of about 1300.
+- New phase `--phase record` (the runbook's `import-record`): no provider read. It requires every census order's
+  evidence (g's new clause), records every pending decision from the stored evidence (the writer already reads the
+  manifest and the Amphora record from `cutover_evidence`; only `legacyTerms`' by-id return read stays live, as it
+  is per decision and typed), records the SELF attempts, binds the shortfalls, then gates b–h.
+  `--phase import --write` stores the evidence and the snapshots only.
+- Safe because: evidence is write-once (`ON CONFLICT DO NOTHING`), so the old second read could not change what a
+  decision cites; it could only ADD subjects nobody decided. The census of the import is the census as of
+  import-evidence, which is what the decide sheet showed. Drift (a Shopify return opened in the pause) stays
+  visible: `--phase import` (dry) prints the items it read that are not stored.
+- 429 (**A/B for Santi, R5-D1**). A (recommended): keep the reader's existing typed failure (`http 429`, unreadable),
+  no automatic retry. The load that caused it is gone (about 31 requests a pass, read first, so a failure costs
+  seconds and the operator re-runs). B: a new `throttled` failure kind with a bounded backoff that honours
+  Retry-After. Against B: the spec documents neither, the gateway's 429 carries no Retry-After in what we saw
+  (`amph-h.txt`), and a retry in the shared reader would also change every cron's reads.
+
+**Runbook.** `import-record` runs `cutover-registrations --phase record --write`. `tests/cutoverRunbook.test.ts` and
+the D1-A sequence test use the new phase.
+
+**Not in scope, recorded.** The pause length: the import still reads Shopify once per order and stores evidence one
+statement at a time (about 35 min in rehearsal 1). Not a correctness defect; a follow-up if rehearsal 2 confirms it.

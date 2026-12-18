@@ -481,7 +481,7 @@ To unblock (one of):
    may read.
 Then B8 runs as written (runbook `lib/cutover/runbook.ts`, from `verify-0016a`).
 
-## B8 rehearsal — run (17–18 Dec 2026, in progress)
+## B8 rehearsal — run (17–18 Dec 2026): STOPPED at `import-record`, NOT READY for the cutover
 
 Unblocked 17 Dec: Santi signed in to the owning Neon account and the coordinator created branch **`b8-rehearsal`
 (`br-shy-frost-a2itp9jk`)**, child of `main` (`br-cold-leaf-a2sgy8rh`), with data, endpoint `ep-snowy-water-a25pxu2h`
@@ -528,3 +528,88 @@ Two findings from these steps:
     `never-shipped` 11).
 
   The real cutover needs a human decision for each of these, about 600 parcels, before the pause or inside it.
+
+**Where it stopped: `import-record` FAILS on a code defect (F-B8-1).** That blocks 0019 and every step after it.
+
+| Step | Result | Evidence |
+|---|---|---|
+| import-record (`cutover-registrations --phase import --write`, recording the 453 decisions) | **FAIL** | 6 registrations recorded, then the whole run threw `Invariant: incrementalCache missing in unstable_cache` (F-B8-1). 447 decisions are still pending |
+| 0019 … resume | NOT RUN | blocked by import-record. The two open shortfalls (`267e3182…`, `66c0c71c…`) are still unbound, so 0019's VALIDATE would fail |
+
+Postconditions at the stop (the last complete report, import `--write` before the decisions were recorded):
+
+| Postcondition | Rows | Note |
+|---|---|---|
+| b | 158 | |
+| c | 1676 | before the 571 dispositions and the decisions |
+| d | 0 | |
+| e | 0 | |
+| f | 2 | |
+| g | 1 | F-B8-2 |
+| h | 33 | legacy ambiguous ops: each needs a person's `dispose --row` |
+| a, i–l | not reached | their migrations are not applied |
+
+Ops items: 416 unbound history rows.
+
+**Failures, with root cause.**
+
+- **F-B8-1 (blocker, HEAVY tier: it decides money terms).** `lib/parcels/legacyParcel.ts:126` hard-wires the app's
+  Next-cached fee reader `getFeeTable` (`db/fees.ts:53-57`, `unstable_cache`) into `legacyTerms`
+  (`lib/settlement/legacyTerms.ts:98`, called at `legacyParcel.ts:258`). Outside the Next runtime, `unstable_cache` has
+  no incremental cache and throws.
+  - The cutover CLI runs under plain `tsx`, so the historical import cannot record any legacy parcel that values a
+    submission.
+  - `lib/settlement/legacy.ts:53` wires the same `getFeeTable`, so `reconcile-legacy --approve-file --write`
+    (`recordApprovedLegacySubmission`, the `residual-decisions` step) will fail the same way.
+  - The suite did not catch it: `tests/cutoverRegistrations.test.ts:61` mocks `legacyTerms` whole, so no test runs the
+    real deps under the CLI.
+  - Proposed root fix: the fee table is a dependency of the entry point. The CLI entry points (cutover providers,
+    reconcile-legacy) pass the uncached `readFeeTable` (`db/fees.ts:17`); only the Next app passes `getFeeTable`.
+    `legacyParcel` and `recordApprovedLegacySubmission` take `LegacyDeps` from their caller, never a module constant.
+    Add one test that runs the cutover CLI's import with the real `legacyTerms` and an unmocked `next/cache`.
+  - Also: one throwing decision aborts the whole pass (`cutover.ts:293-296`). It should be a typed `held` per decision.
+- **F-B8-2 (blocks import-record's exit 0).** Postcondition g's third clause (`lib/parcels/cutover.ts:782-786`) covers
+  EVERY order with `orders.last_tracking_key`. The snapshot that writes `notification_history` runs only for
+  `censusOrders` (`cutover.ts:98-108`, called at `:964`/`:978`), and their predicate leaves out an order whose only
+  return state is a sent tracking email. Production has one: order `13592280072518` (#313438), key `accepted`, 3
+  submissions all `cancelled`, no confirmed row, shipment, label or locator. No runbook command can resolve it: `--order`
+  applies the same census predicate. Proposed root fix: one definition of "an order with return state", shared by the
+  census and g, that includes `last_tracking_key IS NOT NULL`.
+- **F-B8-3 (operational, fails the import at random).** Every import pass reads Amphora once per order by name
+  (`cutover.ts:141`, `[order.orderNumber]`), although the Company API filter takes 50 names (`amphoraListing.ts:81`).
+  That is about 1300 listing GETs per pass, each about 600 KB. Amphora answered 429 three times:
+  - once at order 866 of 904;
+  - once after 69 requests even with 1.5 s spacing;
+  - and the reader maps 429 to unreadable, so the whole pass aborts.
+
+  A 4th pass, paced at 2.5 s per Amphora request by the harness (not app code), read all 904 orders. The calls share
+  production's Amphora key. Prod `ops_alerts` showed no listing-failure alert in the window (read-only check).
+  `import-record` re-reads every provider (`cutover.ts:968-972`) although `import-evidence` already stored the
+  evidence write-once.
+
+  Proposed root fix:
+  - batch `order_names` 50 per request;
+  - record from the stored evidence, so the second pass does not re-read the providers;
+  - give a throttled read its own typed failure.
+- **F-B8-4 (cutover-day data, not code).** Three operator holds are open (`ba407edd…` taken by santi 11 Dec;
+  `3048dd94…` and `98621fc9…` opened 17 Dec 19:19Z and 19:27Z). The pre-arm roster gate refuses any operator hold not
+  settled by hand (`lib/server/protectedSubmissions.ts:99`), so they must be closed, or be in the record, before
+  activation.
+
+**Production.** Production was only read:
+- the stray command and the import read the live Shopify and Amphora APIs (GET and GraphQL queries only);
+- one read-only `psql` of `ops_alerts`.
+
+Totals: 3869 Shopify GraphQL queries and 5551 Amphora GETs over the session. No Stripe, Postmark or Correos call was
+made. No request was refused during the runbook commands. The only refusals are the harness self-test and its first
+misconfiguration, both before any step.
+
+**Not proven yet.** The real cutover needs a second rehearsal on a fresh branch after F-B8-1..3 are fixed. Not tested
+here:
+- 0019 → 0037 on prod data;
+- tracking-collisions, payment evidence and `bind`;
+- drain, residual decisions and residual payments;
+- notification dispositions;
+- the stock backfill, collection, final postconditions, activation config, the pre-arm report and the inventory.
+
+**Verdict: NOT READY for the real cutover.**

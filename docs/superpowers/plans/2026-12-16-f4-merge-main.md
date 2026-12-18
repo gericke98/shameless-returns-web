@@ -697,3 +697,98 @@ the D1-A sequence test use the new phase.
 
 **Not in scope, recorded.** The pause length: the import still reads Shopify once per order and stores evidence one
 statement at a time (about 35 min in rehearsal 1). Not a correctness defect; a follow-up if rehearsal 2 confirms it.
+
+### Rev 5, round 1 — after Codex's plan review (NOT READY; `2026-12-16-f4-merge-main/codex_rev5_r1.md`)
+
+Codex agreed: R5-1 direction, the shared predicates of R5-3, batching and the phase split, and R5-D1 = **A** (it judged
+B a PATCH: the spec documents neither 429 nor Retry-After). Corrections to Rev 5's claims, accepted:
+- "legacyParcel always failed": wrong; only decisions that reach basket pricing fail (6 recorded).
+- "recording reads no provider": wrong; it still reads Shopify (each return by id for fulfillment ids, and the
+  catalogue once). The promise is **no census re-discovery**, not provider-free.
+- "the 429s are the AWS gateway's", "about 31 requests": unproven / estimates.
+- The 0-nudge / 5-cancelled counts were measured in this session on the rehearsal-1 branch (`psql`), not from a file.
+
+Amendments (each FOUNDATION unless said):
+
+**R5-1a.** The PGlite fixture gets the real `shipping_fees` table and a seeded row; the pricing test fakes Shopify only
+at `getProducts` and `readReturnFacts`. `legacyTerms` holds a basket whose valuation `valueSelection` reports
+degraded (a product or variant missing from the catalogue read): `held: valuation-degraded:<rows>` — never a price
+from an incomplete catalogue. Each decision stores its own agreement, so a resumed run in a later invocation prices
+its remaining decisions from that invocation's one read; that is by design.
+
+**R5-2a.** `LegacyParcelResult` keeps its shape (`ok` / `held: string`, the reason code first, `:`-separated detail)
+and the pass reports per decision `{decisionId, orderId, kind: recorded|held, registrationId|reason}`. The record
+phase exits 1 when any decision is held. A decision is TERMINAL (no longer pending) when every Shopify return it
+names has a `parcel_dispositions` row: explicit data, so a disposed mismatch stops being selected instead of being
+held forever (`tests/cutoverRegistrations.test.ts:319-328`). The contention mapping is narrowed to the named
+constraints (`submission_lines_one_holder`, `parcel_lines_one_live_parcel`); any other 23505/23503 throws. The no-SKU
+alert after the commit becomes part of the transaction (the outbox insert as a statement) where the outbox allows it;
+otherwise it stays after the commit and a failure there is reported as "recorded, alert not queued" (never "held").
+`replacementsOf` is typed for all three consumers: `legacyParcel` (held), `recordApprovedLegacySubmission` (held
+`replacement-skus-unreadable`), `stockHolds/backfill` (a typed refusal of the plan). `readVariantSkus` covers transport
+failures too; "no SKU" (authoritative absence) stays distinct from "unreadable".
+
+**R5-3a. Atomic per-order capture.** `--phase import --write` captures each order in ONE transaction: its Shopify
+returns, Amphora records and labels, its snapshot and notification history, and LAST its `order_returns` item, which
+becomes the order's capture marker. Codex's counterexample (marker stored, items not) cannot happen: they commit
+together. g's new clause "census order with no capture" is then sound; a partial `--order` capture never covers other
+orders, so it cannot authorize a global record. An order already captured is not rewritten.
+
+**R5-4a. Amphora ownership is the provider's order reference.** A record belongs to order X iff its `order_id` is
+`amphoraOrderIdFromShopifyId(X)` (`lib/server/amphora.ts:117-129`). `external_id` no longer routes (it is the RETURN's
+external id: a Shopify order id before F4, a submission id under F4). Measured on the rehearsal-1 evidence: 442 of
+442 stored records match by `order_id`; 0 only by `external_id`; 0 whose numeric `external_id` names another order.
+A record whose numeric `external_id` names a different census order is a contradiction: the capture of that order
+fails (typed), nothing stored. The by-id read must return exactly the ids asked, each with the same `order_id`;
+otherwise the capture fails. Filters are deduplicated and chunked at 50; cross-chunk duplicates must be identical.
+Every census order has a name (0 without one, measured).
+
+**R5-4b. Capture cutoff and drift (R5-D2, A/B for Santi).** The cutoff is the capture. Amphora payload changes in the
+pause (statuses move) are NOT drift: refresh owns them after resume. Drift is a new or vanished SUBJECT (a Shopify
+return, an Amphora record) or a changed Shopify manifest. New runbook step `evidence-drift`, after `import-record`
+and before 0019: `cutover-registrations --phase import` (dry) prints every drifted order and exits 1 on any.
+- A (recommended): drift stops the cutover there; Santi decides each order by hand (the portal is paused, so only a
+  Shopify-side request can cause it; rehearsal 2 measures how often).
+- B: an automatic re-capture of the order. Not taken: evidence is write-once by design.
+
+**R5-5. Downstream (from Codex §4).** The CLI writes the whole report as JSON with `--json <file>` (it printed only 50
+rows of a postcondition; l had 416). The other §4 items (payments coverage of cancelled submissions with an intent,
+drain states, non-admitting residuals and a, stock no-SKU vs `amphoraStock`, the protected roster) are tested by
+rehearsal 2 on real data; each failure goes back through plan → review → build. The rehearsal records them.
+
+**Tests added:** atomic capture (failure mid-order stores nothing for it), 51-name and 51-id chunking, pagination
+across chunks, by-id missing / extra id, contradictory `external_id`, 429 by name and by id surfaces as `http 429`,
+key-only and nudge-only orders in the census, typed held for unreadable SKUs and degraded valuation, a non-named
+23505 throws, a disposed decision is terminal, the record phase reads no Amphora, and the real-pricing CLI test.
+
+## Main tonight (#63, #64) vs F4: conflicts (read-only, 18 Dec)
+
+Checked by `git merge-tree --write-tree --name-only` against `origin/fix/original-variant-facts` (#63, 26b5ec6) and
+`origin/feat/remove-self-option` (#64, a769c41); both fork from 0e671df. Nothing merged.
+- **Text conflicts:** F4+#63: 56 files (42 content, 13 F4-deleted/#63-modified — strayEligibility, amphoraReconciliation,
+  autoApprovePreview, protectedSubmissionsRead, reconcile-amphora-listing and 8 tests — and 1 #63-deleted/F4-modified
+  test). F4+#64: 9 files (asyncButton, wizardContext, portalWizard, submitReturn, payments, returnSubmission,
+  submissionProposal, two tests). #63 and #64 also conflict with each other on 12 files: whichever lands second rebases.
+- **Migrations:** #63 adds `drizzle/0016b_legacy_terms_approvals.sql` (sorts between 0016a and 0017); #64 adds none.
+  `runbookProblems` treats every file below 0017 as pre-applied, so 0016b passes the graph check silently. It is
+  applied by hand before #63 deploys, so prod has it at cutover. Mechanical: a `verify-0016b` runbook step next to
+  `verify-0016a`; 0016b in `tests/support/settlementDb.ts`; the legacy-terms tables in the PGlite reset
+  (`tests/support/pg16.ts:103`); #63's migration test reads `drizzle/0017+` instead of its fixture copy.
+- **`submission_lines.carried_cents NOT NULL`:** F4 has two production writers and neither sets it, so both fail after
+  the merge: `lib/server/submissionScope.ts:211` (portal: `carried = returned`, #63's rule) and
+  `lib/settlement/legacyTerms.ts:202` `legacySubmissionCtes` (used by legacyParcel, legacy.ts and reconcileLedger:
+  agreement terms carry `returned`, explicit terms `returned − pay`). Plus 13 test seeds.
+- **Needs Santi (not mechanical):**
+  - **M-1.** #63 sets D4 = A at the type level: valued legacy terms are diagnostic only, accepted by no writer. F4's
+    historical import (`legacyParcel.ts:258`) writes ACCEPTED legacy submissions from valued terms. After the merge
+    the cutover import contradicts D4 = A (and will not typecheck with #63's overloads). Hold those baskets for W4
+    approval, or allow a cutover exception?
+  - **M-2.** #63's W4 writer vs F4's parcel-linked legacy writer (`legacy.ts:95-200`): must a W4 approval after the
+    cutover link to a parcel registration? F4's `explicitTerms` hardcodes `stripe_funded_cents: 0`; #63 funds per line.
+  - **M-3.** #64 refuses SELF before any read; F4's submit answers a repeated command from its stored payload. Does a
+    SELF command accepted before #64 still get its stored answer (replay first), and what does the canonical request
+    store when the method claim is absent?
+  - The 13 files F4 deleted: carry #63's change into F4's replacement or drop it, file by file.
+- F4 still offers SELF after a naive merge (`submitReturn.ts:35`, `decideMethod` :72-93 calls `resolveReturnMethod`,
+  which #64 deletes): the merge takes #64's side for new returns and keeps F4's flows for existing SELF returns.
+- Inferred, not run: the combined set is about 57 files; the PGlite reset failure after 0016b.

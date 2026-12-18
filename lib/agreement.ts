@@ -6,6 +6,7 @@
 // it, three call sites each re-derived "fee, then ×1.15", and settlement
 // derived a fourth answer of its own.
 import type { ValuedLine } from "@/lib/basket";
+import { allocateCents, percentCents, sumCents } from "@/lib/exactMoney";
 
 /** Stripe refuses a EUR charge below this, so a smaller shortfall is waived. */
 export const STRIPE_MINIMUM_CENTS = 50;
@@ -37,36 +38,37 @@ export type Agreement = {
   readonly waivedCents: number;
   /** What we owe, in tender cents (credit already at 115%). */
   readonly owedCents: number;
-  /** owed − Σ line pay: the indivisible cents, owed by the submission itself. */
+  /**
+   * owed − Σ line pay. 0 for every agreement built since rev 4.5 (F6: the
+   * exact allocation gives out every cent); a submission persisted before it
+   * may still hold one, which settlement pays (lib/settlement/plan.ts).
+   */
   readonly residualCents: number;
   readonly lines: readonly AgreementLine[];
 };
 
 /**
- * Cash cents → store-credit cents at 115%, rounded half up. Integer arithmetic,
- * so a value like 1.15 × 0.30 cannot come out as 0.34499….
+ * Cash cents → store-credit cents at 115%, rounded half up, exact
+ * (lib/exactMoney.ts `percentCents`). Null when the credit does not fit an
+ * integer column (plan rev 4.5 F2): the agreement is then refused.
  */
-export function creditTotal(netCents: number): number {
-  return Math.floor((netCents * CREDIT_PERCENT + 50) / 100);
+export function creditTotal(netCents: number): number | null {
+  return percentCents(netCents, CREDIT_PERCENT);
 }
+
+/** Why no agreement exists: an amount it would hold does not fit an integer column (plan rev 4.5 F2). */
+export type AgreementRefusal = { readonly ok: false; readonly reason: "invalid-input" };
+
+export type AgreementOutcome = { readonly ok: true; readonly agreement: Agreement } | AgreementRefusal;
 
 /**
- * Split `total` across `weights` in proportion, each share rounded DOWN.
- * Whatever is left over is returned as the residual and is never handed to a
- * line, so no line's money depends on its position.
+ * The customer's agreement, every amount through the exact-money layer
+ * (lib/exactMoney.ts): the totals are checked sums, credit is an exact
+ * percentage, and owed and Stripe-funded cents are allocated exactly to the
+ * lines by their stable ids (plan rev 4.5 F6) — every cent given out, so the
+ * submission keeps no residual of its own. `invalid-input` when any amount
+ * does not fit the integer columns it is stored in.
  */
-export function splitProportionally(
-  total: number,
-  weights: readonly number[]
-): { shares: number[]; residual: number } {
-  const sum = weights.reduce((a, b) => a + b, 0);
-  if (total <= 0 || sum <= 0) {
-    return { shares: weights.map(() => 0), residual: Math.max(0, total) };
-  }
-  const shares = weights.map((w) => Math.floor((total * w) / sum));
-  return { shares, residual: total - shares.reduce((a, b) => a + b, 0) };
-}
-
 export function buildAgreement(input: {
   lines: readonly ValuedLine[];
   returnLegCents: number;
@@ -75,61 +77,73 @@ export function buildAgreement(input: {
   feeCents: number;
   selfBooked: boolean;
   tender: Tender;
-}): Agreement {
+}): AgreementOutcome {
+  const refused: AgreementRefusal = { ok: false, reason: "invalid-input" };
   const { lines, tender } = input;
   const chargedFeeCents = input.selfBooked ? input.outboundLegCents : input.feeCents;
-  const returnedValueCents = lines.reduce((s, l) => s + l.returnedCents, 0);
-  const replacementValueCents = lines.reduce((s, l) => s + l.replacementCents, 0);
-  const netCents = returnedValueCents - replacementValueCents - chargedFeeCents;
+  const returnedValueCents = sumCents(lines.map((l) => l.returnedCents));
+  const replacementValueCents = sumCents(lines.map((l) => l.replacementCents));
+  // What leaves the customer's side of the ledger: replacements and the fee.
+  const costCents = replacementValueCents === null ? null : sumCents([replacementValueCents, chargedFeeCents]);
+  if (returnedValueCents === null || replacementValueCents === null || costCents === null) return refused;
+  // Both operands fit an integer column, so their difference is exact in a double.
+  const netCents = returnedValueCents - costCents;
 
   const shortfall = netCents < 0 ? -netCents : 0;
   const stripeChargeCents = shortfall >= STRIPE_MINIMUM_CENTS ? shortfall : 0;
   const waivedCents = shortfall - stripeChargeCents;
 
-  const owedCents =
-    netCents > 0 ? (tender === "credit" ? creditTotal(netCents) : netCents) : 0;
+  const owedCents = netCents > 0 ? (tender === "credit" ? creditTotal(netCents) : netCents) : 0;
+  if (owedCents === null) return refused;
 
   // Owed money is shared by EVERY returned line, exchanged ones included: a
   // cheaper swap is owed its difference (Santi, 30 Oct).
-  const pay = splitProportionally(
+  const pay = allocateCents(
     owedCents,
-    lines.map((l) => l.returnedCents)
+    lines.map((l) => ({ id: l.id, weight: l.returnedCents }))
   );
   // What Stripe took funds the replacements, in proportion to their price.
-  // Its leftover cents stay with the submission's own stripe_charge_cents.
-  const funded = splitProportionally(
+  // A charge on a basket with no replacement funds none (`unallocated`).
+  const funded = allocateCents(
     stripeChargeCents,
-    lines.map((l) => l.replacementCents)
+    lines.map((l) => ({ id: l.id, weight: l.replacementCents }))
   );
+  if (pay === null || funded === null) return refused;
 
   return {
-    tender,
-    returnLegCents: input.returnLegCents,
-    outboundLegCents: input.outboundLegCents,
-    chargedFeeCents,
-    returnedValueCents,
-    replacementValueCents,
-    netCents,
-    stripeChargeCents,
-    waivedCents,
-    owedCents,
-    residualCents: pay.residual,
-    lines: lines.map((line, i) => ({
-      ...line,
-      payCents: pay.shares[i],
-      stripeFundedCents: funded.shares[i],
-    })),
+    ok: true,
+    agreement: {
+      tender,
+      returnLegCents: input.returnLegCents,
+      outboundLegCents: input.outboundLegCents,
+      chargedFeeCents,
+      returnedValueCents,
+      replacementValueCents,
+      netCents,
+      stripeChargeCents,
+      waivedCents,
+      owedCents,
+      // 0 whenever anything is owed: owed > 0 needs Σ returned > 0.
+      residualCents: pay.unallocated,
+      lines: lines.map((line) => ({
+        ...line,
+        payCents: pay.shares.get(line.id)!,
+        stripeFundedCents: funded.shares.get(line.id)!,
+      })),
+    },
   };
 }
 
 /**
  * The single number the portal shows as the total, in euros: what the
- * customer gets back (in tender units) when positive, what they pay when
- * negative. Credit applies only to money coming BACK — it never inflates a
- * charge, which the old `totalPrice * 1.15` did on a negative total.
+ * customer gets back (in tender units) when positive, what they PAY when
+ * negative — the real Stripe charge (plan rev 4.1 #5), so a 1–49 c shortfall
+ * the server waives (`waivedCents`) shows the free path it will take, not a
+ * charge that never happens. Accounting net is unchanged. Credit applies only
+ * to money coming BACK — it never inflates a charge, which the old
+ * `totalPrice * 1.15` did on a negative total.
  */
 export function shownTotalEuros(agreement: Agreement): number {
-  return agreement.netCents > 0
-    ? agreement.owedCents / 100
-    : agreement.netCents / 100;
+  if (agreement.netCents > 0) return agreement.owedCents / 100;
+  return agreement.stripeChargeCents === 0 ? 0 : -agreement.stripeChargeCents / 100;
 }

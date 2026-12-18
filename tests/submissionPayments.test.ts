@@ -220,8 +220,8 @@ describe("accepted after the migration, topped up, then cancelled: both payments
     await q(`INSERT INTO productsorder (id, line_item, order_id, product_id, title, variant_title, variant_id, price, quantity, changed)
              VALUES (7009, 'L9', $1, 'P9', 'X', 'S', '9', '10', 1, false)`, [ORDER]);
     await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action,
-               returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
-             VALUES ($1, 'accepted', 7009, 'L9', 1, 'DEVOLUCIÓN', 1000, 0, 1000, 0)`, [b]);
+               returned_cents, replacement_cents, pay_cents, stripe_funded_cents, carried_cents)
+             VALUES ($1, 'accepted', 7009, 'L9', 1, 'DEVOLUCIÓN', 1000, 0, 1000, 0, 1000)`, [b]);
     await q(`INSERT INTO submission_payments (submission_id, payment_id, order_id, role, method_change_id)
              VALUES ($1, $2, $3, 'method_change', $4)`, [b, extra, ORDER, CHANGE]);
     const { claimSubmissionForCancellation } = await import("@/lib/submissionCancellation");

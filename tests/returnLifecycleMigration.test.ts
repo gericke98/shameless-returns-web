@@ -133,8 +133,8 @@ describe("drizzle/0017 return lifecycle", () => {
   // ── T9.1: one holder per productsorder line ──────────────────────────────
   const line = (sub: string, po: number) =>
     q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity,
-         action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
-       VALUES ('${sub}', (SELECT state FROM return_submissions WHERE id = '${sub}'), ${po}, 'L', 1, 'DEVOLUCIÓN', 0, 0, 0, 0)`);
+         action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, carried_cents)
+       VALUES ('${sub}', (SELECT state FROM return_submissions WHERE id = '${sub}'), ${po}, 'L', 1, 'DEVOLUCIÓN', 0, 0, 0, 0, 0)`);
   const OTHER = "66666666-6666-4666-8666-666666666666";
 
   it("the one-holder index's predicate is exactly HOLDS_LINES (lib/submissionStates.ts)", async () => {
@@ -151,8 +151,8 @@ describe("drizzle/0017 return lifecycle", () => {
          action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
        VALUES ('${SUB}', 1, 'L', 1, 'DEVOLUCIÓN', 0, 0, 0, 0)`))).toMatch(/submission_state|not-null|null value/i);
     expect(await violated(q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id,
-         quantity, action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
-       VALUES ('${SUB}', 'accepted', 1, 'L', 1, 'DEVOLUCIÓN', 0, 0, 0, 0)`))).toMatch(/state_fk/);
+         quantity, action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, carried_cents)
+       VALUES ('${SUB}', 'accepted', 1, 'L', 1, 'DEVOLUCIÓN', 0, 0, 0, 0, 0)`))).toMatch(/state_fk/);
     await line(SUB, 1);
     await q(`UPDATE return_submissions SET state = 'processing', processing_at = now()`);
     expect(await q(`SELECT submission_state FROM submission_lines`)).toEqual([{ submission_state: "processing" }]);

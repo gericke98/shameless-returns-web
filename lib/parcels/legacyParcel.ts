@@ -6,13 +6,16 @@ import "server-only";
 // sheet) — nothing auto-links. `recordLegacyParcel(decision)` records it in ONE
 // transaction, under the row locks then the parcel lock:
 //   - the registration (origin legacy, carrying the decision), if new;
-//   - for each decided Shopify return, one accepted legacy submission per
-//     return × tender for its unsettled, unowned, undisposed rows (the terms
-//     `legacyTerms` builds today), with its link (decided by the operator) and
-//     its shipment;
 //   - `parcel_lines` for the WHOLE manifest (the Shopify Return read by id at
-//     cutover, `cutover_evidence`): unsettled rows owned by their new
-//     submission, settled siblings unowned — so a refunded sibling is never lost;
+//     cutover, `cutover_evidence`): a row a submission already owns is owned
+//     (its link and shipment recorded), every other row unowned — so a
+//     refunded sibling is never lost;
+//   - NO submission (F4 merge Rev 6 R6-1, #63 D4 = A): an unsettled row no
+//     submission owns is AWAITING TERMS — it becomes payable only through
+//     approved terms (W4, scripts/approve-legacy-terms.ts, or a money approval
+//     for a settled row), whose one writer links it to this parcel
+//     (lib/settlement/legacy.ts `recordLegacyAcceptance`). Nothing here values
+//     a basket, reads a fee table, variant facts or SKUs, or holds stock;
 //   - a `historical` reservation for every settled manifest row (it consumed
 //     its received unit before the ledger, R3-1);
 //   - the decided label bound to the registration (R3-8).
@@ -31,18 +34,7 @@ import type { WriteCapability } from "@/lib/server/identity";
 import { rowHolders, rowLocks, withFrozenMembers } from "./locks";
 import { withFrozenReturnMethod } from "./frozenReturnMethod";
 import { standingReconciliations, submissionOfRow } from "@/lib/settlement/ledger";
-import { holdStartStatement, type Replacement } from "@/lib/stockHolds/start";
-import { noSkuAlert, replacementsOf } from "@/lib/stockHolds/replacements";
-import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
-import {
-  idListOf,
-  legacySubmissionCtes,
-  legacyTerms,
-  noLineDisposition,
-  noOwningSubmission,
-  noStandingReconciliation,
-  type LegacyDeps,
-} from "@/lib/settlement/legacyTerms";
+import { idListOf } from "@/lib/settlement/legacyTerms";
 import { orderRecordLanguage } from "@/lib/emailLanguage";
 import type { WriterSchema } from "@/lib/cutover/writerSchema";
 
@@ -117,7 +109,14 @@ export type ManifestLine = { returnLineItemId: string; quantity: number; sku: st
 export type ReturnEvidence = { orderGid: string; status: string; lines: ManifestLine[] };
 
 export type LegacyParcelResult =
-  | { ok: true; registrationId: string; submissions: string[] }
+  | {
+      ok: true;
+      registrationId: string;
+      /** The submissions that already owned rows of this parcel, now linked to it. */
+      submissions: string[];
+      /** Rev 6 R6-1: the unsettled rows no submission owns, in this parcel: they wait for approved terms (W4). */
+      awaitingTerms: number[];
+    }
   | { ok: false; held: string };
 
 /** Record an operator's decision (the census sheet row). Nothing links without one. */
@@ -179,12 +178,10 @@ async function settledRows(ids: number[]): Promise<Set<number>> {
 
 /**
  * The LIVE writer (final schema): an operator's decision recorded after the
- * cutover (`registration-ops record`). Each new accepted submission's
- * exchange lines are held at Amphora in the same transaction, and the parcel
- * and its submissions record their email language.
+ * cutover (`registration-ops record`). The parcel records its email language.
  */
-export async function recordLegacyParcel(cap: WriteCapability, decisionId: string, deps: LegacyDeps): Promise<LegacyParcelResult> {
-  return legacyParcel(cap, decisionId, "final", deps);
+export async function recordLegacyParcel(cap: WriteCapability, decisionId: string): Promise<LegacyParcelResult> {
+  return legacyParcel(cap, decisionId, "final");
 }
 
 /**
@@ -195,17 +192,11 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
  * 0029 is the one owner of historical stock initialization). See
  * lib/cutover/writerSchema.ts.
  */
-export async function importLegacyParcel(cap: WriteCapability, decisionId: string, deps: LegacyDeps): Promise<LegacyParcelResult> {
-  return legacyParcel(cap, decisionId, "historical-import", deps);
+export async function importLegacyParcel(cap: WriteCapability, decisionId: string): Promise<LegacyParcelResult> {
+  return legacyParcel(cap, decisionId, "historical-import");
 }
 
-/**
- * Rev 5 R5-1: `deps` (the fee table and the catalogue legacy terms price
- * with) come from the ENTRY POINT — the CLIs read them once per run
- * (lib/parcels/providers.ts loadLegacyDeps) — never a module constant: the
- * app's Next-cached reader cannot run outside a Next request (F-B8-1).
- */
-async function legacyParcel(cap: WriteCapability, decisionId: string, schema: WriterSchema, deps: LegacyDeps): Promise<LegacyParcelResult> {
+async function legacyParcel(cap: WriteCapability, decisionId: string, schema: WriterSchema): Promise<LegacyParcelResult> {
   const [decision] = rowsOf(
     await readQuery(sql`SELECT id, order_id, payload, decided_by FROM parcel_decisions WHERE id = ${decisionId}`)
   );
@@ -247,17 +238,8 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
   const [existing] = rowsOf(await readQuery(sql`SELECT id FROM parcel_registrations WHERE decision_id = ${decisionId}`));
   const registrationId = existing ? String(existing.id) : randomUUID();
 
-  // Reads first (terms, what an earlier call already recorded), then every
-  // write in ONE transaction.
-  const submissions: string[] = [];
-  const writes: SQL[] = [];
-  // Exchange reservation plan R2-1: each new accepted submission's exchange
-  // lines are held at Amphora, in this same transaction.
-  const holdStarts: SQL[] = [];
-  const unheld: Array<{ productsorderId: number; variantId: string }> = [];
-  // Admissible: unsettled, a confirmed return line with an action, no terminal
-  // disposition, no standing reconciliation, no submission yet. One basket
-  // per Shopify return × tender (legacyTerms prices one return, one tender).
+  // Reads first (what an earlier call already recorded), then every write in
+  // ONE transaction. Rev 6 R6-1: no submission is created here.
   const disposed = await disposedRows(ids);
   const reconciled = await standingReconciliations(ids);
   const ownerOf = new Map<number, string>();
@@ -266,89 +248,29 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
     if (owner) ownerOf.set(po, owner);
   }
   const priorOwner = new Set(ownerOf.keys());
-  const admissible = (r: (typeof all)[number]) =>
-    manifest.has(r.id) && !settled.has(r.id) && r.confirmed === true && !!r.action &&
-    !disposed.has(r.id) && !reconciled.has(r.id) && !priorOwner.has(r.id);
-  const baskets: Array<{ gid: string; rows: typeof all }> = [];
-  for (const gid of payload.returns) {
-    for (const credit of [false, true]) {
-      const rows = all.filter((r) => admissible(r) && manifest.get(r.id)!.returnId === gid && (r.credit === true) === credit);
-      if (rows.length > 0) baskets.push({ gid, rows });
-    }
-  }
-  for (const { gid, rows: basket } of baskets) {
-    const built = await legacyTerms(order, basket, all, deps);
-    if (!built.ok) return built;
-    const submissionId = randomUUID();
-    const basketIds = basket.map((r) => r.id);
-    const lines = basketIds.map((po) => ({
-      productsorder_id: po,
-      return_line_item_id: manifest.get(po)!.line.returnLineItemId,
-      sku: manifest.get(po)!.line.sku,
-      quantity: manifest.get(po)!.line.quantity,
-    }));
-    submissions.push(submissionId);
-    // The historical import holds nothing: the backfill after drizzle/0029 owns
-    // historical stock initialization (lib/cutover/writerSchema.ts).
-    if (schema === "final") {
-      const skus = await replacementsOf(
-        built.terms.lines.map((l) => ({ productsorderId: l.productsorder_id, action: l.action, newVariantId: l.new_variant_id }))
-      );
-      if (!skus.ok) return { ok: false, held: `replacement-skus-unreadable:${skus.error}` };
-      const { replacements, noSku } = skus;
-      unheld.push(...noSku);
-      holdStarts.push(holdStartStatement(submissionId, orderId, replacements satisfies Replacement[], sql`true`));
-    }
-    writes.push(sql`WITH ${legacySubmissionCtes(
-      order,
-      built.terms,
-      "accepted",
-      sql`${noOwningSubmission(basketIds)} AND ${noStandingReconciliation(basketIds)} AND ${noLineDisposition(basketIds)}`,
-      submissionId,
-      schema
-    )},
-      link AS (
-        INSERT INTO registration_links (registration_id, submission_id, order_id, shopify_return_id, decided_by, decision_id)
-        SELECT ${registrationId}::uuid, ins.id, ${orderId}, ${gid}, ${String(decision.decided_by)}, ${decisionId}::uuid FROM ins
-        RETURNING 1
-      ),
-      sh AS (
-        INSERT INTO return_shipments (submission_id, order_id, method, registration_id)
-        SELECT ins.id, ${orderId}, ${payload.method}, ${registrationId}::uuid FROM ins
-        RETURNING 1
-      ),
-      pl AS (
-        -- A manifest line an earlier call of this decision recorded UNOWNED
-        -- (no action yet, Codex F13) gets its owner now — the same line, same
-        -- return line id, quantity and SKU; anything else is not this line.
-        INSERT INTO parcel_lines (registration_id, registration_state, order_id, productsorder_id, submission_id,
-                                  shopify_return_line_item_id, sku, quantity, source)
-        SELECT ${registrationId}::uuid, 'live', ${orderId}, v.productsorder_id, ins.id, v.return_line_item_id, v.sku,
-               v.quantity, 'shopify_return_manifest'
-          FROM ins, jsonb_to_recordset(${JSON.stringify(lines)}::jsonb)
-               AS v(productsorder_id integer, return_line_item_id text, sku text, quantity integer)
-        ON CONFLICT (registration_id, productsorder_id) DO UPDATE SET submission_id = excluded.submission_id
-         WHERE parcel_lines.submission_id IS NULL
-           AND parcel_lines.shopify_return_line_item_id = excluded.shopify_return_line_item_id
-           AND parcel_lines.quantity = excluded.quantity AND parcel_lines.sku = excluded.sku
-        RETURNING 1
-      )
-    SELECT assert_true((SELECT count(*) FROM ins) = 1, ${`legacy-not-recorded:${gid}`}) AS ok,
-           assert_true((SELECT count(*) FROM pl) = ${lines.length}, ${`legacy-line-mismatch:${gid}`}) AS lines_ok`);
-  }
+  // AWAITING TERMS (lib/parcels/cutover.ts AWAITING_TERMS): unsettled, a
+  // confirmed return line with an action, no disposition, no standing
+  // reconciliation, no owner — admissionBasketOf's population, now in a parcel.
+  const awaitingTerms = all
+    .filter(
+      (r) =>
+        manifest.has(r.id) && !settled.has(r.id) && r.confirmed === true && !!r.action &&
+        !disposed.has(r.id) && !reconciled.has(r.id) && !priorOwner.has(r.id)
+    )
+    .map((r) => r.id)
+    .sort((a, b) => a - b);
 
-  // Every other manifest row travels in the parcel too (the WHOLE manifest):
-  // a row an earlier call recorded is already in, a settled sibling is in
-  // unowned and its units are spent (historical), and an inadmissible row
-  // (disposed, reconciled, no action) is in unowned with nothing reserved.
-  const inBaskets = new Set(baskets.flatMap((b) => b.rows.map((r) => r.id)));
+  // Every manifest row travels in the parcel (the WHOLE manifest): a row a
+  // submission owns is in owned (below); every other row is in unowned — a
+  // settled sibling with its units spent (historical), a row awaiting terms,
+  // and an inadmissible row (disposed, reconciled, no action), nothing reserved.
   const asLine = (po: number) => ({
     productsorder_id: po,
     return_line_item_id: manifest.get(po)!.line.returnLineItemId,
     sku: manifest.get(po)!.line.sku,
     quantity: manifest.get(po)!.line.quantity,
   });
-  const unowned = ids.filter((po) => !inBaskets.has(po) && !priorOwner.has(po)).map(asLine);
+  const unowned = ids.filter((po) => !priorOwner.has(po)).map(asLine);
   // A row a submission already owns (an accepted legacy submission recorded
   // before parcels existed, or by an earlier call): the decision links that
   // submission to this parcel — its link, its shipment if it has none, and its
@@ -376,9 +298,6 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
                 ${schema === "final" ? sql`, ${legacyLanguage.locale}, ${legacyLanguage.basis}` : sql``})
         ON CONFLICT (id) DO NOTHING`,
       sql`SELECT id FROM parcel_registrations WHERE id = ${registrationId} AND decision_id = ${decisionId} FOR UPDATE`,
-      ...writes,
-      // After the submissions and their shipments exist (R2-1).
-      ...holdStarts,
       sql`
         INSERT INTO parcel_lines (registration_id, registration_state, order_id, productsorder_id, submission_id,
                                   shopify_return_line_item_id, sku, quantity, source)
@@ -423,17 +342,13 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
         ? sql`UPDATE return_labels SET registration_id = ${registrationId}
                WHERE id = ${payload.labelId} AND order_id = ${orderId} AND registration_id IS NULL`
         : sql`SELECT 1`,
-      // Rev 5 R5-2a: the no-SKU alert commits WITH the acceptance it reports
-      // (the holds' reserves are started by lifecycle recovery's unplanned
-      // phase: this writer holds no order credential to start them itself).
-      ...(unheld.length > 0 ? [opsAlertStatement(noSkuAlert(orderId, unheld))] : []),
     ]));
     // A submission came to hold one of the rows after the freeze: nothing
     // written; the decision stays held and is recorded on its next run.
     if (!results.ok) return { ok: false, held: results.refused };
   } catch (error: any) {
-    // A basket's guard refused (owned, reconciled or disposed meanwhile): the
-    // statement raised, so NOTHING of this decision was written.
+    // A guard refused (a row in another live parcel meanwhile): the statement
+    // raised, so NOTHING of this decision was written.
     const pg = error?.cause?.code ? error.cause : error;
     if (pg?.code === "RG001") return { ok: false, held: String(pg.message) };
     const code = error?.code ?? error?.cause?.code;
@@ -445,11 +360,10 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
     // the pass (nothing of this decision was written: one transaction).
     throw error;
   }
-  if (unheld.length > 0) noteQueued(noSkuAlert(orderId, unheld));
   const linked = rowsOf(
     await readQuery(sql`SELECT submission_id FROM registration_links WHERE registration_id = ${registrationId} ORDER BY submission_id`)
   ).map((r) => String(r.submission_id));
-  return { ok: true, registrationId, submissions: linked };
+  return { ok: true, registrationId, submissions: linked, awaitingTerms };
 }
 
 async function disposedRows(ids: number[]): Promise<Set<number>> {

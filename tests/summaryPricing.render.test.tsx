@@ -24,6 +24,7 @@ import type { FeeTable } from "@/lib/fees";
 import type { OrderAddressFields } from "@/lib/deliveryAddress";
 import { en } from "@/lib/i18n/en";
 import type { Product } from "@/types";
+import { wizardWrapper } from "./support/wizard";
 
 vi.mock("@/lib/i18n/context", () => ({
   useT: () => en,
@@ -51,6 +52,7 @@ function product(id: string, variants: { id: string; price: string }[]): Product
           id: vgid(v.id),
           price: v.price,
           title: v.id,
+          compareAtPrice: null,
           inventoryQuantity: 5,
           grams: 400,
         },
@@ -188,7 +190,8 @@ describe("SummaryComponent's exchange rows agree with replacementPricing", () =>
           final={true}
           allProducts={CATALOGUE}
         />
-      </FeesProvider>
+      </FeesProvider>,
+      { wrapper: wizardWrapper({ items: ITEMS, allProducts: CATALOGUE }) }
     );
 
     // The exchange rows live inside a Radix accordion panel that is

@@ -10,9 +10,9 @@ import {
   type WizardState,
 } from "@/lib/portalWizard";
 
-const owed: WizardContext = { hasItems: true, payoutRequired: true };
-const even: WizardContext = { hasItems: true, payoutRequired: false };
-const empty: WizardContext = { hasItems: false, payoutRequired: false };
+const owed: WizardContext = { hasItems: true, payoutRequired: true, priceable: true };
+const even: WizardContext = { hasItems: true, payoutRequired: false, priceable: true };
+const empty: WizardContext = { hasItems: false, payoutRequired: false, priceable: true };
 
 const run = (events: WizardEvent[], from: WizardState = initialWizard("CORREOS")) =>
   events.reduce(wizardReducer, from);
@@ -73,15 +73,6 @@ describe("portal wizard", () => {
     expect(currentStep(edited, even)).toBe("summary");
   });
 
-  it("choosing to self-book voids the payout: it changes the fee", () => {
-    const chosen = run([{ type: "payoutChosen", payout: "refund" }], atAddress);
-    const self = run([{ type: "methodChanged", method: "SELF" }], chosen);
-    expect(self.method).toBe("SELF");
-    expect(self.payout).toBeNull();
-    // Re-selecting the same method changes nothing.
-    expect(run([{ type: "methodChanged", method: "SELF" }], self)).toBe(self);
-  });
-
   it("a server refusal returns the customer to the payout step", () => {
     const done = run(
       [{ type: "addressSaved", ctx: owed }, { type: "payoutChosen", payout: "refund" }, { type: "next", ctx: owed }],
@@ -98,6 +89,38 @@ describe("portal wizard", () => {
     expect(canContinue(s, empty)).toBe(false);
     expect(canSubmit(s, empty)).toBe(false);
   });
+
+  it("a selected line that cannot be valued holds the customer on the items step", () => {
+    const unpriceable: WizardContext = { hasItems: true, payoutRequired: false, priceable: false };
+    const s = run([{ type: "addressSaved", ctx: owed }, { type: "payoutChosen", payout: "refund" }], atAddress);
+    expect(currentStep(s, unpriceable)).toBe("items");
+    expect(canContinue(s, unpriceable)).toBe(false);
+    expect(canSubmit(s, unpriceable)).toBe(false);
+  });
+
+  it("terms-changed voids the payout chosen for the old terms, so the customer confirms again", () => {
+    const done = run(
+      [{ type: "addressSaved", ctx: owed }, { type: "payoutChosen", payout: "refund" }, { type: "next", ctx: owed }],
+      atAddress
+    );
+    expect(canSubmit(done, owed)).toBe(true);
+    const changed = run([{ type: "termsChanged", terms: { method: "CORREOS" } }], done);
+    expect(changed.payout).toBeNull();
+    expect(canSubmit(changed, owed)).toBe(false);
+  });
+
+  // SELF was withdrawn for new returns (17 Dec 2026): the method is always the
+  // server's lane, so there is no customer choice to keep or override.
+  it("terms-changed adopts the server's lane and voids the payout", () => {
+    const adopted = wizardReducer(initialWizard("AMPHORA"), { type: "termsChanged", terms: { method: "CORREOS" } });
+    expect(adopted).toMatchObject({ method: "CORREOS", payout: null });
+  });
+
+  it("a newly resolved lane is followed", () => {
+    expect(wizardReducer(initialWizard("CORREOS"), { type: "laneResolved", lane: "AMPHORA" })).toMatchObject({ method: "AMPHORA" });
+    const same = initialWizard("CORREOS");
+    expect(wizardReducer(same, { type: "laneResolved", lane: "CORREOS" })).toBe(same);
+  });
 });
 
 // F4-2 R5: the submit command is data of the wizard — one per selection.
@@ -113,7 +136,8 @@ describe("the submit command", () => {
     ["an item edit", { type: "itemChanged" }],
     ["an emptied selection", { type: "selectionEmptied" }],
     ["a saved address (it can reprice)", { type: "addressSaved", ctx: owed }],
-    ["another lane", { type: "methodChanged", method: "SELF" }],
+    ["another lane resolved by the server", { type: "laneResolved", lane: "AMPHORA" }],
+    ["the server's terms", { type: "termsChanged", terms: { method: "CORREOS" } }],
     ["another payout", { type: "payoutChosen", payout: "credit" }],
     ["a refused payout", { type: "payoutRefused" }],
     ["the server saying it is spent", { type: "commandSpent" }],

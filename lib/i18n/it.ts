@@ -70,8 +70,7 @@ export const it: Dictionary = {
     title: "Metodo di reso",
     saveError:
       "Non siamo riusciti a salvare l'indirizzo. Controlla i dati e riprova.",
-    subtitle:
-      "Scegli il metodo di spedizione che vuoi usare per restituire i prodotti selezionati",
+    subtitle: "Ecco come restituirai i prodotti selezionati",
     pickup: "Ritiro a domicilio",
     pickupTitle: "Ritiro a domicilio",
     pickupBody:
@@ -139,14 +138,6 @@ export const it: Dictionary = {
       "Poiché ci serve tempo per ricevere i prodotti, controllarli ed elaborare il reso,",
     refundDelayBold: "possono passare fino a 15 giorni",
     refundDelayEnd: "prima che tu riceva il rimborso.",
-  },
-  method: {
-    title: "Come vuoi spedirlo?",
-    ourLabel: "Lo spediamo noi",
-    selfLabel: "Lo spedisco io",
-    selfHint:
-      "Scegli tu il corriere e paghi la spedizione. Poi ci comunichi il numero di tracking.",
-    free: "gratis",
   },
   tracking: {
     title: "Comunicaci il numero di tracking",
@@ -229,8 +220,19 @@ export const it: Dictionary = {
       "Possiamo gestire cambi e resi solo entro 15 giorni dalla ricezione dell'ordine, e questo periodo è già terminato.",
     noDeliveryDate:
       "Scrivici a hello@shamelesscollective.com con il tuo numero d'ordine per restituire i prodotti di questo ordine.",
+    selfBookingWithdrawn:
+      "Non è più possibile spedirlo da te. Ricarica la pagina per continuare: ci occupiamo noi della spedizione.",
     incomplete: "Compila tutti i campi obbligatori dell'indirizzo.",
     invalidDelivery: "Controlla l'indirizzo di consegna del cambio.",
+    unpriceable: "Non possiamo calcolare l'importo di questo reso o cambio online. Scrivici a hello@shamelesscollective.com con il tuo numero d'ordine e ce ne occupiamo noi.",
+    factsUnreadable: "Non siamo riusciti a controllare i dati dei prodotti in questo momento. Riprova tra qualche minuto.",
+    termsChanged: "L'importo o la tua selezione sono cambiati da quando hai aperto questa pagina. Controlla il riepilogo aggiornato e conferma di nuovo.",
+  },
+  valuation: {
+    lineUnpriceable: "Non possiamo calcolare l'importo di questo articolo online. Scrivici a hello@shamelesscollective.com con il tuo numero d'ordine.",
+    lineReselect: "Questo articolo di cambio non è più disponibile. Scegline un altro.",
+    amountUnavailable: "Importo registrato non disponibile",
+    settledByOperator: "Gestito dal nostro team",
   },
   cancel: {
     heading: "Il tuo reso",

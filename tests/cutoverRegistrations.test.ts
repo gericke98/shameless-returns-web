@@ -204,7 +204,7 @@ async function fixtures() {
 const cutover = async (write: boolean) => {
   const c = await import("@/lib/parcels/cutover");
   const imp = await c.runRegistrationImport(sys as any, providers, { write });
-  const rec = await c.runRegistrationRecord(sys as any, providers, { write });
+  const rec = await c.runRegistrationRecord(sys as any, { write });
   return { ...rec, evidenceRead: imp.evidenceRead, evidenceWritten: imp.evidenceWritten, capture: imp.capture, importOk: imp.ok };
 };
 /** The payments phase (after 0023). */
@@ -335,7 +335,7 @@ describe("cutover-registrations — dry run", () => {
 describe("Rev 5: the capture (import-evidence), ownership, drift and the record phase", () => {
   const imp = async (write: boolean, order?: string) =>
     (await import("@/lib/parcels/cutover")).runRegistrationImport(sys as any, providers, { write, order });
-  const rec = async (write: boolean) => (await import("@/lib/parcels/cutover")).runRegistrationRecord(sys as any, providers, { write });
+  const rec = async (write: boolean) => (await import("@/lib/parcels/cutover")).runRegistrationRecord(sys as any, { write });
 
   it("R5-3: an order whose only return state is a sent notification (key, or nudge alone) is in the census and captured", async () => {
     await q(`INSERT INTO orders (id, order_number, last_tracking_key) VALUES ('800', '#800', 'accepted')`);
@@ -486,7 +486,7 @@ describe("Rev 5 code review: capture consistency, Amphora contradictions, the cu
   it("P2: a scoped record refuses while ANY census order is uncaptured", async () => {
     const missing = { ...providers, orderReturns: async (g: string) => (g.endsWith("/400") ? { ok: false as const, error: "HTTP 502" } : providers.orderReturns(g)) };
     await imp(true, missing);
-    const scoped = await (await cut()).runRegistrationRecord(sys as any, providers, { write: true, order: "200" });
+    const scoped = await (await cut()).runRegistrationRecord(sys as any, { write: true, order: "200" });
     expect(scoped.ok).toBe(false);
     expect(scoped.capture!.failed.map((f) => [f.orderId, f.reason])).toEqual([["400", "not-captured"]]);
     expect(await q(`SELECT count(*)::int AS n FROM parcel_registrations`)).toEqual([{ n: 0 }]);
@@ -510,7 +510,7 @@ describe("Rev 5 code review: capture consistency, Amphora contradictions, the cu
     await recordParcelDecision(sys as any, { orderId: "300", payload: { returns: [gid("300")], method: "AMPHORA", amphoraReturnId: "RET 300", labelId: null }, decidedBy: "santi", evidence: {} });
     expect(await (await ops()).disposeSubject(sys as any, { orderId: "300", kind: "amphora_record", subjectId: "RET 300", disposition: "duplicate-record", by: "santi", evidence: "x" }, { write: true }))
       .toBe("disposed amphora_record RET 300 as duplicate-record");
-    const report = await (await cut()).runRegistrationRecord(sys as any, providers, { write: true, order: "300" });
+    const report = await (await cut()).runRegistrationRecord(sys as any, { write: true, order: "300" });
     expect(report.decisions.map((d) => [d.orderId, d.outcome])).toEqual([["300", "held:partially-disposed"]]);
     expect(report.ok).toBe(false);
   });

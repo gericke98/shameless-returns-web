@@ -62,8 +62,8 @@ function seed(q: (s: string, p?: any[]) => Promise<any[]>, language = false) {
        VALUES ($1::int, $2, 'li' || $1::int::text, 'p', 't', 'M', 'v', '50', 1, false)`, [id, order]);
   const line = (sub: string, po: number) =>
     q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity,
-         action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, sku, return_line_item_id)
-       VALUES ($1::uuid, (SELECT state FROM return_submissions WHERE id = $1::uuid), $2::int, 'li', 1, 'DEVOLUCIÓN', 0, 0, 0, 0, 'SKU-X', 'rli' || $2::int::text)`,
+         action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, sku, return_line_item_id, carried_cents)
+       VALUES ($1::uuid, (SELECT state FROM return_submissions WHERE id = $1::uuid), $2::int, 'li', 1, 'DEVOLUCIÓN', 0, 0, 0, 0, 'SKU-X', 'rli' || $2::int::text, 0)`,
       [sub, po]);
   // R1-A1 (drizzle/0034, in the full chain): a stored count is a current one.
   const counted = language && MIGRATIONS.includes("drizzle/0034_receipt_count_authority.sql");

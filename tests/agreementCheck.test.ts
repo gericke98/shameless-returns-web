@@ -65,8 +65,8 @@ async function seed(opts: { zip?: string; rows?: number; lines: Line[]; kinds: s
   await insertShipment(q, { id: SHIP, submissionId: SUB, orderId: "100", method: "CORREOS" });
   for (const l of opts.lines) {
     await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
-               quantity, action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
-             VALUES ($1, 'processing', $2, $3, $4, $5, 'DEVOLUCIÓN', 0, 0, 0, 0)`,
+               quantity, action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, carried_cents)
+             VALUES ($1, 'processing', $2, $3, $4, $5, 'DEVOLUCIÓN', 0, 0, 0, 0, 0)`,
       [SUB, l.row, `L${l.row}`, l.fli === undefined ? fli(l.row) : l.fli, l.quantity ?? 1]);
   }
   for (const kind of ["shopify_return", ...opts.kinds]) {

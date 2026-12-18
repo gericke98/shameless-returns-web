@@ -90,6 +90,7 @@ export async function startPg16() {
       ${PROVIDER_CONFLICTS_RESET}
       ${ADMISSIONS_RESET}
       DELETE FROM hold_draft_releases; DELETE FROM settlement_holds;
+      DELETE FROM legacy_terms_funding; DELETE FROM legacy_terms_approvals; DELETE FROM replacement_funding_decisions;
       DELETE FROM replacement_lines; DELETE FROM settlement_operations;
       ${METHOD_CHANGES_RESET_HEAD}
       ${CANCEL_COMMANDS_RESET}

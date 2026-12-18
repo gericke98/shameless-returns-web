@@ -188,7 +188,6 @@ export const SecondWindowForm = ({
           shipping={true}
           final={false}
           allProducts={allProducts}
-          method={wizard.method}
         />
       </div>
       {saveError && (

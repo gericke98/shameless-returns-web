@@ -151,12 +151,12 @@ describe.skipIf(!pg16Available)("one holder per line under two connections (Post
   /** B, proposed through the real entry point: A's session is settled on Stripe's evidence first. */
   async function proposeAgreementB() {
     const { proposeAgreement } = await import("@/lib/server/checkoutSettlement");
-    const { buildAgreement } = await import("@/lib/agreement");
+    const { agreed } = await import("./support/agreed");
     return proposeAgreement(vid(ORDER), {
       command: aCommand(),
       returnMethod: "CORREOS",
-      agreement: buildAgreement({
-        lines: [{ id: X, action: "DEVOLUCIÓN", quantity: 1, returnedCents: 3000, replacementCents: 0, degraded: false }],
+      agreement: agreed({
+        lines: [{ id: X, action: "DEVOLUCIÓN", quantity: 1, returnedCents: 3000, replacementCents: 0 }],
         returnLegCents: 500,
         outboundLegCents: 0,
         feeCents: 500,

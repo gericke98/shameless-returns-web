@@ -71,11 +71,12 @@ const CLAIM_REFUSAL: Record<
 };
 
 /** The submission's own Shopify return(s), from the database. */
-async function memberOf(sub: VerifiedSubmission): Promise<{ id: string; returnIds: string[] } | null> {
+async function memberOf(sub: VerifiedSubmission): Promise<{ id: string; returnIds: string[]; termsApproved: boolean } | null> {
   const [r] = rowsOf(
     await readQuery(sql`
       SELECT s.id,
-             COALESCE(array_agg(DISTINCT p.return_id) FILTER (WHERE p.return_id IS NOT NULL), '{}') AS return_ids
+             COALESCE(array_agg(DISTINCT p.return_id) FILTER (WHERE p.return_id IS NOT NULL), '{}') AS return_ids,
+             EXISTS (SELECT 1 FROM legacy_terms_approvals t WHERE t.submission_id = s.id) AS terms_approved
         FROM return_submissions s
         LEFT JOIN submission_lines sl ON sl.submission_id = s.id
         LEFT JOIN productsorder p
@@ -85,7 +86,11 @@ async function memberOf(sub: VerifiedSubmission): Promise<{ id: string; returnId
     `)
   );
   if (!r) return null;
-  return { id: String(r.id), returnIds: (Array.isArray(r.return_ids) ? r.return_ids : []).map(String) };
+  return {
+    id: String(r.id),
+    returnIds: (Array.isArray(r.return_ids) ? r.return_ids : []).map(String),
+    termsApproved: r.terms_approved === true || r.terms_approved === "t",
+  };
 }
 
 const NEEDS_SUPPORT_DETAIL: Partial<Record<CancellationClaimOutcome, (id: string) => string>> = {
@@ -106,6 +111,13 @@ const NEEDS_SUPPORT_DETAIL: Partial<Record<CancellationClaimOutcome, (id: string
 export async function claimSubmissionForCancellation(sub: VerifiedSubmission): Promise<CancellationClaim> {
   const m = await memberOf(sub);
   if (!m) return { ok: false, reason: "no-return" };
+  // S2 = A (Santi, 17 Dec 2026; #63 plan rev 4.6, F4 merge Rev 6 R6-2): an
+  // operator approved this submission's terms (W4, legacy_terms_approvals),
+  // so a customer never cancels it here — an operator does. Explicit data,
+  // written with the submission; refused before any claim or external effect.
+  if (m.termsApproved) {
+    return { ok: false, reason: "needs-support", detail: `submission ${m.id} carries operator-approved terms: an operator cancels it` };
+  }
   if (m.returnIds.length !== 1) {
     return { ok: false, reason: "needs-support", detail: `submission ${m.id} is on ${m.returnIds.length} Shopify returns` };
   }

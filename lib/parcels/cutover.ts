@@ -69,7 +69,6 @@ import { milestoneKey, type JourneyMilestone } from "@/lib/registrationFacts";
 import { acceptTrackingNumber } from "@/lib/trackingNumber";
 import type { TrackingKey } from "@/lib/trackingUpdate";
 import { importLegacyParcel, recordLegacyParcel, type ManifestLine } from "./legacyParcel";
-import type { LegacyDeps } from "@/lib/settlement/legacyTerms";
 import { amphoraOrderIdFromShopifyId } from "@/lib/server/amphora";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -97,16 +96,12 @@ export type ImportProviders = {
   amphoraByOrderNames(names: string[]): Promise<ListedReturn[]>;
   amphoraByIds(ids: string[]): Promise<ListedReturn[]>;
 };
-/** The record phase's input (Rev 5 R5-1): the legacy pricing inputs, read once per run by the entry point. */
-export type RecordProviders = {
-  legacyDeps(): Promise<LegacyDeps>;
-};
 /** The payments phase's read (after drizzle/0023). */
 export type PaymentProviders = {
   /** Stripe's PaymentIntent, read by its id (Q1); or why it could not be read. */
   paymentIntent(id: string): Promise<{ ok: true; intent: StripePaymentRead } | { ok: false; error: string }>;
 };
-export type CutoverProviders = ImportProviders & PaymentProviders & RecordProviders;
+export type CutoverProviders = ImportProviders & PaymentProviders;
 
 export const orderGidOf = (orderId: string) => `gid://shopify/Order/${orderId}`;
 
@@ -517,13 +512,13 @@ export type DecisionOutcome = {
  * Every decision with no registration yet, through the HISTORICAL IMPORT
  * writer (each its own transaction) — the import phase, before drizzle/0019.
  */
-export async function importPendingDecisions(job: SystemTarget, deps: LegacyDeps, only?: string): Promise<DecisionOutcome[]> {
-  return pendingDecisions(job, importLegacyParcel, deps, only);
+export async function importPendingDecisions(job: SystemTarget, only?: string): Promise<DecisionOutcome[]> {
+  return pendingDecisions(job, importLegacyParcel, only);
 }
 
 /** The same through the LIVE writer (final schema): `registration-ops record` after the cutover. */
-export async function recordPendingDecisions(job: SystemTarget, deps: LegacyDeps, only?: string): Promise<DecisionOutcome[]> {
-  return pendingDecisions(job, recordLegacyParcel, deps, only);
+export async function recordPendingDecisions(job: SystemTarget, only?: string): Promise<DecisionOutcome[]> {
+  return pendingDecisions(job, recordLegacyParcel, only);
 }
 
 /**
@@ -565,7 +560,6 @@ export const decisionTouched = (d: SQL) => sql`(
 async function pendingDecisions(
   job: SystemTarget,
   writer: typeof recordLegacyParcel,
-  deps: LegacyDeps,
   only?: string
 ): Promise<DecisionOutcome[]> {
   const pending = rowsOf(
@@ -586,7 +580,7 @@ async function pendingDecisions(
       out.push({ decisionId, orderId: String(d.order_id), kind: "held", registrationId: null, reason: "partially-disposed", outcome: "held:partially-disposed" });
       continue;
     }
-    const result = await writer(job as any, decisionId, deps);
+    const result = await writer(job as any, decisionId);
     out.push(
       result.ok
         ? { decisionId, orderId: String(d.order_id), kind: "recorded", registrationId: result.registrationId, reason: null, outcome: `recorded ${result.registrationId}` }
@@ -1397,7 +1391,6 @@ async function uncaptured(only?: string): Promise<string[]> {
  */
 export async function runRegistrationRecord(
   job: SystemTarget,
-  providers: RecordProviders,
   opts: { write: boolean; order?: string }
 ): Promise<PhaseReport> {
   const orders = await censusOrders(opts.order);
@@ -1415,7 +1408,7 @@ export async function runRegistrationRecord(
   let decisions: DecisionOutcome[] = [];
   let shortfalls = { bound: 0, unmatched: [] as string[] };
   if (opts.write) {
-    decisions = await importPendingDecisions(job, await providers.legacyDeps(), opts.order);
+    decisions = await importPendingDecisions(job, opts.order);
     await recordSelfAttempts(job, orders.map((o) => o.id));
     shortfalls = await bindOpenShortfalls(job);
   } else {

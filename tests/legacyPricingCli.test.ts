@@ -2,13 +2,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
 import { sys } from "./support/verified";
 
-// Rev 5 R5-1 (F-B8-1): the cutover CLI's record phase with the REAL legacy
-// terms and the REAL entry-point pricing inputs (lib/parcels/providers.ts
-// loadLegacyDeps: the uncached fee table from the database, the catalogue
-// once). `next/cache` is NOT mocked: the app's `getFeeTable` (unstable_cache)
-// throws here exactly as it threw under the cutover CLI in rehearsal 1, so a
-// writer still wired to it fails this test. Shopify is faked only at its
-// boundaries: the catalogue read (`getProducts`) and the return read by id.
+// Plan 2026-12-16 Rev 6 R6-1 (#63 D4 = A): the cutover CLI's record phase
+// records a legacy parcel's MEMBERSHIP only — no submission, no terms, and no
+// pricing input read (Rev 5 R5-1's fee table and catalogue are gone from this
+// path). `next/cache` is NOT mocked, so a writer still wired to the app's
+// cached `getFeeTable` would fail here as it failed in rehearsal 1. Shopify is
+// faked only at its boundaries: the catalogue read (`getProducts`, counted:
+// it must stay 0) and the return read by id.
 
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
 let env = settlementDatabase({ through: "0018" });
@@ -49,7 +49,6 @@ vi.mock("@/lib/settlement/facts", async (importOriginal) => ({
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
 
 async function providers() {
-  const { loadLegacyDeps } = await import("@/lib/parcels/providers");
   return {
     orderReturns: async () => ({
       ok: true as const,
@@ -58,7 +57,6 @@ async function providers() {
     amphoraByOrderNames: async () => [],
     amphoraByIds: async () => [],
     paymentIntent: async () => ({ ok: false as const, error: "not read here" }),
-    legacyDeps: loadLegacyDeps,
   };
 }
 const cli = async (...argv: string[]) =>
@@ -103,35 +101,29 @@ describe("Rev 5 R5-1: the cutover CLI prices a legacy parcel with the real terms
     await expect(getFeeTable()).rejects.toThrow(/incrementalCache missing/);
   });
 
-  it("records the parcel; the submission's fee is the database's fee row for the order's country, read once", async () => {
+  it("records the parcel and its rows, writes no submission, and reads no pricing input", async () => {
     await seed("DEVOLUCIÓN", null);
     expect((await cli("--phase", "import", "--write")).exitCode).toBe(0);
     await decide();
     const run = await cli("--phase", "record", "--write");
     expect(run.report.decisions.map((d) => d.kind)).toEqual(["recorded"]);
-    expect(run.exitCode).toBe(0);
-    expect(await q(`SELECT provenance, state, charged_fee_cents, returned_value_cents FROM return_submissions`)).toEqual([
-      { provenance: "legacy", state: "accepted", charged_fee_cents: 495, returned_value_cents: 10000 },
+    expect(await q(`SELECT count(*)::int AS n FROM parcel_registrations`)).toEqual([{ n: 1 }]);
+    expect(await q(`SELECT productsorder_id, submission_id FROM parcel_lines ORDER BY productsorder_id`)).toEqual([
+      { productsorder_id: 21, submission_id: null },
+      { productsorder_id: 22, submission_id: null },
     ]);
-    expect(shopify.catalogueReads).toBe(1);
+    expect(await q(`SELECT count(*)::int AS n FROM return_submissions`)).toEqual([{ n: 0 }]);
+    expect(shopify.catalogueReads).toBe(0);
   });
 
-  it("an exchange whose replacement is not in the catalogue read is HELD, never priced; the record exits 1", async () => {
+  it("an exchange whose replacement no catalogue knows is recorded the same way: nothing is priced, so nothing is held for it", async () => {
     await seed("CAMBIO", "gid://shopify/ProductVariant/777");
     expect((await cli("--phase", "import", "--write")).exitCode).toBe(0);
     await decide();
-    const run = await cli("--phase", "record", "--write");
-    expect(run.report.decisions.map((d) => [d.kind, d.reason])).toEqual([["held", "valuation-incomplete:21,22"]]);
-    expect(run.exitCode).toBe(1);
-    expect(await q(`SELECT count(*)::int AS n FROM return_submissions`)).toEqual([{ n: 0 }]);
-  });
-
-  it("a catalogue that cannot be read refuses the run before any decision", async () => {
-    await seed("DEVOLUCIÓN", null);
-    expect((await cli("--phase", "import", "--write")).exitCode).toBe(0);
-    await decide();
     shopify.catalogueFails = true;
-    await expect(cli("--phase", "record", "--write")).rejects.toThrow(/legacy pricing input unreadable \(catalogue\)/);
-    expect(await q(`SELECT count(*)::int AS n FROM parcel_registrations`)).toEqual([{ n: 0 }]);
+    const run = await cli("--phase", "record", "--write");
+    expect(run.report.decisions.map((d) => d.kind)).toEqual(["recorded"]);
+    expect(await q(`SELECT count(*)::int AS n FROM return_submissions`)).toEqual([{ n: 0 }]);
+    expect(shopify.catalogueReads).toBe(0);
   });
 });

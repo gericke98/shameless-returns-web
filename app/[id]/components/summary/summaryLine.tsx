@@ -1,23 +1,23 @@
 "use client";
 
 import { productsOrder } from "@/db/schema";
-import { Product } from "@/types";
-import Image from "next/image";
 import { useLocale } from "@/lib/i18n/context";
 import { formatEuros } from "@/lib/i18n";
 
 type SummaryLineProps = {
   item: typeof productsOrder.$inferSelect;
   newAction: boolean;
-  newProduct?: Product | null;
+  /** The garment named on this row: the original for a return, the
+   *  REPLACEMENT for an exchange — never the original's title on an exchange row. */
+  title: string;
   /**
-   * Per-line replacement price from lib/replacementPricing, priced against
-   * the pairing this line actually made rather than the catalogue's list
-   * price. `newProduct` above still supplies the title/image — only the
-   * price moved to the shared pricing module. Undefined/null means "no
-   * priced replacement for this line"; falls back to item.price.
+   * The row's amount from the wizard's one valuation (lib/basket.ts): the
+   * returned line total, or the replacement's. Null when the line cannot be
+   * valued — then `note` says why, and no number is shown. There is no
+   * fallback to `item.price`: a failed valuation must not look like a free swap.
    */
-  newPrice?: number | null;
+  amountCents: number | null;
+  note?: string | null;
 };
 
 const ProductTitle = ({ title }: { title: string }) => (
@@ -25,10 +25,10 @@ const ProductTitle = ({ title }: { title: string }) => (
 );
 
 const ProductPrice = ({
-  price,
+  cents,
   newAction,
 }: {
-  price: string;
+  cents: number;
   newAction: boolean;
 }) => {
   // Matches the sibling ShippingCost in summaryShipping.tsx: read the locale in
@@ -38,7 +38,7 @@ const ProductPrice = ({
   return (
     <h6 className="text-sm font-light">
       {newAction && "- "}
-      {formatEuros(Number(price), locale)}
+      {formatEuros(cents / 100, locale)}
     </h6>
   );
 };
@@ -57,26 +57,23 @@ const ProductVariant = ({
   </h6>
 );
 
-export const SummaryLine = ({
-  item,
-  newAction,
-  newProduct,
-  newPrice,
-}: SummaryLineProps) => {
+export const SummaryLine = ({ item, newAction, title, amountCents, note }: SummaryLineProps) => {
   return (
     <div className="w-full h-full flex flex-col pl-4 mt-4 gap-2">
       <div className="w-full h-full flex flex-col sm:flex-row sm:justify-between sm:items-center">
-        <ProductTitle title={newProduct ? newProduct.title : item.title} />
-        <ProductPrice
-          price={newPrice != null ? String(newPrice) : item.price}
-          newAction={newAction}
-        />
+        <ProductTitle title={title} />
+        {amountCents !== null && <ProductPrice cents={amountCents} newAction={newAction} />}
       </div>
       <ProductVariant
         variantTitle={item.variant_title}
         newVariantTitle={item.new_variant_title}
         newAction={newAction}
       />
+      {note && (
+        <p role="alert" className="text-xs text-red-600">
+          {note}
+        </p>
+      )}
     </div>
   );
 };

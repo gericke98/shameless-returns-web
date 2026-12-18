@@ -139,8 +139,8 @@ async function seed(method = "CORREOS", state = "processing") {
   await seedSubmission(SUB, "100", SHIP, method, state);
   await seedSubmission(OTHER_SUB, "200", OTHER_SHIP, method);
   const line = `INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
-                  quantity, action, new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
-                VALUES ($1, (SELECT state FROM return_submissions WHERE id = $1), $2, $3, $4, $5, $6, $7, 0, 0, 0, 0)`;
+                  quantity, action, new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, carried_cents)
+                VALUES ($1, (SELECT state FROM return_submissions WHERE id = $1), $2, $3, $4, $5, $6, $7, 0, 0, 0, 0, 0)`;
   await q(line, [SUB, 1, "L1", FLI1, 1, "CAMBIO", "gid://shopify/ProductVariant/999"]);
   // The replacement the customer chose at proposal (T9.6).
   await q(`UPDATE submission_lines SET new_variant_title = 'M' WHERE submission_id = $1 AND productsorder_id = 1`, [SUB]);
@@ -598,8 +598,8 @@ describe("T9.5 (F4/F5, R1-5/6/7): check once, freeze what was checked, accept on
       await q(`INSERT INTO productsorder (id, line_item, order_id, product_id, title, variant_title, variant_id, price, quantity, changed)
                VALUES ($1, $2, '100', 'P', 'SOCK', 'U', $3, '10', 1, false)`, [id, `L${id}`, String(400 + id)]);
       await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
-                 quantity, action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
-               VALUES ($1, 'processing', $2, $3, $4, 1, 'DEVOLUCIÓN', 0, 0, 0, 0)`, [SUB, id, `L${id}`, `gid://shopify/FulfillmentLineItem/${id}`]);
+                 quantity, action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, carried_cents)
+               VALUES ($1, 'processing', $2, $3, $4, 1, 'DEVOLUCIÓN', 0, 0, 0, 0, 0)`, [SUB, id, `L${id}`, `gid://shopify/FulfillmentLineItem/${id}`]);
     }
     await ensureEffect(scope, { shipmentId: SHIP, kind: "correos_label", commandKey: "" });
     const flis = [FLI1, FLI2, ...[4, 5, 6, 7].map((id) => `gid://shopify/FulfillmentLineItem/${id}`)];

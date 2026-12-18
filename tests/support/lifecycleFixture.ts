@@ -4,7 +4,7 @@
 // the Stripe webhook actually write. The caller's database must be the one
 // db/drizzle.ts reaches (PGlite through tests/support/neonOverPglite.ts, or a
 // vi.mock of @/db/drizzle).
-import { buildAgreement } from "@/lib/agreement";
+import { agreed } from "./agreed";
 import type { ValuedLine } from "@/lib/basket";
 import type { LaneMethod } from "@/lib/lifecycle/lanes";
 import type { VerifiedSubmission } from "@/lib/server/identity";
@@ -42,13 +42,13 @@ export async function propose(
   const { proposeSubmission } = await import("@/lib/server/submissionScope");
   const rows = [Number(`${orderId}1`), Number(`${orderId}2`)];
   const lines: ValuedLine[] = paid
-    ? [{ id: rows[0], action: "CAMBIO", quantity: 1, returnedCents: 3000, replacementCents: 6000, degraded: false }]
-    : rows.map((id) => ({ id, action: "DEVOLUCIÓN" as const, quantity: 1, returnedCents: 4000, replacementCents: 0, degraded: false }));
+    ? [{ id: rows[0], action: "CAMBIO", quantity: 1, returnedCents: 3000, replacementCents: 6000 }]
+    : rows.map((id) => ({ id, action: "DEVOLUCIÓN" as const, quantity: 1, returnedCents: 4000, replacementCents: 0 }));
   const result = await proposeSubmission(vid(orderId), {
     prior: null, // one proposal per order here
     command: aCommand({ emailLocale }),
     returnMethod: method,
-    agreement: buildAgreement({
+    agreement: agreed({
       lines,
       returnLegCents: 500,
       outboundLegCents: 0,

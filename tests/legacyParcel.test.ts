@@ -65,7 +65,6 @@ vi.mock("@/lib/lifecycle/variantSkus", () => {
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
 const R1 = "gid://shopify/Return/1";
 /** Rev 5 R5-1: the pricing inputs the entry point supplies (legacyTerms is mocked in this file). */
-const DEPS = { feeTable: async () => ({}), catalogue: async () => [] };
 const rli = (id: number) => `gid://shopify/ReturnLineItem/${id}`;
 
 async function row(
@@ -99,7 +98,7 @@ async function decide(returns: string[]) {
     evidence: { sheetRow: 3 },
   });
 }
-const record = async (decisionId: string) => (await import("@/lib/parcels/legacyParcel")).recordLegacyParcel(sys as any, decisionId, DEPS);
+const record = async (decisionId: string) => (await import("@/lib/parcels/legacyParcel")).recordLegacyParcel(sys as any, decisionId);
 const snapshot = async () => ({
   registrations: await q(`SELECT origin, decision_id IS NOT NULL AS decided, amphora_return_id FROM parcel_registrations`),
   submissions: await q(`SELECT tender, provenance FROM return_submissions ORDER BY tender`),
@@ -286,7 +285,7 @@ describe("recordLegacyParcel", () => {
       return original(ids);
     });
     try {
-      expect(await recordLegacyParcel(sys as any, decision, DEPS)).toEqual({ ok: false, held: `legacy-not-recorded:${R1}` });
+      expect(await recordLegacyParcel(sys as any, decision)).toEqual({ ok: false, held: `legacy-not-recorded:${R1}` });
     } finally {
       spy.mockRestore();
     }

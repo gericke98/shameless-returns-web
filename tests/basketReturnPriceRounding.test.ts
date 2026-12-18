@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { valueBasket } from "@/lib/basket";
 import { resolveFee, sameZone, UNBOUNDED_MAX_GRAMS, type CountryBands } from "@/lib/fees";
 import { calculatePriceWithDiscount } from "@/utils/order-utils";
-import type { OrderItem, OrderLineItem, Product } from "@/types";
+import type { OrderItem, OrderLineItem } from "@/types";
+import { fact, factsOf } from "./support/facts";
 
 // F1 (final whole-branch review): `returnPrice` (lib/basket.ts) summed
 // item.price UNROUNDED, while `exchangePrice` summed replacementPrice's
@@ -18,29 +19,6 @@ import type { OrderItem, OrderLineItem, Product } from "@/types";
 // instead of EUR 9.50, no outbound leg billed at all).
 
 const vgid = (n: string) => `gid://shopify/ProductVariant/${n}`;
-
-function product(id: string, variants: { id: string; price: string }[]): Product {
-  return {
-    id: `gid://shopify/Product/${id}`,
-    title: `P${id}`,
-    status: "ACTIVE",
-    handle: `p${id}`,
-    description: "",
-    images: { edges: [] },
-    image: { src: "" },
-    variants: {
-      edges: variants.map((v) => ({
-        node: {
-          id: vgid(v.id),
-          price: v.price,
-          title: v.id,
-          inventoryQuantity: 5,
-          grams: 400,
-        },
-      })),
-    },
-  };
-}
 
 describe("valueBasket returnPrice rounding — the fee-lane flip (F1)", () => {
   it("keeps a same-product swap on the EXCHANGE lane, not the RETURN lane, when a qty>=3 line's discount doesn't divide evenly", () => {
@@ -64,12 +42,8 @@ describe("valueBasket returnPrice rounding — the fee-lane flip (F1)", () => {
     expect(storedPrice).toBeCloseTo(50.883333333333, 10);
     expect(Number.isInteger(storedPrice * 100)).toBe(false);
 
-    const catalogue = [
-      product("P1", [
-        { id: "V1", price: "55.00" },
-        { id: "V2", price: "55.00" },
-      ]),
-    ];
+    // Both sizes of product 1, each with its own facts.
+    const facts = factsOf(fact(11, 1), fact(12, 1));
 
     // A same-product SIZE swap (V1 -> V2, same product P1), stored exactly as
     // productsorder would hold it: `price` is the unrounded per-unit
@@ -78,13 +52,14 @@ describe("valueBasket returnPrice rounding — the fee-lane flip (F1)", () => {
       action: "CAMBIO",
       confirmed: false,
       quantity: 3,
-      productId: "P1",
-      variant_id: "V1",
-      new_variant_id: vgid("V2"),
+      productId: "1",
+      variant_id: "11",
+      new_variant_id: vgid("12"),
       price: storedPrice.toString(),
     } as unknown as OrderItem;
 
-    const basket = valueBasket([item], catalogue);
+    const basket = valueBasket([item], facts);
+    if (basket.kind !== "complete") throw new Error("incomplete");
 
     // A same-product swap must cost exactly what was paid: net owed is zero.
     expect(basket.netAmount).toBeCloseTo(0, 10);

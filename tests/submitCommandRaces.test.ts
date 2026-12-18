@@ -38,23 +38,21 @@ const order = {
   products: [{ id: 1, lineItemId: "11", new_variant_id: "gid://shopify/ProductVariant/9", reason: "size", notes: null }],
 };
 // Paid: an upgrade (returned 40.00, replacement 60.00) — the customer owes 20.00 + fee.
-const PAID = {
-  hasItems: true,
-  grams: 500,
-  netAmount: -20,
-  netCents: -2000,
-  lines: [{ id: 1, action: "CAMBIO", quantity: 1, returnedCents: 4000, replacementCents: 6000, degraded: false }],
-};
+const PAID = [{ id: 1, action: "CAMBIO", quantity: 1, returnedCents: 4000, replacementCents: 6000 }];
 // Free: a refund of 50.00 — money comes back, so the payout is part of the terms.
-const REFUND = {
-  hasItems: true,
-  grams: 500,
-  netAmount: 50,
-  netCents: 5000,
-  lines: [{ id: 1, action: "DEVOLUCIÓN", quantity: 1, returnedCents: 5000, replacementCents: 0, degraded: false }],
-};
+const REFUND = [{ id: 1, action: "DEVOLUCIÓN", quantity: 1, returnedCents: 5000, replacementCents: 0 }];
 const world = vi.hoisted(() => ({ basket: null as any, starts: [] as string[] }));
-vi.mock("@/lib/loadBasket", () => ({ loadBasket: async () => ({ order, catalogue: [], basket: world.basket }) }));
+/** The submit's one valuation (V4): `world.basket` at €5.00 / €8.50 legs. */
+async function loaded() {
+  const { pricedBasket } = await import("./support/proposal");
+  const { sameZone } = await import("@/lib/fees");
+  return pricedBasket(world.basket, {
+    order,
+    legs: sameZone([{ maxGrams: 2147483647, returnFeeCents: 500, exchangeFeeCents: 850 }]),
+    replacementOf: () => "gid://shopify/ProductVariant/9",
+  });
+}
+vi.mock("@/lib/loadBasket", () => ({ loadBasket: async () => loaded() }));
 vi.mock("@/db/fees", () => ({
   getFeeTable: async () => ({ "*": [{ maxGrams: 2147483647, returnFeeCents: 500, exchangeFeeCents: 850 }] }),
 }));
@@ -133,7 +131,10 @@ describe.skipIf(!pg16Available)("a duplicate submit command under two connection
 
   const submit = async (commandId: string) => {
     const { submitReturnHandler } = await import("@/lib/server/handlers/customer/submitReturn");
-    return submitReturnHandler(await customerCtx(ORDER), { payout: "refund", method: "CORREOS", commandId });
+    // Both taps of one command send the terms that tab showed (the same).
+    const { shownFor } = await import("./support/proposal");
+    const shownTerms = shownFor(await loaded(), false, "CORREOS");
+    return submitReturnHandler(await customerCtx(ORDER), { payout: "refund", shownTerms, commandId });
   };
 
   it.each([

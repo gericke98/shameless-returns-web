@@ -76,7 +76,7 @@ vi.mock("@/lib/server/opsAlertOutbox", () => ({
 
 import { applyCheckoutPayment, proposeAgreement, settleCheckoutSession, settleStaleProposals } from "@/lib/server/checkoutSettlement";
 import { attachStripeSession, submissionOf } from "@/lib/server/submissionScope";
-import { buildAgreement } from "@/lib/agreement";
+import { agreed } from "./support/agreed";
 import { aCommand } from "./support/submitCommand";
 
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
@@ -86,8 +86,8 @@ const X = 1001; // the order's first garment (seedOrder)
 /** An agreement for the order's first garment, as an exchange that owes 25.00 (so it goes to Stripe). */
 const proposalInput = {
   returnMethod: "CORREOS",
-  agreement: buildAgreement({
-    lines: [{ id: X, action: "CAMBIO", quantity: 1, returnedCents: 3000, replacementCents: 6000, degraded: false }],
+  agreement: agreed({
+    lines: [{ id: X, action: "CAMBIO", quantity: 1, returnedCents: 3000, replacementCents: 6000 }],
     returnLegCents: 500,
     outboundLegCents: 0,
     feeCents: 500,
@@ -173,8 +173,8 @@ describe("one holder per line (drizzle/0017)", () => {
     const c = await proposeAgreement(vid(ORDER), {
       ...proposalInput,
       command: aCommand(),
-      agreement: buildAgreement({
-        lines: [{ id: X, action: "DEVOLUCIÓN", quantity: 1, returnedCents: 3000, replacementCents: 0, degraded: false }],
+      agreement: agreed({
+        lines: [{ id: X, action: "DEVOLUCIÓN", quantity: 1, returnedCents: 3000, replacementCents: 0 }],
         returnLegCents: 500,
         outboundLegCents: 0,
         feeCents: 500,

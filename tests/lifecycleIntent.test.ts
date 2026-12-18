@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
-import { buildAgreement } from "@/lib/agreement";
+import { agreed } from "./support/agreed";
 import type { ValuedLine } from "@/lib/basket";
 import { LANE_METHODS, plannedEffects, type LaneMethod } from "@/lib/lifecycle/lanes";
 import { lanePlanRows } from "@/lib/lifecycle/intent";
@@ -34,7 +34,6 @@ const line = (id: number, action: "DEVOLUCIÓN" | "CAMBIO", cents: number, repl 
   quantity: 1,
   returnedCents: cents,
   replacementCents: repl,
-  degraded: false,
 });
 
 /** Free: a pure return. Paid: an exchange that owes 25.00 EUR. */
@@ -52,7 +51,7 @@ async function propose(orderId: string, method: LaneMethod, paid = false): Promi
     // The database half of a proposal (Stripe's half is tests/checkoutSettlement.test.ts).
     prior: resolved.prior ? { id: resolved.prior.submission.id, stripeSessionId: resolved.prior.stripeSessionId } : null,
     returnMethod: method,
-    agreement: buildAgreement({
+    agreement: agreed({
       lines,
       returnLegCents: 500,
       outboundLegCents: 0,

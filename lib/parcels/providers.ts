@@ -20,7 +20,6 @@ import { describeError } from "@/lib/describeError";
 import { stripeClient } from "@/lib/stripe";
 import { readFeeTable } from "@/db/fees";
 import { getProducts } from "@/db/queries";
-import type { LegacyDeps } from "@/lib/settlement/legacyTerms";
 import type { Product } from "@/types";
 import type { CutoverProviders, ShopifyReturnRead } from "./cutover";
 import type { CancelProviders, StaleSettler } from "./ops";
@@ -90,38 +89,6 @@ async function orderReturns(orderGid: string): ReturnType<CutoverProviders["orde
   }
 }
 
-/** The pass's pricing inputs could not be read: the pass refuses before any decision. */
-export class LegacyDepsUnreadable extends Error {
-  constructor(readonly input: "fee-table" | "catalogue", detail: string) {
-    super(`legacy pricing input unreadable (${input}): ${detail}`);
-    this.name = "LegacyDepsUnreadable";
-  }
-}
-
-/**
- * Rev 5 R5-1 (F-B8-1): the legacy terms' pricing inputs for ONE CLI run, read
- * once, before any decision — the uncached fee table (db/fees.ts
- * readFeeTable; the app's `getFeeTable` is Next's cache, which has no store
- * outside a Next request) and the catalogue. Every decision of the run prices
- * from this one read. A failed read refuses the run: it is the pass's input,
- * not one decision's.
- */
-export async function loadLegacyDeps(): Promise<LegacyDeps> {
-  let feeTable: Awaited<ReturnType<typeof readFeeTable>>;
-  try {
-    feeTable = await readFeeTable();
-  } catch (error) {
-    throw new LegacyDepsUnreadable("fee-table", describeError(error));
-  }
-  let catalogue: Product[];
-  try {
-    catalogue = (await getProducts()) as Product[];
-  } catch (error) {
-    throw new LegacyDepsUnreadable("catalogue", describeError(error));
-  }
-  return { feeTable: async () => feeTable, catalogue: async () => catalogue };
-}
-
 /** One complete listing read of the census, within the CLI listing budget. */
 const censusRead = () => ({ caller: "parcel-cutover-census" as const, budget: Budget.of(LISTING_BUDGET_MS) });
 
@@ -141,7 +108,6 @@ export const cutoverProviders: CutoverProviders = {
     for (let i = 0; i < ids.length; i += 50) out.push(...(await getAmphoraReturnsByIds(ids.slice(i, i + 50), censusRead())));
     return out;
   },
-  legacyDeps: loadLegacyDeps,
   // Q1: a read BY ID — never a search — so the evidence is exactly the intent
   // the order recorded.
   paymentIntent: async (id) => {

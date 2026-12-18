@@ -80,8 +80,8 @@ export async function runRegistrationOps(argv: readonly string[], mint: EntryMin
     case "record":
       // After the cutover only (final schema): inside the pause the import phase records.
       if (!write.write) throw new Error("record writes: pass --write (decide --file shows what a sheet would decide)");
-      // Rev 5 R5-1: the pricing inputs, read once for this run by the entry point.
-      result = await ops.record(job, await (await import("@/lib/parcels/providers")).loadLegacyDeps(), v.order);
+      // R6-1: the import records membership only — it prices nothing, so it reads no pricing inputs.
+      result = await ops.record(job, v.order);
       break;
     case "bind":
       result = await ops.bind(job, readFileSync(need(v.file, "file"), "utf8"), by, write);

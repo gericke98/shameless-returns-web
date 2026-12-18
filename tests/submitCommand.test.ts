@@ -42,24 +42,22 @@ const order = {
   products: [{ id: 1, lineItemId: "11", new_variant_id: "gid://shopify/ProductVariant/9", reason: "size", notes: null }],
 };
 // Paid: an upgrade (returned 40.00, replacement 60.00) — the customer owes 20.00 + fee.
-const PAID = {
-  hasItems: true,
-  grams: 500,
-  netAmount: -20,
-  netCents: -2000,
-  lines: [{ id: 1, action: "CAMBIO", quantity: 1, returnedCents: 4000, replacementCents: 6000, degraded: false }],
-};
-// Free: a refund of 50.00 — money comes back, so the payout is part of the terms.
-const REFUND = {
-  hasItems: true,
-  grams: 500,
-  netAmount: 50,
-  netCents: 5000,
-  lines: [{ id: 1, action: "DEVOLUCIÓN", quantity: 1, returnedCents: 5000, replacementCents: 0, degraded: false }],
-};
+/** The basket's valued lines (V4): an upgrade that owes 20.00 + fee, or (free) a pure 50.00 return. */
+const PAID = [{ id: 1, action: "CAMBIO", quantity: 1, returnedCents: 4000, replacementCents: 6000 }];
+const REFUND = [{ id: 1, action: "DEVOLUCIÓN", quantity: 1, returnedCents: 5000, replacementCents: 0 }];
 const world = vi.hoisted(() => ({ basket: null as any, starts: [] as string[] }));
-vi.mock("@/lib/loadBasket", () => ({ loadBasket: async () => ({ order, catalogue: [], basket: world.basket }) }));
 const fees = vi.hoisted(() => ({ returnFeeCents: 500, exchangeFeeCents: 850 }));
+/** The submit's one valuation of the order: `world.basket`, with legs from `fees`. */
+async function loaded() {
+  const { pricedBasket } = await import("./support/proposal");
+  const { sameZone } = await import("@/lib/fees");
+  return pricedBasket(world.basket, {
+    order,
+    legs: sameZone([{ maxGrams: 2147483647, returnFeeCents: fees.returnFeeCents, exchangeFeeCents: fees.exchangeFeeCents }]),
+    replacementOf: () => "gid://shopify/ProductVariant/9",
+  });
+}
+vi.mock("@/lib/loadBasket", () => ({ loadBasket: async () => loaded() }));
 vi.mock("@/db/fees", () => ({
   getFeeTable: async () => ({ "*": [{ maxGrams: 2147483647, returnFeeCents: fees.returnFeeCents, exchangeFeeCents: fees.exchangeFeeCents }] }),
 }));
@@ -126,9 +124,21 @@ vi.mock("@/lib/lifecycle/run", () => ({
 }));
 
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
-async function submit(commandId: string, payout: "refund" | "credit" | null = "refund", method: "CORREOS" | "AMPHORA" | "SELF" = "CORREOS") {
+/**
+ * The terms on screen per command: a tab sends the terms it showed when the
+ * command was minted, so a repeat of the same command sends the same terms
+ * even when the server's have moved since (fees, routing, language).
+ */
+const shownBy = new Map<string, import("@/lib/shownTerms").ShownTerms>();
+async function shownNow(payout: "refund" | "credit" | null) {
+  const { shownFor } = await import("./support/proposal");
+  return shownFor(await loaded(), payout === null ? null : payout === "credit", "CORREOS");
+}
+async function submit(commandId: string, payout: "refund" | "credit" | null = "refund", method?: "CORREOS" | "AMPHORA" | "SELF") {
   const { submitReturnHandler } = await import("@/lib/server/handlers/customer/submitReturn");
-  return submitReturnHandler(await customerCtx(ORDER), { payout, method, commandId });
+  if (!shownBy.has(commandId)) shownBy.set(commandId, await shownNow(payout));
+  const shownTerms = shownBy.get(commandId)!;
+  return submitReturnHandler(await customerCtx(ORDER), method ? { payout, method, shownTerms, commandId } : { payout, shownTerms, commandId });
 }
 const submissions = () => q(`SELECT id, state, command_id, stripe_session_id FROM return_submissions ORDER BY created_at`);
 
@@ -191,7 +201,12 @@ describe("a repeated command is answered from what it stored", () => {
     const C = crypto.randomUUID();
     const { proposeCurrentSelection } = await import("@/lib/submissionProposal");
     const { vid } = await import("./support/verified");
-    expect(await proposeCurrentSelection(vid(ORDER), false, "CORREOS", aCommand({ id: C }))).toMatchObject({ ok: true });
+    const { submitRequest } = await import("@/lib/submitCommand");
+    const basket = await loaded();
+    const shown = await shownNow("refund");
+    shownBy.set(C, shown);
+    const command = aCommand({ id: C, request: submitRequest({ payout: "refund", shownTerms: shown }) });
+    expect(await proposeCurrentSelection(vid(ORDER), basket, false, "CORREOS", shown, command)).toMatchObject({ ok: true });
     const [row] = await submissions();
     expect(await submit(C)).toEqual({ ok: true, value: { navigate: `/success?submission=${row.id}` } });
     expect(world.starts).toEqual([row.id]);
@@ -301,7 +316,7 @@ describe("D12-A — a replay is judged by the stored original request", () => {
     const C = crypto.randomUUID();
     await submit(C, "credit", "CORREOS");
     expect(await q(`SELECT command_id, command_payload FROM return_submissions`)).toEqual([
-      { command_id: C, command_payload: { v: 1, method: "CORREOS", payout: "credit" } },
+      { command_id: C, command_payload: { v: 1, method: "CORREOS", payout: "credit", shownTerms: shownBy.get(C) } },
     ]);
   });
 

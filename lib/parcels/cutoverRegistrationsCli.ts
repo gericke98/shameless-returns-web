@@ -13,7 +13,7 @@ export type CutoverCliRun = { report: cutover.PhaseReport; lines: string[]; erro
 export async function runCutoverRegistrations(
   argv: readonly string[],
   job: SystemTarget,
-  providers: cutover.ImportProviders & cutover.PaymentProviders & cutover.RecordProviders
+  providers: cutover.ImportProviders & cutover.PaymentProviders
 ): Promise<CutoverCliRun> {
   const { values } = parseArgs({
     args: [...argv],
@@ -35,7 +35,7 @@ export async function runCutoverRegistrations(
       : values.phase === "verify" && !values.write
         ? await cutover.runEvidenceVerify(providers, opts)
       : values.phase === "record"
-        ? await cutover.runRegistrationRecord(job, providers, opts)
+        ? await cutover.runRegistrationRecord(job, opts)
         : values.phase === "payments"
         ? await cutover.runPaymentEvidence(job, providers, opts)
         : values.phase === "final" && !values.write

@@ -126,7 +126,7 @@ describe("W-10: a top-up under Stripe's minimum is waived", () => {
 
   it("a refund owed 480 with a 500 return leg: the 20-cent shortfall is waived (waived 20), owed nothing", async () => {
     const { submissionId } = await changeableSelf(q, ORDER);
-    await q(`UPDATE submission_lines SET returned_cents = 240 WHERE submission_id = $1`, [submissionId]);
+    await q(`UPDATE submission_lines SET returned_cents = 240, carried_cents = 240 WHERE submission_id = $1`, [submissionId]);
     const p = await preview(submissionId);
     expect(p).toMatchObject({ eligible: true, settlement: "waived", amountCents: 20, newChargedFeeCents: 500 });
     const out = await request(submissionId, p);

@@ -283,8 +283,8 @@ describe("lifecycle recovery: what it does per run state", () => {
              VALUES (1, 'L1', $1, 'P', 'TEE', 'M', '111', '30', 1, false)`, [A.order]);
     const FLI1 = "gid://shopify/FulfillmentLineItem/1";
     await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
-               quantity, action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
-             VALUES ($1, 'processing', 1, 'L1', $2, 1, 'DEVOLUCIÓN', 0, 0, 0, 0)`, [A.sub, FLI1]);
+               quantity, action, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, carried_cents)
+             VALUES ($1, 'processing', 1, 'L1', $2, 1, 'DEVOLUCIÓN', 0, 0, 0, 0, 0)`, [A.sub, FLI1]);
     await set(A, "shopify_return", "", "unknown");
     await q(`UPDATE shipment_effects SET request = $2::jsonb WHERE shipment_id = $1 AND kind = 'shopify_return'`, [
       A.ship,

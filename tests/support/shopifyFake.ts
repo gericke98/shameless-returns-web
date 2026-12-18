@@ -5,13 +5,15 @@
 //
 // It understands the subset our queries use: one operation, nested selection
 // sets, `alias: field`, arguments (ignored; the fixture is already the
-// answer), and `#` comments. It is not a GraphQL implementation.
+// answer), inline fragments (`... on Type { }`, merged into the parent: every
+// node a fixture holds is of the fragment's type), and `#` comments. It is not
+// a GraphQL implementation.
 
 type Token = string;
 
 function tokenize(query: string): Token[] {
   const text = query.replace(/#[^\n]*/g, "");
-  return text.match(/"(?:[^"\\]|\\.)*"|\$?[A-Za-z_][A-Za-z0-9_]*|[{}():!,=\[\]]|-?\d+/g) ?? [];
+  return text.match(/"(?:[^"\\]|\\.)*"|\.\.\.|\$?[A-Za-z_][A-Za-z0-9_]*|[{}():!,=\[\]]|-?\d+/g) ?? [];
 }
 
 type Field = { key: string; name: string; selection?: Field[] };
@@ -30,6 +32,13 @@ function parse(tokens: Token[]): Field[] {
     const fields: Field[] = [];
     i += 1; // "{"
     while (i < tokens.length && tokens[i] !== "}") {
+      if (tokens[i] === "...") {
+        // `... on Type { … }`: its fields are the parent's.
+        i += 1;
+        while (tokens[i] !== "{") i += 1;
+        fields.push(...selectionSet());
+        continue;
+      }
       let key = tokens[i++];
       let name = key;
       if (tokens[i] === ":") {
@@ -76,4 +85,25 @@ export function fakeShopifyFetch(root: Record<string, unknown>) {
       headers: { "content-type": "application/json" },
     });
   };
+}
+
+/**
+ * A `fetch` stand-in for `nodes(ids:)` queries: answers each request from
+ * `byGid` in the order of the `ids` it was asked for (null for an unknown id),
+ * projected to the fields the query selects. `calls` records every request's
+ * ids, so a test can see the batching.
+ */
+export function fakeShopifyNodes(byGid: Record<string, unknown>) {
+  const calls: string[][] = [];
+  const fetchFn = async (_url: unknown, init?: { body?: string }) => {
+    const { query, variables } = JSON.parse(String(init?.body ?? "{}"));
+    const ids: string[] = variables?.ids ?? [];
+    calls.push(ids);
+    const root = { nodes: ids.map((id) => (id in byGid ? byGid[id] : null)) };
+    return new Response(JSON.stringify({ data: answerQuery(query, root) }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  return { fetch: fetchFn, calls };
 }

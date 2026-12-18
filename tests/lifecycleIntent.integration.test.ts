@@ -22,7 +22,7 @@ const db = await vi.hoisted(async () => {
 const providers = await vi.hoisted(async () => (await import("./support/fakeProviders")).fakeProviders());
 const world = vi.hoisted(() => ({ crashStarts: 0, starts: 0 }));
 const stripe = vi.hoisted(() => ({ event: null as any }));
-const checkout = vi.hoisted(() => ({ paid: false, sessionId: "cs_test_1" }));
+const checkout = vi.hoisted(() => ({ paid: false, sessionId: "cs_test_1", lane: "CORREOS" as "CORREOS" | "AMPHORA" | "SELF" }));
 
 vi.mock("@neondatabase/serverless", async (importOriginal) => ({
   // Every real export (NeonDbError, which lib/describeError.ts matches on); only `neon` is replaced.
@@ -70,20 +70,23 @@ vi.mock("@/lib/stripe", () => ({
 }));
 vi.mock("@/lib/server/opsAlert", () => ({ alertOps: async () => {} }));
 vi.mock("@/lib/server/payments", () => ({
-  createStripeUrl: async (orderId: string, _isCredit: boolean | null, method: "CORREOS" | "AMPHORA" | "SELF") => {
+  // The submit's lane decision is tested in tests/selfBookedRouting.test.ts;
+  // here the proposal stands for each lane's STORED agreement (SELF included:
+  // a SELF agreement made before #64 still runs its lifecycle).
+  createStripeUrl: async (orderId: string) => {
     const { propose } = await import("./support/lifecycleFixture");
-    const submission = await propose(orderId, method, checkout.paid);
+    const submission = await propose(orderId, checkout.lane, checkout.paid);
     if (!checkout.paid) return { ok: true, url: null, submission };
     const { attachStripeSession } = await import("@/lib/server/submissionScope");
     if (!(await attachStripeSession(submission, checkout.sessionId, null)).attached) throw new Error("not attached");
     return { ok: true, url: `https://checkout.stripe.example/${checkout.sessionId}`, submission };
   },
 }));
-// SELF is on offer only where our return leg costs something (lib/returnMethods.ts).
-vi.mock("@/lib/loadBasket", () => ({ loadBasket: async () => ({ order: { shippingCountry: "Spain" }, basket: {} }) }));
-vi.mock("@/db/fees", () => ({ getFeeTable: async () => ({}) }));
-vi.mock("@/lib/feeLegs", () => ({ feeLegsForOrder: () => ({}) }));
-vi.mock("@/lib/fees", () => ({ resolveFee: () => ({ returnLegCents: 500 }) }));
+// The submit's one valuation (V4): a pure return.
+vi.mock("@/lib/loadBasket", async () => {
+  const { pricedBasket, valued } = await import("./support/proposal");
+  return { loadBasket: async () => pricedBasket([valued(1, 5000)], { order: { shippingCountry: "Spain" } }) };
+});
 
 import { getRun } from "workflow/api";
 import { getWorld } from "workflow/runtime";
@@ -93,6 +96,7 @@ import { submitReturnHandler } from "@/lib/server/handlers/customer/submitReturn
 import { POST as stripeWebhook } from "@/app/api/webhooks/stripe/route";
 import { seedOrder } from "./support/lifecycleFixture";
 import { vid } from "./support/verified";
+import { SOME_SHOWN_TERMS } from "./support/proposal";
 
 Object.assign(process.env, {
   SHOPIFY_ADMIN_TOKEN: "shpat_test",
@@ -124,6 +128,7 @@ const LANES: Lane[] = [
 async function setUp(lane: Lane) {
   if (lane.preregister) delete process.env.AMPHORA_DOMESTIC_PREREGISTER;
   else process.env.AMPHORA_DOMESTIC_PREREGISTER = "off";
+  checkout.lane = lane.method;
   await seedOrder(q, ORDER);
   await q(`UPDATE orders SET shipping_country = $1 WHERE id = $2`, [lane.country, ORDER]);
 }
@@ -176,7 +181,7 @@ const deliver = () =>
 async function awaitingPayment(lane: Lane) {
   checkout.paid = true;
   await setUp(lane);
-  const res = await submitReturnHandler(ctx(), { payout: "refund", method: lane.method, commandId: crypto.randomUUID() });
+  const res = await submitReturnHandler(ctx(), { payout: "refund", shownTerms: SOME_SHOWN_TERMS, commandId: crypto.randomUUID() });
   expect(res).toMatchObject({ ok: true, value: { navigate: `https://checkout.stripe.example/${checkout.sessionId}` } });
   const [sub] = await submissions();
   expect(sub.state).toBe("awaiting_payment");
@@ -220,7 +225,7 @@ const lifecycleRuns = async () => (await ownRuns()).filter(isLifecycleRun);
 describe.each(LANES)("free submit — $name", (lane) => {
   it("records intent and starts the lifecycle exactly once", async () => {
     await setUp(lane);
-    const res = await submitReturnHandler(ctx(), { payout: "refund", method: lane.method, commandId: crypto.randomUUID() });
+    const res = await submitReturnHandler(ctx(), { payout: "refund", shownTerms: SOME_SHOWN_TERMS, commandId: crypto.randomUUID() });
     expect(res).toEqual({ ok: true, value: { navigate: `/success?submission=${(await submissions())[0].id}` } });
 
     const [sub] = await submissions();
@@ -291,7 +296,7 @@ describe("a crash between intent and start", () => {
   it("free submit: intent stands, the customer still gets /success, and recovery starts the run once its grace has passed", async () => {
     await setUp(lane);
     world.crashStarts = 1;
-    const res = await submitReturnHandler(ctx(), { payout: "refund", method: lane.method, commandId: crypto.randomUUID() });
+    const res = await submitReturnHandler(ctx(), { payout: "refund", shownTerms: SOME_SHOWN_TERMS, commandId: crypto.randomUUID() });
     expect(res).toEqual({ ok: true, value: { navigate: `/success?submission=${(await submissions())[0].id}` } });
 
     const [sub] = await submissions();

@@ -90,11 +90,11 @@ async function reportActionError(name: string, orderId: string | null, error: un
  * different order (a stale tab after looking up another) is `order-mismatch`,
  * never an act on the session's order.
  */
-export function customerAction<S extends CustomerSchema, V, R extends string>(
+export function customerAction<S extends CustomerSchema, V, R extends string, D = never>(
   name: string,
   schema: S,
-  handler: (ctx: CustomerContext, input: CustomerInput<S>) => Promise<HandlerResult<V, R>>
-): (input: z.input<S>) => Promise<ActionResult<V, R>> {
+  handler: (ctx: CustomerContext, input: CustomerInput<S>) => Promise<HandlerResult<V, R, D>>
+): (input: z.input<S>) => Promise<ActionResult<V, R, D>> {
   return async (input) => {
     const sessionOrderId = await currentOrderId();
     if (!sessionOrderId) return { ok: false, reason: "no-session" };

@@ -10,8 +10,9 @@
 // difference.
 //
 // NOT "use server". Pure.
-import { buildAgreement, splitProportionally, STRIPE_MINIMUM_CENTS, type Agreement, type Tender } from "@/lib/agreement";
+import { buildAgreement, STRIPE_MINIMUM_CENTS, type Agreement, type Tender } from "@/lib/agreement";
 import type { ValuedLine } from "@/lib/basket";
+import { allocateCents } from "@/lib/exactMoney";
 
 export type FrozenInputs = {
   tender: Tender;
@@ -47,8 +48,8 @@ export type ChangeTerms = {
 export function changeTerms(f: FrozenInputs): ChangeTerms {
   const lines: ValuedLine[] = [...f.lines]
     .sort((a, b) => a.id - b.id)
-    .map((l) => ({ ...l, degraded: false }));
-  const agreement = buildAgreement({
+    .map((l) => ({ id: l.id, action: l.action, quantity: l.quantity, returnedCents: l.returnedCents, replacementCents: l.replacementCents }));
+  const built = buildAgreement({
     lines,
     returnLegCents: f.returnLegCents,
     outboundLegCents: f.outboundLegCents,
@@ -56,6 +57,10 @@ export function changeTerms(f: FrozenInputs): ChangeTerms {
     selfBooked: false,
     tender: f.tender,
   });
+  // The stored amounts were written through the same exact-money layer, so
+  // they fit their columns: a refusal here means the stored row is corrupt.
+  if (!built.ok) throw new Error("the stored agreement inputs do not fit an agreement (invalid-input)");
+  const agreement = built.agreement;
   const topUp = agreement.stripeChargeCents - f.stripeChargeCents;
   // A collection never costs less than self-shipping: a lower Stripe charge
   // means the stored agreement is not what these inputs give — never guessed.
@@ -74,12 +79,16 @@ export function changeTerms(f: FrozenInputs): ChangeTerms {
     // W-10: Stripe cannot take it, so it is waived — the agreement the commit
     // writes keeps the Stripe charge the customer already paid, and its
     // replacements stay funded by that charge (buildAgreement's own split).
-    const funded = splitProportionally(f.stripeChargeCents, agreement.lines.map((l) => l.replacementCents));
+    const funded = allocateCents(
+      f.stripeChargeCents,
+      agreement.lines.map((l) => ({ id: l.id, weight: l.replacementCents }))
+    );
+    if (funded === null) throw new Error("the stored Stripe charge cannot be allocated to the replacements");
     return terms("waived", topUp, {
       ...agreement,
       stripeChargeCents: f.stripeChargeCents,
       waivedCents: agreement.waivedCents + topUp,
-      lines: agreement.lines.map((l, i) => ({ ...l, stripeFundedCents: funded.shares[i] })),
+      lines: agreement.lines.map((l) => ({ ...l, stripeFundedCents: funded.shares.get(l.id)! })),
     });
   }
   // No top-up: the new agreement's own waiver (a shortfall under the minimum) may still grow.

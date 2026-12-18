@@ -74,8 +74,8 @@ async function seed(opts: { amphora?: boolean } = {}) {
            VALUES ('es', 'request', $1, '100', 'processing', 'credit', 'CORREOS', 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, now(), 1)`, [SUB]);
   await insertShipment(q, { id: SHIP, submissionId: SUB, orderId: "100", method: "CORREOS" });
   const line = `INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
-                  quantity, action, new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
-                VALUES ($1, (SELECT state FROM return_submissions WHERE id = $1), $2, $3, $4, 1, 'DEVOLUCIÓN', NULL, 0, 0, 0, 0)`;
+                  quantity, action, new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, carried_cents)
+                VALUES ($1, (SELECT state FROM return_submissions WHERE id = $1), $2, $3, $4, 1, 'DEVOLUCIÓN', NULL, 0, 0, 0, 0, 0)`;
   await q(line, [SUB, 1, "L1", FLI1]);
   await q(line, [SUB, 2, "L2", FLI2]);
   await ensureEffect(scope, ref);

@@ -50,6 +50,9 @@ function renderOrder(selfTracking: Array<{ submissionId: string; state: "awaitin
       id={order.id}
       allProducts={[]}
       selfTracking={selfTracking}
+      facts={new Map()}
+      confirmedAmounts={{}}
+      defaultMethod="CORREOS"
     />
   );
 }

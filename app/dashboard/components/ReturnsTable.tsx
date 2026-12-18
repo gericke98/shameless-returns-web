@@ -4,6 +4,9 @@ import { settleRow } from "@/actions/refund";
 import { useCallAction } from "@/lib/callAction";
 import { ACTIONS } from "@/placeholder";
 import { lineTotalCents } from "@/lib/basket";
+
+/** A line total in euros; a stored price that is not a number shows as unknown, never as 0.00. */
+const formatLineTotal = (cents: number | null) => (cents === null ? "—" : `${(cents / 100).toFixed(2)} €`);
 import { useEffect, useMemo, useState, useTransition } from "react";
 import {
   ReturnTableProps,
@@ -414,7 +417,7 @@ function ProductRow({
       <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-500">
         {/* price is the unrounded UNIT price (15.505 for €31.01 over 2): show
             the line total, rounded once, as settlement values it. */}
-        {(lineTotalCents(product.price, product.quantity) / 100).toFixed(2)} €
+        {formatLineTotal(lineTotalCents(product.price, product.quantity))}
       </td>
       <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-500">
         {product.action || "No action"}

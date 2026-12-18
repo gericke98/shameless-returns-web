@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useState } from "react";
 import {
   Dialog,
   DialogContent,
@@ -23,12 +23,9 @@ import { cn } from "@/lib/utils";
 import { useLocale, useT } from "@/lib/i18n/context";
 import { formatEuros, type Dictionary, type PortalLocale } from "@/lib/i18n";
 import { reasonLabel } from "@/lib/reasons";
-import { productOwningVariant } from "@/lib/exchangeSelection";
-import {
-  indexCatalogue,
-  replacementPrice,
-  type PricedLine,
-} from "@/lib/replacementPricing";
+import { productGid } from "@/lib/shopifyIds";
+import { lineAmountView, replacementDisplay } from "@/lib/valuationDisplay";
+import { usePortalWizard } from "../wizardContext";
 import { ACTIONS } from "@/placeholder";
 import { LiaExchangeAltSolid } from "react-icons/lia";
 import { IoIosReturnLeft } from "react-icons/io";
@@ -102,26 +99,40 @@ const ReasonNote = ({ reason }: { reason: string }) => {
   );
 };
 
+/**
+ * The replacement a card shows beside its line; null when there is none to
+ * show. `cents` comes from `LineAmountView` alone; the catalogue only decides
+ * how the replacement is DESCRIBED (title, image, same product or not).
+ */
+type ReplacementView = {
+  /** Same product as the line: described by its size only, under the line's one title. */
+  readonly sameProduct: boolean;
+  /** The replacement product's title; null when Shopify gives none or no longer has it. */
+  readonly title: string | null;
+  readonly imageSrc: string | null;
+  readonly cents: number | null;
+};
+
 const ProductInfo = ({
   title,
   variant,
-  price,
   action,
   reason,
   confirmed,
   changed,
   newVariant,
-  newProduct,
-  newPrice,
+  returnedCents,
+  replacement,
+  amountNote,
   isNewProduct,
   t,
   locale,
-}: ProductInfoProps & {
-  newProduct?: Product | null;
-  /** Per-line replacement price from lib/replacementPricing, priced against
-   *  this line's own pairing rather than the new product's first-variant
-   *  list price. Null when there is no priced replacement to show. */
-  newPrice?: number | null;
+}: Omit<ProductInfoProps, "price"> & {
+  /** The line's returned value (lib/valuationDisplay lineAmountView); null when none may be shown. */
+  returnedCents: number | null;
+  replacement: ReplacementView | null;
+  /** Why there is no amount: unpriceable, settled by an operator, or not on record. */
+  amountNote?: string | null;
   isNewProduct: boolean;
   t: Dictionary;
   locale: PortalLocale;
@@ -138,9 +149,11 @@ const ProductInfo = ({
       newVariant={newVariant}
       isNewProduct={isNewProduct}
     />
-    <span className="text-sm text-left font-normal leading-tight text-black">
-      {formatEuros(Number(price), locale)}
-    </span>
+    {returnedCents != null && (
+      <span className="text-sm text-left font-normal leading-tight text-black">
+        {formatEuros(returnedCents / 100, locale)}
+      </span>
+    )}
     {action && (
       <div className="flex flex-col justify-center gap-1 w-full">
         <ActionBadge action={action} t={t} />
@@ -152,27 +165,76 @@ const ProductInfo = ({
         {t.productLine.alreadyModified}
       </span>
     )}
-    {changed && newProduct && isNewProduct && (
+    {replacement?.sameProduct && replacement.cents != null && (
+      <span className="text-xs text-gray-500">
+        {newVariant}
+        {` - ${formatEuros(replacement.cents / 100, locale)}`}
+      </span>
+    )}
+    {replacement && !replacement.sameProduct && (
       <div className="mt-2 w-full flex items-center gap-2 p-2 bg-gray-50 rounded-md">
         <div className="relative w-8 h-8">
           <Image
-            src={newProduct.image?.src || "/placeholder.jpg"}
-            alt={newProduct.title}
+            src={replacement.imageSrc || "/placeholder.jpg"}
+            alt={replacement.title ?? newVariant ?? ""}
             fill
             sizes="32px"
             className="object-cover rounded-sm"
           />
         </div>
         <div className="flex flex-col">
-          <span className="text-xs font-medium">{newProduct.title}</span>
+          {replacement.title && <span className="text-xs font-medium">{replacement.title}</span>}
           <span className="text-xs text-gray-500">
-            {newVariant} - {formatEuros(newPrice ?? 0, locale)}
+            {newVariant}
+            {replacement.cents != null && ` - ${formatEuros(replacement.cents / 100, locale)}`}
           </span>
         </div>
       </div>
     )}
+    {amountNote && (
+      <span role="note" className="text-xs text-left text-red-700">
+        {amountNote}
+      </span>
+    )}
   </div>
 );
+
+/**
+ * What this line's card shows: the replacement's display and the line's
+ * amounts, from the wizard's one valuation (or, for a confirmed line, its
+ * persisted amounts). Never priced here, and a confirmed amount never depends
+ * on whether the catalogue still has the garment.
+ */
+function useLineView(orderProduct: ProductLineProps["orderProduct"], allProducts: Product[]) {
+  const t = useT();
+  const wizard = usePortalWizard();
+  const display = replacementDisplay(allProducts, wizard.facts, orderProduct.new_variant_id);
+  const amount = lineAmountView(
+    t,
+    orderProduct,
+    wizard.lineValuation(orderProduct.id),
+    wizard.confirmedAmount(orderProduct.id)
+  );
+  const isNewProduct = display.productGid !== null && display.productGid !== productGid(orderProduct.productId);
+  // The money is the amount view's, with no catalogue condition; the
+  // catalogue only describes the replacement.
+  const sameProduct = display.productGid !== null && !isNewProduct;
+  const replacement: ReplacementView | null =
+    orderProduct.action === "CAMBIO" && (isNewProduct || amount.replacementCents != null)
+      ? {
+          sameProduct,
+          title: isNewProduct ? display.title : null,
+          imageSrc: isNewProduct ? display.product?.image?.src ?? null : null,
+          cents: amount.replacementCents,
+        }
+      : null;
+  return {
+    isNewProduct,
+    returnedCents: amount.returnedCents,
+    replacement,
+    amountNote: amount.note,
+  };
+}
 
 const ProductDialog = ({
   product,
@@ -184,35 +246,10 @@ const ProductDialog = ({
   onSuccess,
   onItemChange,
   allProducts,
-  fallbackRatio,
   t,
   locale,
 }: ProductDialogProps & { t: Dictionary; locale: PortalLocale }) => {
-  // The product owning the persisted replacement, derived from the line.
-  const newProduct = useMemo(
-    () => productOwningVariant(allProducts, orderProduct.new_variant_id) ?? null,
-    [allProducts, orderProduct.new_variant_id]
-  );
-
-  const isNewProduct =
-    newProduct?.id !== `gid://shopify/Product/${orderProduct.productId}`;
-
-  // Hoisted so the index is not rebuilt on every render; the price this line
-  // charges the customer comes from lib/replacementPricing rather than the
-  // new product's raw catalogue price.
-  const catalogueIndex = useMemo(
-    () => indexCatalogue(allProducts),
-    [allProducts]
-  );
-  const newPrice = useMemo(
-    () =>
-      replacementPrice(
-        orderProduct as unknown as PricedLine,
-        catalogueIndex,
-        fallbackRatio
-      ).price,
-    [orderProduct, catalogueIndex, fallbackRatio]
-  );
+  const view = useLineView(orderProduct, allProducts);
 
   return (
     <DialogContent className="my-10 w-full sm:max-w-lg max-h-screen overflow-y-auto mx-2 sm:mx-auto lg:pb-14">
@@ -235,15 +272,12 @@ const ProductDialog = ({
             <ProductInfo
               title={orderProduct.title}
               variant={orderProduct.variant_title}
-              price={orderProduct.price}
               action={orderProduct.action}
               reason={orderProduct.reason}
               confirmed={orderProduct.confirmed ?? false}
               changed={orderProduct.changed}
               newVariant={orderProduct.new_variant_title ?? undefined}
-              newProduct={newProduct}
-              newPrice={newPrice}
-              isNewProduct={isNewProduct}
+              {...view}
               t={t}
               locale={locale}
             />
@@ -261,7 +295,6 @@ const ProductDialog = ({
               onSuccess={onSuccess}
               onItemChange={onItemChange}
               allProducts={allProducts}
-              fallbackRatio={fallbackRatio}
             />
           </div>
         </ScrollArea>
@@ -275,38 +308,14 @@ export const ProductLineClient = ({
   product,
   onItemChange,
   allProducts,
-  fallbackRatio,
 }: ProductLineProps) => {
   const t = useT();
   const locale = useLocale();
   const [changed, setChanged] = useState<boolean>(false);
   const [open, setOpen] = useState<boolean>(false);
-  // The product owning the persisted replacement, derived from the line.
-  const newProduct = useMemo(
-    () => productOwningVariant(allProducts, orderProduct.new_variant_id) ?? null,
-    [allProducts, orderProduct.new_variant_id]
-  );
-
-  const isNewProduct =
-    newProduct?.id !== `gid://shopify/Product/${orderProduct.productId}`;
+  const view = useLineView(orderProduct, allProducts);
   const imageSrc = product?.image?.src || "/placeholder.jpg";
   const imageAlt = product?.title || "Product image";
-
-  // Same reasoning as ProductDialog's copy above: hoisted, and priced
-  // against this line's own pairing rather than the catalogue's raw price.
-  const catalogueIndex = useMemo(
-    () => indexCatalogue(allProducts),
-    [allProducts]
-  );
-  const newPrice = useMemo(
-    () =>
-      replacementPrice(
-        orderProduct as unknown as PricedLine,
-        catalogueIndex,
-        fallbackRatio
-      ).price,
-    [orderProduct, catalogueIndex, fallbackRatio]
-  );
 
   return (
     <div
@@ -326,17 +335,14 @@ export const ProductLineClient = ({
             height={140}
           />
           <ProductInfo
-            title={product?.title ?? ""}
+            title={product?.title ?? orderProduct.title}
             variant={orderProduct.variant_title}
-            price={orderProduct.price}
             action={orderProduct.action}
             reason={orderProduct.reason}
             confirmed={orderProduct.confirmed ?? false}
             changed={orderProduct.changed ?? false}
             newVariant={orderProduct.new_variant_title ?? undefined}
-            newProduct={newProduct}
-            newPrice={newPrice}
-            isNewProduct={isNewProduct}
+            {...view}
             t={t}
             locale={locale}
           />
@@ -361,7 +367,6 @@ export const ProductLineClient = ({
           }}
           onItemChange={onItemChange}
           allProducts={allProducts}
-          fallbackRatio={fallbackRatio}
           t={t}
           locale={locale}
         />

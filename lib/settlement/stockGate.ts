@@ -39,16 +39,8 @@ export async function exchangeCoverage(
  * open promise already accepted. The basket belongs to no accepted submission
  * yet, so it is never part of that demand.
  */
-export async function acceptCoverage(
-  basket: readonly DemandLine[],
-  /**
-   * A preview's simulation only (Codex P1): the demand of would-be legacy
-   * submissions the simulated run accepted before this one, which the ledger
-   * does not hold. Armed callers pass nothing.
-   */
-  simulatedEarlier: readonly DemandLine[] = []
-): Promise<Assessment> {
-  const earlier = [...(await openExchangeDemand()).map(demandLine), ...simulatedEarlier];
+export async function acceptCoverage(basket: readonly DemandLine[]): Promise<Assessment> {
+  const earlier = (await openExchangeDemand()).map(demandLine);
   const read = await readAvailable(
     basket.map((l) => l.variantGid),
     earlier.map((e) => e.variantGid)

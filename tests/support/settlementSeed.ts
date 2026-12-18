@@ -47,8 +47,8 @@ export async function seedSubmission(
     await pg.query(
       `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity,
          action, new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents,
-         fulfillment_line_item_id, return_line_item_id)
-       VALUES ($1, $2, $11, $3, $4, $5, $6, 0, $7, $8, $9, $10)`,
+         fulfillment_line_item_id, return_line_item_id, carried_cents)
+       VALUES ($1, $2, $11, $3, $4, $5, $6, 0, $7, $8, $9, $10, $6)`,
       [id, l.productsorderId, l.quantity, l.action, l.newVariantId, l.returnedCents, l.payCents,
        l.stripeFundedCents, l.fulfillmentLineItemId, l.returnLineItemId, l.shopifyLineItemId]
     );

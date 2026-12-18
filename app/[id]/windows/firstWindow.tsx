@@ -4,11 +4,6 @@ import { SummaryComponent } from "../components/summary/summary";
 import { ProductLineClient } from "../components/productLineClient";
 import { OrderItem, Product } from "@/types";
 import { useT } from "@/lib/i18n/context";
-import {
-  indexCatalogue,
-  orderRatio,
-  type PricedLine,
-} from "@/lib/replacementPricing";
 
 type FirstWindowProps = {
   name: string;
@@ -29,19 +24,6 @@ const FirstWindowBase = ({
     [items]
   );
 
-  // Same value SummaryComponent derives internally (and the same one
-  // payments.ts's createStripeUrl prices the charge from), threaded down
-  // rather than recomputed per line so every card agrees with the total on
-  // this same screen. See ProductLineProps.fallbackRatio.
-  const fallbackRatio = useMemo(
-    () =>
-      orderRatio(
-        items as unknown as PricedLine[],
-        indexCatalogue(allProducts)
-      ),
-    [items, allProducts]
-  );
-
   return (
     <div className="w-full h-full flex flex-col p-2 sm:p-4">
       <Progress value={25} className="mb-8" />
@@ -60,7 +42,6 @@ const FirstWindowBase = ({
               orderProduct={product}
               product={product.newp ?? null}
               allProducts={allProducts}
-              fallbackRatio={fallbackRatio}
               onItemChange={onItemChange}
             />
           ))}

@@ -205,6 +205,15 @@ export const de: Dictionary = {
       "Selbst versenden ist nicht mehr möglich. Lade die Seite neu, um fortzufahren: Wir kümmern uns um den Versand.",
     incomplete: "Bitte füll alle Pflichtfelder der Adresse aus.",
     invalidDelivery: "Bitte prüfe die Lieferadresse für den Umtausch.",
+    unpriceable: "Wir können den Betrag für diese Rücksendung oder diesen Umtausch online nicht berechnen. Schreib uns an hello@shamelesscollective.com mit deiner Bestellnummer, wir kümmern uns darum.",
+    factsUnreadable: "Wir konnten die Produktdaten gerade nicht abrufen. Bitte versuche es in ein paar Minuten erneut.",
+    termsChanged: "Der Betrag oder deine Auswahl hat sich geändert, seit diese Seite geladen wurde. Bitte prüfe die aktualisierte Übersicht und bestätige erneut.",
+  },
+  valuation: {
+    lineUnpriceable: "Wir können den Betrag für diesen Artikel online nicht berechnen. Schreib uns an hello@shamelesscollective.com mit deiner Bestellnummer.",
+    lineReselect: "Dieser Umtauschartikel ist nicht mehr verfügbar. Bitte wähle einen anderen.",
+    amountUnavailable: "Erfasster Betrag nicht verfügbar",
+    settledByOperator: "Von unserem Team bearbeitet",
   },
   cancel: {
     heading: "Deine Rücksendung",

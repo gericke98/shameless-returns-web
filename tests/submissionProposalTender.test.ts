@@ -2,7 +2,6 @@
 // (#312385: a pre-selected "store credit" paid a customer in gift cards).
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const basketLines = vi.hoisted(() => ({ value: [] as any[] }));
 const proposeSubmission = vi.hoisted(() => vi.fn());
 
 // FX §#1: Amphora covers every replacement here; refusals are tested in tests/submissionStockRefusal.test.ts.
@@ -10,7 +9,6 @@ vi.mock("@/lib/settlement/stockGate", () => ({ acceptCoverage: async () => ({ ki
 vi.mock("@/db/fees", () => ({ getFeeTable: vi.fn(async () => ({})) }));
 vi.mock("@/db/queries", () => ({ getOrderTotal: vi.fn(async () => ({})) }));
 vi.mock("@/lib/server/submissionScope", () => ({ proposeSubmission }));
-vi.mock("@/lib/feeLegs", () => ({ feeLegsForOrder: vi.fn(() => ({})) }));
 vi.mock("@/lib/fees", () => ({
   resolveFee: vi.fn(() => ({ feeCents: 500, returnLegCents: 500, outboundLegCents: 0 })),
 }));
@@ -20,30 +18,23 @@ vi.mock("@/lib/fulfillmentLines", () => ({
       new Map(sel.map((s) => [s.productsorderId, `gid://shopify/FulfillmentLineItem/${s.productsorderId}`]))
   ),
 }));
-vi.mock("@/lib/loadBasket", () => ({
-  loadBasket: vi.fn(async () => ({
-    order: { products: basketLines.value.map((l) => ({ id: l.id, lineItemId: `li${l.id}` })) },
-    basket: { hasItems: basketLines.value.length > 0, lines: basketLines.value },
-  })),
-}));
 
 import { proposeCurrentSelection as propose } from "@/lib/submissionProposal";
 import { vid, vsub } from "./support/verified";
+import { pricedBasket, shownFor, valued as line } from "./support/proposal";
 
-/** The proposal, or null for a refusal (F1: refusals are values, not throws). */
-const proposeCurrentSelection = async (...args: [string, boolean | null, "CORREOS"]) => {
-  const result = await propose(vid(args[0]), args[1], args[2]);
-  return result.ok ? result.proposal : null;
+/** The basket the caller valued once (V4), and the terms the customer was shown for it. */
+const basketLines = { value: [] as ReturnType<typeof line>[] };
+const proposeFor = (isCredit: boolean | null) => {
+  const loaded = pricedBasket(basketLines.value);
+  return propose(vid("o1"), loaded, isCredit, "CORREOS", shownFor(loaded, isCredit, "CORREOS"));
 };
 
-const line = (id: number, returnedCents: number, replacementCents = 0) => ({
-  id,
-  action: replacementCents ? "CAMBIO" : "DEVOLUCION",
-  quantity: 1,
-  returnedCents,
-  replacementCents,
-  degraded: false,
-});
+/** The proposal, or null for a refusal (F1: refusals are values, not throws). */
+const proposeCurrentSelection = async (_id: string, isCredit: boolean | null, _method: "CORREOS") => {
+  const result = await proposeFor(isCredit);
+  return result.ok ? result.proposal : null;
+};
 
 describe("proposeCurrentSelection tender", () => {
   beforeEach(() => {
@@ -53,7 +44,7 @@ describe("proposeCurrentSelection tender", () => {
 
   it("refuses to save terms when money comes back and no payout was chosen", async () => {
     basketLines.value = [line(1, 7800), line(2, 7800)];
-    expect(await propose(vid("o1"), null, "CORREOS")).toEqual({ ok: false, reason: "payout-required" });
+    expect(await proposeFor(null)).toEqual({ ok: false, reason: "payout-required" });
     expect(proposeSubmission).not.toHaveBeenCalled();
   });
 
@@ -81,11 +72,11 @@ describe("proposeCurrentSelection tender", () => {
   it("answers submission-in-progress when another proposal won the race", async () => {
     basketLines.value = [line(1, 7800)];
     proposeSubmission.mockResolvedValue({ ok: false, conflict: true });
-    expect(await propose(vid("o1"), false, "CORREOS")).toEqual({ ok: false, reason: "submission-in-progress" });
+    expect(await proposeFor(false)).toEqual({ ok: false, reason: "submission-in-progress" });
   });
 
   it("answers nothing-selected for an empty basket", async () => {
     basketLines.value = [];
-    expect(await propose(vid("o1"), false, "CORREOS")).toEqual({ ok: false, reason: "nothing-selected" });
+    expect(await proposeFor(false)).toEqual({ ok: false, reason: "nothing-selected" });
   });
 });

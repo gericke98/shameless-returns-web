@@ -11,11 +11,12 @@
 // A new selection is never self-booked: SELF was withdrawn for new returns on
 // 17 Dec 2026 (lib/returnMethods.ts). An existing SELF return is priced by its
 // stored agreement, or by lib/settlement/legacyTerms.ts.
-import type { valueBasket } from "@/lib/basket";
+import type { CompleteBasket } from "@/lib/basket";
 import { buildAgreement, type Agreement, type Tender } from "@/lib/agreement";
 import { resolveFee, type FeeLegs } from "@/lib/fees";
 
-export type ValuedBasket = ReturnType<typeof valueBasket>;
+/** Only a complete valuation carries money: an incomplete one has no terms at all. */
+export type ValuedBasket = CompleteBasket;
 
 export type SelectionTerms = {
   /** resolveFee's answer: both legs. */
@@ -25,6 +26,12 @@ export type SelectionTerms = {
   /** Money comes back, so the customer must choose how (#312385: never a default). */
   readonly payoutRequired: boolean;
   /**
+   * What each tender would pay back, in its own cents (credit at 115 %, the
+   * agreement's own rounding): what the payout step offers. 0 for both when
+   * nothing comes back.
+   */
+  readonly owedByTender: Readonly<Record<Tender, number>>;
+  /**
    * The agreement for this selection, or null while a required payout has not
    * been chosen. Null is the point: a screen or a submit cannot state or agree
    * terms in a tender nobody picked — the old `credito || false` showed
@@ -33,11 +40,18 @@ export type SelectionTerms = {
   readonly agreement: Agreement | null;
 };
 
+/**
+ * No terms exist: an amount an agreement for this selection would hold — in
+ * either tender the payout step offers — does not fit an integer column
+ * (plan rev 4.5 F2). Nothing can be shown, saved or charged.
+ */
+export type SelectionRefusal = { readonly refused: "invalid-input" };
+
 export function selectionTerms(
   basket: ValuedBasket,
   legs: FeeLegs,
   payout: Tender | null
-): SelectionTerms {
+): SelectionTerms | SelectionRefusal {
   const fee = resolveFee(legs, basket);
   const build = (tender: Tender) =>
     buildAgreement({
@@ -52,19 +66,34 @@ export function selectionTerms(
   // netCents does not depend on the tender, so the cash agreement answers
   // "is anything owed back?" without assuming a choice.
   const cash = build("refund");
-  const payoutRequired = cash.netCents > 0;
+  if (!cash.ok) return { refused: cash.reason };
+  const payoutRequired = cash.agreement.netCents > 0;
+  // The payout step offers both tenders, so both must exist before either is shown.
+  const credit = payoutRequired ? build("credit") : cash;
+  if (!credit.ok) return { refused: credit.reason };
 
   let agreement: Agreement | null;
   if (!payoutRequired) {
     // Nothing comes back: the tender moves no money and no choice is shown.
-    agreement = cash;
+    agreement = cash.agreement;
   } else if (payout === null) {
     agreement = null;
   } else {
-    agreement = payout === "refund" ? cash : build(payout);
+    agreement = payout === "refund" ? cash.agreement : credit.agreement;
   }
 
-  return { fee, netCents: cash.netCents, payoutRequired, agreement };
+  return {
+    fee,
+    netCents: cash.agreement.netCents,
+    payoutRequired,
+    owedByTender: { refund: cash.agreement.owedCents, credit: credit.agreement.owedCents },
+    agreement,
+  };
+}
+
+/** The terms of a selection, or null when there are none (an incomplete basket, or `invalid-input`). */
+export function termsOrNull(outcome: SelectionTerms | SelectionRefusal | null): SelectionTerms | null {
+  return outcome === null || "refused" in outcome ? null : outcome;
 }
 
 /** The browser's `isCredit` as a tender: null stays null, never a default. */

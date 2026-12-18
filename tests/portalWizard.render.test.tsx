@@ -39,11 +39,15 @@ vi.mock("@/app/[id]/components/trackingCapture", () => ({
 }));
 
 import { ClientOrder } from "@/app/[id]/clientOrder";
-import { FeesProvider } from "@/app/[id]/feesContext";
+import { FeesProvider, useDeliveryDraft } from "@/app/[id]/feesContext";
 import { DEFAULT_FEE_KEY, type FeeTable } from "@/lib/fees";
 import type { OrderItem } from "@/types";
+import { fact, factsOf } from "./support/facts";
+import { sameTerms, type ShownTerms } from "@/lib/shownTerms";
 
 const ORDER_ID = "13577291399494";
+// What the page reads directly for the original: product 1, variant 1, 400 g.
+const FACTS = factsOf(fact(1, 1, { price: "60.00", grams: 400 }));
 
 function item(price: string): OrderItem {
   return {
@@ -108,7 +112,10 @@ function portal(items: any[]) {
         order={ORDER}
         id={ORDER_ID}
         allProducts={[]}
+        facts={FACTS}
+        confirmedAmounts={{}}
         statusPanel={null}
+        defaultMethod="CORREOS"
       />
     </FeesProvider>
   );
@@ -209,7 +216,17 @@ describe("the portal wizard", () => {
     expect(heading(en.last.title)).not.toBeNull();
     expect(heading(en.last.refundTitle)).not.toBeNull();
     await user.click(submitButton()!);
-    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: "refund" });
+    expect(returnFunction).toHaveBeenCalledWith({
+      expectedOrderId: ORDER_ID,
+      payout: "refund",
+      // No method: the address decides the lane. What the customer was shown
+      // binds it; the server refuses anything else (R5).
+      shownTerms: {
+        method: "CORREOS", tender: "refund", returnLegCents: 500, outboundLegCents: 0, feeCents: 500,
+        payoutCents: 4500, netCents: 4500,
+        lines: [{ productsorderId: 1, action: "DEVOLUCIÓN", quantity: 1, replacementVariantGid: null, returnedCents: 5000, replacementCents: 0 }],
+      },
+    });
   });
 
   // €4 back before a €5 fee: nothing comes back, so there is no payout step.
@@ -228,7 +245,15 @@ describe("the portal wizard", () => {
     expect(heading(en.last.refundTitle)).toBeNull();
     expect(heading(en.last.creditTitle)).toBeNull();
     await user.click(submitButton()!);
-    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: null });
+    expect(returnFunction).toHaveBeenCalledWith({
+      expectedOrderId: ORDER_ID,
+      payout: null,
+      shownTerms: {
+        method: "CORREOS", tender: "refund", returnLegCents: 500, outboundLegCents: 0, feeCents: 500,
+        payoutCents: 0, netCents: -100,
+        lines: [{ productsorderId: 1, action: "DEVOLUCIÓN", quantity: 1, replacementVariantGid: null, returnedCents: 400, replacementCents: 0 }],
+      },
+    });
   });
 
   // Santi, 17 Dec 2026: SELF is no longer offered for a new return.
@@ -247,7 +272,11 @@ describe("the portal wizard", () => {
     // €50 back less our €5 return leg.
     expect(screen.queryAllByText("€45.00").length).toBeGreaterThan(0);
     await user.click(submitButton()!);
-    expect(returnFunction).toHaveBeenCalledWith({ expectedOrderId: ORDER_ID, payout: "refund" });
+    expect(returnFunction).toHaveBeenCalledWith({
+      expectedOrderId: ORDER_ID,
+      payout: "refund",
+      shownTerms: expect.objectContaining({ method: "CORREOS", feeCents: 500, payoutCents: 4500, netCents: 4500 }),
+    });
   });
 
   it("a stale SELF refusal tells the customer to reload, not the crash screen", async () => {
@@ -277,6 +306,46 @@ describe("the portal wizard", () => {
 
     await waitFor(() => expect(heading(en.third.title)).not.toBeNull());
     expect(submitButton()).toBeNull();
+  });
+
+  it("terms-changed: the server's terms differ, so the customer is told and confirms again", async () => {
+    const user = userEvent.setup();
+    returnFunction.mockResolvedValue({
+      ok: false,
+      reason: "terms-changed",
+      detail: {
+        terms: {
+          method: "CORREOS", tender: "refund", returnLegCents: 500, outboundLegCents: 0, feeCents: 500,
+          payoutCents: 4000, netCents: 4000,
+          lines: [{ productsorderId: 1, action: "DEVOLUCIÓN", quantity: 1, replacementVariantGid: null, returnedCents: 4500, replacementCents: 0 }],
+        },
+      },
+    });
+    renderPortal();
+    await toAddress(user);
+    await user.click(continueButton());
+    await waitFor(() => expect(heading(en.third.title)).not.toBeNull());
+    await user.click(screen.getByText(en.third.originalPayment));
+    await user.click(continueButton());
+
+    await user.click(submitButton()!);
+
+    // Back to choosing a payout for the terms now on screen, with the reason said.
+    await waitFor(() => expect(heading(en.third.title)).not.toBeNull());
+    expect(screen.getByText(en.action.termsChanged)).not.toBeNull();
+    expect(submitButton()).toBeNull();
+    expect(returnFunction).toHaveBeenCalledOnce();
+  });
+
+  it("a line that cannot be valued holds the customer on the items step: no total, no continue", async () => {
+    render(
+      <FeesProvider table={TABLE} order={ORDER}>
+        <ClientOrder name="Ana" items={[item("50.00")]} order={ORDER} id={ORDER_ID} allProducts={[]}
+          facts={new Map()} confirmedAmounts={{}} statusPanel={null} defaultMethod="CORREOS" />
+      </FeesProvider>
+    );
+    expect(screen.getAllByText(en.valuation.lineUnpriceable).length).toBeGreaterThan(0);
+    expect((continueButton() as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("back from the summary returns to the payout step when one exists, else to the address", async () => {
@@ -332,3 +401,142 @@ describe("the portal wizard", () => {
   });
 });
 
+// Codex code review #1 (rev 3 R5, rev 3.1 §3): a terms-changed refusal carries
+// the server's terms, and the wizard ADOPTS them — the method, the fee inputs
+// (an in-progress delivery draft is dropped for the stored order), the payout —
+// shows them, and the next submit sends exactly them.
+describe("terms-changed: the wizard adopts the server's terms", () => {
+  const vg = (n: number) => `gid://shopify/ProductVariant/${n}`;
+  // Same product, three sizes, one price: a same-product exchange nets to 0,
+  // so the customer pays the fee and there is no payout step.
+  const EXCHANGE_FACTS = factsOf(
+    fact(1, 1, { price: "50.00", grams: 400 }),
+    fact(2, 1, { price: "50.00", grams: 400 }),
+    fact(3, 1, { price: "50.00", grams: 400 })
+  );
+  // Return leg €5.00; outbound leg = exchange − return: €3.50 in Spain, €12.96 to the US.
+  const EXCHANGE_TABLE: FeeTable = {
+    [DEFAULT_FEE_KEY]: [{ maxGrams: 2147483647, returnFeeCents: 500, exchangeFeeCents: 850 }],
+    US: [{ maxGrams: 2147483647, returnFeeCents: 1000, exchangeFeeCents: 2296 }],
+  };
+  const exchange = (replacement: number): OrderItem => ({
+    ...item("50.00"),
+    action: "CAMBIO",
+    changed: true,
+    new_variant_id: vg(replacement),
+    new_variant_title: replacement === 3 ? "L" : "M",
+  });
+  /** What the server books for this order: our courier, €8.50, the stored Spanish delivery. */
+  const serverTerms = (replacement: number) => ({
+    method: "CORREOS" as const, tender: "refund" as const, returnLegCents: 500, outboundLegCents: 350, feeCents: 850,
+    payoutCents: 0, netCents: -850,
+    lines: [{ productsorderId: 1, action: "CAMBIO", quantity: 1, replacementVariantGid: vg(replacement), returnedCents: 5000, replacementCents: 5000 }],
+  });
+
+  /** Stands in for the address form: an in-progress delivery draft to the US. */
+  function TypeUsDelivery() {
+    const { setDraft } = useDeliveryDraft();
+    return (
+      <button type="button" onClick={() => setDraft({ name: "Ana", address1: "1 Main St", address2: null, zip: "10001", city: "New York", province: null, country: "US" })}>
+        type-us-delivery
+      </button>
+    );
+  }
+  const exchangePortal = (items: OrderItem[]) => (
+    <FeesProvider table={EXCHANGE_TABLE} order={ORDER}>
+      <TypeUsDelivery />
+      <ClientOrder name="Ana" items={items} order={ORDER} id={ORDER_ID} allProducts={[]}
+        facts={EXCHANGE_FACTS} confirmedAmounts={{}} statusPanel={null} defaultMethod="CORREOS" />
+    </FeesProvider>
+  );
+  const page = () => document.body.textContent ?? "";
+  const lastShown = () => returnFunction.mock.calls.at(-1)![0] as { shownTerms: unknown };
+
+  it("the server's lane differs (the stored address moved): its method is adopted, shown and confirmed", async () => {
+    const user = userEvent.setup();
+    const amphoraTerms = { ...serverTerms(2), method: "AMPHORA" as const };
+    returnFunction
+      .mockResolvedValueOnce({ ok: false, reason: "terms-changed", detail: { terms: amphoraTerms } })
+      // The next answer, as the server gives it for terms equal to its own. Not a
+      // navigation: a never-settling navigation would hold React's async action
+      // (and every later test's transitions) open.
+      .mockImplementationOnce(async (input: { shownTerms: ShownTerms }) =>
+        sameTerms(input.shownTerms, amphoraTerms)
+          ? { ok: false, reason: "submission-in-progress" }
+          : { ok: false, reason: "terms-changed", detail: { terms: amphoraTerms } }
+      );
+    render(exchangePortal([exchange(2)]));
+    await toAddress(user);
+    await user.click(continueButton());
+    await waitFor(() => expect(heading(en.last.title)).not.toBeNull());
+
+    await user.click(submitButton()!);
+    expect(lastShown()).toMatchObject({ shownTerms: { method: "CORREOS", feeCents: 850, netCents: -850 } });
+
+    await waitFor(() => expect(screen.getByText(en.action.termsChanged)).not.toBeNull());
+    await user.click(submitButton()!);
+    expect(returnFunction).toHaveBeenCalledTimes(2);
+    expect(lastShown()).toEqual({ expectedOrderId: ORDER_ID, payout: null, shownTerms: amphoraTerms });
+    // The server's own comparison accepts it: no second terms-changed.
+    expect(await returnFunction.mock.results[1].value).toEqual({ ok: false, reason: "submission-in-progress" });
+  });
+
+  it("a delivery zone typed but not stored: the draft is dropped and the stored zone's terms are confirmed", async () => {
+    const user = userEvent.setup();
+    returnFunction
+      .mockResolvedValueOnce({ ok: false, reason: "terms-changed", detail: { terms: serverTerms(2) } })
+      .mockResolvedValueOnce({ ok: false, reason: "submission-in-progress" });
+    render(exchangePortal([exchange(2)]));
+    await toAddress(user);
+    await user.click(continueButton());
+    await waitFor(() => expect(heading(en.last.title)).not.toBeNull());
+    await user.click(screen.getByText("type-us-delivery"));
+    // €5.00 back to Spain + €12.96 out to the US.
+    await waitFor(() => expect(page()).toContain("€17.96"));
+
+    await user.click(submitButton()!);
+    expect(lastShown()).toMatchObject({ shownTerms: { outboundLegCents: 1296, feeCents: 1796 } });
+
+    await waitFor(() => expect(screen.getByText(en.action.termsChanged)).not.toBeNull());
+    expect(page()).not.toContain("€17.96");
+    expect(page()).toContain("€8.50");
+    await user.click(submitButton()!);
+    expect(lastShown()).toEqual({ expectedOrderId: ORDER_ID, payout: null, shownTerms: serverTerms(2) });
+  });
+
+  it("an equal-price size swapped in another tab: the stored selection arrives, is shown, and is what is confirmed", async () => {
+    const user = userEvent.setup();
+    returnFunction
+      .mockResolvedValueOnce({ ok: false, reason: "terms-changed", detail: { terms: serverTerms(3) } })
+      .mockResolvedValueOnce({ ok: false, reason: "submission-in-progress" });
+    const view = render(exchangePortal([exchange(2)]));
+    await toAddress(user);
+    await user.click(continueButton());
+    await waitFor(() => expect(heading(en.last.title)).not.toBeNull());
+
+    await user.click(submitButton()!);
+    expect(lastShown()).toMatchObject({ shownTerms: { lines: [{ replacementVariantGid: vg(2) }] } });
+    await waitFor(() => expect(screen.getByText(en.action.termsChanged)).not.toBeNull());
+
+    // The refusal revalidated the page: the stored selection (size L) arrives as props.
+    view.rerender(exchangePortal([exchange(3)]));
+    await user.click(submitButton()!);
+    expect(lastShown()).toEqual({ expectedOrderId: ORDER_ID, payout: null, shownTerms: serverTerms(3) });
+  });
+
+  it("our lane comes from the server: an AMPHORA order's terms bind AMPHORA, and no method is claimed", async () => {
+    const user = userEvent.setup();
+    render(
+      <FeesProvider table={EXCHANGE_TABLE} order={ORDER}>
+        <ClientOrder name="Ana" items={[exchange(2)]} order={ORDER} id={ORDER_ID} allProducts={[]}
+          facts={EXCHANGE_FACTS} confirmedAmounts={{}} statusPanel={null} defaultMethod="AMPHORA" />
+      </FeesProvider>
+    );
+    await toAddress(user);
+    await user.click(continueButton());
+    await waitFor(() => expect(heading(en.last.title)).not.toBeNull());
+    await user.click(submitButton()!);
+    expect(lastShown()).toMatchObject({ shownTerms: { method: "AMPHORA" } });
+    expect(lastShown()).not.toHaveProperty("method");
+  });
+});

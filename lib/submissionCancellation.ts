@@ -37,7 +37,7 @@ export type CancellationMember = {
     | { kind: "none" }
     /** The submission's own PaymentIntent, stored when its payment was verified. */
     | { kind: "intent"; paymentIntent: string }
-    /** A legacy submission (recorded at this cancellation, D1) has no payment
+    /** A legacy submission (recorded from approved terms, S3) has no payment
      *  of its own on record: the order's single portal payment is resolved
      *  from the order — allowed only when it is the ONE submission cancelled. */
     | { kind: "order-payment" };
@@ -73,12 +73,20 @@ type CancellableRow = {
 
 /** Each submission's own return(s) and payment, from the database. */
 async function membersOf(submissions: readonly VerifiedSubmission[]): Promise<
-  Array<{ id: string; provenance: string; chargeCents: number; paymentIntent: string | null; returnIds: string[] }>
+  Array<{
+    id: string;
+    provenance: string;
+    chargeCents: number;
+    paymentIntent: string | null;
+    returnIds: string[];
+    termsApproved: boolean;
+  }>
 > {
   const rows = rowsOf(
     await readQuery(sql`
       SELECT s.id, s.provenance, s.stripe_charge_cents, s.stripe_payment_intent,
-             COALESCE(array_agg(DISTINCT p.return_id) FILTER (WHERE p.return_id IS NOT NULL), '{}') AS return_ids
+             COALESCE(array_agg(DISTINCT p.return_id) FILTER (WHERE p.return_id IS NOT NULL), '{}') AS return_ids,
+             EXISTS (SELECT 1 FROM legacy_terms_approvals t WHERE t.submission_id = s.id) AS terms_approved
         FROM return_submissions s
         LEFT JOIN submission_lines sl ON sl.submission_id = s.id
         LEFT JOIN productsorder p
@@ -94,14 +102,16 @@ async function membersOf(submissions: readonly VerifiedSubmission[]): Promise<
     chargeCents: Number(r.stripe_charge_cents),
     paymentIntent: r.stripe_payment_intent ? String(r.stripe_payment_intent) : null,
     returnIds: (Array.isArray(r.return_ids) ? r.return_ids : []).map(String),
+    termsApproved: r.terms_approved === true || r.terms_approved === "t",
   }));
 }
 
 /**
  * Establish the COMPLETE set of submissions behind the return being cancelled,
  * with each one's own Shopify return and payment, then take them all. Every
- * confirmed, unsettled row must belong to a submission (a legacy one is
- * recorded first, D1); a row that cannot be mapped refuses the whole cancel
+ * confirmed, unsettled row must belong to a submission (a legacy row with no
+ * approved terms is held `legacy-unapproved`, D4 = A, and nothing is
+ * recorded for it); a row that cannot be mapped refuses the whole cancel
  * rather than being left out of it. All or nothing on the claim too: when
  * settlement holds any of them, the ones already taken are given back.
  * Nothing external has happened when this refuses.
@@ -142,6 +152,18 @@ export async function claimOrderForCancellation(
   const loaded = await membersOf(Array.from(bound.values()));
   const members: CancellationMember[] = [];
   for (const m of loaded) {
+    // S2 = A (Santi, 17 Dec 2026; plan rev 4.6): an operator approved this
+    // submission's terms (W4, legacy_terms_approvals) and its payment
+    // ownership is not explicit data, so a customer never cancels it here —
+    // the order-payment fallback below is never reached for it. An operator
+    // cancels it. Refused before any claim or external effect.
+    if (m.termsApproved) {
+      return {
+        ok: false,
+        reason: "needs-support",
+        detail: `submission ${m.id} carries operator-approved terms: an operator cancels it`,
+      };
+    }
     if (m.returnIds.length !== 1) {
       return {
         ok: false,

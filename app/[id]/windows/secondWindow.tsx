@@ -41,7 +41,7 @@ const SecondWindowBase = ({
   // is delivering the replacement, which happens whatever method is chosen.
   // Billing the combined figure against the method overstated it — an Italian
   // exchange read "Cost: 18.20 €" for a drop-off that costs 11.00 €.
-  const { returnLegCents, outboundLegCents } = wizard.terms.fee;
+  const fee = wizard.terms?.fee ?? null;
 
   // Spain drops the parcel at a Correos point; everything else is collected
   // from the customer's address through Amphora. Read from the stored
@@ -51,6 +51,11 @@ const SecondWindowBase = ({
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
+  // The wizard never shows this step while a selected line cannot be valued
+  // (currentStep keeps it on the items step), so there are terms here; never
+  // render a price that is not one.
+  if (!fee) return null;
+  const { returnLegCents, outboundLegCents } = fee;
 
   return (
     <div className="w-full h-full flex flex-col p-2 sm:p-4">

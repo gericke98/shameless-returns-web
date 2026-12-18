@@ -1,26 +1,25 @@
 // Build the agreement for an order's current selection and save it as a
-// submission, for checkout (actions/payments.ts).
+// submission, for checkout (lib/server/payments.ts).
 //
 // Deliberately NOT a "use server" module: every export of one is a callable
 // endpoint. It writes money terms, so it takes a `VerifiedOrderId` (F1): only
 // a caller holding a credential for the order can reach it.
-import { getFeeTable } from "@/db/fees";
 import { getOrderTotal } from "@/db/queries";
 import type { SubmissionLineInput } from "@/db/submissions";
 import type { VerifiedOrderId, VerifiedSubmission } from "@/lib/server/identity";
 import { proposeSubmission } from "@/lib/server/submissionScope";
 import { acceptCoverage } from "@/lib/settlement/stockGate";
 import type { Agreement } from "@/lib/agreement";
-import { feeLegsForOrder } from "@/lib/feeLegs";
 import { resolveFulfillmentLineItems } from "@/lib/fulfillmentLines";
-import { loadBasket } from "@/lib/loadBasket";
+import type { PricedBasket } from "@/lib/loadBasket";
 import type { NewReturnMethod } from "@/lib/returnMethods";
 import { selectionTerms, tenderFromIsCredit } from "@/lib/selectionTerms";
+import { sameTerms, shownTermsOf, type ShownTerms } from "@/lib/shownTerms";
 
 export type Proposal = {
   submission: VerifiedSubmission;
   agreement: Agreement;
-  loaded: NonNullable<Awaited<ReturnType<typeof loadBasket>>>;
+  loaded: PricedBasket;
 };
 
 /** Why there is no agreement to save. Values, not throws: the customer can act on each. */
@@ -31,41 +30,59 @@ export type ProposalRefusal =
   /** FX §#1: Amphora cannot cover an exchange line of the agreement. */
   | "replacement-unavailable"
   /** FX §#1: Amphora could not be read; nothing was saved. */
-  | "stock-unreadable";
+  | "stock-unreadable"
+  /** R5: the terms the customer was shown are not the server's. */
+  | "terms-changed"
+  /** Rev 4.5 F2: an amount of the agreement does not fit an integer column; nothing was saved. */
+  | "invalid-input";
+
+export type ProposalOutcome =
+  | { ok: true; proposal: Proposal }
+  | { ok: false; reason: Exclude<ProposalRefusal, "terms-changed"> }
+  /** The server's own terms, for the customer to confirm again. */
+  | { ok: false; reason: "terms-changed"; terms: ShownTerms };
 
 /**
  * The agreement for the order's current selection, and each line's identity:
  * its row, its Shopify line item and — resolved here, before anything is paid
  * — the fulfillment line item the Shopify return will name.
  *
- * `nothing-selected` when the order is gone or nothing is selected;
- * `payout-required` when money comes back and no payout was chosen. Throws
- * when a selected line has no fulfillment line item: it was never shipped, so
- * there is nothing to send back, and agreeing terms for it would charge for a
- * return that cannot be made.
+ * Built from `loaded`, the ONE valuation the caller made for this proposal
+ * (V4), with the method it actually persisted. `payout-required` when money
+ * comes back and no payout was chosen; `terms-changed` when what the customer
+ * was shown (`shown`) differs from these terms in any amount, the method, the
+ * tender or the selection itself (R5, rev 3.1 #3). Throws when a selected line
+ * has no fulfillment line item: it was never shipped, so there is nothing to
+ * send back.
  */
-async function currentAgreement(orderId: VerifiedOrderId, isCredit: boolean | null) {
-  const loaded = await loadBasket(orderId);
-  if (!loaded || !loaded.basket.hasItems) return { ok: false as const, reason: "nothing-selected" as const };
-  const { order, basket } = loaded;
-
-  // Two legs, two zones. The parcel is collected from `order.shipping*` and
-  // the replacement is delivered to the delivery address, which is the same
-  // place unless the customer named a different one.
-  const legs = feeLegsForOrder(await getFeeTable(), order);
+async function currentAgreement(
+  orderId: VerifiedOrderId,
+  loaded: PricedBasket,
+  isCredit: boolean | null,
+  method: NewReturnMethod,
+  shown: ShownTerms
+) {
+  const { order, valuation } = loaded;
+  if (!valuation.hasItems) return { ok: false as const, reason: "nothing-selected" as const };
 
   // The same function the portal decides its payout step from, so the two
-  // cannot disagree about whether a choice is owed.
-  const terms = selectionTerms(basket, legs, tenderFromIsCredit(isCredit));
-  // The payout is the customer's choice, never a default (#312385). When money
-  // comes back it must have been made explicitly; when nothing comes back the
-  // tender moves no money and the portal shows no choice.
+  // cannot disagree about whether a choice is owed. `method` is the lane the
+  // server derived from the address: a new return is never SELF (17 Dec 2026).
+  const terms = selectionTerms(valuation, loaded.legs, tenderFromIsCredit(isCredit));
+  // Refused before anything is saved or charged (rev 4.5 F2).
+  if ("refused" in terms) return { ok: false as const, reason: terms.refused };
+  // The payout is the customer's choice, never a default (#312385).
   if (!terms.agreement) return { ok: false as const, reason: "payout-required" as const };
   const agreement = terms.agreement;
 
-  const rowById = new Map<number, any>(
-    (order.products ?? []).map((row: any) => [Number(row.id), row])
-  );
+  const rowById = new Map<number, any>((order.products ?? []).map((row: any) => [Number(row.id), row]));
+  const serverTerms = shownTermsOf(agreement, method, (id) => rowById.get(id)?.new_variant_id);
+  // The browser can only block: on any difference nothing is saved or charged,
+  // and the customer is shown the server's terms to confirm.
+  if (!sameTerms(shown, serverTerms)) {
+    return { ok: false as const, reason: "terms-changed" as const, terms: serverTerms };
+  }
+
   const selected = agreement.lines.map((line) => ({
     productsorderId: line.id,
     lineItemId: String(rowById.get(line.id)?.lineItemId),
@@ -90,7 +107,7 @@ async function currentAgreement(orderId: VerifiedOrderId, isCredit: boolean | nu
       notes: row?.notes ?? null,
     };
   });
-  return { ok: true as const, agreement, loaded, lines };
+  return { ok: true as const, agreement, lines };
 }
 
 /**
@@ -101,10 +118,12 @@ async function currentAgreement(orderId: VerifiedOrderId, isCredit: boolean | nu
  */
 export async function proposeCurrentSelection(
   orderId: VerifiedOrderId,
+  loaded: PricedBasket,
   isCredit: boolean | null,
-  method: NewReturnMethod
-): Promise<{ ok: true; proposal: Proposal } | { ok: false; reason: ProposalRefusal }> {
-  const current = await currentAgreement(orderId, isCredit);
+  method: NewReturnMethod,
+  shown: ShownTerms
+): Promise<ProposalOutcome> {
+  const current = await currentAgreement(orderId, loaded, isCredit, method, shown);
   if (!current.ok) return current;
 
   // FX §#1, bound to the exact agreement about to be saved (Codex #1): its
@@ -128,6 +147,6 @@ export async function proposeCurrentSelection(
   if (!proposed.ok) return { ok: false, reason: "submission-in-progress" };
   return {
     ok: true,
-    proposal: { submission: proposed.submission, agreement: current.agreement, loaded: current.loaded },
+    proposal: { submission: proposed.submission, agreement: current.agreement, loaded },
   };
 }

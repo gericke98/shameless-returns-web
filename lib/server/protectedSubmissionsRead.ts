@@ -7,7 +7,6 @@ import { sql } from "drizzle-orm";
 import { readQuery } from "@/db/drizzle";
 import { getHold, loadSubmission } from "@/lib/settlement/ledger";
 import { prepareAdmission } from "@/lib/settlement/admission";
-import type { LegacyDeps } from "@/lib/settlement/legacyTerms";
 import { ROSTER_SINCE, type ProtectedEntry, type ProtectedEvidence, type RosterHold } from "./protectedSubmissions";
 
 /**
@@ -32,7 +31,7 @@ export async function readOperatorHoldRoster(): Promise<RosterHold[]> {
   }));
 }
 
-export async function readProtectedEvidence(entry: ProtectedEntry, deps: LegacyDeps): Promise<ProtectedEvidence> {
+export async function readProtectedEvidence(entry: ProtectedEntry): Promise<ProtectedEvidence> {
   const loaded = await loadSubmission(entry.submissionId);
   const hold = entry.expectedHoldId ? await getHold(entry.expectedHoldId) : null;
   const lineIds = loaded ? loaded.lines.map((l) => l.productsorderId) : [];
@@ -45,7 +44,7 @@ export async function readProtectedEvidence(entry: ProtectedEntry, deps: LegacyD
     ).rows as Array<{ id: number; refunded: boolean | null }>;
     for (const r of rows) refunded.set(Number(r.id), r.refunded);
   }
-  const prepared = loaded ? await prepareAdmission({ kind: "persisted", submissionId: entry.submissionId }, lineIds, deps) : null;
+  const prepared = loaded ? await prepareAdmission({ kind: "persisted", submissionId: entry.submissionId }, lineIds) : null;
   return {
     submission: loaded
       ? { id: loaded.submission.id, orderId: loaded.submission.orderId, state: loaded.submission.state, holder: loaded.submission.holder }

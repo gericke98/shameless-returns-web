@@ -108,11 +108,12 @@ export const DB_CHECKS: readonly DbCheck[] = [
   },
   {
     code: "settlement-touched",
-    label: "settlement never touched it (no operation, hold or approval)",
+    label: "settlement never touched it (no operation, hold, approval or approved terms)",
     found: (s) => sql`NULLIF(concat_ws(', ',
         (SELECT count(*) || ' operation(s)' FROM settlement_operations o WHERE o.submission_id = ${s}.id HAVING count(*) > 0),
         (SELECT count(*) || ' hold(s)' FROM settlement_holds h WHERE h.submission_id = ${s}.id HAVING count(*) > 0),
-        (SELECT count(*) || ' approval(s)' FROM settlement_approvals a WHERE a.submission_id = ${s}.id HAVING count(*) > 0)), '')`,
+        (SELECT count(*) || ' approval(s)' FROM settlement_approvals a WHERE a.submission_id = ${s}.id HAVING count(*) > 0),
+        (SELECT count(*) || ' approved term(s)' FROM legacy_terms_approvals t WHERE t.submission_id = ${s}.id HAVING count(*) > 0)), '')`,
   },
   {
     code: "foreign-line",

@@ -24,7 +24,7 @@ import { sql } from "drizzle-orm";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
 import type { orders } from "@/db/schema";
-import { legacySubmissionCtes, type LegacyTerms } from "./legacyTerms";
+import { legacySubmissionCtes, type RecordedLegacyTerms } from "./legacyTerms";
 import { finalizeStatements } from "./ledger";
 import type { Classification, LineFacts, PaidEvidence } from "./reconcile";
 import type { OpKind, ReconciliationRequest } from "./types";
@@ -110,7 +110,7 @@ export type ReconciliationRecord = {
  * which carry no funding at all (legacyTerms.ts `recordedTerms`).
  */
 export function reconciliationRecord(
-  _terms: LegacyTerms,
+  _terms: RecordedLegacyTerms,
   lines: ReconciledLine[],
   by: string,
   newId: () => string = randomUUID,
@@ -233,14 +233,14 @@ export function reconciliationRecord(
 export async function recordReconciliation(
   cap: WriteCapability,
   order: Order,
-  terms: LegacyTerms,
+  terms: RecordedLegacyTerms,
   record: ReconciliationRecord
 ): Promise<{ recorded: boolean; settled: number[] }> {
   if (record.ops.length === 0) return { recorded: false, settled: [] };
   const members = Array.from(new Set(record.ops.flatMap((o) => o.members)));
   const covered = new Set(members);
   // The submission holds exactly the lines it records.
-  const recordedTerms: LegacyTerms = { ...terms, lines: terms.lines.filter((l) => covered.has(l.productsorder_id)) };
+  const recordedTerms: RecordedLegacyTerms = { ...terms, lines: terms.lines.filter((l) => covered.has(l.productsorder_id)) };
   if (recordedTerms.lines.length !== members.length) {
     throw new Error(`reconciliation for ${order.orderNumber}: a recorded line is missing from its terms`);
   }

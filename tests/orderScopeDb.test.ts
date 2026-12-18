@@ -144,8 +144,8 @@ describe("setLineSelection", () => {
         stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at)
       VALUES ('11111111-1111-4111-8111-111111111111', 'B', 'accepted', 'refund', 'CORREOS', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, now());
       INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action,
-        new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
-      VALUES ('11111111-1111-4111-8111-111111111111', 6, '7006', 1, 'CAMBIO', '${VARIANT(9)}', 5000, 0, 0, 0);`);
+        new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, carried_cents)
+      VALUES ('11111111-1111-4111-8111-111111111111', 6, '7006', 1, 'CAMBIO', '${VARIANT(9)}', 5000, 0, 0, 0, 5000);`);
     stock.available[VARIANT(9)] = 1;
     const s = await scope("A");
     expect(

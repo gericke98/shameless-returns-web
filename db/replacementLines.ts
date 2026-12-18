@@ -68,10 +68,14 @@ const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
  * An order with neither is not one settlement knows: `not-settlement`. Tags
  * and variant matching are never consulted (S3 R4).
  *
- * A replacement line is worth what the customer gave for it: the returned
- * garment's line value plus what they paid by card on top (`buildAgreement`
- * values a replacement as original line price + stripe_funded_cents). Kept as
- * the exact integer line total — never rounded to a unit (finding 8).
+ * A replacement line is worth what the customer gave for it and was not paid
+ * back: the part of the returned garment's value the replacement carries
+ * (`submission_lines.carried_cents`, S1 = A, plan rev 4.6) plus what they
+ * paid by card on top (`stripe_funded_cents`). Every writer states the
+ * carried value explicitly — a portal agreement the whole returned value, an
+ * operator's stated terms (W4) returned − the pay that line received — so a
+ * cheaper W4 exchange is never refunded twice. Kept as the exact integer line
+ * total — never rounded to a unit (finding 8).
  */
 export async function replacementFundingOf(order: {
   id: string;
@@ -141,7 +145,7 @@ async function fundingFrom(order: { id: string }, ops: any[], which: ReturnType<
   if (notDone) return { kind: "unfunded", sourceOrderId, reason: `exchange-operation-${notDone.state}` };
   const rows = rowsOf(
     await readQuery(sql`
-      SELECT rl.order_id, rl.line_item_id, rl.quantity, rl.stripe_funded_cents, sl.returned_cents
+      SELECT rl.order_id, rl.line_item_id, rl.quantity, rl.stripe_funded_cents, sl.carried_cents
         FROM replacement_lines rl
         JOIN submission_lines sl
           ON sl.submission_id = rl.source_submission_id
@@ -157,7 +161,7 @@ async function fundingFrom(order: { id: string }, ops: any[], which: ReturnType<
   const lineByLineItem = new Map<string, FundedLine>();
   for (const r of rows) {
     lineByLineItem.set(String(r.line_item_id), {
-      totalCents: Number(r.returned_cents) + Number(r.stripe_funded_cents),
+      totalCents: Number(r.carried_cents) + Number(r.stripe_funded_cents),
       quantity: Number(r.quantity),
     });
   }

@@ -209,6 +209,15 @@ export const es = {
       "Ya no ofrecemos la opción de enviarlo tú. Recarga la página para continuar: nosotros nos encargamos del envío.",
     incomplete: "Completa todos los campos obligatorios de la dirección.",
     invalidDelivery: "Revisa la dirección de entrega del cambio.",
+    unpriceable: "No podemos calcular el importe de esta devolución o cambio en la web. Escríbenos a hello@shamelesscollective.com con tu número de pedido y lo gestionamos nosotros.",
+    factsUnreadable: "No hemos podido consultar los datos de los productos ahora mismo. Inténtalo de nuevo en unos minutos.",
+    termsChanged: "El importe o tu selección han cambiado desde que abriste esta página. Revisa el resumen actualizado y vuelve a confirmar.",
+  },
+  valuation: {
+    lineUnpriceable: "No podemos calcular el importe de este artículo en la web. Escríbenos a hello@shamelesscollective.com con tu número de pedido.",
+    lineReselect: "Este artículo de cambio ya no está disponible. Elige otro.",
+    amountUnavailable: "Importe registrado no disponible",
+    settledByOperator: "Gestionado por nuestro equipo",
   },
   cancel: {
     heading: "Tu devolución",

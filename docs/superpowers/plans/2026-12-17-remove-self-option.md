@@ -99,3 +99,24 @@ and does not need SELF to be offered; whoever merges second keeps both (its `com
 
 Suite, `tsc --noEmit` and `next build` green; screenshots of the address step before/after at desktop and 390px;
 one Codex code review with its implementation findings fixed.
+
+## Merged with #63 (18 Dec 2026)
+
+PR #63 (original-variant facts, migration 0016b) was merged and deployed to production first (main 36d2844).
+This branch then merged main. Rule for the 12 conflicted files: #63's code is kept as it is (one valuation per
+submit via `loadBasket`, `shownTerms` / `terms-changed`, `unpriceable` / `facts-unreadable`, the exact-money
+refusals, `carried_cents`), and only the SELF withdrawal is re-applied on top.
+
+- `selectionTerms(basket, legs, payout)`: no method parameter; `selfBooked: false`. No non-SELF amount changes.
+- `submitReturn`: the `method` claim is refused first (`methodClaimRefusal`, before any read). #63's
+  `decideMethod` / `resolveReturnMethod` path is gone: the lane is `defaultMethodFor(country, amphoraEnabled)`.
+  The terms on screen (`shownTerms.method`) are checked too: SELF there is the same withdrawn claim and is refused
+  before any write.
+- `ShownTerms.method`, the wizard's `method` and the page's `defaultMethod` are `NewReturnMethod`. The wizard has no
+  `methodChanged` and no separate `lane`: its method is the server's lane, followed on `laneResolved` and adopted on
+  `terms-changed`.
+- The client sends `shownTerms` and no `method`.
+- #63's SELF tests are rewritten to the new contract (a SELF claim, or SELF shown terms, are refused before anything
+  is written; a lane change from the server is adopted), not deleted.
+
+Checks: tsc 0; suite 188 files, 2401 passed, 2 skipped; `next build --webpack` 0.

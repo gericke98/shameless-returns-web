@@ -75,7 +75,7 @@ vi.mock("@/lib/server/opsAlertOutbox", () => ({
 const reads = { deliveries: 0, order: 0 };
 
 vi.mock("@/lib/server/payments", () => ({
-  createStripeUrl: async (_id: string, _c: boolean, method: string) => {
+  createStripeUrl: async (_id: string, _loaded: unknown, _c: boolean, method: string) => {
     events.push(`stripe:${method}`);
     stripeMethodSeen = method;
     return { ok: true, url: stripeUrl, submission: { id: "sub-1", orderId: _id } };
@@ -108,14 +108,12 @@ vi.mock("@/db/queries", () => ({
   getOrderByIdFresh: async () => order,
 }));
 
-vi.mock("@/db/fees", () => ({ getFeeTable: async () => ({ "*": bands }) }));
-vi.mock("@/lib/loadBasket", () => ({
-  loadBasket: async () => ({
-    order,
-    catalogue: [],
-    basket: { hasItems: true, netAmount: 52.5, grams: 500 },
-  }),
-}));
+// The submit's one valuation: a €52.50 pure return, legs from `bands` (V4).
+vi.mock("@/lib/loadBasket", async () => {
+  const { pricedBasket, valued } = await import("./support/proposal");
+  const { sameZone } = await import("@/lib/fees");
+  return { loadBasket: async () => pricedBasket([valued(1, 5250)], { order, legs: sameZone(bands) }) };
+});
 
 vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).drizzleModule(await (() => {
   const chain: any = {
@@ -138,9 +136,10 @@ async function submit(method: unknown) {
   // The handler behind `submitReturn` (F1), called with the context
   // `customerAction` builds. `null`: the current portal, which sends no claim.
   const { submitReturnHandler } = await import("@/lib/server/handlers/customer/submitReturn");
+  const shownTerms = (await import("./support/proposal")).SOME_SHOWN_TERMS;
   const result = await submitReturnHandler(
     await customerCtx(order.id),
-    method === null ? { payout: "refund" } : { payout: "refund", method: method as any }
+    method === null ? { payout: "refund", shownTerms } : { payout: "refund", method: method as any, shownTerms }
   );
   return result;
 }
@@ -215,18 +214,22 @@ describe("the submit's wire schema (what customerAction validates)", () => {
   // refusal rather than `invalid-input`.
   const parse = async (input: unknown) =>
     (await import("@/lib/server/handlers/customer/submitReturn")).submitReturnInput.safeParse(input);
-  const base = { expectedOrderId: "13221047697734", payout: "refund" };
+  const base = async () => ({
+    expectedOrderId: "13221047697734",
+    payout: "refund",
+    shownTerms: (await import("./support/proposal")).SOME_SHOWN_TERMS,
+  });
 
   it("accepts no method, and a stale tab's CORREOS, AMPHORA or SELF", async () => {
-    expect((await parse(base)).success).toBe(true);
+    expect((await parse(await base())).success).toBe(true);
     for (const method of ["CORREOS", "AMPHORA", "SELF"]) {
-      expect((await parse({ ...base, method })).success).toBe(true);
+      expect((await parse({ ...(await base()), method })).success).toBe(true);
     }
   });
 
   it("rejects an unknown method or an extra field", async () => {
-    expect((await parse({ ...base, method: "FREE_PLEASE" })).success).toBe(false);
-    expect((await parse({ ...base, lane: "SELF" })).success).toBe(false);
+    expect((await parse({ ...(await base()), method: "FREE_PLEASE" })).success).toBe(false);
+    expect((await parse({ ...(await base()), lane: "SELF" })).success).toBe(false);
   });
 });
 

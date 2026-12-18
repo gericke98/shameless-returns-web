@@ -23,6 +23,15 @@ export type ReturnRead = ReturnFacts & {
   fulfillmentByReturnLine: Map<string, string>;
 };
 
+/** A count Shopify answered: a non-negative integer, or null (unreadable — never read as 0). */
+const countOf = (v: unknown): number | null => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null);
+
+/**
+ * The return's facts, or no verdict (Codex W4 P1-4): an answer that is
+ * missing or contradicts itself is UNREADABLE, never a proven zero — a
+ * missing or malformed quantity/processedQuantity, a return line id answered
+ * twice, or an absent exchange-line list.
+ */
 export async function readReturnFacts(returnGid: string): Promise<ReadResult<ReturnRead | null>> {
   const result = await read(ADMISSION_RETURN_QUERY, { id: returnGid }, (data) => data?.return ?? null);
   if (!result.ok) return result;
@@ -31,13 +40,21 @@ export async function readReturnFacts(returnGid: string): Promise<ReadResult<Ret
   if (ret.returnLineItems?.pageInfo?.hasNextPage || ret.reverseFulfillmentOrders?.pageInfo?.hasNextPage) {
     return { ok: false, error: `return ${returnGid} has more lines than one page` };
   }
+  if (!Array.isArray(ret.returnLineItems?.nodes) || !Array.isArray(ret.exchangeLineItems?.nodes)) {
+    return { ok: false, error: `return ${returnGid} answered without its return or exchange lines` };
+  }
   const returnLines = new Map<string, { quantity: number; processedQuantity: number }>();
   const fulfillmentByReturnLine = new Map<string, string>();
-  for (const node of ret.returnLineItems?.nodes ?? []) {
-    returnLines.set(String(node.id), {
-      quantity: Number(node.quantity) || 0,
-      processedQuantity: Number(node.processedQuantity) || 0,
-    });
+  for (const node of ret.returnLineItems.nodes) {
+    const id = node?.id ? String(node.id) : "";
+    if (!id) return { ok: false, error: `return ${returnGid} has a return line with no id` };
+    if (returnLines.has(id)) return { ok: false, error: `return line ${id} answered twice` };
+    const quantity = countOf(node.quantity);
+    const processedQuantity = countOf(node.processedQuantity);
+    if (quantity === null || processedQuantity === null || processedQuantity > quantity) {
+      return { ok: false, error: `return line ${id} has no readable quantity/processedQuantity` };
+    }
+    returnLines.set(id, { quantity, processedQuantity });
     if (node.fulfillmentLineItem?.id) {
       fulfillmentByReturnLine.set(String(node.id), String(node.fulfillmentLineItem.id));
     }
@@ -53,7 +70,9 @@ export async function readReturnFacts(returnGid: string): Promise<ReadResult<Ret
       if (reverseByFulfillment.has(fli)) {
         return { ok: false, error: `fulfillment line ${fli} is on two reverse-fulfillment lines` };
       }
-      reverseByFulfillment.set(String(fli), { id: String(item.id), totalQuantity: Number(item.totalQuantity) || 0 });
+      const totalQuantity = countOf(item.totalQuantity);
+      if (totalQuantity === null) return { ok: false, error: `reverse-fulfillment line ${item.id} has no readable totalQuantity` };
+      reverseByFulfillment.set(String(fli), { id: String(item.id), totalQuantity });
     }
   }
   return {
@@ -61,7 +80,7 @@ export async function readReturnFacts(returnGid: string): Promise<ReadResult<Ret
     value: {
       returnGid: String(ret.id),
       status: String(ret.status),
-      hasExchangeLineItems: (ret.exchangeLineItems?.nodes ?? []).length > 0,
+      hasExchangeLineItems: ret.exchangeLineItems.nodes.length > 0,
       returnLines,
       reverseByFulfillment,
       fulfillmentByReturnLine,

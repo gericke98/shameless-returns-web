@@ -479,6 +479,44 @@ export const replacementFundingDecisions = pgTable("replacement_funding_decision
   decidedAt: timestamp("decided_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
+// W4, drizzle/0016b — the terms an operator approved for one held legacy
+// basket (lib/settlement/legacyTermsApproval.ts), per line, and each line's
+// funding by paid pre-S1 Stripe session. Written with the accepted submission
+// they create; never read by the approval branch (`settlement_approvals`).
+// `submission_lines.carried_cents` (0016b, S1) is deliberately NOT modelled in
+// `submissionLines`: raw SQL only, so no Drizzle column list runs ahead of DDL.
+export const legacyTermsApprovals = pgTable(
+  "legacy_terms_approvals",
+  {
+    submissionId: uuid("submission_id").notNull(),
+    productsorderId: integer("productsorder_id").notNull(),
+    returnId: text("return_id").notNull(),
+    returnedCents: integer("returned_cents").notNull(),
+    payCents: integer("pay_cents").notNull(),
+    stripeFundedCents: integer("stripe_funded_cents").notNull(),
+    stripeSessions: text("stripe_sessions").array().notNull(),
+    approvedBy: text("approved_by").notNull(),
+    evidence: text("evidence").notNull(),
+    approvedAt: timestamp("approved_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.submissionId, table.productsorderId] })]
+);
+
+export const legacyTermsFunding = pgTable(
+  "legacy_terms_funding",
+  {
+    submissionId: uuid("submission_id").notNull(),
+    productsorderId: integer("productsorder_id").notNull(),
+    stripeSessionId: text("stripe_session_id").notNull(),
+    sessionAmountCents: integer("session_amount_cents").notNull(),
+    fundedCents: integer("funded_cents").notNull(),
+    approvedBy: text("approved_by").notNull(),
+    evidence: text("evidence").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [unique().on(table.submissionId, table.productsorderId, table.stripeSessionId)]
+);
+
 /** drizzle/0012: an operator voided a reconciled record built on a foreign return. */
 export const reconciliationVoids = pgTable("reconciliation_voids", {
   submissionId: uuid("submission_id").primaryKey(),

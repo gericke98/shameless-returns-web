@@ -3,7 +3,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import * as schema from "@/db/schema";
-import { buildAgreement } from "@/lib/agreement";
+import { agreed } from "./support/agreed";
 import type { ValuedLine } from "@/lib/basket";
 import type { VerifiedSubmission } from "@/lib/server/identity";
 import { vid, vsub, sys } from "./support/verified";
@@ -25,7 +25,6 @@ const line = (id: number, action: "DEVOLUCIÓN" | "CAMBIO", cents: number, repl 
   quantity: 1,
   returnedCents: cents,
   replacementCents: repl,
-  degraded: false,
 });
 const meta = (id: number, newVariantId: string | null = null) => ({
   productsorderId: id,
@@ -36,7 +35,7 @@ const meta = (id: number, newVariantId: string | null = null) => ({
   notes: null,
 });
 const agreementFor = (lines: ValuedLine[]) =>
-  buildAgreement({
+  agreed({
     lines,
     returnLegCents: 500,
     outboundLegCents: 0,
@@ -72,6 +71,8 @@ beforeAll(async () => {
   const s2 = readFileSync("drizzle/0007_settlement_operations.sql", "utf8");
   await pg.exec(s2);
   await pg.exec(s2);
+  // 0016b (W4, S1): every submission line states the value its replacement carries.
+  await pg.exec(readFileSync("drizzle/0016b_legacy_terms_approvals.sql", "utf8"));
 });
 
 beforeEach(async () => {

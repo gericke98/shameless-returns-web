@@ -157,8 +157,8 @@ describe("review F9 — a stock failure reaches the preview and the report as st
     const { runReconciliation } = await import("@/lib/server/amphoraReconciliation");
     const { previewAutoApprove } = await import("@/lib/server/autoApprovePreview");
     const { readAmphoraReturns } = await import("@/lib/server/amphoraListing");
+    const { systemTarget } = await import("@/lib/server/identity");
     const queries = await import("@/db/queries");
-    const { uncachedLegacyDeps } = await import("@/lib/settlement/legacy");
     const report = await runReconciliation(
       {
         listing: () => readAmphoraReturns({ kind: "all" }, { caller: "reconcile-amphora-listing", deadline: Date.now() + 25_000 }),
@@ -168,7 +168,7 @@ describe("review F9 — a stock failure reaches the preview and the report as st
         shopifyReturnStatuses: queries.getReturnStatusesByIds as any,
         shortfallRows: async () => [],
         acceptedAlerts: async () => new Map(),
-        preview: (input) => previewAutoApprove({ ...input, graceDays: 0, cap: 25, deps: uncachedLegacyDeps }),
+        preview: (input) => previewAutoApprove({ ...input, graceDays: 0, cap: 25, orderTarget: (orderId) => systemTarget(orderId, "test") }),
         now: () => new Date("2026-12-14T12:00:00Z"),
         config: { cap: 25, graceDays: 0 },
         protectedList: [],

@@ -56,6 +56,11 @@ vi.mock("@/lib/server/payments", () => ({
   },
 }));
 vi.mock("@/lib/server/opsAlert", () => ({ alertOps: async () => {} }));
+// One priced line: the submit reaches the (mocked) checkout.
+vi.mock("@/lib/loadBasket", async () => {
+  const { pricedBasket, valued } = await import("./support/proposal");
+  return { loadBasket: async () => pricedBasket([valued(1, 3000)]) };
+});
 vi.mock("@/db/queries", () => ({
   getOrderById: async () => ({ shippingCountry: "Spain" }),
   getOrderDeliveries: async () => ({ orderedAt: new Date(), fulfillments: [{ status: "SUCCESS", deliveredAt: new Date().toISOString() }] }), // received today: window open
@@ -66,6 +71,7 @@ vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).driz
 })()));
 
 import { parseClientErrorReport } from "@/lib/clientErrorReport";
+import { SOME_SHOWN_TERMS } from "./support/proposal";
 
 beforeEach(() => {
   queued.length = 0;
@@ -150,7 +156,7 @@ describe("a submit refused before anything is booked", () => {
     const { submitReturn } = await import("@/actions/return");
 
     await expect(
-      submitReturn({ expectedOrderId: "13577291399494", payout: null, method: "CORREOS" })
+      submitReturn({ expectedOrderId: "13577291399494", payout: null, method: "CORREOS", shownTerms: SOME_SHOWN_TERMS })
     ).resolves.toEqual({ ok: false, reason: "payout-required" });
 
     expect(queued).toHaveLength(1);
@@ -169,7 +175,7 @@ describe("a submit refused before anything is booked", () => {
     const { submitReturn } = await import("@/actions/return");
 
     await expect(
-      submitReturn({ expectedOrderId: "13577291399494", payout: "refund", method: "CORREOS" })
+      submitReturn({ expectedOrderId: "13577291399494", payout: "refund", method: "CORREOS", shownTerms: SOME_SHOWN_TERMS })
     ).resolves.toEqual({ ok: false, reason: "failed" });
     expect(queued).toHaveLength(1);
     expect(queued[0].subject).toContain("submitReturn");

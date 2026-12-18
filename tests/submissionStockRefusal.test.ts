@@ -3,7 +3,6 @@
 // at its reader's module boundary; open demand at the ledger's read.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const basketLines = vi.hoisted(() => ({ value: [] as any[] }));
 const proposeSubmission = vi.hoisted(() => vi.fn());
 const openDemand = vi.hoisted(() => ({ value: [] as any[] }));
 const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, failure: null as import("@/lib/stockCoverage").StockFailure | null, reads: 0 }));
@@ -13,7 +12,6 @@ vi.mock("@/lib/settlement/ledger", () => ({ openExchangeDemand: async () => open
 vi.mock("@/db/fees", () => ({ getFeeTable: vi.fn(async () => ({})) }));
 vi.mock("@/db/queries", () => ({ getOrderTotal: vi.fn(async () => ({})) }));
 vi.mock("@/lib/server/submissionScope", () => ({ proposeSubmission }));
-vi.mock("@/lib/feeLegs", () => ({ feeLegsForOrder: vi.fn(() => ({})) }));
 vi.mock("@/lib/fees", () => ({
   resolveFee: vi.fn(() => ({ feeCents: 500, returnLegCents: 500, outboundLegCents: 0 })),
 }));
@@ -23,30 +21,21 @@ vi.mock("@/lib/fulfillmentLines", () => ({
       new Map(sel.map((s) => [s.productsorderId, `gid://shopify/FulfillmentLineItem/${s.productsorderId}`]))
   ),
 }));
-vi.mock("@/lib/loadBasket", () => ({
-  loadBasket: vi.fn(async () => ({
-    order: {
-      products: basketLines.value.map((l) => ({ id: l.id, lineItemId: `li${l.id}`, new_variant_id: l.newVariantId ?? null })),
-    },
-    basket: { hasItems: basketLines.value.length > 0, lines: basketLines.value },
-  })),
-}));
-
-import { proposeCurrentSelection } from "@/lib/submissionProposal";
+import { proposeCurrentSelection as propose } from "@/lib/submissionProposal";
 import { vid, vsub } from "./support/verified";
 import { resetStock } from "./support/amphoraStockMock";
+import { pricedBasket, shownFor, valued } from "./support/proposal";
 
 const V = "gid://shopify/ProductVariant/9";
-const exchange = (id: number, quantity = 1) => ({
-  id,
-  action: "CAMBIO",
-  quantity,
-  returnedCents: 5000,
-  replacementCents: 9000,
-  degraded: false,
-  newVariantId: V,
-});
-const refund = (id: number) => ({ id, action: "DEVOLUCION", quantity: 1, returnedCents: 5000, replacementCents: 0, degraded: false });
+const exchange = (id: number, quantity = 1) => valued(id, 5000, 9000, quantity);
+const refund = (id: number) => valued(id, 5000);
+
+/** The basket valued once, every exchange's saved replacement V, and the terms the customer was shown. */
+const basketLines = { value: [] as ReturnType<typeof valued>[] };
+const proposeCurrentSelection = (orderId: ReturnType<typeof vid>, isCredit: boolean | null, method: "CORREOS") => {
+  const loaded = pricedBasket(basketLines.value, { replacementOf: () => V });
+  return propose(orderId, loaded, isCredit, method, shownFor(loaded, isCredit, method));
+};
 
 describe("submit refuses a replacement Amphora cannot cover", () => {
   beforeEach(() => {

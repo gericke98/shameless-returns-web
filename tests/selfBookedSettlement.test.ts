@@ -81,7 +81,7 @@ vi.mock("@/lib/server/submissionScope", () => ({
 const returnInputs: any[] = [];
 
 // `getOrderById` is request-scoped React `cache()`d, and on the FREE path
-// `decideMethod` primes it BEFORE `persistReturnMethod` writes the lane — so the
+// the submit's first read (`loadBasket`) primes it BEFORE `persistReturnMethod` writes the lane — so the
 // cached snapshot still says `returnMethod: null` while the row says "SELF".
 // Flipping this makes the two readers disagree exactly the way production does,
 // which is the only way a test can tell which one `confirmSubmission` actually
@@ -201,11 +201,11 @@ beforeEach(() => {
 // replace the pre-S2 tests that drove `validateReturn` into the old
 // `- 5` / `- centsToEuros(returnLeg)` deduction (removed behaviour).
 async function paidFor(selfBooked: boolean, tender: "refund" | "credit") {
-  const { buildAgreement } = await import("@/lib/agreement");
+  const { agreed } = await import("./support/agreed");
   const { planAdmission } = await import("@/lib/settlement/plan");
   const { line, planInput, submission } = await import("./support/planFixtures");
-  const agreement = buildAgreement({
-    lines: [{ id: 1, action: "DEVOLUCIÓN", quantity: 1, returnedCents: 5000, replacementCents: 0, degraded: false }],
+  const agreement = agreed({
+    lines: [{ id: 1, action: "DEVOLUCIÓN", quantity: 1, returnedCents: 5000, replacementCents: 0 }],
     returnLegCents: 650,
     outboundLegCents: 0,
     feeCents: 650,

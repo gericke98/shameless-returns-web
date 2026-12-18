@@ -12,7 +12,7 @@
  *
  * Candidate set: every order whose CAMBIO lines with a chosen replacement
  * (`new_variant_id`) ALL resolve, via the live Shopify catalogue, to the
- * SAME product as the line being replaced. Computed with `indexCatalogue`
+ * SAME product as the line being replaced. Computed with `ownerIndex`
  * from lib/replacementPricing.ts (Task 1).
  *
  * Stripe matching (see task-6-amendment.md — binding, and different from the
@@ -37,7 +37,7 @@
  * weight — PROVIDED the order was priced under the same rules that table
  * encodes today. Historical parcel weight is deterministic (every parcel in
  * this window was weighed at the pre-fix 500g/item fallback — see
- * lib/basket.ts's `FALLBACK_ITEM_GRAMS` and commit bc374a7). Where the fee
+ * lib/exchangeOverchargeAudit.ts's `HISTORICAL_FALLBACK_ITEM_GRAMS` and commit bc374a7). Where the fee
  * MODEL itself differed (before commit 7919d72 merged, an exchange fee was a
  * completely different, known-wrong formula) or a specific zone's rate did
  * not (Israel and the derived `*` fallback moved a day later, commit
@@ -103,14 +103,14 @@ import "dotenv/config";
 import { inArray, type InferSelectModel } from "drizzle-orm";
 import db from "@/db/drizzle";
 import { orders, productsOrder, shippingFees } from "@/db/schema";
-import { FALLBACK_ITEM_GRAMS } from "@/lib/basket";
 import { feesForCountry, resolveFee, sameZone, type FeeBand, type FeeTable } from "@/lib/fees";
-import { indexCatalogue } from "@/lib/replacementPricing";
 import { resolveZone } from "@/lib/zones";
 import {
   classifyResidual,
   classifySessionLines,
   EXCHANGE_FEE_MODEL_CUTOVER_UNIX,
+  HISTORICAL_FALLBACK_ITEM_GRAMS,
+  ownerIndex,
   isAllSameProductExchange,
   isMixedSameProductExchange,
   isReconstructionSound,
@@ -132,7 +132,7 @@ import { describeErrorWithStack } from "@/lib/describeError";
 
 /**
  * The Shopify catalogue, fetched directly (not via db/queries.ts — see the
- * module comment). Trimmed to the fields `indexCatalogue` actually reads:
+ * module comment). Trimmed to the fields `ownerIndex` actually reads:
  * each variant's id, price, and the bare id of the product that owns it.
  *
  * Deliberately NOT `status:ACTIVE`, unlike `getProducts()`. That filter is
@@ -402,7 +402,7 @@ async function classifyCandidate(orderId: string, ctx: ClassifyContext): Promise
   const lines = ctx.byOrder.get(orderId) ?? [];
   const basket = reconstructBasketFromLines(
     lines.map((l) => ({ action: l.action, price: l.price, quantity: l.quantity })),
-    FALLBACK_ITEM_GRAMS
+    HISTORICAL_FALLBACK_ITEM_GRAMS
   );
   const zone = resolveZone(meta?.shippingCountry ?? null, meta?.shippingZip ?? null);
   const usedFallbackZone = !(zone && ctx.feeTable[zone]?.length);
@@ -481,7 +481,7 @@ function freshCounts(): Record<ReportStatus, number> {
 async function main() {
   // --- Step 1: candidate orders (pure DB + catalogue logic) ---------------
   const catalogue = await fetchCatalogueProducts();
-  const index = indexCatalogue(catalogue);
+  const index = ownerIndex(catalogue);
   console.error(`[catalogue] indexed ${catalogue.length} products (any status)`);
 
   const rows = await db.select().from(productsOrder);

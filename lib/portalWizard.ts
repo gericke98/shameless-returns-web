@@ -9,6 +9,8 @@
 // reproduced 2026-11-24). Here no event can skip it: which steps exist is
 // derived from the current terms every time, never counted.
 import type { Tender } from "@/lib/agreement";
+import type { NewReturnMethod } from "@/lib/returnMethods";
+import type { ShownTerms } from "@/lib/shownTerms";
 
 export type Step = "items" | "address" | "payout" | "summary";
 
@@ -17,6 +19,9 @@ export type WizardState = {
   readonly step: Step;
   /** Null until chosen on the payout step; voided by anything that reprices. */
   readonly payout: Tender | null;
+  /** The lane WE book (CORREOS or AMPHORA): resolved by the server from the
+   *  order's address, never by the browser. A new return is never SELF. */
+  readonly method: NewReturnMethod;
 };
 
 /** What the wizard needs to know about the selection right now. */
@@ -25,6 +30,12 @@ export type WizardContext = {
   readonly hasItems: boolean;
   /** From selectionTerms: money comes back, so a payout must be chosen. */
   readonly payoutRequired: boolean;
+  /**
+   * Every selected line was valued from its own facts (lib/basket.ts). When
+   * one cannot be, there are no terms at all: the customer stays on the items
+   * step, where the line says why, and nothing can be submitted.
+   */
+  readonly priceable: boolean;
 };
 
 export type WizardEvent =
@@ -43,10 +54,21 @@ export type WizardEvent =
   | { type: "addressSaved"; ctx: WizardContext }
   | { type: "payoutChosen"; payout: Tender }
   /** The server refused the submit because a payout is required (safety net). */
-  | { type: "payoutRefused" };
+  | { type: "payoutRefused" }
+  /** The server resolved our lane for the order again (the page reloaded with a new address). */
+  | { type: "laneResolved"; lane: NewReturnMethod }
+  /**
+   * The server refused the submit because its terms are not the ones on screen
+   * (`terms-changed`, rev 3 R5), and sent its own. The wizard adopts the
+   * server's method (its lane); anything
+   * chosen for the old terms is void, so the customer confirms the new ones,
+   * choosing a payout again if one is owed.
+   */
+  | { type: "termsChanged"; terms: Pick<ShownTerms, "method"> };
 
-export function initialWizard(): WizardState {
-  return { step: "items", payout: null };
+/** The wizard for an order whose lane the server resolved as `lane`. */
+export function initialWizard(lane: NewReturnMethod): WizardState {
+  return { step: "items", payout: null, method: lane };
 }
 
 /**
@@ -56,7 +78,7 @@ export function initialWizard(): WizardState {
  * exists.
  */
 export function currentStep(state: WizardState, ctx: WizardContext): Step {
-  if (!ctx.hasItems) return "items";
+  if (!ctx.hasItems || !ctx.priceable) return "items";
   if (state.step === "summary" && ctx.payoutRequired && state.payout === null) {
     return "payout";
   }
@@ -76,7 +98,7 @@ export function canSubmit(state: WizardState, ctx: WizardContext): boolean {
 export function canContinue(state: WizardState, ctx: WizardContext): boolean {
   switch (currentStep(state, ctx)) {
     case "items":
-      return ctx.hasItems;
+      return ctx.hasItems && ctx.priceable;
     case "payout":
       return state.payout !== null;
     // The address step submits its own form; the summary submits the return.
@@ -142,9 +164,16 @@ export function wizardReducer(state: WizardState, event: WizardEvent): WizardSta
       const after = repriced(state);
       return { ...after, step: stepAfter("address", event.ctx) };
     }
+    case "laneResolved": {
+      if (event.lane === state.method) return state;
+      return { ...state, method: event.lane };
+    }
     case "payoutChosen":
       return { ...state, payout: event.payout };
     case "payoutRefused":
       return { ...state, payout: null, step: "payout" };
+    case "termsChanged": {
+      return { ...repriced(state), method: event.terms.method };
+    }
   }
 }

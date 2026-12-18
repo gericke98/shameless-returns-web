@@ -4,18 +4,26 @@ import { submitReturn } from "@/actions/return";
 import { sharedRefusalKey, useCallAction } from "@/lib/callAction";
 import { cn } from "@/lib/utils";
 import { useT } from "@/lib/i18n/context";
+import type { ShownTerms } from "@/lib/shownTerms";
 
 export const AsyncButton = ({
   text,
   id,
   isCredit,
+  shownTerms,
   disabled,
   onPayoutRefused,
+  onTermsChanged,
 }: {
   text: string;
   id: string;
   /** Null when no payout step was shown (nothing comes back to the customer). */
   isCredit: boolean | null;
+  /**
+   * The terms on screen, sent so the server can refuse when its own differ
+   * (rev 3 R5). They can only block: the server charges its own valuation.
+   */
+  shownTerms: ShownTerms | null;
   /**
    * The wizard's canSubmit is false: the terms are not agreed yet (a required
    * payout is missing). The server refuses the same case; this keeps the
@@ -24,6 +32,8 @@ export const AsyncButton = ({
   disabled: boolean;
   /** The server refused for a missing payout: send the customer to choose one. */
   onPayoutRefused: () => void;
+  /** The server's terms differ from the ones on screen: adopt them and confirm again. */
+  onTermsChanged: (terms: ShownTerms) => void;
 }) => {
   const t = useT();
   const [isPending, startTransition] = useTransition();
@@ -49,13 +59,14 @@ export const AsyncButton = ({
       disabled={isPending || disabled}
       aria-busy={isPending}
       onClick={() => {
-        if (isPending || disabled) return;
+        if (isPending || disabled || shownTerms === null) return;
         setMessage(null);
         startTransition(async () => {
           const outcome = await callAction(submitReturn, {
             expectedOrderId: id,
             // No method: the address decides the lane (lib/returnMethods).
             payout: isCredit === null ? null : isCredit ? "credit" : "refund",
+            shownTerms,
           });
           // No answer: whether the submit happened is unknown, so the crash
           // screen (unchanged until F4 resolves unknown outcomes).
@@ -69,6 +80,17 @@ export const AsyncButton = ({
             return;
           }
           if (result.reason === "payout-required") return onPayoutRefused();
+          if (result.reason === "terms-changed") {
+            // The page is revalidated with the server's selection, and the
+            // server's terms come back with the refusal: the wizard adopts
+            // them (method, fee inputs, payout) and says why (ClientOrder),
+            // and the customer confirms the new terms with this same button.
+            const detail = (result as { detail?: { terms?: ShownTerms } }).detail;
+            if (detail?.terms) return onTermsChanged(detail.terms);
+            return setMessage(t.action.termsChanged);
+          }
+          if (result.reason === "unpriceable") return setMessage(t.action.unpriceable);
+          if (result.reason === "facts-unreadable") return setMessage(t.action.factsUnreadable);
           if (result.reason === "no-session") return;
           if (result.reason === "nothing-selected") return setMessage(t.action.nothingSelected);
           if (result.reason === "submission-in-progress") return setMessage(t.action.submissionInProgress);

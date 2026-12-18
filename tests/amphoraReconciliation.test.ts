@@ -512,6 +512,7 @@ describe("scripts/reconcile-amphora-listing.ts (smoke, every source mocked)", ()
       getVariantSkusByIds: async () => ({}),
       getReturnStatusesByIds: async () => ({}),
       getProducts: async () => [],
+      readVariantFacts: async () => new Map(),
     }));
     vi.doMock("@/db/fees", () => ({ readFeeTable: async () => ({}), getFeeTable: async () => ({}) }));
     vi.doMock("@/lib/server/autoApprovePreview", () => ({ previewAutoApprove: async () => emptyPreview([]) }));

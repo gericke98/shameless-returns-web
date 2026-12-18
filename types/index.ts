@@ -1,6 +1,8 @@
 import { orders, productsOrder } from "@/db/schema";
 import type { TrackingPhase, TrackingStatus } from "@/lib/trackingStatus";
-import type { ReturnMethod } from "@/lib/returnMethods";
+import type { NewReturnMethod } from "@/lib/returnMethods";
+import type { VariantFacts } from "@/lib/variantFacts";
+import type { ConfirmedAmount } from "@/lib/confirmedAmounts";
 import { Dispatch, ReactNode, SetStateAction } from "react";
 
 // ==========================================
@@ -19,12 +21,14 @@ export type DiscountAllocation = {
 export type ProductVariant = {
   id: string;
   price: string;
+  /** Shopify's Money string, or null when the variant has no compare-at
+   *  price. Read only through lib/variantFacts.ts `toCompareAt`. */
+  compareAtPrice: string | null;
   title: string;
   inventoryQuantity: number;
   /** Variant weight in grams, normalised from whatever unit Shopify reports.
-   *  Null when the variant carries no weight — see `parcelGrams` in
-   *  lib/basket.ts for how that is handled rather than silently treated as
-   *  weightless. */
+   *  Null when the variant carries no weight: a valuation that needs it
+   *  refuses (`weight-absent`, lib/basket.ts), never guesses. */
   grams: number | null;
 };
 
@@ -189,18 +193,6 @@ export type ProductLineProps = {
   product: Product | null;
   onItemChange?: (updatedItem: typeof productsOrder.$inferSelect) => void;
   allProducts: Product[];
-  /**
-   * The order's median discount ratio — `orderRatio(items, index)` from
-   * lib/replacementPricing.ts, computed ONCE by an ancestor that holds the
-   * full order (firstWindow.tsx / lastWindow.tsx) and threaded down verbatim.
-   * This line's own replacement price falls back to it only when this line's
-   * own original variant is not in the catalogue; it must be the SAME value
-   * summary.tsx and payments.ts use, or the "median" basis renders a
-   * different price on this card than on the summary/Stripe total for the
-   * same line. Null when the caller has no order-wide item list to derive it
-   * from, or genuinely no line in the order resolves a ratio.
-   */
-  fallbackRatio: number | null;
 };
 
 export type ProductDialogProps = ProductLineProps & {
@@ -329,6 +321,12 @@ export type ClientOrderProps = {
   order: typeof orders.$inferSelect;
   id: string;
   allProducts: Product[];
+  /** The exact facts of every original and saved replacement, read by the page (V5). */
+  facts: VariantFacts;
+  /** What each confirmed line persisted, by productsorder id (R6). */
+  confirmedAmounts: Readonly<Record<number, ConfirmedAmount>>;
+  /** Our lane for this order (CORREOS or AMPHORA), resolved by the server (lib/returnMethods.ts defaultMethodFor). */
+  defaultMethod: NewReturnMethod;
   /**
    * Rendered at the top of the wizard card, inside the page chrome.
    *

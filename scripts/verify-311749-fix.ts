@@ -33,13 +33,7 @@ import "dotenv/config";
 import { eq } from "drizzle-orm";
 import db from "@/db/drizzle";
 import { orders, shippingFees } from "@/db/schema";
-import { valueBasket } from "@/lib/basket";
-import {
-  indexCatalogue,
-  orderRatio,
-  replacementPriceForVariant,
-  type PricedLine,
-} from "@/lib/replacementPricing";
+import { factIdsFor, valueBasket } from "@/lib/basket";
 import { feesForCountry, feesForWeight, resolveFee, sameZone, centsToEuros } from "@/lib/fees";
 import { resolveZone } from "@/lib/zones";
 import { defaultMethodFor } from "@/lib/returnMethods";
@@ -135,8 +129,11 @@ function toGrams(weight: { value: number; unit: string } | null | undefined) {
  * amendment). Reproduces the two functions verbatim from
  * `git show 35b2dc9:lib/basket.ts`.
  */
+/** The fields of a productsorder row the old code read. */
+type OldLine = { productId: string; price: string; new_variant_id: string | null };
+
 function oldExchangePrice(
-  items: PricedLine[] & { new_variant_id: string | null }[],
+  items: OldLine[],
   catalogue: Product[]
 ): { exchangePrice: number; ratio: number; perLine: { title: string; oldPrice: number }[] } {
   const first = items[0];
@@ -223,35 +220,29 @@ async function main() {
   }
   console.log();
 
-  // ---- NEW code: lib/basket.ts valueBasket() (exactly what actions/payments.ts uses via loadBasket) ----
-  const result = valueBasket(items, catalogue);
+  // ---- NEW code: lib/basket.ts valueBasket() over each variant's OWN facts
+  // (plan 2026-12-15-original-variant-facts), read directly by id exactly as
+  // lib/loadBasket.ts reads them for a real submit.
+  const { readVariantFacts } = await import("@/db/queries");
+  const facts = await readVariantFacts(factIdsFor(items));
+  const result = valueBasket(items, facts);
 
-  const index = indexCatalogue(catalogue);
-  const fallbackRatio = orderRatio(items as unknown as PricedLine[], index);
-  console.log("=== NEW pricing (lib/replacementPricing.ts, shipped this branch) ===");
-  const newPerLine: { title: string; paid: number; newPrice: number; basis: string }[] = [];
-  for (const item of items) {
-    const priced = replacementPriceForVariant(
-      item as unknown as PricedLine,
-      item.new_variant_id,
-      index,
-      fallbackRatio
-    );
-    newPerLine.push({
-      title: `${item.title} (${item.variant_title})`,
-      paid: parseFloat(item.price),
-      newPrice: priced.price,
-      basis: priced.basis,
-    });
+  console.log("=== NEW pricing (lib/basket.ts, from each variant's own facts) ===");
+  for (const r of result.results) {
+    const item = items.find((i) => Number(i.id) === r.id)!;
     console.log(
-      `  ${item.title} (${item.variant_title}): paid=EUR ${parseFloat(item.price).toFixed(2)}  ` +
-        `new replacement price=EUR ${priced.price.toFixed(2)}  basis=${priced.basis}`
+      r.ok
+        ? `  ${item.title} (${item.variant_title}): paid=EUR ${(r.line.returnedCents / 100).toFixed(2)}  ` +
+            `new replacement price=EUR ${(r.line.replacementCents / 100).toFixed(2)}`
+        : `  ${item.title} (${item.variant_title}): UNPRICEABLE ${r.failure.role} ${r.failure.reason}`
     );
+  }
+  if (result.kind !== "complete") {
+    throw new Error("the basket is incomplete: a fact it needs is missing (see above); nothing to compare");
   }
   console.log(`  returnPrice = EUR ${result.returnPrice.toFixed(2)}`);
   console.log(`  exchangePrice = EUR ${result.exchangePrice.toFixed(2)}`);
   console.log(`  netAmount (NEW) = EUR ${result.netAmount.toFixed(2)}`);
-  console.log(`  degraded = ${result.degraded}`);
   console.log(`  grams (parcel, original variants) = ${result.grams}\n`);
 
   // ---- OLD code: applyGlobalDiscount + valueBasket @ 35b2dc9 (reproduced, not resurrected) ----

@@ -52,8 +52,8 @@ async function seed(strays: number) {
     );
     await q(
       `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action, returned_cents,
-         replacement_cents, pay_cents, stripe_funded_cents, fulfillment_line_item_id)
-       VALUES ($1, $2, 'gid://shopify/LineItem/1', 1, 'DEVOLUCIÓN', 5000, 0, 5000, 0, $3)`,
+         replacement_cents, pay_cents, stripe_funded_cents, fulfillment_line_item_id, carried_cents)
+       VALUES ($1, $2, 'gid://shopify/LineItem/1', 1, 'DEVOLUCIÓN', 5000, 0, 5000, 0, $3, 5000)`,
       [id, po, `gid://shopify/FulfillmentLineItem/${po}`]
     );
     ids.push(id);

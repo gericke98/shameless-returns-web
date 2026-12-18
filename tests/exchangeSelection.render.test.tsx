@@ -7,16 +7,18 @@
 // selection rules so the component can be restructured without moving them:
 //
 //   - a persisted replacement that is still offered is kept;
-//   - one that is not offered falls back to the first offered size of the
-//     same product, in size order; no offered size clears the selection;
+//   - one that is not offered keeps its product and asks for a size again:
+//     nothing is chosen for the customer (rev 3 R3, Codex code review #4);
 //   - a persisted id the catalogue no longer has leaves nothing selected;
-//   - a fresh exchange starts on the original garment, first offered size;
+//   - a fresh exchange starts on the original garment with NO size chosen;
 //   - switching a return to an exchange seeds that once, and a product the
 //     customer picked is never overwritten;
 //   - the product shown and the variant submitted always belong together.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render as rtlRender, screen, within } from "@testing-library/react";
+import type { ReactElement } from "react";
+import { wizardWrapper } from "./support/wizard";
 import { en } from "@/lib/i18n/en";
 import type { Product } from "@/types";
 
@@ -29,7 +31,15 @@ import { ProductLineClient } from "@/app/[id]/components/productLineClient";
 
 afterEach(cleanup);
 
-const vgid = (n: string) => `gid://shopify/ProductVariant/${n}`;
+// Every line surface reads the portal wizard; nothing here is selected, so it values nothing.
+const render = (ui: ReactElement) => rtlRender(ui, { wrapper: wizardWrapper() });
+
+// Readable names ("200XL": product 200, size XL) as the numeric ids Shopify
+// really uses, so ids are matched the way production matches them (canonical).
+const SIZE_CODES = ["XS", "S", "M", "L", "XL"];
+const numericId = (n: string) =>
+  n.replace(/[A-Z]+$/, (size) => String(SIZE_CODES.indexOf(size) + 1).padStart(2, "0"));
+const vgid = (n: string) => `gid://shopify/ProductVariant/${numericId(n)}`;
 
 function product(
   id: string,
@@ -47,7 +57,7 @@ function product(
     image: { src: "/placeholder.jpg" },
     variants: {
       edges: variants.map(([t, qty]) => ({
-        node: { id: vgid(`${id}${t}`), price: "55.00", title: t, inventoryQuantity: qty, grams: 400 },
+        node: { id: vgid(`${id}${t}`), price: "55.00", compareAtPrice: null, title: t, inventoryQuantity: qty, grams: 400 },
       })),
     },
   };
@@ -69,7 +79,7 @@ const line = (over: Record<string, unknown> = {}) =>
     productId: "100",
     title: "Original jeans",
     variant_title: "XS",
-    variant_id: "100XS",
+    variant_id: numericId("100XS"),
     price: "55.00",
     quantity: 1,
     changed: false,
@@ -97,7 +107,6 @@ function renderForm(orderProduct: never) {
       setChanged={() => {}}
       onSuccess={() => {}}
       allProducts={CATALOGUE}
-      fallbackRatio={null}
     />
   );
 }
@@ -144,11 +153,18 @@ describe("FormProduct — a persisted replacement", () => {
     expect(shownSize()).toBe("XL");
   });
 
-  it("falls back to the first offered size of the same product, in size order, when out of stock", () => {
+  it("asks for a size again when it is out of stock: its product stays, no other size is chosen for the customer", () => {
     renderForm(line({ new_variant_id: vgid("200M"), new_variant_title: "M" }));
     expect(shownProduct()).toBe(OTHER.id);
-    expect(submitted()).toBe(vgid("200S"));
-    expect(shownSize()).toBe("S");
+    expect(submitted()).toBe("");
+    expect(shownSize()).toBe("");
+  });
+
+  it("matches the saved variant by its canonical id: a bare saved id is the same variant as its GID", () => {
+    renderForm(line({ new_variant_id: numericId("200XL"), new_variant_title: "XL" }));
+    expect(shownProduct()).toBe(OTHER.id);
+    expect(submitted()).toBe(vgid("200XL"));
+    expect(shownSize()).toBe("XL");
   });
 
   it("clears the selection when the product has no offered size", () => {
@@ -189,7 +205,6 @@ describe("FormProduct — refreshed props for the same open line (Codex P2)", ()
       setChanged={() => {}}
       onSuccess={() => {}}
       allProducts={catalogue}
-      fallbackRatio={null}
     />
   );
 
@@ -202,14 +217,14 @@ describe("FormProduct — refreshed props for the same open line (Codex P2)", ()
     expect(shownSize()).toBe("XL");
   });
 
-  it("moves off a size the refreshed catalogue shows sold out, to the first offered size in size order", () => {
+  it("moves off a size the refreshed catalogue shows sold out, to no size: the customer chooses again", () => {
     const { rerender } = render(form(line({ new_variant_id: vgid("200S"), new_variant_title: "S" }), CATALOGUE));
     expect(submitted()).toBe(vgid("200S"));
     const OTHER_S_GONE = product("200", "Other jacket", [["XL", 1], ["M", 2], ["S", 0]]);
     // A refreshed RSC payload: new objects, same line.
     rerender(form(line({ new_variant_id: vgid("200S"), new_variant_title: "S" }), [ORIGINAL, OTHER_S_GONE, SOLD_OUT, DRAFT]));
-    expect(submitted()).toBe(vgid("200M"));
-    expect(shownSize()).toBe("M");
+    expect(submitted()).toBe("");
+    expect(shownSize()).toBe("");
     expect((screen.getByRole("option", { name: "S" }) as HTMLOptionElement).disabled).toBe(true);
   });
 
@@ -232,7 +247,6 @@ describe("FormProduct — intent, not snapshots (Codex re-review)", () => {
       setChanged={() => {}}
       onSuccess={() => {}}
       allProducts={catalogue}
-      fallbackRatio={null}
     />
   );
 
@@ -264,7 +278,7 @@ describe("FormProduct — intent, not snapshots (Codex re-review)", () => {
     expect(shownSize()).toBe("S");
   });
 
-  it("an exchange started while the garment is sold out takes the first offered size once it is restocked", () => {
+  it("an exchange started while the garment is sold out offers its sizes once restocked, and still chooses none", () => {
     const GONE = product("100", "Original jeans", [["L", 0], ["XS", 0], ["M", 0], ["S", 0]]);
     const BACK = product("100", "Original jeans", [["L", 2], ["XS", 0], ["M", 3], ["S", 0]]);
     const ret = line({ action: "DEVOLUCIÓN" });
@@ -274,8 +288,9 @@ describe("FormProduct — intent, not snapshots (Codex re-review)", () => {
     expect(submitted()).toBe("");
     expect(shownSize()).toBe("");
     rerender(form(ret, [BACK, OTHER, SOLD_OUT, DRAFT], BACK));
-    expect(submitted()).toBe(vgid("100M"));
-    expect(shownSize()).toBe("M");
+    expect(submitted()).toBe("");
+    expect(shownSize()).toBe("");
+    expect((screen.getByRole("option", { name: "M" }) as HTMLOptionElement).disabled).toBe(false);
   });
 
   it("a fresh exchange on a sold-out garment shows the placeholder, never a label, while it submits nothing", () => {
@@ -306,7 +321,6 @@ describe("FormProduct — the original garment is the LINE's product (Codex roun
       setChanged={() => {}}
       onSuccess={() => {}}
       allProducts={catalogue}
-      fallbackRatio={null}
     />
   );
   const WITHOUT_ORIGINAL = [OTHER, SOLD_OUT, DRAFT];
@@ -314,16 +328,18 @@ describe("FormProduct — the original garment is the LINE's product (Codex roun
   it("finds the original garment in the catalogue by the line's product id, whatever object was handed in", () => {
     render(form(line(), PLACEHOLDER, CATALOGUE));
     expect(shownProduct()).toBe(ORIGINAL.id);
-    expect(submitted()).toBe(vgid("100S"));
+    expect(submitted()).toBe("");
   });
 
-  it("recovers the first offered size when refreshed props bring the real original product", () => {
+  it("recovers the original garment when refreshed props bring it; its sizes are offered, none chosen", () => {
     const { rerender } = render(form(line(), PLACEHOLDER, WITHOUT_ORIGINAL));
     expect(submitted()).toBe("");
     rerender(form(line(), ORIGINAL, WITHOUT_ORIGINAL));
     expect(shownProduct()).toBe(ORIGINAL.id);
+    expect(submitted()).toBe("");
+    expect(shownSize()).toBe("");
+    chooseSize("S");
     expect(submitted()).toBe(vgid("100S"));
-    expect(shownSize()).toBe("S");
   });
 
   it("with no original product loaded, offers nothing and submits nothing", () => {
@@ -336,11 +352,11 @@ describe("FormProduct — the original garment is the LINE's product (Codex roun
 
 describe("ProductLineClient — a line whose product was not loaded (Codex round 3)", () => {
   it("renders without a stand-in product, and its dialog finds the original garment by the line's product id", () => {
-    render(<ProductLineClient orderProduct={line()} product={null} allProducts={CATALOGUE} fallbackRatio={null} />);
+    render(<ProductLineClient orderProduct={line()} product={null} allProducts={CATALOGUE} />);
     expect((document.querySelector("img") as HTMLImageElement).alt).toBe("Product image");
     fireEvent.click(screen.getAllByRole("button")[0]);
     expect(shownProduct()).toBe(ORIGINAL.id);
-    expect(submitted()).toBe(vgid("100S"));
+    expect(submitted()).toBe("");
   });
 });
 
@@ -354,7 +370,6 @@ describe("FormProduct — a label-only refresh (Codex round 3)", () => {
         setChanged={() => {}}
         onSuccess={() => {}}
         allProducts={catalogue}
-        fallbackRatio={null}
       />
     );
     const { rerender } = render(form(line({ new_variant_id: vgid("200S"), new_variant_title: "S" }), CATALOGUE));
@@ -375,11 +390,15 @@ describe("FormProduct — a label-only refresh (Codex round 3)", () => {
 });
 
 describe("FormProduct — a fresh exchange (nothing persisted)", () => {
-  it("starts on the original garment at its first offered size", () => {
+  it("starts on the original garment with no size chosen, and cannot be confirmed until one is", () => {
     renderForm(line());
     expect(shownProduct()).toBe(ORIGINAL.id);
-    expect(submitted()).toBe(vgid("100S"));
-    expect(shownSize()).toBe("S");
+    expect(submitted()).toBe("");
+    expect(shownSize()).toBe("");
+    const confirm = screen.getByRole("button", { name: en.dialog.confirm }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+    chooseSize("S");
+    expect(confirm.disabled).toBe(false);
   });
 
   it("a return submits no variant until it is switched to an exchange, which seeds the original once", () => {
@@ -387,8 +406,8 @@ describe("FormProduct — a fresh exchange (nothing persisted)", () => {
     expect(submitted()).toBe("");
     chooseAction("CAMBIO");
     expect(shownProduct()).toBe(ORIGINAL.id);
-    expect(submitted()).toBe(vgid("100S"));
-    expect(shownSize()).toBe("S");
+    expect(submitted()).toBe("");
+    expect(shownSize()).toBe("");
   });
 
   it("a size pick changes the submitted variant and is not re-seeded", () => {
@@ -402,12 +421,12 @@ describe("FormProduct — a fresh exchange (nothing persisted)", () => {
     expect(shownSize()).toBe("L");
   });
 
-  it("a product the customer picks is kept, at its first offered size, and its sizes are selectable", () => {
+  it("a product the customer picks is kept with no size chosen, and its sizes are selectable", () => {
     renderForm(line());
     pickProduct("Other jacket");
     expect(shownProduct()).toBe(OTHER.id);
-    expect(submitted()).toBe(vgid("200S"));
-    expect(shownSize()).toBe("S");
+    expect(submitted()).toBe("");
+    expect(shownSize()).toBe("");
     chooseSize("XL");
     expect(shownProduct()).toBe(OTHER.id);
     expect(submitted()).toBe(vgid("200XL"));
@@ -439,7 +458,7 @@ describe("ProductLineClient — the dialog", () => {
 
   it("starts from the persisted selection every time it opens; an unsaved pick is dropped on close", () => {
     render(
-      <ProductLineClient orderProduct={line()} product={ORIGINAL} allProducts={CATALOGUE} fallbackRatio={null} />
+      <ProductLineClient orderProduct={line()} product={ORIGINAL} allProducts={CATALOGUE} />
     );
     open();
     expect(shownProduct()).toBe(ORIGINAL.id);
@@ -449,7 +468,7 @@ describe("ProductLineClient — the dialog", () => {
     expect(field("variantId")).toBeNull();
     open();
     expect(shownProduct()).toBe(ORIGINAL.id);
-    expect(submitted()).toBe(vgid("100S"));
+    expect(submitted()).toBe("");
   });
 });
 
@@ -462,7 +481,6 @@ describe("ProductLineClient — the chosen-replacement card", () => {
         orderProduct={line({ changed: true, new_variant_id: vgid("200XL"), new_variant_title: "XL" })}
         product={ORIGINAL}
         allProducts={CATALOGUE}
-        fallbackRatio={null}
       />
     );
     expect(card()).toBe(true);
@@ -477,7 +495,6 @@ describe("ProductLineClient — the chosen-replacement card", () => {
         orderProduct={line({ changed: true, new_variant_id: vgid("400S"), new_variant_title: "S" })}
         product={ORIGINAL}
         allProducts={CATALOGUE}
-        fallbackRatio={null}
       />
     );
     expect(card()).toBe(false);
@@ -488,7 +505,6 @@ describe("ProductLineClient — the chosen-replacement card", () => {
         orderProduct={line({ changed: true, new_variant_id: null, new_variant_title: null })}
         product={ORIGINAL}
         allProducts={CATALOGUE}
-        fallbackRatio={null}
       />
     );
     expect(screen.queryByText("Draft shirt")).toBeNull();
@@ -500,7 +516,6 @@ describe("ProductLineClient — the chosen-replacement card", () => {
         orderProduct={line({ changed: true, new_variant_id: vgid("999"), new_variant_title: "S" })}
         product={ORIGINAL}
         allProducts={CATALOGUE}
-        fallbackRatio={null}
       />
     );
     for (const p of [OTHER, SOLD_OUT, DRAFT]) expect(screen.queryByText(p.title)).toBeNull();
@@ -513,7 +528,6 @@ describe("ProductLineClient — the chosen-replacement card", () => {
         orderProduct={line({ changed: true, new_variant_id: vgid("100L"), new_variant_title: "L" })}
         product={ORIGINAL}
         allProducts={CATALOGUE}
-        fallbackRatio={null}
       />
     );
     // ProductInfo prints the original title once (the trigger); a card would print it again.

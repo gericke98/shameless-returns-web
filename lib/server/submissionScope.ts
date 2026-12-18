@@ -100,15 +100,16 @@ function insertLines(lines: ReturnType<typeof lineRecords>) {
         INSERT INTO submission_lines (
           submission_id, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
           quantity, action, new_variant_id, reason, notes, returned_cents,
-          replacement_cents, pay_cents, stripe_funded_cents)
+          replacement_cents, pay_cents, stripe_funded_cents, carried_cents)
         SELECT ins.id, l.productsorder_id, l.shopify_line_item_id, l.fulfillment_line_item_id,
                l.quantity, l.action, l.new_variant_id, l.reason, l.notes, l.returned_cents,
-               l.replacement_cents, l.pay_cents, l.stripe_funded_cents
+               l.replacement_cents, l.pay_cents, l.stripe_funded_cents, l.carried_cents
           FROM ins, jsonb_to_recordset(${JSON.stringify(lines)}::jsonb) AS l(
             productsorder_id integer, shopify_line_item_id text,
             fulfillment_line_item_id text, quantity integer, action text,
             new_variant_id text, reason text, notes text, returned_cents integer,
-            replacement_cents integer, pay_cents integer, stripe_funded_cents integer)
+            replacement_cents integer, pay_cents integer, stripe_funded_cents integer,
+            carried_cents integer)
         RETURNING 1
       )`;
 }
@@ -131,6 +132,11 @@ function lineRecords(a: Agreement, meta: readonly SubmissionLineInput[]) {
       replacement_cents: line.replacementCents,
       pay_cents: line.payCents,
       stripe_funded_cents: line.stripeFundedCents,
+      // S1 = A (plan rev 4.6): the returned value a replacement carries. A
+      // portal agreement's pay is the basket's owed money shared by returned
+      // weight (lib/agreement.ts), not this line's own difference, so the
+      // whole returned value is carried — today's rule, stated explicitly.
+      carried_cents: line.returnedCents,
     };
   });
 }

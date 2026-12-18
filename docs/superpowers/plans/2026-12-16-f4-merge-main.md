@@ -480,3 +480,51 @@ To unblock (one of):
 2. Santi invites sgerickee@gmail.com to that project/org, or puts a NEON_API_KEY scoped to it in a local file the agent
    may read.
 Then B8 runs as written (runbook `lib/cutover/runbook.ts`, from `verify-0016a`).
+
+## B8 rehearsal — run (17–18 Dec 2026, in progress)
+
+Unblocked 17 Dec: Santi signed in to the owning Neon account and the coordinator created branch **`b8-rehearsal`
+(`br-shy-frost-a2itp9jk`)**, child of `main` (`br-cold-leaf-a2sgy8rh`), with data, endpoint `ep-snowy-water-a25pxu2h`
+(prod is `ep-tight-tooth-a2f2s899`). The branch is kept for inspection.
+
+**How it was run (isolation).**
+- Every command ran through a wrapper that refuses any DATABASE_URL whose host is not `ep-snowy-water-a25pxu2h`, with a
+  Node preload guard (`--import`) on `fetch` and `http(s).request`. The guard refuses any Neon target that is not the
+  branch (the HTTP driver's `Neon-Connection-String` header is checked), any non-GET to a provider, any Shopify GraphQL
+  mutation, and every request to Postmark, Correos or Gmail. It logs every outbound request. Self-test: a prod-host query,
+  a Stripe POST, a Shopify mutation and an Amphora POST were all refused.
+- The env is prod's `.env` with DATABASE_URL replaced by the branch, Postmark/Correos/Gmail keys removed, and
+  `SHOPIFY_ADMIN_TOKEN`/`SHOPIFY_SHOP_URL` set from the old `NEXT_PUBLIC_*` names. The local prod `.env` predates the
+  rename in `lib/server/serviceEnv.ts:110`, so the cutover's operator env must carry the new names.
+- No deployment, so no webhook, cron or preview can reach the branch. Provider traffic was reads only: Shopify GraphQL
+  queries and Amphora GETs. Nothing was refused during the runbook commands.
+- Main's stray command ran from a detached worktree at `0e671df` (`origin/main` = the merge's main).
+
+**Results so far.**
+
+| Step | Result | Evidence |
+|---|---|---|
+| verify-0016a | PASS | 2 rows (`cancelled_by`, `cancel_evidence`) |
+| stray-command (main@0e671df) | PASS | `--list`: 2 eligible (order #314359, 2 SELF submissions created 17 Dec 16:45Z, Shopify return 64041779526 REQUESTED, so a live case: the pattern of #313026/#313322). Dry, then `--write`: 2 cancelled, 2 alerts queued; a re-run prints "already cancelled"; `--list` shows 0 |
+| stray-gate (F4) | PASS | census 0, audit 0, 0017 duplicate checks 0 |
+| 0017, 0018 | PASS | `psql --single-transaction`, exit 0 |
+| import-evidence | PASS | dry: 904 orders, 2580 evidence items read; `--write`: 2580 stored, 904 snapshots, 435 notification-history rows. Exit 1, as expected before any decision |
+| decide | PASS (mechanics) | sheet: 1676 rows, 1043 suggested parcels across 901 orders (75 with several parcels). `decide` dry, then `--write`: 453 decisions, 0 refused |
+
+Two findings from these steps:
+
+- **The pause is long.** One import pass reads 904 orders at Shopify and Amphora (about 22 min), and its `--write`
+  stores the evidence and the snapshots one at a time (about another 35 min). The runbook runs the import at least twice
+  inside the pause (import-evidence, then import-record). Each pass is all-or-nothing: a single Amphora 429 aborted one
+  pass (self-inflicted here by two passes running at once), and a network drop aborted another. Then the whole pass
+  starts again.
+- **The `decide` sheet needs a person for most parcels.** 552 of the 1043 suggested parcels have a Shopify return but
+  no method. 51 Amphora records and 19 labels have no Shopify return. On this branch these were decided by a mechanical
+  rule, marked "B8 rehearsal rule (not a real decision)":
+  - accept every suggested method;
+  - take the order's `return_method` for an order with a live submission;
+  - dispose the rest: `historical-settled` (all rows refunded, 440) or `never-shipped` (80);
+  - merge an orphan record into the order's single return parcel (19), or dispose it (`duplicate-record` 40 /
+    `never-shipped` 11).
+
+  The real cutover needs a human decision for each of these, about 600 parcels, before the pause or inside it.

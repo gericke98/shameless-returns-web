@@ -33,9 +33,18 @@ vi.mock("@/db/drizzle", async () =>
 // The stock backfill's reads (after 0029): Amphora's stock and Shopify's SKUs, at their module boundaries.
 const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, failure: null as any, reads: 0 }));
 vi.mock("@/lib/server/amphoraStock", async () => (await import("./support/amphoraStockMock")).amphoraStockModule(stock));
-vi.mock("@/lib/lifecycle/variantSkus", () => ({
-  variantSkus: async (ids: readonly string[]) => Object.fromEntries(ids.map((id) => [id, `SKU-${id.split("/").pop()}`])),
-}));
+vi.mock("@/lib/lifecycle/variantSkus", () => {
+  const variantSkus = async (ids: readonly string[]) => Object.fromEntries(ids.map((id) => [id, `SKU-${id.split("/").pop()}`]));
+  // Rev 5 R5-2a: replacementsOf reads the typed form; a throw of the fake is the read failure.
+  const readVariantSkus = async (ids: readonly string[]) => {
+    try {
+      return { ok: true as const, skus: await (variantSkus as any)(ids) };
+    } catch (error: any) {
+      return { ok: false as const, error: String(error?.message ?? error) };
+    }
+  };
+  return { variantSkus, readVariantSkus };
+});
 // A residual approval's terms (lib/settlement/legacyTerms.ts approvedTerms) read the Shopify return by id.
 vi.mock("@/lib/settlement/facts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/settlement/facts")>();
@@ -99,6 +108,8 @@ const providers = {
   },
   amphoraByOrderNames: async (names: string[]) => world.amphora.filter((r) => names.includes(r.name)),
   amphoraByIds: async (ids: string[]) => world.amphora.filter((r) => ids.includes(r.id)),
+  // Rev 5 R5-1: the pricing inputs (legacyTerms is a fixed price in this file; tests/legacyPricingCli.test.ts runs the real one).
+  legacyDeps: async () => ({ feeTable: async () => ({}), catalogue: async () => [] }),
   paymentIntent: async (id: string) =>
     world.intents[id] === "unreadable"
       ? { ok: false as const, error: "HTTP 500" }
@@ -185,9 +196,17 @@ async function fixtures() {
   ];
 }
 
-/** The import phase (after 0018, before 0019). */
-const cutover = async (write: boolean) =>
-  (await import("@/lib/parcels/cutover")).runRegistrationImport(sys as any, providers, { write });
+/**
+ * The import-evidence then import-record steps (after 0018, before 0019; Rev 5
+ * R5-4): the capture, then the record from the captured evidence. One report:
+ * the record's, with the capture's evidence counts.
+ */
+const cutover = async (write: boolean) => {
+  const c = await import("@/lib/parcels/cutover");
+  const imp = await c.runRegistrationImport(sys as any, providers, { write });
+  const rec = await c.runRegistrationRecord(sys as any, providers, { write });
+  return { ...rec, evidenceRead: imp.evidenceRead, evidenceWritten: imp.evidenceWritten, capture: imp.capture, importOk: imp.ok };
+};
 /** The payments phase (after 0023). */
 const payments = async (write: boolean) =>
   (await import("@/lib/parcels/cutover")).runPaymentEvidence(sys as any, providers, { write });
@@ -301,11 +320,13 @@ describe("cutover-registrations — dry run", () => {
     const report = await cutover(false);
     expect(report.orders).toBe(8);
     expect(world.reads).toBe(8);
+    // Rev 5 R5-4: the dry capture reads every order and captures nothing; the
+    // record phase refuses while any census order is not captured.
+    expect(report.capture).toEqual({ captured: 0, alreadyCaptured: 0, failed: [], drift: [] });
+    expect(report.importOk).toBe(true);
     expect(report.ok).toBe(false);
-    // The import phase gates on b–h only (D1-A): every census order still lacks its snapshot.
-    expect(Object.keys(report.postconditions)).toEqual(["b", "c", "d", "e", "f", "g", "h"]);
-    expect(report.postconditions.g.filter((r: any) => r.problem === "no snapshot").map((r: any) => r.id).sort())
-      .toEqual(["200", "300", "400", "410", "420", "500", "600", "700"]);
+    expect((report as any).phase).toBe("record");
+    expect(report.decisions).toEqual([]);
     expect(await q(`SELECT count(*)::int AS n FROM cutover_evidence`)).toEqual([{ n: 0 }]);
     expect(await q(`SELECT count(*)::int AS n FROM parcel_registrations`)).toEqual([{ n: 0 }]);
   });
@@ -318,9 +339,11 @@ describe("cutover-registrations — the decided cutover", () => {
     expect(decided.map((d) => [d.parcel, d.result])).toEqual(
       ["200-1", "300-1", "400-1", "410-1", "420-1", "600-1", "700-1"].map((p) => [p, "decided"])
     );
-    expect(imported.decisions.map((d) => d.outcome.split(" ")[0])).toEqual([
-      "recorded", "recorded", "recorded", "recorded", "recorded", "recorded",
-      `held:manifest-mismatch:${gid("700")}:${rli(79)}:0-rows`,
+    // Decisions run ORDER BY decided_at, id: one decide run shares decided_at, so the order between them is the
+    // random ids' — compared as a set, each with its order.
+    expect(imported.decisions.map((d) => [d.orderId, d.outcome.split(" ")[0]]).sort()).toEqual([
+      ["200", "recorded"], ["300", "recorded"], ["400", "recorded"], ["410", "recorded"], ["420", "recorded"], ["600", "recorded"],
+      ["700", `held:manifest-mismatch:${gid("700")}:${rli(79)}:0-rows`],
     ]);
     expect(gate.postconditions).toEqual({ b: [], c: [], d: [], e: [], f: [], g: [], h: [] });
     expect(gate.ok).toBe(true);
@@ -1028,7 +1051,9 @@ describe("D1-A: the cutover sequence, step by step", () => {
     world.returns["200"] = [{ id: gid("200"), status: "OPEN", lines: manifestOf([21, 22]) }];
 
     // import-evidence → decide → import-record.
-    expect((await cutoverCli("--phase", "import", "--write")).exitCode).toBe(1); // b–h before any decision
+    // Rev 5 R5-4: the capture exits 0 once every census order is captured; the record phase refuses until then.
+    expect((await cutoverCli("--phase", "record")).exitCode).toBe(1);
+    expect((await cutoverCli("--phase", "import", "--write")).exitCode).toBe(0);
     expect((await regOps("sheet", "--stage", "decide", "--out", file("decide.csv"))).exitCode).toBe(0);
     await edit("decide.csv", (r) => ({
       ...r,
@@ -1040,7 +1065,12 @@ describe("D1-A: the cutover sequence, step by step", () => {
     expect((await regOps("dispose", "--row", "51", "--disposition", "not-a-return", "--by", "santi", "--evidence", "e", "--write")).exitCode).toBe(0);
     expect((await regOps("dispose", "--row", "71", "--disposition", "paid-outside", "--by", "santi", "--evidence", "e", "--write")).exitCode).toBe(0);
     expect((await regOps("dispose", "--order", "700", "--kind", "shopify_return", "--subject", gid("700"), "--disposition", "historical-settled", "--by", "santi", "--evidence", "e", "--write")).exitCode).toBe(0);
-    expect((await cutoverCli("--phase", "import", "--write")).exitCode).toBe(0);
+    const recorded = await cutoverCli("--phase", "record", "--write", "--json", file("record.json"));
+    expect(recorded.exitCode).toBe(0);
+    // R5-5: the whole report, every row, as JSON.
+    expect(JSON.parse(readFileSync(file("record.json"), "utf8")).phase).toBe("record");
+    // evidence-drift: nothing changed since the capture.
+    expect((await cutoverCli("--phase", "import")).exitCode).toBe(0);
 
     // payment-evidence → bind, on the RE-PRINTED full sheet.
     await advanceThrough("0023");

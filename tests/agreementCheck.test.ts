@@ -22,7 +22,18 @@ vi.mock("react", async (importOriginal) => ({
 }));
 const shopify = vi.hoisted(() => ({ refundable: vi.fn(), skus: vi.fn() }));
 vi.mock("@/lib/fulfillmentLines", () => ({ refundableQuantities: shopify.refundable }));
-vi.mock("@/lib/lifecycle/variantSkus", () => ({ variantSkus: shopify.skus }));
+vi.mock("@/lib/lifecycle/variantSkus", () => {
+  const variantSkus = shopify.skus;
+  // Rev 5 R5-2a: replacementsOf reads the typed form; a throw of the fake is the read failure.
+  const readVariantSkus = async (ids: readonly string[]) => {
+    try {
+      return { ok: true as const, skus: await (variantSkus as any)(ids) };
+    } catch (error: any) {
+      return { ok: false as const, error: String(error?.message ?? error) };
+    }
+  };
+  return { variantSkus, readVariantSkus };
+});
 
 import { checkAgreement, MAX_CUSTOMS_LINES } from "@/lib/lifecycle/agreementCheck";
 import { systemTarget } from "@/lib/server/identity";

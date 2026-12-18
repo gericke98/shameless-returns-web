@@ -26,6 +26,7 @@ import "server-only";
 //   cancel                 the registration command (R3-9): the whole parcel, once
 //   resolve-investigation  settled | disposition:<id> | transferred:<id>, with evidence
 import { randomUUID } from "node:crypto";
+import type { LegacyDeps } from "@/lib/settlement/legacyTerms";
 import { sql, type SQL } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { SystemTarget } from "@/lib/server/identity";
@@ -52,6 +53,7 @@ import {
   notificationBindingRefusal,
   paymentBindingRefusal,
   recordPendingDecisions,
+  type DecisionOutcome,
   type BindingOutcome,
 } from "./cutover";
 import { MEMBERSHIP_CHANGED, registrationLocks, registrationMembers, rowHolders, rowLocks, withFrozenMembers } from "./locks";
@@ -467,8 +469,13 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
 }
 
 /** After the cutover (final schema): every pending decision recorded through the LIVE writer. */
-export async function record(job: SystemTarget, only?: string): Promise<Array<{ decisionId: string; outcome: string }>> {
-  return recordPendingDecisions(job, only);
+export async function record(
+  job: SystemTarget,
+  deps: LegacyDeps,
+  only?: string
+): Promise<Array<DecisionOutcome & { refused: string[] }>> {
+  // Rev 5 R5-2a: a held decision is a refusal, so `registration-ops record` exits 1 (unresolvedOf).
+  return (await recordPendingDecisions(job, deps, only)).map((d) => ({ ...d, refused: d.kind === "held" ? [`decision ${d.decisionId}: ${d.reason}`] : [] }));
 }
 
 /**

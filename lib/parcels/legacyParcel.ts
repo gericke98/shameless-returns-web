@@ -26,17 +26,14 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import { eq, sql, type SQL } from "drizzle-orm";
 import db, { readQuery, writeDb } from "@/db/drizzle";
-import { getFeeTable } from "@/db/fees";
-import { getProducts } from "@/db/queries";
 import { orders, productsOrder } from "@/db/schema";
 import type { WriteCapability } from "@/lib/server/identity";
 import { rowHolders, rowLocks, withFrozenMembers } from "./locks";
 import { withFrozenReturnMethod } from "./frozenReturnMethod";
 import { standingReconciliations, submissionOfRow } from "@/lib/settlement/ledger";
-import type { Product } from "@/types";
 import { holdStartStatement, type Replacement } from "@/lib/stockHolds/start";
 import { noSkuAlert, replacementsOf } from "@/lib/stockHolds/replacements";
-import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
+import { noteQueued, opsAlertStatement } from "@/lib/server/opsAlertOutbox";
 import {
   idListOf,
   legacySubmissionCtes,
@@ -123,8 +120,6 @@ export type LegacyParcelResult =
   | { ok: true; registrationId: string; submissions: string[] }
   | { ok: false; held: string };
 
-const appDeps: LegacyDeps = { feeTable: getFeeTable, catalogue: getProducts as () => Promise<Product[]> };
-
 /** Record an operator's decision (the census sheet row). Nothing links without one. */
 export async function recordParcelDecision(
   cap: WriteCapability,
@@ -167,8 +162,8 @@ async function settledRows(ids: number[]): Promise<Set<number>> {
  * exchange lines are held at Amphora in the same transaction, and the parcel
  * and its submissions record their email language.
  */
-export async function recordLegacyParcel(cap: WriteCapability, decisionId: string): Promise<LegacyParcelResult> {
-  return legacyParcel(cap, decisionId, "final");
+export async function recordLegacyParcel(cap: WriteCapability, decisionId: string, deps: LegacyDeps): Promise<LegacyParcelResult> {
+  return legacyParcel(cap, decisionId, "final", deps);
 }
 
 /**
@@ -179,11 +174,17 @@ export async function recordLegacyParcel(cap: WriteCapability, decisionId: strin
  * 0029 is the one owner of historical stock initialization). See
  * lib/cutover/writerSchema.ts.
  */
-export async function importLegacyParcel(cap: WriteCapability, decisionId: string): Promise<LegacyParcelResult> {
-  return legacyParcel(cap, decisionId, "historical-import");
+export async function importLegacyParcel(cap: WriteCapability, decisionId: string, deps: LegacyDeps): Promise<LegacyParcelResult> {
+  return legacyParcel(cap, decisionId, "historical-import", deps);
 }
 
-async function legacyParcel(cap: WriteCapability, decisionId: string, schema: WriterSchema): Promise<LegacyParcelResult> {
+/**
+ * Rev 5 R5-1: `deps` (the fee table and the catalogue legacy terms price
+ * with) come from the ENTRY POINT — the CLIs read them once per run
+ * (lib/parcels/providers.ts loadLegacyDeps) — never a module constant: the
+ * app's Next-cached reader cannot run outside a Next request (F-B8-1).
+ */
+async function legacyParcel(cap: WriteCapability, decisionId: string, schema: WriterSchema, deps: LegacyDeps): Promise<LegacyParcelResult> {
   const [decision] = rowsOf(
     await readQuery(sql`SELECT id, order_id, payload, decided_by FROM parcel_decisions WHERE id = ${decisionId}`)
   );
@@ -255,7 +256,7 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
     }
   }
   for (const { gid, rows: basket } of baskets) {
-    const built = await legacyTerms(order, basket, all, appDeps);
+    const built = await legacyTerms(order, basket, all, deps);
     if (!built.ok) return built;
     const submissionId = randomUUID();
     const basketIds = basket.map((r) => r.id);
@@ -269,9 +270,11 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
     // The historical import holds nothing: the backfill after drizzle/0029 owns
     // historical stock initialization (lib/cutover/writerSchema.ts).
     if (schema === "final") {
-      const { replacements, noSku } = await replacementsOf(
+      const skus = await replacementsOf(
         built.terms.lines.map((l) => ({ productsorderId: l.productsorder_id, action: l.action, newVariantId: l.new_variant_id }))
       );
+      if (!skus.ok) return { ok: false, held: `replacement-skus-unreadable:${skus.error}` };
+      const { replacements, noSku } = skus;
       unheld.push(...noSku);
       holdStarts.push(holdStartStatement(submissionId, orderId, replacements satisfies Replacement[], sql`true`));
     }
@@ -399,6 +402,10 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
         ? sql`UPDATE return_labels SET registration_id = ${registrationId}
                WHERE id = ${payload.labelId} AND order_id = ${orderId} AND registration_id IS NULL`
         : sql`SELECT 1`,
+      // Rev 5 R5-2a: the no-SKU alert commits WITH the acceptance it reports
+      // (the holds' reserves are started by lifecycle recovery's unplanned
+      // phase: this writer holds no order credential to start them itself).
+      ...(unheld.length > 0 ? [opsAlertStatement(noSkuAlert(orderId, unheld))] : []),
     ]));
     // A submission came to hold one of the rows after the freeze: nothing
     // written; the decision stays held and is recorded on its next run.
@@ -412,12 +419,12 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
     const constraint = error?.constraint ?? error?.cause?.constraint;
     if (code === "23505" && constraint === "submission_lines_one_holder") return { ok: false, held: "line-held-by-another-submission" };
     if (code === "23505" && constraint === "parcel_lines_one_live_parcel") return { ok: false, held: "row-in-another-live-parcel" };
-    if (code === "23505" || code === "23503") return { ok: false, held: `registration-contended:${constraint ?? code}` };
+    // Rev 5 R5-2a: only the NAMED domain constraints are a decision's
+    // refusal; any other unique / foreign-key violation is a defect and ends
+    // the pass (nothing of this decision was written: one transaction).
     throw error;
   }
-  // The holds' reserves are started by lifecycle recovery's unplanned phase
-  // (this writer holds no order credential to start them itself).
-  if (unheld.length > 0) await enqueueOpsAlert(noSkuAlert(orderId, unheld));
+  if (unheld.length > 0) noteQueued(noSkuAlert(orderId, unheld));
   const linked = rowsOf(
     await readQuery(sql`SELECT submission_id FROM registration_links WHERE registration_id = ${registrationId} ORDER BY submission_id`)
   ).map((r) => String(r.submission_id));

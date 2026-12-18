@@ -67,9 +67,18 @@ vi.mock("@/db/queries", async (importOriginal) => ({
     Object.fromEntries(ids.map((id) => [String(id).replace(/^gid:\/\/shopify\/ProductVariant\//, ""), SKU])),
   getReturnStatusesByIds: async (ids: string[]) => Object.fromEntries(ids.map((id) => [id, "OPEN"])),
 }));
-vi.mock("@/lib/lifecycle/variantSkus", () => ({
-  variantSkus: async (ids: readonly string[]) => Object.fromEntries(ids.map((id) => [id, SKU])),
-}));
+vi.mock("@/lib/lifecycle/variantSkus", () => {
+  const variantSkus = async (ids: readonly string[]) => Object.fromEntries(ids.map((id) => [id, SKU]));
+  // Rev 5 R5-2a: replacementsOf reads the typed form; a throw of the fake is the read failure.
+  const readVariantSkus = async (ids: readonly string[]) => {
+    try {
+      return { ok: true as const, skus: await (variantSkus as any)(ids) };
+    } catch (error: any) {
+      return { ok: false as const, error: String(error?.message ?? error) };
+    }
+  };
+  return { variantSkus, readVariantSkus };
+});
 vi.mock("@/lib/server/amphora", () => ({
   getAmphoraReturnsByIds: async (ids: string[]) => world.amphora.filter((r) => ids.includes(r.id)),
 }));

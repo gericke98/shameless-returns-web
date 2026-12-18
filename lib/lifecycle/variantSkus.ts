@@ -33,37 +33,58 @@ const PAGE = 40;
 const GID = "gid://shopify/ProductVariant/";
 const numeric = (id: string) => String(id).replace(/^gid:\/\/shopify\/ProductVariant\//, "");
 
+/** Rev 5 R5-2a: a SKU read's typed answer — authoritative (absence included) or unreadable. */
+export type VariantSkusRead = { ok: true; skus: Record<string, string> } | { ok: false; error: string };
+
+/** The transport's own failures (undici's `fetch failed`, a timeout or abort): the provider did not answer. */
+const transportFailure = (error: any) =>
+  (error instanceof TypeError && /fetch failed/.test(String(error.message))) || error?.name === "TimeoutError" || error?.name === "AbortError";
+
 /**
- * The SKU of each variant (numeric id or GID), keyed by the numeric id. A
- * variant absent from the map is one Shopify AUTHORITATIVELY answered with no
- * SKU (see above); a read that could not establish that throws.
+ * The SKU of each variant (numeric id or GID), keyed by the numeric id, as a
+ * typed answer. A variant absent from `skus` is one Shopify AUTHORITATIVELY
+ * answered with no SKU (see above); anything that could not establish that —
+ * the transport included — is `ok: false`. Configuration and programming
+ * errors still throw.
  */
-export async function variantSkus(variantIds: readonly string[]): Promise<Record<string, string>> {
+export async function readVariantSkus(variantIds: readonly string[]): Promise<VariantSkusRead> {
   const ids = Array.from(new Set(variantIds.map(numeric))).filter(Boolean);
   const skus: Record<string, string> = {};
   for (let i = 0; i < ids.length; i += PAGE) {
     const asked = ids.slice(i, i + PAGE).map((id) => `${GID}${id}`);
-    const { status, body } = await shopifyGraphQL(VARIANT_SKUS, { ids: asked });
-    if (status < 200 || status >= 300) throw new Error(`variantSkus: Shopify answered HTTP ${status}`);
-    if (body?.errors) throw new Error(`variantSkus: GraphQL errors ${JSON.stringify(body.errors)}`);
+    let answer: Awaited<ReturnType<typeof shopifyGraphQL>>;
+    try {
+      answer = await shopifyGraphQL(VARIANT_SKUS, { ids: asked });
+    } catch (error: any) {
+      if (transportFailure(error)) return { ok: false, error: `variantSkus: no answer (${error?.name ?? "error"}: ${error?.message ?? ""})` };
+      throw error;
+    }
+    const { status, body } = answer;
+    if (status < 200 || status >= 300) return { ok: false, error: `variantSkus: Shopify answered HTTP ${status}` };
+    if (body?.errors) return { ok: false, error: `variantSkus: GraphQL errors ${JSON.stringify(body.errors)}` };
     const nodes = body?.data?.nodes;
     if (!Array.isArray(nodes) || nodes.length !== asked.length) {
-      throw new Error(
-        `variantSkus: incomplete answer (asked ${asked.length} ids, got ${Array.isArray(nodes) ? nodes.length : "no"} nodes)`
-      );
+      return { ok: false, error: `variantSkus: incomplete answer (asked ${asked.length} ids, got ${Array.isArray(nodes) ? nodes.length : "no"} nodes)` };
     }
-    nodes.forEach((node: any, n: number) => {
-      if (node === null) return; // no node with this id
-      if (node?.id === undefined) return; // a node, but not a ProductVariant
-      if (node.id !== asked[n]) {
-        throw new Error(`variantSkus: node ${n} answers ${JSON.stringify(node.id)}, asked ${asked[n]}`);
-      }
-      if (node.sku === null || node.sku === "") return; // the variant has no SKU
-      if (typeof node.sku !== "string") {
-        throw new Error(`variantSkus: incomplete answer for ${asked[n]}: ${JSON.stringify(node)}`);
-      }
+    for (let n = 0; n < nodes.length; n += 1) {
+      const node: any = nodes[n];
+      if (node === null) continue; // no node with this id
+      if (node?.id === undefined) continue; // a node, but not a ProductVariant
+      if (node.id !== asked[n]) return { ok: false, error: `variantSkus: node ${n} answers ${JSON.stringify(node.id)}, asked ${asked[n]}` };
+      if (node.sku === null || node.sku === "") continue; // the variant has no SKU
+      if (typeof node.sku !== "string") return { ok: false, error: `variantSkus: incomplete answer for ${asked[n]}: ${JSON.stringify(node)}` };
       skus[numeric(asked[n])] = node.sku;
-    });
+    }
   }
-  return skus;
+  return { ok: true, skus };
+}
+
+/**
+ * The same read for a lifecycle STEP: a read failure throws an ordinary
+ * Error, so the step retries and nothing is refused (the contract above).
+ */
+export async function variantSkus(variantIds: readonly string[]): Promise<Record<string, string>> {
+  const read = await readVariantSkus(variantIds);
+  if (!read.ok) throw new Error(read.error);
+  return read.skus;
 }

@@ -34,9 +34,18 @@ vi.mock("@/lib/settlement/shopify", async (importOriginal) => {
 });
 vi.mock("@/lib/server/opsAlertOutbox", () => ({ enqueueOpsAlerts: async () => ({ failed: 0 }), enqueueOpsAlert: async () => true }));
 // Exchange reservation plan R2-1: the replacement's SKU, on the lifecycle's own read.
-vi.mock("@/lib/lifecycle/variantSkus", () => ({
-  variantSkus: async (ids: readonly string[]) => Object.fromEntries(ids.map((id) => [id.split("/").pop()!, `SKU-R${id.split("/").pop()}`])),
-}));
+vi.mock("@/lib/lifecycle/variantSkus", () => {
+  const variantSkus = async (ids: readonly string[]) => Object.fromEntries(ids.map((id) => [id.split("/").pop()!, `SKU-R${id.split("/").pop()}`]));
+  // Rev 5 R5-2a: replacementsOf reads the typed form; a throw of the fake is the read failure.
+  const readVariantSkus = async (ids: readonly string[]) => {
+    try {
+      return { ok: true as const, skus: await (variantSkus as any)(ids) };
+    } catch (error: any) {
+      return { ok: false as const, error: String(error?.message ?? error) };
+    }
+  };
+  return { variantSkus, readVariantSkus };
+});
 
 const q = async (sql: string, params: any[] = []) => (await env.pg.query<any>(sql, params)).rows;
 const CUSTOMER = "gid://shopify/Customer/1";

@@ -40,7 +40,18 @@ vi.mock("@/db/queries", async (importOriginal) => ({
   shopifyGraphQL: shopify.graphql,
   getOrderTotal: shopify.total,
 }));
-vi.mock("@/lib/lifecycle/variantSkus", () => ({ variantSkus: shopify.skus }));
+vi.mock("@/lib/lifecycle/variantSkus", () => {
+  const variantSkus = shopify.skus;
+  // Rev 5 R5-2a: replacementsOf reads the typed form; a throw of the fake is the read failure.
+  const readVariantSkus = async (ids: readonly string[]) => {
+    try {
+      return { ok: true as const, skus: await (variantSkus as any)(ids) };
+    } catch (error: any) {
+      return { ok: false as const, error: String(error?.message ?? error) };
+    }
+  };
+  return { variantSkus, readVariantSkus };
+});
 const refundable = vi.hoisted(() => ({ fn: vi.fn() }));
 vi.mock("@/lib/fulfillmentLines", () => ({ refundableQuantities: refundable.fn }));
 vi.mock("@/lib/server/replacementOrder", () => ({

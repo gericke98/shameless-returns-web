@@ -13,6 +13,7 @@ import { buildAgreement, type Agreement } from "@/lib/agreement";
 import { lineTotalCents, valueSelection } from "@/lib/basket";
 import { feeLegsForOrder } from "@/lib/feeLegs";
 import { resolveFee, type FeeTable } from "@/lib/fees";
+import { indexCatalogue } from "@/lib/replacementPricing";
 import type { OrderItem, Product } from "@/types";
 import { readReturnFacts } from "./facts";
 import { returnOwnerProblem } from "./returnOwnership";
@@ -95,6 +96,19 @@ export async function legacyTerms(
 
   const catalogue = await deps.catalogue();
   const valued = valueSelection(basket as unknown as OrderItem[], all as unknown as OrderItem[], catalogue);
+  // Rev 5 R5-1a (Codex round 2): a replacement the catalogue read cannot
+  // price is never a price — the basket is held for a person. Two cases:
+  // priced from the order median or from nothing (`degraded`), and a
+  // replacement variant ABSENT from the catalogue read (or not named), which
+  // the pricing rule would otherwise silently price at the paid price.
+  const index = indexCatalogue(catalogue);
+  const unpriced = basket
+    .filter((r) => r.action === "CAMBIO" && (!r.new_variant_id || index.priceOf(String(r.new_variant_id)) === null))
+    .map((r) => r.id);
+  if (unpriced.length > 0) return { ok: false, held: `valuation-incomplete:${unpriced.join(",")}` };
+  if (valued.degraded) {
+    return { ok: false, held: `valuation-degraded:${valued.lines.filter((l) => l.degraded).map((l) => l.id).join(",")}` };
+  }
   const legs = feeLegsForOrder(await deps.feeTable(), order);
   const fee = resolveFee(legs, valued);
   const agreement = buildAgreement({

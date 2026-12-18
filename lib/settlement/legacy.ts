@@ -22,12 +22,9 @@ import { and, eq, sql } from "drizzle-orm";
 import type { VerifiedOrderId } from "@/lib/server/identity";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
-import { getFeeTable } from "@/db/fees";
-import { getProducts } from "@/db/queries";
 import { orders, productsOrder } from "@/db/schema";
-import type { Product } from "@/types";
 import { approvalsOf, standingReconciliations, submissionOfRow, type ApprovalBasis } from "./ledger";
-import { liveParcelOfRow, recordLegacyParcel } from "@/lib/parcels/legacyParcel";
+import { liveParcelOfRow } from "@/lib/parcels/legacyParcel";
 import { withFrozenReturnMethod } from "@/lib/parcels/frozenReturnMethod";
 import { isReconciled } from "@/lib/submissionStates";
 import { holdStartStatement } from "@/lib/stockHolds/start";
@@ -49,8 +46,6 @@ export type { LegacyDeps } from "./legacyTerms";
 export type SubmissionLookup = { ok: true; submissionId: string } | { ok: false; held: string };
 
 type Order = typeof orders.$inferSelect;
-
-const appDeps: LegacyDeps = { feeTable: getFeeTable, catalogue: getProducts as () => Promise<Product[]> };
 
 /**
  * A line another submission holds (drizzle/0017 `submission_lines_one_holder`,
@@ -147,9 +142,11 @@ export async function recordApprovedLegacySubmission(cap: WriteCapability, appro
   // every acceptance writer; here every line is APPROVED (money only), so
   // exchangeLineEnded holds for each and it holds nothing (so a replacement
   // with no SKU, which could not be held, is no news here).
-  const { replacements } = await replacementsOf(
+  const skus = await replacementsOf(
     built.terms.lines.map((l) => ({ productsorderId: l.productsorder_id, action: l.action, newVariantId: l.new_variant_id }))
   );
+  if (!skus.ok) return { ok: false, held: `replacement-skus-unreadable:${skus.error}` };
+  const { replacements } = skus;
   const records = approvals.map((a) => ({
     productsorder_id: a.productsorderId,
     basis: a.basis,

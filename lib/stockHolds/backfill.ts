@@ -46,12 +46,23 @@ export type BackfillDecision =
   | { line: BackfillLine; verdict: "no-sku" }
   | { line: BackfillLine; verdict: "too-old" };
 /** Why nothing was planned — typed (R2-8): the stock failure stays structured and redacted to the script's edge. */
-export type BackfillRefusal = { kind: "amphora-unreadable"; failure: StockFailure } | { kind: "no-accepted-at"; submissionId: string };
+export type BackfillRefusal =
+  | { kind: "amphora-unreadable"; failure: StockFailure }
+  | { kind: "no-accepted-at"; submissionId: string }
+  /** Rev 5 R5-2a: Shopify could not answer the replacement SKUs (never read as "no SKU"). */
+  | { kind: "skus-unreadable"; detail: string };
 export type BackfillPlan = { ok: true; decisions: BackfillDecision[] } | { ok: false; refusal: BackfillRefusal };
 
 /** The refusal as the operator reads it (presentation only). */
 export function renderBackfillRefusal(r: BackfillRefusal): string {
-  return r.kind === "amphora-unreadable" ? `amphora-unreadable:${stockFailureReason(r.failure)}` : `no-accepted-at:${r.submissionId}`;
+  switch (r.kind) {
+    case "amphora-unreadable":
+      return `amphora-unreadable:${stockFailureReason(r.failure)}`;
+    case "no-accepted-at":
+      return `no-accepted-at:${r.submissionId}`;
+    case "skus-unreadable":
+      return `skus-unreadable:${r.detail}`;
+  }
 }
 
 /** The open accepted exchange lines with no hold ever, oldest acceptance first. */
@@ -84,9 +95,11 @@ async function candidates(): Promise<BackfillLine[]> {
 export async function planBackfill(): Promise<BackfillPlan> {
   const lines = await candidates();
   if (lines.length === 0) return { ok: true, decisions: [] };
-  const { replacements } = await replacementsOf(
+  const skus = await replacementsOf(
     lines.map((l) => ({ productsorderId: l.productsorderId, action: "CAMBIO", newVariantId: l.newVariantId }))
   );
+  if (!skus.ok) return { ok: false, refusal: { kind: "skus-unreadable", detail: skus.error } };
+  const { replacements } = skus;
   // A productsorder row is a line of only one live submission: its SKU is the row's.
   const skuOfRow = new Map(replacements.map((r) => [r.productsorderId, r.sku]));
   // Every open promise (unheld), read once with the candidates.

@@ -63,6 +63,8 @@ import { milestoneKey, type JourneyMilestone } from "@/lib/registrationFacts";
 import { acceptTrackingNumber } from "@/lib/trackingNumber";
 import type { TrackingKey } from "@/lib/trackingUpdate";
 import { importLegacyParcel, recordLegacyParcel, type ManifestLine } from "./legacyParcel";
+import type { LegacyDeps } from "@/lib/settlement/legacyTerms";
+import { amphoraOrderIdFromShopifyId } from "@/lib/server/amphora";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -81,28 +83,57 @@ export type StripePaymentRead = {
 export type ImportProviders = {
   /** Every Shopify return of the order (all pages), each with its manifest; or why it could not be read. */
   orderReturns(orderGid: string): Promise<{ ok: true; returns: ShopifyReturnRead[] } | { ok: false; error: string }>;
-  /** Complete reads (lib/server/amphoraListing.ts): every page, or a thrown typed failure. */
+  /**
+   * Complete reads (lib/server/amphoraListing.ts): every page of every chunk
+   * (Rev 5 R5-4: any number of names / ids; the provider chunks at the spec's
+   * 50), or a thrown typed failure.
+   */
   amphoraByOrderNames(names: string[]): Promise<ListedReturn[]>;
   amphoraByIds(ids: string[]): Promise<ListedReturn[]>;
+};
+/** The record phase's input (Rev 5 R5-1): the legacy pricing inputs, read once per run by the entry point. */
+export type RecordProviders = {
+  legacyDeps(): Promise<LegacyDeps>;
 };
 /** The payments phase's read (after drizzle/0023). */
 export type PaymentProviders = {
   /** Stripe's PaymentIntent, read by its id (Q1); or why it could not be read. */
   paymentIntent(id: string): Promise<{ ok: true; intent: StripePaymentRead } | { ok: false; error: string }>;
 };
-export type CutoverProviders = ImportProviders & PaymentProviders;
+export type CutoverProviders = ImportProviders & PaymentProviders & RecordProviders;
 
 export const orderGidOf = (orderId: string) => `gid://shopify/Order/${orderId}`;
+
+/**
+ * Rev 5 R5-3 (F-B8-2): an order the old code told the customer about — the
+ * exact predicate under which `snapshotOrders` copies notification history.
+ */
+export const NOTIFIED = (o: SQL) => sql`(${o}.last_tracking_key IS NOT NULL OR COALESCE(${o}.tracking_nudge_stage, 0) > 0)`;
+
+/**
+ * THE definition of "an order with return state" (Rev 5 R5-3): a confirmed
+ * row, a shipment, a label, a locator, or a notification it sent. The census
+ * and postcondition (g) both read it, so no order the gate checks can be left
+ * out of the census. A submission that was only abandoned or cancelled is not
+ * return state: it left nothing to snapshot.
+ */
+export const RETURN_STATE = (o: SQL) => sql`(
+  EXISTS (SELECT 1 FROM productsorder p WHERE p.order_id = ${o}.id AND p.confirmed = true)
+  OR EXISTS (SELECT 1 FROM return_shipments sh WHERE sh.order_id = ${o}.id)
+  OR EXISTS (SELECT 1 FROM return_labels l WHERE l.order_id = ${o}.id)
+  OR ${o}.locator IS NOT NULL
+  OR ${NOTIFIED(o)})`;
+
+/** An order's capture (Rev 5 R5-3a): its `order_returns` item, committed in ONE transaction with everything read for it. */
+const CAPTURED = (orderId: SQL) =>
+  sql`EXISTS (SELECT 1 FROM cutover_evidence e WHERE e.subject_kind = 'order_returns' AND e.subject_id = ${orderId})`;
 
 /** Every order with any return state. */
 export async function censusOrders(only?: string): Promise<Array<{ id: string; orderNumber: string | null }>> {
   return rowsOf(
     await readQuery(sql`
       SELECT o.id, o.order_number FROM orders o
-       WHERE (EXISTS (SELECT 1 FROM productsorder p WHERE p.order_id = o.id AND p.confirmed = true)
-              OR EXISTS (SELECT 1 FROM return_shipments sh WHERE sh.order_id = o.id)
-              OR EXISTS (SELECT 1 FROM return_labels l WHERE l.order_id = o.id)
-              OR o.locator IS NOT NULL)
+       WHERE ${RETURN_STATE(sql`o`)}
          ${only ? sql`AND o.id = ${only}` : sql``}
        ORDER BY o.id`)
   ).map((r) => ({ id: String(r.id), orderNumber: r.order_number ? String(r.order_number) : null }));
@@ -115,19 +146,90 @@ export type EvidenceItem = {
   payload: unknown;
 };
 
+/** Why one order could not be captured: typed, so the pass reports it and stores nothing for that order. */
+export type CaptureFailure = { orderId: string; reason: "shopify-unreadable" | "no-order-name" | "amphora-by-id-mismatch" | "not-captured"; detail: string };
+
 /**
- * Read one order's parcel evidence (import phase: Shopify returns, Amphora
- * records, labels). Throws when a read the decision depends on fails: no
- * partial census.
+ * Rev 5 R5-4a: Amphora for the WHOLE census, in as few reads as the spec
+ * allows — every name, then every owned id (the provider chunks at 50).
+ * Ownership is the provider's ORDER reference: a record belongs to order X
+ * iff its `order_id` is `SHP <X>` (lib/server/amphora.ts
+ * amphoraOrderIdFromShopifyId). `external_id` is the RETURN's external id (our
+ * Shopify order id before F4, a submission id under F4): it never routes
+ * (Codex round 2, D1-A). An order with no name cannot be discovered by name:
+ * its capture fails (`no-order-name`), never "no Amphora records". The by-id read (the truth) must answer exactly the ids asked, each
+ * with the same owner. Names only discover candidates. A failed listing
+ * throws its typed failure (nothing stored); a contradiction fails only its
+ * order.
+ */
+export async function readAmphoraForCensus(
+  providers: ImportProviders,
+  orders: ReadonlyArray<{ id: string; orderNumber: string | null }>
+): Promise<{ byOrder: Map<string, ListedReturn[]>; failed: CaptureFailure[] }> {
+  const ownerOf = new Map(orders.map((o) => [amphoraOrderIdFromShopifyId(o.id), o.id] as const));
+  const names = Array.from(new Set(orders.flatMap((o) => (o.orderNumber ? [o.orderNumber] : [])))).sort();
+  const failed = new Map<string, CaptureFailure>();
+  const fail = (f: CaptureFailure) => {
+    if (!failed.has(f.orderId)) failed.set(f.orderId, f);
+  };
+  for (const o of orders) if (!o.orderNumber) fail({ orderId: o.id, reason: "no-order-name", detail: "orders.order_number is empty" });
+  const candidates = new Map<string, ListedReturn>();
+  for (const r of names.length ? await providers.amphoraByOrderNames(names) : []) {
+    const owner = ownerOf.get(String(r.order_id));
+    if (!owner) continue; // listed under one of our names, but another Amphora order's record
+    const prior = candidates.get(String(r.id));
+    if (prior && JSON.stringify(prior) !== JSON.stringify(r)) {
+      fail({ orderId: owner, reason: "amphora-by-id-mismatch", detail: `record ${r.id} differs between two name reads` });
+    }
+    candidates.set(String(r.id), r);
+  }
+  const ids = Array.from(candidates.keys()).sort();
+  const truth = new Map<string, ListedReturn>();
+  for (const r of ids.length ? await providers.amphoraByIds(ids) : []) {
+    const prior = truth.get(String(r.id));
+    if (prior && JSON.stringify(prior) !== JSON.stringify(r)) {
+      const owner = ownerOf.get(String(candidates.get(String(r.id))?.order_id ?? r.order_id));
+      if (owner) fail({ orderId: owner, reason: "amphora-by-id-mismatch", detail: `record ${r.id} differs between two id reads` });
+    }
+    truth.set(String(r.id), r);
+  }
+  for (const id of Array.from(truth.keys())) {
+    if (!candidates.has(id)) {
+      const owner = ownerOf.get(String(truth.get(id)!.order_id));
+      if (owner) fail({ orderId: owner, reason: "amphora-by-id-mismatch", detail: `record ${id} answered but not asked` });
+    }
+  }
+  const byOrder = new Map<string, ListedReturn[]>();
+  for (const id of ids) {
+    const owner = ownerOf.get(String(candidates.get(id)!.order_id))!;
+    const r = truth.get(id);
+    if (!r) {
+      fail({ orderId: owner, reason: "amphora-by-id-mismatch", detail: `record ${id} missing from its by-id read` });
+      continue;
+    }
+    if (String(r.order_id) !== String(candidates.get(id)!.order_id)) {
+      fail({ orderId: owner, reason: "amphora-by-id-mismatch", detail: `record ${id}: order_id ${candidates.get(id)!.order_id} by name, ${r.order_id} by id` });
+      continue;
+    }
+    byOrder.set(owner, [...(byOrder.get(owner) ?? []), r]);
+  }
+  return { byOrder, failed: Array.from(failed.values()) };
+}
+
+/**
+ * One order's parcel evidence (import phase: Shopify returns, its Amphora
+ * records as `readAmphoraForCensus` owned them, labels). The `order_returns`
+ * item is LAST: it is the capture marker, stored in the same transaction as
+ * the rest (`captureOrder`).
  */
 export async function readEvidence(
   providers: ImportProviders,
-  order: { id: string; orderNumber: string | null }
-): Promise<EvidenceItem[]> {
+  order: { id: string; orderNumber: string | null },
+  amphora: readonly ListedReturn[]
+): Promise<{ ok: true; items: EvidenceItem[] } | { ok: false; failure: CaptureFailure }> {
   const items: EvidenceItem[] = [];
   const shopify = await providers.orderReturns(orderGidOf(order.id));
-  if (!shopify.ok) throw new Error(`order ${order.id}: Shopify returns unreadable (${shopify.error})`);
-  items.push({ orderId: order.id, kind: "order_returns", id: order.id, payload: { returns: shopify.returns.map((r) => r.id) } });
+  if (!shopify.ok) return { ok: false, failure: { orderId: order.id, reason: "shopify-unreadable", detail: shopify.error } };
   for (const r of shopify.returns) {
     items.push({
       orderId: order.id,
@@ -136,14 +238,7 @@ export async function readEvidence(
       payload: { orderGid: orderGidOf(order.id), status: r.status, lines: r.lines },
     });
   }
-  // Amphora: by name (it lags), then EACH by id (the truth); RET records name
-  // the order in their `order_id` field.
-  const byName = order.orderNumber ? await providers.amphoraByOrderNames([order.orderNumber]) : [];
-  const ids = Array.from(
-    new Set(byName.filter((r) => String(r.order_id ?? "") === `SHP ${order.id}` || String(r.external_id ?? "") === order.id).map((r) => String(r.id)))
-  ).sort();
-  const byId = ids.length ? await providers.amphoraByIds(ids) : [];
-  for (const r of byId) items.push({ orderId: order.id, kind: "amphora_record", id: String(r.id), payload: r });
+  for (const r of amphora) items.push({ orderId: order.id, kind: "amphora_record", id: String(r.id), payload: r });
   const labels = rowsOf(
     await readQuery(sql`SELECT id, tracking_number, shipment_id, registration_id, created_at FROM return_labels WHERE order_id = ${order.id} ORDER BY id`)
   );
@@ -155,7 +250,53 @@ export async function readEvidence(
       payload: { trackingNumber: l.tracking_number, shipmentId: l.shipment_id, createdAt: l.created_at },
     });
   }
-  return items;
+  items.push({ orderId: order.id, kind: "order_returns", id: order.id, payload: { returns: shopify.returns.map((r) => r.id) } });
+  return { ok: true, items };
+}
+
+/**
+ * Rev 5 R5-4b (Codex round 2, D4-A): drift of a CAPTURED order. Stops the
+ * cutover on any change of MEMBERSHIP (a Shopify return or Amphora record read
+ * now but not captured, or captured but no longer read), OWNERSHIP (the
+ * return's order; the Amphora record's `order_id` / `external_id`) or a
+ * DECISION-RELEVANT fact (a Shopify manifest; an Amphora record's items, by
+ * SKU and quantity). Excluded, explicitly, only what refresh owns once the
+ * registration is live (lib/parcels/refresh.ts): the Amphora status, carrier,
+ * carrier number and URL, the `time*` stamps and `quantity_received`; and the
+ * Shopify return's status, which the live system reads at use.
+ */
+export const DRIFT_FACTS = {
+  shopify_return: (p: any) => ({
+    orderGid: p?.orderGid ?? null,
+    lines: [...(p?.lines ?? [])].map((l: any) => [l.returnLineItemId, l.quantity, l.sku]).sort(),
+  }),
+  amphora_record: (p: any) => ({
+    order_id: p?.order_id ?? null,
+    external_id: p?.external_id ?? null,
+    items: [...(p?.items ?? [])].map((i: any) => [i.sku ?? null, String(i.quantity)]).sort(),
+  }),
+} as const;
+
+export async function evidenceDrift(orderId: string, items: readonly EvidenceItem[]): Promise<string[]> {
+  const stored = rowsOf(
+    await readQuery(sql`SELECT subject_kind, subject_id, payload FROM cutover_evidence
+                         WHERE order_id = ${orderId} AND subject_kind IN ('shopify_return', 'amphora_record')`)
+  );
+  const key = (kind: string, id: string) => `${kind}:${id}`;
+  const storedMap = new Map(stored.map((r) => [key(String(r.subject_kind), String(r.subject_id)), { kind: String(r.subject_kind), payload: r.payload }]));
+  const readMap = new Map(
+    items.filter((i) => i.kind === "shopify_return" || i.kind === "amphora_record").map((i) => [key(i.kind, i.id), { kind: i.kind, payload: i.payload as any }])
+  );
+  const out: string[] = [];
+  for (const k of Array.from(readMap.keys())) if (!storedMap.has(k)) out.push(`new ${k}`);
+  for (const k of Array.from(storedMap.keys())) if (!readMap.has(k)) out.push(`vanished ${k}`);
+  for (const [k, now] of Array.from(readMap.entries())) {
+    const then = storedMap.get(k);
+    if (!then) continue;
+    const facts = DRIFT_FACTS[now.kind as keyof typeof DRIFT_FACTS];
+    if (JSON.stringify(facts(then.payload)) !== JSON.stringify(facts(now.payload))) out.push(`changed ${k}`);
+  }
+  return out;
 }
 
 /**
@@ -189,10 +330,28 @@ export async function storeEvidence(job: SystemTarget, items: readonly EvidenceI
   return written;
 }
 
-/** The order-level snapshot and notification history — each write-once (a rerun changes nothing). */
-export async function snapshotOrders(job: SystemTarget, orderIds: readonly string[]): Promise<void> {
-  for (const orderId of orderIds) {
-    await writeDb(job).execute(sql`
+/**
+ * Rev 5 R5-3a: ONE order's capture in ONE transaction — its evidence items,
+ * its snapshot and notification history, and its `order_returns` marker — so
+ * the marker exists only with everything read for it. An order already
+ * captured is not rewritten (write-once): the caller reports its drift instead.
+ */
+export async function captureOrder(job: SystemTarget, orderId: string, items: readonly EvidenceItem[]): Promise<number> {
+  const inserts = items.map(
+    (item) => sql`
+      INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload)
+      VALUES (${item.orderId}, ${item.kind}, ${item.id}, ${JSON.stringify(item.payload)}::jsonb)
+      ON CONFLICT (subject_kind, subject_id) DO NOTHING
+      RETURNING id`
+  );
+  const results = await writeDb(job).transact([...inserts, ...snapshotStatements(orderId)]);
+  return (results as any[]).slice(0, inserts.length).reduce((n, r) => n + rowsOf(r).length, 0);
+}
+
+/** The order-level snapshot and notification history statements — each write-once (a rerun changes nothing). */
+function snapshotStatements(orderId: string): SQL[] {
+  return [
+    sql`
       INSERT INTO order_return_snapshots (order_id, order_columns, labels)
       SELECT o.id,
              jsonb_build_object('locator', o.locator, 'carrier', o.carrier, 'carrier_url', o.carrier_url,
@@ -207,16 +366,21 @@ export async function snapshotOrders(job: SystemTarget, orderIds: readonly strin
                                                            'shipment_id', l.shipment_id) ORDER BY l.id)
                          FROM return_labels l WHERE l.order_id = o.id), '[]'::jsonb)
         FROM orders o WHERE o.id = ${orderId}
-      ON CONFLICT (order_id) DO NOTHING`);
+      ON CONFLICT (order_id) DO NOTHING`,
     // Verbatim, and UNBOUND (Codex F16): which parcel a past notification was
     // about is not inferred from a locator match — no decision binds it here.
-    await writeDb(job).execute(sql`
+    sql`
       INSERT INTO notification_history (order_id, registration_id, key, locator, nudge_stage, source)
       SELECT o.id, NULL::uuid, o.last_tracking_key, o.last_tracking_locator, COALESCE(o.tracking_nudge_stage, 0), 'orders'
         FROM orders o
-       WHERE o.id = ${orderId} AND (o.last_tracking_key IS NOT NULL OR o.tracking_nudge_stage > 0)
-      ON CONFLICT (order_id) DO NOTHING`);
-  }
+       WHERE o.id = ${orderId} AND ${NOTIFIED(sql`o`)}
+      ON CONFLICT (order_id) DO NOTHING`,
+  ];
+}
+
+/** The order-level snapshot and notification history, outside a capture (write-once). */
+export async function snapshotOrders(job: SystemTarget, orderIds: readonly string[]): Promise<void> {
+  for (const orderId of orderIds) await writeDb(job).transact(snapshotStatements(orderId));
 }
 
 /**
@@ -266,35 +430,83 @@ export async function recordSelfAttempts(job: SystemTarget, orderIds: readonly s
 }
 
 /**
+ * One pending decision's outcome (Rev 5 R5-2a), typed: recorded with its
+ * registration, or held with its reason code (`<code>:<detail>`).
+ */
+export type DecisionOutcome = {
+  decisionId: string;
+  orderId: string;
+  kind: "recorded" | "held";
+  registrationId: string | null;
+  reason: string | null;
+  /** The same, as one line for the CLI. */
+  outcome: string;
+};
+
+/**
  * Every decision with no registration yet, through the HISTORICAL IMPORT
  * writer (each its own transaction) — the import phase, before drizzle/0019.
  */
-export async function importPendingDecisions(job: SystemTarget, only?: string): Promise<Array<{ decisionId: string; outcome: string }>> {
-  return pendingDecisions(job, importLegacyParcel, only);
+export async function importPendingDecisions(job: SystemTarget, deps: LegacyDeps, only?: string): Promise<DecisionOutcome[]> {
+  return pendingDecisions(job, importLegacyParcel, deps, only);
 }
 
 /** The same through the LIVE writer (final schema): `registration-ops record` after the cutover. */
-export async function recordPendingDecisions(job: SystemTarget, only?: string): Promise<Array<{ decisionId: string; outcome: string }>> {
-  return pendingDecisions(job, recordLegacyParcel, only);
+export async function recordPendingDecisions(job: SystemTarget, deps: LegacyDeps, only?: string): Promise<DecisionOutcome[]> {
+  return pendingDecisions(job, recordLegacyParcel, deps, only);
 }
 
+/**
+ * Rev 5 R5-2a (Codex round 2, D2 — B taken tonight, see the plan): a decision
+ * with no registration is TERMINAL when an operator disposed EVERY subject it
+ * names — each Shopify return, its Amphora record and its label — each
+ * disposition of the decision's own order. Explicit data with stable ids; a
+ * terminal decision is no longer selected, never held forever.
+ */
+export const decisionTerminal = (d: SQL) => sql`(
+  NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(${d}.payload -> 'returns') AS ret(id)
+               WHERE NOT EXISTS (SELECT 1 FROM parcel_dispositions x
+                                  WHERE x.subject_kind = 'shopify_return' AND x.subject_id = ret.id AND x.order_id = ${d}.order_id))
+  AND (${d}.payload ->> 'amphoraReturnId' IS NULL
+       OR EXISTS (SELECT 1 FROM parcel_dispositions x
+                   WHERE x.subject_kind = 'amphora_record' AND x.subject_id = ${d}.payload ->> 'amphoraReturnId' AND x.order_id = ${d}.order_id))
+  AND (${d}.payload ->> 'labelId' IS NULL
+       OR EXISTS (SELECT 1 FROM parcel_dispositions x
+                   WHERE x.subject_kind = 'label' AND x.subject_id = ${d}.payload ->> 'labelId' AND x.order_id = ${d}.order_id)))`;
+
+/**
+ * Rev 5 R5-2a: a decision is PENDING while it has no registration and is not
+ * terminal (`decisionTerminal`).
+ *
+ * Each decision commits in its own transaction; its expected refusals are a
+ * typed `held` (the writer's). Anything else the writer throws (the database,
+ * a defect) ends the pass — no catch-all: a re-run resumes, since recorded
+ * decisions are no longer pending.
+ */
 async function pendingDecisions(
   job: SystemTarget,
   writer: typeof recordLegacyParcel,
+  deps: LegacyDeps,
   only?: string
-): Promise<Array<{ decisionId: string; outcome: string }>> {
+): Promise<DecisionOutcome[]> {
   const pending = rowsOf(
     await readQuery(sql`
-      SELECT d.id FROM parcel_decisions d
+      SELECT d.id, d.order_id FROM parcel_decisions d
        WHERE NOT EXISTS (SELECT 1 FROM parcel_registrations r WHERE r.decision_id = d.id)
          AND d.payload ? 'method'
+         AND NOT ${decisionTerminal(sql`d`)}
          ${only ? sql`AND d.order_id = ${only}` : sql``}
        ORDER BY d.decided_at, d.id`)
   );
-  const out: Array<{ decisionId: string; outcome: string }> = [];
+  const out: DecisionOutcome[] = [];
   for (const d of pending) {
-    const result = await writer(job as any, String(d.id));
-    out.push({ decisionId: String(d.id), outcome: result.ok ? `recorded ${result.registrationId}` : `held:${result.held}` });
+    const decisionId = String(d.id);
+    const result = await writer(job as any, decisionId, deps);
+    out.push(
+      result.ok
+        ? { decisionId, orderId: String(d.order_id), kind: "recorded", registrationId: result.registrationId, reason: null, outcome: `recorded ${result.registrationId}` }
+        : { decisionId, orderId: String(d.order_id), kind: "held", registrationId: null, reason: result.held, outcome: `held:${result.held}` }
+    );
   }
   return out;
 }
@@ -765,14 +977,16 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
     query: () => sql`SELECT id FROM receipt_shortfalls WHERE resolved_at IS NULL AND registration_id IS NULL`,
   },
   g: {
-    what: "order with return state and no snapshot; SELF order with a locator and no attempt; tracked order with no notification history",
+    what: "order with return state (RETURN_STATE) and no snapshot or no capture; SELF order with a locator and no attempt; notified order with no notification history",
     query: () => sql`
       SELECT 'no snapshot' AS problem, o.id FROM orders o
-       WHERE (EXISTS (SELECT 1 FROM productsorder p WHERE p.order_id = o.id AND p.confirmed = true)
-              OR EXISTS (SELECT 1 FROM return_shipments sh WHERE sh.order_id = o.id)
-              OR EXISTS (SELECT 1 FROM return_labels l WHERE l.order_id = o.id)
-              OR o.locator IS NOT NULL)
+       WHERE ${RETURN_STATE(sql`o`)}
          AND NOT EXISTS (SELECT 1 FROM order_return_snapshots s WHERE s.order_id = o.id)
+      UNION ALL
+      -- Rev 5 R5-3a: the capture marker commits with everything read for the
+      -- order, so an order without it was never (completely) read.
+      SELECT 'census order not captured', o.id FROM orders o
+       WHERE ${RETURN_STATE(sql`o`)} AND NOT ${CAPTURED(sql`o.id`)}
       UNION ALL
       SELECT 'SELF locator with no attempt', o.id FROM orders o
        WHERE o.return_method = 'SELF' AND o.locator IS NOT NULL
@@ -780,8 +994,8 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
          AND NOT EXISTS (SELECT 1 FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id
                           WHERE sh.order_id = o.id)
       UNION ALL
-      SELECT 'tracking key with no notification history', o.id FROM orders o
-       WHERE o.last_tracking_key IS NOT NULL
+      SELECT 'notified order with no notification history', o.id FROM orders o
+       WHERE ${NOTIFIED(sql`o`)}
          AND NOT EXISTS (SELECT 1 FROM notification_history n WHERE n.order_id = o.id)`,
   },
   h: {
@@ -854,7 +1068,7 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
 /**
  * Which postconditions each phase gates on (D1-A): only those whose schema
  * exists at the phase's boundary and whose population that phase completes.
- *   import    b–h: the parcels, their links and lines, the shortfall binding
+ *   record    b–h: the parcels, their links and lines, the shortfall binding
  *             0019 validates (f), snapshots, attempts and history — all
  *             drizzle/0018 schema. (a) and (i) wait for the residual
  *             decisions, which write admissions and holds (0029/0031).
@@ -863,7 +1077,10 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
  *             notification's disposition needs drizzle/0037.
  */
 export const PHASE_POSTCONDITIONS = {
-  import: ["b", "c", "d", "e", "f", "g", "h"],
+  // Rev 5 R5-4: the import CAPTURES (its gate is the capture itself: every
+  // census order captured, none failed, no drift); the record phase gates b–h.
+  import: [],
+  record: ["b", "c", "d", "e", "f", "g", "h"],
   payments: ["j", "k"],
   final: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"],
 } as const satisfies Record<string, ReadonlyArray<keyof typeof POSTCONDITIONS>>;
@@ -940,9 +1157,11 @@ export type PhaseReport = {
   orders: number;
   evidenceRead: number;
   evidenceWritten: number;
-  /** Import phase: each pending decision's outcome through the historical import writer. */
-  decisions: Array<{ decisionId: string; outcome: string }>;
-  /** Import phase: open shortfalls bound by their stored Amphora id, and the rest. */
+  /** Import phase (Rev 5 R5-3a): orders captured now, orders already captured, and the orders that could not be. */
+  capture: { captured: number; alreadyCaptured: number; failed: CaptureFailure[]; drift: Array<{ orderId: string; drift: string[] }> } | null;
+  /** Record phase: each pending decision's outcome through the historical import writer. */
+  decisions: DecisionOutcome[];
+  /** Record phase: open shortfalls bound by their stored Amphora id, and the rest. */
   shortfalls: { bound: number; unmatched: string[] } | null;
   postconditions: Record<string, any[]>;
   /** Listed for a person; they never block the cutover. */
@@ -953,8 +1172,13 @@ export type PhaseReport = {
 const verdict = (postconditions: Record<string, any[]>) => Object.values(postconditions).every((rows) => rows.length === 0);
 
 /**
- * IMPORT phase — after drizzle/0018, before 0019. `write: false` reads
- * Shopify/Amphora and reports; it writes nothing.
+ * IMPORT phase (the runbook's `import-evidence`, and its `evidence-drift`
+ * check) — after drizzle/0018, before 0019. Rev 5 R5-4: Amphora for the whole
+ * census first (batched), then Shopify per order; `--write` captures each
+ * order NOT yet captured in one transaction (R5-3a). A captured order is
+ * compared, never rewritten: its drift is reported. `write: false` reads and
+ * reports and writes nothing. ok = every census order captured (or, dry,
+ * capturable), none failed, no drift.
  */
 export async function runRegistrationImport(
   job: SystemTarget,
@@ -962,21 +1186,80 @@ export async function runRegistrationImport(
   opts: { write: boolean; order?: string }
 ): Promise<PhaseReport> {
   const orders = await censusOrders(opts.order);
+  const amphora = await readAmphoraForCensus(providers, orders);
+  const failed: CaptureFailure[] = [...amphora.failed];
+  const failedIds = new Set(failed.map((f) => f.orderId));
+  const drift: Array<{ orderId: string; drift: string[] }> = [];
   let evidenceRead = 0;
   let evidenceWritten = 0;
-  const items: EvidenceItem[] = [];
+  let captured = 0;
+  let alreadyCaptured = 0;
   for (const order of orders) {
-    const read = await readEvidence(providers, order);
-    evidenceRead += read.length;
-    items.push(...read);
+    if (failedIds.has(order.id)) continue;
+    const read = await readEvidence(providers, order, amphora.byOrder.get(order.id) ?? []);
+    if (!read.ok) {
+      failed.push(read.failure);
+      continue;
+    }
+    evidenceRead += read.items.length;
+    const [done] = rowsOf(await readQuery(sql`SELECT ${CAPTURED(sql`${order.id}`)} AS c`));
+    if (done?.c) {
+      alreadyCaptured += 1;
+      const d = await evidenceDrift(order.id, read.items);
+      if (d.length) drift.push({ orderId: order.id, drift: d });
+      continue;
+    }
+    if (opts.write) {
+      evidenceWritten += await captureOrder(job, order.id, read.items);
+      captured += 1;
+    }
   }
-  let decisions: Array<{ decisionId: string; outcome: string }> = [];
+  return {
+    phase: "import", orders: orders.length, evidenceRead, evidenceWritten,
+    capture: { captured, alreadyCaptured, failed, drift }, decisions: [], shortfalls: null, postconditions: {},
+    opsItems: await importOpsItems(), ok: failed.length === 0 && drift.length === 0,
+  };
+}
+
+/** The census orders with no capture (Rev 5 R5-3a): the record phase refuses to run while any exists. */
+async function uncaptured(only?: string): Promise<string[]> {
+  return rowsOf(
+    await readQuery(sql`
+      SELECT o.id FROM orders o
+       WHERE ${RETURN_STATE(sql`o`)} AND NOT ${CAPTURED(sql`o.id`)}
+         ${only ? sql`AND o.id = ${only}` : sql``}
+       ORDER BY o.id`)
+  ).map((r) => String(r.id));
+}
+
+/**
+ * RECORD phase (the runbook's `import-record`, Rev 5 R5-4) — after the
+ * decisions, before drizzle/0019. No census re-discovery: it records from the
+ * CAPTURED evidence (the writer reads the manifest and the Amphora record from
+ * `cutover_evidence`; only each basket's Shopify return is read by id, typed,
+ * and the pricing inputs once). It refuses to start while any census order
+ * (in scope) is not captured. `--write`: every pending decision through the
+ * HISTORICAL IMPORT writer, the legacy SELF attempts, the shortfall binding;
+ * then b–h. ok = b–h empty and no decision held.
+ */
+export async function runRegistrationRecord(
+  job: SystemTarget,
+  providers: RecordProviders,
+  opts: { write: boolean; order?: string }
+): Promise<PhaseReport> {
+  const orders = await censusOrders(opts.order);
+  const missing = await uncaptured(opts.order);
+  if (missing.length > 0) {
+    return {
+      phase: "record", orders: orders.length, evidenceRead: 0, evidenceWritten: 0,
+      capture: { captured: 0, alreadyCaptured: orders.length - missing.length, failed: missing.map((orderId) => ({ orderId, reason: "not-captured" as const, detail: "run --phase import --write first" })), drift: [] },
+      decisions: [], shortfalls: null, postconditions: {}, opsItems: {}, ok: false,
+    };
+  }
+  let decisions: DecisionOutcome[] = [];
   let shortfalls = { bound: 0, unmatched: [] as string[] };
   if (opts.write) {
-    evidenceWritten = await storeEvidence(job, items);
-    // The snapshot first (§6.1): a decision's physical facts read it (R3-4).
-    await snapshotOrders(job, orders.map((o) => o.id));
-    decisions = await importPendingDecisions(job, opts.order);
+    decisions = await importPendingDecisions(job, await providers.legacyDeps(), opts.order);
     await recordSelfAttempts(job, orders.map((o) => o.id));
     shortfalls = await bindOpenShortfalls(job);
   } else {
@@ -984,10 +1267,10 @@ export async function runRegistrationImport(
       await readQuery(sql`SELECT id FROM receipt_shortfalls WHERE registration_id IS NULL AND resolved_at IS NULL ORDER BY id`)
     ).map((r) => String(r.id));
   }
-  const postconditions = await checkPostconditions("import");
+  const postconditions = await checkPostconditions("record");
   return {
-    phase: "import", orders: orders.length, evidenceRead, evidenceWritten, decisions, shortfalls, postconditions,
-    opsItems: await importOpsItems(), ok: verdict(postconditions),
+    phase: "record", orders: orders.length, evidenceRead: 0, evidenceWritten: 0, capture: null, decisions, shortfalls, postconditions,
+    opsItems: await importOpsItems(), ok: verdict(postconditions) && decisions.every((d) => d.kind === "recorded"),
   };
 }
 
@@ -1007,7 +1290,7 @@ export async function runPaymentEvidence(
   const evidenceWritten = opts.write ? await storeEvidence(job, items) : 0;
   const postconditions = await checkPostconditions("payments");
   return {
-    phase: "payments", orders: orders.length, evidenceRead: items.length, evidenceWritten, decisions: [], shortfalls: null,
+    phase: "payments", orders: orders.length, evidenceRead: items.length, evidenceWritten, capture: null, decisions: [], shortfalls: null,
     postconditions, opsItems: await paymentOpsItems(), ok: verdict(postconditions),
   };
 }
@@ -1016,7 +1299,7 @@ export async function runPaymentEvidence(
 export async function checkFinal(): Promise<PhaseReport> {
   const postconditions = await checkPostconditions("final");
   return {
-    phase: "final", orders: 0, evidenceRead: 0, evidenceWritten: 0, decisions: [], shortfalls: null, postconditions,
+    phase: "final", orders: 0, evidenceRead: 0, evidenceWritten: 0, capture: null, decisions: [], shortfalls: null, postconditions,
     opsItems: { ...(await importOpsItems()), ...(await paymentOpsItems()) }, ok: verdict(postconditions),
   };
 }

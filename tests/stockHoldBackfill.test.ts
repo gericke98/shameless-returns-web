@@ -22,10 +22,19 @@ vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof im
 const stock = vi.hoisted(() => ({ available: {} as Record<string, number>, failure: null as StockFailure | null, reads: 0 }));
 vi.mock("@/lib/server/amphoraStock", async () => (await import("./support/amphoraStockMock")).amphoraStockModule(stock));
 const skus = vi.hoisted(() => ({ missing: new Set<string>() }));
-vi.mock("@/lib/lifecycle/variantSkus", () => ({
-  variantSkus: async (ids: readonly string[]) =>
-    Object.fromEntries(ids.filter((id) => !skus.missing.has(id)).map((id) => [id, `gid://shopify/ProductVariant/${id}`])),
-}));
+vi.mock("@/lib/lifecycle/variantSkus", () => {
+  const variantSkus = async (ids: readonly string[]) =>
+    Object.fromEntries(ids.filter((id) => !skus.missing.has(id)).map((id) => [id, `gid://shopify/ProductVariant/${id}`]));
+  // Rev 5 R5-2a: replacementsOf reads the typed form; a throw of the fake is the read failure.
+  const readVariantSkus = async (ids: readonly string[]) => {
+    try {
+      return { ok: true as const, skus: await (variantSkus as any)(ids) };
+    } catch (error: any) {
+      return { ok: false as const, error: String(error?.message ?? error) };
+    }
+  };
+  return { variantSkus, readVariantSkus };
+});
 
 import { planBackfill, writeBackfill } from "@/lib/stockHolds/backfill";
 import { systemTarget } from "@/lib/server/identity";

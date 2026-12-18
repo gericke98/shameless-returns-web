@@ -72,8 +72,7 @@ export const nl: Dictionary = {
     title: "Retourmethode",
     saveError:
       "We konden het adres niet opslaan. Controleer je gegevens en probeer het opnieuw.",
-    subtitle:
-      "Kies hoe je de geselecteerde artikelen wilt terugsturen",
+    subtitle: "Zo stuur je de geselecteerde artikelen terug",
     pickup: "Ophalen op je adres",
     pickupTitle: "Ophalen op je adres",
     pickupBody:
@@ -142,14 +141,6 @@ export const nl: Dictionary = {
     refundDelayBold: "kan het tot 15 dagen duren",
     refundDelayEnd: "voordat je je geld ontvangt.",
   },
-  method: {
-    title: "Hoe wil je het versturen?",
-    ourLabel: "Wij versturen het",
-    selfLabel: "Ik verstuur het zelf",
-    selfHint:
-      "Je kiest zelf de vervoerder en betaalt de verzending. Daarna geef je ons het trackingnummer door.",
-    free: "gratis",
-  },
   tracking: {
     title: "Geef ons het trackingnummer door",
     intro:
@@ -210,6 +201,8 @@ export const nl: Dictionary = {
       "Ruilen en retourneren kan alleen binnen 15 dagen na ontvangst van je bestelling, en die termijn is al verstreken.",
     noDeliveryDate:
       "Mail ons op hello@shamelesscollective.com met je bestelnummer om artikelen uit deze bestelling te retourneren.",
+    selfBookingWithdrawn:
+      "Zelf versturen is niet meer mogelijk. Herlaad de pagina om verder te gaan: wij regelen de verzending.",
     incomplete: "Vul alle verplichte adresvelden in.",
     invalidDelivery: "Controleer het bezorgadres voor de ruil.",
     unpriceable: "We kunnen het bedrag voor deze retour of ruil niet online berekenen. Mail ons op hello@shamelesscollective.com met je bestelnummer, dan regelen wij het.",

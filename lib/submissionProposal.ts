@@ -12,7 +12,7 @@ import { acceptCoverage } from "@/lib/settlement/stockGate";
 import type { Agreement } from "@/lib/agreement";
 import { resolveFulfillmentLineItems } from "@/lib/fulfillmentLines";
 import type { PricedBasket } from "@/lib/loadBasket";
-import type { ReturnMethod } from "@/lib/returnMethods";
+import type { NewReturnMethod } from "@/lib/returnMethods";
 import { selectionTerms, tenderFromIsCredit } from "@/lib/selectionTerms";
 import { sameTerms, shownTermsOf, type ShownTerms } from "@/lib/shownTerms";
 
@@ -59,17 +59,16 @@ async function currentAgreement(
   orderId: VerifiedOrderId,
   loaded: PricedBasket,
   isCredit: boolean | null,
-  method: ReturnMethod,
+  method: NewReturnMethod,
   shown: ShownTerms
 ) {
   const { order, valuation } = loaded;
   if (!valuation.hasItems) return { ok: false as const, reason: "nothing-selected" as const };
 
   // The same function the portal decides its payout step from, so the two
-  // cannot disagree about whether a choice is owed. `method` has already been
-  // through resolveReturnMethod on the server, so it cannot be a client
-  // claiming SELF where SELF is not offered.
-  const terms = selectionTerms(valuation, loaded.legs, method, tenderFromIsCredit(isCredit));
+  // cannot disagree about whether a choice is owed. `method` is the lane the
+  // server derived from the address: a new return is never SELF (17 Dec 2026).
+  const terms = selectionTerms(valuation, loaded.legs, tenderFromIsCredit(isCredit));
   // Refused before anything is saved or charged (rev 4.5 F2).
   if ("refused" in terms) return { ok: false as const, reason: terms.refused };
   // The payout is the customer's choice, never a default (#312385).
@@ -121,7 +120,7 @@ export async function proposeCurrentSelection(
   orderId: VerifiedOrderId,
   loaded: PricedBasket,
   isCredit: boolean | null,
-  method: ReturnMethod,
+  method: NewReturnMethod,
   shown: ShownTerms
 ): Promise<ProposalOutcome> {
   const current = await currentAgreement(orderId, loaded, isCredit, method, shown);

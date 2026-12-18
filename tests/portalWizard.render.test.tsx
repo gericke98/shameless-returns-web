@@ -143,14 +143,6 @@ async function toAddress(user: ReturnType<typeof userEvent.setup>) {
   expect(heading(en.second.title)).not.toBeNull();
 }
 
-async function chooseSelfBooking(user: ReturnType<typeof userEvent.setup>) {
-  const radio = screen
-    .getByText(en.method.selfLabel)
-    .closest("label")
-    ?.querySelector('input[type="radio"]');
-  await user.click(radio as Element);
-}
-
 beforeEach(() => {
   window.scrollTo = vi.fn() as any;
   saveAddress.mockResolvedValue({ ok: true, value: {} });
@@ -227,8 +219,8 @@ describe("the portal wizard", () => {
     expect(returnFunction).toHaveBeenCalledWith({
       expectedOrderId: ORDER_ID,
       payout: "refund",
-      method: "CORREOS",
-      // What the customer was shown: the server refuses anything else (R5).
+      // No method: the address decides the lane. What the customer was shown
+      // binds it; the server refuses anything else (R5).
       shownTerms: {
         method: "CORREOS", tender: "refund", returnLegCents: 500, outboundLegCents: 0, feeCents: 500,
         payoutCents: 4500, netCents: 4500,
@@ -237,22 +229,9 @@ describe("the portal wizard", () => {
     });
   });
 
-  // The second route: €4 back before a €5 fee. With our courier nothing comes
-  // back, so there is no payout step; self-booking drops the return leg and
-  // €4 comes back. The choice now lives on the address step, before the
-  // payout step decides whether it exists.
-  it("self-booking that makes money come back brings in the payout step", async () => {
-    const user = userEvent.setup();
-    renderPortal("4.00");
-    await toAddress(user);
-    await chooseSelfBooking(user);
-
-    await user.click(continueButton());
-
-    await waitFor(() => expect(heading(en.third.title)).not.toBeNull());
-    expect(submitButton()).toBeNull();
-  });
-
+  // €4 back before a €5 fee: nothing comes back, so there is no payout step.
+  // (Self-booking, which dropped the return leg and made €4 come back, was
+  // withdrawn for new returns on 17 Dec 2026.)
   it("with our courier the same basket skips the payout step and shows no tender", async () => {
     const user = userEvent.setup();
     renderPortal("4.00");
@@ -269,7 +248,6 @@ describe("the portal wizard", () => {
     expect(returnFunction).toHaveBeenCalledWith({
       expectedOrderId: ORDER_ID,
       payout: null,
-      method: "CORREOS",
       shownTerms: {
         method: "CORREOS", tender: "refund", returnLegCents: 500, outboundLegCents: 0, feeCents: 500,
         payoutCents: 0, netCents: -100,
@@ -278,26 +256,40 @@ describe("the portal wizard", () => {
     });
   });
 
-  it("self-booking is threaded to submit, and the total drops the return leg", async () => {
+  // Santi, 17 Dec 2026: SELF is no longer offered for a new return.
+  it("offers no way to ship it yourself, and submits no method: the address decides", async () => {
     const user = userEvent.setup();
     renderPortal();
     await toAddress(user);
-    await chooseSelfBooking(user);
+    expect(screen.queryByText(/ship it myself/i)).toBeNull();
+    expect(screen.queryByRole("radio")).toBeNull();
+
     await user.click(continueButton());
     await waitFor(() => expect(heading(en.third.title)).not.toBeNull());
     await user.click(screen.getByText(en.third.originalPayment));
     await user.click(continueButton());
 
-    // €50 back, not €45: the customer pays their own courier.
-    expect(screen.queryByText("€45.00")).toBeNull();
-    expect(screen.queryByText("-€5.00")).toBeNull();
+    // €50 back less our €5 return leg.
+    expect(screen.queryAllByText("€45.00").length).toBeGreaterThan(0);
     await user.click(submitButton()!);
     expect(returnFunction).toHaveBeenCalledWith({
       expectedOrderId: ORDER_ID,
       payout: "refund",
-      method: "SELF",
-      shownTerms: expect.objectContaining({ method: "SELF", feeCents: 0, payoutCents: 5000, netCents: 5000 }),
+      shownTerms: expect.objectContaining({ method: "CORREOS", feeCents: 500, payoutCents: 4500, netCents: 4500 }),
     });
+  });
+
+  it("a stale SELF refusal tells the customer to reload, not the crash screen", async () => {
+    const user = userEvent.setup();
+    returnFunction.mockResolvedValue({ ok: false, reason: "self-booking-withdrawn" });
+    renderPortal("4.00");
+    await toAddress(user);
+    await user.click(continueButton());
+    await waitFor(() => expect(heading(en.last.title)).not.toBeNull());
+
+    await user.click(submitButton()!);
+
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", en.action.selfBookingWithdrawn);
   });
 
   it("a server refusal for a missing payout returns to the payout step, not the crash screen", async () => {
@@ -391,7 +383,7 @@ describe("the portal wizard", () => {
 
   // Codex review, 2026-11-24: clearing the only item used to keep the old
   // step, so picking again jumped straight back to the summary, past the
-  // address step and the method choice.
+  // address step.
   it("emptying the selection starts the walk over", async () => {
     const user = userEvent.setup();
     const view = renderPortal("4.00");
@@ -458,35 +450,39 @@ describe("terms-changed: the wizard adopts the server's terms", () => {
     </FeesProvider>
   );
   const page = () => document.body.textContent ?? "";
-  const lastShown = () => returnFunction.mock.calls.at(-1)![0] as { method: string; shownTerms: unknown };
+  const lastShown = () => returnFunction.mock.calls.at(-1)![0] as { shownTerms: unknown };
 
-  it("SELF the server could not keep: €3.50 → the server's €8.50 lane is adopted, shown and confirmed", async () => {
+  it("the server's lane differs (the stored address moved): its method is adopted, shown and confirmed", async () => {
     const user = userEvent.setup();
+    const amphoraTerms = { ...serverTerms(2), method: "AMPHORA" as const };
     returnFunction
-      .mockResolvedValueOnce({ ok: false, reason: "terms-changed", detail: { terms: serverTerms(2) } })
+      .mockResolvedValueOnce({ ok: false, reason: "terms-changed", detail: { terms: amphoraTerms } })
       // The next answer, as the server gives it for terms equal to its own. Not a
       // navigation: a never-settling navigation would hold React's async action
       // (and every later test's transitions) open.
       .mockImplementationOnce(async (input: { shownTerms: ShownTerms }) =>
-        sameTerms(input.shownTerms, serverTerms(2))
+        sameTerms(input.shownTerms, amphoraTerms)
           ? { ok: false, reason: "submission-in-progress" }
-          : { ok: false, reason: "terms-changed", detail: { terms: serverTerms(2) } }
+          : { ok: false, reason: "terms-changed", detail: { terms: amphoraTerms } }
       );
     render(exchangePortal([exchange(2)]));
     await toAddress(user);
-    await chooseSelfBooking(user);
     await user.click(continueButton());
     await waitFor(() => expect(heading(en.last.title)).not.toBeNull());
-    expect(page()).not.toContain("€8.50");
 
+    // The lane on the screen being confirmed: Correos drop-off, at the same €8.50.
+    const methodLine = () => screen.getByTestId("return-method").textContent ?? "";
+    expect(methodLine()).toContain(en.second.dropoff);
     await user.click(submitButton()!);
-    expect(lastShown()).toMatchObject({ method: "SELF", shownTerms: { method: "SELF", feeCents: 350, netCents: -350 } });
+    expect(lastShown()).toMatchObject({ shownTerms: { method: "CORREOS", feeCents: 850, netCents: -850 } });
 
     await waitFor(() => expect(screen.getByText(en.action.termsChanged)).not.toBeNull());
-    expect(page()).toContain("€8.50");
+    // Same money, a different lane: the change is visible before they confirm again.
+    expect(methodLine()).toContain(en.second.pickup);
+    expect(methodLine()).not.toContain(en.second.dropoff);
     await user.click(submitButton()!);
     expect(returnFunction).toHaveBeenCalledTimes(2);
-    expect(lastShown()).toEqual({ expectedOrderId: ORDER_ID, payout: null, method: "CORREOS", shownTerms: serverTerms(2) });
+    expect(lastShown()).toEqual({ expectedOrderId: ORDER_ID, payout: null, shownTerms: amphoraTerms });
     // The server's own comparison accepts it: no second terms-changed.
     expect(await returnFunction.mock.results[1].value).toEqual({ ok: false, reason: "submission-in-progress" });
   });
@@ -511,7 +507,7 @@ describe("terms-changed: the wizard adopts the server's terms", () => {
     expect(page()).not.toContain("€17.96");
     expect(page()).toContain("€8.50");
     await user.click(submitButton()!);
-    expect(lastShown()).toEqual({ expectedOrderId: ORDER_ID, payout: null, method: "CORREOS", shownTerms: serverTerms(2) });
+    expect(lastShown()).toEqual({ expectedOrderId: ORDER_ID, payout: null, shownTerms: serverTerms(2) });
   });
 
   it("an equal-price size swapped in another tab: the stored selection arrives, is shown, and is what is confirmed", async () => {
@@ -531,10 +527,10 @@ describe("terms-changed: the wizard adopts the server's terms", () => {
     // The refusal revalidated the page: the stored selection (size L) arrives as props.
     view.rerender(exchangePortal([exchange(3)]));
     await user.click(submitButton()!);
-    expect(lastShown()).toEqual({ expectedOrderId: ORDER_ID, payout: null, method: "CORREOS", shownTerms: serverTerms(3) });
+    expect(lastShown()).toEqual({ expectedOrderId: ORDER_ID, payout: null, shownTerms: serverTerms(3) });
   });
 
-  it("our lane comes from the server: an AMPHORA order's terms bind AMPHORA, and SELF returns to it", async () => {
+  it("our lane comes from the server: an AMPHORA order's terms bind AMPHORA, and no method is claimed", async () => {
     const user = userEvent.setup();
     render(
       <FeesProvider table={EXCHANGE_TABLE} order={ORDER}>
@@ -543,12 +539,33 @@ describe("terms-changed: the wizard adopts the server's terms", () => {
       </FeesProvider>
     );
     await toAddress(user);
-    await chooseSelfBooking(user);
-    const ours = screen.getByText(en.method.ourLabel).closest("label")?.querySelector('input[type="radio"]');
-    await user.click(ours as Element);
+    // The address screen describes the lane the server books, not one guessed from the country.
+    expect(page()).toContain(en.second.pickupTitle);
+    expect(page()).not.toContain(en.second.dropoffTitle);
     await user.click(continueButton());
     await waitFor(() => expect(heading(en.last.title)).not.toBeNull());
+    expect(screen.getByTestId("return-method").textContent).toContain(en.second.pickup);
     await user.click(submitButton()!);
-    expect(lastShown()).toMatchObject({ method: "AMPHORA", shownTerms: { method: "AMPHORA" } });
+    expect(lastShown()).toMatchObject({ shownTerms: { method: "AMPHORA" } });
+    expect(lastShown()).not.toHaveProperty("method");
+  });
+
+  it("an international order the server books with CORREOS (Amphora off) is described as a Correos drop-off", async () => {
+    const user = userEvent.setup();
+    const france = { ...ORDER, shippingCountry: "France" };
+    render(
+      <FeesProvider table={EXCHANGE_TABLE} order={france}>
+        <ClientOrder name="Ana" items={[exchange(2)]} order={france} id={ORDER_ID} allProducts={[]}
+          facts={EXCHANGE_FACTS} confirmedAmounts={{}} statusPanel={null} defaultMethod="CORREOS" />
+      </FeesProvider>
+    );
+    await toAddress(user);
+    expect(page()).toContain(en.second.dropoffTitle);
+    expect(page()).not.toContain(en.second.pickupTitle);
+    await user.click(continueButton());
+    await waitFor(() => expect(heading(en.last.title)).not.toBeNull());
+    expect(screen.getByTestId("return-method").textContent).toContain(en.second.dropoff);
+    await user.click(submitButton()!);
+    expect(lastShown()).toMatchObject({ shownTerms: { method: "CORREOS" } });
   });
 });

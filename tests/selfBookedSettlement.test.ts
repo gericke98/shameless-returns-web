@@ -81,7 +81,7 @@ vi.mock("@/lib/server/submissionScope", () => ({
 const returnInputs: any[] = [];
 
 // `getOrderById` is request-scoped React `cache()`d, and on the FREE path
-// `decideMethod` primes it BEFORE `persistReturnMethod` writes the lane — so the
+// the submit's first read (`loadBasket`) primes it BEFORE `persistReturnMethod` writes the lane — so the
 // cached snapshot still says `returnMethod: null` while the row says "SELF".
 // Flipping this makes the two readers disagree exactly the way production does,
 // which is the only way a test can tell which one `confirmSubmission` actually

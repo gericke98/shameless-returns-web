@@ -72,8 +72,7 @@ export const fr: Dictionary = {
     title: "Mode de retour",
     saveError:
       "Nous n'avons pas pu enregistrer l'adresse. Vérifiez les informations et réessayez.",
-    subtitle:
-      "Choisissez le mode d'envoi que vous souhaitez utiliser pour retourner les articles sélectionnés",
+    subtitle: "Voici comment retourner les articles sélectionnés",
     pickup: "Enlèvement à domicile",
     pickupTitle: "Enlèvement à domicile",
     pickupBody:
@@ -142,14 +141,6 @@ export const fr: Dictionary = {
     refundDelayBold: "il peut s'écouler jusqu'à 15 jours",
     refundDelayEnd: "avant que vous receviez votre argent.",
   },
-  method: {
-    title: "Comment souhaitez-vous l'envoyer ?",
-    ourLabel: "Nous nous occupons de l'envoi",
-    selfLabel: "Je l'envoie moi-même",
-    selfHint:
-      "Vous choisissez le transporteur et payez l'envoi. Ensuite, vous nous communiquez le numéro de suivi.",
-    free: "gratuit",
-  },
   tracking: {
     title: "Communiquez-nous le numéro de suivi",
     intro:
@@ -210,6 +201,8 @@ export const fr: Dictionary = {
       "Les échanges et retours ne sont possibles que dans les 15 jours suivant la réception de la commande, et ce délai est dépassé.",
     noDeliveryDate:
       "Écrivez-nous à hello@shamelesscollective.com avec votre numéro de commande pour retourner des articles de cette commande.",
+    selfBookingWithdrawn:
+      "L'envoi par vos propres moyens n'est plus disponible. Rechargez la page pour continuer : nous nous occupons de l'envoi.",
     incomplete: "Remplissez tous les champs obligatoires de l'adresse.",
     invalidDelivery: "Vérifiez l'adresse de livraison de l'échange.",
     unpriceable: "Nous ne pouvons pas calculer le montant de ce retour ou de cet échange en ligne. Écrivez-nous à hello@shamelesscollective.com avec votre numéro de commande et nous nous en occupons.",

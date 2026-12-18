@@ -99,7 +99,7 @@ export default async function OrderPage(props: OrderPageProps) {
 
   const feeTable = await getFeeTable();
   // Our lane for this order, resolved here as submit resolves it
-  // (lib/server/handlers/customer/submitReturn.ts `decideMethod`), so the
+  // (lib/server/handlers/customer/submitReturn.ts, `defaultMethodFor`), so the
   // terms the customer confirms bind the method that will be booked (R5).
   const defaultMethod = defaultMethodFor(orderData.shippingCountry, process.env.AMPHORA_INTL_RETURNS_ENABLED === "true");
 

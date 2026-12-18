@@ -73,15 +73,6 @@ describe("portal wizard", () => {
     expect(currentStep(edited, even)).toBe("summary");
   });
 
-  it("choosing to self-book voids the payout: it changes the fee", () => {
-    const chosen = run([{ type: "payoutChosen", payout: "refund" }], atAddress);
-    const self = run([{ type: "methodChanged", method: "SELF" }], chosen);
-    expect(self.method).toBe("SELF");
-    expect(self.payout).toBeNull();
-    // Re-selecting the same method changes nothing.
-    expect(run([{ type: "methodChanged", method: "SELF" }], self)).toBe(self);
-  });
-
   it("a server refusal returns the customer to the payout step", () => {
     const done = run(
       [{ type: "addressSaved", ctx: owed }, { type: "payoutChosen", payout: "refund" }, { type: "next", ctx: owed }],
@@ -118,25 +109,16 @@ describe("portal wizard", () => {
     expect(canSubmit(changed, owed)).toBe(false);
   });
 
-  it("terms-changed adopts the server's method: a SELF it could not keep becomes its lane", () => {
-    const self = wizardReducer(initialWizard("AMPHORA"), { type: "methodChanged", method: "SELF" });
-    expect(self.method).toBe("SELF");
-    const adopted = wizardReducer(self, { type: "termsChanged", terms: { method: "CORREOS" } });
-    expect(adopted).toMatchObject({ method: "CORREOS", lane: "CORREOS", payout: null });
-    // A SELF the server kept stays SELF, and our lane is untouched.
-    expect(wizardReducer(self, { type: "termsChanged", terms: { method: "SELF" } })).toMatchObject({ method: "SELF", lane: "AMPHORA" });
+  // SELF was withdrawn for new returns (17 Dec 2026): the method is always the
+  // server's lane, so there is no customer choice to keep or override.
+  it("terms-changed adopts the server's lane and voids the payout", () => {
+    const adopted = wizardReducer(initialWizard("AMPHORA"), { type: "termsChanged", terms: { method: "CORREOS" } });
+    expect(adopted).toMatchObject({ method: "CORREOS", payout: null });
   });
 
-  it("the customer chooses only SELF; anything else is the server's lane", () => {
-    const amphora = initialWizard("AMPHORA");
-    expect(wizardReducer(amphora, { type: "methodChanged", method: "CORREOS" })).toBe(amphora);
-    const self = wizardReducer(amphora, { type: "methodChanged", method: "SELF" });
-    expect(wizardReducer(self, { type: "methodChanged", method: "CORREOS" }).method).toBe("AMPHORA");
-  });
-
-  it("a newly resolved lane is followed unless the customer self-books", () => {
-    expect(wizardReducer(initialWizard("CORREOS"), { type: "laneResolved", lane: "AMPHORA" })).toMatchObject({ method: "AMPHORA", lane: "AMPHORA" });
-    const self = wizardReducer(initialWizard("CORREOS"), { type: "methodChanged", method: "SELF" });
-    expect(wizardReducer(self, { type: "laneResolved", lane: "AMPHORA" })).toMatchObject({ method: "SELF", lane: "AMPHORA" });
+  it("a newly resolved lane is followed", () => {
+    expect(wizardReducer(initialWizard("CORREOS"), { type: "laneResolved", lane: "AMPHORA" })).toMatchObject({ method: "AMPHORA" });
+    const same = initialWizard("CORREOS");
+    expect(wizardReducer(same, { type: "laneResolved", lane: "CORREOS" })).toBe(same);
   });
 });

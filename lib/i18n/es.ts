@@ -74,8 +74,7 @@ export const es = {
   second: {
     title: "Método de devolución",
     saveError: "No hemos podido guardar la dirección. Revisa los datos e inténtalo de nuevo.",
-    subtitle:
-      "Escoge el método de envío que quieres usar para devolver los productos seleccionados",
+    subtitle: "Así es como devolverás los productos seleccionados",
     // Two different flows, not two wordings for one: a Spanish parcel is
     // dropped at a Correos point, an international one is collected from the
     // customer's address by whoever Amphora routes it to.
@@ -149,14 +148,6 @@ export const es = {
     refundDelayBold: "pueden pasar hasta 15 días",
     refundDelayEnd: "hasta que recibas tu dinero.",
   },
-  method: {
-    title: "¿Cómo quieres enviarlo?",
-    ourLabel: "Lo enviamos nosotros",
-    selfLabel: "Lo envío yo",
-    selfHint:
-      "Tú eliges el transportista y pagas el envío. Después nos dices el número de seguimiento.",
-    free: "gratis",
-  },
   tracking: {
     title: "Dinos el número de seguimiento",
     intro:
@@ -213,6 +204,9 @@ export const es = {
     stockUnreadable: "No hemos podido comprobar el stock ahora mismo. Inténtalo de nuevo en unos minutos.",
     outsideWindow: "Solo podemos gestionar cambios y devoluciones en los 15 días siguientes a la recepción del pedido, y ese plazo ya ha terminado.",
     noDeliveryDate: "Escríbenos a hello@shamelesscollective.com con tu número de pedido para devolver productos de este pedido.",
+    // A tab opened before SELF was withdrawn (17 Dec 2026) claimed it.
+    selfBookingWithdrawn:
+      "Ya no ofrecemos la opción de enviarlo tú. Recarga la página para continuar: nosotros nos encargamos del envío.",
     incomplete: "Completa todos los campos obligatorios de la dirección.",
     invalidDelivery: "Revisa la dirección de entrega del cambio.",
     unpriceable: "No podemos calcular el importe de esta devolución o cambio en la web. Escríbenos a hello@shamelesscollective.com con tu número de pedido y lo gestionamos nosotros.",

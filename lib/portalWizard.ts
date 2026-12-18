@@ -9,7 +9,7 @@
 // reproduced 2026-11-24). Here no event can skip it: which steps exist is
 // derived from the current terms every time, never counted.
 import type { Tender } from "@/lib/agreement";
-import type { ReturnMethod } from "@/lib/returnMethods";
+import type { NewReturnMethod } from "@/lib/returnMethods";
 import type { ShownTerms } from "@/lib/shownTerms";
 
 export type Step = "items" | "address" | "payout" | "summary";
@@ -19,12 +19,9 @@ export type WizardState = {
   readonly step: Step;
   /** Null until chosen on the payout step; voided by anything that reprices. */
   readonly payout: Tender | null;
-  /** The resolved method on screen: SELF, or `lane`. */
-  readonly method: ReturnMethod;
-  /** The lane WE book when the customer does not self-book (CORREOS or
-   *  AMPHORA): resolved by the server from the order's address, never by
-   *  the browser. */
-  readonly lane: ReturnMethod;
+  /** The lane WE book (CORREOS or AMPHORA): resolved by the server from the
+   *  order's address, never by the browser. A new return is never SELF. */
+  readonly method: NewReturnMethod;
 };
 
 /** What the wizard needs to know about the selection right now. */
@@ -49,30 +46,29 @@ export type WizardEvent =
   /**
    * The selection went from something to nothing. Navigation starts over: a
    * customer who clears everything and picks again walks every step again
-   * (the delivery address, the method), instead of landing back where they
+   * (the delivery address), instead of landing back where they
    * left off.
    */
   | { type: "selectionEmptied" }
   /** The address form was saved. Its delivery address can reprice the outbound leg. */
   | { type: "addressSaved"; ctx: WizardContext }
-  | { type: "methodChanged"; method: ReturnMethod }
   | { type: "payoutChosen"; payout: Tender }
   /** The server refused the submit because a payout is required (safety net). */
   | { type: "payoutRefused" }
   /** The server resolved our lane for the order again (the page reloaded with a new address). */
-  | { type: "laneResolved"; lane: ReturnMethod }
+  | { type: "laneResolved"; lane: NewReturnMethod }
   /**
    * The server refused the submit because its terms are not the ones on screen
    * (`terms-changed`, rev 3 R5), and sent its own. The wizard adopts the
-   * server's method (a SELF it could not keep becomes its lane); anything
+   * server's method (its lane); anything
    * chosen for the old terms is void, so the customer confirms the new ones,
    * choosing a payout again if one is owed.
    */
   | { type: "termsChanged"; terms: Pick<ShownTerms, "method"> };
 
 /** The wizard for an order whose lane the server resolved as `lane`. */
-export function initialWizard(lane: ReturnMethod): WizardState {
-  return { step: "items", payout: null, method: lane, lane };
+export function initialWizard(lane: NewReturnMethod): WizardState {
+  return { step: "items", payout: null, method: lane };
 }
 
 /**
@@ -168,23 +164,16 @@ export function wizardReducer(state: WizardState, event: WizardEvent): WizardSta
       const after = repriced(state);
       return { ...after, step: stepAfter("address", event.ctx) };
     }
-    case "methodChanged": {
-      // SELF is the only method a customer chooses; anything else is our lane.
-      const method = event.method === "SELF" ? "SELF" : state.lane;
-      if (method === state.method) return state;
-      return { ...repriced(state), method };
-    }
     case "laneResolved": {
-      if (event.lane === "SELF" || event.lane === state.lane) return state;
-      return { ...state, lane: event.lane, method: state.method === "SELF" ? "SELF" : event.lane };
+      if (event.lane === state.method) return state;
+      return { ...state, method: event.lane };
     }
     case "payoutChosen":
       return { ...state, payout: event.payout };
     case "payoutRefused":
       return { ...state, payout: null, step: "payout" };
     case "termsChanged": {
-      const method = event.terms.method;
-      return { ...repriced(state), method, lane: method === "SELF" ? state.lane : method };
+      return { ...repriced(state), method: event.terms.method };
     }
   }
 }

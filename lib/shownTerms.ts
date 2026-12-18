@@ -10,7 +10,7 @@
 // Orange L at the same price changes no amount, but it changes what the
 // customer is agreeing to receive, so it must be confirmed again.
 import type { Agreement } from "@/lib/agreement";
-import type { ReturnMethod } from "@/lib/returnMethods";
+import type { NewReturnMethod } from "@/lib/returnMethods";
 import { variantGid } from "@/lib/shopifyIds";
 
 export type ShownLine = {
@@ -26,16 +26,16 @@ export type ShownLine = {
 
 export type ShownTerms = {
   /**
-   * The fully resolved return method: SELF (they book the courier), or the
-   * lane we book for them (CORREOS or AMPHORA), which the server resolves
-   * from the order's address and hands the page at load. The whole method is
-   * bound, so a lane the server would not book is a difference to confirm.
+   * The lane we book for them (CORREOS or AMPHORA), which the server resolves
+   * from the order's address and hands the page at load. Never SELF: it was
+   * withdrawn for new returns on 17 Dec 2026. The whole method is bound, so a
+   * lane the server would not book is a difference to confirm.
    */
-  readonly method: ReturnMethod;
+  readonly method: NewReturnMethod;
   readonly tender: "refund" | "credit";
   readonly returnLegCents: number;
   readonly outboundLegCents: number;
-  /** The fee actually taken (a self-booked return pays the outbound leg only). */
+  /** The fee actually taken. */
   readonly feeCents: number;
   /** What comes back, in tender cents. */
   readonly payoutCents: number;
@@ -52,7 +52,7 @@ export type ShownTerms = {
  */
 export function shownTermsOf(
   agreement: Agreement,
-  method: ReturnMethod,
+  method: NewReturnMethod,
   replacementOf: (productsorderId: number) => string | null | undefined
 ): ShownTerms {
   const lines = agreement.lines

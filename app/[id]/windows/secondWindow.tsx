@@ -11,10 +11,8 @@ import { orders, productsOrder } from "@/db/schema";
 import { Product } from "@/types";
 import { FaArrowAltCircleLeft } from "react-icons/fa";
 import { centsToEuros } from "@/lib/fees";
-import { isInternationalOrder } from "@/lib/countries";
 import { useLocale, useT } from "@/lib/i18n/context";
 import { formatEuros } from "@/lib/i18n";
-import { ReturnMethodChoice } from "../components/returnMethodChoice";
 import { usePortalWizard } from "../wizardContext";
 
 type Props = {
@@ -44,11 +42,13 @@ const SecondWindowBase = ({
   // exchange read "Cost: 18.20 €" for a drop-off that costs 11.00 €.
   const fee = wizard.terms?.fee ?? null;
 
-  // Spain drops the parcel at a Correos point; everything else is collected
-  // from the customer's address through Amphora. Read from the stored
-  // country, which the address form renders read-only for exactly this kind
-  // of reason — it decides the carrier and the flow, not just the wording.
-  const isInternational = isInternationalOrder(order.shippingCountry);
+  // The flow shown is the lane the server will book: the wizard's method
+  // (resolved by the server from the stored address, `defaultMethodFor`, and
+  // adopted again on terms-changed). Never re-derived here from the country:
+  // that ignored the Amphora switch, so an international order could read
+  // "pickup" for a Correos drop-off. CORREOS: drop at a Correos point;
+  // AMPHORA: collected from the customer's address.
+  const isInternational = wizard.method === "AMPHORA";
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
@@ -124,19 +124,6 @@ const SecondWindowBase = ({
             </div>
           </div>
         </div>
-
-        {/*
-          Self-booking is chosen HERE, before the payout step, because it
-          decides whether that step exists: it removes the return leg from
-          the fee, and can turn "nothing comes back" into "money comes back".
-          On the summary it came too late (#312875 class). Changing it voids
-          a payout already chosen (wizard "methodChanged").
-        */}
-        <ReturnMethodChoice
-          value={wizard.method}
-          onChange={wizard.chooseMethod}
-          returnLegCents={returnLegCents}
-        />
 
         {/* Secondary Info Section */}
         <div className="w-full flex flex-col mt-2 p-0">

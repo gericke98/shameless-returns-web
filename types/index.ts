@@ -1,6 +1,6 @@
 import { orders, productsOrder } from "@/db/schema";
 import type { TrackingPhase, TrackingStatus } from "@/lib/trackingStatus";
-import type { ReturnMethod } from "@/lib/returnMethods";
+import type { NewReturnMethod } from "@/lib/returnMethods";
 import type { VariantFacts } from "@/lib/variantFacts";
 import type { ConfirmedAmount } from "@/lib/confirmedAmounts";
 import { Dispatch, ReactNode, SetStateAction } from "react";
@@ -326,7 +326,7 @@ export type ClientOrderProps = {
   /** What each confirmed line persisted, by productsorder id (R6). */
   confirmedAmounts: Readonly<Record<number, ConfirmedAmount>>;
   /** Our lane for this order (CORREOS or AMPHORA), resolved by the server (lib/returnMethods.ts defaultMethodFor). */
-  defaultMethod: ReturnMethod;
+  defaultMethod: NewReturnMethod;
   /**
    * Rendered at the top of the wizard card, inside the page chrome.
    *

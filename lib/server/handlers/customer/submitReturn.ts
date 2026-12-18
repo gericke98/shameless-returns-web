@@ -7,10 +7,9 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { getOrderById, getOrderDeliveries } from "@/db/queries";
 import { returnWindow } from "@/lib/returnWindow";
-import { defaultMethodFor, resolveReturnMethod, type ReturnMethod } from "@/lib/returnMethods";
+import { admitLaneClaims, defaultMethodFor, type ReturnMethodRefusal } from "@/lib/returnMethods";
 import { loadBasket, type PricedBasket } from "@/lib/loadBasket";
 import type { IncompleteBasket } from "@/lib/basket";
-import { resolveFee } from "@/lib/fees";
 import { VariantFactsUnreadable } from "@/lib/variantFacts";
 import type { ShownTerms } from "@/lib/shownTerms";
 import { confirmSubmission, revertFinalOrder } from "@/lib/submissionConfirmation";
@@ -57,8 +56,13 @@ export const submitReturnInput = z.strictObject({
   expectedOrderId: z.string(),
   /** Null when no payout step was shown (nothing comes back to the customer). */
   payout: z.enum(["refund", "credit"]).nullable(),
-  /** A claim: the server resolves the real lane (`decideMethod`). */
-  method: methodSchema,
+  /**
+   * A claim, sent only by a tab opened before the method choice was removed
+   * (17 Dec 2026): the address decides the lane, and "SELF" is refused
+   * (`admitLaneClaims`). Kept in the schema so such a tab gets that clear
+   * refusal rather than `invalid-input`.
+   */
+  method: methodSchema.optional(),
   /** R5: the terms on screen. Any difference from the server's → `terms-changed`. */
   shownTerms: shownTermsSchema,
 });
@@ -68,26 +72,13 @@ export const submitReturnInput = z.strictObject({
  *  portal access after the window closes and must not start a new one.
  *  `unpriceable`: a selected line lacks a fact its valuation needs (V4).
  *  `facts-unreadable`: Shopify could not be read; try again. */
-export type SubmitReturnRefusal = ProposalRefusal | "outside-window" | "no-delivery-date" | "unpriceable" | "facts-unreadable";
-
-/**
- * What the customer's claimed method actually resolves to, from the ONE
- * valuation this submit made (V4): the return-leg price that decides whether
- * SELF was even on offer comes from the same basket, facts and fee table the
- * agreement is built from, never from a second read.
- *
- * Derived server-side from the order and the fee table, never from the claim —
- * the same rule `createStripeUrl` applies to the amount.
- */
-function decideMethod(loaded: PricedBasket, claimed: ReturnMethod): ReturnMethod {
-  const amphoraEnabled = process.env.AMPHORA_INTL_RETURNS_ENABLED === "true";
-  const { order } = loaded;
-  if (claimed !== "SELF") return defaultMethodFor(order.shippingCountry, amphoraEnabled);
-  // Only `returnLegCents` is read here — the return method is a decision about
-  // the parcel coming back, not about where the replacement goes.
-  const { returnLegCents } = resolveFee(loaded.legs, loaded.valuation);
-  return resolveReturnMethod(claimed, order.shippingCountry, amphoraEnabled, returnLegCents);
-}
+export type SubmitReturnRefusal =
+  | ProposalRefusal
+  | ReturnMethodRefusal
+  | "outside-window"
+  | "no-delivery-date"
+  | "unpriceable"
+  | "facts-unreadable";
 
 /**
  * A selected line cannot be valued from its own facts (V4, rev 3 R4): one
@@ -211,6 +202,17 @@ export async function submitReturnHandler(
   const id = ctx.orderId;
   const isCredit = input.payout === null ? null : input.payout === "credit";
 
+  // The lanes the request names — the legacy claim AND the shown terms' — are
+  // judged first, in one decision (lib/returnMethods.ts `admitLaneClaims`).
+  // SELF (withdrawn 17 Dec 2026) in either place is refused before anything is
+  // read, written, booked or charged; the only write is the refusal alert.
+  const admitted = admitLaneClaims(input.method, input.shownTerms);
+  if ("refusal" in admitted) {
+    await alertSubmitRefused(id, isCredit, admitted.refusal);
+    return refuse(admitted.refusal);
+  }
+  const shown: ShownTerms = admitted.shown;
+
   // The window, before anything is written, booked or charged. A failed
   // Shopify read throws: the customer is told to try again, never refused.
   const window = returnWindow(await getOrderDeliveries(id), new Date());
@@ -223,8 +225,8 @@ export async function submitReturnHandler(
   await persistOrderLocale(id);
 
   // ONE valuation for this proposal (V4): the order, the facts of the exact
-  // variants selected, and one fee table. Every money decision below — SELF
-  // eligibility, the agreement, the charge — reads it.
+  // variants selected, and one fee table. Every money decision below — the
+  // agreement, the charge — reads it.
   let loaded;
   try {
     loaded = await loadBasket(id);
@@ -247,26 +249,21 @@ export async function submitReturnHandler(
   }
   const priced = loaded as PricedBasket;
 
-  // Resolved and persisted before createStripeUrl for the same reason as the
-  // locale above: the webhook has no session and no client state, so the row
-  // is the only channel that survives the redirect.
-  let method = decideMethod(priced, input.method);
-  // If the write did not land, the webhook cannot know the customer chose SELF
-  // — it will read a null column and book the address-derived lane. Pricing
-  // must follow the lane we will actually book, or the customer pays the
-  // outbound leg only and then gets a full Correos/Amphora booking on top.
-  if (!(await persistReturnMethod(id, method)) && method === "SELF") {
-    method = defaultMethodFor(priced.order.shippingCountry, process.env.AMPHORA_INTL_RETURNS_ENABLED === "true");
-  }
+  // The lane of a new return: its address decides (lib/returnMethods). The
+  // submission records the agreed lane (createStripeUrl), and the webhook
+  // books from it. This writes the order-level copy that order-scoped readers
+  // (crons, ops panels) use.
+  const method = defaultMethodFor(priced.order.shippingCountry, process.env.AMPHORA_INTL_RETURNS_ENABLED === "true");
+  await persistReturnMethod(id, method);
 
   // Whether the customer owes anything is decided server-side, inside
   // createStripeUrl, which also saves the agreement as a submission. A null
   // URL means nothing to pay; the submission is then accepted right here.
-  const checkout = await createStripeUrl(id, priced, isCredit, method, input.shownTerms);
+  const checkout = await createStripeUrl(id, priced, isCredit, method, shown);
   if (!checkout.ok) {
     if (checkout.reason === "terms-changed") {
       // Not drift: the customer's screen is older than the server's terms
-      // (another tab, a price change, a method SELF could not keep). Nothing
+      // (another tab, a price change, a lane that changed). Nothing
       // was saved or charged. The page is revalidated so it re-renders the
       // stored selection, and the server's terms travel back for the customer
       // to confirm again.
@@ -293,7 +290,7 @@ export async function submitReturnHandler(
     }
     // First update the database
     await confirmSubmission(submission);
-    // Then create the return shipment (Correos label, Amphora collection, or self-booked)
+    // Then create the return shipment (Correos label or Amphora collection)
     const statusLabel = await createReturnShipment(id, method);
     if (statusLabel !== 200) {
       // If label creation fails, undo database changes

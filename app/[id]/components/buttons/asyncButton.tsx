@@ -4,14 +4,12 @@ import { submitReturn } from "@/actions/return";
 import { sharedRefusalKey, useCallAction } from "@/lib/callAction";
 import { cn } from "@/lib/utils";
 import { useT } from "@/lib/i18n/context";
-import type { ReturnMethod } from "@/lib/returnMethods";
 import type { ShownTerms } from "@/lib/shownTerms";
 
 export const AsyncButton = ({
   text,
   id,
   isCredit,
-  method,
   shownTerms,
   disabled,
   onPayoutRefused,
@@ -21,13 +19,6 @@ export const AsyncButton = ({
   id: string;
   /** Null when no payout step was shown (nothing comes back to the customer). */
   isCredit: boolean | null;
-  /**
-   * The customer's claimed shipping lane, from ReturnMethodChoice (lifted up
-   * to ClientOrder, the lowest common ancestor of the choice and this
-   * button). Not trusted as-is: the server re-derives the real lane via
-   * resolveReturnMethod and ignores any claim that is not exactly "SELF".
-   */
-  method: ReturnMethod;
   /**
    * The terms on screen, sent so the server can refuse when its own differ
    * (rev 3 R5). They can only block: the server charges its own valuation.
@@ -73,8 +64,8 @@ export const AsyncButton = ({
         startTransition(async () => {
           const outcome = await callAction(submitReturn, {
             expectedOrderId: id,
+            // No method: the address decides the lane (lib/returnMethods).
             payout: isCredit === null ? null : isCredit ? "credit" : "refund",
-            method,
             shownTerms,
           });
           // No answer: whether the submit happened is unknown, so the crash
@@ -107,6 +98,7 @@ export const AsyncButton = ({
           if (result.reason === "stock-unreadable") return setMessage(t.action.stockUnreadable);
           if (result.reason === "outside-window") return setMessage(t.action.outsideWindow);
           if (result.reason === "no-delivery-date") return setMessage(t.action.noDeliveryDate);
+          if (result.reason === "self-booking-withdrawn") return setMessage(t.action.selfBookingWithdrawn);
           setMessage(t.action[sharedRefusalKey(result.reason) ?? "failed"]);
         });
       }}

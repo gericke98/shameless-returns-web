@@ -2,7 +2,7 @@ import "server-only";
 import { stripeClient } from "@/lib/stripe";
 import { checkoutLines, type CheckoutLine } from "@/lib/fees";
 import { dictionaries, readEmailLocale } from "@/lib/i18n";
-import type { ReturnMethod } from "@/lib/returnMethods";
+import type { NewReturnMethod } from "@/lib/returnMethods";
 import type { PricedBasket } from "@/lib/loadBasket";
 import type { ShownTerms } from "@/lib/shownTerms";
 import { proposeCurrentSelection, type ProposalOutcome } from "@/lib/submissionProposal";
@@ -44,7 +44,7 @@ export const createStripeUrl = async (
   id: VerifiedOrderId,
   loaded: PricedBasket,
   isCredit: boolean | null,
-  method: ReturnMethod,
+  method: NewReturnMethod,
   shown: ShownTerms
 ): Promise<CheckoutOutcome> => {
   // The agreement — what the customer is shown, what Stripe takes and what is
@@ -79,7 +79,7 @@ export const createStripeUrl = async (
   const lines = checkoutLines(
     basket,
     {
-      returnLegCents: method === "SELF" ? 0 : agreement.returnLegCents,
+      returnLegCents: agreement.returnLegCents,
       outboundLegCents: agreement.outboundLegCents,
     },
     agreement.stripeChargeCents

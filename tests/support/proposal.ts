@@ -3,7 +3,7 @@
 import type { ValuedLine } from "@/lib/basket";
 import type { FeeLegs } from "@/lib/fees";
 import type { PricedBasket } from "@/lib/loadBasket";
-import type { ReturnMethod } from "@/lib/returnMethods";
+import type { NewReturnMethod } from "@/lib/returnMethods";
 import { tenderFromIsCredit } from "@/lib/selectionTerms";
 import { termsFor } from "./agreed";
 import { shownTermsOf, type ShownTerms } from "@/lib/shownTerms";
@@ -66,8 +66,8 @@ export function pricedBasket(
  * owed there are no terms on screen; the cash terms stand in, since the
  * server refuses `payout-required` before it compares anything.
  */
-export function shownFor(loaded: PricedBasket, isCredit: boolean | null, method: ReturnMethod): ShownTerms {
-  const terms = termsFor(loaded.valuation, loaded.legs, method, tenderFromIsCredit(isCredit) ?? "refund");
+export function shownFor(loaded: PricedBasket, isCredit: boolean | null, method: NewReturnMethod): ShownTerms {
+  const terms = termsFor(loaded.valuation, loaded.legs, tenderFromIsCredit(isCredit) ?? "refund");
   const rows = new Map(
     ((loaded.order.products ?? []) as Array<{ id: number; new_variant_id: string | null }>).map((r) => [Number(r.id), r])
   );

@@ -21,7 +21,7 @@ import {
   type Step,
   type WizardContext,
 } from "@/lib/portalWizard";
-import type { ReturnMethod } from "@/lib/returnMethods";
+import type { NewReturnMethod } from "@/lib/returnMethods";
 import { selectionTerms, termsOrNull, type SelectionTerms } from "@/lib/selectionTerms";
 import type { OrderItem, Product } from "@/types";
 import { useDeliveryDraft, useFeeLegs } from "./feesContext";
@@ -30,7 +30,8 @@ export type PortalWizard = {
   /** The step to render — derived, so it can never be past a missing payout. */
   readonly step: Step;
   readonly payout: Tender | null;
-  readonly method: ReturnMethod;
+  /** Our lane for this order (CORREOS or AMPHORA): never SELF for a new return. */
+  readonly method: NewReturnMethod;
   /**
    * The facts every surface prices from: the offer list's variants projected
    * through the one fact mapper, with the page's direct reads (every original,
@@ -58,7 +59,6 @@ export type PortalWizard = {
   itemChanged(): void;
   addressSaved(): void;
   choosePayout(payout: Tender): void;
-  chooseMethod(method: ReturnMethod): void;
   payoutRefused(): void;
   /**
    * The server's terms differ from the ones on screen (`terms-changed`): adopt
@@ -84,7 +84,7 @@ export function PortalWizardProvider({
   items: OrderItem[];
   allProducts: Product[];
   /** Our lane for this order (CORREOS or AMPHORA), resolved by the server at page load. */
-  defaultMethod: ReturnMethod;
+  defaultMethod: NewReturnMethod;
   /** Read by the page, after its access check: every original and saved replacement. */
   facts: VariantFacts;
   confirmedAmounts: Readonly<Record<number, ConfirmedAmount>>;
@@ -114,8 +114,8 @@ export function PortalWizardProvider({
   );
   const valuation = useMemo(() => valueBasket(items, facts), [items, facts]);
   const terms = useMemo(
-    () => termsOrNull(valuation.kind === "complete" ? selectionTerms(valuation, legs, state.method, state.payout) : null),
-    [valuation, legs, state.method, state.payout]
+    () => termsOrNull(valuation.kind === "complete" ? selectionTerms(valuation, legs, state.payout) : null),
+    [valuation, legs, state.payout]
   );
   const shownTerms = useMemo(() => {
     if (!terms?.agreement) return null;
@@ -161,10 +161,6 @@ export function PortalWizardProvider({
     (payout: Tender) => dispatch({ type: "payoutChosen", payout }),
     []
   );
-  const chooseMethod = useCallback(
-    (method: ReturnMethod) => dispatch({ type: "methodChanged", method }),
-    []
-  );
   const payoutRefused = useCallback(() => dispatch({ type: "payoutRefused" }), []);
   const termsChanged = useCallback(
     (serverTerms: ShownTerms) => {
@@ -194,12 +190,11 @@ export function PortalWizardProvider({
       itemChanged,
       addressSaved,
       choosePayout,
-      chooseMethod,
       payoutRefused,
       termsChanged,
       termsNotice,
     }),
-    [termsNotice, state, ctx, facts, valuation, lineValuation, confirmedAmount, terms, shownTerms, next, back, itemChanged, addressSaved, choosePayout, chooseMethod, payoutRefused, termsChanged]
+    [termsNotice, state, ctx, facts, valuation, lineValuation, confirmedAmount, terms, shownTerms, next, back, itemChanged, addressSaved, choosePayout, payoutRefused, termsChanged]
   );
 
   return <WizardCtx.Provider value={value}>{children}</WizardCtx.Provider>;

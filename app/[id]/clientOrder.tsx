@@ -86,7 +86,6 @@ const ClientOrderShell = ({
                 // Never a default (#312385): null only when nothing comes back,
                 // which is the one case the server accepts it.
                 isCredit={wizard.payout === null ? null : wizard.payout === "credit"}
-                method={wizard.method}
                 shownTerms={wizard.shownTerms}
                 disabled={!wizard.canSubmit || wizard.shownTerms === null}
                 onPayoutRefused={wizard.payoutRefused}

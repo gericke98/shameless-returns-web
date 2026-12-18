@@ -33,15 +33,15 @@ const swap = (cents: number, replacement: number): ValuedLine => ({
 
 describe("selectionTerms", () => {
   it("a €28 return owes €23 back, so a payout is required and no agreement exists until it is chosen", () => {
-    const t = termsFor(basket([ret(2800)]), legs, "CORREOS", null);
+    const t = termsFor(basket([ret(2800)]), legs, null);
     expect(t.netCents).toBe(2300);
     expect(t.payoutRequired).toBe(true);
     expect(t.agreement).toBeNull();
   });
 
   it("agrees terms in the tender actually chosen", () => {
-    const refund = termsFor(basket([ret(2800)]), legs, "CORREOS", "refund");
-    const credit = termsFor(basket([ret(2800)]), legs, "CORREOS", "credit");
+    const refund = termsFor(basket([ret(2800)]), legs, "refund");
+    const credit = termsFor(basket([ret(2800)]), legs, "credit");
     expect(refund.agreement?.tender).toBe("refund");
     expect(refund.agreement?.owedCents).toBe(2300);
     expect(credit.agreement?.tender).toBe("credit");
@@ -49,29 +49,22 @@ describe("selectionTerms", () => {
   });
 
   it("an even swap owes nothing back: no payout, and the agreement exists without a choice", () => {
-    const t = termsFor(basket([swap(3000, 3000)]), legs, "CORREOS", null);
+    const t = termsFor(basket([swap(3000, 3000)]), legs, null);
     expect(t.payoutRequired).toBe(false);
     expect(t.agreement).not.toBeNull();
     expect(t.agreement?.stripeChargeCents).toBe(700);
   });
 
-  // The second route to the #312875 crash: the method changes whether money
-  // comes back. calculatePrices ignored it; this does not.
-  it("self-booking drops the return leg and can turn 'nothing back' into 'money back'", () => {
-    // €3 cheaper swap: worth €3 back before the fee, so Rule A charges the
-    // €5 return fee, which is all return leg.
-    const b = basket([swap(3000, 2700)]);
-    const ours = termsFor(b, legs, "CORREOS", null);
-    const self = termsFor(b, legs, "SELF", null);
-    expect(ours.netCents).toBe(-200);
-    expect(ours.payoutRequired).toBe(false);
-    expect(self.netCents).toBe(300); // their own courier: no leg charged
-    expect(self.payoutRequired).toBe(true);
-    expect(self.agreement).toBeNull();
+  // A new selection is never self-booked (SELF withdrawn 17 Dec 2026): a €3
+  // cheaper swap is charged the €5 return leg, so nothing comes back.
+  it("a cheaper swap still pays the return leg: nothing comes back, no payout", () => {
+    const t = termsFor(basket([swap(3000, 2700)]), legs, null);
+    expect(t.netCents).toBe(-200);
+    expect(t.payoutRequired).toBe(false);
   });
 
   it("an empty basket has no fee and nothing to choose", () => {
-    const t = termsFor(basket([]), legs, "CORREOS", null);
+    const t = termsFor(basket([]), legs, null);
     expect(t.fee.feeCents).toBe(0);
     expect(t.payoutRequired).toBe(false);
   });

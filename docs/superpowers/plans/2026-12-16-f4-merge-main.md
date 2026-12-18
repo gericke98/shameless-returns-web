@@ -1140,9 +1140,9 @@ residual rows admitting a payment, a = 23, l = 69 — rehearsal 2). Two candidat
   itself (`reconcile-legacy --population residual-census --write`) writes only `residual_census` (drizzle/0018) and reads
   Shopify, Stripe and the ledger. New runbook step **`residual-census`** after `import-evidence`, before `decide`
   (needs 0017, 0018). Under R6-1 the import creates no submission, so the population recorded there is the population
-  after `import-record` (only rows a person disposes later leave it). The later `residual-decisions` step only approves
-  / disposes from the PERSISTED census (`--approve-file`); a second census `--write` is refused (`census-recorded`,
-  the census is write-once; i's "not classified" still catches any row it missed).
+  after `import-record` (only rows a person disposes later leave it). `recordResidualCensus` upserts (a re-run
+  re-classifies, `lib/parcels/cutover.ts:621-638`), so `residual-decisions` keeps its census `--write` (inside the pause
+  the facts are the same) and then approves / disposes; i's "not classified" still catches any row either run missed.
 - `registration-ops sheet --stage decide` gains three columns, filled from persisted data only:
   `shopify_status` (a `shopify_return` row: the captured return's status), and, on new informational `row` lines (one
   per local row claiming a captured return: `subject_kind = row`, `subject_id` = productsorder id) `row_state`
@@ -1186,7 +1186,7 @@ shim is not used.
 
 1. **B0 merge commit**: all 57 files resolved per R6-5/R6-4, R6-3 wired, R6-8 test support; tsc 0.
 2. **B1** R6-1 + R6-2 (+ S2 on F4's cancel), tests.
-3. **B2** R6-6 (runbook step, sheet columns, decide refusal, census write-once), tests.
+3. **B2** R6-6 (runbook step, sheet columns, decide refusal), tests.
 4. **B3** R6-7 items 2–4, tests.
 5. Full suite (single fork, dated test included), tsc 0, `next build --webpack`; ONE Codex code review; fix P0/P1 PATCH.
 6. Rehearsal 3 on a new branch `b8-rehearsal-3` (steps 1–26, not 27), same isolation as rehearsal 2.

@@ -83,6 +83,10 @@ describe("resolve-hold --open", () => {
 
     // Stock is there, so without the hold admission would plan the exchange.
     expect(await admit(s.id, [1])).toEqual({ ok: false, held: `operator:${hold.id}`, holdId: hold.id });
+    // The real settleSubmission forwards that hold's id, so the cron leaves
+    // the announcement to the hold's own alert (#313014, 19 Dec 2026).
+    const { settleSubmission } = await import("@/lib/settlement/settle");
+    expect(await settleSubmission(sys, s.id, [1])).toMatchObject({ holdId: hold.id, lines: [{ status: `held:operator:${hold.id}` }] });
     expect(await opsOf(s.id)).toHaveLength(0);
     expect(sent).toHaveLength(0);
 

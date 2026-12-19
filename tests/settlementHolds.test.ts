@@ -159,6 +159,7 @@ describe("admission reads Amphora before planning the replacement (§#4 (d))", (
     expect(out).toMatchObject({ ok: false, held: expect.stringMatching(/^stock-short:/) });
     const [hold] = await holds(s.id);
     expect((out as any).held).toBe(`stock-short:${hold.id}`);
+    expect((out as any).holdId).toBe(hold.id);
     expect(hold).toMatchObject({ cause: "stock-short", detail: { short: [{ sku: V, need: 1, available: 0, earlier: 0 }] } });
     const rows = await alerts();
     expect(rows).toHaveLength(1);

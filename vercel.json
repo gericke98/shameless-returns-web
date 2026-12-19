@@ -18,7 +18,7 @@
     },
     {
       "path": "/api/cron/auto-approve",
-      "schedule": "0 1,7,13,19 * * *"
+      "schedule": "0 * * * *"
     },
     {
       "path": "/api/cron/tracking-sync",

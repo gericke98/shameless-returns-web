@@ -682,7 +682,7 @@ describe("Codex P0-1 — every required read's missing evidence reaches the reco
     const report = await reconcile(s.orderId);
     expect(report.status).toBe("INCOMPLETE");
     expect(admissionGaps(report)).toEqual(["admission evidence missing: shopify-return gid://shopify/Return/1 (order 100)"]);
-    expect(await admit(sys, s.id, [1])).toEqual({ ok: false, held: "shopify-unreadable:gid://shopify/Return/1" });
+    expect(await admit(sys, s.id, [1])).toEqual({ ok: false, held: "shopify-unreadable:gid://shopify/Return/1", holdId: null });
   });
 
   it("a paying order Shopify answered 'none' for is a missing gap; the armed run still refuses", async () => {
@@ -691,7 +691,7 @@ describe("Codex P0-1 — every required read's missing evidence reaches the reco
     const report = await reconcile(s.orderId);
     expect(report.status).toBe("INCOMPLETE");
     expect(admissionGaps(report)).toEqual(["admission evidence missing: shopify-paying-order 100 (order 100)"]);
-    expect(await admit(sys, s.id, [1])).toEqual({ ok: false, held: "no-refund-transaction" });
+    expect(await admit(sys, s.id, [1])).toEqual({ ok: false, held: "no-refund-transaction", holdId: null });
   });
 
   it("a failed database read of the payment root is an unreadable gap — the armed refusal is unchanged", async () => {
@@ -706,7 +706,7 @@ describe("Codex P0-1 — every required read's missing evidence reaches the reco
     // The read ended normally, but obtained no evidence: the source is incomplete (Codex P2).
     expect(report.autoApprove!.evidenceCalls.filter((c) => c.source === "db-payment-root").map((c) => [c.outcome, c.evidence])).toEqual([["answered", "incomplete"]]);
     expect(report.sources.find((x) => x.source === "admission:db-payment-root")).toMatchObject({ required: true, attempted: true, calls: 1, complete: false });
-    expect(await admit(sys, s.id, [1])).toEqual({ ok: false, held: "root-unresolvable" });
+    expect(await admit(sys, s.id, [1])).toEqual({ ok: false, held: "root-unresolvable", holdId: null });
     err.mockRestore();
   });
 
@@ -729,7 +729,7 @@ describe("Codex P0-1 — every required read's missing evidence reaches the reco
     expect(report.sources.find((x) => x.source === "admission:db-payment-root")).toMatchObject({ required: true, attempted: true, calls: 1, complete: true });
     expect(report.sources.filter((x) => x.source.startsWith("admission:") && !x.complete)).toEqual([]);
     expect(report.status).toBe("COMPLETE");
-    expect(await admit(sys, s.id, [1])).toEqual({ ok: false, held: "root-unresolvable" });
+    expect(await admit(sys, s.id, [1])).toEqual({ ok: false, held: "root-unresolvable", holdId: null });
   });
 });
 

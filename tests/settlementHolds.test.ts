@@ -172,7 +172,7 @@ describe("admission reads Amphora before planning the replacement (§#4 (d))", (
   it("unreadable → held for this run only: no hold, no alert, no operation", async () => {
     const s = await seeded();
     stock.failure = { kind: "amphora-http", status: 503 };
-    expect(await admit(s.id, [1])).toEqual({ ok: false, held: "stock-unreadable:amphora-http:503" });
+    expect(await admit(s.id, [1])).toEqual({ ok: false, held: "stock-unreadable:amphora-http:503", holdId: null });
     expect(await holds(s.id)).toEqual([]);
     expect(await alerts()).toEqual([]);
     expect(await ops(s.id)).toEqual([]);
@@ -185,7 +185,7 @@ describe("admission reads Amphora before planning the replacement (§#4 (d))", (
     const [hold] = await holds(s.id);
     stock.available[V] = 5;
     stock.reads = 0;
-    expect(await admit(s.id, [1])).toEqual({ ok: false, held: `stock-short:${hold.id}` });
+    expect(await admit(s.id, [1])).toEqual({ ok: false, held: `stock-short:${hold.id}`, holdId: hold.id });
     expect(stock.reads).toBe(0);
     expect(await ops(s.id)).toEqual([]);
   });
@@ -572,7 +572,7 @@ describe("A2: take first, then act", () => {
     expect(closed).toMatchObject({ resolution: "manual", taken_by: "santi" });
     expect((await q(`SELECT resolved_by FROM settlement_holds WHERE id=$1`, [hold.id]))[0].resolved_by).toBe("santi");
     expect((await q(`SELECT refunded FROM productsorder ORDER BY id`)).map((r) => r.refunded)).toEqual([true, true]);
-    expect(await admit(s.id, [1, 2])).toEqual({ ok: false, held: `resolved-by-hand:${hold.id}` });
+    expect(await admit(s.id, [1, 2])).toEqual({ ok: false, held: `resolved-by-hand:${hold.id}`, holdId: hold.id });
     expect((await q(`SELECT holder FROM return_submissions WHERE id=$1`, [s.id]))[0].holder).toBe("manual");
   });
 

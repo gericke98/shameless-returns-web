@@ -42,7 +42,10 @@ import type { WriteCapability } from "@/lib/server/identity";
 
 export type AdmitOutcome =
   | { ok: true; admitted: number[] }
-  | { ok: false; held: string };
+  /** `holdId`: the settlement hold that refused (an existing one, or the
+   *  stock-short hold this call wrote). That hold raised its own durable alert
+   *  (`settlement-held:<id>`), so a caller must not re-announce the refusal. */
+  | { ok: false; held: string; holdId: string | null };
 
 /** 16 characters from an unambiguous alphabet: the gift card's code, frozen at admission. */
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -469,7 +472,7 @@ export async function admit(cap: WriteCapability, submissionId: string, requeste
   // One retry on a lost admission_seq race; a cancellation is final.
   for (let round = 0; round < 2; round += 1) {
     const prepared = await prepareAdmission({ kind: "persisted", submissionId }, requested);
-    if (prepared.kind === "held") return { ok: false, held: prepared.reason };
+    if (prepared.kind === "held") return { ok: false, held: prepared.reason, holdId: prepared.holdId };
     if (prepared.kind === "stock-short") {
       // FX §#4 (d): short → a hold and its alert on the admission fence.
       const recorded = await insertHold(cap, {
@@ -477,7 +480,7 @@ export async function admit(cap: WriteCapability, submissionId: string, requeste
         seenSeq: prepared.seenSeq,
         short: prepared.short,
       });
-      if (recorded.held) return { ok: false, held: `stock-short:${recorded.holdId}` };
+      if (recorded.held) return { ok: false, held: `stock-short:${recorded.holdId}`, holdId: recorded.holdId };
       continue; // the fence moved: read again
     }
 
@@ -490,6 +493,6 @@ export async function admit(cap: WriteCapability, submissionId: string, requeste
     if (written.admitted) return { ok: true, admitted: prepared.expanded };
   }
   const after = await loadSubmission(submissionId);
-  if (after?.submission.holder === "cancellation") return { ok: false, held: "cancelling" };
-  return { ok: false, held: "admission-contended" };
+  if (after?.submission.holder === "cancellation") return { ok: false, held: "cancelling", holdId: null };
+  return { ok: false, held: "admission-contended", holdId: null };
 }

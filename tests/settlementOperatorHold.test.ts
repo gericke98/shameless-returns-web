@@ -82,14 +82,14 @@ describe("resolve-hold --open", () => {
     expect(alert.body).toMatch(/refunded 40,55 by hand/);
 
     // Stock is there, so without the hold admission would plan the exchange.
-    expect(await admit(s.id, [1])).toEqual({ ok: false, held: `operator:${hold.id}` });
+    expect(await admit(s.id, [1])).toEqual({ ok: false, held: `operator:${hold.id}`, holdId: hold.id });
     expect(await opsOf(s.id)).toHaveLength(0);
     expect(sent).toHaveLength(0);
 
     expect(await resolve(hold.id, "take")).toMatchObject({ ok: true, written: true });
     expect(await resolve(hold.id, "done", "refund 40,55 in Shopify 26 Nov; customer orders M himself")).toMatchObject({ ok: true });
     expect((await q(`SELECT refunded FROM productsorder`)).map((r) => r.refunded)).toEqual([true]);
-    expect(await admit(s.id, [1])).toEqual({ ok: false, held: `resolved-by-hand:${hold.id}` });
+    expect(await admit(s.id, [1])).toEqual({ ok: false, held: `resolved-by-hand:${hold.id}`, holdId: hold.id });
     expect(sent).toHaveLength(0);
   });
 

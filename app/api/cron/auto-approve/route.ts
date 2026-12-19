@@ -341,7 +341,12 @@ export async function GET(req: Request) {
           console.log(`[auto-approve] ${label} / row ${line.productsorderId}: ${line.status}`);
         }
         const refused = report.lines.filter((l) => l.status.startsWith("held:"));
-        if (refused.length) {
+        if (refused.length && report.holdId) {
+          // A settlement hold refused it: the hold raised its own alert once,
+          // with the commands that resolve it. Repeating it every run only
+          // buries the alerts that need someone.
+          console.log(`[auto-approve] ${label}: held by settlement hold ${report.holdId}; its own alert stands`);
+        } else if (refused.length) {
           await alertNotSettled(label, refused.map((l) => `row ${l.productsorderId}: ${l.status}`).join(", "));
         }
       }

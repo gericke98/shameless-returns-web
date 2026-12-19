@@ -43,7 +43,7 @@ const state = {
   settleThrowsOn: null as string | null,
   /** Which variant a settle call REFUSES (returns settled:false) and with what
    *  reason. A refusal is not a throw: the payout simply did not happen. */
-  settleRefusesOn: null as { variant: string; reason: string } | null,
+  settleRefusesOn: null as { variant: string; reason: string; holdId?: string } | null,
   /** Rows admission adds to the one asked for (a whole exchange). */
   siblingsOf: {} as Record<number, number[]>,
   /** A non-paid ledger status per variant (in-flight, unresolved). */
@@ -177,6 +177,7 @@ vi.mock("@/lib/settlement/settle", () => ({
         settled.push(rowVariant[id]);
         return { productsorderId: id, status: state.statusOf[rowVariant[id]] ?? "paid" };
       }),
+      holdId: state.settleRefusesOn?.holdId ?? null,
     };
   },
 }));
@@ -544,6 +545,27 @@ describe("auto-approve cron — a refused payout is not a quiet one", () => {
     expect(alerts).toHaveLength(1);
     expect(alerts[0]).toContain("#1001");
     expect(alerts[0]).toContain("NOT SETTLED");
+  });
+
+  // #313014, 19 Dec 2026: an operator hold taken on purpose re-sent NOT
+  // SETTLED every run (hourly), on top of the hold's own one-time alert.
+  it("does not re-alert a refusal by a settlement hold — the hold alerted once itself", async () => {
+    state.settleRefusesOn = { variant: "v1", reason: "held:operator:hold-1", holdId: "hold-1" };
+
+    const res = await call({ authorization: "Bearer s3cret" });
+    const body = await res.json();
+
+    expect(alerts).toHaveLength(0);
+    // Still reported as held in the run's own result.
+    expect(body.held).toContainEqual({ order: "#1001", reason: "held:operator:hold-1" });
+  });
+
+  it("still alerts a refusal that no hold covers", async () => {
+    state.settleRefusesOn = { variant: "v1", reason: "held:rejected:process_refund" };
+
+    await call({ authorization: "Bearer s3cret" });
+
+    expect(alerts).toHaveLength(1);
   });
 
   it("names the refusal reason in the alert body", async () => {

@@ -21,6 +21,9 @@ export type SettleReport = {
   submissionId: string;
   /** Status of every line admitted (or asked for, when admission held). */
   lines: Array<{ productsorderId: number; status: LineStatus }>;
+  /** The settlement hold that refused admission, or null. That hold already
+   *  raised its own durable alert, once (`settlement-held:<id>`). */
+  holdId: string | null;
 };
 
 const MONEY_KINDS = new Set(["process_refund", "gift_card", "root_refund"]);
@@ -54,6 +57,7 @@ export async function settleSubmission(
     return {
       submissionId,
       lines: productsorderIds.map((id) => ({ productsorderId: id, status: `held:${admitted.held}` as LineStatus })),
+      holdId: admitted.holdId,
     };
   }
 
@@ -81,5 +85,6 @@ export async function settleSubmission(
       productsorderId: id,
       status: lineStatus(id, settled.get(id) ?? null, ops),
     })),
+    holdId: null,
   };
 }

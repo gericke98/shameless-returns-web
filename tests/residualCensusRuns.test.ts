@@ -137,8 +137,10 @@ describe("census runs (B4) on PGlite", () => {
     await expect(ops.sheet({ stage: "decide" })).rejects.toThrow(/no published residual census run/);
     const first = await record([row(1), row(2), row(3)]);
     expect(await publish(first)).toEqual({ ok: true });
-    const printed = ops.parseSheet(await ops.sheet({ stage: "decide" }));
-    expect(printed.map((r) => r.census_run_id)).toEqual([first]);
+    const all = ops.parseSheet(await ops.sheet({ stage: "decide" }));
+    // The return, and a fact line per row it holds: every line names the run.
+    expect(all.map((r) => [r.subject_kind, r.census_run_id])).toEqual([["shopify_return", first], ["row", first], ["row", first]]);
+    const printed = all.filter((r) => r.subject_kind !== "row");
     // A sheet naming no run, or a run that is not published, decides nothing.
     const withRun = (run: string) =>
       [ops.SHEET_COLUMNS.join(","), ...printed.map((r) => ops.SHEET_COLUMNS.map((c) => (c === "census_run_id" ? run : c === "parcel" ? r.suggested_parcel : c === "method" ? "CORREOS" : r[c])).join(","))].join("\n") + "\n";

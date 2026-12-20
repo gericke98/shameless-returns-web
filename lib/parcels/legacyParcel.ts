@@ -122,17 +122,66 @@ export type LegacyParcelResult =
     }
   | { ok: false; held: string };
 
-/** Record an operator's decision (the census sheet row). Nothing links without one. */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Rev 7 B5: the first reason the decided returns cannot travel in a parcel of
+ * this order, read from the CAPTURE under the order — or NULL. Checked inside
+ * both writers' transactions (the decision writer and the registration
+ * writer), each on its own:
+ *   return-not-of-order:<gid>     not captured under this order;
+ *   return-status-missing:<gid>   the capture holds no status (never guessed);
+ *   return-not-open:<status>      CANCELED or DECLINED in Shopify (a historical
+ *                                 CLOSED return stays decidable);
+ *   manifest-mismatch:<gid>:…     the manifest and the order's rows disagree:
+ *                                 each line one row of this return, its
+ *                                 quantity, a SKU; no row of the return
+ *                                 outside the manifest.
+ */
+export const parcelCaptureProblem = (orderId: string, returns: readonly string[]) => sql`(
+  WITH v AS (SELECT jsonb_array_elements_text(${JSON.stringify(returns)}::jsonb) AS gid),
+       e AS (SELECT v.gid, c.payload FROM v
+               LEFT JOIN cutover_evidence c ON c.subject_kind = 'shopify_return' AND c.subject_id = v.gid AND c.order_id = ${orderId}),
+       m AS (SELECT e.gid, l.value AS l FROM e, jsonb_array_elements(coalesce(e.payload -> 'lines', '[]'::jsonb)) l WHERE e.payload IS NOT NULL)
+  SELECT x.problem FROM (
+    SELECT 1 AS k, e.gid AS g, 'return-not-of-order:' || e.gid AS problem FROM e WHERE e.payload IS NULL
+    UNION ALL
+    SELECT 2, e.gid, 'return-status-missing:' || e.gid FROM e WHERE e.payload IS NOT NULL AND coalesce(e.payload ->> 'status', '') = ''
+    UNION ALL
+    SELECT 3, e.gid, 'return-not-open:' || (e.payload ->> 'status') FROM e WHERE e.payload ->> 'status' IN ('CANCELED', 'DECLINED')
+    UNION ALL
+    SELECT 4, m.gid, 'manifest-mismatch:' || m.gid || ':' || coalesce(m.l ->> 'returnLineItemId', '?') FROM m
+     WHERE coalesce(m.l ->> 'sku', '') = ''
+        OR (SELECT count(*) FROM productsorder p WHERE p.order_id = ${orderId} AND p.return_line_item_id = m.l ->> 'returnLineItemId') <> 1
+        OR NOT EXISTS (SELECT 1 FROM productsorder p
+                        WHERE p.order_id = ${orderId} AND p.return_line_item_id = m.l ->> 'returnLineItemId'
+                          AND p.return_id = m.gid AND p.quantity::text = m.l ->> 'quantity')
+    UNION ALL
+    SELECT 5, e.gid, 'manifest-mismatch:' || e.gid || ':row-' || p.id || '-not-in-manifest'
+      FROM e JOIN productsorder p ON p.order_id = ${orderId} AND p.return_id = e.gid
+     WHERE e.payload IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM m WHERE m.gid = e.gid AND m.l ->> 'returnLineItemId' = p.return_line_item_id)
+  ) x ORDER BY x.k, x.g, x.problem LIMIT 1)`;
+
+const assertCaptured = (orderId: string, returns: readonly string[]) =>
+  sql`SELECT assert_true(x.problem IS NULL, coalesce(x.problem, '')) FROM (SELECT ${parcelCaptureProblem(orderId, returns)} AS problem) x`;
+
+/**
+ * Record an operator's decision (the census sheet row) under the STABLE id
+ * the decision carries (Rev 7 B5, rule 4: the sheet's decision_id — a replay
+ * names it, never found again by payload or label). Nothing links without one.
+ */
 export async function recordParcelDecision(
   cap: WriteCapability,
-  input: { orderId: string; payload: ParcelDecisionPayload; decidedBy: string; censusRunId: string; evidence: unknown }
+  input: { decisionId: string; orderId: string; payload: ParcelDecisionPayload; decidedBy: string; censusRunId: string; evidence: unknown }
 ): Promise<string> {
   if (!input.decidedBy.trim()) throw new Error("a parcel decision names who took it");
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.censusRunId)) {
+  if (!UUID.test(input.decisionId)) throw new Error("a parcel decision carries its stable id (a uuid)");
+  if (!UUID.test(input.censusRunId)) {
     throw new Error("a parcel decision names the published census run it was reviewed on");
   }
   if (input.payload.returns.length === 0) throw new Error("a parcel decision names the Shopify returns that travel in it");
-  const id = randomUUID();
+  const id = input.decisionId;
   // Rev 5 code review (P1-4): the decision proves its subjects at the write —
   // each was captured under THIS order (cutover_evidence; a label is the
   // order's return_labels row) and none is disposed. Checked in the same
@@ -157,6 +206,10 @@ export async function recordParcelDecision(
     sql`SELECT assert_true(NOT EXISTS (
           SELECT 1 FROM ${named} JOIN parcel_dispositions x ON x.subject_kind = v.kind AND x.subject_id = v.id),
           ${`decision-subject-disposed:${input.orderId}`})`,
+    // Rev 7 B5: each return captured under this order, its status known and
+    // open or historically closed, its manifest equal to the order's rows.
+    assertCaptured(input.orderId, input.payload.returns),
+    sql`SELECT assert_true(NOT EXISTS (SELECT 1 FROM parcel_decisions WHERE id = ${id}::uuid), ${`decision-id-reused:${id}`})`,
     // Rev 7 B4: decided on the PUBLISHED census run the person reviewed; the
     // decision keeps that run's classification of its rows (the run is
     // immutable, so this is the reviewed snapshot, never a fresh read), and
@@ -175,9 +228,10 @@ export async function recordParcelDecision(
   return id;
 }
 
-async function evidenceOf(gid: string): Promise<ReturnEvidence | null> {
+async function evidenceOf(orderId: string, gid: string): Promise<ReturnEvidence | null> {
+  // Rev 7 B5: the return as captured under THIS order.
   const [row] = rowsOf(
-    await readQuery(sql`SELECT payload FROM cutover_evidence WHERE subject_kind = 'shopify_return' AND subject_id = ${gid}`)
+    await readQuery(sql`SELECT payload FROM cutover_evidence WHERE subject_kind = 'shopify_return' AND subject_id = ${gid} AND order_id = ${orderId}`)
   );
   return row ? (row.payload as ReturnEvidence) : null;
 }
@@ -231,8 +285,10 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
   // Membership: the manifest of every decided return, both ways.
   const manifest = new Map<number, { line: ManifestLine; returnId: string }>();
   for (const gid of payload.returns) {
-    const evidence = await evidenceOf(gid);
+    const evidence = await evidenceOf(orderId, gid);
     if (!evidence) return { ok: false, held: `no-manifest:${gid}` };
+    if (!evidence.status) return { ok: false, held: `return-status-missing:${gid}` };
+    if (evidence.status === "CANCELED" || evidence.status === "DECLINED") return { ok: false, held: `return-not-open:${evidence.status}` };
     for (const line of evidence.lines) {
       const rows = all.filter((r) => r.return_line_item_id === line.returnLineItemId);
       if (rows.length !== 1) return { ok: false, held: `manifest-mismatch:${gid}:${line.returnLineItemId}:${rows.length}-rows` };
@@ -318,6 +374,8 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
       // dispositions.ts checks the reverse under the same lock).
       sql`SELECT assert_true(NOT ${decisionTouched(sql`d`)}, ${`decision-subject-disposed:${orderId}`})
             FROM parcel_decisions d WHERE d.id = ${decisionId}`,
+      // Rev 7 B5: the capture still holds under the locks (ownership, status, manifest).
+      assertCaptured(orderId, payload.returns),
       // Rev 7 B4: the census the decision was reviewed on still holds — its
       // rows, as the PUBLISHED run classifies them now, equal the decision's
       // snapshot both ways (a re-published census that changed any material
@@ -378,7 +436,10 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
         SELECT ${registrationId}::uuid, 'live', ${orderId}, v.productsorder_id, v.submission_id, v.return_line_item_id,
                v.sku, v.quantity, 'shopify_return_manifest'
           FROM v
-        ON CONFLICT (registration_id, productsorder_id) DO NOTHING`,
+        -- A rerun after an unowned row got its owner: the manifest line is the
+        -- same line, now owned (Codex F13). An owner already there never changes.
+        ON CONFLICT (registration_id, productsorder_id) DO UPDATE SET submission_id = EXCLUDED.submission_id
+          WHERE parcel_lines.submission_id IS NULL`,
       sql`
         INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source, decided_by)
         SELECT v.productsorder_id, ${registrationId}::uuid, ${orderId}, v.sku, v.quantity, 'historical', ${String(decision.decided_by)}

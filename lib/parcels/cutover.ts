@@ -256,6 +256,8 @@ export async function readEvidence(
   const shopify = await providers.orderReturns(orderGidOf(order.id));
   if (!shopify.ok) return { ok: false, failure: { orderId: order.id, reason: "shopify-unreadable", detail: shopify.error } };
   for (const r of shopify.returns) {
+    // Rev 7 B5: a return with no status is not evidence a decision can use.
+    if (!r.status) return { ok: false, failure: { orderId: order.id, reason: "shopify-unreadable", detail: `return ${r.id} answered with no status` } };
     items.push({
       orderId: order.id,
       kind: "shopify_return",
@@ -287,8 +289,13 @@ export async function readEvidence(
  * DECISION-RELEVANT fact (a Shopify manifest; an Amphora record's items, by
  * product, name, SKU and quantity). Excluded, explicitly, only what refresh owns once the
  * registration is live (lib/parcels/refresh.ts): the Amphora status, carrier,
- * carrier number and URL, the `time*` stamps and `quantity_received`; and the
- * Shopify return's status, which the live system reads at use.
+ * carrier number and URL, the `time*` stamps and `quantity_received`.
+ *
+ * Rev 7 B5: a Shopify return's STATUS is a decision-relevant fact once the
+ * return is decided — registered in a parcel (an open or historically closed
+ * return travels) or disposed (`closed-without-refund` was decided on
+ * CLOSED): the status it was decided on must be the status now. Not before:
+ * an undecided return's status decides nothing yet.
  */
 export const DRIFT_FACTS = {
   shopify_return: (p: any) => ({
@@ -305,11 +312,16 @@ export const DRIFT_FACTS = {
 
 export async function evidenceDrift(orderId: string, items: readonly EvidenceItem[]): Promise<string[]> {
   const stored = rowsOf(
-    await readQuery(sql`SELECT subject_kind, subject_id, payload FROM cutover_evidence
-                         WHERE order_id = ${orderId} AND subject_kind IN ('shopify_return', 'amphora_record')`)
+    await readQuery(sql`
+      SELECT e.subject_kind, e.subject_id, e.payload,
+             e.subject_kind = 'shopify_return'
+               AND (${subjectRegistrations(sql`e.subject_kind`, sql`e.subject_id`, sql`e.order_id`)} > 0
+                    OR EXISTS (SELECT 1 FROM parcel_dispositions x WHERE x.subject_kind = e.subject_kind AND x.subject_id = e.subject_id)) AS decided
+        FROM cutover_evidence e
+       WHERE e.order_id = ${orderId} AND e.subject_kind IN ('shopify_return', 'amphora_record')`)
   );
   const key = (kind: string, id: string) => `${kind}:${id}`;
-  const storedMap = new Map(stored.map((r) => [key(String(r.subject_kind), String(r.subject_id)), { kind: String(r.subject_kind), payload: r.payload }]));
+  const storedMap = new Map(stored.map((r) => [key(String(r.subject_kind), String(r.subject_id)), { decided: r.decided === true, payload: r.payload }]));
   const readMap = new Map(
     items.filter((i) => i.kind === "shopify_return" || i.kind === "amphora_record").map((i) => [key(i.kind, i.id), { kind: i.kind, payload: i.payload as any }])
   );
@@ -321,6 +333,9 @@ export async function evidenceDrift(orderId: string, items: readonly EvidenceIte
     if (!then) continue;
     const facts = DRIFT_FACTS[now.kind as keyof typeof DRIFT_FACTS];
     if (JSON.stringify(facts(then.payload)) !== JSON.stringify(facts(now.payload))) out.push(`changed ${k}`);
+    if (then.decided && (then.payload?.status ?? null) !== (now.payload?.status ?? null)) {
+      out.push(`status ${k}: decided on ${then.payload?.status ?? "(none)"}, now ${now.payload?.status ?? "(none)"}`);
+    }
   }
   return out;
 }
@@ -654,6 +669,39 @@ export const parcelCensusRows = (run: SQL, orderId: string, returns: readonly st
     FROM residual_census c JOIN productsorder p ON p.id = c.productsorder_id AND p.order_id = c.order_id
    WHERE c.run_id = ${run} AND c.order_id = ${orderId}
      AND p.return_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(returns)}::jsonb))`;
+
+/** One informational `row` line of the decide sheet (R6-6), as printed. */
+export type CapturedReturnRow = { id: string; state: "refunded" | "done" | "open"; residual: string };
+
+/**
+ * R6-6: every local row claiming a captured return of its order, by order —
+ * its persisted state and its class in the census run the sheet is printed on
+ * (empty: the run does not hold the row, so it is owned or disposed).
+ */
+export async function capturedReturnRows(runId: string, only?: string): Promise<Map<string, CapturedReturnRow[]>> {
+  const byOrder = new Map<string, CapturedReturnRow[]>();
+  for (const r of rowsOf(
+    await readQuery(sql`
+      SELECT p.order_id, p.id, p.refunded IS TRUE AS refunded, c.admits, c.basis, c.cap_cents, c.class,
+             EXISTS (SELECT 1 FROM settlement_operations o WHERE o.state = 'done' AND p.id = ANY (o.members)) AS done
+        FROM productsorder p
+        JOIN cutover_evidence e ON e.subject_kind = 'shopify_return' AND e.subject_id = p.return_id AND e.order_id = p.order_id
+        LEFT JOIN residual_census c ON c.run_id = ${runId}::uuid AND c.productsorder_id = p.id
+       ${only ? sql`WHERE p.order_id = ${only}` : sql``}
+       ORDER BY p.order_id, p.id`)
+  )) {
+    const orderId = String(r.order_id);
+    byOrder.set(orderId, [
+      ...(byOrder.get(orderId) ?? []),
+      {
+        id: String(r.id),
+        state: r.refunded === true ? "refunded" : r.done === true ? "done" : "open",
+        residual: r.class === null ? "" : r.admits === true ? `admits:${r.basis}:${r.cap_cents}` : `none:${r.class}`,
+      },
+    ]);
+  }
+  return byOrder;
+}
 
 /** The published census run (the one every decision is made on), or null. */
 export async function publishedCensusRun(): Promise<{ id: string; operator: string; publishedAt: string } | null> {

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
 import { sys } from "./support/verified";
@@ -81,6 +82,7 @@ async function seed(action: string, newVariant: string | null) {
 async function decide() {
   const { recordParcelDecision } = await import("@/lib/parcels/legacyParcel");
   return recordParcelDecision(sys as any, {
+    decisionId: randomUUID(),
     orderId: "200",
     payload: { returns: [RET], method: "CORREOS", amphoraReturnId: null, labelId: null },
     decidedBy: "b8-test",

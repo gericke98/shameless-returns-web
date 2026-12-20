@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,8 +12,8 @@ import { decisionOf, fileOf, rowDecision, publishedRun } from "./support/decisio
 // CORREOS (label), AMPHORA, SELF with an Amphora ticket and an order-level
 // locator, an ancient row with no return identity, two Shopify returns in one
 // Amphora record, and a manifest mismatch. Shopify and Amphora are fakes
-// injected as providers; the legacy terms are a fixed price (tested on their
-// own). Real SQL for everything else.
+// injected as providers; every accepted legacy agreement exists before the
+// cutover (Rev 6 R6-1: the import creates none). Real SQL for everything else.
 //
 // F4 cutover B6 (D1-A): each phase runs AT its own schema boundary, as the
 // runbook runs it (lib/cutover/runbook.ts). Every test starts at drizzle/0018
@@ -68,29 +69,6 @@ vi.mock("@/lib/settlement/facts", async (importOriginal) => {
     },
   };
 });
-vi.mock("@/lib/settlement/legacyTerms", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/settlement/legacyTerms")>();
-  return {
-    ...actual,
-    legacyTerms: async (_order: unknown, basket: any[]) => ({
-      ok: true,
-      terms: {
-        tender: basket[0].credit ? "credit" : "refund",
-        agreement: {
-          returnLegCents: 500, outboundLegCents: 0, chargedFeeCents: 500, returnedValueCents: 5000 * basket.length,
-          replacementValueCents: 0, netCents: 5000 * basket.length - 500, stripeChargeCents: 0, waivedCents: 0,
-          owedCents: 5000 * basket.length - 500, residualCents: 0,
-        },
-        lines: basket.map((r) => ({
-          productsorder_id: r.id, shopify_line_item_id: `li-${r.id}`, fulfillment_line_item_id: `gid://shopify/FulfillmentLineItem/${r.id}`,
-          return_line_item_id: r.return_line_item_id, quantity: r.quantity, action: r.action, new_variant_id: r.new_variant_id ?? null,
-          reason: null, notes: null, returned_cents: 5000, replacement_cents: 0, pay_cents: 4500, stripe_funded_cents: 0,
-        })),
-      },
-    }),
-  };
-});
-
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
 
 /**
@@ -125,8 +103,6 @@ const providers = {
   },
   amphoraByOrderNames: async (names: string[]) => world.amphora.filter((r) => names.includes(r.name)),
   amphoraByIds: async (ids: string[]) => world.amphora.filter((r) => ids.includes(r.id)),
-  // Rev 5 R5-1: the pricing inputs (legacyTerms is a fixed price in this file; tests/legacyPricingCli.test.ts runs the real one).
-  legacyDeps: async () => ({ feeTable: async () => ({}), catalogue: async () => [] }),
   paymentIntent: async (id: string) =>
     world.intents[id] === "unreadable"
       ? { ok: false as const, error: "HTTP 500" }
@@ -163,6 +139,39 @@ async function row(id: number, orderId: string, returnId: string | null) {
      VALUES ($1, $2, $3, 'p', 't', 'M', 'v', '50.00', 1, false, 'DEVOLUCIÓN', true, $4, $5, false, false)`,
     [id, orderId, `li-${id}`, returnId, returnId ? rli(id) : null]
   );
+}
+/**
+ * Rev 6 R6-1: the import creates no submission. One accepted legacy agreement
+ * per Shopify return, recorded BEFORE the cutover (lib/settlement/legacy.ts),
+ * owns its rows; the recorded decision links it to its parcel. Written at the
+ * 0018 boundary: its language and payment columns come with later migrations.
+ */
+async function legacySubmission(orderId: string, rows: number[], tender: "refund" | "credit" = "refund") {
+  const id = randomUUID();
+  const n = rows.length;
+  await q(
+    `INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
+       charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
+       owed_cents, residual_cents, accepted_at)
+     VALUES ($1, $2, 'accepted', 'legacy', $3, 'LEGACY', 500, 0, 500, $4, 0, $5, 0, 0, $5, 0, now())`,
+    [id, orderId, tender, 5000 * n, 5000 * n - 500]
+  );
+  for (const po of rows) {
+    await q(
+      `INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action, new_variant_id,
+         returned_cents, carried_cents, replacement_cents, pay_cents, stripe_funded_cents, fulfillment_line_item_id, return_line_item_id)
+       SELECT $1, 'accepted', p.id, p.line_item, p.quantity, p.action, p.new_variant_id, 5000, 5000, 0, 4500, 0,
+              'gid://shopify/FulfillmentLineItem/' || p.id, p.return_line_item_id FROM productsorder p WHERE p.id = $2`,
+      [id, po]
+    );
+  }
+  return id;
+}
+/** The accepted legacy agreements of the fixtures (500: no return identity; 700: unsettled, no agreement). */
+async function agreements() {
+  for (const [orderId, rows] of [["200", [21]], ["300", [31]], ["400", [41]], ["410", [411]], ["420", [421]], ["600", [61]], ["600", [62]]] as const) {
+    await legacySubmission(orderId, [...rows]);
+  }
 }
 const manifestOf = (ids: number[]) => ids.map((id) => ({ returnLineItemId: rli(id), quantity: 1, sku: `SKU-${id}` }));
 
@@ -265,6 +274,7 @@ const lastMigration = () => AFTER_0018[AFTER_0018.length - 1].slice(0, 4);
 /** Import: evidence, the operator's decisions, then every decision recorded by the historical import writer. */
 async function decideAndImport() {
   await cutover(true); // evidence first (the sheet reads it)
+  await publishCensus([]); // the residual-census step: the decide sheet is printed on it
   const decided = await (await ops()).decide(sys as any, await operatorSheet(), "santi", { write: true });
   const imported = await cutover(true);
   return { decided, imported };
@@ -287,8 +297,12 @@ const printSheet = async (order?: string) =>
 async function operatorSheet(): Promise<string> {
   const { sheet, parseSheet, SHEET_COLUMNS } = await ops();
   const rows = parseSheet(await printSheet());
+  // The operator groups 600's two returns into one parcel: ONE of the issued decision ids names it.
+  const merged = rows.find((r) => r.order_id === "600" && r.subject_kind === "shopify_return")?.decision_id ?? "";
   for (const r of rows) {
+    if (r.subject_kind === "row") continue; // facts, not subjects (Rev 7 B5)
     r.parcel = r.order_id === "600" ? "600-1" : r.suggested_parcel;
+    if (r.order_id === "600" && r.subject_kind !== "submission") r.decision_id = merged;
     if (r.order_id === "600") {
       r.method = "AMPHORA";
       r.amphora_return_id = "RET 600";
@@ -350,6 +364,7 @@ beforeEach(async () => {
   world.reads = 0;
   world.intents = {};
   await fixtures();
+  await agreements();
 });
 
 describe("cutover-registrations — dry run", () => {
@@ -452,6 +467,106 @@ describe("Rev 5: the capture (import-evidence), ownership, drift and the record 
   });
 });
 
+describe("Rev 7 B5 / R6-6: the decide sheet's facts, stable decision ids, status evidence and drift", { timeout: 30_000 }, () => {
+  const cut = async () => import("@/lib/parcels/cutover");
+  const parsed = async (text?: string) => (await ops()).parseSheet(text ?? (await printSheet()));
+  const decide = async (rows: any[], write = true) => (await ops()).decide(sys as any, await csvOf(rows), "santi", { write });
+
+  it("prints each return's captured status and one fact line per row: its state and its published census class", async () => {
+    await q(`UPDATE productsorder SET refunded = true WHERE id = 41`);
+    await q(`INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request, state)
+             SELECT gen_random_uuid(), id, 'exchange_order', 'x', '{411}', '{}', 'done' FROM return_submissions WHERE order_id = '410'`);
+    await cutover(true);
+    await publishCensus([{ productsorderId: 71, orderId: "700", admits: true, basis: "unpaid", capCents: 5000, cls: "unpaid", reason: null, facts: {} }]);
+    const rows = await parsed();
+    expect(rows.filter((r) => r.subject_kind === "shopify_return").every((r) => r.shopify_status === "OPEN")).toBe(true);
+    const facts = Object.fromEntries(rows.filter((r) => r.subject_kind === "row").map((r) => [r.subject_id, [r.row_state, r.residual]]));
+    // Rows a submission owns are outside the residual population (no class); 51 claims no return, so it has no line.
+    expect(facts).toEqual({
+      21: ["open", ""], 31: ["open", ""], 41: ["refunded", ""], 411: ["done", ""], 421: ["open", ""], 61: ["open", ""], 62: ["open", ""], 71: ["open", "admits:unpaid:5000"],
+    });
+  });
+
+  it("row-is-informational: a fact line carrying a decision is refused by decide AND bind, with or without a parcel, and never joins one", async () => {
+    await cutover(true);
+    await publishCensus([]);
+    const rows = await parsed(await operatorSheet());
+    const of300 = rows.filter((r) => r.order_id === "300");
+    const edited = of300.map((r) => (r.subject_kind === "row" ? { ...r, parcel: "300-1", method: "AMPHORA" } : r));
+    const out = await decide(edited);
+    expect(out[0]).toMatchObject({ orderId: "300", refused: ["row-is-informational:31:parcel+method"] });
+    // The parcel itself is decided from its subjects alone.
+    expect(out[1]).toMatchObject({ parcel: "300-1", result: "decided" });
+    const [{ subjects }] = await q(`SELECT evidence -> 'subjects' AS subjects FROM parcel_decisions`);
+    expect([...subjects].sort()).toEqual(["amphora_record:RET 300", `shopify_return:${gid("300")}`]);
+    const bound = await (await ops()).bind(sys as any, await csvOf(of300.map((r) => (r.subject_kind === "row" ? { ...r, payment: "free" } : r))), "santi", { write: true });
+    expect(bound[0].refused).toEqual(["row-is-informational:31:payment"]);
+  });
+
+  it("rule 4: a decision is its id — the same sheet replays it; another payload or label under the id is refused; no id, or two, decides nothing", async () => {
+    await cutover(true);
+    await publishCensus([]);
+    const of300 = (await parsed(await operatorSheet())).filter((r) => r.order_id === "300" && r.subject_kind !== "row");
+    const id = of300[0].decision_id;
+    expect(new Set(of300.map((r) => r.decision_id))).toEqual(new Set([id]));
+    expect((await decide(of300.map((r) => ({ ...r, decision_id: "" }))))[0].refused).toEqual(["decision_id: one stable id (a uuid) on every row of the parcel (found none)"]);
+    expect((await decide(of300.map((r, n) => (n ? r : { ...r, decision_id: randomUUID() }))))[0].refused[0]).toMatch(/^decision_id: one stable id/);
+    const [first] = await decide(of300);
+    expect(first).toMatchObject({ decisionId: id, result: "decided" });
+    expect((await decide(of300))[0]).toMatchObject({ decisionId: id, result: "decided", refused: [] });
+    expect((await decide(of300.map((r) => ({ ...r, method: "CORREOS" }))))[0].refused).toEqual([`the rows' parcel differs from decision ${id} as recorded`]);
+    expect((await decide(of300.map((r) => ({ ...r, parcel: "300-9" }))))[0].refused).toEqual([`decision ${id} was recorded as parcel 300-1, not 300-9`]);
+    // The id of another order's decision is refused, not adopted.
+    const of200 = (await parsed(await operatorSheet())).filter((r) => r.order_id === "200" && r.subject_kind !== "row");
+    expect((await decide(of200.map((r) => ({ ...r, decision_id: id }))))[0].refused).toContain(`decision ${id} is order 300's`);
+    expect(await q(`SELECT id::text FROM parcel_decisions`)).toEqual([{ id }]);
+    // Re-printed, the recorded id and the run it was decided on come back.
+    const again = (await parsed()).filter((r) => r.order_id === "300" && r.subject_kind !== "row");
+    expect(again.every((r) => r.decision_id === id && r.census_run_id === of300[0].census_run_id)).toBe(true);
+  });
+
+  it("return-not-open: a CANCELED or DECLINED return is decided by nobody — dry or written", async () => {
+    world.returns["200"][0].status = "CANCELED";
+    world.returns["300"][0].status = "DECLINED";
+    await cutover(true);
+    await publishCensus([]);
+    const rows = await parsed(await operatorSheet());
+    for (const write of [false, true]) {
+      const out = await decide(rows, write);
+      expect(out.find((d) => d.orderId === "200")!.refused).toEqual(["return-not-open:CANCELED"]);
+      expect(out.find((d) => d.orderId === "300")!.refused).toEqual(["return-not-open:DECLINED"]);
+    }
+    expect(await q(`SELECT id FROM parcel_decisions WHERE order_id IN ('200', '300')`)).toEqual([]);
+  });
+
+  it("a return Shopify answers with no status is not captured", async () => {
+    world.returns["200"][0].status = "";
+    const report = await (await cut()).runRegistrationImport(sys as any, providers, { write: true });
+    expect(report.capture!.failed).toEqual([{ orderId: "200", reason: "shopify-unreadable", detail: `return ${gid("200")} answered with no status` }]);
+  });
+
+  it("status drift: a registered or a disposed return must keep the status it was decided on; an undecided one need not", async () => {
+    world.returns["700"][0].status = "CLOSED";
+    await cutover(true);
+    for (const o of ["200", "700"]) world.returns[o][0].status = world.returns[o][0].status === "OPEN" ? "CLOSED" : "OPEN";
+    const verify = async () => (await cut()).runEvidenceVerify(providers, {});
+    expect((await verify()).capture!.drift).toEqual([]);
+    world.returns["200"][0].status = "OPEN";
+    world.returns["700"][0].status = "CLOSED";
+    await decideAndImport();
+    expect((await disposeSubject("700", "shopify_return", gid("700"), "closed-without-refund")).refused).toEqual([]);
+    expect((await verify()).ok).toBe(true);
+    world.returns["200"][0].status = "CANCELED";
+    world.returns["700"][0].status = "OPEN";
+    const drifted = await verify();
+    expect(drifted.ok).toBe(false);
+    expect(drifted.capture!.drift).toEqual([
+      { orderId: "200", drift: [`status shopify_return:${gid("200")}: decided on OPEN, now CANCELED`] },
+      { orderId: "700", drift: [`status shopify_return:${gid("700")}: decided on CLOSED, now OPEN`] },
+    ]);
+  });
+});
+
 describe("Rev 5 code review: capture consistency, Amphora contradictions, the cutoff verify, decision ownership", () => {
   const cut = async () => import("@/lib/parcels/cutover");
   const imp = async (write: boolean, p: any = providers) => (await cut()).runRegistrationImport(sys as any, p, { write });
@@ -548,7 +663,7 @@ describe("Rev 5 code review: capture consistency, Amphora contradictions, the cu
   it("P1-4: a decision some of whose subjects were disposed is held (partially-disposed), never recorded", async () => {
     await imp(true);
     const { recordParcelDecision } = await import("@/lib/parcels/legacyParcel");
-    await recordParcelDecision(sys as any, { orderId: "300", payload: { returns: [gid("300")], method: "AMPHORA", amphoraReturnId: "RET 300", labelId: null }, decidedBy: "santi", censusRunId: await publishedRun(env.pg as any), evidence: {} });
+    await recordParcelDecision(sys as any, { decisionId: randomUUID(), orderId: "300", payload: { returns: [gid("300")], method: "AMPHORA", amphoraReturnId: "RET 300", labelId: null }, decidedBy: "santi", censusRunId: await publishedRun(env.pg as any), evidence: {} });
     // The decision is recorded but not yet in a registration: a person may still dispose one of its subjects.
     const captured = (await q(`SELECT payload FROM cutover_evidence WHERE subject_kind = 'amphora_record' AND subject_id = 'RET 300'`))[0].payload;
     expect((await disposeSubject("300", "amphora_record", "RET 300", "historical-settled", { facts: { reviewed: captured }, carried: [gid("300")] })).result)
@@ -564,13 +679,16 @@ describe("cutover-registrations — the decided cutover", () => {
     const { decided, imported, gate, paid, report } = await cutOver();
     // D1-A: deciding records nothing; the import phase records through the historical import writer.
     expect(decided.map((d) => [d.parcel, d.result])).toEqual(
-      ["200-1", "300-1", "400-1", "410-1", "420-1", "600-1", "700-1"].map((p) => [p, "decided"])
+      [
+        ...["200-1", "300-1", "400-1", "410-1", "420-1", "600-1"].map((p) => [p, "decided"]),
+        // Rev 7 B5: the decision writer itself proves the manifest, so a mismatch is refused where the person decides.
+        ["700-1", `refused: manifest-mismatch:${gid("700")}:${rli(79)}`],
+      ]
     );
     // Decisions run ORDER BY decided_at, id: one decide run shares decided_at, so the order between them is the
     // random ids' — compared as a set, each with its order.
     expect(imported.decisions.map((d) => [d.orderId, d.outcome.split(" ")[0]]).sort()).toEqual([
       ["200", "recorded"], ["300", "recorded"], ["400", "recorded"], ["410", "recorded"], ["420", "recorded"], ["600", "recorded"],
-      ["700", `held:manifest-mismatch:${gid("700")}:${rli(79)}:0-rows`],
     ]);
     expect(gate.postconditions).toEqual({ b: [], c: [], d: [], e: [], f: [], g: [], h: [] });
     expect(gate.ok).toBe(true);
@@ -640,8 +758,9 @@ describe("cutover-registrations — the decided cutover", () => {
     world.intents.pi_600 = intent("pi_600");
     await q(`UPDATE orders SET stripe_payment_intent = 'pi_600' WHERE id = '600'`);
     await cutover(true);
-    const { sheet, parseSheet } = await ops();
-    // Before any parcel is recorded there are no submissions: no payment cell at all.
+    await publishCensus([]);
+    const { parseSheet } = await ops();
+    // Before any parcel is recorded no submission is linked to one: no payment cell at all.
     expect(parseSheet(await printSheet()).every((r) => r.payment === "" && r.suggested_payment === "" && r.subject_kind !== "submission")).toBe(true);
     await decideAndImport();
     await toPayments();
@@ -771,6 +890,7 @@ describe("cutover-registrations — the decided cutover", () => {
     // A binding is asked for (the customer was told about 300's parcel): it cannot land before the parcel is recorded.
     await q(`UPDATE orders SET last_tracking_key = 'received', last_tracking_locator = 'X' WHERE id = '300'`);
     await cutover(true);
+    await publishCensus([]);
     await (await ops()).decide(sys as any, await operatorSheet(), "santi", { write: true });
     await toPayments();
     const [out] = await (await ops()).bind(sys as any, await csvOf((await ops()).parseSheet(await operatorSheet()).filter((r) => r.order_id === "300")), "santi", { write: true });
@@ -983,8 +1103,8 @@ describe("cutover-registrations — the decided cutover", () => {
     const first = await state();
     const again = await cutover(true);
     expect(again.evidenceWritten).toBe(0);
-    // The one undecidable decision (manifest mismatch) is retried and held again; nothing new is written.
-    expect(again.decisions.map((d) => d.outcome)).toEqual([`held:manifest-mismatch:${gid("700")}:${rli(79)}:0-rows`]);
+    // Every decision is recorded (the undecidable manifest was refused at `decide`): nothing is pending.
+    expect(again.decisions).toEqual([]);
     expect(await state()).toEqual(first);
   });
 });
@@ -1011,8 +1131,8 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
                owed_cents, residual_cents, accepted_at)
              VALUES ('es', 'request', '44444444-4444-4444-8444-000000000001', '200', 'accepted', 'legacy', 'refund', 'LEGACY', 0, 0, 0, 5000, 0, 5000, 0, 0, 5000, 0, now())`);
     await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action,
-               returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
-             VALUES ('44444444-4444-4444-8444-000000000001', 'accepted', 23, 'li-23', 1, 'DEVOLUCIÓN', 5000, 0, 5000, 0)`);
+               returned_cents, carried_cents, replacement_cents, pay_cents, stripe_funded_cents)
+             VALUES ('44444444-4444-4444-8444-000000000001', 'accepted', 23, 'li-23', 1, 'DEVOLUCIÓN', 5000, 5000, 0, 5000, 0)`);
     await failsOn("b");
   });
 
@@ -1166,6 +1286,7 @@ describe("D1-A: the cutover sequence, step by step", () => {
     );
     world.returns["800"] = [{ id: gid("800"), status: "OPEN", lines: manifestOf([81]) }];
     world.amphora.push(record("RET 800", "800"));
+    await legacySubmission("800", [81]);
   }
   const tableExists = async (t: string) => (await q(`SELECT to_regclass($1) IS NOT NULL AS ok`, [t]))[0].ok;
 
@@ -1289,17 +1410,40 @@ describe("D1-A: the cutover sequence, step by step", () => {
     // Rev 5 R5-4: the capture exits 0 once every census order is captured; the record phase refuses until then.
     expect((await cutoverCli("--phase", "record")).exitCode).toBe(1);
     expect((await cutoverCli("--phase", "import", "--write")).exitCode).toBe(0);
+    // residual-census: no decide sheet without a published run.
+    await expect(regOps("sheet", "--stage", "decide", "--out", file("decide.csv"))).rejects.toThrow(/no published residual census run/);
+    await publishCensus([]);
     expect((await regOps("sheet", "--stage", "decide", "--out", file("decide.csv"))).exitCode).toBe(0);
-    await edit("decide.csv", (r) => ({
-      ...r,
-      parcel: r.order_id === "600" ? "600-1" : r.suggested_parcel,
-      method: ["400", "410", "420"].includes(r.order_id) ? "SELF" : r.order_id === "700" ? "CORREOS" : r.method,
-      amphora_return_id: r.order_id === "600" ? "RET 600" : r.amphora_return_id,
-    }));
+    const merged = parseSheet(readFileSync(file("decide.csv"), "utf8")).find((r) => r.order_id === "600")!.decision_id;
+    await edit("decide.csv", (r) =>
+      r.subject_kind === "row"
+        ? r
+        : {
+            ...r,
+            parcel: r.order_id === "600" ? "600-1" : r.suggested_parcel,
+            decision_id: r.order_id === "600" ? merged : r.decision_id,
+            method: ["400", "410", "420"].includes(r.order_id) ? "SELF" : r.order_id === "700" ? "CORREOS" : r.method,
+            amphora_return_id: r.order_id === "600" ? "RET 600" : r.amphora_return_id,
+          }
+    );
+    // 700's manifest lists a line no row of ours carries: refused (exit 1), everything else decided.
+    const undecided = await regOps("decide", "--file", file("decide.csv"), "--by", "santi", "--write");
+    expect(undecided.exitCode).toBe(1);
+    expect(undecided.errors.join("\n")).toContain(`manifest-mismatch:${gid("700")}:${rli(79)}`);
+    // The person leaves 700 out (disposed below); the same sheet again replays each decision by its id.
+    await edit("decide.csv", (r) => (r.order_id === "700" ? { ...r, parcel: "" } : r));
     expect((await regOps("decide", "--file", file("decide.csv"), "--by", "santi", "--write")).exitCode).toBe(0);
-    expect((await regOps("dispose", "--row", "51", "--disposition", "not-a-return", "--by", "santi", "--evidence", "e", "--write")).exitCode).toBe(0);
-    expect((await regOps("dispose", "--row", "71", "--disposition", "paid-outside", "--by", "santi", "--evidence", "e", "--write")).exitCode).toBe(0);
-    expect((await regOps("dispose", "--order", "700", "--kind", "shopify_return", "--subject", gid("700"), "--disposition", "historical-settled", "--by", "santi", "--evidence", "e", "--write")).exitCode).toBe(0);
+    expect(await q(`SELECT count(*)::int AS n FROM parcel_decisions`)).toEqual([{ n: 6 }]);
+    writeFileSync(
+      file("decisions.json"),
+      fileOf(
+        await rowDecision(env.pg as any, 51, "not-a-return"),
+        await rowDecision(env.pg as any, 71, "paid-outside"),
+        subjectDecision("700", "shopify_return", gid("700"), "historical-settled")
+      )
+    );
+    expect((await regOps("dispose", "--decision", file("decisions.json"), "--by", "santi")).exitCode).toBe(0);
+    expect((await regOps("dispose", "--decision", file("decisions.json"), "--by", "santi", "--write")).exitCode).toBe(0);
     const recorded = await cutoverCli("--phase", "record", "--write", "--json", file("record.json"));
     expect(recorded.exitCode).toBe(0);
     // R5-5: the whole report, every row, as JSON.
@@ -1330,14 +1474,14 @@ describe("D1-A: the cutover sequence, step by step", () => {
 
     // The rest of the schema, then residual-decisions: the census, the approval file (its argv through the script's parser).
     await advanceThrough(lastMigration());
-    await publishCensus([{ productsorderId: 22, orderId: "200", admits: true, basis: "unpaid", capCents: 5000, cls: "unpaid", reason: null, facts: {} }]);
+    const run = await publishCensus([{ productsorderId: 22, orderId: "200", admits: true, basis: "unpaid", capCents: 5000, cls: "unpaid", reason: null, facts: {} }]);
     const { CUTOVER_RUNBOOK } = await import("@/lib/cutover/runbook");
     const step = CUTOVER_RUNBOOK.find((st) => st.kind === "step" && st.id === "residual-decisions") as any;
     const approveArgv = Array.from(String(step.runs).matchAll(/scripts\/reconcile-legacy\.ts ([^;]*)/g))[1][1].trim().split(/\s+/)
       .map((w: string) => (w === "<approvals.csv>" ? file("approvals.csv") : w.replace(/^<(.+)>$/, "$1")));
     const { parseReconcileLegacyArgs } = await import("@/lib/settlement/reconcileArgs");
     const parsed = parseReconcileLegacyArgs(approveArgv);
-    writeFileSync(file("approvals.csv"), "productsorder_id,amount_cents,approved_by\n22,3000,santi\n");
+    writeFileSync(file("approvals.csv"), `productsorder_id,amount_cents,approved_by,census_run_id\n22,3000,santi,${run}\n`);
     const { parseApprovalFile } = await import("@/lib/settlement/reconcile");
     const approvals = parseApprovalFile(readFileSync(parsed.approveFile!, "utf8"));
     if (!approvals.ok) throw new Error(approvals.error);
@@ -1370,9 +1514,13 @@ describe("D1-A: the cutover sequence, step by step", () => {
     const finalRun = await cutoverCli("--phase", "final");
     expect(finalRun.exitCode).toBe(1);
     expect(finalRun.report.postconditions.l).toEqual([{ problem: "mapped notification neither bound nor disposed", id: "300" }]);
-    expect((await regOps("dispose-notification", "--notification", "300", "--by", "santi", "--evidence", "ownership unknown")).exitCode).toBe(0);
-    expect((await regOps("dispose-notification", "--notification", "300", "--by", "santi", "--evidence", "ownership unknown", "--write")).exitCode).toBe(0);
-    expect((await regOps("dispose-notification", "--notification", "300", "--by", "santi", "--evidence", "again", "--write")).exitCode).toBe(1);
+    const unbindable = notificationDecision("300", "received", { note: "ownership unknown" });
+    writeFileSync(file("notifications.json"), fileOf(unbindable));
+    expect((await regOps("dispose", "--decision", file("notifications.json"), "--by", "santi")).exitCode).toBe(0);
+    expect((await regOps("dispose", "--decision", file("notifications.json"), "--by", "santi", "--write")).exitCode).toBe(0);
+    // Another decision about the same row is refused: exit 1.
+    writeFileSync(file("again.json"), fileOf(notificationDecision("300", "received", { note: "again" })));
+    expect((await regOps("dispose", "--decision", file("again.json"), "--by", "santi", "--write")).exitCode).toBe(1);
     expect((await cutoverCli("--phase", "final")).exitCode).toBe(0);
     const { judgeActivation, takeInventory, draftRecord } = await import("@/lib/cutover/activation");
     const record = { ...draftRecord(await takeInventory()), signedBy: "santi", evidence: "e" };

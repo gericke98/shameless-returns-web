@@ -43,15 +43,17 @@ import {
   ownsItsLines,
 } from "@/lib/submissionStates";
 import { rowNotHeldBySettlement } from "@/lib/server/submissionScope";
-import { recordParcelDecision, type ParcelDecisionPayload } from "./legacyParcel";
+import { parcelCaptureProblem, recordParcelDecision, type ParcelDecisionPayload } from "./legacyParcel";
 import {
   bindLegacyPayment,
   bindNotificationHistory,
+  capturedReturnRows,
   isMappedTrackingKey,
   notificationBindingRefusal,
   publishedCensusRun,
   paymentBindingRefusal,
   recordPendingDecisions,
+  type CapturedReturnRow,
   type DecisionOutcome,
   type BindingOutcome,
 } from "./cutover";
@@ -96,9 +98,12 @@ export const SHEET_COLUMNS = [
   // only on the parcel the history is recorded as bound to.
   "notification",
   "evidence_note",
-  // R1-A7: the recorded parcel decision these rows belong to (its stable id),
-  // filled by `sheet` once `decide` recorded it — never by position. `bind`
-  // acts on that decision by id, with its exact recorded membership.
+  // R1-A7 / Rev 7 B5: the STABLE id of the parcel decision these rows belong
+  // to. On a decide sheet `sheet` issues one per suggested parcel not decided
+  // yet (a person who regroups puts ONE of them on every row of the parcel):
+  // `decide` records the decision under it, and a re-run names it. Once
+  // recorded, `sheet` prints the recorded id; `bind` acts on it by id, with
+  // its exact recorded membership.
   "decision_id",
   // R1 round 2 (P1-1): the suggestions, apart from the decisions — never
   // read by `bind`. A person copies one into its decision column to accept it.
@@ -108,7 +113,23 @@ export const SHEET_COLUMNS = [
   // on — the reviewed snapshot a parcel decision is recorded against
   // (legacyParcel.ts recordParcelDecision). Empty on the bind sheet.
   "census_run_id",
+  // R6-6: facts for the person deciding, filled from persisted data only and
+  // never read as a decision. `shopify_status`: a `shopify_return` row's
+  // captured status. `row_state` (refunded / done / open) and `residual`
+  // (`admits:<basis>:<cap>` or `none:<class>` from the published census run;
+  // empty: the run does not hold the row, so it is owned or disposed): on an
+  // informational `row` line (see ROW_LINE_COLUMNS).
+  "shopify_status",
+  "row_state",
+  "residual",
 ] as const;
+
+/**
+ * R6-6 / Rev 7 B5: a `row` line (subject_id = productsorder id, one per local
+ * row claiming a captured return) states facts. It is no subject: it carries
+ * only these columns, and any other value on it is refused before grouping.
+ */
+const ROW_LINE_COLUMNS: ReadonlySet<string> = new Set(["order_id", "subject_kind", "subject_id", "census_run_id", "row_state", "residual"]);
 
 const csvCell = (v: unknown) => {
   const s = v === null || v === undefined ? "" : String(v);
@@ -223,7 +244,7 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
   // R1-A7: the operator's recorded decisions (`decide`), by the subjects they
   // name — the sheet round-trips their grouping and ids, never re-derives it.
   // R1 round 2 (P1-2): with the recorded payload and the registration it was recorded as.
-  type Recorded = { id: string; sheetParcel: string; payload: ParcelDecisionPayload; registrationId: string | null };
+  type Recorded = { id: string; sheetParcel: string; payload: ParcelDecisionPayload; registrationId: string | null; censusRunId: string };
   const decisions = new Map<string, Recorded>();
   const decisionById = new Map<string, Recorded>();
   for (const d of rowsOf(
@@ -234,10 +255,13 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
   )) {
     const ev = typeof d.evidence === "string" ? JSON.parse(d.evidence) : d.evidence;
     const payload = (typeof d.payload === "string" ? JSON.parse(d.payload) : d.payload) as ParcelDecisionPayload;
-    const entry: Recorded = { id: String(d.id), sheetParcel: String(ev.sheetParcel), payload, registrationId: d.registration_id ? String(d.registration_id) : null };
+    const entry: Recorded = { id: String(d.id), sheetParcel: String(ev.sheetParcel), payload, registrationId: d.registration_id ? String(d.registration_id) : null, censusRunId: String(ev.census?.run_id ?? "") };
     decisionById.set(entry.id, entry);
     for (const subject of (ev.subjects ?? []) as string[]) decisions.set(`${d.order_id}|${subject}`, entry);
   }
+  // R6-6: the rows each captured return holds, with what is persisted about them.
+  const rowLines = census ? await capturedReturnRows(census.id, order) : new Map<string, CapturedReturnRow[]>();
+  const cellsOf = (values: Partial<Record<(typeof SHEET_COLUMNS)[number], unknown>>) => SHEET_COLUMNS.map((c) => csvCell(values[c])).join(",");
   const lines = [SHEET_COLUMNS.join(",")];
   for (const [orderId, items] of Array.from(byOrder)) {
     const count = (k: string) => items.filter((i) => i.subject_kind === k).length;
@@ -245,6 +269,13 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
     const amphora = items.find((i) => i.subject_kind === "amphora_record");
     const label = items.find((i) => i.subject_kind === "label");
     const h = history.get(orderId);
+    // Rev 7 B5: one fresh stable id per suggested parcel not decided yet (decide sheet).
+    const issued = new Map<string, string>();
+    const issuedId = (suggestion: string) => {
+      if (stage !== "decide") return "";
+      if (!issued.has(suggestion)) issued.set(suggestion, randomUUID());
+      return issued.get(suggestion)!;
+    };
     // A suggestion only while nothing is recorded about the history row.
     const historySuggestion = single && h && !h.registrationId && !h.disposed ? h.key : "";
     items.forEach((item, n) => {
@@ -264,29 +295,25 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
       // P1-1: the notification decision only where the history row is recorded as bound.
       const boundHere = !!(recorded && h?.registrationId && recorded.registrationId === h.registrationId);
       lines.push(
-        [
-          orderId,
-          item.subject_kind,
-          item.subject_id,
-          suggestion,
-          recorded ? recorded.sheetParcel : "",
-          facts.method,
-          facts.amphora,
-          facts.label,
-          item.subject_kind === "label" ? item.payload?.trackingNumber ?? "" : "",
-          item.subject_kind === "label" ? "CORREOS" : ret?.carrier ?? "",
-          "",
-          ret?.internal_status ?? "",
-          "",
-          boundHere ? h!.key : "",
-          "",
-          recorded ? recorded.id : "",
-          "",
-          historySuggestion,
-          runCell,
-        ]
-          .map(csvCell)
-          .join(",")
+        cellsOf({
+          order_id: orderId,
+          subject_kind: item.subject_kind,
+          subject_id: item.subject_id,
+          suggested_parcel: suggestion,
+          parcel: recorded ? recorded.sheetParcel : "",
+          method: facts.method,
+          amphora_return_id: facts.amphora,
+          label_id: facts.label,
+          locator: item.subject_kind === "label" ? item.payload?.trackingNumber : "",
+          carrier: item.subject_kind === "label" ? "CORREOS" : ret?.carrier,
+          status: ret?.internal_status,
+          notification: boundHere ? h!.key : "",
+          decision_id: recorded ? recorded.id : issuedId(suggestion),
+          suggested_notification: historySuggestion,
+          // A recorded decision keeps the run it was made on.
+          census_run_id: census && recorded ? recorded.censusRunId : runCell,
+          shopify_status: item.subject_kind === "shopify_return" ? item.payload?.status : "",
+        })
       );
     });
     const subs = legacySubs.get(orderId) ?? [];
@@ -298,10 +325,21 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
       // P1-1: the recorded payment decision; a suggestion only while it is unbound.
       const suggested = stage === "bind" && !sub.payment && subs.length === 1 && payments.get(orderId)?.length === 1 ? payments.get(orderId)![0] : "";
       lines.push(
-        [orderId, "submission", sub.id, suggestion, recorded ? recorded.sheetParcel : "", "", "", "", "", "", "", "", sub.payment, "", "", recorded ? recorded.id : "", suggested, "", runCell]
-          .map(csvCell)
-          .join(",")
+        cellsOf({
+          order_id: orderId,
+          subject_kind: "submission",
+          subject_id: sub.id,
+          suggested_parcel: suggestion,
+          parcel: recorded ? recorded.sheetParcel : "",
+          payment: sub.payment,
+          decision_id: recorded ? recorded.id : "",
+          suggested_payment: suggested,
+          census_run_id: runCell,
+        })
       );
+    }
+    for (const r of rowLines.get(orderId) ?? []) {
+      lines.push(cellsOf({ order_id: orderId, subject_kind: "row", subject_id: r.id, census_run_id: runCell, row_state: r.state, residual: r.residual }));
     }
   }
   return lines.join("\n") + "\n";
@@ -352,13 +390,28 @@ export function parseSheet(text: string): Array<Record<(typeof SHEET_COLUMNS)[nu
 export type OpOutcome = { result: string; refused: string[] };
 export type DecideOutcome = OpOutcome & { parcel: string; orderId: string; decisionId: string | null };
 
-/** The operator's sheet, grouped by its `parcel` column (rows with no parcel are not decided). */
-function sheetParcels(text: string): Map<string, Array<Record<(typeof SHEET_COLUMNS)[number], string>>> {
-  const rows = parseSheet(text);
-  const parcels = new Map<string, typeof rows>();
-  for (const r of rows) if (r.parcel) parcels.set(r.parcel, [...(parcels.get(r.parcel) ?? []), r]);
-  return parcels as any;
+/**
+ * The operator's sheet, grouped by its `parcel` column (rows with no parcel
+ * are not decided). Informational `row` lines never join a group; one that
+ * carries anything but its facts is refused here, before grouping, whether or
+ * not it names a parcel — `decide` and `bind` alike.
+ */
+function sheetParcels(text: string): { parcels: Map<string, Array<Record<(typeof SHEET_COLUMNS)[number], string>>>; informational: DecideOutcome[] } {
+  const parcels = new Map<string, ReturnType<typeof parseSheet>>();
+  const informational: DecideOutcome[] = [];
+  for (const r of parseSheet(text)) {
+    if (r.subject_kind === "row") {
+      const carried = SHEET_COLUMNS.filter((c) => !ROW_LINE_COLUMNS.has(c) && r[c]);
+      if (carried.length) {
+        const problem = `row-is-informational:${r.subject_id}:${carried.join("+")}`;
+        informational.push({ parcel: r.parcel, orderId: r.order_id, decisionId: null, result: `refused: ${problem}`, refused: [problem] });
+      }
+    } else if (r.parcel) parcels.set(r.parcel, [...(parcels.get(r.parcel) ?? []), r]);
+  }
+  return { parcels, informational };
 }
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const distinct = (members: Array<Record<string, string>>, k: (typeof SHEET_COLUMNS)[number]) =>
   Array.from(new Set(members.map((m) => m[k]).filter(Boolean)));
@@ -393,21 +446,8 @@ function payloadOf(members: Array<Record<string, string>>): { ok: true; orderId:
 }
 
 /**
- * The decision a sheet parcel was recorded as (idempotent per sheet parcel),
- * or null. R1-A7: the payload must be EQUAL to the recorded one — never
- * contained in it (`@>` let a subset of a parcel's returns match it).
- */
-async function decisionOfSheetParcel(orderId: string, payload: ParcelDecisionPayload, parcel: string): Promise<string | null> {
-  const [existing] = rowsOf(
-    await readQuery(sql`SELECT id FROM parcel_decisions WHERE order_id = ${orderId} AND payload = ${JSON.stringify(payload)}::jsonb
-                         AND evidence ->> 'sheetParcel' = ${parcel}`)
-  );
-  return existing ? String(existing.id) : null;
-}
-
-/**
- * R1-A7: the recorded decision a bind sheet's parcel names, by its id (the
- * sheet's `decision_id`), checked against EXACTLY what was recorded: the
+ * R1-A7 / Rev 7 B5: the recorded decision a sheet's parcel names, by its id
+ * (the sheet's `decision_id`; `bind`, and `decide` run again), checked against EXACTLY what was recorded: the
  * same order and sheet parcel, an equal payload, and the same subjects (the
  * parcel's evidence rows; its submission rows must be linked to that
  * decision's registration). Problems, or the decision id.
@@ -451,8 +491,9 @@ async function recordedDecisionOf(
  */
 export async function decide(job: SystemTarget, text: string, by: string, opts: { write: boolean }): Promise<DecideOutcome[]> {
   need(by, "--by");
-  const out: DecideOutcome[] = [];
-  for (const [parcel, members] of Array.from(sheetParcels(text))) {
+  const { parcels, informational } = sheetParcels(text);
+  const out: DecideOutcome[] = [...informational];
+  for (const [parcel, members] of Array.from(parcels)) {
     const decided = payloadOf(members);
     if (!decided.ok) {
       out.push({ parcel, orderId: decided.orderId, decisionId: null, result: `refused: ${decided.problems.join("; ")}`, refused: decided.problems });
@@ -467,30 +508,48 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
       out.push({ parcel, orderId, decisionId: null, result: `refused: ${problem}`, refused: [problem] });
       continue;
     }
-    if (!opts.write) {
-      out.push({ parcel, orderId, decisionId: null, result: `would decide ${JSON.stringify(payload)} on census run ${runs[0]}`, refused: [] });
+    const refuse = (problems: string[]) =>
+      out.push({ parcel, orderId, decisionId: null, result: `refused: ${problems.join("; ")}`, refused: problems });
+    // Rev 7 B5 (rule 4): the decision's identity is the id its rows carry.
+    const ids = distinct(members, "decision_id");
+    if (ids.length !== 1 || members.some((m) => !m.decision_id) || !UUID.test(ids[0])) {
+      refuse([`decision_id: one stable id (a uuid) on every row of the parcel (found ${ids.join(", ") || "none"})`]);
       continue;
     }
-    // Idempotent per sheet parcel: the same parcel decided again is found, not duplicated.
-    let decisionId = await decisionOfSheetParcel(orderId, payload, parcel);
-    if (!decisionId) {
-      try {
-        decisionId = await recordParcelDecision(job as any, {
-          orderId,
-          payload,
-          decidedBy: by,
-          censusRunId: runs[0],
-          evidence: { sheetParcel: parcel, subjects: members.map((m) => `${m.subject_kind}:${m.subject_id}`), note: distinct(members, "evidence_note") },
-        });
-      } catch (error: any) {
-        // Rev 5 code review (P1-4): a subject not of this order, or disposed.
-        const pg = error?.cause?.code ? error.cause : error;
-        if (pg?.code !== "RG001") throw error;
-        out.push({ parcel, orderId, decisionId: null, result: `refused: ${pg.message}`, refused: [String(pg.message)] });
-        continue;
-      }
+    const [recorded] = rowsOf(await readQuery(sql`SELECT evidence -> 'census' ->> 'run_id' AS run_id FROM parcel_decisions WHERE id = ${ids[0]}::uuid`));
+    if (recorded) {
+      // A replay: the id names the decision; everything else must equal it.
+      const { decisionId, problems } = await recordedDecisionOf(parcel, members, orderId, payload);
+      if (String(recorded.run_id) !== runs[0]) problems.push(`decision ${ids[0]} was recorded on census run ${recorded.run_id}, not ${runs[0]}`);
+      if (problems.length) refuse(problems);
+      else out.push({ parcel, orderId, decisionId, result: "decided", refused: [] });
+      continue;
     }
-    out.push({ parcel, orderId, decisionId, result: "decided", refused: [] });
+    if (!opts.write) {
+      const [{ problem }] = rowsOf(await readQuery(sql`SELECT ${parcelCaptureProblem(orderId, payload.returns)} AS problem`));
+      if (problem) refuse([String(problem)]);
+      else out.push({ parcel, orderId, decisionId: null, result: `would decide ${JSON.stringify(payload)} on census run ${runs[0]}`, refused: [] });
+      continue;
+    }
+    try {
+      const decisionId = await recordParcelDecision(job as any, {
+        decisionId: ids[0],
+        orderId,
+        payload,
+        decidedBy: by,
+        censusRunId: runs[0],
+        evidence: { sheetParcel: parcel, subjects: members.map((m) => `${m.subject_kind}:${m.subject_id}`), note: distinct(members, "evidence_note") },
+      });
+      out.push({ parcel, orderId, decisionId, result: "decided", refused: [] });
+    } catch (error: any) {
+      // A named refusal of the writer (a subject not of this order or
+      // disposed, a return not open, a manifest mismatch, the census), or the
+      // id taken meanwhile by another order's decision.
+      const pg = error?.cause?.code ? error.cause : error;
+      if (pg?.code === "RG001") refuse([String(pg.message)]);
+      else if (pg?.code === "23505" && pg?.constraint === "parcel_decisions_pkey") refuse([`decision-id-reused:${ids[0]}`]);
+      else throw error;
+    }
   }
   return out;
 }
@@ -518,8 +577,9 @@ export async function record(
  */
 export async function bind(job: SystemTarget, text: string, by: string, opts: { write: boolean }): Promise<DecideOutcome[]> {
   need(by, "--by");
-  const out: DecideOutcome[] = [];
-  for (const [parcel, members] of Array.from(sheetParcels(text))) {
+  const { parcels, informational } = sheetParcels(text);
+  const out: DecideOutcome[] = [...informational];
+  for (const [parcel, members] of Array.from(parcels)) {
     // R1 round 2: the full sheet is bound (the runbook prints every order). A
     // parcel whose rows ask for nothing — no payment, no notification — is no
     // binding request: nothing to bind, nothing refused (e.g. a decided parcel

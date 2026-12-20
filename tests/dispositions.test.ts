@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
 import { pg16Available, startPg16 } from "./support/pg16";
@@ -191,7 +192,7 @@ describe("the one disposition contract on PGlite", () => {
       .toBe(`refused: subject-disposed:shopify_return:${R1}`);
     const { recordParcelDecision } = await import("@/lib/parcels/legacyParcel");
     await expect(
-      recordParcelDecision(sys as any, { orderId: "100", payload: { returns: [R1], method: "CORREOS", amphoraReturnId: null, labelId: null }, decidedBy: "santi", censusRunId: await publishedRun(active.pg), evidence: {} })
+      recordParcelDecision(sys as any, { decisionId: randomUUID(), orderId: "100", payload: { returns: [R1], method: "CORREOS", amphoraReturnId: null, labelId: null }, decidedBy: "santi", censusRunId: await publishedRun(active.pg), evidence: {} })
     ).rejects.toMatchObject({ code: "RG001" });
   });
 
@@ -243,6 +244,7 @@ describe.skipIf(!pg16Available)("change 4 on PostgreSQL 16: the order lock seria
   const legacy = () => import("@/lib/parcels/legacyParcel");
   const decideR2 = async () =>
     (await legacy()).recordParcelDecision(sys as any, {
+      decisionId: randomUUID(),
       orderId: "100", payload: { returns: [R2], method: "CORREOS", amphoraReturnId: null, labelId: null }, decidedBy: "santi", censusRunId: run, evidence: {},
     });
   const rejection = (r: PromiseSettledResult<unknown>) => (r.status === "rejected" ? String((r.reason as any)?.cause?.message ?? (r.reason as any)?.message) : null);

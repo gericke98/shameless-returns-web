@@ -78,21 +78,22 @@ async function seed(s: Seed) {
 }
 
 /** A standing submission covering `productsorderId` on its current return line. */
-async function submission(productsorderId: number, state: "accepted" | "reconciled") {
+async function submission(productsorderId: number, state: "accepted" | "reconciled" | "processing" | "failed") {
   const [s] = await q(
-    `INSERT INTO return_submissions (order_id, state, tender, return_method, return_leg_cents, outbound_leg_cents,
+    `INSERT INTO return_submissions (email_locale, email_locale_basis, order_id, state, tender, return_method, return_leg_cents, outbound_leg_cents,
        charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
-       owed_cents, residual_cents, provenance, accepted_at)
-     VALUES ('100', $1, 'refund', 'CORREOS', 0, 0, 0, 5000, 0, 5000, 0, 0, 5000, 0, 'legacy', now())
+       owed_cents, residual_cents, provenance, accepted_at, processing_at, failed_at, failed_reason)
+     VALUES ('es', 'order-record', '100', $1, 'refund', 'CORREOS', 0, 0, 0, 5000, 0, 5000, 0, 0, 5000, 0, 'legacy', now(), now(), now(), 'test')
      RETURNING id`,
     [state]
   );
-  if (state === "accepted") {
+  if (state !== "reconciled") {
     await q(
-      `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action,
+      `INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action,
          returned_cents, replacement_cents, pay_cents, stripe_funded_cents, return_line_item_id, carried_cents)
-       VALUES ($1, $2, $3, 1, 'DEVOLUCIÓN', 5000, 0, 5000, 0, $4, 5000)`,
-      [s.id, productsorderId, String(700 + productsorderId), RL(productsorderId)]
+       VALUES ($1, $5, $2, $3, 1, 'DEVOLUCIÓN', 5000, 0, 5000, 0, $4, 5000)`,
+      // A processing / failed submission carries no Shopify return line item yet.
+      [s.id, productsorderId, String(700 + productsorderId), state === "accepted" ? RL(productsorderId) : null, state]
     );
   } else {
     await q(
@@ -193,6 +194,16 @@ describe("legacyCensus — admission's own population, grouping and eligibility"
     const c = await census();
     expect(c.exceptions).toEqual([]);
     // Row 1's submission removes it from row 2's basket, exactly as admission does.
+    expect(c.baskets.map((b) => b.productsorderIds)).toEqual([[2]]);
+  });
+
+  it("Rev 7.1 change 7: a row a processing or failed submission OWNS (by row id) is not in the census either", async () => {
+    await seed({ id: 1 });
+    await seed({ id: 2, variant: 12 });
+    await seed({ id: 3, returnId: R(10) });
+    await submission(1, "processing");
+    await submission(3, "failed");
+    const c = await census();
     expect(c.baskets.map((b) => b.productsorderIds)).toEqual([[2]]);
   });
 

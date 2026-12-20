@@ -352,8 +352,8 @@ type StatedValue = { replacement: number; pay: number; funded: number };
  * Terms built ONLY from the rows and what was stated or found — never from
  * today's catalogue or fee table (Codex #5: a historical figure is never
  * reconstructed). Each line's replacement, pay and funding come from
- * `valueOf`; the fee is 0 and nothing is charged now (a W4 line's funding is
- * a PAST Stripe payment, not this submission's charge). returned −
+ * `valueOf`; the fee is 0 and nothing is charged now (no explicit writer
+ * funds a line: an approval's funding is 0). returned −
  * replacement − fee = net. Every line's pay is that line's OWN, so its
  * replacement carries returned − pay (S1 = A, plan rev 4.6).
  *
@@ -434,44 +434,6 @@ export async function approvedTerms(
     (r, returned) => {
       const pay = amount.get(r.id);
       return pay === undefined ? { held: `not-approved:${r.id}` } : { replacement: returned - pay, pay, funded: 0 };
-    },
-    (net) => net
-  );
-  return built.ok ? { ok: true, terms: { ...built.terms, basis: "approved" } } : built;
-}
-
-/**
- * W4 (plan rev 4.2 Q2 = A): the terms Santi STATED for one held legacy basket
- * (lib/settlement/legacyTermsApproval.ts). Each row receives exactly its
- * stated `pay`, in the basket's tender, final — no fee, no ×1.15 — and keeps
- * returned − pay as its replacement (an exchange row is fulfilled with its
- * stored variant; a refund row keeps the goods' value with nothing to send).
- * `funded` is each exchange row's share of the order's PAST paid Stripe
- * sessions (0 when none); it is the replacement's funding, never charged
- * again. Agreement: fee 0, Stripe charge 0, net = Σ pay, owed = net, residual
- * 0. Approved terms (rev 4.1 #1's write-only type): only an accepted
- * submission is written from them.
- *
- * `eligible` is the basket's `legacyEligibility`, which the caller read once.
- */
-export function statedTerms(
-  basket: Row[],
-  eligible: Pick<LegacyEligible, "tender" | "fulfillmentOf">,
-  pay: ReadonlyMap<number, number>,
-  funded: ReadonlyMap<number, number>
-): { ok: true; terms: ApprovedLegacyTerms } | { ok: false; held: string } {
-  const built = explicitTerms(
-    basket,
-    eligible,
-    (r, returned) => {
-      // The submission_lines action domain (drizzle/0006), checked before a dry
-      // run can succeed: a row the write would refuse is refused here.
-      if (r.action !== "DEVOLUCIÓN" && r.action !== "CAMBIO") return { held: `unknown-action:${r.id}` };
-      const p = pay.get(r.id);
-      if (p === undefined) return { held: `not-approved:${r.id}` };
-      if (!Number.isInteger(p) || p < 0) return { held: `invalid-input:${r.id}` };
-      if (p > returned) return { held: `pay-exceeds-returned:${r.id}` };
-      return { replacement: returned - p, pay: p, funded: funded.get(r.id) ?? 0 };
     },
     (net) => net
   );

@@ -257,6 +257,23 @@ export const MIRROR_ALLOWED: Record<string, Allowed> = {
     read: ["confirmed"],
     why: "the wizard's draft: rows not yet in a return",
   },
+  // ── main #63 (rev 3 R6, merged in F4 Rev 6) ──
+  [join("app", "[id]", "page.tsx")]: {
+    read: ["confirmed"],
+    why: "#63 R6: reads the persisted amounts only when the order has a confirmed line",
+  },
+  [join("lib", "server", "confirmedAmounts.ts")]: {
+    read: ["confirmed"],
+    why: "#63 R6: a confirmed line shows what was persisted for it (display only)",
+  },
+  [join("lib", "valuationDisplay.ts")]: {
+    read: ["confirmed"],
+    why: "#63 R6: a confirmed line is displayed from its persisted record, never priced",
+  },
+  [join("lib", "settlement", "legacyCensus.ts")]: {
+    read: ["confirmed", "return_id"],
+    why: "#63 D4 census (read-only): admission's legacy population, confirmed rows by their Shopify return",
+  },
 };
 
 const sortedSet = (xs: Iterable<string>) => Array.from(new Set(xs)).sort();

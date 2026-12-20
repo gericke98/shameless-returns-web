@@ -284,7 +284,6 @@ export const ALERT_PRODUCERS: Readonly<Record<string, readonly PopulationId[] | 
   "lib/lifecycle/recovery.ts": ["lifecycle-runs", "lifecycle-effects"],
   "lib/lifecycle/steps.ts": ["lifecycle-runs"],
   "lib/methodChange/payment.ts": ["pay-links"],
-  "lib/parcels/legacyParcel.ts": "request",
   "lib/parcels/refresh.ts": ["registrations-to-refresh"],
   "lib/payments/refundLedger.ts": ["payment-refunds"],
   "lib/selfTracking.ts": "request",
@@ -294,6 +293,8 @@ export const ALERT_PRODUCERS: Readonly<Record<string, readonly PopulationId[] | 
   "lib/server/opsAlert.ts": "request",
   "lib/server/opsAlertOutbox.ts": ["queued-communications"],
   "lib/server/receiptShortfallSweep.ts": ["receipt-sweep-parcels", "open-shortfalls", "open-investigations"],
+  // The residual acceptance's no-SKU alert: an operator's approval command (reconcile-legacy --approve-file).
+  "lib/settlement/legacy.ts": "request",
   "lib/settlement/autoApproveCapabilities.ts": ["settlement-candidates"],
   "lib/settlement/recovery.ts": ["settlement-operations", "approvals-awaiting-admission"],
   "lib/stockHolds/backfill.ts": "request",

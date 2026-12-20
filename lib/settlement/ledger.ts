@@ -19,6 +19,7 @@ import {
   cancelledState,
   failedSubmission,
   cancellationUnfinished,
+  holdsRow,
   isReconciled,
   isReconciliationRecord,
   settlementEligible,
@@ -358,6 +359,30 @@ export async function submissionOfRow(productsorderId: number): Promise<string |
   );
   if (rows.length > 1) {
     throw new Error(`row ${productsorderId} belongs to ${rows.length} accepted submissions`);
+  }
+  return rows[0] ? String(rows[0].submission_id) : null;
+}
+
+/**
+ * Rev 7.1 change 7: the submission that OWNS a productsorder row (R2 OWN,
+ * lib/submissionStates.ts `holdsRow`: an accepted one by the Shopify return
+ * line item both carry, a processing or failed one by the row id) — the
+ * ownership question. "May settlement run on it?" is `submissionOfRow`
+ * (accepted only). The one-holder index (drizzle/0017) allows one owner.
+ */
+export async function ownerOfRow(productsorderId: number): Promise<string | null> {
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT DISTINCT sl.submission_id
+        FROM submission_lines sl
+        JOIN return_submissions s ON s.id = sl.submission_id
+        JOIN productsorder p ON p.id = sl.productsorder_id
+       WHERE sl.productsorder_id = ${productsorderId}
+         AND ${holdsRow(sql`s`, sql`sl`, sql`p`)}
+    `)
+  );
+  if (rows.length > 1) {
+    throw new Error(`row ${productsorderId} is owned by ${rows.length} submissions`);
   }
   return rows[0] ? String(rows[0].submission_id) : null;
 }

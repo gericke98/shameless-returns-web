@@ -12,7 +12,7 @@
 // Anything else is unresolved: the order stays a known replacement with no
 // funding, and refuses valuation (db/replacementLines.ts).
 //
-// Stripe is only READ (scripts/reconcile-legacy.ts, scripts/approve-legacy-terms.ts).
+// Stripe is only READ (scripts/reconcile-legacy.ts).
 // NOT "use server".
 import { parseCheckoutMetadata } from "@/lib/checkoutMetadata";
 import type { EffectDecision } from "./reconcile";

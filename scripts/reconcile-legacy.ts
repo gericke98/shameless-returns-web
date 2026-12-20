@@ -545,17 +545,19 @@ main()
 async function terminalStates(): Promise<{ owned: Set<number>; done: Set<number>; disposed: Set<number> }> {
   const { readQuery } = await import("@/db/drizzle");
   const { sql } = await import("drizzle-orm");
-  const { settlementEligible } = await import("@/lib/submissionStates");
+  const { holdsRow } = await import("@/lib/submissionStates");
   const ids = async (q: ReturnType<typeof sql>) => {
     const r: any = await readQuery(q);
     return new Set<number>((r?.rows ?? r ?? []).map((x: any) => Number(x.id)));
   };
   return {
-    // Owned the way settlement reads ownership (ledger.ts submissionOfRow).
+    // Rev 7.1 change 7: OWNED (R2 OWN, ledger.ts ownerOfRow) — a processing or
+    // failed owner keeps its row out of the residual population too.
     owned: await ids(sql`
       SELECT sl.productsorder_id AS id FROM submission_lines sl
         JOIN return_submissions s ON s.id = sl.submission_id
-       WHERE ${settlementEligible(sql`s`)}`),
+        JOIN productsorder p ON p.id = sl.productsorder_id
+       WHERE ${holdsRow(sql`s`, sql`sl`, sql`p`)}`),
     done: await ids(sql`
       SELECT DISTINCT m AS id FROM settlement_operations o, unnest(o.members) AS m WHERE o.state = 'done'`),
     disposed: await ids(sql`SELECT productsorder_id AS id FROM line_dispositions`),

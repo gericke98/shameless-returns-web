@@ -14,7 +14,10 @@ import { adminCtx, sys, vid } from "./support/verified";
 import { fact, factsOf } from "./support/facts";
 import type { VariantFacts } from "@/lib/variantFacts";
 import { sql } from "drizzle-orm";
-import { legacySubmissionCtes, type RecordedLegacyTerms, type ValuedLegacyTerms } from "@/lib/settlement/legacyTerms";
+import type { RecordedLegacyTerms, ValuedLegacyTerms } from "@/lib/settlement/legacyTerms";
+// Type-only (never imported at load: lib/settlement/legacyTerms.ts reaches
+// @/db/drizzle, which this file mocks with a database built below).
+declare const legacySubmissionCtes: typeof import("@/lib/settlement/legacyTerms").legacySubmissionCtes;
 
 vi.mock("react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react")>();
@@ -89,10 +92,10 @@ async function seedRow(id: number, variant = 11, product = 1, over: { action?: s
 /** A standing reconciliation record (done) over `po`. */
 async function reconciled(po: number) {
   const [{ id }] = await q(
-    `INSERT INTO return_submissions (order_id, state, provenance, tender, return_method, return_leg_cents,
+    `INSERT INTO return_submissions (email_locale, email_locale_basis, order_id, state, provenance, tender, return_method, return_leg_cents,
        outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
        stripe_charge_cents, waived_cents, owed_cents, residual_cents)
-     VALUES ('100', 'reconciled', 'legacy', 'refund', 'LEGACY', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) RETURNING id`
+     VALUES ('es', 'order-record', '100', 'reconciled', 'legacy', 'refund', 'LEGACY', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) RETURNING id`
   );
   await q(
     `INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request, state)
@@ -185,5 +188,8 @@ describe("legacyRefusalOf: D4 = A, every legacy basket without approved terms is
     expect(legacy).not.toHaveProperty("appDeps");
     expect(legacy).not.toHaveProperty("insertAccepted");
     expect(legacy).not.toHaveProperty("recordLegacySubmissionFor");
+    // Rev 7.1 change 7: the acceptance core is module-private; W4's terms factory is gone (Q2 = A).
+    expect(legacy).not.toHaveProperty("recordLegacyAcceptance");
+    expect(await import("@/lib/settlement/legacyTerms")).not.toHaveProperty("statedTerms");
   });
 });

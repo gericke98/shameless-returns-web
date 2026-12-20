@@ -11,11 +11,13 @@ import "server-only";
 //     (its link and shipment recorded), every other row unowned — so a
 //     refunded sibling is never lost;
 //   - NO submission (F4 merge Rev 6 R6-1, #63 D4 = A): an unsettled row no
-//     submission owns is AWAITING TERMS — it becomes payable only through
-//     approved terms (W4, scripts/approve-legacy-terms.ts, or a money approval
-//     for a settled row), whose one writer links it to this parcel
-//     (lib/settlement/legacy.ts `recordLegacyAcceptance`). Nothing here values
-//     a basket, reads a fee table, variant facts or SKUs, or holds stock;
+//     submission owns is AWAITING TERMS. Under D1 = B (Rev 7, Q2 = A) no
+//     writer gives such a row terms: it is a postcondition-a blocker until a
+//     person disposes it (`registration-ops dispose`, line_dispositions). A
+//     money approval for a SETTLED row is the one acceptance writer that links
+//     to this parcel (lib/settlement/legacy.ts `recordApprovedLegacySubmission`).
+//     Nothing here values a basket, reads a fee table, variant facts or SKUs,
+//     or holds stock;
 //   - a `historical` reservation for every settled manifest row (it consumed
 //     its received unit before the ledger, R3-1);
 //   - the decided label bound to the registration (R3-8).
@@ -33,7 +35,7 @@ import { orders, productsOrder } from "@/db/schema";
 import type { WriteCapability } from "@/lib/server/identity";
 import { rowHolders, rowLocks, withFrozenMembers } from "./locks";
 import { withFrozenReturnMethod } from "./frozenReturnMethod";
-import { standingReconciliations, submissionOfRow } from "@/lib/settlement/ledger";
+import { ownerOfRow, standingReconciliations } from "@/lib/settlement/ledger";
 import { idListOf } from "@/lib/settlement/legacyTerms";
 import { orderRecordLanguage } from "@/lib/emailLanguage";
 import type { WriterSchema } from "@/lib/cutover/writerSchema";
@@ -114,7 +116,7 @@ export type LegacyParcelResult =
       registrationId: string;
       /** The submissions that already owned rows of this parcel, now linked to it. */
       submissions: string[];
-      /** Rev 6 R6-1: the unsettled rows no submission owns, in this parcel: they wait for approved terms (W4). */
+      /** Rev 6 R6-1 / Rev 7 B1: the unsettled rows no submission owns, in this parcel — postcondition-a blockers until a person disposes them. */
       awaitingTerms: number[];
     }
   | { ok: false; held: string };
@@ -244,13 +246,15 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
   const reconciled = await standingReconciliations(ids);
   const ownerOf = new Map<number, string>();
   for (const po of ids) {
-    const owner = await submissionOfRow(po);
+    // Rev 7.1 change 7: ownership (R2 OWN), not settlement eligibility.
+    const owner = await ownerOfRow(po);
     if (owner) ownerOf.set(po, owner);
   }
   const priorOwner = new Set(ownerOf.keys());
-  // AWAITING TERMS (lib/parcels/cutover.ts AWAITING_TERMS): unsettled, a
+  // AWAITING TERMS (data, not an exemption — Rev 7 B1): unsettled, a
   // confirmed return line with an action, no disposition, no standing
-  // reconciliation, no owner — admissionBasketOf's population, now in a parcel.
+  // reconciliation, no owner — admissionBasketOf's population, now in a
+  // parcel. Postcondition a lists each until a person disposes it.
   const awaitingTerms = all
     .filter(
       (r) =>

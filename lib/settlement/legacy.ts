@@ -26,7 +26,8 @@ import type { WriteCapability } from "@/lib/server/identity";
 import { readFeeTable } from "@/db/fees";
 import { readVariantFacts } from "@/db/queries";
 import { orders, productsOrder } from "@/db/schema";
-import { approvalsOf, standingReconciliations, submissionOfRow, type ApprovalBasis } from "./ledger";
+import { approvalsOf, ownerOfRow, standingReconciliations, submissionOfRow, type ApprovalBasis } from "./ledger";
+import { isReconciled } from "@/lib/submissionStates";
 import {
   approvedTerms,
   idListOf,
@@ -84,8 +85,9 @@ export type AdmissionBasket = { ok: true; order: Order; basket: Row[]; all: Row[
 /**
  * Admission's population and grouping for one row of `orderId`, read-only:
  * the row must be confirmed on a Shopify return line and not refunded, and
- * its basket is that Shopify return's confirmed, unsettled rows that are in
- * no accepted submission and no standing reconciliation record (S3). `all` is
+ * its basket is that Shopify return's confirmed, unsettled rows that no
+ * submission owns (R2 OWN, `ownerOfRow`) and no standing reconciliation record
+ * covers (S3). `all` is
  * every row of the order. Shared by admission's D4 refusal
  * (`legacyRefusalOf`) and the D4 census (lib/settlement/legacyCensus.ts), so
  * both see the same baskets and the same holds.
@@ -121,7 +123,8 @@ export async function admissionBasketOf(orderId: string, productsorderId: number
   if (reconciled.has(row.id)) return { ok: false, held: `reconciliation-${reconciled.get(row.id)!.state}` };
   const basket: typeof candidates = [];
   for (const r of candidates) {
-    if (!reconciled.has(r.id) && !(await submissionOfRow(r.id))) basket.push(r);
+    // Rev 7.1 change 7: a row any submission OWNS (R2 OWN) is in no legacy basket.
+    if (!reconciled.has(r.id) && !(await ownerOfRow(r.id))) basket.push(r);
   }
   if (!basket.some((r) => r.id === row.id)) return { ok: false, held: "not-in-basket" };
   return { ok: true, order, basket, all };
@@ -152,9 +155,9 @@ async function settledRows(ids: number[]): Promise<Set<number>> {
  * order (`admissionBasketOf`), else `legacy-unapproved` for the whole basket.
  * `basket` is that basket's row ids (ascending) when it was found, so a
  * census names exactly the rows the refusal is about. Shared by the D4 census
- * (lib/settlement/legacyCensus.ts) and W4 (lib/settlement/legacyTermsApproval.ts).
- * Under F4 such a row, once its parcel is recorded, is AWAITING TERMS (Rev 6
- * R6-1, lib/parcels/cutover.ts): F4 admits only persisted submissions.
+ * (lib/settlement/legacyCensus.ts). Under F4 such a row, once its parcel is
+ * recorded, is AWAITING TERMS (Rev 6 R6-1): F4 admits only persisted
+ * submissions, and under D1 = B (Rev 7 B1) a person disposes it.
  */
 export async function legacyRefusalOf(
   orderId: string,
@@ -220,14 +223,14 @@ export async function recordApprovedLegacySubmission(cap: WriteCapability, appro
   if (!orderRow) return { ok: false, held: "no-order" };
   const order = await withFrozenReturnMethod(orderRow);
   for (const id of ids) {
-    if (await submissionOfRow(id)) return { ok: false, held: `already-in-submission:${id}` };
+    if (await ownerOfRow(id)) return { ok: false, held: `already-in-submission:${id}` };
   }
-  // Rev 6 R6-1 (#63 rev 4.2): a money approval is for a line the
-  // reconciliation found SETTLED. An unsettled row's instrument is W4
-  // (scripts/approve-legacy-terms.ts): it is awaiting terms, not money.
+  // Rev 6 R6-1 (#63 rev 4.2) / Rev 7 B1: a money approval is for a line the
+  // reconciliation found SETTLED. An unsettled row has no terms writer under
+  // D1 = B: its instrument is a line disposition (`registration-ops dispose`).
   const settled = await settledRows(ids);
   for (const id of ids) {
-    if (!settled.has(id)) return { ok: false, held: `awaiting-terms:${id}` };
+    if (!settled.has(id)) return { ok: false, held: `unsettled-row:${id}` };
   }
   const bases = new Map(approvals.map((a) => [a.productsorderId, a.basis]));
   const reconciled = await standingReconciliations(ids, bases);
@@ -238,27 +241,65 @@ export async function recordApprovedLegacySubmission(cap: WriteCapability, appro
   const built = await approvedTerms(rows, approvals);
   if (!built.ok) return built;
 
-  const records = approvals.map((a) => ({
+  const records: ApprovalRecord[] = approvals.map((a) => ({
     productsorder_id: a.productsorderId,
     basis: a.basis,
     amount_cents: a.amountCents,
     cap_cents: a.capCents,
     approved_by: a.approvedBy,
   }));
+  const accepted = await acceptApproved(cap, { order, terms: built.terms, records, approvedBy: approvals[0].approvedBy });
+  if (!accepted.ok) return accepted;
+  const { submissionId } = accepted;
+  const recorded = await submissionOfRow(ids[0]);
+  return recorded === submissionId ? { ok: true, submissionId } : { ok: false, held: "legacy-not-recorded" };
+}
+
+type ApprovalRecord = {
+  productsorder_id: number;
+  basis: ApprovalBasis;
+  amount_cents: number;
+  cap_cents: number;
+  approved_by: string;
+};
+
+/**
+ * The one writer of an ACCEPTED legacy submission (F4 merge Rev 6 R6-2,
+ * parcel-linked; Rev 7.1 change 7: module-private — its only entry is
+ * `recordApprovedLegacySubmission`, and its locks, guard and audit are built
+ * here, never passed in). W4's writer is retired (Rev 7 Q2 = A).
+ *
+ * The rows must travel in exactly ONE live parcel (a recorded parcel
+ * decision, lib/parcels/legacyParcel.ts): the approval is the human decision
+ * that links the new submission to it. In ONE non-interactive transaction:
+ * the locks, the approval's `parcel_decisions` row, then ONE statement — the
+ * submission and its lines (`legacySubmissionCtes`, approved terms only,
+ * inserted only when the ownership guards hold), its link, its shipment (the
+ * parcel's method), the rows' parcel lines owned, the `settlement_approvals`
+ * rows and the final SELECT — then the stock holds of its exchange lines
+ * (R2-1: every acceptance writer) and, in the same transaction, the no-SKU
+ * alert.
+ */
+async function acceptApproved(
+  cap: WriteCapability,
+  approved: { order: Order; terms: ApprovedLegacyTerms; records: ApprovalRecord[]; approvedBy: string }
+): Promise<{ ok: true; submissionId: string; result: Record<string, unknown> | null } | { ok: false; held: string }> {
+  const { records } = approved;
+  const ids0 = records.map((r) => r.productsorder_id).sort((a, b) => a - b);
   // Every approved line held by a standing record, but for the swap exception.
   const stillHeld = sql`NOT EXISTS (
            SELECT 1 FROM settlement_operations o
-             JOIN return_submissions rs ON rs.id = o.submission_id AND rs.state = 'reconciled'
+             JOIN return_submissions rs ON rs.id = o.submission_id AND ${isReconciled(sql`rs`)}
              JOIN jsonb_to_recordset(${JSON.stringify(records)}::jsonb) AS a(productsorder_id integer, basis text)
                ON a.productsorder_id = ANY (o.members)
             WHERE o.state <> 'rejected'
               AND NOT (a.basis = 'swap' AND o.state = 'done' AND o.kind = 'exchange_order'))`;
-  const accepted = await recordLegacyAcceptance(cap, {
-    order,
-    terms: built.terms,
-    decidedBy: approvals[0].approvedBy,
-    evidence: { approvals: records },
-    locks: [sql`SELECT id FROM productsorder WHERE id IN ${idListOf(ids)} FOR UPDATE`],
+  const input = {
+    order: approved.order,
+    terms: approved.terms,
+    decidedBy: approved.approvedBy,
+    evidence: { approvals: records } as unknown,
+    locks: [sql`SELECT id FROM productsorder WHERE id IN ${idListOf(ids0)} FOR UPDATE`],
     guard: stillHeld,
     audit: sql`
       approvals AS (
@@ -269,47 +310,7 @@ export async function recordApprovedLegacySubmission(cap: WriteCapability, appro
         RETURNING 1
       )`,
     select: sql`SELECT (SELECT count(*) FROM ins)::int AS n, (SELECT count(*) FROM approvals)::int AS a`,
-  });
-  if (!accepted.ok) return accepted;
-  const { submissionId } = accepted;
-  const recorded = await submissionOfRow(ids[0]);
-  return recorded === submissionId ? { ok: true, submissionId } : { ok: false, held: "legacy-not-recorded" };
-}
-
-/**
- * The one writer of an ACCEPTED legacy submission (plan rev 4.2 W4, "one
- * shared core"; F4 merge Rev 6 R6-2, M-2 = A: parcel-linked). Shared by
- * Santi's money approvals (`recordApprovedLegacySubmission`,
- * settlement_approvals) and W4's stated terms
- * (lib/settlement/legacyTermsApproval.ts, legacy_terms_approvals).
- *
- * The rows must travel in exactly ONE live parcel (a recorded parcel
- * decision, lib/parcels/legacyParcel.ts): the approval is the human decision
- * that links the new submission to it. In ONE non-interactive transaction:
- * the caller's locks, the parcel's lock, the approval's `parcel_decisions`
- * row, then ONE statement — the submission and its lines
- * (`legacySubmissionCtes`, approved terms only, inserted only when the
- * ownership guards and the caller's `guard` hold), its link, its shipment
- * (the parcel's method), the rows' parcel lines owned, the caller's audit
- * CTE(s) and final SELECT — then the stock holds of its exchange lines (R2-1:
- * every acceptance writer) and, in the same transaction, the no-SKU alert.
- * Returns the id the submission WOULD carry and the final SELECT's row: the
- * caller proves it was written (`submissionOfRow`, or its own counts).
- */
-export async function recordLegacyAcceptance(
-  cap: WriteCapability,
-  input: {
-    order: Order;
-    terms: ApprovedLegacyTerms;
-    /** Who decided, and the evidence recorded with the approval's parcel decision. */
-    decidedBy: string;
-    evidence: unknown;
-    locks: SQL[];
-    guard: SQL;
-    audit: SQL;
-    select: SQL;
-  }
-): Promise<{ ok: true; submissionId: string; result: Record<string, unknown> | null } | { ok: false; held: string }> {
+  };
   const ids = input.terms.lines.map((l) => l.productsorder_id).sort((a, b) => a - b);
   if (ids.length === 0) return { ok: false, held: "empty-basket" };
   const parcels = new Set<string>();

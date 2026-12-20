@@ -26,7 +26,7 @@ import { randomUUID } from "node:crypto";
 //             `notification` columns are bound by `registration-ops bind`
 //             (needs 0020's binding columns and 0023's relation). Gate: j, k.
 //   final     AFTER every migration, the residual decisions and the stock
-//             backfill: EVERY postcondition a–l, read-only, before activation
+//             backfill: EVERY postcondition a–m, read-only, before activation
 //             (l, Rev 4 A7: mapped notification history bound or disposed —
 //             the `notification` kind exists from drizzle/0037).
 //
@@ -51,7 +51,7 @@ import { randomUUID } from "node:crypto";
 //   history      (Q4) the census sheet's `notification` column binds an
 //                order's notification history to a registration; a mapped
 //                key becomes ONE `historical` effect (LEGACY_TRACKING_KEYS).
-//   postconditions a–l: SQL, every one must return zero rows; (i) reads the
+//   postconditions a–m: SQL, every one must return zero rows; (i) reads the
 //                persisted residual census (residual_census), never a file.
 //   ops items    unbound Stripe payments, unmapped / unbound (undisposed)
 //                notification history, legacy SELF returns awaiting tracking
@@ -1109,6 +1109,16 @@ export function subjectRegistrations(kind: SQL, subjectId: SQL, orderId: SQL): S
     ELSE 0 END)`;
 }
 
+/**
+ * Rev 7.1 change 5, Q5 = A: W4 approvals are frozen and their writer is
+ * retired, so the cutover carries NONE — there is no historical-W4 payment
+ * path. One definition, asserted twice: before the first F4 migration
+ * (lib/cutover/preflight.ts) and by the final gate (postcondition m).
+ */
+export const w4Approvals = () => sql`
+  SELECT a.submission_id::text AS submission_id, a.productsorder_id, a.approved_by FROM legacy_terms_approvals a
+   ORDER BY a.submission_id, a.productsorder_id`;
+
 export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> = {
   a: {
     what: "confirmed unrefunded row with no live submission, no done op, no line disposition",
@@ -1321,6 +1331,10 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
          AND EXISTS (SELECT 1 FROM parcel_dispositions d
                       WHERE d.subject_kind = 'notification' AND d.notification_order_id = n.order_id)`,
   },
+  m: {
+    what: "Rev 7.1 Q5 = A: a W4 approval (legacy_terms_approvals) exists — none is carried through the cutover",
+    query: w4Approvals,
+  },
 };
 
 /**
@@ -1331,7 +1345,7 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
  *             drizzle/0018 schema. (a) and (i) wait for the residual
  *             decisions, which write admissions and holds (0029/0031).
  *   payments  j, k: payment ownership (0020) and its relation (0023).
- *   final     every one, before activation; (l) only here — an unbindable
+ *   final     every one, before activation; (m) W4's freeze (Q5); (l) only here — an unbindable
  *             notification's disposition needs drizzle/0037.
  */
 export const PHASE_POSTCONDITIONS = {
@@ -1343,7 +1357,7 @@ export const PHASE_POSTCONDITIONS = {
   verify: [],
   record: ["b", "c", "d", "e", "f", "g", "h"],
   payments: ["j", "k"],
-  final: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"],
+  final: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m"],
 } as const satisfies Record<string, ReadonlyArray<keyof typeof POSTCONDITIONS>>;
 export type CutoverPhase = keyof typeof PHASE_POSTCONDITIONS;
 

@@ -25,6 +25,31 @@ describe("cutover preflight (verify-0016b)", () => {
     expect(check(r, "f4-never-applied").problems).toEqual([]);
   });
 
+  /** One accepted legacy submission with one line, on main's schema. */
+  const W4 = "44444444-4444-4444-8444-0000000000a1";
+  const seedW4 = async () => {
+    await env.pg.query(`INSERT INTO orders (id, order_number) VALUES ('900', '#900') ON CONFLICT DO NOTHING`);
+    await env.pg.query(
+      `INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents, charged_fee_cents,
+         returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at)
+       VALUES ($1, '900', 'accepted', 'legacy', 'refund', 'LEGACY', 0, 0, 0, 5000, 0, 5000, 0, 0, 5000, 0, now())`, [W4]);
+    await env.pg.query(
+      `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action, returned_cents, carried_cents, replacement_cents, pay_cents, stripe_funded_cents)
+       VALUES ($1, 91, '911', 1, 'DEVOLUCIÓN', 5000, 5000, 0, 5000, 0)`, [W4]);
+  };
+
+  it("Q5 = A: one legacy_terms_approvals row blocks, naming it; none passes", async () => {
+    expect(check(await preflight(), "no-w4-approval").problems).toEqual([]);
+    await seedW4();
+    await env.pg.query(
+      `INSERT INTO legacy_terms_approvals (submission_id, productsorder_id, return_id, returned_cents, pay_cents, approved_by, evidence)
+       VALUES ($1, 91, 'gid://shopify/Return/9', 5000, 5000, 'santi', 'stated')`, [W4]);
+    const r = await preflight();
+    expect(r.pass).toBe(false);
+    expect(check(r, "no-w4-approval").problems).toEqual([`W4 approval on submission ${W4} row 91 (by santi): Santi decides it before the cutover`]);
+    await env.pg.query(`DELETE FROM legacy_terms_approvals`);
+  });
+
   it("after drizzle/0018 ran on the target: refused, naming every table it found", async () => {
     await applyMigrations(env.pg, ["0017_return_lifecycle.sql", "0018_parcel_registrations.sql"]);
     const r = await preflight();

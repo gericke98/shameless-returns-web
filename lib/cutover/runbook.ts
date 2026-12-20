@@ -308,7 +308,7 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     sha: "f4@cutover",
     runs: `${TSX} scripts/cutover-registrations.ts --phase final --json <final.json>`,
     needs: [M.m0033],
-    checks: "every postcondition a–l empty",
+    checks: "every postcondition a–m empty (m: still no legacy_terms_approvals row, Q5 = A)",
     aborts: "exit 1",
   },
   {

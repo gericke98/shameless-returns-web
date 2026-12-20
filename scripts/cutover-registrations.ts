@@ -28,7 +28,7 @@
  *                     `registration-ops bind --file <sheet>` binds each
  *                     `payment` and `notification`; re-run until j, k hold.
  *   --phase final     AFTER every migration, the residual decisions and the
- *                     stock backfill. Read-only: every postcondition a–l.
+ *                     stock backfill. Read-only: every postcondition a–m.
  *
  * Exit 1 when any of the phase's postconditions returns a row; each is
  * printed. The ops items are printed for a person and never block; nothing is

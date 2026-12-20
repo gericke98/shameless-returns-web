@@ -11,10 +11,14 @@ import "server-only";
 //                     (parcel_dispositions, line_dispositions, residual_census,
 //                     residual_census_runs)
 //                     exists.
+//   no-w4-approval    Rev 7.1 Q5 = A: W4 is frozen and its writer retired, so
+//                     no legacy_terms_approvals row enters the cutover (the
+//                     final gate asserts it again: postcondition m).
 //
 // NOT "use server".
 import { sql } from "drizzle-orm";
 import { readQuery } from "@/db/drizzle";
+import { w4Approvals } from "@/lib/parcels/cutover";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -39,8 +43,20 @@ async function f4NeverApplied(): Promise<PreflightCheck> {
   };
 }
 
+async function noW4Approval(): Promise<PreflightCheck> {
+  const what = "no legacy_terms_approvals row exists (Q5 = A: W4 is frozen; the cutover carries none)";
+  const [t] = rowsOf(await readQuery(sql`SELECT to_regclass('public.legacy_terms_approvals') IS NOT NULL AS present`));
+  if (!t?.present) return { id: "no-w4-approval", what, problems: ["table legacy_terms_approvals does not exist: apply drizzle/0016b first"] };
+  const rows = rowsOf(await readQuery(w4Approvals()));
+  return {
+    id: "no-w4-approval",
+    what,
+    problems: rows.map((r) => `W4 approval on submission ${r.submission_id} row ${r.productsorder_id} (by ${r.approved_by}): Santi decides it before the cutover`),
+  };
+}
+
 export async function preflight(): Promise<PreflightReport> {
-  const checks = [await f4NeverApplied()];
+  const checks = [await f4NeverApplied(), await noW4Approval()];
   return { pass: checks.every((c) => c.problems.length === 0), checks };
 }
 

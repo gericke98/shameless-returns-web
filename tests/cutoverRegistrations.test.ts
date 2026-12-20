@@ -1119,6 +1119,12 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
     expect((await cutOver()).report.ok).toBe(true);
   });
 
+  it("(m) Q5 = A: a W4 approval exists — the cutover carries none", async () => {
+    await q(`INSERT INTO legacy_terms_approvals (submission_id, productsorder_id, return_id, returned_cents, pay_cents, approved_by, evidence)
+             SELECT sl.submission_id, sl.productsorder_id, 'gid://shopify/Return/9', sl.returned_cents, 0, 'santi', 'stated' FROM submission_lines sl LIMIT 1`);
+    await failsOn("m");
+  });
+
   it("(a) a confirmed unrefunded row with no terminal state", async () => {
     await row(22, "200", null);
     await failsOn("a");

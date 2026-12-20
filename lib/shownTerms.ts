@@ -77,14 +77,49 @@ export function shownTermsOf(
   };
 }
 
-/** Field by field, in a fixed order: equal only when every amount and the whole selection agree. */
-export function sameTerms(a: ShownTerms, b: ShownTerms): boolean {
-  const scalar = (t: ShownTerms) =>
-    [t.method, t.tender, t.returnLegCents, t.outboundLegCents, t.feeCents, t.payoutCents, t.netCents].join("|");
-  const line = (l: ShownLine) =>
-    [l.productsorderId, l.action, l.quantity, l.replacementVariantGid ?? "", l.returnedCents, l.replacementCents].join("|");
-  if (scalar(a) !== scalar(b) || a.lines.length !== b.lines.length) return false;
-  const sorted = (t: ShownTerms) => [...t.lines].sort((x, y) => x.productsorderId - y.productsorderId).map(line);
-  const [la, lb] = [sorted(a), sorted(b)];
-  return la.every((v, i) => v === lb[i]);
+/**
+ * Any set of shown terms, whatever lane vocabulary it is written in: the
+ * server's own (`ShownTerms`) or a browser's claim (lib/submitCommand.ts),
+ * whose lane may still be the withdrawn SELF.
+ */
+export type TermsShape = Omit<ShownTerms, "method" | "lines"> & { readonly method: string; readonly lines: readonly ShownLine[] };
+
+/** Whether every line names its own `productsorder` row once. */
+export const uniqueLines = (lines: ReadonlyArray<Pick<ShownLine, "productsorderId">>) =>
+  new Set(lines.map((l) => l.productsorderId)).size === lines.length;
+
+const sameLine = (a: ShownLine, b: ShownLine) =>
+  a.productsorderId === b.productsorderId &&
+  a.action === b.action &&
+  a.quantity === b.quantity &&
+  a.replacementVariantGid === b.replacementVariantGid &&
+  a.returnedCents === b.returnedCents &&
+  a.replacementCents === b.replacementCents;
+
+/**
+ * Equal only when every amount and the whole selection agree: each field
+ * compared as itself (never joined into text: a null replacement is not an
+ * empty one), each line against the one with its `productsorder.id`, in any
+ * order. Terms that name a line twice have no meaning and equal nothing.
+ */
+export function sameTerms(a: TermsShape, b: TermsShape): boolean {
+  if (
+    a.method !== b.method ||
+    a.tender !== b.tender ||
+    a.returnLegCents !== b.returnLegCents ||
+    a.outboundLegCents !== b.outboundLegCents ||
+    a.feeCents !== b.feeCents ||
+    a.payoutCents !== b.payoutCents ||
+    a.netCents !== b.netCents ||
+    a.lines.length !== b.lines.length ||
+    !uniqueLines(a.lines) ||
+    !uniqueLines(b.lines)
+  ) {
+    return false;
+  }
+  const byId = new Map(b.lines.map((l) => [l.productsorderId, l]));
+  return a.lines.every((l) => {
+    const other = byId.get(l.productsorderId);
+    return other !== undefined && sameLine(l, other);
+  });
 }

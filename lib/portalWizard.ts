@@ -11,6 +11,7 @@
 import type { Tender } from "@/lib/agreement";
 import type { NewReturnMethod } from "@/lib/returnMethods";
 import type { ShownTerms } from "@/lib/shownTerms";
+import { sameSubmitRequest, type SubmitRequest, type TabCommand } from "@/lib/submitCommand";
 
 export type Step = "items" | "address" | "payout" | "summary";
 
@@ -23,11 +24,13 @@ export type WizardState = {
    *  order's address, never by the browser. A new return is never SELF. */
   readonly method: NewReturnMethod;
   /**
-   * F4-2 R5: the submit command for THIS selection — minted on the summary
-   * step (`commandMinted`), voided by anything that changes the terms, and by
-   * the server saying it is spent. Null until minted.
+   * F4-2 R5: the tab's submit command — its id AND the canonical request it
+   * was minted for (Codex r2 B6). Read it through `currentCommand`: it speaks
+   * only for that request, so terms that changed under it (a reload, a
+   * repricing, another payout or lane) never travel under its id. An edited
+   * selection and the server's own refusals drop it outright.
    */
-  readonly commandId: string | null;
+  readonly command: TabCommand | null;
 };
 
 /** What the wizard needs to know about the selection right now. */
@@ -61,8 +64,8 @@ export type WizardEvent =
   | { type: "payoutChosen"; payout: Tender }
   /** The server refused the submit because a payout is required (safety net). */
   | { type: "payoutRefused" }
-  /** R5: the summary step minted (or restored) the command for this selection; ignored once one is set. */
-  | { type: "commandMinted"; commandId: string }
+  /** R5: the summary step minted a command for the request on screen; ignored when the tab already holds one for it. */
+  | { type: "commandMinted"; command: TabCommand }
   /** Q2: the server answered `command-spent` (or `command-reused`): the next submit needs a new command. */
   | { type: "commandSpent" }
   /** The server resolved our lane for the order again (the page reloaded with a new address). */
@@ -76,9 +79,14 @@ export type WizardEvent =
    */
   | { type: "termsChanged"; terms: Pick<ShownTerms, "method"> };
 
-/** The wizard for an order whose lane the server resolved as `lane`. */
-export function initialWizard(lane: NewReturnMethod): WizardState {
-  return { step: "items", payout: null, method: lane, commandId: null };
+/** The wizard for an order whose lane the server resolved as `lane`, with the command this tab kept, if any. */
+export function initialWizard(lane: NewReturnMethod, command: TabCommand | null = null): WizardState {
+  return { step: "items", payout: null, method: lane, command };
+}
+
+/** The tab's command, when it is the one for `request` (what the screen shows now); null otherwise. */
+export function currentCommand(state: WizardState, request: SubmitRequest | null): TabCommand | null {
+  return state.command !== null && request !== null && sameSubmitRequest(state.command.request, request) ? state.command : null;
 }
 
 /**
@@ -147,8 +155,6 @@ function repriced(state: WizardState): WizardState {
   return {
     ...state,
     payout: null,
-    // A changed selection is a different command (R5).
-    commandId: null,
     // Voiding the choice on the summary sends the customer to where it is
     // made (#312973). If nothing comes back any more, `currentStep` skips the
     // payout step and they stay on the summary.
@@ -166,9 +172,10 @@ export function wizardReducer(state: WizardState, event: WizardEvent): WizardSta
     case "back":
       return { ...state, step: stepBefore(currentStep(state, event.ctx), event.ctx) };
     case "itemChanged":
-      return repriced(state);
+      // An edited line can keep every amount (another reason): the edit itself ends the command.
+      return { ...repriced(state), command: null };
     case "selectionEmptied":
-      return { ...state, step: "items", payout: null, commandId: null };
+      return { ...state, step: "items", payout: null, command: null };
     case "addressSaved": {
       // Idempotent by construction: a second save (double-tap, retried POST)
       // lands on the same step as the first, whatever order they resolve in.
@@ -178,20 +185,19 @@ export function wizardReducer(state: WizardState, event: WizardEvent): WizardSta
     }
     case "laneResolved": {
       if (event.lane === state.method) return state;
-      // Another lane is other terms: a different command (R5).
-      return { ...state, method: event.lane, commandId: null };
+      return { ...state, method: event.lane };
     }
     case "payoutChosen":
       if (event.payout === state.payout) return state;
-      return { ...state, payout: event.payout, commandId: null };
+      return { ...state, payout: event.payout };
     case "payoutRefused":
-      return { ...state, payout: null, step: "payout", commandId: null };
+      return { ...state, payout: null, step: "payout", command: null };
     case "commandMinted":
-      return state.commandId === null ? { ...state, commandId: event.commandId } : state;
+      return currentCommand(state, event.command.request) ? state : { ...state, command: event.command };
     case "commandSpent":
-      return { ...state, commandId: null };
+      return { ...state, command: null };
     case "termsChanged": {
-      return { ...repriced(state), method: event.terms.method };
+      return { ...repriced(state), method: event.terms.method, command: null };
     }
   }
 }

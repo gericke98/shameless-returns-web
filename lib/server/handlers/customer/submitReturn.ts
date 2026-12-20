@@ -189,9 +189,8 @@ async function replayCommand(
 export async function submitReturnHandler(
   ctx: CustomerContext,
   input: Omit<z.infer<typeof submitReturnInput>, "expectedOrderId">
-): Promise<HandlerResult<{ navigate: string }, SubmitReturnRefusal, { terms: ShownTerms }>> {
+): Promise<SubmitAnswer> {
   const id = ctx.orderId;
-  const isCredit = input.payout === null ? null : input.payout === "credit";
   // D12-A: the customer's request, canonical — what a replay is judged by.
   const request = submitRequest(input);
 
@@ -201,22 +200,53 @@ export async function submitReturnHandler(
   const replayed = await commandSubmission(id, input.commandId);
   if (replayed) return replayCommand(id, replayed, request);
 
+  const proposed = await proposeNew(id, input, request);
+  if ("answer" in proposed) return proposed.answer;
+
+  // Refused — but a concurrent duplicate of THIS command may have stored its
+  // submission since the lookup above (UNIQUE (order_id, command_id)), and
+  // that decided the command: whatever this one was refused for (the insert
+  // lost, or the basket, the window or the terms read differently after the
+  // winner), it answers as the winner's replay — its request, its terms, its
+  // language (Codex r2 B6). Only a command nothing stored reports its refusal.
+  const winner = await commandSubmission(id, input.commandId);
+  if (winner) return replayCommand(id, winner, request);
+  return proposed.refused();
+}
+
+type SubmitAnswer = HandlerResult<{ navigate: string }, SubmitReturnRefusal, { terms: ShownTerms }>;
+
+/**
+ * Propose a command that stored nothing when it was looked up: its answer, or
+ * its refusal — which the caller reports (`refused`: the alert, the
+ * revalidation, the reason) only when no winner of the same command exists.
+ */
+async function proposeNew(
+  id: VerifiedOrderId,
+  input: Omit<z.infer<typeof submitReturnInput>, "expectedOrderId">,
+  request: SubmitRequest
+): Promise<{ answer: SubmitAnswer } | { refused: () => Promise<SubmitAnswer> }> {
+  const isCredit = input.payout === null ? null : input.payout === "credit";
+  const refusal = (reason: Exclude<SubmitReturnRefusal, "terms-changed">, report: () => Promise<unknown> = async () => {}) => ({
+    refused: async (): Promise<SubmitAnswer> => {
+      await report();
+      return refuse(reason);
+    },
+  });
+
   // The lanes the request names — the legacy claim AND the shown terms' — are
   // judged first, in one decision (lib/returnMethods.ts `admitLaneClaims`).
   // SELF (withdrawn 17 Dec 2026) in either place is refused before anything is
   // read, written, booked or charged; the only write is the refusal alert.
   const admitted = admitLaneClaims(input.method, input.shownTerms);
-  if ("refusal" in admitted) {
-    await alertSubmitRefused(id, isCredit, admitted.refusal);
-    return refuse(admitted.refusal);
-  }
+  if ("refusal" in admitted) return refusal(admitted.refusal, () => alertSubmitRefused(id, isCredit, admitted.refusal));
   const shown: ShownTerms = admitted.shown;
 
   // The window, before anything is written, booked or charged. A failed
   // Shopify read throws: the customer is told to try again, never refused.
   const window = returnWindow(await getOrderDeliveries(id), new Date());
-  if (window.kind === "closed") return refuse("outside-window");
-  if (window.kind === "no-delivery-date") return refuse("no-delivery-date");
+  if (window.kind === "closed") return refusal("outside-window");
+  if (window.kind === "no-delivery-date") return refusal("no-delivery-date");
 
   // D11-A: the agreement's email language, negotiated ONCE, here, and saved
   // with the proposal by createStripeUrl (the submission's `email_locale`):
@@ -236,17 +266,16 @@ export async function submitReturnHandler(
     // per-line alert (no fact is known to be missing).
     if (error instanceof VariantFactsUnreadable) {
       console.error(`submitReturn: variant facts unreadable for order ${id}: ${error.message}`);
-      return refuse("facts-unreadable");
+      return refusal("facts-unreadable");
     }
     throw error;
   }
   if (!loaded || !loaded.valuation.hasItems) {
-    await alertSubmitRefused(id, isCredit, "nothing-selected");
-    return refuse("nothing-selected");
+    return refusal("nothing-selected", () => alertSubmitRefused(id, isCredit, "nothing-selected"));
   }
   if (loaded.valuation.kind === "incomplete") {
-    await alertUnpriceable(id, loaded.order.orderNumber ?? null, loaded.valuation);
-    return refuse("unpriceable");
+    const { order, valuation } = loaded;
+    return refusal("unpriceable", () => alertUnpriceable(id, order.orderNumber ?? null, valuation));
   }
   const priced = loaded as PricedBasket;
 
@@ -265,35 +294,33 @@ export async function submitReturnHandler(
     emailLocale,
   });
   if (!checkout.ok) {
-    // A concurrent duplicate of THIS command won the insert (UNIQUE
-    // (order_id, command_id)): answer as its replay, from what IT stored —
-    // its request, its terms, its language.
-    if (checkout.reason === "submission-in-progress") {
-      const winner = await commandSubmission(id, input.commandId);
-      if (winner) return replayCommand(id, winner, request);
-    }
     if (checkout.reason === "terms-changed") {
       // Not drift: the customer's screen is older than the server's terms
       // (another tab, a price change, a lane that changed). Nothing
       // was saved or charged. The page is revalidated so it re-renders the
       // stored selection, and the server's terms travel back for the customer
       // to confirm again.
-      revalidatePath("/", "layout");
-      return refuseWith("terms-changed", { terms: checkout.terms });
+      const { terms } = checkout;
+      return {
+        refused: async () => {
+          revalidatePath("/", "layout");
+          return refuseWith("terms-changed", { terms });
+        },
+      };
     }
-    await alertSubmitRefused(id, isCredit, checkout.reason);
-    if (checkout.reason === "payout-required") {
+    const { reason } = checkout;
+    return refusal(reason, async () => {
+      await alertSubmitRefused(id, isCredit, reason);
       // The server's basket is the truth, and this tab's may be stale (another
       // tab changed the selection). Revalidating sends the stored selection
       // back with this same response, so the portal re-derives "is a payout
       // owed" from the data the server just refused on, not from its own copy.
-      revalidatePath("/", "layout");
-    }
-    return refuse(checkout.reason);
+      if (reason === "payout-required") revalidatePath("/", "layout");
+    });
   }
-  if (checkout.url) return ok({ navigate: checkout.url });
+  if (checkout.url) return { answer: ok({ navigate: checkout.url }) };
 
   // Nothing to pay: record intent (processing + its shipment + the lane's
   // planned effects, one statement), then start the lifecycle run.
-  return acceptFree(id, checkout.submission);
+  return { answer: await acceptFree(id, checkout.submission) };
 }

@@ -83,12 +83,8 @@ const ClientOrderShell = ({
               <AsyncButton
                 text={t.common.updateOrder}
                 id={id}
-                // Never a default (#312385): null only when nothing comes back,
-                // which is the one case the server accepts it.
-                isCredit={wizard.payout === null ? null : wizard.payout === "credit"}
-                shownTerms={wizard.shownTerms}
-                disabled={!wizard.canSubmit || wizard.shownTerms === null}
-                commandId={wizard.commandId}
+                disabled={!wizard.canSubmit}
+                command={wizard.command}
                 onPayoutRefused={wizard.payoutRefused}
                 onCommandSpent={wizard.commandSpent}
                 onAnswered={wizard.commandAnswered}

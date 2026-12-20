@@ -127,8 +127,10 @@ const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(t
 /**
  * The terms on screen per command: a tab sends the terms it showed when the
  * command was minted, so a repeat of the same command sends the same terms
- * even when the server's have moved since (fees, routing, language).
+ * even when the server's have moved since (fees, routing, language). Another
+ * payout is another screen: its own terms.
  */
+const shownKey = (commandId: string, payout: "refund" | "credit" | null) => `${commandId}:${payout}`;
 const shownBy = new Map<string, import("@/lib/shownTerms").ShownTerms>();
 async function shownNow(payout: "refund" | "credit" | null) {
   const { shownFor } = await import("./support/proposal");
@@ -136,8 +138,8 @@ async function shownNow(payout: "refund" | "credit" | null) {
 }
 async function submit(commandId: string, payout: "refund" | "credit" | null = "refund", method?: "CORREOS" | "AMPHORA" | "SELF") {
   const { submitReturnHandler } = await import("@/lib/server/handlers/customer/submitReturn");
-  if (!shownBy.has(commandId)) shownBy.set(commandId, await shownNow(payout));
-  const shownTerms = shownBy.get(commandId)!;
+  if (!shownBy.has(shownKey(commandId, payout))) shownBy.set(shownKey(commandId, payout), await shownNow(payout));
+  const shownTerms = shownBy.get(shownKey(commandId, payout))!;
   return submitReturnHandler(await customerCtx(ORDER), method ? { payout, method, shownTerms, commandId } : { payout, shownTerms, commandId });
 }
 const submissions = () => q(`SELECT id, state, command_id, stripe_session_id FROM return_submissions ORDER BY created_at`);
@@ -204,7 +206,7 @@ describe("a repeated command is answered from what it stored", () => {
     const { submitRequest } = await import("@/lib/submitCommand");
     const basket = await loaded();
     const shown = await shownNow("refund");
-    shownBy.set(C, shown);
+    shownBy.set(shownKey(C, "refund"), shown);
     const command = aCommand({ id: C, request: submitRequest({ payout: "refund", shownTerms: shown }) });
     expect(await proposeCurrentSelection(vid(ORDER), basket, false, "CORREOS", shown, command)).toMatchObject({ ok: true });
     const [row] = await submissions();
@@ -316,7 +318,7 @@ describe("D12-A — a replay is judged by the stored original request", () => {
     const C = crypto.randomUUID();
     await submit(C, "credit", "CORREOS");
     expect(await q(`SELECT command_id, command_payload FROM return_submissions`)).toEqual([
-      { command_id: C, command_payload: { v: 1, method: "CORREOS", payout: "credit", shownTerms: shownBy.get(C) } },
+      { command_id: C, command_payload: { v: 1, method: "CORREOS", payout: "credit", shownTerms: shownBy.get(shownKey(C, "credit")) } },
     ]);
   });
 
@@ -415,7 +417,7 @@ describe("D12-A — a replay is judged by the stored original request", () => {
     expect(a).toMatchObject({ ok: true });
     expect(b).toEqual({ ok: false, reason: "command-reused" });
     const rows = await q(`SELECT tender, command_payload FROM return_submissions`);
-    expect(rows).toEqual([{ tender: "refund", command_payload: { v: 1, method: "CORREOS", payout: "refund" } }]);
+    expect(rows).toEqual([{ tender: "refund", command_payload: { v: 1, method: null, payout: "refund", shownTerms: shownBy.get(shownKey(C, "refund")) } }]);
     expect(world.starts).toHaveLength(1);
   });
 
@@ -431,5 +433,75 @@ describe("D12-A — a replay is judged by the stored original request", () => {
     expect(b).toEqual(a);
     expect(await q(`SELECT email_locale FROM return_submissions`)).toEqual([{ email_locale: "en" }]);
     expect(stripe.created).toHaveLength(1);
+  });
+});
+
+// Codex r2 B6: whatever the late duplicate reads AFTER the winner — its own
+// refusal never answers a command that already has its submission.
+describe("a winner stored after the lookup decides the command, whatever this one is refused for", () => {
+  const lateWinner = async (after: () => void) => {
+    const C = crypto.randomUUID();
+    let a: Awaited<ReturnType<typeof submit>> | null = null;
+    pause.afterMiss = async () => {
+      a = await submit(C);
+      after();
+    };
+    const b = await submit(C);
+    return { C, a, b };
+  };
+
+  it.each<[string, () => void]>([
+    ["the window closed", () => { delivery.at = new Date(Date.now() - 30 * 86_400_000).toISOString(); }],
+    ["nothing is selected any more", () => { world.basket = []; }],
+    ["the terms moved (fees)", () => { fees.exchangeFeeCents = 1900; }],
+  ])("%s: both taps get the winner's answer; one submission, one Checkout, no alert", async (_l, after) => {
+    const { a, b } = await lateWinner(after);
+    expect(a).toEqual({ ok: true, value: { navigate: "https://stripe.test/1" } });
+    expect(b).toEqual(a);
+    expect(await submissions()).toHaveLength(1);
+    expect(stripe.created).toHaveLength(1);
+    expect(await q(`SELECT 1 FROM ops_alerts`)).toEqual([]);
+  });
+
+  it("with no winner the refusal stands, and nothing is stored", async () => {
+    world.basket = [];
+    const { shownFor } = await import("./support/proposal");
+    const C = crypto.randomUUID();
+    world.basket = PAID;
+    shownBy.set(shownKey(C, "refund"), shownFor(await loaded(), false, "CORREOS"));
+    world.basket = [];
+    expect(await submit(C)).toEqual({ ok: false, reason: "nothing-selected" });
+    expect(await submissions()).toEqual([]);
+  });
+});
+
+describe("requests are compared as themselves (Codex r2 B6)", () => {
+  const base = async () => {
+    const { SOME_SHOWN_TERMS } = await import("./support/proposal");
+    const { submitRequest, sameSubmitRequest, shownTermsClaim } = await import("@/lib/submitCommand");
+    const line = { ...SOME_SHOWN_TERMS.lines[0] };
+    const of = (...lines: Array<Partial<typeof line>>) =>
+      submitRequest({ payout: "refund", shownTerms: { ...SOME_SHOWN_TERMS, lines: lines.map((l) => ({ ...line, ...l })) } });
+    return { of, sameSubmitRequest, shownTermsClaim };
+  };
+
+  it("a null replacement is not an empty one, and no text can imitate a field boundary", async () => {
+    const { of, sameSubmitRequest } = await base();
+    expect(sameSubmitRequest(of({ replacementVariantGid: null }), of({ replacementVariantGid: "" }))).toBe(false);
+    // Both joined to "1|A|1|2|x|3000|0" under the old comparison.
+    expect(sameSubmitRequest(of({ action: "A|1", quantity: 2, replacementVariantGid: "x" }), of({ action: "A", quantity: 1, replacementVariantGid: "2|x" }))).toBe(false);
+  });
+
+  it("lines are matched by productsorder id, in any order", async () => {
+    const { of, sameSubmitRequest } = await base();
+    expect(sameSubmitRequest(of({ productsorderId: 1 }, { productsorderId: 2, quantity: 3 }), of({ productsorderId: 2, quantity: 3 }, { productsorderId: 1 }))).toBe(true);
+    expect(sameSubmitRequest(of({ productsorderId: 1 }, { productsorderId: 2 }), of({ productsorderId: 1 }, { productsorderId: 3 }))).toBe(false);
+  });
+
+  it("a line named twice is no request: the schema refuses it and it equals nothing", async () => {
+    const { of, sameSubmitRequest, shownTermsClaim } = await base();
+    const twice = of({ productsorderId: 1 }, { productsorderId: 1 });
+    expect(shownTermsClaim.safeParse(twice.shownTerms).success).toBe(false);
+    expect(sameSubmitRequest(twice, twice)).toBe(false);
   });
 });

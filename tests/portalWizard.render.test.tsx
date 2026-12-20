@@ -625,4 +625,34 @@ describe("the submit command", () => {
     expect(sent[1]).toMatch(UUID);
     expect(sent[1]).not.toBe(sent[0]);
   });
+
+  // Codex r2 B6: the tab keeps the command WITH its request. A reload that
+  // walks back to the same terms re-sends the same command; a reload after the
+  // server repriced sends another one.
+  it.each([
+    ["the same terms: the same command is sent again", "4.00", true],
+    ["repriced terms: a new command", "3.00", false],
+  ])("a reload — %s", async (_l, price, same) => {
+    const walk = async (user: ReturnType<typeof userEvent.setup>) => {
+      await toAddress(user);
+      await user.click(continueButton());
+      await waitFor(() => expect(heading(en.last.title)).not.toBeNull());
+      const calls = returnFunction.mock.calls.length;
+      await user.click(submitButton()!);
+      await waitFor(() => expect(returnFunction).toHaveBeenCalledTimes(calls + 1));
+    };
+    const user = userEvent.setup();
+    returnFunction.mockResolvedValue({ ok: false, reason: "submission-in-progress" });
+    renderPortal("4.00");
+    await walk(user);
+    cleanup(); // the page is gone; the tab's storage is not
+    renderPortal(price);
+    await walk(user);
+    const [first, second] = returnFunction.mock.calls.map((c) => c[0] as { commandId: string; shownTerms: ShownTerms });
+    expect(second.commandId === first.commandId).toBe(same);
+    expect(sameTerms(second.shownTerms, first.shownTerms)).toBe(same);
+    expect(JSON.parse(window.sessionStorage.getItem(`return-command:${ORDER_ID}`)!)).toMatchObject({
+      id: second.commandId, request: { payout: null, shownTerms: second.shownTerms },
+    });
+  });
 });

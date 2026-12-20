@@ -12,6 +12,7 @@
 // NOT "use server". Pure.
 import { z } from "zod";
 import type { EmailLocale } from "@/lib/i18n";
+import { sameTerms, uniqueLines } from "@/lib/shownTerms";
 
 const cents = z.number().int();
 const methodClaim = z.enum(["CORREOS", "AMPHORA", "SELF"]);
@@ -39,7 +40,9 @@ export const shownTermsClaim = z.strictObject({
       returnedCents: cents,
       replacementCents: cents,
     })
-  ),
+  )
+    // A line is its productsorder row: naming one twice is not a request.
+    .refine(uniqueLines, "a line is named twice"),
 });
 export type ShownTermsClaim = z.infer<typeof shownTermsClaim>;
 
@@ -90,18 +93,23 @@ export function sameSubmitRequest(stored: SubmitRequest, repeat: SubmitRequest):
     stored.v === repeat.v &&
     stored.method === repeat.method &&
     stored.payout === repeat.payout &&
-    sameShownClaim(stored.shownTerms, repeat.shownTerms)
+    sameTerms(stored.shownTerms, repeat.shownTerms)
   );
 }
 
-/** Field by field (lib/shownTerms.ts `sameTerms`, over the wider claim lane): order-free over lines. */
-function sameShownClaim(a: ShownTermsClaim, b: ShownTermsClaim): boolean {
-  const scalar = (t: ShownTermsClaim) =>
-    [t.method, t.tender, t.returnLegCents, t.outboundLegCents, t.feeCents, t.payoutCents, t.netCents].join("|");
-  const line = (l: ShownTermsClaim["lines"][number]) =>
-    [l.productsorderId, l.action, l.quantity, l.replacementVariantGid ?? "", l.returnedCents, l.replacementCents].join("|");
-  if (scalar(a) !== scalar(b) || a.lines.length !== b.lines.length) return false;
-  const sorted = (t: ShownTermsClaim) => [...t.lines].sort((x, y) => x.productsorderId - y.productsorderId).map(line);
-  const [la, lb] = [sorted(a), sorted(b)];
-  return la.every((v, i) => v === lb[i]);
+/** The command one tab holds: its id AND the request it was minted for, never one without the other. */
+const TabCommand = z.strictObject({ id: z.string().uuid(), request: SubmitRequest });
+export type TabCommand = z.infer<typeof TabCommand>;
+
+/** What a tab stored (sessionStorage), or null when it is not a command with its request. */
+export function storedTabCommand(text: string | null): TabCommand | null {
+  if (text === null) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  const parsed = TabCommand.safeParse(value);
+  return parsed.success ? parsed.data : null;
 }

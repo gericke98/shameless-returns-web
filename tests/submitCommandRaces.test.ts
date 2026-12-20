@@ -87,6 +87,24 @@ vi.mock("@/lib/stripe", () => ({
     },
   }),
 }));
+// A tap held between its lookup (a miss) and its proposal, so a winner can
+// commit in that gap on the other connection.
+const gate = vi.hoisted(() => ({ afterMiss: null as null | (() => Promise<void>) }));
+vi.mock("@/lib/server/submissionScope", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/server/submissionScope")>();
+  return {
+    ...actual,
+    commandSubmission: async (...args: Parameters<typeof actual.commandSubmission>) => {
+      const found = await actual.commandSubmission(...args);
+      if (!found && gate.afterMiss) {
+        const step = gate.afterMiss;
+        gate.afterMiss = null;
+        await step();
+      }
+      return found;
+    },
+  };
+});
 vi.mock("@/lib/lifecycle/run", () => ({
   startLifecycle: async (_o: string, submissionId: string) => {
     world.starts.push(submissionId);
@@ -129,12 +147,24 @@ describe.skipIf(!pg16Available)("a duplicate submit command under two connection
     process.env.NEXT_PUBLIC_APP_URL = "https://returns.test";
   });
 
-  const submit = async (commandId: string) => {
+  const shownNow = async (payout: "refund" | "credit") => {
+    const { shownFor } = await import("./support/proposal");
+    return shownFor(await loaded(), payout === "credit", "CORREOS");
+  };
+  type Shown = Awaited<ReturnType<typeof shownNow>>;
+  const submit = async (commandId: string, payout: "refund" | "credit" = "refund", shown?: Shown) => {
     const { submitReturnHandler } = await import("@/lib/server/handlers/customer/submitReturn");
     // Both taps of one command send the terms that tab showed (the same).
-    const { shownFor } = await import("./support/proposal");
-    const shownTerms = shownFor(await loaded(), false, "CORREOS");
-    return submitReturnHandler(await customerCtx(ORDER), { payout: "refund", shownTerms, commandId });
+    return submitReturnHandler(await customerCtx(ORDER), { payout, shownTerms: shown ?? (await shownNow(payout)), commandId });
+  };
+  const fresh = async (basket: typeof PAID) => {
+    await env.reset();
+    stripe.created.length = 0;
+    stripe.expired.length = 0;
+    stripe.byKey.clear();
+    world.starts.length = 0;
+    world.basket = basket;
+    gate.afterMiss = null;
   };
 
   it.each([
@@ -155,6 +185,57 @@ describe.skipIf(!pg16Available)("a duplicate submit command under two connection
       expect(rows).toHaveLength(1);
       if (basket() === PAID) expect(stripe.created).toHaveLength(1);
       else expect(world.starts).toEqual([rows[0].id]);
+    }
+  });
+
+  it.each([
+    ["paid", () => PAID],
+    ["free", () => REFUND],
+  ])("%s, DIFFERENT payloads under one id at once: one proposal, the other is command-reused; each replays as itself", async (_l, basket) => {
+    for (let round = 0; round < 6; round++) {
+      await fresh(basket());
+      const C = crypto.randomUUID();
+      const [refund, credit] = await Promise.all([submit(C, "refund"), submit(C, "credit")]);
+      const rows = await q(`SELECT id, command_payload FROM return_submissions`);
+      expect(rows).toHaveLength(1);
+      // The stored request says who won; the other never answers as it.
+      const refundWon = rows[0].command_payload.payout === "refund";
+      const [won, lost] = refundWon ? [refund, credit] : [credit, refund];
+      expect(won).toMatchObject({ ok: true });
+      expect(lost).toEqual({ ok: false, reason: "command-reused" });
+      expect(await submit(C, refundWon ? "refund" : "credit")).toEqual(won);
+      expect(await submit(C, refundWon ? "credit" : "refund")).toEqual(lost);
+      if (basket() === PAID) expect(stripe.created).toHaveLength(1);
+      else expect(world.starts).toEqual([rows[0].id]);
+      expect(stripe.expired).toEqual([]);
+    }
+  });
+
+  it.each([
+    ["paid, same payload", () => PAID, "refund", "replay"],
+    ["free, same payload", () => REFUND, "refund", "replay"],
+    ["paid, different payload", () => PAID, "credit", "command-reused"],
+    ["free, different payload", () => REFUND, "credit", "command-reused"],
+  ] as const)("%s: a winner committed after the duplicate's lookup, whose basket is then refused → the stored winner answers", async (_l, basket, payout, expected) => {
+    for (const refusal of ["none", "nothing-selected", "terms-changed"] as const) {
+      await fresh(basket());
+      const C = crypto.randomUUID();
+      const shown = await shownNow(payout);
+      let first: Awaited<ReturnType<typeof submit>> | null = null;
+      gate.afterMiss = async () => {
+        first = await submit(C);
+        // What the duplicate's own valuation reads next.
+        if (refusal === "nothing-selected") world.basket = [];
+        if (refusal === "terms-changed") world.basket = [{ ...basket()[0], returnedCents: 4500 }];
+      };
+      const late = await submit(C, payout, shown);
+      expect(first).toMatchObject({ ok: true });
+      expect(late).toEqual(expected === "replay" ? first : { ok: false, reason: "command-reused" });
+      const rows = await q(`SELECT id, command_payload ->> 'payout' AS payout FROM return_submissions`);
+      expect(rows).toEqual([{ id: expect.any(String), payout: "refund" }]);
+      if (basket() === PAID) expect(stripe.created).toHaveLength(1);
+      else expect(world.starts).toEqual([rows[0].id]);
+      expect(await q(`SELECT 1 FROM ops_alerts WHERE dedupe_key LIKE 'submit-refused:%'`)).toEqual([]);
     }
   });
 });

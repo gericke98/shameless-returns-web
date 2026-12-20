@@ -61,4 +61,11 @@ describe("cutover preflight (verify-0016b)", () => {
       "table residual_census_runs exists: drizzle/0018 was applied here",
     ]);
   });
+
+  it("a command id stored before its request existed (0017 on, 0030 not): refused, naming the submission", async () => {
+    expect(check(await preflight(), "no-command-without-request").problems).toEqual([]);
+    const command = "55555555-5555-4555-8555-000000000001";
+    await env.pg.query(`UPDATE return_submissions SET command_id = $1 WHERE id = $2`, [command, W4]);
+    expect(check(await preflight(), "no-command-without-request").problems).toEqual([`submission ${W4}: command ${command} has no stored request`]);
+  });
 });

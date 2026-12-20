@@ -12,9 +12,11 @@ import { offerFacts, withDirectFacts, type VariantFacts } from "@/lib/variantFac
 import { offerProducts } from "@/lib/exchangeSelection";
 import { confirmedAmountOf, type ConfirmedAmount } from "@/lib/confirmedAmounts";
 import { shownTermsOf, type ShownTerms } from "@/lib/shownTerms";
+import { storedTabCommand, submitRequest, type TabCommand } from "@/lib/submitCommand";
 import {
   canContinue,
   canSubmit,
+  currentCommand,
   currentStep,
   initialWizard,
   wizardReducer,
@@ -54,8 +56,8 @@ export type PortalWizard = {
   readonly shownTerms: ShownTerms | null;
   readonly canContinue: boolean;
   readonly canSubmit: boolean;
-  /** F4-2 R5: the submit command for this selection (null until the summary step mints it). */
-  readonly commandId: string | null;
+  /** F4-2 R5: the submit command for exactly what is on screen, with its request (null until the summary step mints it). */
+  readonly command: TabCommand | null;
   next(): void;
   back(): void;
   itemChanged(): void;
@@ -80,9 +82,9 @@ export type PortalWizard = {
 
 /** R5: per order, per tab — a reload keeps the command, so a submit that got no answer is sent again as itself. */
 const commandKey = (orderId: string) => `return-command:${orderId}`;
-const storedCommand = (orderId: string): string | null => {
+const storedCommand = (orderId: string): TabCommand | null => {
   try {
-    return typeof window === "undefined" ? null : window.sessionStorage.getItem(commandKey(orderId));
+    return typeof window === "undefined" ? null : storedTabCommand(window.sessionStorage.getItem(commandKey(orderId)));
   } catch {
     return null;
   }
@@ -111,11 +113,9 @@ export function PortalWizardProvider({
 }) {
   // Our lane comes from the server (page.tsx `defaultMethodFor`), so the terms
   // on screen bind the method it will actually book (rev 3 R5). The command
-  // this tab stored for the order, if any, is restored (F4-2 R5).
-  const [state, dispatch] = useReducer(wizardReducer, defaultMethod, (lane) => ({
-    ...initialWizard(lane),
-    commandId: storedCommand(orderId),
-  }));
+  // this tab stored for the order, if any, is restored with the request it was
+  // minted for (F4-2 R5, Codex r2 B6).
+  const [state, dispatch] = useReducer(wizardReducer, defaultMethod, (lane) => initialWizard(lane, storedCommand(orderId)));
   // A page reload with a new address can resolve another lane: follow it.
   const [laneFrom, setLaneFrom] = useState(defaultMethod);
   if (laneFrom !== defaultMethod) {
@@ -145,6 +145,12 @@ export function PortalWizardProvider({
     const replacementOf = new Map(items.map((item) => [Number(item.id), item.new_variant_id]));
     return shownTermsOf(terms.agreement, state.method, (id) => replacementOf.get(id));
   }, [terms, items, state.method]);
+  /** The canonical request a submit would send now; null while there are no terms. */
+  const request = useMemo(
+    () => (shownTerms ? submitRequest({ payout: state.payout, shownTerms }) : null),
+    [shownTerms, state.payout]
+  );
+  const command = currentCommand(state, request);
   const resultsById = useMemo(
     () => new Map(valuation.results.map((r) => [r.id, r])),
     [valuation]
@@ -195,21 +201,22 @@ export function PortalWizardProvider({
   }, [orderId]);
 
   const step = currentStep(state, ctx);
-  // R5: the summary step mints the command for this selection; the tab keeps
-  // it (sessionStorage) until the terms change or the server answers.
+  // R5: the summary step mints the command for the request on screen, unless
+  // the tab holds one for exactly that request; the tab keeps both
+  // (sessionStorage) until another is minted or the server answers.
   useEffect(() => {
-    if (step === "summary" && state.commandId === null) {
-      dispatch({ type: "commandMinted", commandId: crypto.randomUUID() });
+    if (step === "summary" && request !== null && command === null) {
+      dispatch({ type: "commandMinted", command: { id: crypto.randomUUID(), request } });
     }
-  }, [step, state.commandId]);
+  }, [step, request, command]);
   useEffect(() => {
     try {
-      if (state.commandId) window.sessionStorage.setItem(commandKey(orderId), state.commandId);
+      if (state.command) window.sessionStorage.setItem(commandKey(orderId), JSON.stringify(state.command));
       else window.sessionStorage.removeItem(commandKey(orderId));
     } catch {
       // Storage unavailable (private mode): the command lives as long as this page.
     }
-  }, [orderId, state.commandId]);
+  }, [orderId, state.command]);
   const termsChanged = useCallback(
     (serverTerms: ShownTerms) => {
       dispatch({ type: "termsChanged", terms: serverTerms });
@@ -233,7 +240,7 @@ export function PortalWizardProvider({
       shownTerms,
       canContinue: canContinue(state, ctx),
       canSubmit: canSubmit(state, ctx),
-      commandId: state.commandId,
+      command,
       next,
       back,
       itemChanged,
@@ -245,7 +252,7 @@ export function PortalWizardProvider({
       termsChanged,
       termsNotice,
     }),
-    [termsNotice, state, step, ctx, facts, valuation, lineValuation, confirmedAmount, terms, shownTerms, next, back, itemChanged, addressSaved, choosePayout, payoutRefused, commandSpent, commandAnswered, termsChanged]
+    [termsNotice, state, command, step, ctx, facts, valuation, lineValuation, confirmedAmount, terms, shownTerms, next, back, itemChanged, addressSaved, choosePayout, payoutRefused, commandSpent, commandAnswered, termsChanged]
   );
 
   return <WizardCtx.Provider value={value}>{children}</WizardCtx.Provider>;

@@ -14,6 +14,12 @@ import "server-only";
 //   no-w4-approval    Rev 7.1 Q5 = A: W4 is frozen and its writer retired, so
 //                     no legacy_terms_approvals row enters the cutover (the
 //                     final gate asserts it again: postcondition m).
+//   no-command-without-request
+//                     Codex r2 B6: drizzle/0030 stores a submit command only
+//                     WITH its canonical request (its CHECK), and an earlier
+//                     command's request cannot be reconstructed. The rows are
+//                     read, not the schema: 0030 being absent proves nothing
+//                     about commands already stored.
 //
 // NOT "use server".
 import { sql } from "drizzle-orm";
@@ -55,8 +61,25 @@ async function noW4Approval(): Promise<PreflightCheck> {
   };
 }
 
+async function noCommandWithoutRequest(): Promise<PreflightCheck> {
+  // As JSON: before drizzle/0017 the table has neither column, between 0017
+  // and 0030 only the id — the same question is asked of every shape.
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT s.id::text AS id, s.j ->> 'command_id' AS command_id
+        FROM (SELECT x.id, to_jsonb(x) AS j FROM return_submissions x) s
+       WHERE s.j ->> 'command_id' IS NOT NULL AND s.j ->> 'command_payload' IS NULL
+       ORDER BY s.id`)
+  );
+  return {
+    id: "no-command-without-request",
+    what: "every submission holding a submit command id also holds its canonical request (drizzle/0030 refuses any other)",
+    problems: rows.map((r) => `submission ${r.id}: command ${r.command_id} has no stored request`),
+  };
+}
+
 export async function preflight(): Promise<PreflightReport> {
-  const checks = [await f4NeverApplied(), await noW4Approval()];
+  const checks = [await f4NeverApplied(), await noW4Approval(), await noCommandWithoutRequest()];
   return { pass: checks.every((c) => c.problems.length === 0), checks };
 }
 

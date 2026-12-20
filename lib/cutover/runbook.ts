@@ -111,8 +111,8 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     runs: `${TSX} scripts/f4-verify-preflight.ts --json <preflight.json> (read-only SQL: lib/cutover/preflight.ts)`,
     needs: [M.m0016a, M.m0016b],
     before: M.m0017,
-    checks: "exit 0: drizzle/0016b's schema exactly (lib/cutover/preflight.ts); NO legacy_terms_approvals row (Rev 7.1 Q5 = A: W4 frozen, its writer retired); parcel_dispositions, line_dispositions, residual_census and residual_census_runs do not exist (0018 never applied to this database)",
-    aborts: "exit ≠ 0: apply 0016b first / a W4 approval exists (Santi decides) / 0018 was applied (its edited-in-place form cannot run: stop)",
+    checks: "exit 0: drizzle/0016b's schema exactly (lib/cutover/preflight.ts); NO legacy_terms_approvals row (Rev 7.1 Q5 = A: W4 frozen, its writer retired); no submission holds a submit command without its request (0030's CHECK); parcel_dispositions, line_dispositions, residual_census and residual_census_runs do not exist (0018 never applied to this database)",
+    aborts: "exit ≠ 0: apply 0016b first / a W4 approval or a command without its request exists (Santi decides) / 0018 was applied (its edited-in-place form cannot run: stop)",
   },
   {
     kind: "step",

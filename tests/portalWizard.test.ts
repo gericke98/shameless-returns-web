@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   canContinue,
   canSubmit,
+  currentCommand,
   currentStep,
   initialWizard,
   wizardReducer,
@@ -9,6 +10,8 @@ import {
   type WizardEvent,
   type WizardState,
 } from "@/lib/portalWizard";
+import { submitRequest } from "@/lib/submitCommand";
+import { SOME_SHOWN_TERMS } from "./support/proposal";
 
 const owed: WizardContext = { hasItems: true, payoutRequired: true, priceable: true };
 const even: WizardContext = { hasItems: true, payoutRequired: false, priceable: true };
@@ -123,32 +126,51 @@ describe("portal wizard", () => {
   });
 });
 
-// F4-2 R5: the submit command is data of the wizard — one per selection.
+// F4-2 R5 / Codex r2 B6: the submit command is data of the wizard — its id with
+// the canonical request it was minted for, and it speaks for nothing else.
 describe("the submit command", () => {
-  const minted = run([{ type: "commandMinted", commandId: "c1" }]);
+  const ID1 = "11111111-1111-4111-8111-111111111111";
+  const ID2 = "22222222-2222-4222-8222-222222222222";
+  const request = (payout: "refund" | "credit" | null = "refund", terms: Partial<typeof SOME_SHOWN_TERMS> = {}) =>
+    submitRequest({ payout, shownTerms: { ...SOME_SHOWN_TERMS, ...terms } });
+  const mint = (id: string, r = request()): WizardEvent => ({ type: "commandMinted", command: { id, request: r } });
+  const minted = run([mint(ID1)]);
 
-  it("is minted once: a second mint keeps the first", () => {
-    expect(minted.commandId).toBe("c1");
-    expect(run([{ type: "commandMinted", commandId: "c2" }], minted).commandId).toBe("c1");
+  it("is minted once per request: a second mint for the same request keeps the first; one for another replaces it", () => {
+    expect(currentCommand(minted, request())?.id).toBe(ID1);
+    expect(run([mint(ID2)], minted).command?.id).toBe(ID1);
+    expect(run([mint(ID2, request("credit"))], minted).command?.id).toBe(ID2);
   });
 
   it.each<[string, WizardEvent]>([
-    ["an item edit", { type: "itemChanged" }],
+    ["an item edit (even one that keeps every amount)", { type: "itemChanged" }],
     ["an emptied selection", { type: "selectionEmptied" }],
-    ["a saved address (it can reprice)", { type: "addressSaved", ctx: owed }],
-    ["another lane resolved by the server", { type: "laneResolved", lane: "AMPHORA" }],
     ["the server's terms", { type: "termsChanged", terms: { method: "CORREOS" } }],
-    ["another payout", { type: "payoutChosen", payout: "credit" }],
     ["a refused payout", { type: "payoutRefused" }],
     ["the server saying it is spent", { type: "commandSpent" }],
-  ])("is voided by %s", (_l, event) => {
-    expect(run([event], minted).commandId).toBeNull();
+  ])("is dropped by %s", (_l, event) => {
+    expect(run([event], minted).command).toBeNull();
   });
 
-  it("survives navigation and the same payout chosen again", () => {
-    const chosen = run([{ type: "payoutChosen", payout: "refund" }, { type: "commandMinted", commandId: "c1" }]);
-    expect(
-      run([{ type: "back", ctx: owed }, { type: "next", ctx: owed }, { type: "payoutChosen", payout: "refund" }], chosen).commandId
-    ).toBe("c1");
+  it("is never the command of changed terms: another payout, lane, amount or replacement — and none without terms", () => {
+    for (const r of [
+      request("credit"),
+      request(null),
+      request("refund", { method: "AMPHORA" }),
+      request("refund", { feeCents: 501 }),
+      request("refund", { lines: [{ ...SOME_SHOWN_TERMS.lines[0], replacementVariantGid: "gid://shopify/ProductVariant/2" }] }),
+      null,
+    ]) {
+      expect(currentCommand(minted, r)).toBeNull();
+    }
+  });
+
+  it("restored by a reload, it survives the walk back to the same request", () => {
+    const reloaded = initialWizard("CORREOS", { id: ID1, request: request() });
+    const walked = run(
+      [{ type: "next", ctx: owed }, { type: "addressSaved", ctx: owed }, { type: "payoutChosen", payout: "refund" }, { type: "next", ctx: owed }],
+      reloaded
+    );
+    expect(currentCommand(walked, request())?.id).toBe(ID1);
   });
 });

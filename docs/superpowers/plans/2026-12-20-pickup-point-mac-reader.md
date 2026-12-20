@@ -191,3 +191,6 @@ a relabel or a second parcel could earn a second first email.
 - A: one pickup entitlement per Amphora order. An order whose carrier reference changes, or that has more than one
   expedition, goes to manual review with no email. Buildable now (recommended).
 - B: no customer emails until Amphora supplies parcel ids and fulfillment webhooks.
+
+**Decided by Santi, 20 Dec: A.** One pickup entitlement per Amphora order. Orders whose carrier reference changes, or
+that have more than one expedition, go to manual review with no email.

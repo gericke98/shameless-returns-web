@@ -40,11 +40,6 @@ export default defineConfig({
           // without one.
           include: ["tests/**/*.test.{ts,tsx}"],
           exclude: [...configDefaults.exclude, INTEGRATION],
-          // Many unit files run the real migrations and dozens of real
-          // transactions (PGlite, PostgreSQL 16): 1-2 s alone, past the 5 s
-          // default when the machine is busy. A test that hangs still fails.
-          testTimeout: 30_000,
-          hookTimeout: 60_000,
         },
       },
       {

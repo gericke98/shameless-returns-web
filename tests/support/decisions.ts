@@ -5,6 +5,47 @@ import { randomUUID } from "node:crypto";
 import type { DispositionDecision, DispositionTarget } from "@/lib/parcels/dispositions";
 
 type Q = { query: (text: string, params?: any[]) => Promise<any> };
+/** Any of the tests' query helpers: a pg/PGlite handle's `query`, or a helper returning rows. */
+type Run = (text: string, params?: any[]) => Promise<any>;
+const rowsOfAny = (r: any): any[] => r?.rows ?? r ?? [];
+
+/**
+ * Rev 7 B4 fixture: a residual census run classifying `only` (default: every
+ * confirmed row) as `class` with no admission and empty facts. Published when
+ * asked (superseding the published one) — written directly, as a fixture; the
+ * publication's own coverage rule is tested in tests/residualCensusRuns.test.ts.
+ */
+export async function censusRun(run: Run, opts: { publish?: boolean; only?: number[]; cls?: string } = {}): Promise<string> {
+  const id = randomUUID();
+  const rows = rowsOfAny(
+    await run(
+      opts.only
+        ? `SELECT id, order_id FROM productsorder WHERE id = ANY ($1::int[]) ORDER BY id`
+        : `SELECT id, order_id FROM productsorder WHERE confirmed = true ORDER BY id`,
+      opts.only ? [opts.only] : []
+    )
+  );
+  await run(`INSERT INTO residual_census_runs (id, operator, scope, state, row_count) VALUES ($1, 'test', 'full', 'open', $2)`, [id, rows.length]);
+  for (const r of rows) {
+    await run(
+      `INSERT INTO residual_census (run_id, productsorder_id, order_id, admits, basis, cap_cents, class, reason, facts, classified_by)
+       VALUES ($1, $2, $3, false, NULL, NULL, $4, 'fixture', '{}'::jsonb, 'test')`,
+      [id, Number(r.id), String(r.order_id), opts.cls ?? "fixture"]
+    );
+  }
+  if (opts.publish) {
+    await run(`UPDATE residual_census_runs SET state = 'superseded', superseded_at = now() WHERE state = 'published'`);
+    await run(`UPDATE residual_census_runs SET state = 'published', published_at = now() WHERE id = $1`, [id]);
+  }
+  return id;
+}
+
+/** The published census run's id — a fixture run over every confirmed row is published when none is. */
+export async function publishedRun(pg: Q): Promise<string> {
+  const run: Run = (t, p) => pg.query(t, p);
+  const [r] = rowsOfAny(await run(`SELECT id::text AS id FROM residual_census_runs WHERE state = 'published'`));
+  return r ? String(r.id) : censusRun(run, { publish: true });
+}
 
 export const decisionOf = (
   target: DispositionTarget,
@@ -36,8 +77,32 @@ export async function rowTarget(pg: Q, productsorderId: number): Promise<Disposi
   };
 }
 
+/**
+ * A row decision on the PUBLISHED census run (B4): the run's row for it, as
+ * reviewed, goes in `facts.census`. A published run that does not classify the
+ * row is replaced by a fixture run that does.
+ */
 export async function rowDecision(pg: Q, productsorderId: number, disposition: string, extra: Parameters<typeof decisionOf>[2] = {}) {
-  return decisionOf(await rowTarget(pg, productsorderId), disposition, extra);
+  const run: Run = (t, p) => pg.query(t, p);
+  const find = async () =>
+    rowsOfAny(
+      await run(
+        `SELECT c.run_id::text AS run_id, c.class, c.admits, c.basis, c.cap_cents, c.facts
+           FROM residual_census c JOIN residual_census_runs r ON r.id = c.run_id AND r.state = 'published'
+          WHERE c.productsorder_id = $1`,
+        [productsorderId]
+      )
+    )[0];
+  let c = await find();
+  if (!c) {
+    await censusRun(run, { publish: true });
+    c = await find();
+  }
+  const d = decisionOf(await rowTarget(pg, productsorderId), disposition, {
+    ...extra,
+    facts: { ...(extra.facts ?? {}), census: { class: c.class, admits: c.admits, basis: c.basis, cap_cents: c.cap_cents === null ? null : Number(c.cap_cents), facts: c.facts } },
+  });
+  return { ...d, census_run_id: String(c.run_id) };
 }
 
 /** The file text `registration-ops dispose --decision` reads. */

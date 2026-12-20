@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { StockFailure } from "@/lib/stockCoverage";
 import { sys } from "./support/verified";
+import { censusRun } from "./support/decisions";
 import { settlementDatabase } from "./support/settlementDb";
 import { seedSubmission } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
@@ -188,11 +189,11 @@ describe("R3-1: exchangeLineEnded — every terminal clause ends the promise, th
     ],
     [
       "disposition",
-      (s) =>
+      async (s) =>
         q(
-          `INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision)
-           VALUES (1, $1, 'paid-outside', '{}', 'santi', gen_random_uuid(), '{}'::jsonb)`,
-          [s.orderId]
+          `INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision, census_run_id)
+           VALUES (1, $1, 'paid-outside', '{}', 'santi', gen_random_uuid(), '{}'::jsonb, $2)`,
+          [s.orderId, await censusRun(q, { only: [1] })]
         ),
     ],
   ];

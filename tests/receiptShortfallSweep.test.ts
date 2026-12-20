@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { Budget } from "@/lib/budget";
 import { sys } from "./support/verified";
+import { censusRun } from "./support/decisions";
 import { settlementDatabase } from "./support/settlementDb";
 import { seedSubmission } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
@@ -313,8 +314,8 @@ describe("receipt sweep — what is not a count is an investigation, never a cas
     await sweep();
     expect((await investigations())[0].resolved_at).toBeNull();
     // An operator's disposition is: the case closes.
-    await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision)
-             VALUES (3, '100', 'not-a-return', '{"note":"x"}', 'santi', gen_random_uuid(), '{}'::jsonb)`);
+    await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision, census_run_id)
+             VALUES (3, '100', 'not-a-return', '{"note":"x"}', 'santi', gen_random_uuid(), '{}'::jsonb, $1)`, [await censusRun(q, { only: [3] })]);
     await sweep();
     expect((await investigations())[0]).toMatchObject({ resolution: "settled" });
   });

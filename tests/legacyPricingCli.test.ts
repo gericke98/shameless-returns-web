@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
 import { sys } from "./support/verified";
+import { publishedRun } from "./support/decisions";
 
 // Plan 2026-12-16 Rev 6 R6-1 (#63 D4 = A): the cutover CLI's record phase
 // records a legacy parcel's MEMBERSHIP only — no submission, no terms, and no
@@ -83,6 +84,7 @@ async function decide() {
     orderId: "200",
     payload: { returns: [RET], method: "CORREOS", amphoraReturnId: null, labelId: null },
     decidedBy: "b8-test",
+    censusRunId: await publishedRun(env.pg as any),
     evidence: { test: true },
   });
 }

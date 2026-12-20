@@ -1,5 +1,6 @@
 import "server-only";
 import { isDeepStrictEqual } from "node:util";
+import { randomUUID } from "node:crypto";
 // F4-4a §6 + R3-2/R3-3: the cutover to parcel registrations, as functions the
 // script (scripts/cutover-registrations.ts) runs and the tests drive on PGlite.
 //
@@ -64,7 +65,7 @@ import { sql, type SQL } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { ListedReturn } from "@/lib/server/amphoraListing";
 import type { SystemTarget } from "@/lib/server/identity";
-import { paymentTaken, settlementEligible } from "@/lib/submissionStates";
+import { holdsRow, paymentTaken, settlementEligible } from "@/lib/submissionStates";
 import { milestoneKey, type JourneyMilestone } from "@/lib/registrationFacts";
 import { acceptTrackingNumber } from "@/lib/trackingNumber";
 import type { TrackingKey } from "@/lib/trackingUpdate";
@@ -607,28 +608,119 @@ export async function bindOpenShortfalls(job: SystemTarget): Promise<{ bound: nu
 }
 
 /**
- * The residual census (R3-3 / S2, Codex F3), written by
- * `reconcile-legacy --population residual-census --write`: one record per
- * classified row (a re-run re-classifies). Persisted so the cutover validates
- * the WHOLE population from the database, never from a file.
+ * The residual census (R3-3 / S2, Codex F3; runs per Rev 7 B4), written by
+ * `reconcile-legacy --population residual-census --write`: one immutable run
+ * per census, published only when it covers the population exactly. Persisted
+ * so the cutover validates the WHOLE population from the database, never from
+ * a file. One classified row of a residual census run (lib/settlement/reconcile.ts residualCensusRecord). */
+export type ResidualCensusRow = {
+  productsorderId: number;
+  orderId: string;
+  admits: boolean;
+  basis: string | null;
+  capCents: number | null;
+  cls: string;
+  reason: string | null;
+  /** The material facts the classification was made on. */
+  facts: Record<string, unknown>;
+};
+
+/**
+ * Rev 7 B4 + Rev 7.1 change 7: the residual population — every confirmed row
+ * no submission OWNS (R2 OWN, `holdsRow`) and no person disposed. One
+ * definition: the census script's population (scripts/reconcile-legacy.ts
+ * terminalStates), the publication's two-way coverage, and postcondition i.
  */
-export async function recordResidualCensus(
+export const residualPopulation = (p: SQL) => sql`(
+  ${p}.confirmed = true
+  AND NOT EXISTS (SELECT 1 FROM submission_lines sl JOIN return_submissions s ON s.id = sl.submission_id
+                   WHERE sl.productsorder_id = ${p}.id AND ${holdsRow(sql`s`, sql`sl`, p)})
+  AND NOT EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = ${p}.id))`;
+
+/** The residual population now, as rows (read by the census fixtures and the runbook check). */
+export async function residualPopulationRows(): Promise<{ productsorderId: number; orderId: string }[]> {
+  return rowsOf(await readQuery(sql`SELECT p.id, p.order_id FROM productsorder p WHERE ${residualPopulation(sql`p`)} ORDER BY p.id`)).map(
+    (r) => ({ productsorderId: Number(r.id), orderId: String(r.order_id) })
+  );
+}
+
+/**
+ * Rev 7 B4: a parcel's rows (the order's rows its Shopify returns claim) as a
+ * census run classified them — a parcel decision's reviewed snapshot, and
+ * what the registration writer compares it with.
+ */
+export const parcelCensusRows = (run: SQL, orderId: string, returns: readonly string[]) => sql`
+  SELECT c.productsorder_id, c.admits, c.basis, c.cap_cents, c.class, c.facts
+    FROM residual_census c JOIN productsorder p ON p.id = c.productsorder_id AND p.order_id = c.order_id
+   WHERE c.run_id = ${run} AND c.order_id = ${orderId}
+     AND p.return_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(returns)}::jsonb))`;
+
+/** The published census run (the one every decision is made on), or null. */
+export async function publishedCensusRun(): Promise<{ id: string; operator: string; publishedAt: string } | null> {
+  const [r] = rowsOf(await readQuery(sql`SELECT id::text AS id, operator, published_at FROM residual_census_runs WHERE state = 'published'`));
+  return r ? { id: String(r.id), operator: String(r.operator), publishedAt: String(r.published_at) } : null;
+}
+
+/**
+ * Rev 7 B4: write ONE census run — its id, operator and scope, and its
+ * immutable rows — `open`, in one transaction. A scoped run (`orderId`) is
+ * diagnostic: it is never published. Returns the run id.
+ */
+export async function recordResidualCensusRun(
   job: SystemTarget,
-  records: ReadonlyArray<{ productsorderId: number; orderId: string; admits: boolean; basis: string | null; capCents: number | null; cls: string; reason: string | null }>,
-  by: string
-): Promise<number> {
-  if (!by.trim()) throw new Error("the residual census names who ran it");
-  let written = 0;
-  for (const r of records) {
-    await writeDb(job).execute(sql`
-      INSERT INTO residual_census (productsorder_id, order_id, admits, basis, cap_cents, class, reason, classified_by)
-      VALUES (${r.productsorderId}, ${r.orderId}, ${r.admits}, ${r.basis}, ${r.capCents}, ${r.cls}, ${r.reason}, ${by})
-      ON CONFLICT (productsorder_id) DO UPDATE SET
-        admits = excluded.admits, basis = excluded.basis, cap_cents = excluded.cap_cents, class = excluded.class,
-        reason = excluded.reason, classified_by = excluded.classified_by, classified_at = now()`);
-    written += 1;
+  run: { operator: string; orderId: string | null },
+  records: readonly ResidualCensusRow[]
+): Promise<string> {
+  if (!run.operator.trim()) throw new Error("the residual census names who ran it");
+  const id = randomUUID();
+  const rows = records.map((r) => ({
+    productsorder_id: r.productsorderId, order_id: r.orderId, admits: r.admits, basis: r.basis, cap_cents: r.capCents,
+    class: r.cls, reason: r.reason, facts: r.facts,
+  }));
+  await writeDb(job).transact([
+    sql`INSERT INTO residual_census_runs (id, operator, scope, scope_order_id, state, row_count)
+        VALUES (${id}, ${run.operator}, ${run.orderId ? "order" : "full"}, ${run.orderId}, 'open', ${rows.length})`,
+    sql`INSERT INTO residual_census (run_id, productsorder_id, order_id, admits, basis, cap_cents, class, reason, facts, classified_by)
+        SELECT ${id}::uuid, v.productsorder_id, v.order_id, v.admits, v.basis, v.cap_cents, v.class, v.reason, v.facts, ${run.operator}
+          FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
+               AS v(productsorder_id integer, order_id text, admits boolean, basis text, cap_cents integer, class text, reason text, facts jsonb)`,
+    sql`SELECT assert_true((SELECT count(*) FROM residual_census WHERE run_id = ${id}) = ${rows.length}, ${`census-rows-not-written:${id}`})`,
+  ]);
+  return id;
+}
+
+/**
+ * Rev 7 B4: publish a FULL run only when it covers the residual population
+ * exactly, both ways, now — under an exclusive lock on the runs, so no other
+ * publication interleaves. The previous published run is superseded (kept).
+ * Refused (RG001, nothing changed): a scoped or already published run,
+ * `census-coverage:<missing>|<extra>` otherwise.
+ */
+export async function publishResidualCensus(job: SystemTarget, runId: string): Promise<{ ok: true } | { ok: false; refusal: string }> {
+  try {
+    await writeDb(job).transact([
+      sql`LOCK TABLE residual_census_runs IN SHARE ROW EXCLUSIVE MODE`,
+      sql`SELECT assert_true(EXISTS (SELECT 1 FROM residual_census_runs WHERE id = ${runId} AND scope = 'full' AND state = 'open'),
+                             ${`census-run-not-publishable:${runId}`})`,
+      sql`SELECT assert_true(x.missing IS NULL AND x.extra IS NULL,
+                             'census-coverage:' || coalesce(x.missing, '') || '|' || coalesce(x.extra, ''))
+            FROM (SELECT
+                    (SELECT string_agg(p.id::text, ',' ORDER BY p.id) FROM productsorder p
+                      WHERE ${residualPopulation(sql`p`)}
+                        AND NOT EXISTS (SELECT 1 FROM residual_census c WHERE c.run_id = ${runId}::uuid AND c.productsorder_id = p.id)) AS missing,
+                    (SELECT string_agg(c.productsorder_id::text, ',' ORDER BY c.productsorder_id) FROM residual_census c
+                      WHERE c.run_id = ${runId}::uuid
+                        AND NOT EXISTS (SELECT 1 FROM productsorder p WHERE p.id = c.productsorder_id AND p.order_id = c.order_id
+                                          AND ${residualPopulation(sql`p`)})) AS extra) x`,
+      sql`UPDATE residual_census_runs SET state = 'superseded', superseded_at = now() WHERE state = 'published'`,
+      sql`UPDATE residual_census_runs SET state = 'published', published_at = now() WHERE id = ${runId}`,
+    ]);
+    return { ok: true };
+  } catch (error) {
+    const why = refusal(error);
+    if (why) return { ok: false, refusal: why };
+    throw error;
   }
-  return written;
 }
 
 // ── postconditions ──────────────────────────────────────────────────────────
@@ -1124,16 +1216,18 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
          AND NOT EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = m)`,
   },
   i: {
-    what: "residual census: an unowned, undisposed confirmed row never classified, or one approvalBasisOf admits with neither an approval nor a no-payment-decided disposition",
+    what: "residual census (Rev 7 B4): no published full census run; a row of the residual population the published run does not classify; or one it admits with neither an approval nor a no-payment-decided disposition",
     query: () => sql`
-      SELECT 'not classified' AS problem, p.id FROM productsorder p
-       WHERE p.confirmed = true
-         AND NOT EXISTS (SELECT 1 FROM submission_lines sl JOIN return_submissions s ON s.id = sl.submission_id
-                          WHERE sl.productsorder_id = p.id AND ${live(sql`s`)})
-         AND NOT EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = p.id)
-         AND NOT EXISTS (SELECT 1 FROM residual_census c WHERE c.productsorder_id = p.id)
+      SELECT 'no published census run' AS problem, NULL::integer AS id
+       WHERE NOT EXISTS (SELECT 1 FROM residual_census_runs WHERE state = 'published')
+      UNION ALL
+      SELECT 'not classified', p.id FROM productsorder p
+       WHERE ${residualPopulation(sql`p`)}
+         AND NOT EXISTS (SELECT 1 FROM residual_census c JOIN residual_census_runs r ON r.id = c.run_id AND r.state = 'published'
+                          WHERE c.productsorder_id = p.id)
       UNION ALL
       SELECT 'admitted residual undecided', c.productsorder_id FROM residual_census c
+        JOIN residual_census_runs r ON r.id = c.run_id AND r.state = 'published'
        WHERE c.admits
          AND NOT EXISTS (SELECT 1 FROM settlement_approvals a
                           JOIN return_submissions s ON s.id = a.submission_id AND ${live(sql`s`)}

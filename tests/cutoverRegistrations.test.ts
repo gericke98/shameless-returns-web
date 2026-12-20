@@ -5,7 +5,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyMigrations, settlementDatabase } from "./support/settlementDb";
 import { runbookMigrations } from "@/lib/cutover/runbook";
 import { sys } from "./support/verified";
-import { decisionOf, fileOf, rowDecision } from "./support/decisions";
+import { decisionOf, fileOf, rowDecision, publishedRun } from "./support/decisions";
 
 // F4-4a §6/§8 + rev 3: the cutover on PGlite fixtures of each prod shape —
 // CORREOS (label), AMPHORA, SELF with an Amphora ticket and an order-level
@@ -92,6 +92,22 @@ vi.mock("@/lib/settlement/legacyTerms", async (importOriginal) => {
 });
 
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
+
+/**
+ * Rev 7 B4: a full census run over the residual population now — `classified`
+ * as given, every other row of it not admitting — recorded and PUBLISHED
+ * through the real writer (its two-way coverage rule included).
+ */
+async function publishCensus(classified: import("@/lib/parcels/cutover").ResidualCensusRow[]) {
+  const { residualPopulationRows, recordResidualCensusRun, publishResidualCensus } = await import("@/lib/parcels/cutover");
+  const given = new Map(classified.map((r) => [r.productsorderId, r]));
+  const rows = (await residualPopulationRows()).map(
+    (p) => given.get(p.productsorderId) ?? { ...p, admits: false, basis: null, capCents: null, cls: "fixture", reason: "fixture", facts: {} }
+  );
+  const run = await recordResidualCensusRun(sys as any, { operator: "santi", orderId: null }, rows);
+  expect(await publishResidualCensus(sys as any, run)).toEqual({ ok: true });
+  return run;
+}
 const gid = (n: string) => `gid://shopify/Return/${n}`;
 const rli = (id: number) => `gid://shopify/ReturnLineItem/${id}`;
 
@@ -532,7 +548,7 @@ describe("Rev 5 code review: capture consistency, Amphora contradictions, the cu
   it("P1-4: a decision some of whose subjects were disposed is held (partially-disposed), never recorded", async () => {
     await imp(true);
     const { recordParcelDecision } = await import("@/lib/parcels/legacyParcel");
-    await recordParcelDecision(sys as any, { orderId: "300", payload: { returns: [gid("300")], method: "AMPHORA", amphoraReturnId: "RET 300", labelId: null }, decidedBy: "santi", evidence: {} });
+    await recordParcelDecision(sys as any, { orderId: "300", payload: { returns: [gid("300")], method: "AMPHORA", amphoraReturnId: "RET 300", labelId: null }, decidedBy: "santi", censusRunId: await publishedRun(env.pg as any), evidence: {} });
     // The decision is recorded but not yet in a registration: a person may still dispose one of its subjects.
     const captured = (await q(`SELECT payload FROM cutover_evidence WHERE subject_kind = 'amphora_record' AND subject_id = 'RET 300'`))[0].payload;
     expect((await disposeSubject("300", "amphora_record", "RET 300", "historical-settled", { facts: { reviewed: captured }, carried: [gid("300")] })).result)
@@ -1120,8 +1136,7 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
     const { residualCensusPopulation } = await import("@/lib/settlement/reconcile");
     expect(residualCensusPopulation([{ productsorderId: 25 }, { productsorderId: 21 }], { owned: new Set([21]), disposed: new Set() }))
       .toEqual([{ productsorderId: 25 }]);
-    const { recordResidualCensus } = await import("@/lib/parcels/cutover");
-    await recordResidualCensus(sys as any, [{ productsorderId: 25, orderId: "200", admits: true, basis: "swap", capCents: 4000, cls: "paid", reason: null }], "santi");
+    await publishCensus([{ productsorderId: 25, orderId: "200", admits: true, basis: "swap", capCents: 4000, cls: "paid", reason: null, facts: {} }]);
     report = await final();
     expect(report.postconditions.i).toEqual([{ problem: "admitted residual undecided", id: 25 }]);
     // Decided: no payment, recorded with evidence.
@@ -1220,8 +1235,7 @@ describe("D1-A: the cutover sequence, step by step", () => {
     await advanceThrough(lastMigration());
 
     // residual-decisions: the census admits row 22, Santi approves it (the approval file names no payment).
-    const { recordResidualCensus } = await import("@/lib/parcels/cutover");
-    await recordResidualCensus(sys as any, [{ productsorderId: 22, orderId: "200", admits: true, basis: "unpaid", capCents: 5000, cls: "unpaid", reason: null }], "santi");
+    await publishCensus([{ productsorderId: 22, orderId: "200", admits: true, basis: "unpaid", capCents: 5000, cls: "unpaid", reason: null, facts: {} }]);
     const { recordApprovedLegacySubmission } = await import("@/lib/settlement/legacy");
     const approved = await recordApprovedLegacySubmission(sys as any, [{ productsorderId: 22, basis: "unpaid", amountCents: 3000, capCents: 5000, approvedBy: "santi" }]);
     expect(approved).toEqual({ ok: true, submissionId: expect.any(String) });
@@ -1316,8 +1330,7 @@ describe("D1-A: the cutover sequence, step by step", () => {
 
     // The rest of the schema, then residual-decisions: the census, the approval file (its argv through the script's parser).
     await advanceThrough(lastMigration());
-    const { recordResidualCensus } = await import("@/lib/parcels/cutover");
-    await recordResidualCensus(sys as any, [{ productsorderId: 22, orderId: "200", admits: true, basis: "unpaid", capCents: 5000, cls: "unpaid", reason: null }], "santi");
+    await publishCensus([{ productsorderId: 22, orderId: "200", admits: true, basis: "unpaid", capCents: 5000, cls: "unpaid", reason: null, facts: {} }]);
     const { CUTOVER_RUNBOOK } = await import("@/lib/cutover/runbook");
     const step = CUTOVER_RUNBOOK.find((st) => st.kind === "step" && st.id === "residual-decisions") as any;
     const approveArgv = Array.from(String(step.runs).matchAll(/scripts\/reconcile-legacy\.ts ([^;]*)/g))[1][1].trim().split(/\s+/)

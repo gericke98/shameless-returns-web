@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { sys } from "./support/verified";
+import { censusRun } from "./support/decisions";
 import { settlementDatabase } from "./support/settlementDb";
 import { seedSubmission } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
@@ -507,7 +508,8 @@ describe("R2-3 / P1-3 — contention is typed, never retried; the commit revalid
     const s = await storedReceived();
     world.amphora = [amphoraRecord(s.registrationId!, "SKU-1", "RECEIVED")];
     world.aroundCommit = async (commit) => {
-      await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, decided_by, evidence, decision_id, decision) VALUES (1, '100', 'not-a-return', 'santi', '{"why":"test"}'::jsonb, gen_random_uuid(), '{}'::jsonb)`);
+      const run = await censusRun(q, { only: [1] });
+      await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, decided_by, evidence, decision_id, decision, census_run_id) VALUES (1, '100', 'not-a-return', 'santi', '{"why":"test"}'::jsonb, gen_random_uuid(), '{}'::jsonb, $1)`, [run]);
       return commit();
     };
     const run = await call();

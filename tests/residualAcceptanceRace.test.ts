@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { pg16Available, startPg16 } from "./support/pg16";
 import { sys } from "./support/verified";
-import { fileOf, rowDecision } from "./support/decisions";
+import { fileOf, publishedRun, rowDecision } from "./support/decisions";
 
 // Rev 7 B3 + Rev 7.1 change 4 on PostgreSQL 16: the residual acceptance
 // (recordApprovedLegacySubmission) and a row disposition take the SAME locks
@@ -83,6 +83,9 @@ describe.skipIf(!pg16Available)("B3 / change 4: residual acceptance vs row dispo
   beforeAll(async () => {
     pg16 = await startPg16();
     active = pg16;
+    // Both writers loaded before any race: `inOrder` needs each to reach the order lock within its wait.
+    await import("@/lib/settlement/legacy");
+    await import("@/lib/parcels/dispositions");
   }, 60_000);
   afterAll(async () => {
     await pg16?.stop();
@@ -108,6 +111,8 @@ describe.skipIf(!pg16Available)("B3 / change 4: residual acceptance vs row dispo
     await q(`INSERT INTO parcel_lines (registration_id, registration_state, order_id, productsorder_id, submission_id,
                shopify_return_line_item_id, sku, quantity, source)
              VALUES ($1, 'live', '100', 20, NULL, 'gid://shopify/ReturnLineItem/20', 'SKU-20', 1, 'shopify_return_manifest')`, [PARCEL]);
+    // Rev 7 B4: the published census the disposition is decided on (outside the race).
+    await publishedRun(pg16.pool as any);
   });
 
   /** Hold order 100's row, start `first` then `second`, release: the lock queue runs them in that order. */

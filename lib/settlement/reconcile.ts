@@ -668,15 +668,48 @@ export function residualCensusPopulation<T extends Pick<LineFacts, "productsorde
   return facts.filter((l) => !terminal.owned.has(l.productsorderId) && !terminal.disposed.has(l.productsorderId));
 }
 
-/** One row's residual-census record: whether `approvalBasisOf` admits a payment. */
+/**
+ * Rev 7 B4: the MATERIAL facts a residual classification was made on — the
+ * row's return identity, line, tender and replacement, and the
+ * classification's own evidence. A decision compares these with what it was
+ * reviewed on (never class / basis / cap alone).
+ */
+export function residualCensusFacts(
+  line: Pick<LineFacts, "returnId" | "returnLineItemId" | "lineItemId" | "action" | "newVariantId" | "credit" | "refunded" | "price" | "quantity" | "isReplacement" | "orderId">,
+  c: Pick<Classification, "lane" | "cls" | "returnStatus" | "moneyEffects" | "unattributed">
+): Record<string, unknown> {
+  return {
+    return_id: line.returnId,
+    return_line_item_id: line.returnLineItemId,
+    line_item_id: line.lineItemId,
+    action: line.action,
+    new_variant_id: line.newVariantId,
+    credit: line.credit,
+    refunded: line.refunded,
+    price: line.price,
+    quantity: line.quantity,
+    is_replacement: line.isReplacement,
+    group: groupKey(line),
+    lane: c.lane,
+    shopify_return_status: c.returnStatus,
+    money_effects: [...(c.moneyEffects ?? [])].sort(),
+    unattributed: [...(c.unattributed ?? [])].sort(),
+  };
+}
+
+/** One row's residual-census record: whether `approvalBasisOf` admits a payment, and the facts it was decided on. */
 export function residualCensusRecord(
-  line: Pick<LineFacts, "productsorderId" | "orderId" | "price" | "quantity">,
+  line: Pick<LineFacts, "productsorderId" | "orderId" | "price" | "quantity" | "returnId" | "returnLineItemId" | "lineItemId" | "action" | "newVariantId" | "credit" | "refunded" | "isReplacement">,
   c: Classification
-): { productsorderId: number; orderId: string; admits: boolean; basis: "unpaid" | "swap" | null; capCents: number | null; cls: string; reason: string | null } {
+): {
+  productsorderId: number; orderId: string; admits: boolean; basis: "unpaid" | "swap" | null; capCents: number | null; cls: string;
+  reason: string | null; facts: Record<string, unknown>;
+} {
   const b = approvalBasisOf(line, c);
+  const facts = residualCensusFacts(line, c);
   return b.ok
-    ? { productsorderId: line.productsorderId, orderId: line.orderId, admits: true, basis: b.basis, capCents: b.capCents, cls: c.cls, reason: null }
-    : { productsorderId: line.productsorderId, orderId: line.orderId, admits: false, basis: null, capCents: null, cls: c.cls, reason: b.reason };
+    ? { productsorderId: line.productsorderId, orderId: line.orderId, admits: true, basis: b.basis, capCents: b.capCents, cls: c.cls, reason: null, facts }
+    : { productsorderId: line.productsorderId, orderId: line.orderId, admits: false, basis: null, capCents: null, cls: c.cls, reason: b.reason, facts };
 }
 
 /**
@@ -748,28 +781,38 @@ export function approvalBasisOf(
  * The approval file: `productsorder_id,amount_cents,approved_by`, header
  * first, one line per approval. Strict: any malformed row refuses the file.
  */
-export function parseApprovalFile(
-  text: string
-): { ok: true; rows: { productsorderId: number; amountCents: number; approvedBy: string }[] } | { ok: false; error: string } {
+export type ApprovalFileRow = { productsorderId: number; amountCents: number; approvedBy: string; censusRunId: string | null };
+
+/**
+ * The approval file. Rev 7 B4: a residual-census approval names the published
+ * census run the person reviewed (`census_run_id`, a fourth column); the
+ * three-column form is the R1 populations' (no census).
+ */
+export function parseApprovalFile(text: string): { ok: true; rows: ApprovalFileRow[] } | { ok: false; error: string } {
   const lines = text.split(/\r?\n/).filter((l) => l.trim() !== "");
   if (lines.length === 0) return { ok: false, error: "empty approval file" };
-  const header = lines[0].split(",").map((h) => h.trim());
-  if (header.join(",") !== "productsorder_id,amount_cents,approved_by") {
-    return { ok: false, error: `header must be productsorder_id,amount_cents,approved_by (got ${lines[0]})` };
+  const header = lines[0].split(",").map((h) => h.trim()).join(",");
+  const withCensus = header === "productsorder_id,amount_cents,approved_by,census_run_id";
+  if (!withCensus && header !== "productsorder_id,amount_cents,approved_by") {
+    return { ok: false, error: `header must be productsorder_id,amount_cents,approved_by[,census_run_id] (got ${lines[0]})` };
   }
-  const rows: { productsorderId: number; amountCents: number; approvedBy: string }[] = [];
+  const columns = withCensus ? 4 : 3;
+  const rows: ApprovalFileRow[] = [];
   const seen = new Set<number>();
   for (let i = 1; i < lines.length; i++) {
     const cells = lines[i].split(",").map((c) => c.trim());
-    if (cells.length !== 3) return { ok: false, error: `line ${i + 1}: expected 3 columns` };
-    const [po, amount, by] = cells;
+    if (cells.length !== columns) return { ok: false, error: `line ${i + 1}: expected ${columns} columns` };
+    const [po, amount, by, run] = cells;
     if (!/^[1-9]\d*$/.test(po)) return { ok: false, error: `line ${i + 1}: productsorder_id ${po}` };
     if (!/^[1-9]\d*$/.test(amount)) return { ok: false, error: `line ${i + 1}: amount_cents must be an integer > 0 (${amount})` };
     if (!by) return { ok: false, error: `line ${i + 1}: approved_by is required` };
+    if (withCensus && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(run ?? "")) {
+      return { ok: false, error: `line ${i + 1}: census_run_id must be the published run's id` };
+    }
     const id = Number(po);
     if (seen.has(id)) return { ok: false, error: `line ${i + 1}: productsorder ${id} approved twice` };
     seen.add(id);
-    rows.push({ productsorderId: id, amountCents: Number(amount), approvedBy: by });
+    rows.push({ productsorderId: id, amountCents: Number(amount), approvedBy: by, censusRunId: withCensus ? run : null });
   }
   return { ok: true, rows };
 }

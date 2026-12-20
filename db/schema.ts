@@ -604,6 +604,8 @@ export const settlementApprovals = pgTable("settlement_approvals", {
   capCents: integer("cap_cents").notNull(),
   approvedBy: text("approved_by").notNull(),
   approvedAt: timestamp("approved_at", { withTimezone: true }).notNull().defaultNow(),
+  // F4 merge Rev 7 B4 (drizzle/0018): the published census run the approval was made on.
+  censusRunId: uuid("census_run_id"),
 });
 
 // S3, drizzle/0011 — identity the reconciliation records as data.
@@ -829,20 +831,37 @@ export const lineDispositions = pgTable("line_dispositions", {
   // F4 merge Rev 7.1 change 3: the reviewed decision as given, and its stable id.
   decisionId: uuid("decision_id").notNull().unique(),
   decision: jsonb("decision").notNull(),
+  // Rev 7 B4: the published census run (and so the classified row) it was decided on.
+  censusRunId: uuid("census_run_id").notNull(),
 });
 
-/** F4-4a R3-3 (Codex F3): the residual classification of every unowned confirmed row (drizzle/0018). */
+/** F4 merge Rev 7 B4 (drizzle/0018): one census run; at most one full run is published. */
+export const residualCensusRuns = pgTable("residual_census_runs", {
+  id: uuid("id").primaryKey(),
+  operator: text("operator").notNull(),
+  scope: text("scope").notNull(),
+  scopeOrderId: text("scope_order_id"),
+  state: text("state").notNull(),
+  startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
+  publishedAt: timestamp("published_at", { withTimezone: true }),
+  supersededAt: timestamp("superseded_at", { withTimezone: true }),
+  rowCount: integer("row_count").notNull(),
+});
+
+/** The residual classification of every unowned confirmed row, per census run (drizzle/0018). */
 export const residualCensus = pgTable("residual_census", {
-  productsorderId: integer("productsorder_id").primaryKey(),
+  runId: uuid("run_id").notNull(),
+  productsorderId: integer("productsorder_id").notNull(),
   orderId: text("order_id").notNull(),
   admits: boolean("admits").notNull(),
   basis: text("basis"),
   capCents: integer("cap_cents"),
   class: text("class").notNull(),
   reason: text("reason"),
+  facts: jsonb("facts").notNull(),
   classifiedBy: text("classified_by").notNull(),
   classifiedAt: timestamp("classified_at", { withTimezone: true }).notNull().defaultNow(),
-});
+}, (t) => [primaryKey({ columns: [t.runId, t.productsorderId] })]);
 
 export const parcelDispositions = pgTable("parcel_dispositions", {
   id: uuid("id").primaryKey().defaultRandom(),

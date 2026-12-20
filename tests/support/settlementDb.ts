@@ -127,7 +127,9 @@ export const PARCEL_TABLES_RESET = `
   DELETE FROM registration_commands;
   TRUNCATE receipt_reservations, parcel_investigations, line_dispositions, parcel_dispositions,
            cutover_evidence, notification_history, order_return_snapshots,
-           receipt_shortfalls, parcel_lines;`;
+           receipt_shortfalls, parcel_lines,
+           -- Rev 7 B4: the census runs and their rows (immutable), with what names them.
+           settlement_approvals, residual_census, residual_census_runs;`;
 export const PARCEL_LINKS_RESET = `
   DELETE FROM registration_links; DELETE FROM parcel_registrations; DELETE FROM parcel_decisions;`;
 

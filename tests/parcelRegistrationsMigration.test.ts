@@ -4,6 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { getTableConfig, type PgTable } from "drizzle-orm/pg-core";
 import * as schema from "@/db/schema";
 import { FROZEN_ORDER_COLUMNS_DDL, MIGRATIONS } from "./support/settlementDb";
+import { censusRun } from "./support/decisions";
 import { pg16Available, startPg16 } from "./support/pg16";
 
 // F4-4a migration (drizzle/0018): the parcel is its own entity, and its
@@ -264,12 +265,13 @@ describe("drizzle/0018 parcel registrations", () => {
   });
 
   it("a line disposition is write-once", async () => {
-    await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision)
-             VALUES (1, '100', 'paid-outside', '{}', 'santi', gen_random_uuid(), '{}'::jsonb)`);
+    const run = await censusRun(q, { only: [1, 2] });
+    await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision, census_run_id)
+             VALUES (1, '100', 'paid-outside', '{}', 'santi', gen_random_uuid(), '{}'::jsonb, $1)`, [run]);
     expect(await violated(q(`UPDATE line_dispositions SET disposition = 'not-a-return'`))).toMatch(/write-once/);
     expect(
-      await violated(q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision)
-                        VALUES (2, '100', 'return-recreated', '{}', 'santi', gen_random_uuid(), '{}'::jsonb)`))
+      await violated(q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision, census_run_id)
+                        VALUES (2, '100', 'return-recreated', '{}', 'santi', gen_random_uuid(), '{}'::jsonb, $1)`, [run]))
     ).toMatch(/disposition_check/);
   });
 });

@@ -33,7 +33,7 @@ import { sql, type SQL } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { SystemTarget } from "@/lib/server/identity";
 import { isReconciled } from "@/lib/submissionStates";
-import { MEMBERSHIP_CHANGED, orderLock, rowHolders, rowLocks, withFrozenMembers } from "./locks";
+import { censusReadLock, MEMBERSHIP_CHANGED, orderLock, rowHolders, rowLocks, withFrozenMembers } from "./locks";
 import { isMappedTrackingKey, subjectRegistrations } from "./cutover";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -95,9 +95,14 @@ export type DispositionTarget =
   | { kind: "label" | "amphora_record"; order_id: string; subject_id: string; carried_returns: string[] }
   | { kind: "notification"; order_id: string; key: string };
 
+/** Rev 7 B4: the published census run's row a row decision was reviewed on, as the person saw it. */
+export type ReviewedCensusRow = { class: string; admits: boolean; basis: string | null; cap_cents: number | null; facts: Record<string, unknown> };
+
 export type DispositionDecision = {
   decision_id: string;
   target: DispositionTarget;
+  /** Rows only (B4): the PUBLISHED residual census run the decision was made on. */
+  census_run_id?: string;
   disposition: string;
   decided_by: string;
   decided_on: string;
@@ -107,6 +112,7 @@ export type DispositionDecision = {
 };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const UUID_ANY = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const text = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
@@ -118,7 +124,7 @@ const text = (v: unknown): v is string => typeof v === "string" && v.trim() !== 
 export function parseDispositionDecision(raw: unknown): { ok: true; decision: DispositionDecision } | { ok: false; problems: string[] } {
   const problems: string[] = [];
   if (!isObject(raw)) return { ok: false, problems: ["a decision is a JSON object"] };
-  const allowed = new Set(["decision_id", "target", "disposition", "decided_by", "decided_on", "facts", "note"]);
+  const allowed = new Set(["decision_id", "target", "census_run_id", "disposition", "decided_by", "decided_on", "facts", "note"]);
   for (const k of Object.keys(raw)) if (!allowed.has(k)) problems.push(`unknown field ${k}`);
   if (!text(raw.decision_id) || !UUID.test(raw.decision_id)) problems.push("decision_id must be a uuid");
   if (!text(raw.decided_by)) problems.push("decided_by is required");
@@ -143,12 +149,22 @@ export function parseDispositionDecision(raw: unknown): { ok: true; decision: Di
         if (!nullableText(t.return_line_item_gid)) problems.push("target.return_line_item_gid must be a gid or null");
         if (!Number.isInteger(t.quantity) || (t.quantity as number) <= 0) problems.push("target.quantity must be a positive integer");
         target = t as DispositionTarget;
+        // Rev 7 B4: a row is decided on the published census run, and the
+        // decision carries that run's row as reviewed (compared at the write).
+        if (!text(raw.census_run_id) || !UUID_ANY.test(raw.census_run_id)) problems.push("census_run_id (the published census run) is required for a row");
+        {
+          const c = isObject(raw.facts) ? raw.facts.census : undefined;
+          if (!isObject(c) || !text(c.class) || typeof c.admits !== "boolean" || !("basis" in c) || !("cap_cents" in c) || !isObject(c.facts)) {
+            problems.push("facts.census {class, admits, basis, cap_cents, facts} — the run's row as reviewed — is required for a row");
+          }
+        }
         if (text(raw.disposition) && !(LINE_DISPOSITIONS as readonly string[]).includes(raw.disposition)) {
           problems.push(`disposition for a row must be one of ${LINE_DISPOSITIONS.join(", ")}`);
         }
         break;
       }
       case "shopify_return":
+        if (raw.census_run_id !== undefined) problems.push("census_run_id is for a row decision only");
         fields(["kind", "order_id", "subject_id"]);
         if (!text(t.subject_id)) problems.push("target.subject_id is required");
         target = t as DispositionTarget;
@@ -310,12 +326,16 @@ type WriteResult = "written" | "replay" | typeof MEMBERSHIP_CHANGED;
  */
 async function writeRow(job: SystemTarget, decision: DispositionDecision, t: Extract<DispositionTarget, { kind: "row" }>): Promise<WriteResult> {
   const po = t.productsorder_id;
+  const runId = decision.census_run_id!;
+  const census = (decision.facts as { census: ReviewedCensusRow }).census;
   const replay = recordedAlready("line_dispositions", decision);
   const json = JSON.stringify(decision);
   const frozen = await withFrozenMembers(() => rowHolders(po), (members) =>
     writeDb(job).transact([
       orderLock(t.order_id),
       ...rowLocks(po, members),
+      // Rev 7 B4: no census publication between this check of the published run and the commit.
+      censusReadLock(),
       idReplayGuard(decision),
       sql`SELECT assert_true(NOT EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = ${po} AND d.decision_id <> ${decision.decision_id}::uuid),
                              ${`row-already-disposed:${po}`})`,
@@ -326,6 +346,14 @@ async function writeRow(job: SystemTarget, decision: DispositionDecision, t: Ext
                AND p.return_id IS NOT DISTINCT FROM ${t.shopify_return_gid}
                AND p.return_line_item_id IS NOT DISTINCT FROM ${t.return_line_item_gid}
                AND p.quantity = ${t.quantity}), ${`decision-target-changed:row:${po}`})`,
+      // Rev 7 B4 / Q7: decided on the PUBLISHED run, whose row for it is exactly
+      // the one reviewed — class, admission, basis, cap and every material fact.
+      sql`SELECT assert_true(${replay} OR EXISTS (
+            SELECT 1 FROM residual_census c JOIN residual_census_runs r ON r.id = c.run_id AND r.state = 'published'
+             WHERE c.run_id = ${runId}::uuid AND c.productsorder_id = ${po} AND c.order_id = ${t.order_id}
+               AND c.class = ${census.class} AND c.admits = ${census.admits}
+               AND c.basis IS NOT DISTINCT FROM ${census.basis}::text AND c.cap_cents IS NOT DISTINCT FROM ${census.cap_cents}::integer
+               AND c.facts = ${JSON.stringify(census.facts)}::jsonb), ${`census-changed:${po}`})`,
       sql`SELECT assert_true(${replay} OR NOT EXISTS (
             SELECT 1 FROM submission_lines sl
              WHERE sl.productsorder_id = ${po}
@@ -334,13 +362,16 @@ async function writeRow(job: SystemTarget, decision: DispositionDecision, t: Ext
             SELECT 1 FROM settlement_operations o JOIN return_submissions s ON s.id = o.submission_id
              WHERE ${po} = ANY (o.members) AND NOT ${isReconciled(sql`s`)}), ${`row-has-admitted-obligation:${po}`})`,
       sql`
-        INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision)
+        INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision, census_run_id)
         SELECT p.id, p.order_id, ${decision.disposition},
                jsonb_build_object('source', 'productsorder', 'order_id', p.order_id, 'shopify_return_id', p.return_id,
                                   'return_line_item_id', p.return_line_item_id, 'quantity', p.quantity,
-                                  'refunded', p.refunded),
-               ${decision.decided_by}, ${decision.decision_id}::uuid, ${json}::jsonb
-          FROM productsorder p WHERE p.id = ${po}
+                                  'refunded', p.refunded,
+                                  'census', jsonb_build_object('run_id', c.run_id, 'class', c.class, 'admits', c.admits,
+                                                               'basis', c.basis, 'cap_cents', c.cap_cents)),
+               ${decision.decided_by}, ${decision.decision_id}::uuid, ${json}::jsonb, c.run_id
+          FROM productsorder p JOIN residual_census c ON c.productsorder_id = p.id AND c.run_id = ${runId}::uuid
+         WHERE p.id = ${po}
         ON CONFLICT (productsorder_id) DO NOTHING
         RETURNING productsorder_id`,
     ])

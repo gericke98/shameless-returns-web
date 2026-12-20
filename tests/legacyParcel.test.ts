@@ -1,5 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
+import { censusRun, publishedRun } from "./support/decisions";
 import { sys, vid } from "./support/verified";
 
 // F4-4a §5 [F4] / S1: a legacy parcel is recorded ONLY from an operator's
@@ -95,6 +96,7 @@ async function decide(returns: string[]) {
     orderId: "100",
     payload: { returns, method: "AMPHORA", amphoraReturnId: "RET 7", labelId: null },
     decidedBy: "santi",
+    censusRunId: await publishedRun(env.pg as any),
     evidence: { sheetRow: 3 },
   });
 }
@@ -129,6 +131,7 @@ describe("recordLegacyParcel", () => {
       orderId: "100",
       payload: { returns: [R1], method: "CORREOS", amphoraReturnId: "RET 7", labelId: label.id, carrier: "UPS", locator: "1Z7" } as any,
       decidedBy: "santi",
+      censusRunId: await publishedRun(env.pg as any),
       evidence: { sheetRow: 4 },
     });
     expect(await record(decision)).toMatchObject({ ok: true });
@@ -247,6 +250,7 @@ describe("recordLegacyParcel", () => {
       orderId: "100",
       payload: { returns: [R1], method: "AMPHORA", amphoraReturnId: "RET 9", labelId: null },
       decidedBy: "santi",
+      censusRunId: await publishedRun(env.pg as any),
       evidence: {},
     });
     await expect(other).rejects.toMatchObject({ code: "RG001" });
@@ -259,8 +263,8 @@ describe("recordLegacyParcel", () => {
   it("a disposed row travels unowned, gets no submission and nothing reserved", async () => {
     await row(1);
     await row(2);
-    await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision)
-             VALUES (2, '100', 'not-a-return', '{}'::jsonb, 'santi', gen_random_uuid(), '{}'::jsonb)`);
+    await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision, census_run_id)
+             VALUES (2, '100', 'not-a-return', '{}'::jsonb, 'santi', gen_random_uuid(), '{}'::jsonb, $1)`, [await censusRun(q, { only: [2] })]);
     await manifest(R1, [1, 2]);
     expect(await record(await decide([R1]))).toMatchObject({ ok: true });
     expect(priced.baskets).toEqual([[1]]);
@@ -280,8 +284,8 @@ describe("recordLegacyParcel", () => {
     const ledger = await import("@/lib/settlement/ledger");
     const original = ledger.standingReconciliations;
     const spy = vi.spyOn(ledger, "standingReconciliations").mockImplementation(async (ids: readonly number[]) => {
-      await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision)
-               VALUES (1, '100', 'paid-outside', '{}'::jsonb, 'santi', gen_random_uuid(), '{}'::jsonb) ON CONFLICT DO NOTHING`);
+      await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision, census_run_id)
+               VALUES (1, '100', 'paid-outside', '{}'::jsonb, 'santi', gen_random_uuid(), '{}'::jsonb, $1) ON CONFLICT DO NOTHING`, [await censusRun(q, { only: [1] })]);
       return original(ids);
     });
     try {

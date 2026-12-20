@@ -145,3 +145,11 @@ export function rowLocks(
  */
 export const orderLock = (orderId: string): SQL => sql`SELECT id FROM orders WHERE id = ${orderId} FOR UPDATE`;
 
+/**
+ * Rev 7 B4: what a writer that decides on the published census holds until it
+ * commits. SHARE conflicts with the publication's SHARE ROW EXCLUSIVE, so a
+ * run is never published (nor the published one superseded) between a
+ * writer's census check and its commit — and the publication's coverage reads
+ * the population those writers committed. Taken after the writer's row locks.
+ */
+export const censusReadLock = () => sql`LOCK TABLE residual_census_runs IN SHARE MODE`;

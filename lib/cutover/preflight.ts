@@ -8,7 +8,8 @@ import "server-only";
 //   f4-never-applied  drizzle/0018 is edited in place by Rev 7 (its census-run
 //                     and disposition schema): it may run only on a database
 //                     that never applied it — none of the tables it creates
-//                     (parcel_dispositions, line_dispositions, residual_census)
+//                     (parcel_dispositions, line_dispositions, residual_census,
+//                     residual_census_runs)
 //                     exists.
 //
 // NOT "use server".
@@ -21,15 +22,14 @@ export type PreflightCheck = { id: string; what: string; problems: string[] };
 export type PreflightReport = { pass: boolean; checks: PreflightCheck[] };
 
 /** The tables drizzle/0018 creates that Rev 7 changed: any of them present means 0018 already ran here. */
-export const F4_0018_TABLES = ["parcel_dispositions", "line_dispositions", "residual_census"] as const;
+export const F4_0018_TABLES = ["parcel_dispositions", "line_dispositions", "residual_census", "residual_census_runs"] as const;
 
 async function f4NeverApplied(): Promise<PreflightCheck> {
   const [row] = rowsOf(
     await readQuery(sql`
-      SELECT array_remove(ARRAY[
-               CASE WHEN to_regclass('public.parcel_dispositions') IS NOT NULL THEN 'parcel_dispositions' END,
-               CASE WHEN to_regclass('public.line_dispositions') IS NOT NULL THEN 'line_dispositions' END,
-               CASE WHEN to_regclass('public.residual_census') IS NOT NULL THEN 'residual_census' END], NULL) AS present`)
+      SELECT coalesce(array_agg(t ORDER BY n), ARRAY[]::text[]) AS present
+        FROM unnest(${`{${F4_0018_TABLES.join(",")}}`}::text[]) WITH ORDINALITY AS x(t, n)
+       WHERE to_regclass('public.' || t) IS NOT NULL`)
   );
   const present: string[] = row?.present ?? [];
   return {

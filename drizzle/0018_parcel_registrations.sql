@@ -381,29 +381,105 @@ DROP TRIGGER IF EXISTS "line_dispositions_write_once" ON "line_dispositions";
 CREATE TRIGGER "line_dispositions_write_once" BEFORE UPDATE OR DELETE ON "line_dispositions"
   FOR EACH ROW EXECUTE FUNCTION refuse_change();
 
--- ── the residual census (R3-3 / S2, Codex F3) ─────────────────────────────
+-- ── the residual census (R3-3 / S2, Codex F3; F4 merge Rev 7 B4) ─────────
 -- What `reconcile-legacy --population residual-census --write` classified for
--- EVERY confirmed row no live submission owns (refunded, done or not): whether
+-- EVERY confirmed row no live submission owns and no person disposed: whether
 -- `approvalBasisOf` admits a payment (an unpaid line, or a paid exchange whose
--- replacement was cheaper with nothing else paid), its basis and cap. The
--- cutover's postcondition (i) reads this table, not a file: an unclassified
--- row, or an admitting one with neither an approval nor a `no-payment-decided`
--- disposition, fails it. A re-run re-classifies (latest read wins).
+-- replacement was cheaper with nothing else paid), its basis and cap, and the
+-- material facts that decided it.
+--
+-- Rev 7 B4 (Codex r2 B4): a census is a RUN with its own id, operator, scope
+-- and publication state, and immutable per-run rows. A run is written `open`;
+-- a FULL run is published only when its rows cover the population exactly,
+-- both ways (lib/parcels/cutover.ts publishResidualCensus); publishing
+-- supersedes the previous published run, which is kept. A scoped (one-order)
+-- run is diagnostic and is never published. The decide sheet, every row
+-- disposition and every residual approval name the published run they were
+-- decided on; postcondition (i) reads the published run.
+CREATE TABLE IF NOT EXISTS "residual_census_runs" (
+  "id" uuid PRIMARY KEY,
+  "operator" text NOT NULL CHECK (btrim("operator") <> ''),
+  "scope" text NOT NULL CHECK ("scope" IN ('full', 'order')),
+  "scope_order_id" text,
+  "state" text NOT NULL CHECK ("state" IN ('open', 'published', 'superseded')),
+  "started_at" timestamp with time zone NOT NULL DEFAULT now(),
+  "published_at" timestamp with time zone,
+  "superseded_at" timestamp with time zone,
+  "row_count" integer NOT NULL CHECK ("row_count" >= 0),
+  CONSTRAINT "residual_census_runs_scope_order_check" CHECK (("scope" = 'full') = ("scope_order_id" IS NULL)),
+  CONSTRAINT "residual_census_runs_diagnostic_check" CHECK ("scope" = 'full' OR "state" = 'open'),
+  CONSTRAINT "residual_census_runs_state_dates_check" CHECK (
+       ("state" = 'open' AND "published_at" IS NULL AND "superseded_at" IS NULL)
+    OR ("state" = 'published' AND "published_at" IS NOT NULL AND "superseded_at" IS NULL)
+    OR ("state" = 'superseded' AND "published_at" IS NOT NULL AND "superseded_at" IS NOT NULL))
+);
+-- At most one published run: the census every decision is made on.
+CREATE UNIQUE INDEX IF NOT EXISTS "residual_census_runs_one_published"
+  ON "residual_census_runs" (("state")) WHERE "state" = 'published';
+-- A run only moves forward: open → published → superseded; its identity never changes.
+CREATE OR REPLACE FUNCTION residual_census_run_transition() RETURNS trigger AS $$
+BEGIN
+  IF NEW.id <> OLD.id OR NEW.operator <> OLD.operator OR NEW.scope <> OLD.scope
+     OR NEW.scope_order_id IS DISTINCT FROM OLD.scope_order_id OR NEW.started_at <> OLD.started_at
+     OR NEW.row_count <> OLD.row_count
+     OR NOT ((OLD.state = 'open' AND NEW.state = 'published') OR (OLD.state = 'published' AND NEW.state = 'superseded')) THEN
+    RAISE EXCEPTION 'residual-census-run-immutable:%', OLD.id USING ERRCODE = 'RG001';
+  END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS "residual_census_runs_transition" ON "residual_census_runs";
+CREATE TRIGGER "residual_census_runs_transition" BEFORE UPDATE ON "residual_census_runs"
+  FOR EACH ROW EXECUTE FUNCTION residual_census_run_transition();
+DROP TRIGGER IF EXISTS "residual_census_runs_no_delete" ON "residual_census_runs";
+CREATE TRIGGER "residual_census_runs_no_delete" BEFORE DELETE ON "residual_census_runs"
+  FOR EACH ROW EXECUTE FUNCTION refuse_change();
+
 CREATE TABLE IF NOT EXISTS "residual_census" (
-  "productsorder_id" integer PRIMARY KEY,
+  "run_id" uuid NOT NULL REFERENCES "residual_census_runs" ("id"),
+  "productsorder_id" integer NOT NULL,
   "order_id" text NOT NULL,
   "admits" boolean NOT NULL,
   "basis" text CHECK ("basis" IN ('unpaid', 'swap')),
   "cap_cents" integer,
   "class" text NOT NULL,
   "reason" text,
+  -- The material facts the classification was made on (return identity,
+  -- line, tender, the classification's evidence): what a decision compares.
+  "facts" jsonb NOT NULL,
   "classified_by" text NOT NULL,
   "classified_at" timestamp with time zone NOT NULL DEFAULT now(),
+  PRIMARY KEY ("run_id", "productsorder_id"),
   CONSTRAINT "residual_census_row_fk"
     FOREIGN KEY ("productsorder_id", "order_id") REFERENCES "productsorder" ("id", "order_id"),
   CONSTRAINT "residual_census_admits_check"
     CHECK (("admits" AND "basis" IS NOT NULL AND "cap_cents" > 0) OR (NOT "admits" AND "basis" IS NULL))
 );
+-- Immutable per run, and written only while its run is open.
+CREATE OR REPLACE FUNCTION residual_census_row_open() RETURNS trigger AS $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM residual_census_runs WHERE id = NEW.run_id AND state = 'open') THEN
+    RAISE EXCEPTION 'residual-census-run-closed:%', NEW.run_id USING ERRCODE = 'RG001';
+  END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS "residual_census_row_open" ON "residual_census";
+CREATE TRIGGER "residual_census_row_open" BEFORE INSERT ON "residual_census"
+  FOR EACH ROW EXECUTE FUNCTION residual_census_row_open();
+DROP TRIGGER IF EXISTS "residual_census_write_once" ON "residual_census";
+CREATE TRIGGER "residual_census_write_once" BEFORE UPDATE OR DELETE ON "residual_census"
+  FOR EACH ROW EXECUTE FUNCTION refuse_change();
+
+-- Rev 7 B4: a row's disposition names the published census run (and so the
+-- classified row) it was decided on.
+ALTER TABLE "line_dispositions" ADD COLUMN IF NOT EXISTS "census_run_id" uuid NOT NULL;
+ALTER TABLE "line_dispositions" DROP CONSTRAINT IF EXISTS "line_dispositions_census_fk";
+ALTER TABLE "line_dispositions" ADD CONSTRAINT "line_dispositions_census_fk"
+  FOREIGN KEY ("census_run_id", "productsorder_id") REFERENCES "residual_census" ("run_id", "productsorder_id");
+-- … and so does a residual approval (nullable: approvals recorded before F4 had no census).
+ALTER TABLE "settlement_approvals" ADD COLUMN IF NOT EXISTS "census_run_id" uuid;
+ALTER TABLE "settlement_approvals" DROP CONSTRAINT IF EXISTS "settlement_approvals_census_fk";
+ALTER TABLE "settlement_approvals" ADD CONSTRAINT "settlement_approvals_census_fk"
+  FOREIGN KEY ("census_run_id", "productsorder_id") REFERENCES "residual_census" ("run_id", "productsorder_id");
 
 -- The disposition vocabulary is per subject kind (F4 merge Rev 7.1 change 1;
 -- drizzle/0037 restates the same CHECK with the notification kind added):

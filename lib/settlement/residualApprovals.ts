@@ -15,6 +15,7 @@
 // `residual-payments` binds it).
 //
 // NOT "use server".
+import { isDeepStrictEqual } from "node:util";
 import { sql } from "drizzle-orm";
 import { readQuery } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
@@ -22,14 +23,16 @@ import { approvalProblem, recordApprovedLegacySubmission, type ApprovalInput } f
 import { idListOf } from "./legacyTerms";
 import type { ApprovalBasis } from "./ledger";
 
-export type ApprovalFileRow = { productsorderId: number; amountCents: number; approvedBy: string };
+export type ApprovalFileRow = { productsorderId: number; amountCents: number; approvedBy: string; censusRunId?: string | null };
 
 export type ResidualApprovalDeps = {
   /**
    * A row with NO persisted approval: its basis, cap and group from this
    * run's population, or why it cannot be approved.
    */
-  fresh: (row: ApprovalFileRow) => { ok: true; basis: ApprovalBasis; capCents: number; group: string } | { ok: false; reason: string };
+  fresh: (
+    row: ApprovalFileRow
+  ) => Promise<{ ok: true; basis: ApprovalBasis; capCents: number; group: string; censusRunId: string | null } | { ok: false; reason: string }>;
   admit: (submissionId: string, ids: number[]) => Promise<{ ok: true; admitted: number[] } | { ok: false; held: string }>;
 };
 
@@ -45,12 +48,12 @@ export type ResidualApprovalsRun =
   | { ok: false; refused: string[] }
   | { ok: true; groups: ResidualGroupOutcome[] };
 
-type Persisted = { productsorder_id: number; submission_id: string; basis: ApprovalBasis; cap_cents: number };
+type Persisted = { productsorder_id: number; submission_id: string; basis: ApprovalBasis; cap_cents: number; census_run_id: string | null };
 
 async function persistedApprovals(ids: number[]): Promise<Persisted[]> {
   if (ids.length === 0) return [];
   const result: any = await readQuery(sql`
-    SELECT a.productsorder_id, a.submission_id::text AS submission_id, a.basis, a.cap_cents
+    SELECT a.productsorder_id, a.submission_id::text AS submission_id, a.basis, a.cap_cents, a.census_run_id::text AS census_run_id
       FROM settlement_approvals a
      WHERE a.submission_id IN (SELECT submission_id FROM settlement_approvals WHERE productsorder_id IN ${idListOf(ids)})
      ORDER BY a.submission_id, a.productsorder_id`);
@@ -59,6 +62,7 @@ async function persistedApprovals(ids: number[]): Promise<Persisted[]> {
     submission_id: String(r.submission_id),
     basis: r.basis as ApprovalBasis,
     cap_cents: Number(r.cap_cents),
+    census_run_id: r.census_run_id ?? null,
   }));
 }
 
@@ -92,7 +96,10 @@ export async function runResidualApprovals(
     }
     const approvals = members.map((m) => {
       const r = byRow.get(m.productsorder_id)!;
-      return { productsorderId: m.productsorder_id, basis: m.basis, capCents: m.cap_cents, amountCents: r.amountCents, approvedBy: r.approvedBy };
+      return {
+        productsorderId: m.productsorder_id, basis: m.basis, capCents: m.cap_cents, amountCents: r.amountCents, approvedBy: r.approvedBy,
+        censusRunId: m.census_run_id,
+      };
     });
     groups.push({ source: "persisted", approvals });
   }
@@ -101,12 +108,15 @@ export async function runResidualApprovals(
   const fresh = new Map<string, ApprovalInput[]>();
   for (const r of rows) {
     if (resumed.has(r.productsorderId)) continue;
-    const decided = deps.fresh(r);
+    const decided = await deps.fresh(r);
     if (!decided.ok) {
       refused.push(`${r.productsorderId}: ${decided.reason}`);
       continue;
     }
-    const approval: ApprovalInput = { ...r, basis: decided.basis, capCents: decided.capCents };
+    const approval: ApprovalInput = {
+      productsorderId: r.productsorderId, amountCents: r.amountCents, approvedBy: r.approvedBy,
+      basis: decided.basis, capCents: decided.capCents, censusRunId: decided.censusRunId,
+    };
     const problem = approvalProblem(approval);
     if (problem) {
       refused.push(`${r.productsorderId}: ${problem}`);
@@ -142,3 +152,24 @@ export async function runResidualApprovals(
   }
   return { ok: true, groups: out };
 }
+
+/**
+ * Rev 7 B4: what a fresh classification of a row must equal in the run the
+ * person reviewed — its class, admission, basis, cap and every material fact.
+ * Null when equal; otherwise the typed refusal `census-changed:<row>` (or the
+ * row's absence from that run). The expected value is the PERSISTED run row,
+ * never one rebuilt from the same fresh read.
+ */
+export async function censusRowOf(
+  runId: string,
+  fresh: { productsorderId: number; admits: boolean; basis: string | null; capCents: number | null; cls: string; facts: Record<string, unknown> }
+): Promise<string | null> {
+  const result: any = await readQuery(sql`
+    SELECT admits, basis, cap_cents, class, facts FROM residual_census WHERE run_id = ${runId} AND productsorder_id = ${fresh.productsorderId}`);
+  const [row] = result?.rows ?? result ?? [];
+  if (!row) return `not-classified-by-run:${fresh.productsorderId}`;
+  const persisted = { admits: row.admits, basis: row.basis ?? null, capCents: row.cap_cents === null ? null : Number(row.cap_cents), cls: row.class, facts: row.facts };
+  const now = { admits: fresh.admits, basis: fresh.basis, capCents: fresh.capCents, cls: fresh.cls, facts: fresh.facts };
+  return isDeepStrictEqual(JSON.parse(JSON.stringify(persisted)), JSON.parse(JSON.stringify(now))) ? null : `census-changed:${fresh.productsorderId}`;
+}
+

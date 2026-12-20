@@ -33,8 +33,8 @@ import { eq, sql, type SQL } from "drizzle-orm";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import { orders, productsOrder } from "@/db/schema";
 import type { WriteCapability } from "@/lib/server/identity";
-import { orderLock, rowHolders, rowLocks, withFrozenMembers } from "./locks";
-import { decisionTouched } from "./cutover";
+import { censusReadLock, orderLock, rowHolders, rowLocks, withFrozenMembers } from "./locks";
+import { decisionTouched, parcelCensusRows } from "./cutover";
 import { withFrozenReturnMethod } from "./frozenReturnMethod";
 import { ownerOfRow, standingReconciliations } from "@/lib/settlement/ledger";
 import { idListOf } from "@/lib/settlement/legacyTerms";
@@ -125,9 +125,12 @@ export type LegacyParcelResult =
 /** Record an operator's decision (the census sheet row). Nothing links without one. */
 export async function recordParcelDecision(
   cap: WriteCapability,
-  input: { orderId: string; payload: ParcelDecisionPayload; decidedBy: string; evidence: unknown }
+  input: { orderId: string; payload: ParcelDecisionPayload; decidedBy: string; censusRunId: string; evidence: unknown }
 ): Promise<string> {
   if (!input.decidedBy.trim()) throw new Error("a parcel decision names who took it");
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.censusRunId)) {
+    throw new Error("a parcel decision names the published census run it was reviewed on");
+  }
   if (input.payload.returns.length === 0) throw new Error("a parcel decision names the Shopify returns that travel in it");
   const id = randomUUID();
   // Rev 5 code review (P1-4): the decision proves its subjects at the write —
@@ -154,10 +157,20 @@ export async function recordParcelDecision(
     sql`SELECT assert_true(NOT EXISTS (
           SELECT 1 FROM ${named} JOIN parcel_dispositions x ON x.subject_kind = v.kind AND x.subject_id = v.id),
           ${`decision-subject-disposed:${input.orderId}`})`,
+    // Rev 7 B4: decided on the PUBLISHED census run the person reviewed; the
+    // decision keeps that run's classification of its rows (the run is
+    // immutable, so this is the reviewed snapshot, never a fresh read), and
+    // the registration writer revalidates it.
+    censusReadLock(),
+    sql`SELECT assert_true(EXISTS (SELECT 1 FROM residual_census_runs WHERE id = ${input.censusRunId}::uuid AND state = 'published'),
+                           ${`census-run-not-published:${input.censusRunId}`})`,
     sql`
       INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
       VALUES (${id}, ${input.orderId}, ${JSON.stringify(input.payload)}::jsonb, ${input.decidedBy},
-              ${JSON.stringify(input.evidence ?? null)}::jsonb)`,
+              coalesce(${JSON.stringify(input.evidence ?? {})}::jsonb, '{}'::jsonb) || jsonb_build_object('census', jsonb_build_object(
+                'run_id', ${input.censusRunId}::text,
+                'rows', (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.productsorder_id), '[]'::jsonb)
+                           FROM (${parcelCensusRows(sql`${input.censusRunId}::uuid`, input.orderId, input.payload.returns)}) x))))`,
   ]);
   return id;
 }
@@ -304,6 +317,23 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
       // is disposed (a disposition and a registration exclude each other —
       // dispositions.ts checks the reverse under the same lock).
       sql`SELECT assert_true(NOT ${decisionTouched(sql`d`)}, ${`decision-subject-disposed:${orderId}`})
+            FROM parcel_decisions d WHERE d.id = ${decisionId}`,
+      // Rev 7 B4: the census the decision was reviewed on still holds — its
+      // rows, as the PUBLISHED run classifies them now, equal the decision's
+      // snapshot both ways (a re-published census that changed any material
+      // fact of them refuses: decide again).
+      censusReadLock(),
+      sql`SELECT assert_true(d.evidence ? 'census' AND NOT EXISTS (
+            (SELECT x.productsorder_id, x.admits, x.basis, x.cap_cents, x.class, x.facts
+               FROM jsonb_to_recordset(d.evidence -> 'census' -> 'rows')
+                    AS x(productsorder_id integer, admits boolean, basis text, cap_cents integer, class text, facts jsonb)
+             EXCEPT ${parcelCensusRows(sql`(SELECT r.id FROM residual_census_runs r WHERE r.state = 'published')`, orderId, payload.returns)})
+            UNION ALL
+            (${parcelCensusRows(sql`(SELECT r.id FROM residual_census_runs r WHERE r.state = 'published')`, orderId, payload.returns)}
+             EXCEPT SELECT x.productsorder_id, x.admits, x.basis, x.cap_cents, x.class, x.facts
+               FROM jsonb_to_recordset(d.evidence -> 'census' -> 'rows')
+                    AS x(productsorder_id integer, admits boolean, basis text, cap_cents integer, class text, facts jsonb))),
+            ${`census-changed:decision:${decisionId}`})
             FROM parcel_decisions d WHERE d.id = ${decisionId}`,
       sql`
         INSERT INTO parcel_registrations (id, order_id, origin, decision_id, amphora_return_id, locator, carrier, carrier_url, status

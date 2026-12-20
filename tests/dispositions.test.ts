@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { settlementDatabase } from "./support/settlementDb";
 import { pg16Available, startPg16 } from "./support/pg16";
 import { sys } from "./support/verified";
-import { decisionOf, fileOf, rowDecision } from "./support/decisions";
+import { decisionOf, fileOf, rowDecision, publishedRun } from "./support/decisions";
 
 // F4 merge Rev 7.1 changes 2–4 / Rev 7.2 Q7–Q8 (Santi: A): ONE typed
 // disposition contract (lib/parcels/dispositions.ts) for rows, discovered
@@ -191,7 +191,7 @@ describe("the one disposition contract on PGlite", () => {
       .toBe(`refused: subject-disposed:shopify_return:${R1}`);
     const { recordParcelDecision } = await import("@/lib/parcels/legacyParcel");
     await expect(
-      recordParcelDecision(sys as any, { orderId: "100", payload: { returns: [R1], method: "CORREOS", amphoraReturnId: null, labelId: null }, decidedBy: "santi", evidence: {} })
+      recordParcelDecision(sys as any, { orderId: "100", payload: { returns: [R1], method: "CORREOS", amphoraReturnId: null, labelId: null }, decidedBy: "santi", censusRunId: await publishedRun(active.pg), evidence: {} })
     ).rejects.toMatchObject({ code: "RG001" });
   });
 
@@ -217,9 +217,11 @@ describe.skipIf(!pg16Available)("change 4 on PostgreSQL 16: the order lock seria
   afterAll(async () => {
     await pg16?.stop();
   });
+  let run = "";
   beforeEach(async () => {
     await pg16.reset();
     await seed(pg16.pool as any);
+    run = await publishedRun(pg16.pool as any);
   });
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -241,7 +243,7 @@ describe.skipIf(!pg16Available)("change 4 on PostgreSQL 16: the order lock seria
   const legacy = () => import("@/lib/parcels/legacyParcel");
   const decideR2 = async () =>
     (await legacy()).recordParcelDecision(sys as any, {
-      orderId: "100", payload: { returns: [R2], method: "CORREOS", amphoraReturnId: null, labelId: null }, decidedBy: "santi", evidence: {},
+      orderId: "100", payload: { returns: [R2], method: "CORREOS", amphoraReturnId: null, labelId: null }, decidedBy: "santi", censusRunId: run, evidence: {},
     });
   const rejection = (r: PromiseSettledResult<unknown>) => (r.status === "rejected" ? String((r.reason as any)?.cause?.message ?? (r.reason as any)?.message) : null);
 

@@ -111,7 +111,7 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     runs: `${TSX} scripts/f4-verify-preflight.ts --json <preflight.json> (read-only SQL: lib/cutover/preflight.ts)`,
     needs: [M.m0016a, M.m0016b],
     before: M.m0017,
-    checks: "exit 0: drizzle/0016b's schema exactly (lib/cutover/preflight.ts); NO legacy_terms_approvals row (Rev 7.1 Q5 = A: W4 frozen, its writer retired); parcel_dispositions, line_dispositions and residual_census do not exist (0018 never applied to this database)",
+    checks: "exit 0: drizzle/0016b's schema exactly (lib/cutover/preflight.ts); NO legacy_terms_approvals row (Rev 7.1 Q5 = A: W4 frozen, its writer retired); parcel_dispositions, line_dispositions, residual_census and residual_census_runs do not exist (0018 never applied to this database)",
     aborts: "exit ≠ 0: apply 0016b first / a W4 approval exists (Santi decides) / 0018 was applied (its edited-in-place form cannot run: stop)",
   },
   {
@@ -147,14 +147,28 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     aborts: "a listing failure (typed, e.g. http 429: nothing stored, re-run), or an order whose capture failed (fix its cause, re-run: captured orders are not rewritten)",
   },
   {
+    // Rev 7 B4 (R6-6): the residual census, early — one immutable run with its
+    // operator, published only on exact two-way coverage of the residual
+    // population. The decide sheet is printed on it and every parcel decision
+    // keeps its snapshot (lib/parcels/legacyParcel.ts recordParcelDecision).
+    kind: "step",
+    id: "residual-census",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/reconcile-legacy.ts --population residual-census --out <residual-census.csv> --by <name> --write`,
+    needs: [M.m0017, M.m0018],
+    before: M.m0019,
+    checks: "exit 0 and \"residual census run <id> published\": one full run recorded by <name>, covering the residual population exactly (lib/parcels/cutover.ts publishResidualCensus)",
+    aborts: "exit 1 (census-coverage:<missing>|<extra> — the population moved while it ran: re-run; the unpublished run is kept, never used)",
+  },
+  {
     kind: "step",
     id: "decide",
     sha: "f4@cutover",
-    runs: `${TSX} scripts/registration-ops.ts sheet --stage decide --out <sheet.csv>; a person edits it; registration-ops.ts decide --file <sheet.csv> --by <name> --write`,
+    runs: `${TSX} scripts/registration-ops.ts sheet --stage decide --out <sheet.csv> (refused without a published census run; every row names it in census_run_id); a person edits it; registration-ops.ts decide --file <sheet.csv> --by <name> --write`,
     needs: [M.m0018],
     before: M.m0019,
-    checks: "every sheet parcel decided or refused with its reason; nothing recorded yet",
-    aborts: "a refused parcel: fix the sheet and decide again",
+    checks: "every sheet parcel decided on the published census run (its rows' classification kept as the decision's snapshot) or refused with its reason; nothing recorded yet",
+    aborts: "a refused parcel: fix the sheet and decide again; census-run-not-published (the census was re-published): print the sheet again and decide again",
   },
   {
     kind: "step",
@@ -239,7 +253,7 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     kind: "step",
     id: "residual-decisions",
     sha: "f4@cutover",
-    runs: `${TSX} scripts/reconcile-legacy.ts --population residual-census --out <residual.csv> --by <name> --write; a person writes approvals.csv for the admitted rows they approve; ${TSX} scripts/reconcile-legacy.ts --population residual-census --out <residual-approved.csv> --approve-file <approvals.csv> --by <name> --write; every other admitted row: a person writes a reviewed decision file (lib/parcels/dispositions.ts: a row target, no-payment-decided, its decision_id), then ${TSX} scripts/registration-ops.ts dispose --decision <decisions.json> (dry), then the same with --write`,
+    runs: `${TSX} scripts/reconcile-legacy.ts --population residual-census --out <residual.csv> --by <name> --write (a new run, published only on exact coverage; it supersedes the early one); a person writes approvals.csv (productsorder_id,amount_cents,approved_by,census_run_id — the published run they reviewed) for the admitted rows they approve; ${TSX} scripts/reconcile-legacy.ts --population residual-census --out <residual-approved.csv> --approve-file <approvals.csv> --by <name> --write; every other admitted row: a person writes a reviewed decision file (lib/parcels/dispositions.ts: a row target, no-payment-decided, its decision_id, census_run_id = the published run and facts.census = that run's row as reviewed), then ${TSX} scripts/registration-ops.ts dispose --decision <decisions.json> (dry), then the same with --write`,
     needs: [M.m0018, M.m0029, M.m0030, M.m0031, M.m0034, M.m0035],
     checks: "postconditions a and i empty (cutover-registrations --phase final shows them)",
     aborts: "an undecided residual",

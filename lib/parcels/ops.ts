@@ -49,6 +49,7 @@ import {
   bindNotificationHistory,
   isMappedTrackingKey,
   notificationBindingRefusal,
+  publishedCensusRun,
   paymentBindingRefusal,
   recordPendingDecisions,
   type DecisionOutcome,
@@ -103,6 +104,10 @@ export const SHEET_COLUMNS = [
   // read by `bind`. A person copies one into its decision column to accept it.
   "suggested_payment",
   "suggested_notification",
+  // Rev 7 B4: the published residual census run the decide sheet was printed
+  // on — the reviewed snapshot a parcel decision is recorded against
+  // (legacyParcel.ts recordParcelDecision). Empty on the bind sheet.
+  "census_run_id",
 ] as const;
 
 const csvCell = (v: unknown) => {
@@ -157,6 +162,11 @@ export type SheetStage = (typeof SHEET_STAGES)[number];
 
 export async function sheet(opts: { stage: SheetStage; order?: string }): Promise<string> {
   const { stage, order } = opts;
+  // Rev 7 B4: a decide sheet is printed only on a published census run (the
+  // runbook's residual-census step), and names it on every row.
+  const census = stage === "decide" ? await publishedCensusRun() : null;
+  if (stage === "decide" && !census) throw new Error("sheet --stage decide: no published residual census run (run the residual-census step first)");
+  const runCell = census ? census.id : "";
   const evidence = rowsOf(
     await readQuery(sql`
       SELECT order_id, subject_kind, subject_id, payload FROM cutover_evidence
@@ -273,6 +283,7 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
           recorded ? recorded.id : "",
           "",
           historySuggestion,
+          runCell,
         ]
           .map(csvCell)
           .join(",")
@@ -287,7 +298,7 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
       // P1-1: the recorded payment decision; a suggestion only while it is unbound.
       const suggested = stage === "bind" && !sub.payment && subs.length === 1 && payments.get(orderId)?.length === 1 ? payments.get(orderId)![0] : "";
       lines.push(
-        [orderId, "submission", sub.id, suggestion, recorded ? recorded.sheetParcel : "", "", "", "", "", "", "", "", sub.payment, "", "", recorded ? recorded.id : "", suggested, ""]
+        [orderId, "submission", sub.id, suggestion, recorded ? recorded.sheetParcel : "", "", "", "", "", "", "", "", sub.payment, "", "", recorded ? recorded.id : "", suggested, "", runCell]
           .map(csvCell)
           .join(",")
       );
@@ -448,8 +459,16 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
       continue;
     }
     const { orderId, payload } = decided;
+    // Rev 7 B4: the census run the person reviewed — carried from the sheet,
+    // one per parcel; the writer refuses it unless it is the published run.
+    const runs = distinct(members, "census_run_id");
+    if (runs.length !== 1 || members.some((m) => !m.census_run_id)) {
+      const problem = `census_run_id: one published census run on every row of the parcel (found ${runs.join(", ") || "none"})`;
+      out.push({ parcel, orderId, decisionId: null, result: `refused: ${problem}`, refused: [problem] });
+      continue;
+    }
     if (!opts.write) {
-      out.push({ parcel, orderId, decisionId: null, result: `would decide ${JSON.stringify(payload)}`, refused: [] });
+      out.push({ parcel, orderId, decisionId: null, result: `would decide ${JSON.stringify(payload)} on census run ${runs[0]}`, refused: [] });
       continue;
     }
     // Idempotent per sheet parcel: the same parcel decided again is found, not duplicated.
@@ -460,6 +479,7 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
           orderId,
           payload,
           decidedBy: by,
+          censusRunId: runs[0],
           evidence: { sheetParcel: parcel, subjects: members.map((m) => `${m.subject_kind}:${m.subject_id}`), note: distinct(members, "evidence_note") },
         });
       } catch (error: any) {

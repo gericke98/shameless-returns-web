@@ -124,7 +124,7 @@ async function main() {
   };
   const by = values.by ?? userInfo().username;
   const { parseApprovalFile } = await import("@/lib/settlement/reconcile");
-  let approvalRows: { productsorderId: number; amountCents: number; approvedBy: string }[] = [];
+  let approvalRows: import("@/lib/settlement/reconcile").ApprovalFileRow[] = [];
   if (values["approve-file"]) {
     const parsed = parseApprovalFile(readFileSync(values["approve-file"], "utf8"));
     if (!parsed.ok) throw new Error(`--approve-file: ${parsed.error}. Nothing approved.`);
@@ -386,16 +386,27 @@ async function main() {
       const { runResidualApprovals } = await import("@/lib/settlement/residualApprovals");
       const { admit, renderRefusal } = await import("@/lib/settlement/admission");
       const byId = new Map(out.map((o) => [o.line.productsorderId, o]));
+      const { publishedCensusRun } = await import("@/lib/parcels/cutover");
+      const { censusRowOf } = await import("@/lib/settlement/residualApprovals");
+      const published = census ? await publishedCensusRun() : null;
+      if (census && !published) throw new Error("--approve-file: no published residual census run; nothing approved");
       const run = await runResidualApprovals(
         job,
         approvalRows,
         {
-          fresh: (a) => {
+          fresh: async (a) => {
             const o = byId.get(a.productsorderId);
             if (!o) return { ok: false, reason: "not in this run's population" };
             const basis = rec.approvalBasisOf(o.line, o.c);
             if (!basis.ok) return { ok: false, reason: basis.reason };
-            return { ok: true, basis: basis.basis, capCents: basis.capCents, group: rec.groupKey(o.line) };
+            if (published) {
+              // Rev 7 B4: the approval names the published run it was reviewed on,
+              // and that run's row is what this run's fresh read finds now.
+              if (a.censusRunId !== published.id) return { ok: false, reason: `census-run ${a.censusRunId ?? "(none)"} is not the published run ${published.id}` };
+              const changed = await censusRowOf(published.id, rec.residualCensusRecord(o.line, o.c));
+              if (changed) return { ok: false, reason: changed };
+            }
+            return { ok: true, basis: basis.basis, capCents: basis.capCents, group: rec.groupKey(o.line), censusRunId: published?.id ?? null };
           },
           admit: async (submissionId, ids) => {
             const admitted = await admit(job, submissionId, ids);
@@ -429,9 +440,18 @@ async function main() {
       return;
     }
     if (values.write) {
-      const { recordResidualCensus } = await import("@/lib/parcels/cutover");
-      const n = await recordResidualCensus(job, records, by);
-      console.error(`residual census recorded: ${n} rows`);
+      // Rev 7 B4: one immutable run; a FULL run is published only on exact two-way
+      // coverage of the residual population (a scoped --order run is diagnostic).
+      const { publishResidualCensus, recordResidualCensusRun } = await import("@/lib/parcels/cutover");
+      const runId = await recordResidualCensusRun(job, { operator: by, orderId: values.order ?? null }, records);
+      console.error(`residual census run ${runId}: ${records.length} rows recorded (${values.order ? "scoped, diagnostic" : "full"})`);
+      if (!values.order) {
+        const published = await publishResidualCensus(job, runId);
+        if (!published.ok) {
+          console.error(`residual census run ${runId} NOT published: ${published.refusal}`);
+          process.exitCode = 1;
+        } else console.error(`residual census run ${runId} published`);
+      }
     }
     return;
   }

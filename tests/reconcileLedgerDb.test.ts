@@ -495,9 +495,9 @@ describe("an approved payment is the amount Santi stated (D1/D2, 30 Oct)", () =>
   describe("residual approvals resume by persisted group (Q9)", () => {
     const file = (ids: number[], amountCents = 2000) => ids.map((productsorderId) => ({ productsorderId, amountCents, approvedBy: "santi" }));
     const deps = (admitted: Array<[string, number[]]>, population: number[]) => ({
-      fresh: (r: { productsorderId: number }) =>
+      fresh: async (r: { productsorderId: number }) =>
         population.includes(r.productsorderId)
-          ? { ok: true as const, basis: "unpaid" as const, capCents: 5000, group: "100|ret" }
+          ? { ok: true as const, basis: "unpaid" as const, capCents: 5000, group: "100|ret", censusRunId: null }
           : { ok: false as const, reason: "not in this run's population" },
       admit: async (submissionId: string, ids: number[]) => {
         admitted.push([submissionId, ids]);

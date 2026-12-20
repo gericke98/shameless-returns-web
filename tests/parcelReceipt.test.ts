@@ -4,7 +4,7 @@ import { settlementDatabase } from "./support/settlementDb";
 import { pg16Available, startPg16 } from "./support/pg16";
 import { planFor, seedSubmission, admissionIdentity } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
-import { fileOf, rowDecision } from "./support/decisions";
+import { censusRun, fileOf, rowDecision } from "./support/decisions";
 
 // F4-4a §4 / R3-1 on the real SQL: receipt is decided per (registration, SKU)
 // over the WHOLE parcel, net of every reservation, and admission reserves the
@@ -160,8 +160,8 @@ describe("receipt per parcel (PGlite)", () => {
     expect((await dispose(sys as any, fileOf(await rowDecision(env.pg as any, 1, "no-payment-decided")), W))[0].result)
       .toBe("refused: row-held-by-live-submission:1");
     // A disposition that got in anyway (the pre-fix order) can never be paid.
-    await env.pg.query(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision)
-                        VALUES (1, '100', 'paid-outside', '{}', 'santi', gen_random_uuid(), '{}'::jsonb)`);
+    await env.pg.query(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision, census_run_id)
+                        VALUES (1, '100', 'paid-outside', '{}', 'santi', gen_random_uuid(), '{}'::jsonb, $1)`, [await censusRun((t, p) => env.pg.query(t, p), { only: [1] })]);
     expect(await admit(a)).toMatchObject({ admitted: false });
     expect(await rows(env.pg, "SELECT count(*)::int AS n FROM settlement_operations")).toEqual([{ n: 0 }]);
   });

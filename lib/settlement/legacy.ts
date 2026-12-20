@@ -39,7 +39,7 @@ import {
   type LegacyOrder,
 } from "./legacyTerms";
 import { liveParcelOfRow } from "@/lib/parcels/legacyParcel";
-import { orderLock, rowHolders, rowLocks, withFrozenMembers } from "@/lib/parcels/locks";
+import { censusReadLock, orderLock, rowHolders, rowLocks, withFrozenMembers } from "@/lib/parcels/locks";
 import { withFrozenReturnMethod } from "@/lib/parcels/frozenReturnMethod";
 import { holdStartStatement } from "@/lib/stockHolds/start";
 import { noSkuAlert, replacementsOf } from "@/lib/stockHolds/replacements";
@@ -180,6 +180,11 @@ export type ApprovalInput = {
   /** returned − replacement at approval time: the most it may pay. */
   capCents: number;
   approvedBy: string;
+  /**
+   * Rev 7 B4: the published residual census run the approval was reviewed on
+   * (null: an R1-population approval, made with no census).
+   */
+  censusRunId?: string | null;
 };
 
 /** The amount rule, before anything is written (0010 enforces it again). */
@@ -251,6 +256,7 @@ export async function recordApprovedLegacySubmission(cap: WriteCapability, appro
     amount_cents: a.amountCents,
     cap_cents: a.capCents,
     approved_by: a.approvedBy,
+    census_run_id: a.censusRunId ?? null,
   }));
   return acceptApproved(cap, { order, terms: built.terms, records, approvedBy: approvals[0].approvedBy });
 }
@@ -261,6 +267,7 @@ type ApprovalRecord = {
   amount_cents: number;
   cap_cents: number;
   approved_by: string;
+  census_run_id: string | null;
 };
 
 /**
@@ -352,6 +359,15 @@ async function acceptApproved(
     sql`SELECT assert_true(${noOwningSubmission(ids)}, ${refusal("already-in-submission")})`,
     sql`SELECT assert_true(${noLineDisposition(ids)}, ${refusal("row-disposed")})`,
     sql`SELECT assert_true(${stillHeld}, ${refusal("reconciliation-standing")})`,
+    // Rev 7 B4: an approval reviewed on a census run is made on the PUBLISHED run,
+    // whose row for it still admits exactly this basis and cap.
+    sql`SELECT assert_true(NOT EXISTS (
+          SELECT 1 FROM jsonb_to_recordset(${recordsJson}::jsonb) AS a(productsorder_id integer, basis text, cap_cents integer, census_run_id uuid)
+           WHERE a.census_run_id IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM residual_census c JOIN residual_census_runs r ON r.id = c.run_id AND r.state = 'published'
+                              WHERE c.run_id = a.census_run_id AND c.productsorder_id = a.productsorder_id
+                                AND c.admits AND c.basis = a.basis AND c.cap_cents = a.cap_cents)),
+          ${refusal("census-changed")})`,
   ];
   const accept = sql`WITH ${legacySubmissionCtes(order, terms, "accepted", sql`true`, submissionId)},
         link AS (
@@ -385,10 +401,10 @@ async function acceptApproved(
           RETURNING 1
         ),
         approvals AS (
-          INSERT INTO settlement_approvals (productsorder_id, submission_id, basis, amount_cents, cap_cents, approved_by)
-          SELECT a.productsorder_id, ins.id, a.basis, a.amount_cents, a.cap_cents, a.approved_by
+          INSERT INTO settlement_approvals (productsorder_id, submission_id, basis, amount_cents, cap_cents, approved_by, census_run_id)
+          SELECT a.productsorder_id, ins.id, a.basis, a.amount_cents, a.cap_cents, a.approved_by, a.census_run_id
             FROM ins, jsonb_to_recordset(${recordsJson}::jsonb) AS a(
-              productsorder_id integer, basis text, amount_cents integer, cap_cents integer, approved_by text)
+              productsorder_id integer, basis text, amount_cents integer, cap_cents integer, approved_by text, census_run_id uuid)
           RETURNING 1
         )
       -- B3: every dependent write happened exactly — asserted from RETURNING.
@@ -402,6 +418,8 @@ async function acceptApproved(
       writeDb(cap).transact([
         orderLock(order.id),
         ...rowLocks(ids, holders, [registrationId]),
+        // Rev 7 B4: no census publication between the census check below and the commit.
+        censusReadLock(),
         ...revalidate,
         sql`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
             VALUES (${decisionId}, ${order.id},

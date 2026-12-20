@@ -12,6 +12,9 @@ CREATE TABLE IF NOT EXISTS outbound_orders (
   carrier_number text,
   carrier_url text,
   shipped_at timestamptz,
+  -- Amphora's own creation time (`time`): the discovery cursor resumes from the
+  -- newest one stored, so no order is skipped while the cron is down.
+  amphora_created_at timestamptz,
   amphora_status text,
   -- unshipped: re-read by id until it ships; open: read by the Mac each day;
   -- closed: carrier reported delivered; review: a person decides (no email).
@@ -135,6 +138,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS pickup_proposals_one_live
 CREATE TABLE IF NOT EXISTS pickup_policy (
   id integer PRIMARY KEY CHECK (id = 1),
   auto_approve boolean NOT NULL DEFAULT false,
+  -- Go-live boundary: parcels shipped before it are recorded closed and never
+  -- read; discovery starts here. Without this row the cron does nothing.
+  open_from timestamptz NOT NULL,
   set_by text NOT NULL,
   set_at timestamptz NOT NULL DEFAULT now()
 );

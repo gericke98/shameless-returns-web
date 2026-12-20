@@ -23,18 +23,30 @@ import type { WriteCapability } from "./identity";
 
 // ── Policy ──────────────────────────────────────────────────────────────────
 
-export type PickupPolicy = { autoApprove: boolean; setBy: string } | null;
+export type PickupPolicy = { autoApprove: boolean; setBy: string; openFrom: Date } | null;
 
 export async function readPolicy(): Promise<PickupPolicy> {
-  const { rows } = await readQuery(sql`SELECT auto_approve, set_by FROM pickup_policy WHERE id = 1`);
-  return rows[0] ? { autoApprove: rows[0].auto_approve === true, setBy: rows[0].set_by } : null;
+  const { rows } = await readQuery(sql`SELECT auto_approve, set_by, open_from FROM pickup_policy WHERE id = 1`);
+  return rows[0]
+    ? { autoApprove: rows[0].auto_approve === true, setBy: rows[0].set_by, openFrom: new Date(rows[0].open_from) }
+    : null;
 }
 
-export async function setPolicy(cap: WriteCapability, autoApprove: boolean, setBy: string): Promise<void> {
+/** Set by an operator script only. `openFrom` is kept once set: moving it later would re-open or hide parcels. */
+export async function setPolicy(cap: WriteCapability, autoApprove: boolean, setBy: string, openFrom: Date): Promise<void> {
   await writeDb(cap).transact([
-    sql`INSERT INTO pickup_policy (id, auto_approve, set_by) VALUES (1, ${autoApprove}, ${setBy})
+    sql`INSERT INTO pickup_policy (id, auto_approve, set_by, open_from) VALUES (1, ${autoApprove}, ${setBy}, ${openFrom.toISOString()}::timestamptz)
         ON CONFLICT (id) DO UPDATE SET auto_approve = EXCLUDED.auto_approve, set_by = EXCLUDED.set_by, set_at = now()`,
   ]);
+}
+
+/** Where discovery resumes: an hour before the newest Amphora creation time stored, or the go-live boundary. */
+export async function discoveryCursor(openFrom: Date): Promise<Date> {
+  const { rows } = await readQuery(sql`SELECT max(amphora_created_at) AS newest FROM outbound_orders`);
+  const newest = rows[0]?.newest ? new Date(rows[0].newest) : null;
+  // Orders are created before they ship: start a week before the boundary so a parcel shipped after it is seen.
+  const floor = new Date(openFrom.getTime() - 7 * 86_400_000);
+  return newest && newest > floor ? new Date(newest.getTime() - 3_600_000) : floor;
 }
 
 // ── Discovery ───────────────────────────────────────────────────────────────
@@ -48,6 +60,7 @@ export type DiscoveredOrder = {
   carrierUrl: string | null;
   shippedAt: string | null;
   status: string | null;
+  createdAt?: string | null;
 };
 
 /**
@@ -64,10 +77,11 @@ export async function recordDiscovered(cap: WriteCapability, orders: readonly Di
       : "unshipped";
     const out = [
       sql`INSERT INTO outbound_orders (amphora_order_id, shopify_order_id, order_name, carrier, carrier_number,
-                                       carrier_url, shipped_at, amphora_status, stage)
+                                       carrier_url, shipped_at, amphora_created_at, amphora_status, stage)
           VALUES (${o.amphoraOrderId}, ${o.shopifyOrderId}, ${o.name}, ${o.carrier}, ${o.carrierNumber},
-                  ${o.carrierUrl}, ${o.shippedAt}::timestamptz, ${o.status}, ${initial})
+                  ${o.carrierUrl}, ${o.shippedAt}::timestamptz, ${o.createdAt ?? null}::timestamptz, ${o.status}, ${initial})
           ON CONFLICT (amphora_order_id) DO UPDATE SET
+            amphora_created_at = COALESCE(EXCLUDED.amphora_created_at, outbound_orders.amphora_created_at),
             order_name = EXCLUDED.order_name, carrier = EXCLUDED.carrier, carrier_number = EXCLUDED.carrier_number,
             carrier_url = EXCLUDED.carrier_url, shipped_at = EXCLUDED.shipped_at, amphora_status = EXCLUDED.amphora_status,
             stage = CASE WHEN outbound_orders.stage = 'unshipped' THEN EXCLUDED.stage ELSE outbound_orders.stage END,

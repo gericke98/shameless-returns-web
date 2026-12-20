@@ -1,0 +1,46 @@
+// The Mac reader reports one assigned item (plan 2026-12-20-pickup-point-mac-
+// reader.md §2–3): either the allow-listed GLS answer, which is allow-listed
+// AGAIN here (nothing outside the schema is stored), or why it could not read
+// it. Signed request only; an item the server did not assign writes nothing.
+import { NextResponse } from "next/server";
+import { z } from "zod";
+import { allowListGls } from "@/lib/pickup/glsObservation";
+import { verifyReaderRequest } from "@/lib/server/pickupReaderAuth";
+import { recordGlsObservation, recordReadFailure } from "@/lib/server/pickupReaderStore";
+
+export const dynamic = "force-dynamic";
+
+const Body = z.object({
+  runId: z.string().uuid(),
+  orderId: z.string().regex(/^SHP \d+$/),
+  url: z.string().url(),
+  result: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("observed"), carrier: z.literal("GLS"), found: z.unknown() }),
+    z.object({ kind: z.literal("failed"), detail: z.string().max(500) }),
+  ]),
+});
+
+export async function POST(req: Request) {
+  const raw = await req.text();
+  if (raw.length > 200_000) return NextResponse.json({ error: "Too large" }, { status: 413 });
+  const grant = await verifyReaderRequest(req, raw);
+  if (!grant) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  let json: unknown;
+  try {
+    json = JSON.parse(raw);
+  } catch {
+    return NextResponse.json({ error: "Bad JSON" }, { status: 400 });
+  }
+  const parsed = Body.safeParse(json);
+  if (!parsed.success) return NextResponse.json({ error: "Bad body" }, { status: 400 });
+  const b = parsed.data;
+  const item = { runId: b.runId, orderId: b.orderId, url: b.url };
+  if (b.result.kind === "failed") {
+    return NextResponse.json({ recorded: await recordReadFailure(grant, item, b.result.detail) });
+  }
+  const kept = allowListGls({ found: b.result.found });
+  if (!kept.ok) {
+    return NextResponse.json({ recorded: await recordReadFailure(grant, item, kept.detail) });
+  }
+  return NextResponse.json({ recorded: await recordGlsObservation(grant, item, kept.observation) });
+}

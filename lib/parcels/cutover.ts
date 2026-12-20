@@ -873,7 +873,7 @@ export async function bindNotificationHistory(
       : sql`'incident:' || reg.fact_version::text`;
   // Rev 4 A7: the history row is locked first, in its own statement, so this
   // statement's fresh snapshot sees a disposition committed by
-  // `dispose-notification` (which takes the same lock): a row is bound XOR disposed.
+  // `dispose` of a notification target (which takes the same lock): a row is bound XOR disposed.
   const lock = sql`SELECT order_id FROM notification_history WHERE order_id = ${input.orderId} FOR UPDATE`;
   const statement = sql`
     WITH reg AS (
@@ -942,6 +942,33 @@ const MANIFEST = sql`(
          jsonb_to_recordset(e.payload -> 'lines') AS m("returnLineItemId" text, quantity integer, sku text)
    WHERE e.subject_kind = 'shopify_return')`;
 
+/**
+ * Rev 7.2 Q8 (change 4): the registrations a discovered subject travels in,
+ * under the order its evidence was captured under — ONE definition, used by
+ * postcondition c's census and by every writer that excludes a disposition
+ * against a registration (and the reverse). A return travels in a
+ * registration through its links and through the recorded decision that
+ * names it (a return whose rows were all settled has no submission, so no
+ * link); an Amphora record through the registration's Amphora id; a label
+ * through the registration it is bound to. Superseded registrations do not
+ * count (superseded_at is set exactly for those). A count expression.
+ */
+export function subjectRegistrations(kind: SQL, subjectId: SQL, orderId: SQL): SQL {
+  return sql`(CASE ${kind}
+    WHEN 'shopify_return' THEN (SELECT count(*) FROM (
+        SELECT k.registration_id FROM registration_links k JOIN parcel_registrations r ON r.id = k.registration_id
+         WHERE r.superseded_at IS NULL AND k.shopify_return_id = ${subjectId} AND r.order_id = ${orderId}
+        UNION
+        SELECT r.id FROM parcel_registrations r JOIN parcel_decisions d ON d.id = r.decision_id
+         WHERE r.superseded_at IS NULL AND r.order_id = ${orderId} AND jsonb_typeof(d.payload -> 'returns') = 'array'
+           AND (d.payload -> 'returns') ? ${subjectId}) m)
+    WHEN 'amphora_record' THEN (SELECT count(*) FROM parcel_registrations r
+         WHERE r.amphora_return_id = ${subjectId} AND r.order_id = ${orderId} AND r.superseded_at IS NULL)
+    WHEN 'label' THEN (SELECT count(*) FROM return_labels l JOIN parcel_registrations r ON r.id = l.registration_id
+         WHERE l.id::text = ${subjectId} AND r.order_id = l.order_id AND l.order_id = ${orderId} AND r.superseded_at IS NULL)
+    ELSE 0 END)`;
+}
+
 export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> = {
   a: {
     what: "confirmed unrefunded row with no live submission, no done op, no line disposition",
@@ -984,17 +1011,17 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
       ),
       counted AS (
         SELECT 'shopify return' AS kind, e.subject_id, e.order_id,
-               (SELECT count(*) FROM regs WHERE regs.return_id = e.subject_id AND regs.order_id = e.order_id) AS n_reg,
+               ${subjectRegistrations(sql`'shopify_return'::text`, sql`e.subject_id`, sql`e.order_id`)} AS n_reg,
                (SELECT count(*) FROM parcel_dispositions d WHERE d.subject_kind = 'shopify_return' AND d.subject_id = e.subject_id AND d.order_id = e.order_id) AS n_disp
           FROM cutover_evidence e WHERE e.subject_kind = 'shopify_return'
         UNION ALL
         SELECT 'amphora record', e.subject_id, e.order_id,
-               (SELECT count(*) FROM parcel_registrations r WHERE r.amphora_return_id = e.subject_id AND r.order_id = e.order_id AND r.superseded_at IS NULL),
+               ${subjectRegistrations(sql`'amphora_record'::text`, sql`e.subject_id`, sql`e.order_id`)},
                (SELECT count(*) FROM parcel_dispositions d WHERE d.subject_kind = 'amphora_record' AND d.subject_id = e.subject_id AND d.order_id = e.order_id)
           FROM cutover_evidence e WHERE e.subject_kind = 'amphora_record'
         UNION ALL
         SELECT 'label', l.id::text, l.order_id,
-               (SELECT count(*) FROM parcel_registrations r WHERE r.id = l.registration_id AND r.order_id = l.order_id AND r.superseded_at IS NULL),
+               ${subjectRegistrations(sql`'label'::text`, sql`l.id::text`, sql`l.order_id`)},
                (SELECT count(*) FROM parcel_dispositions d WHERE d.subject_kind = 'label' AND d.subject_id = l.id::text AND d.order_id = l.order_id)
           FROM return_labels l
       )
@@ -1138,7 +1165,7 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
        WHERE sp.role = 'original' AND s.payment_id IS DISTINCT FROM sp.payment_id`,
   },
   l: {
-    what: "notification history (Q4; Rev 4 A7, drizzle/0037): a mapped key neither bound to a registration nor disposed as unbindable (registration-ops dispose-notification), or a row both bound and disposed",
+    what: "notification history (Q4; Rev 4 A7, drizzle/0037): a mapped key neither bound to a registration nor disposed as unbindable (registration-ops dispose --decision, a notification target), or a row both bound and disposed",
     query: () => sql`
       SELECT 'mapped notification neither bound nor disposed' AS problem, n.order_id AS id FROM notification_history n
        WHERE n.key IN ${MAPPED_KEYS} AND n.registration_id IS NULL

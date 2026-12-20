@@ -4,6 +4,7 @@ import { settlementDatabase } from "./support/settlementDb";
 import { pg16Available, startPg16 } from "./support/pg16";
 import { planFor, seedSubmission, admissionIdentity } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
+import { fileOf, rowDecision } from "./support/decisions";
 
 // F4-4a §4 / R3-1 on the real SQL: receipt is decided per (registration, SKU)
 // over the WHOLE parcel, net of every reservation, and admission reserves the
@@ -152,26 +153,26 @@ describe("receipt per parcel (PGlite)", () => {
   });
 
   it("Codex F2: a disposed row is never admitted, and a held or admitted row is never disposed", async () => {
-    const ops = await import("@/lib/parcels/ops");
+    const { dispose } = await import("@/lib/parcels/dispositions");
     const W = { write: true };
     const a = await seedSubmission(env.pg as any, { lines: [line(1)], parcel: { received: "all" } });
     // A live submission holds the row: the disposition is refused (cancel it first).
-    expect(await ops.disposeRow(sys as any, { productsorderId: 1, disposition: "no-payment-decided", by: "santi", evidence: "x" }, W))
-      .toBe("refused: row-held-by-live-submission");
+    expect((await dispose(sys as any, fileOf(await rowDecision(env.pg as any, 1, "no-payment-decided")), W))[0].result)
+      .toBe("refused: row-held-by-live-submission:1");
     // A disposition that got in anyway (the pre-fix order) can never be paid.
-    await env.pg.query(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by)
-                        VALUES (1, '100', 'paid-outside', '{}', 'santi')`);
+    await env.pg.query(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision)
+                        VALUES (1, '100', 'paid-outside', '{}', 'santi', gen_random_uuid(), '{}'::jsonb)`);
     expect(await admit(a)).toMatchObject({ admitted: false });
     expect(await rows(env.pg, "SELECT count(*)::int AS n FROM settlement_operations")).toEqual([{ n: 0 }]);
   });
 
   it("Codex F2: an admitted obligation blocks a disposition even once its submission is no longer live", async () => {
-    const ops = await import("@/lib/parcels/ops");
+    const { dispose } = await import("@/lib/parcels/dispositions");
     const a = await seedSubmission(env.pg as any, { lines: [line(1)], parcel: { received: "all" } });
     expect(await admit(a)).toMatchObject({ admitted: true });
     await env.pg.query(`UPDATE return_submissions SET state = 'cancelled' WHERE id = $1`, [a.id]);
-    expect(await ops.disposeRow(sys as any, { productsorderId: 1, disposition: "paid-outside", by: "santi", evidence: "x" }, { write: true }))
-      .toBe("refused: row-has-admitted-obligation");
+    expect((await dispose(sys as any, fileOf(await rowDecision(env.pg as any, 1, "paid-outside")), { write: true }))[0].result)
+      .toBe("refused: row-has-admitted-obligation:1");
     expect(await rows(env.pg, "SELECT count(*)::int AS n FROM line_dispositions")).toEqual([{ n: 0 }]);
   });
 

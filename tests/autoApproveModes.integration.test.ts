@@ -507,7 +507,7 @@ describe("R2-3 / P1-3 — contention is typed, never retried; the commit revalid
     const s = await storedReceived();
     world.amphora = [amphoraRecord(s.registrationId!, "SKU-1", "RECEIVED")];
     world.aroundCommit = async (commit) => {
-      await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, decided_by, evidence) VALUES (1, '100', 'not-a-return', 'santi', '{"why":"test"}'::jsonb)`);
+      await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, decided_by, evidence, decision_id, decision) VALUES (1, '100', 'not-a-return', 'santi', '{"why":"test"}'::jsonb, gen_random_uuid(), '{}'::jsonb)`);
       return commit();
     };
     const run = await call();

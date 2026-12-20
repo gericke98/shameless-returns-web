@@ -826,6 +826,9 @@ export const lineDispositions = pgTable("line_dispositions", {
   evidence: jsonb("evidence").notNull(),
   decidedBy: text("decided_by").notNull(),
   decidedAt: timestamp("decided_at", { withTimezone: true }).notNull().defaultNow(),
+  // F4 merge Rev 7.1 change 3: the reviewed decision as given, and its stable id.
+  decisionId: uuid("decision_id").notNull().unique(),
+  decision: jsonb("decision").notNull(),
 });
 
 /** F4-4a R3-3 (Codex F3): the residual classification of every unowned confirmed row (drizzle/0018). */
@@ -850,6 +853,8 @@ export const parcelDispositions = pgTable("parcel_dispositions", {
   evidence: jsonb("evidence").notNull(),
   decidedBy: text("decided_by").notNull(),
   decidedAt: timestamp("decided_at", { withTimezone: true }).notNull().defaultNow(),
+  decisionId: uuid("decision_id").notNull().unique(),
+  decision: jsonb("decision").notNull(),
   // Rev 4 A7 (drizzle/0037): the notification_history row a `notification` disposition decides.
   notificationOrderId: text("notification_order_id"),
 });

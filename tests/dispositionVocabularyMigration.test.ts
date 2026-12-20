@@ -48,8 +48,8 @@ const ADMITTED: Array<[kind: string, id: string, disposition: string]> = [
 
 async function insert(q: Q, kind: string, id: string, disposition: string, n: number) {
   await q(
-    `INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by)
-     VALUES ('100', $1, $2, $3, $4::jsonb, 'santi')`,
+    `INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by, decision_id, decision)
+     VALUES ('100', $1, $2, $3, $4::jsonb, 'santi', gen_random_uuid(), '{}'::jsonb)`,
     [kind, id, disposition, JSON.stringify({ n })]
   );
 }
@@ -74,6 +74,12 @@ async function exercise(q: Q, exec: (sql: string) => Promise<void>) {
   expect(await rejection(insert(q, "shopify_return", "gid://shopify/Return/9", "closed-return-parcel", 92))).toMatch(
     /parcel_dispositions_disposition_check/
   );
+  // Rev 7.1 change 3: every disposition carries its decision and its stable id, once.
+  expect(await rejection(q(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by)
+                            VALUES ('100', 'label', '15', 'never-shipped', '{}', 's')`))).toMatch(/decision/);
+  const [{ decision_id: taken }] = await q(`SELECT decision_id FROM parcel_dispositions WHERE subject_id = '11'`);
+  expect(await rejection(q(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by, decision_id, decision)
+                            VALUES ('100', 'label', '16', 'never-shipped', '{}', 's', $1, '{}')`, [taken]))).toMatch(/parcel_dispositions_decision_uq/);
   // Write-once.
   expect(await rejection(q(`UPDATE parcel_dispositions SET disposition = 'never-shipped' WHERE subject_id = 'RET 2'`))).toMatch(/write-once/);
   expect(await rejection(q(`DELETE FROM parcel_dispositions WHERE subject_id = '11'`))).toMatch(/write-once/);
@@ -83,13 +89,13 @@ async function exercise(q: Q, exec: (sql: string) => Promise<void>) {
   // The rest of the pause's chain, through 0037 (which re-adds the CHECK).
   for (const file of AFTER_0018) await exec(readFileSync(file, "utf8"));
   const after = await q(
-    `SELECT id, order_id, subject_kind, subject_id, disposition, evidence, decided_by, decided_at
+    `SELECT id, order_id, subject_kind, subject_id, disposition, evidence, decided_by, decided_at, decision_id, decision
        FROM parcel_dispositions ORDER BY subject_kind, subject_id`
   );
   expect(after).toEqual(
     before.map((r: any) => ({
       id: r.id, order_id: r.order_id, subject_kind: r.subject_kind, subject_id: r.subject_id, disposition: r.disposition,
-      evidence: r.evidence, decided_by: r.decided_by, decided_at: r.decided_at,
+      evidence: r.evidence, decided_by: r.decided_by, decided_at: r.decided_at, decision_id: r.decision_id, decision: r.decision,
     }))
   );
   // 0037 still refuses a value of another kind, and keeps write-once.

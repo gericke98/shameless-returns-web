@@ -250,8 +250,8 @@ describe("recordLegacyParcel", () => {
       evidence: {},
     });
     await expect(other).rejects.toMatchObject({ code: "RG001" });
-    await q(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by)
-             VALUES ('100', 'shopify_return', $1, 'never-shipped', '{}'::jsonb, 'santi')`, [R1]);
+    await q(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by, decision_id, decision)
+             VALUES ('100', 'shopify_return', $1, 'never-shipped', '{}'::jsonb, 'santi', gen_random_uuid(), '{}'::jsonb)`, [R1]);
     await expect(decide([R1])).rejects.toMatchObject({ code: "RG001" });
     expect(await q(`SELECT id FROM parcel_decisions`)).toEqual([]);
   });
@@ -259,8 +259,8 @@ describe("recordLegacyParcel", () => {
   it("a disposed row travels unowned, gets no submission and nothing reserved", async () => {
     await row(1);
     await row(2);
-    await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by)
-             VALUES (2, '100', 'not-a-return', '{}'::jsonb, 'santi')`);
+    await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision)
+             VALUES (2, '100', 'not-a-return', '{}'::jsonb, 'santi', gen_random_uuid(), '{}'::jsonb)`);
     await manifest(R1, [1, 2]);
     expect(await record(await decide([R1]))).toMatchObject({ ok: true });
     expect(priced.baskets).toEqual([[1]]);
@@ -280,8 +280,8 @@ describe("recordLegacyParcel", () => {
     const ledger = await import("@/lib/settlement/ledger");
     const original = ledger.standingReconciliations;
     const spy = vi.spyOn(ledger, "standingReconciliations").mockImplementation(async (ids: readonly number[]) => {
-      await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by)
-               VALUES (1, '100', 'paid-outside', '{}'::jsonb, 'santi') ON CONFLICT DO NOTHING`);
+      await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision)
+               VALUES (1, '100', 'paid-outside', '{}'::jsonb, 'santi', gen_random_uuid(), '{}'::jsonb) ON CONFLICT DO NOTHING`);
       return original(ids);
     });
     try {

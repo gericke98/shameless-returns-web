@@ -368,6 +368,12 @@ CREATE TABLE IF NOT EXISTS "line_dispositions" (
   "evidence" jsonb NOT NULL,
   "decided_by" text NOT NULL,
   "decided_at" timestamp with time zone NOT NULL DEFAULT now(),
+  -- F4 merge Rev 7.1 change 3: the reviewed human decision as given (its own
+  -- stable id, minted once when written; the replay key) — apart from
+  -- "evidence", what the writer read from persisted data.
+  "decision_id" uuid NOT NULL,
+  "decision" jsonb NOT NULL,
+  CONSTRAINT "line_dispositions_decision_uq" UNIQUE ("decision_id"),
   CONSTRAINT "line_dispositions_row_fk"
     FOREIGN KEY ("productsorder_id", "order_id") REFERENCES "productsorder" ("id", "order_id")
 );
@@ -419,6 +425,10 @@ CREATE TABLE IF NOT EXISTS "parcel_dispositions" (
   "evidence" jsonb NOT NULL,
   "decided_by" text NOT NULL,
   "decided_at" timestamp with time zone NOT NULL DEFAULT now(),
+  -- Rev 7.1 change 3: as line_dispositions.
+  "decision_id" uuid NOT NULL,
+  "decision" jsonb NOT NULL,
+  CONSTRAINT "parcel_dispositions_decision_uq" UNIQUE ("decision_id"),
   CONSTRAINT "parcel_dispositions_subject_uq" UNIQUE ("subject_kind", "subject_id"),
   CONSTRAINT "parcel_dispositions_disposition_check" CHECK (
        ("subject_kind" = 'shopify_return'

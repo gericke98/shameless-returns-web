@@ -57,7 +57,9 @@ describe("the F4 cutover runbook (D1-A)", () => {
     expect(stepAt("notification-dispositions")).toBeLessThan(stepAt("final-postconditions"));
     expect(stepAt("notification-dispositions")).toBeLessThan(stepAt("activation-inventory"));
     const step = CUTOVER_RUNBOOK[stepAt("notification-dispositions")] as Extract<RunbookStep, { kind: "step" }>;
-    expect(step.runs).toMatch(/registration-ops\.ts dispose-notification --notification/);
+    // Rev 7.2 Q7: the notification disposition goes through the one decision contract.
+    expect(step.runs).toMatch(/registration-ops\.ts dispose --decision/);
+    expect(step.runs).not.toMatch(/dispose-notification/);
   });
 
   it("D4-A: the activation inventory runs after the last authorized writer and again immediately before resume", () => {

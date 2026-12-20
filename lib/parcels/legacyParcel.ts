@@ -33,7 +33,8 @@ import { eq, sql, type SQL } from "drizzle-orm";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import { orders, productsOrder } from "@/db/schema";
 import type { WriteCapability } from "@/lib/server/identity";
-import { rowHolders, rowLocks, withFrozenMembers } from "./locks";
+import { orderLock, rowHolders, rowLocks, withFrozenMembers } from "./locks";
+import { decisionTouched } from "./cutover";
 import { withFrozenReturnMethod } from "./frozenReturnMethod";
 import { ownerOfRow, standingReconciliations } from "@/lib/settlement/ledger";
 import { idListOf } from "@/lib/settlement/legacyTerms";
@@ -140,6 +141,10 @@ export async function recordParcelDecision(
   ];
   const named = sql`(VALUES ${sql.join(subjects.map((x) => sql`(${x.kind}, ${x.id})`), sql`, `)}) AS v(kind, id)`;
   await writeDb(cap).transact([
+    // Rev 7.1 change 4: the order row lock first — the one every subject
+    // decision writer (dispositions.ts, link, the record writers) takes — so
+    // this check and a disposition of the same subject are serialized.
+    orderLock(input.orderId),
     sql`SELECT assert_true(NOT EXISTS (
           SELECT 1 FROM ${named}
            WHERE NOT (CASE WHEN v.kind = 'label'
@@ -288,10 +293,18 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
   const legacyLanguage = orderRecordLanguage(sql`${orderId}`);
   try {
     const results = await withFrozenMembers(() => rowHolders(ids), (holders) => writeDb(cap).transact([
-      // R3-5 (Codex F6): every submission that already holds one of the rows
-      // (an existing owner this decision links), their shipments, the parcels
-      // (the rows' live ones and this decision's), then the rows themselves.
+      // Rev 7.1 change 4: the order row first (the common first lock of every
+      // subject-decision writer); then R3-5 (Codex F6): every submission that
+      // already holds one of the rows (an existing owner this decision links),
+      // their shipments, the parcels (the rows' live ones and this
+      // decision's), then the rows themselves.
+      orderLock(orderId),
       ...rowLocks(ids, holders, [registrationId]),
+      // Rev 7.1 change 4: under the order lock, no subject this decision names
+      // is disposed (a disposition and a registration exclude each other —
+      // dispositions.ts checks the reverse under the same lock).
+      sql`SELECT assert_true(NOT ${decisionTouched(sql`d`)}, ${`decision-subject-disposed:${orderId}`})
+            FROM parcel_decisions d WHERE d.id = ${decisionId}`,
       sql`
         INSERT INTO parcel_registrations (id, order_id, origin, decision_id, amphora_return_id, locator, carrier, carrier_url, status
                                           ${schema === "final" ? sql`, email_locale, email_locale_basis` : sql``})

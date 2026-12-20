@@ -1,0 +1,505 @@
+import "server-only";
+// ONE typed disposition contract for every terminal human decision (F4 merge
+// Rev 7.1 changes 3 + 4; Rev 7.2/7.3 Q7 = A, Q8 = A):
+//
+//   registration-ops dispose --decision <file.json> [--write]
+//
+// The file holds the REVIEWED decision(s) exactly as a person approved them —
+// a stable `decision_id` (uuid, minted once when the decision was written,
+// never regenerated), the typed `target`, the `disposition`, who decided and
+// when, the facts they decided on and a note. The writer stores that decision
+// as given (`decision`) and, apart from it, what IT read from persisted data
+// (`evidence`): the human decision and the automated / captured facts stay in
+// separate columns. Each target kind keeps its own authority:
+//
+//   row              productsorder (order, Shopify return, return line,
+//                    quantity) — line_dispositions; the frozen holder locks
+//   shopify_return   the captured return (cutover_evidence: order, status)
+//   label            the captured label (cutover_evidence) and its order's
+//                    return_labels row
+//   amphora_record   the captured Amphora record (cutover_evidence)
+//   notification     the locked notification_history row (drizzle/0037)
+//
+// Exclusion and replay at the transaction boundary (change 4): every writer
+// of a subject decision — this one, `decide`, the parcel record writers and
+// `link` — takes the ORDER row lock first, then re-checks under it. Replay is
+// by `decision_id`: the same id with an equal decision is "already recorded";
+// the same id with any difference, or a different id on a target already
+// disposed, is refused. Nothing here is inferred from content, position or
+// names: the target is named by stable ids and compared with persisted facts.
+//
+// NOT "use server".
+import { sql, type SQL } from "drizzle-orm";
+import { readQuery, writeDb } from "@/db/drizzle";
+import type { SystemTarget } from "@/lib/server/identity";
+import { isReconciled } from "@/lib/submissionStates";
+import { MEMBERSHIP_CHANGED, orderLock, rowHolders, rowLocks, withFrozenMembers } from "./locks";
+import { isMappedTrackingKey, subjectRegistrations } from "./cutover";
+
+const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
+
+export const LINE_DISPOSITIONS = ["not-a-return", "paid-outside", "no-payment-decided"] as const;
+/** The per-kind vocabulary (drizzle/0018 and 0037's `parcel_dispositions_disposition_check`, Rev 7.1 change 1). */
+export const PARCEL_DISPOSITIONS = {
+  shopify_return: ["never-shipped", "historical-settled", "duplicate-record", "closed-without-refund", "declined-request"],
+  amphora_record: ["never-shipped", "historical-settled", "duplicate-record", "closed-return-parcel"],
+  label: ["never-shipped", "historical-settled", "duplicate-record", "closed-return-parcel"],
+} as const;
+export type ParcelSubjectKind = keyof typeof PARCEL_DISPOSITIONS;
+export const NOTIFICATION_DISPOSITION = "unbindable" as const;
+
+/** Q1 / Q6: a Shopify-return disposition that states the return's captured status. */
+const STATUS_ASSERTED: Readonly<Record<string, string>> = {
+  "closed-without-refund": "CLOSED",
+  "declined-request": "DECLINED",
+};
+
+/** Change 2: a physical disposition that retires the parcel, and the disposition its carried returns must have (null: any). */
+const CARRIED_RETIRED: Readonly<Record<string, string | null>> = {
+  "never-shipped": null,
+  "closed-return-parcel": "closed-without-refund",
+};
+
+/** Q8: what each physical outcome needs as AFFIRMATIVE carrier evidence. */
+const PHYSICAL_OUTCOMES: Readonly<Record<string, readonly CarrierOutcome[] | null>> = {
+  "never-shipped": ["not-shipped"],
+  "closed-return-parcel": ["shipped", "delivered", "aged-out"],
+  "historical-settled": null,
+  "duplicate-record": null,
+};
+
+export const CARRIER_OUTCOMES = ["not-shipped", "shipped", "delivered", "aged-out", "unknown"] as const;
+export type CarrierOutcome = (typeof CARRIER_OUTCOMES)[number];
+/** Who can say whether a parcel moved: a carrier's own tracking, never a warehouse receipt count (Q8). */
+export const CARRIER_SOURCES = ["correos", "ups", "dhl", "nacex", "bpost", "carrier"] as const;
+
+export type CarrierEvidence = {
+  source: (typeof CARRIER_SOURCES)[number];
+  /** The carrier number the read was for: it must be the subject's own (association, Q8). */
+  locator: string;
+  read_at: string;
+  outcome: CarrierOutcome;
+  events: string[];
+};
+
+export type DispositionTarget =
+  | {
+      kind: "row";
+      productsorder_id: number;
+      order_id: string;
+      shopify_return_gid: string | null;
+      return_line_item_gid: string | null;
+      quantity: number;
+    }
+  | { kind: "shopify_return"; order_id: string; subject_id: string }
+  | { kind: "label" | "amphora_record"; order_id: string; subject_id: string; carried_returns: string[] }
+  | { kind: "notification"; order_id: string; key: string };
+
+export type DispositionDecision = {
+  decision_id: string;
+  target: DispositionTarget;
+  disposition: string;
+  decided_by: string;
+  decided_on: string;
+  /** What the person decided on, kept as given (Q4: prior refunds, outside payments, classes, sources). */
+  facts: Record<string, unknown>;
+  note: string;
+};
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const text = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
+
+/**
+ * Parse ONE decision strictly: every field typed, no unknown field, the
+ * disposition in its kind's vocabulary. Problems, or the decision.
+ */
+export function parseDispositionDecision(raw: unknown): { ok: true; decision: DispositionDecision } | { ok: false; problems: string[] } {
+  const problems: string[] = [];
+  if (!isObject(raw)) return { ok: false, problems: ["a decision is a JSON object"] };
+  const allowed = new Set(["decision_id", "target", "disposition", "decided_by", "decided_on", "facts", "note"]);
+  for (const k of Object.keys(raw)) if (!allowed.has(k)) problems.push(`unknown field ${k}`);
+  if (!text(raw.decision_id) || !UUID.test(raw.decision_id)) problems.push("decision_id must be a uuid");
+  if (!text(raw.decided_by)) problems.push("decided_by is required");
+  if (!text(raw.decided_on) || !DATE.test(raw.decided_on)) problems.push("decided_on must be YYYY-MM-DD");
+  if (!isObject(raw.facts)) problems.push("facts must be an object");
+  if (typeof raw.note !== "string") problems.push("note must be a string");
+  if (!text(raw.disposition)) problems.push("disposition is required");
+  const t = raw.target;
+  let target: DispositionTarget | null = null;
+  if (!isObject(t)) problems.push("target must be an object");
+  else {
+    const fields = (names: string[]) => {
+      for (const k of Object.keys(t)) if (!names.includes(k)) problems.push(`target: unknown field ${k}`);
+    };
+    if (!text(t.order_id)) problems.push("target.order_id is required");
+    switch (t.kind) {
+      case "row": {
+        fields(["kind", "productsorder_id", "order_id", "shopify_return_gid", "return_line_item_gid", "quantity"]);
+        const nullableText = (v: unknown) => v === null || text(v);
+        if (!Number.isInteger(t.productsorder_id) || (t.productsorder_id as number) <= 0) problems.push("target.productsorder_id must be a positive integer");
+        if (!nullableText(t.shopify_return_gid)) problems.push("target.shopify_return_gid must be a gid or null");
+        if (!nullableText(t.return_line_item_gid)) problems.push("target.return_line_item_gid must be a gid or null");
+        if (!Number.isInteger(t.quantity) || (t.quantity as number) <= 0) problems.push("target.quantity must be a positive integer");
+        target = t as DispositionTarget;
+        if (text(raw.disposition) && !(LINE_DISPOSITIONS as readonly string[]).includes(raw.disposition)) {
+          problems.push(`disposition for a row must be one of ${LINE_DISPOSITIONS.join(", ")}`);
+        }
+        break;
+      }
+      case "shopify_return":
+        fields(["kind", "order_id", "subject_id"]);
+        if (!text(t.subject_id)) problems.push("target.subject_id is required");
+        target = t as DispositionTarget;
+        break;
+      case "label":
+      case "amphora_record":
+        fields(["kind", "order_id", "subject_id", "carried_returns"]);
+        if (!text(t.subject_id)) problems.push("target.subject_id is required");
+        if (!Array.isArray(t.carried_returns) || t.carried_returns.length === 0 || !t.carried_returns.every(text)) {
+          problems.push("target.carried_returns must name the Shopify return gid(s) this parcel carried");
+        } else if (new Set(t.carried_returns).size !== t.carried_returns.length) problems.push("target.carried_returns repeats a gid");
+        target = t as DispositionTarget;
+        break;
+      case "notification":
+        fields(["kind", "order_id", "key"]);
+        if (!text(t.key)) problems.push("target.key is required");
+        target = t as DispositionTarget;
+        if (text(raw.disposition) && raw.disposition !== NOTIFICATION_DISPOSITION) problems.push(`disposition for a notification must be ${NOTIFICATION_DISPOSITION}`);
+        break;
+      default:
+        problems.push(`target.kind must be row, shopify_return, label, amphora_record or notification`);
+    }
+    if (target && (target.kind === "shopify_return" || target.kind === "label" || target.kind === "amphora_record") && text(raw.disposition)) {
+      const vocabulary: readonly string[] = PARCEL_DISPOSITIONS[target.kind];
+      if (!vocabulary.includes(raw.disposition)) problems.push(`disposition for a ${target.kind} must be one of ${vocabulary.join(", ")}`);
+    }
+    if (target && (target.kind === "label" || target.kind === "amphora_record") && text(raw.disposition) && isObject(raw.facts)) {
+      problems.push(...physicalFactProblems(raw.disposition, raw.facts));
+    }
+  }
+  if (problems.length) return { ok: false, problems };
+  return { ok: true, decision: raw as unknown as DispositionDecision };
+}
+
+/**
+ * Q8 (Rev 7.2): a physical outcome needs AFFIRMATIVE evidence of that outcome,
+ * typed — never inferred (Amphora's received count of 0 does not say an unused
+ * label from a lost parcel). `reviewed` is the captured subject as the person
+ * saw it (re-validated against the capture at the write); `carrier_evidence`
+ * the carrier's own read; `duplicate_of` the twin a duplicate record repeats.
+ */
+function physicalFactProblems(disposition: string, facts: Record<string, unknown>): string[] {
+  const problems: string[] = [];
+  if (!isObject(facts.reviewed)) problems.push("facts.reviewed must hold the captured subject as reviewed");
+  const needed = PHYSICAL_OUTCOMES[disposition];
+  if (needed) {
+    const c = facts.carrier_evidence;
+    if (!isObject(c)) problems.push(`facts.carrier_evidence is required for ${disposition}`);
+    else {
+      if (!(CARRIER_SOURCES as readonly string[]).includes(String(c.source))) {
+        problems.push(`facts.carrier_evidence.source must be a carrier's own tracking (${CARRIER_SOURCES.join(", ")}), not ${String(c.source)}`);
+      }
+      if (!text(c.locator)) problems.push("facts.carrier_evidence.locator is required");
+      if (!text(c.read_at)) problems.push("facts.carrier_evidence.read_at is required");
+      if (!Array.isArray(c.events) || !c.events.every((e) => typeof e === "string")) problems.push("facts.carrier_evidence.events must be strings");
+      if (!(CARRIER_OUTCOMES as readonly string[]).includes(String(c.outcome))) problems.push(`facts.carrier_evidence.outcome must be one of ${CARRIER_OUTCOMES.join(", ")}`);
+      else if (!needed.includes(c.outcome as CarrierOutcome)) {
+        problems.push(`carrier outcome ${String(c.outcome)} does not support ${disposition} (needs ${needed.join(" / ")})`);
+      }
+    }
+  }
+  if (disposition === "duplicate-record") {
+    const d = facts.duplicate_of;
+    if (!isObject(d) || !text(d.subject_kind) || !text(d.subject_id)) problems.push("facts.duplicate_of {subject_kind, subject_id} is required for duplicate-record");
+  }
+  return problems;
+}
+
+/** The decision file: one decision, or an array of them. */
+export function parseDecisionFile(text: string): { ok: true; decisions: DispositionDecision[] } | { ok: false; problems: string[] } {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (error: any) {
+    return { ok: false, problems: [`not JSON: ${error?.message ?? error}`] };
+  }
+  const list = Array.isArray(raw) ? raw : [raw];
+  if (list.length === 0) return { ok: false, problems: ["the file holds no decision"] };
+  const decisions: DispositionDecision[] = [];
+  const problems: string[] = [];
+  list.forEach((item, n) => {
+    const parsed = parseDispositionDecision(item);
+    if (parsed.ok) decisions.push(parsed.decision);
+    else problems.push(...parsed.problems.map((p) => `decision ${n + 1}: ${p}`));
+  });
+  const ids = decisions.map((d) => d.decision_id);
+  if (new Set(ids).size !== ids.length) problems.push("a decision_id appears twice in the file");
+  return problems.length ? { ok: false, problems } : { ok: true, decisions };
+}
+
+export type DisposeOutcome = { decisionId: string; target: string; result: string; refused: string[] };
+
+const describeTarget = (t: DispositionTarget) =>
+  t.kind === "row" ? `row ${t.productsorder_id}` : t.kind === "notification" ? `notification ${t.order_id}` : `${t.kind} ${t.subject_id}`;
+
+const refusalOf = (error: any): string | null => {
+  const pg = error?.cause?.code ? error.cause : error;
+  if (pg?.code === "RG001") return String(pg.message);
+  return null;
+};
+
+
+/**
+ * Replay by decision id, asserted under the locks: the same id with an equal
+ * decision is a replay; the same id with anything different is refused, in
+ * EITHER disposition table (a decision id names one decision).
+ */
+const idReplayGuard = (decision: DispositionDecision) => {
+  const json = JSON.stringify(decision);
+  return sql`SELECT assert_true(NOT EXISTS (
+      SELECT 1 FROM line_dispositions d WHERE d.decision_id = ${decision.decision_id}::uuid AND d.decision IS DISTINCT FROM ${json}::jsonb
+      UNION ALL
+      SELECT 1 FROM parcel_dispositions d WHERE d.decision_id = ${decision.decision_id}::uuid AND d.decision IS DISTINCT FROM ${json}::jsonb),
+      ${`decision-id-reused:${decision.decision_id}`})`;
+};
+
+/** This exact decision is already recorded (replay): its guards are history, not re-run. */
+const recordedAlready = (table: "line_dispositions" | "parcel_dispositions", decision: DispositionDecision) =>
+  sql`EXISTS (SELECT 1 FROM ${sql.raw(table)} d WHERE d.decision_id = ${decision.decision_id}::uuid AND d.decision = ${JSON.stringify(decision)}::jsonb)`;
+
+export async function dispose(job: SystemTarget, text: string, opts: { write: boolean }): Promise<DisposeOutcome[]> {
+  const parsed = parseDecisionFile(text);
+  if (!parsed.ok) return [{ decisionId: "", target: "(file)", result: `refused: ${parsed.problems.join("; ")}`, refused: parsed.problems }];
+  const out: DisposeOutcome[] = [];
+  for (const decision of parsed.decisions) out.push(await disposeOne(job, decision, opts));
+  return out;
+}
+
+async function disposeOne(job: SystemTarget, decision: DispositionDecision, opts: { write: boolean }): Promise<DisposeOutcome> {
+  const target = describeTarget(decision.target);
+  const done = (result: string): DisposeOutcome => ({ decisionId: decision.decision_id, target, result, refused: [] });
+  const refused = (why: string): DisposeOutcome => ({ decisionId: decision.decision_id, target, result: `refused: ${why}`, refused: [why] });
+  if (!opts.write) return done(`would dispose ${target} as ${decision.disposition} (decision ${decision.decision_id})`);
+  try {
+    const t = decision.target;
+    const outcome =
+      t.kind === "row"
+        ? await writeRow(job, decision, t)
+        : t.kind === "notification"
+          ? await writeNotification(job, decision, t)
+          : await writeSubject(job, decision, t);
+    if (outcome === MEMBERSHIP_CHANGED) return refused(`${MEMBERSHIP_CHANGED} — a submission came to hold the row meanwhile; nothing was written, run it again`);
+    return done(outcome === "written" ? `disposed ${target} as ${decision.disposition}` : `${target}: decision ${decision.decision_id} was already recorded`);
+  } catch (error) {
+    const why = refusalOf(error);
+    if (why) return refused(why);
+    throw error;
+  }
+}
+
+type WriteResult = "written" | "replay" | typeof MEMBERSHIP_CHANGED;
+
+/**
+ * A row's terminal disposition: from now on nothing pays for it (Codex F2).
+ * Under the order lock, then the SAME frozen-holder locks admission takes
+ * (R3-5): refused when the target no longer equals the row as persisted, when
+ * a live submission holds the row, when an admitted (non-reconciliation)
+ * settlement operation names it, or when another decision already disposed it.
+ */
+async function writeRow(job: SystemTarget, decision: DispositionDecision, t: Extract<DispositionTarget, { kind: "row" }>): Promise<WriteResult> {
+  const po = t.productsorder_id;
+  const replay = recordedAlready("line_dispositions", decision);
+  const json = JSON.stringify(decision);
+  const frozen = await withFrozenMembers(() => rowHolders(po), (members) =>
+    writeDb(job).transact([
+      orderLock(t.order_id),
+      ...rowLocks(po, members),
+      idReplayGuard(decision),
+      sql`SELECT assert_true(NOT EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = ${po} AND d.decision_id <> ${decision.decision_id}::uuid),
+                             ${`row-already-disposed:${po}`})`,
+      // The target is the row as persisted — by its stable ids, never re-read into the decision.
+      sql`SELECT assert_true(${replay} OR EXISTS (
+            SELECT 1 FROM productsorder p
+             WHERE p.id = ${po} AND p.order_id = ${t.order_id}
+               AND p.return_id IS NOT DISTINCT FROM ${t.shopify_return_gid}
+               AND p.return_line_item_id IS NOT DISTINCT FROM ${t.return_line_item_gid}
+               AND p.quantity = ${t.quantity}), ${`decision-target-changed:row:${po}`})`,
+      sql`SELECT assert_true(${replay} OR NOT EXISTS (
+            SELECT 1 FROM submission_lines sl
+             WHERE sl.productsorder_id = ${po}
+               AND sl.submission_state IN ('awaiting_payment', 'processing', 'accepted', 'failed')), ${`row-held-by-live-submission:${po}`})`,
+      sql`SELECT assert_true(${replay} OR NOT EXISTS (
+            SELECT 1 FROM settlement_operations o JOIN return_submissions s ON s.id = o.submission_id
+             WHERE ${po} = ANY (o.members) AND NOT ${isReconciled(sql`s`)}), ${`row-has-admitted-obligation:${po}`})`,
+      sql`
+        INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision)
+        SELECT p.id, p.order_id, ${decision.disposition},
+               jsonb_build_object('source', 'productsorder', 'order_id', p.order_id, 'shopify_return_id', p.return_id,
+                                  'return_line_item_id', p.return_line_item_id, 'quantity', p.quantity,
+                                  'refunded', p.refunded),
+               ${decision.decided_by}, ${decision.decision_id}::uuid, ${json}::jsonb
+          FROM productsorder p WHERE p.id = ${po}
+        ON CONFLICT (productsorder_id) DO NOTHING
+        RETURNING productsorder_id`,
+    ])
+  );
+  if (!frozen.ok) return MEMBERSHIP_CHANGED;
+  const results = frozen.value;
+  return rowsOf(results[results.length - 1]).length ? "written" : "replay";
+}
+
+/**
+ * A discovered return / Amphora record / label that belongs to no parcel.
+ * Under the order lock: captured under THIS order; in NO registration as
+ * postcondition c counts membership (links, the recorded decisions, the
+ * Amphora id, the bound label — `subjectRegistrations`, one definition); a
+ * Shopify return's captured status when the disposition states one (Q1 / Q6);
+ * a physical subject's reviewed capture unchanged, its carrier evidence for
+ * its own carrier number (Q8), and every return it carried disposed under the
+ * same order — `closed-without-refund` for `closed-return-parcel` (change 2).
+ */
+async function writeSubject(
+  job: SystemTarget,
+  decision: DispositionDecision,
+  t: Extract<DispositionTarget, { kind: "shopify_return" | "label" | "amphora_record" }>
+): Promise<WriteResult> {
+  const kind = t.kind;
+  const id = t.subject_id;
+  const replay = recordedAlready("parcel_dispositions", decision);
+  const json = JSON.stringify(decision);
+  const captured = sql`(SELECT e.payload FROM cutover_evidence e WHERE e.subject_kind = ${kind} AND e.subject_id = ${id} AND e.order_id = ${t.order_id})`;
+  const checks: SQL[] = [
+    sql`SELECT assert_true(${replay} OR EXISTS (
+          SELECT 1 FROM cutover_evidence e WHERE e.subject_kind = ${kind} AND e.subject_id = ${id} AND e.order_id = ${t.order_id})
+          ${kind === "label" ? sql`AND EXISTS (SELECT 1 FROM return_labels l WHERE l.id::text = ${id} AND l.order_id = ${t.order_id})` : sql``},
+          ${`subject-not-of-order:${kind}:${id}`})`,
+    sql`SELECT assert_true(${replay} OR ${subjectRegistrations(sql`${kind}::text`, sql`${id}::text`, sql`${t.order_id}::text`)} = 0,
+                           ${`subject-registered:${kind}:${id}`})`,
+  ];
+  const status = STATUS_ASSERTED[decision.disposition];
+  if (kind === "shopify_return" && status) {
+    checks.push(sql`SELECT assert_true(${replay} OR ${captured} ->> 'status' = ${status},
+                                       ${`return-not-${status.toLowerCase()}:${id}`})`);
+  }
+  if (kind === "label" || kind === "amphora_record") {
+    const carried = (t as Extract<DispositionTarget, { kind: "label" | "amphora_record" }>).carried_returns;
+    const facts = decision.facts as { reviewed: unknown; carrier_evidence?: CarrierEvidence; duplicate_of?: { subject_kind: string; subject_id: string } };
+    const list = sql`(SELECT jsonb_array_elements_text(${JSON.stringify(carried)}::jsonb) AS gid)`;
+    checks.push(
+      // The capture the person reviewed is the capture now (Q8: preserved, re-validated).
+      sql`SELECT assert_true(${replay} OR ${captured} = ${JSON.stringify(facts.reviewed)}::jsonb, ${`physical-facts-changed:${kind}:${id}`})`,
+      // Every return it carried was captured under this order (the association).
+      sql`SELECT assert_true(${replay} OR NOT EXISTS (
+            SELECT 1 FROM ${list} c
+             WHERE NOT EXISTS (SELECT 1 FROM cutover_evidence e WHERE e.subject_kind = 'shopify_return' AND e.subject_id = c.gid AND e.order_id = ${t.order_id})),
+            ${`carried-return-not-of-order:${kind}:${id}`})`
+    );
+    if (CARRIED_RETIRED[decision.disposition] !== undefined) {
+      // Change 2: a parcel retired as never shipped / closed carried ONLY
+      // returns that travel in no registration and are themselves disposed
+      // under this order — `closed-without-refund` for a closed return parcel.
+      // (A duplicate or historically settled record may carry a registered
+      // return: its twin's parcel holds it.)
+      const required = CARRIED_RETIRED[decision.disposition];
+      checks.push(
+        sql`SELECT assert_true(${replay} OR NOT EXISTS (
+              SELECT 1 FROM ${list} c WHERE ${subjectRegistrations(sql`'shopify_return'::text`, sql`c.gid`, sql`${t.order_id}::text`)} > 0),
+              ${`carried-return-registered:${kind}:${id}`})`,
+        sql`SELECT assert_true(${replay} OR NOT EXISTS (
+              SELECT 1 FROM ${list} c
+               WHERE NOT EXISTS (SELECT 1 FROM parcel_dispositions x
+                                  WHERE x.subject_kind = 'shopify_return' AND x.subject_id = c.gid AND x.order_id = ${t.order_id}
+                                    ${required ? sql`AND x.disposition = ${required}` : sql``})),
+              ${`carried-return-not-disposed:${kind}:${id}`})`
+      );
+    }
+    if (facts.carrier_evidence) {
+      // The carrier read is for THIS subject's own number (association).
+      const ownNumber =
+        kind === "label"
+          ? sql`(SELECT l.tracking_number FROM return_labels l WHERE l.id::text = ${id} AND l.order_id = ${t.order_id})`
+          : sql`(${captured} ->> 'carrier_number')`;
+      checks.push(
+        sql`SELECT assert_true(${replay} OR ${ownNumber} = ${facts.carrier_evidence.locator}, ${`carrier-evidence-not-for-subject:${kind}:${id}`})`
+      );
+    }
+    if (decision.disposition === "duplicate-record" && facts.duplicate_of) {
+      checks.push(
+        sql`SELECT assert_true(${replay} OR (
+              (${facts.duplicate_of.subject_kind}::text, ${facts.duplicate_of.subject_id}::text) <> (${kind}::text, ${id}::text)
+              AND EXISTS (SELECT 1 FROM cutover_evidence e WHERE e.subject_kind = ${facts.duplicate_of.subject_kind}
+                             AND e.subject_id = ${facts.duplicate_of.subject_id} AND e.order_id = ${t.order_id})),
+              ${`duplicate-of-not-of-order:${kind}:${id}`})`
+      );
+    }
+  }
+  const results = await writeDb(job).transact([
+    orderLock(t.order_id),
+    idReplayGuard(decision),
+    sql`SELECT assert_true(NOT EXISTS (SELECT 1 FROM parcel_dispositions d
+                                        WHERE d.subject_kind = ${kind} AND d.subject_id = ${id} AND d.decision_id <> ${decision.decision_id}::uuid),
+                           ${`subject-already-disposed:${kind}:${id}`})`,
+    ...checks,
+    sql`
+      INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by, decision_id, decision)
+      SELECT e.order_id, e.subject_kind, e.subject_id, ${decision.disposition},
+             jsonb_build_object('source', 'cutover_evidence', 'captured', e.payload, 'status', e.payload ->> 'status', 'read_at', e.read_at),
+             ${decision.decided_by}, ${decision.decision_id}::uuid, ${json}::jsonb
+        FROM cutover_evidence e WHERE e.subject_kind = ${kind} AND e.subject_id = ${id} AND e.order_id = ${t.order_id}
+      ON CONFLICT (subject_kind, subject_id) DO NOTHING
+      RETURNING id`,
+  ]);
+  return rowsOf(results[results.length - 1]).length ? "written" : "replay";
+}
+
+/**
+ * Rev 4 A7 / Q7: a mapped historical notification no parcel can be bound to.
+ * Its authority is the `notification_history` row (its id = its order id),
+ * locked after the order (the binding takes the same row lock; drizzle/0037's
+ * triggers keep bound XOR disposed whatever writes): refused for an unmapped
+ * or different key, or a bound row.
+ */
+async function writeNotification(
+  job: SystemTarget,
+  decision: DispositionDecision,
+  t: Extract<DispositionTarget, { kind: "notification" }>
+): Promise<WriteResult> {
+  if (!isMappedTrackingKey(t.key)) throw Object.assign(new Error(`notification-unmapped-key:${t.order_id}`), { code: "RG001" });
+  const replay = recordedAlready("parcel_dispositions", decision);
+  const json = JSON.stringify(decision);
+  const results = await writeDb(job).transact([
+    orderLock(t.order_id),
+    sql`SELECT order_id FROM notification_history WHERE order_id = ${t.order_id} FOR UPDATE`,
+    idReplayGuard(decision),
+    sql`SELECT assert_true(NOT EXISTS (SELECT 1 FROM parcel_dispositions d
+                                        WHERE d.subject_kind = 'notification' AND d.notification_order_id = ${t.order_id}
+                                          AND d.decision_id <> ${decision.decision_id}::uuid),
+                           ${`notification-already-disposed:${t.order_id}`})`,
+    sql`SELECT assert_true(${replay} OR EXISTS (SELECT 1 FROM notification_history n
+                                                 WHERE n.order_id = ${t.order_id} AND n.key = ${t.key} AND n.registration_id IS NULL),
+                           ${`notification-not-disposable:${t.order_id}`})`,
+    sql`
+      INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, notification_order_id, disposition, evidence, decided_by, decision_id, decision)
+      SELECT n.order_id, 'notification', n.order_id, n.order_id, ${NOTIFICATION_DISPOSITION},
+             jsonb_build_object('source', 'notification_history', 'key', n.key, 'locator', n.locator,
+                                'nudge_stage', n.nudge_stage, 'copied_at', n.copied_at),
+             ${decision.decided_by}, ${decision.decision_id}::uuid, ${json}::jsonb
+        FROM notification_history n
+       WHERE n.order_id = ${t.order_id} AND n.registration_id IS NULL
+      ON CONFLICT (subject_kind, subject_id) DO NOTHING
+      RETURNING id`,
+  ]);
+  return rowsOf(results[results.length - 1]).length ? "written" : "replay";
+}
+
+/** Read-only: the recorded decision of a target, for a person (never consulted to decide). */
+export async function recordedDisposition(kind: string, id: string): Promise<{ decision_id: string; disposition: string } | null> {
+  const [row] = rowsOf(
+    kind === "row"
+      ? await readQuery(sql`SELECT decision_id::text, disposition FROM line_dispositions WHERE productsorder_id = ${Number(id)}`)
+      : await readQuery(sql`SELECT decision_id::text, disposition FROM parcel_dispositions WHERE subject_kind = ${kind} AND subject_id = ${id}`)
+  );
+  return row ? { decision_id: String(row.decision_id), disposition: String(row.disposition) } : null;
+}

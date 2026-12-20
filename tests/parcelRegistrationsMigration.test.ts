@@ -264,12 +264,12 @@ describe("drizzle/0018 parcel registrations", () => {
   });
 
   it("a line disposition is write-once", async () => {
-    await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by)
-             VALUES (1, '100', 'paid-outside', '{}', 'santi')`);
+    await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision)
+             VALUES (1, '100', 'paid-outside', '{}', 'santi', gen_random_uuid(), '{}'::jsonb)`);
     expect(await violated(q(`UPDATE line_dispositions SET disposition = 'not-a-return'`))).toMatch(/write-once/);
     expect(
-      await violated(q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by)
-                        VALUES (2, '100', 'return-recreated', '{}', 'santi')`))
+      await violated(q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision)
+                        VALUES (2, '100', 'return-recreated', '{}', 'santi', gen_random_uuid(), '{}'::jsonb)`))
     ).toMatch(/disposition_check/);
   });
 });

@@ -31,15 +31,12 @@ export async function runRegistrationOps(argv: readonly string[], mint: EntryMin
       evidence: { type: "string" },
       out: { type: "string" },
       file: { type: "string" },
+      decision: { type: "string" },
       order: { type: "string" },
       registration: { type: "string" },
       submission: { type: "string" },
       attempt: { type: "string" },
       return: { type: "string" },
-      row: { type: "string" },
-      kind: { type: "string" },
-      subject: { type: "string" },
-      disposition: { type: "string" },
       sku: { type: "string" },
       rows: { type: "string" },
       shortfall: { type: "string" },
@@ -47,7 +44,6 @@ export async function runRegistrationOps(argv: readonly string[], mint: EntryMin
       locator: { type: "string" },
       carrier: { type: "string" },
       investigation: { type: "string" },
-      notification: { type: "string" },
       stage: { type: "string" },
       resolution: { type: "string" },
       command: { type: "string" },
@@ -89,14 +85,13 @@ export async function runRegistrationOps(argv: readonly string[], mint: EntryMin
     case "link":
       result = await ops.link(job, { registrationId: need(v.registration, "registration"), submissionId: need(v.submission, "submission"), shopifyReturnId: need(v.return, "return"), by, evidence }, write);
       break;
-    case "dispose":
-      result = v.row
-        ? await ops.disposeRow(job, { productsorderId: Number(v.row), disposition: need(v.disposition, "disposition"), by, evidence }, write)
-        : await ops.disposeSubject(job, { orderId: need(v.order, "order"), kind: need(v.kind, "kind"), subjectId: need(v.subject, "subject"), disposition: need(v.disposition, "disposition"), by, evidence }, write);
+    case "dispose": {
+      // Rev 7.1 changes 3 + 4 / Q7: ONE interface for every terminal decision —
+      // a reviewed decision file (lib/parcels/dispositions.ts), never flags.
+      const { dispose } = await import("@/lib/parcels/dispositions");
+      result = await dispose(job, readFileSync(need(v.decision, "decision"), "utf8"), write);
       break;
-    case "dispose-notification":
-      result = await ops.disposeNotification(job, { notificationId: need(v.notification, "notification"), by, evidence }, write);
-      break;
+    }
     case "allocate":
       result = await ops.allocate(job, {
         registrationId: need(v.registration, "registration"),

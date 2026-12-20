@@ -136,3 +136,12 @@ export function rowLocks(
                            ${MEMBERSHIP_CHANGED})`,
   ];
 }
+
+/**
+ * F4 merge Rev 7.1 change 4: the ORDER row lock — the common FIRST lock of
+ * every writer of a subject decision (a disposition, a parcel decision, its
+ * record writers, `link`) and of capture and submit, so the checks each makes
+ * under it serialize against the others' writes.
+ */
+export const orderLock = (orderId: string): SQL => sql`SELECT id FROM orders WHERE id = ${orderId} FOR UPDATE`;
+

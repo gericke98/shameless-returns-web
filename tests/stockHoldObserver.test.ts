@@ -208,8 +208,8 @@ describe("ends (R3-1): every terminal clause releases; the cancellation lock doe
     [
       "disposition",
       (s) =>
-        q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by)
-           VALUES (1, $1, 'paid-outside', '{}', 'santi')`, [s.orderId]),
+        q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision)
+           VALUES (1, $1, 'paid-outside', '{}', 'santi', gen_random_uuid(), '{}'::jsonb)`, [s.orderId]),
     ],
   ];
   for (const [reason, end] of clauses) {

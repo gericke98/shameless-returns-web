@@ -274,6 +274,11 @@ export const MIRROR_ALLOWED: Record<string, Allowed> = {
     read: ["confirmed", "return_id"],
     why: "#63 D4 census (read-only): admission's legacy population, confirmed rows by their Shopify return",
   },
+  // ── F4 merge Rev 7.1 change 3 ──
+  [join("lib", "parcels", "dispositions.ts")]: {
+    read: ["return_id"],
+    why: "a row decision's target must equal the row as persisted (its Shopify return), and the evidence copies it",
+  },
 };
 
 const sortedSet = (xs: Iterable<string>) => Array.from(new Set(xs)).sort();

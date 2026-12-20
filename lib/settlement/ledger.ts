@@ -628,7 +628,7 @@ export async function insertAdmission(cap: WriteCapability, input: {
         (SELECT json_build_object('po', c.productsorder_id, 'registration', c.registration_id, 'sku', c.sku, 'outcome', c.outcome)
            FROM (${coverageSql(input.rows)}) c WHERE c.outcome <> 'covered'
           ORDER BY c.productsorder_id LIMIT 1) AS uncovered,
-        -- Codex F2: a disposed row is terminal — never admitted (disposeRow takes the same locks)
+        -- Codex F2: a disposed row is terminal — never admitted (the row disposition, lib/parcels/dispositions.ts, takes the same locks)
         (SELECT json_build_object('po', d.productsorder_id, 'disposition', d.disposition)
            FROM line_dispositions d WHERE d.productsorder_id = ANY (${allIds})
           ORDER BY d.productsorder_id LIMIT 1) AS disposed,

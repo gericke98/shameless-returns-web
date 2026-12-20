@@ -313,8 +313,8 @@ describe("receipt sweep — what is not a count is an investigation, never a cas
     await sweep();
     expect((await investigations())[0].resolved_at).toBeNull();
     // An operator's disposition is: the case closes.
-    await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by)
-             VALUES (3, '100', 'not-a-return', '{"note":"x"}', 'santi')`);
+    await q(`INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision)
+             VALUES (3, '100', 'not-a-return', '{"note":"x"}', 'santi', gen_random_uuid(), '{}'::jsonb)`);
     await sweep();
     expect((await investigations())[0]).toMatchObject({ resolution: "settled" });
   });

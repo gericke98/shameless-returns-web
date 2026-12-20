@@ -18,12 +18,11 @@
  *                         `sheet` again once the parcels are recorded: it then lists one
  *                         row per legacy submission, by id
  *   link                  --registration <id> --submission <id> --return <gid> --by --evidence
- *   dispose (a row)       --row <productsorder id> --disposition not-a-return|paid-outside|no-payment-decided --by --evidence
- *   dispose (a subject)   --order <id> --kind shopify_return|amphora_record|label --subject <id>
- *                         --disposition never-shipped|historical-settled|duplicate-record --by --evidence
- *   dispose-notification  --notification <notification_history id = its order id> --by --evidence
- *                         Rev 4 A7, after drizzle/0037: a mapped historical notification no
- *                         parcel can be bound to (postcondition l); a refusal exits 1
+ *   dispose               --decision <file.json> — Rev 7.1 changes 3 + 4 (Q7): one or more
+ *                         REVIEWED decisions (lib/parcels/dispositions.ts): a row, a
+ *                         Shopify return, an Amphora record, a label or a mapped
+ *                         notification; each with its own decision_id (replay: the same
+ *                         id and decision is "already recorded"; anything else refuses)
  *   allocate              --registration <id> --sku <sku> --rows <po,po>  (each row's whole quantity) --by --evidence
  *   awaiting-registration --registration <id> --by
  *   release-stale         --submission <id> --by

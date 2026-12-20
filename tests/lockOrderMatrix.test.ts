@@ -5,6 +5,7 @@ import { seedSubmission, planFor, admissionIdentity } from "./support/settlement
 import { line } from "./support/planFixtures";
 import { sys, vid, vsub } from "./support/verified";
 import { heldByConfirmedCancel } from "./support/cancelCommand";
+import { fileOf, rowDecision } from "./support/decisions";
 
 // F4-4a R3-5 on two (and three) real connections: every writer takes the one
 // lock order — submission → shipment(s) → registration → effect / command →
@@ -154,19 +155,20 @@ describe.skipIf(!pg16Available)("R3-5 lock order on PostgreSQL 16", () => {
     expect(out.result).toMatchObject({ admitted: true });
   });
 
-  it("a disposition takes the holder submission before the parcel and the row", async () => {
-    const { disposeRow } = await import("@/lib/parcels/ops");
+  it("a disposition takes the order, then the holder submission before the parcel and the row", async () => {
+    const { dispose } = await import("@/lib/parcels/dispositions");
     await pg16.reset();
     const s = await seedSubmission(pg16.pool as any, { lines: [line(1)] });
+    const decision = await rowDecision(pg16.pool as any, 1, "paid-outside");
     const out = await whileHeld(
       "return_submissions",
       s.id,
-      () => disposeRow(sys, { productsorderId: 1, disposition: "paid-outside", by: "santi", evidence: "x" }, { write: true }),
+      () => dispose(sys, fileOf(decision), { write: true }),
       [["parcel_registrations", s.registrationId!], ["productsorder", 1]]
     );
     expect(out.waiting).toBe(true);
     expect(out.taken).toEqual([]);
-    expect(out.result).toBe("refused: row-held-by-live-submission");
+    expect((out.result as any)[0].result).toBe("refused: row-held-by-live-submission:1");
   });
 
   it("Codex F5: the customer's final cancel takes the submission before the shipment and the parcel", async () => {

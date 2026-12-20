@@ -190,8 +190,8 @@ describe("R3-1: exchangeLineEnded — every terminal clause ends the promise, th
       "disposition",
       (s) =>
         q(
-          `INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by)
-           VALUES (1, $1, 'paid-outside', '{}', 'santi')`,
+          `INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision)
+           VALUES (1, $1, 'paid-outside', '{}', 'santi', gen_random_uuid(), '{}'::jsonb)`,
           [s.orderId]
         ),
     ],

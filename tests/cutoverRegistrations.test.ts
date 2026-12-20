@@ -5,6 +5,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyMigrations, settlementDatabase } from "./support/settlementDb";
 import { runbookMigrations } from "@/lib/cutover/runbook";
 import { sys } from "./support/verified";
+import { decisionOf, fileOf, rowDecision } from "./support/decisions";
 
 // F4-4a §6/§8 + rev 3: the cutover on PGlite fixtures of each prod shape —
 // CORREOS (label), AMPHORA, SELF with an Amphora ticket and an order-level
@@ -214,6 +215,26 @@ const payments = async (write: boolean) =>
 const final = async () => (await import("@/lib/parcels/cutover")).checkFinal();
 const ops = () => import("@/lib/parcels/ops");
 
+// Rev 7.1 changes 3 + 4: every terminal decision is a reviewed decision file
+// through `dispose --decision` (lib/parcels/dispositions.ts).
+const disposeFile = async (text: string, write = true) =>
+  (await import("@/lib/parcels/dispositions")).dispose(sys as any, text, { write });
+const disposeRow = async (po: number, disposition: string, extra: Parameters<typeof decisionOf>[2] = {}) =>
+  (await disposeFile(fileOf(await rowDecision(env.pg as any, po, disposition, extra))))[0];
+const subjectDecision = (orderId: string, kind: "shopify_return" | "amphora_record" | "label", subjectId: string, disposition: string,
+  extra: Parameters<typeof decisionOf>[2] & { carried?: string[] } = {}) =>
+  decisionOf(
+    kind === "shopify_return"
+      ? { kind, order_id: orderId, subject_id: subjectId }
+      : { kind, order_id: orderId, subject_id: subjectId, carried_returns: extra.carried ?? [] },
+    disposition,
+    extra
+  );
+const disposeSubject = async (...args: Parameters<typeof subjectDecision>) => (await disposeFile(fileOf(subjectDecision(...args))))[0];
+/** A notification decision names the mapped key the person reviewed. */
+const notificationDecision = (orderId: string, key: string, extra: Parameters<typeof decisionOf>[2] = {}) =>
+  decisionOf({ kind: "notification", order_id: orderId, key }, "unbindable", extra);
+
 /** The runbook's migrations after 0018, applied to this test's database as far as `prefix`. */
 const AFTER_0018 = runbookMigrations().slice(runbookMigrations().indexOf("0018_parcel_registrations.sql") + 1);
 let applied = 0;
@@ -291,9 +312,9 @@ const state = async () => ({
  */
 async function cutOver() {
   const { decided, imported } = await decideAndImport();
-  await (await ops()).disposeRow(sys as any, { productsorderId: 51, disposition: "not-a-return", by: "santi", evidence: "2023 order, never shipped" }, { write: true });
-  await (await ops()).disposeRow(sys as any, { productsorderId: 71, disposition: "paid-outside", by: "santi", evidence: "refunded in admin 2025-03" }, { write: true });
-  await (await ops()).disposeSubject(sys as any, { orderId: "700", kind: "shopify_return", subjectId: gid("700"), disposition: "historical-settled", by: "santi", evidence: "closed by hand" }, { write: true });
+  await disposeRow(51, "not-a-return");
+  await disposeRow(71, "paid-outside");
+  await disposeSubject("700", "shopify_return", gid("700"), "historical-settled");
   const gate = await cutover(true);
   await toPayments();
   // The sheet now lists each legacy submission: its payment is decided by its id.
@@ -494,22 +515,28 @@ describe("Rev 5 code review: capture consistency, Amphora contradictions, the cu
 
   it("P1-4: a disposition proves its subject is the order's; a second, different disposition is refused, not reported done", async () => {
     await imp(true);
-    const o = await ops();
-    const by = { by: "santi", evidence: "x" };
-    expect(await o.disposeSubject(sys as any, { orderId: "200", kind: "amphora_record", subjectId: "RET 300", disposition: "duplicate-record", ...by }, { write: true }))
+    const captured = (await q(`SELECT payload FROM cutover_evidence WHERE subject_kind = 'amphora_record' AND subject_id = 'RET 300'`))[0].payload;
+    const facts = { reviewed: captured, duplicate_of: { subject_kind: "shopify_return", subject_id: gid("300") } };
+    expect((await disposeSubject("200", "amphora_record", "RET 300", "duplicate-record", { facts, carried: [gid("300")] })).result)
       .toBe("refused: subject-not-of-order:amphora_record:RET 300");
-    expect(await o.disposeSubject(sys as any, { orderId: "300", kind: "amphora_record", subjectId: "RET 300", disposition: "duplicate-record", ...by }, { write: true }))
-      .toBe("disposed amphora_record RET 300 as duplicate-record");
-    expect(await o.disposeSubject(sys as any, { orderId: "300", kind: "amphora_record", subjectId: "RET 300", disposition: "never-shipped", ...by }, { write: true }))
-      .toBe("refused: amphora_record RET 300 is already disposed as duplicate-record");
+    const first = subjectDecision("300", "amphora_record", "RET 300", "duplicate-record", { facts, carried: [gid("300")] });
+    expect((await disposeFile(fileOf(first)))[0].result).toBe("disposed amphora_record RET 300 as duplicate-record");
+    // Replay by decision id (change 4): the same decision is already recorded; the same id changed is refused.
+    expect((await disposeFile(fileOf(first)))[0]).toMatchObject({ result: `amphora_record RET 300: decision ${first.decision_id} was already recorded`, refused: [] });
+    expect((await disposeFile(fileOf({ ...first, note: "edited" })))[0].result).toBe(`refused: decision-id-reused:${first.decision_id}`);
+    // A different decision on a disposed subject is refused, not reported done.
+    expect((await disposeSubject("300", "amphora_record", "RET 300", "historical-settled", { facts: { reviewed: captured }, carried: [gid("300")] })).result)
+      .toBe("refused: subject-already-disposed:amphora_record:RET 300");
   });
 
   it("P1-4: a decision some of whose subjects were disposed is held (partially-disposed), never recorded", async () => {
     await imp(true);
     const { recordParcelDecision } = await import("@/lib/parcels/legacyParcel");
     await recordParcelDecision(sys as any, { orderId: "300", payload: { returns: [gid("300")], method: "AMPHORA", amphoraReturnId: "RET 300", labelId: null }, decidedBy: "santi", evidence: {} });
-    expect(await (await ops()).disposeSubject(sys as any, { orderId: "300", kind: "amphora_record", subjectId: "RET 300", disposition: "duplicate-record", by: "santi", evidence: "x" }, { write: true }))
-      .toBe("disposed amphora_record RET 300 as duplicate-record");
+    // The decision is recorded but not yet in a registration: a person may still dispose one of its subjects.
+    const captured = (await q(`SELECT payload FROM cutover_evidence WHERE subject_kind = 'amphora_record' AND subject_id = 'RET 300'`))[0].payload;
+    expect((await disposeSubject("300", "amphora_record", "RET 300", "historical-settled", { facts: { reviewed: captured }, carried: [gid("300")] })).result)
+      .toBe("disposed amphora_record RET 300 as historical-settled");
     const report = await (await cut()).runRegistrationRecord(sys as any, { write: true, order: "300" });
     expect(report.decisions.map((d) => [d.orderId, d.outcome])).toEqual([["300", "held:partially-disposed"]]);
     expect(report.ok).toBe(false);
@@ -822,11 +849,11 @@ describe("cutover-registrations — the decided cutover", () => {
     await q(`UPDATE orders SET last_tracking_key = 'received', last_tracking_locator = 'X' WHERE id = '300'`);
     await q(`UPDATE orders SET last_tracking_key = 'devuelto' WHERE id = '410'`);
     await decideAndImport();
-    await (await ops()).disposeRow(sys as any, { productsorderId: 51, disposition: "not-a-return", by: "santi", evidence: "e" }, { write: true });
-    await (await ops()).disposeRow(sys as any, { productsorderId: 71, disposition: "paid-outside", by: "santi", evidence: "e" }, { write: true });
-    await (await ops()).disposeSubject(sys as any, { orderId: "700", kind: "shopify_return", subjectId: gid("700"), disposition: "historical-settled", by: "santi", evidence: "e" }, { write: true });
+    await disposeRow(51, "not-a-return");
+    await disposeRow(71, "paid-outside");
+    await disposeSubject("700", "shopify_return", gid("700"), "historical-settled");
     await toPayments();
-    const { bind, parseSheet, disposeNotification } = await ops();
+    const { bind, parseSheet } = await ops();
     // 300's history is not bound (the operator cleared the prefilled confirmation).
     await bind(sys as any, await csvOf(parseSheet(await operatorSheet()).map((r) => (r.order_id === "300" ? { ...r, notification: "" } : r))), "santi", { write: true });
     await advanceThrough(lastMigration());
@@ -837,23 +864,28 @@ describe("cutover-registrations — the decided cutover", () => {
     for (const e of Object.values(record.expected)) e!.why = "reviewed";
     expect(judgeActivation(await takeInventory(), record).ownershipGaps).toEqual([{ postcondition: "l", ...L }]);
 
-    const dispose = async (notificationId: string, write = true) =>
-      (await disposeNotification(sys as any, { notificationId, by: "santi", evidence: "two parcels, customer told about neither by number" }, { write })).result;
-    // Refusals: unknown id, an unmapped key, a bound row — nothing written.
-    expect(await dispose("999")).toBe("refused: no notification_history row 999");
-    expect(await dispose("410")).toMatch(/^refused: notification 410 has the unmapped key devuelto/);
-    expect(await dispose("200")).toMatch(/^refused: notification 200 is bound to registration /);
+    const note = "two parcels, customer told about neither by number";
+    const dispose = async (orderId: string, key: string, write = true) =>
+      (await disposeFile(fileOf(notificationDecision(orderId, key, { note })), write))[0].result;
+    // Refusals: unknown id, an unmapped key, a bound row, a key other than the row's — nothing written.
+    expect(await dispose("999", "received")).toBe("refused: notification-not-disposable:999");
+    expect(await dispose("410", "devuelto")).toBe("refused: notification-unmapped-key:410");
+    expect(await dispose("200", "in_transit")).toBe("refused: notification-not-disposable:200");
+    expect(await dispose("300", "in_transit")).toBe("refused: notification-not-disposable:300");
     // Dry by default.
-    expect(await dispose("300", false)).toBe("would dispose notification 300 (key received) as unbindable");
+    expect(await dispose("300", "received", false)).toMatch(/^would dispose notification 300 as unbindable/);
     expect(await q(`SELECT count(*)::int AS n FROM parcel_dispositions WHERE subject_kind = 'notification'`)).toEqual([{ n: 0 }]);
-    expect(await dispose("300")).toBe("disposed notification 300 as unbindable");
-    expect(await q(`SELECT order_id, subject_id, notification_order_id, disposition, decided_by, evidence ->> 'note' AS note, evidence ->> 'key' AS key
+    const decision = notificationDecision("300", "received", { note });
+    expect((await disposeFile(fileOf(decision)))[0].result).toBe("disposed notification 300 as unbindable");
+    expect(await q(`SELECT order_id, subject_id, notification_order_id, disposition, decided_by, decision ->> 'note' AS note, evidence ->> 'key' AS key,
+                           decision_id::text AS decision_id
                       FROM parcel_dispositions WHERE subject_kind = 'notification'`)).toEqual([
       { order_id: "300", subject_id: "300", notification_order_id: "300", disposition: "unbindable", decided_by: "santi",
-        note: "two parcels, customer told about neither by number", key: "received" },
+        note, key: "received", decision_id: decision.decision_id },
     ]);
-    // A duplicate is refused.
-    expect(await dispose("300")).toMatch(/^refused: notification 300 is already disposed/);
+    // The same decision again is a replay; another decision on the disposed row is refused.
+    expect((await disposeFile(fileOf(decision)))[0].refused).toEqual([]);
+    expect(await dispose("300", "received")).toBe("refused: notification-already-disposed:300");
     expect((await final()).postconditions.l).toEqual([]);
     expect((await final()).opsItems.unboundHistory).toEqual([]);
     expect(judgeActivation(await takeInventory(), record).pass).toBe(true);
@@ -867,13 +899,13 @@ describe("cutover-registrations — the decided cutover", () => {
   it("R1 round 2 (P2-1, P2-2): bound XOR disposed holds at the database whatever writes; the dry bind decides as the write; l rejects a contradiction", async () => {
     await cutOver();
     // 200's history is bound (cutOver). A disposition written past every writer is refused by 0037's trigger.
-    await expect(q(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, notification_order_id, disposition, evidence, decided_by)
-                    VALUES ('200', 'notification', '200', '200', 'unbindable', '{}', 'x')`)).rejects.toThrow(/notification-bound:200/);
+    await expect(q(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, notification_order_id, disposition, evidence, decided_by, decision_id, decision)
+                    VALUES ('200', 'notification', '200', '200', 'unbindable', '{}', 'x', gen_random_uuid(), '{}'::jsonb)`)).rejects.toThrow(/notification-bound:200/);
     // A disposed row cannot be bound by a direct write either.
     await q(`INSERT INTO notification_history (order_id, key, nudge_stage, source) VALUES ('300', 'received', 0, 'orders')
              ON CONFLICT (order_id) DO UPDATE SET key = 'received', registration_id = NULL, bound_by = NULL, bound_at = NULL`);
-    const { disposeNotification, bind, parseSheet, sheet } = await ops();
-    expect((await disposeNotification(sys as any, { notificationId: "300", by: "santi", evidence: "e" }, { write: true })).refused).toEqual([]);
+    const { bind, parseSheet, sheet } = await ops();
+    expect((await disposeFile(fileOf(notificationDecision("300", "received"))))[0].refused).toEqual([]);
     const [reg300] = await q(`SELECT id FROM parcel_registrations WHERE order_id = '300'`);
     await expect(q(`UPDATE notification_history SET registration_id = $1, bound_by = 'x', bound_at = now() WHERE order_id = '300'`, [reg300.id]))
       .rejects.toThrow(/history-disposed:300/);
@@ -895,14 +927,14 @@ describe("cutover-registrations — the decided cutover", () => {
     await q(`INSERT INTO notification_history (order_id, key, nudge_stage, source) VALUES ('300', 'received', 0, 'orders')`);
     const bad = (sql: string) => expect(q(sql)).rejects.toThrow(/parcel_dispositions_(target|disposition|notification)/);
     // A notification disposition must name its row, as its subject too.
-    await bad(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by) VALUES ('300', 'notification', '300', 'unbindable', '{}', 's')`);
-    await bad(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, notification_order_id, disposition, evidence, decided_by) VALUES ('300', 'notification', '301', '300', 'unbindable', '{}', 's')`);
+    await bad(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by, decision_id, decision) VALUES ('300', 'notification', '300', 'unbindable', '{}', 's', gen_random_uuid(), '{}'::jsonb)`);
+    await bad(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, notification_order_id, disposition, evidence, decided_by, decision_id, decision) VALUES ('300', 'notification', '301', '300', 'unbindable', '{}', 's', gen_random_uuid(), '{}'::jsonb)`);
     // Another kind names no notification, and only its own dispositions.
-    await bad(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, notification_order_id, disposition, evidence, decided_by) VALUES ('300', 'label', '7', '300', 'never-shipped', '{}', 's')`);
-    await bad(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by) VALUES ('300', 'label', '7', 'unbindable', '{}', 's')`);
+    await bad(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, notification_order_id, disposition, evidence, decided_by, decision_id, decision) VALUES ('300', 'label', '7', '300', 'never-shipped', '{}', 's', gen_random_uuid(), '{}'::jsonb)`);
+    await bad(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by, decision_id, decision) VALUES ('300', 'label', '7', 'unbindable', '{}', 's', gen_random_uuid(), '{}'::jsonb)`);
     // The reference is a real history row.
-    await bad(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, notification_order_id, disposition, evidence, decided_by) VALUES ('999', 'notification', '999', '999', 'unbindable', '{}', 's')`);
-    await q(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, notification_order_id, disposition, evidence, decided_by) VALUES ('300', 'notification', '300', '300', 'unbindable', '{}', 's')`);
+    await bad(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, notification_order_id, disposition, evidence, decided_by, decision_id, decision) VALUES ('999', 'notification', '999', '999', 'unbindable', '{}', 's', gen_random_uuid(), '{}'::jsonb)`);
+    await q(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, notification_order_id, disposition, evidence, decided_by, decision_id, decision) VALUES ('300', 'notification', '300', '300', 'unbindable', '{}', 's', gen_random_uuid(), '{}'::jsonb)`);
   }, 30_000);
 
   it("Q4: history bound to one parcel cannot be bound to another of the order", async () => {
@@ -1004,11 +1036,11 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
   it("(c) Codex F7: a return in a registration AND disposed is not exactly one", async () => {
     // Rev 5 code review (P1-4): the command refuses it (the return travels in a recorded registration)…
     expect(
-      await (await ops()).disposeSubject(sys as any, { orderId: "300", kind: "shopify_return", subjectId: gid("300"), disposition: "duplicate-record", by: "santi", evidence: "x" }, { write: true })
+      (await disposeSubject("300", "shopify_return", gid("300"), "duplicate-record")).result
     ).toMatch(/^refused: subject-registered/);
     // …so the violation is seeded directly, and c still reports it.
-    await q(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by)
-             VALUES ('300', 'shopify_return', $1, 'duplicate-record', '{}'::jsonb, 'santi')`, [gid("300")]);
+    await q(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by, decision_id, decision)
+             VALUES ('300', 'shopify_return', $1, 'duplicate-record', '{}'::jsonb, 'santi', gen_random_uuid(), '{}'::jsonb)`, [gid("300")]);
     const report = await final();
     expect(report.postconditions.c).toContainEqual(expect.objectContaining({ problem: "shopify return: 1 registrations + 1 dispositions", subject: gid("300") }));
   });
@@ -1093,8 +1125,7 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
     report = await final();
     expect(report.postconditions.i).toEqual([{ problem: "admitted residual undecided", id: 25 }]);
     // Decided: no payment, recorded with evidence.
-    expect(await (await ops()).disposeRow(sys as any, { productsorderId: 25, disposition: "no-payment-decided", by: "santi", evidence: "customer agreed" }, { write: true }))
-      .toMatch(/^disposed/);
+    expect((await disposeRow(25, "no-payment-decided", { note: "customer agreed" })).result).toMatch(/^disposed/);
     report = await final();
     expect(report.postconditions.i).toEqual([]);
   });
@@ -1133,9 +1164,9 @@ describe("D1-A: the cutover sequence, step by step", () => {
     expect(await tableExists("amphora_stock_holds")).toBe(false);
     expect(await q(`SELECT column_name FROM information_schema.columns WHERE table_name = 'return_submissions' AND column_name = 'email_locale'`)).toEqual([]);
 
-    await (await ops()).disposeRow(sys as any, { productsorderId: 51, disposition: "not-a-return", by: "santi", evidence: "e" }, { write: true });
-    await (await ops()).disposeRow(sys as any, { productsorderId: 71, disposition: "paid-outside", by: "santi", evidence: "e" }, { write: true });
-    await (await ops()).disposeSubject(sys as any, { orderId: "700", kind: "shopify_return", subjectId: gid("700"), disposition: "historical-settled", by: "santi", evidence: "e" }, { write: true });
+    await disposeRow(51, "not-a-return");
+    await disposeRow(71, "paid-outside");
+    await disposeSubject("700", "shopify_return", gid("700"), "historical-settled");
     expect((await cutover(true)).ok).toBe(true);
     await toPayments();
     await (await ops()).bind(sys as any, await operatorSheet(), "santi", { write: true });
@@ -1179,9 +1210,9 @@ describe("D1-A: the cutover sequence, step by step", () => {
     await q(`UPDATE productsorder SET refunded = true WHERE id = 22`);
     world.returns["200"] = [{ id: gid("200"), status: "OPEN", lines: manifestOf([21, 22]) }];
     await decideAndImport();
-    await (await ops()).disposeRow(sys as any, { productsorderId: 51, disposition: "not-a-return", by: "santi", evidence: "e" }, { write: true });
-    await (await ops()).disposeRow(sys as any, { productsorderId: 71, disposition: "paid-outside", by: "santi", evidence: "e" }, { write: true });
-    await (await ops()).disposeSubject(sys as any, { orderId: "700", kind: "shopify_return", subjectId: gid("700"), disposition: "historical-settled", by: "santi", evidence: "e" }, { write: true });
+    await disposeRow(51, "not-a-return");
+    await disposeRow(71, "paid-outside");
+    await disposeSubject("700", "shopify_return", gid("700"), "historical-settled");
     expect((await cutover(true)).ok).toBe(true);
     await toPayments();
     await (await ops()).bind(sys as any, await operatorSheet(), "santi", { write: true });

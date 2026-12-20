@@ -12,7 +12,8 @@ vi.mock("@/db/drizzle", async () =>
   })
 );
 
-const { verifyReaderRequest, sign, signingString } = await import("@/lib/server/pickupReaderAuth");
+const { verifyReaderRequest } = await import("@/lib/server/pickupReaderAuth");
+const { sign, signingString } = await import("@/lib/pickup/readerSignature");
 
 const SECRET = "s".repeat(40);
 const NOW = 1_797_800_000_000;

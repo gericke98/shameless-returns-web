@@ -471,6 +471,10 @@ export async function resolveReview(
     sql`UPDATE outbound_orders SET stage = 'closed', updated_at = now()
          WHERE amphora_order_id = (SELECT amphora_order_id FROM parcel_reviews WHERE id = ${reviewId})
            AND ${disposition} IN ('collected', 'returned') AND stage IN ('open', 'review')`,
+    // A person checked a review (e.g. the relabel is the same parcel) and puts it back under the reader.
+    sql`UPDATE outbound_orders SET stage = 'open', updated_at = now()
+         WHERE amphora_order_id = (SELECT amphora_order_id FROM parcel_reviews WHERE id = ${reviewId})
+           AND ${disposition} = 'reopen' AND stage = 'review'`,
   ]);
   return rows.length === 1;
 }

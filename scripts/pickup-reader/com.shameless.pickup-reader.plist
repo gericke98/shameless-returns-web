@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The pickup reader (plan 2026-12-20-pickup-point-mac-reader.md §3-4).
+  Every hour at :05 local time; launchd runs a calendar job missed during sleep
+  when the Mac wakes (launchd.plist(5), StartCalendarInterval). The server
+  decides by the Madrid clock whether there is work, so the Mac's time zone
+  does not matter. Install: scripts/pickup-reader/install.sh
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.shameless.pickup-reader</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>-lc</string>
+    <string>cd "__REPO__" &amp;&amp; npx tsx --tsconfig tsconfig.scripts.json scripts/pickup-reader/run.ts</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict><key>Minute</key><integer>5</integer></dict>
+  <key>StandardOutPath</key><string>__HOME__/Library/Logs/shameless-pickup-reader.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/Library/Logs/shameless-pickup-reader.log</string>
+</dict>
+</plist>

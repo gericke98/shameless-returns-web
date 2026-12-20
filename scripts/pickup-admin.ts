@@ -1,0 +1,85 @@
+/**
+ * Pickup-point notices, the operator's side (plan docs/superpowers/plans/
+ * 2026-12-20-pickup-point-mac-reader.md §8). Dry by default; --write applies.
+ *
+ *   go live (sets the boundary; parcels shipped before it are never read):
+ *     ... scripts/pickup-admin.ts policy --open-from 2026-12-06T00:00:00Z --by <name> [--auto-approve] [--write]
+ *   see what is waiting:
+ *     ... scripts/pickup-admin.ts list
+ *   approve named emails (only `proposed` ones move; a superseded id does nothing):
+ *     ... scripts/pickup-admin.ts approve --ids <id,id> --by <name> [--write]
+ *   resolve a review (CTT read by hand, an uncertain send, a changed reference):
+ *     ... scripts/pickup-admin.ts review --id <id> --disposition collected|returned|customer_told|no_action|reopen \
+ *           --evidence "<what you saw>" --by <name> [--write]
+ *
+ *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/pickup-admin.ts <verb> ...
+ */
+import "dotenv/config";
+import { parseArgs } from "node:util";
+
+async function main() {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      "open-from": { type: "string" },
+      "auto-approve": { type: "boolean", default: false },
+      ids: { type: "string" },
+      id: { type: "string" },
+      disposition: { type: "string" },
+      evidence: { type: "string" },
+      by: { type: "string" },
+      write: { type: "boolean", default: false },
+    },
+  });
+  const verb = positionals[0];
+  const store = await import("@/lib/server/pickupStore");
+  const { readQuery } = await import("@/db/drizzle");
+  const { sql } = await import("drizzle-orm");
+  // Its write capability, minted here (F1 spec §11): the operator running it.
+  const { systemTarget } = await import("@/lib/server/identity");
+  const job = systemTarget("pickup-admin");
+  const by = values.by?.trim();
+
+  if (verb === "list") {
+    const p = await readQuery(sql`
+      SELECT p.id, p.state, e.purpose, o.order_name, p.recipient, p.send_on, p.content->>'deadline' AS deadline,
+             p.content->'point'->>'name' AS shop
+        FROM pickup_proposals p JOIN pickup_entitlements e ON e.id = p.entitlement_id
+        JOIN outbound_orders o ON o.amphora_order_id = e.amphora_order_id
+       WHERE p.state NOT IN ('superseded') ORDER BY p.created_at DESC LIMIT 100`);
+    console.table(p.rows);
+    const r = await readQuery(sql`
+      SELECT r.id, r.reason, o.order_name, o.carrier, r.detail FROM parcel_reviews r
+        JOIN outbound_orders o USING (amphora_order_id) WHERE r.resolved_at IS NULL ORDER BY r.opened_at`);
+    console.table(r.rows);
+    return;
+  }
+  if (!by) throw new Error("--by <name> is required for every change");
+  if (verb === "policy") {
+    const from = values["open-from"] ? new Date(values["open-from"]) : null;
+    if (!from || Number.isNaN(from.getTime())) throw new Error("--open-from <ISO instant> is required");
+    console.log(`policy: auto_approve=${values["auto-approve"]} open_from=${from.toISOString()} by=${by}`);
+    if (values.write) await store.setPolicy(job, values["auto-approve"]!, by, from);
+  } else if (verb === "approve") {
+    const ids = (values.ids ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+    if (!ids.length) throw new Error("--ids <id,id> is required");
+    if (values.write) console.log(`approved: ${(await store.approveProposals(job, ids, by)).join(", ") || "(none: not proposed)"}`);
+    else console.log(`would approve: ${ids.join(", ")}`);
+  } else if (verb === "review") {
+    const d = values.disposition as any;
+    if (!values.id || !["collected", "returned", "customer_told", "no_action", "reopen"].includes(d)) {
+      throw new Error("--id and --disposition collected|returned|customer_told|no_action|reopen are required");
+    }
+    if (!values.evidence?.trim()) throw new Error("--evidence is required");
+    if (values.write) console.log(`resolved: ${await store.resolveReview(job, values.id, by, d, values.evidence)}`);
+    else console.log(`would resolve ${values.id} as ${d}`);
+  } else {
+    throw new Error("verb: list | policy | approve | review");
+  }
+  if (!values.write) console.log("DRY: nothing written. Pass --write.");
+}
+
+main().catch((e) => {
+  console.error(e?.message ?? e);
+  process.exitCode = 1;
+});

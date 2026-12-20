@@ -183,3 +183,26 @@ function canonical(value: unknown): string {
 export function evidenceHash(value: unknown): string {
   return createHash("sha256").update(canonical(value)).digest("hex");
 }
+
+/** The kept copy back in GLS's own field names, for the reader to send: the server allow-lists it again. */
+export function toFoundShape(o: GlsObservation): unknown {
+  return {
+    expeditionCode: o.expeditionCode,
+    state: { code: o.stateCode, steps: o.steps, parcelShopExpirationDate: o.expirationDate },
+    parcelShop: o.parcelShop
+      ? {
+          id: o.parcelShop.id,
+          name: o.parcelShop.name,
+          type: o.parcelShop.type,
+          address: {
+            street: o.parcelShop.street,
+            postalCode: o.parcelShop.postalCode,
+            locality: o.parcelShop.locality,
+            country: o.parcelShop.country,
+          },
+          schedules: o.parcelShop.schedules,
+        }
+      : null,
+    tracking: o.events,
+  };
+}

@@ -6,21 +6,12 @@ import "server-only";
 // reader id, with a nonce never seen before (reader_nonces, claimed in the
 // same statement that checks it). Replay-protection principles as in
 // RFC 9421 §7.2.2. Node's crypto (createHmac, timingSafeEqual).
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { timingSafeEqual } from "node:crypto";
+import { sign, signingString } from "@/lib/pickup/readerSignature";
 import { verifiedByReaderSignature, type ReaderGrant } from "./identity";
 import { claimNonce } from "./pickupReaderStore";
 
 export const SKEW_MS = 5 * 60_000;
-
-/** The string both sides sign. Exported for the reader script and the tests. */
-export function signingString(method: string, path: string, timestamp: string, nonce: string, body: string): string {
-  const bodyHash = createHash("sha256").update(body).digest("hex");
-  return [method.toUpperCase(), path, timestamp, nonce, bodyHash].join("\n");
-}
-
-export function sign(secret: string, payload: string): string {
-  return createHmac("sha256", secret).update(payload).digest("hex");
-}
 
 const NONCE = /^[A-Za-z0-9_-]{16,128}$/;
 

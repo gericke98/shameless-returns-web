@@ -93,3 +93,13 @@ describe("ordering and evidence", () => {
     expect(evidenceHash({ deadline: "2026-12-26" })).not.toBe(evidenceHash({ deadline: "2026-12-27" }));
   });
 });
+
+describe("toFoundShape", () => {
+  it("round-trips through the allow-list unchanged", async () => {
+    const { toFoundShape } = await import("@/lib/pickup/glsObservation");
+    const r = allowListGls(fixture("waiting-at-shop"));
+    if (!r.ok) throw new Error(r.detail);
+    const again = allowListGls({ found: toFoundShape(r.observation) });
+    expect(again.ok && again.observation).toEqual(r.observation);
+  });
+});

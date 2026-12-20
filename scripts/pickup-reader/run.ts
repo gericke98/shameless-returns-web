@@ -1,0 +1,122 @@
+/**
+ * The pickup reader, on Santi's Mac (plan docs/superpowers/plans/
+ * 2026-12-20-pickup-point-mac-reader.md §3). launchd starts it every hour
+ * (scripts/pickup-reader/com.shameless.pickup-reader.plist); the server says
+ * whether there is anything to read.
+ *
+ * For each assigned GLS parcel: a fresh, isolated Chrome context (Playwright,
+ * real Chrome, headless) opens the carrier link the server issued and
+ * observes GLS's own `expeditions/find` response (Playwright response
+ * observation). Only the allow-listed fields leave this Mac; the consignee's
+ * phone, email and collection QR are dropped here (and again on the server).
+ * A page that is not GLS's answer — a challenge, a block, a timeout — is
+ * reported as a read failure and never worked around. It never emails
+ * anyone and never writes to Shopify.
+ *
+ * Config: ~/.config/shameless/pickup-reader.env (chmod 600):
+ *   PICKUP_READER_URL=https://<returns-web host>
+ *   PICKUP_READER_ID=<id the server expects>
+ *   PICKUP_READER_SECRET=<shared secret, ≥ 32 chars>
+ *
+ *   npx tsx --tsconfig tsconfig.scripts.json scripts/pickup-reader/run.ts [--dry]
+ */
+import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { parseArgs } from "node:util";
+import { chromium, type Browser } from "playwright";
+import { allowListGls, toFoundShape } from "@/lib/pickup/glsObservation";
+import { sign, signingString } from "@/lib/pickup/readerSignature";
+
+type Item = { orderId: string; carrier: string; url: string };
+
+function loadConfig() {
+  const file = join(homedir(), ".config", "shameless", "pickup-reader.env");
+  const env: Record<string, string> = {};
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    const m = line.match(/^\s*([A-Z_]+)\s*=\s*(.*)\s*$/);
+    if (m) env[m[1]] = m[2].replace(/^["']|["']$/g, "");
+  }
+  for (const k of ["PICKUP_READER_URL", "PICKUP_READER_ID", "PICKUP_READER_SECRET"]) {
+    if (!env[k]) throw new Error(`${file}: ${k} is missing`);
+  }
+  return { base: env.PICKUP_READER_URL.replace(/\/+$/, ""), id: env.PICKUP_READER_ID, secret: env.PICKUP_READER_SECRET };
+}
+
+async function signedFetch(cfg: ReturnType<typeof loadConfig>, method: "GET" | "POST", path: string, body = "") {
+  const ts = String(Date.now());
+  const nonce = randomBytes(18).toString("base64url");
+  const signature = sign(cfg.secret, signingString(method, path, ts, nonce, body));
+  const res = await fetch(`${cfg.base}${path}`, {
+    method,
+    headers: {
+      "content-type": "application/json",
+      "x-reader-id": cfg.id,
+      "x-reader-timestamp": ts,
+      "x-reader-nonce": nonce,
+      "x-reader-signature": signature,
+    },
+    ...(method === "POST" ? { body } : {}),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) throw new Error(`${method} ${path}: HTTP ${res.status}`);
+  return res.json();
+}
+
+type ReadResult = { kind: "observed"; found: unknown } | { kind: "failed"; detail: string };
+
+async function readGls(browser: Browser, url: string): Promise<ReadResult> {
+  const context = await browser.newContext({ locale: "es-ES", timezoneId: "Europe/Madrid" });
+  try {
+    const page = await context.newPage();
+    const answer = page
+      .waitForResponse((r) => r.url().startsWith("https://api.consignee.gls-spain.es/api/v5/expeditions/find"), { timeout: 30_000 })
+      .catch(() => null);
+    const nav = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => null);
+    if (!nav || nav.status() >= 400) return { kind: "failed", detail: `page HTTP ${nav?.status() ?? "no answer"}` };
+    const res = await answer;
+    if (!res) return { kind: "failed", detail: "GLS did not answer expeditions/find (challenge, block or timeout)" };
+    if (res.status() !== 200) return { kind: "failed", detail: `expeditions/find HTTP ${res.status()}` };
+    const kept = allowListGls(await res.json().catch(() => null));
+    if (!kept.ok) return { kind: "failed", detail: kept.detail };
+    return { kind: "observed", found: toFoundShape(kept.observation) };
+  } finally {
+    await context.close();
+  }
+}
+
+async function main() {
+  const { values } = parseArgs({ options: { dry: { type: "boolean", default: false } } });
+  const cfg = loadConfig();
+  const { work } = (await signedFetch(cfg, "GET", "/api/pickup/work")) as { work: { runId: string; madridDate: string; items: Item[] } | null };
+  if (!work || work.items.length === 0) {
+    console.log(`[pickup-reader] nothing to read${work ? ` (run ${work.madridDate})` : ""}`);
+    return;
+  }
+  console.log(`[pickup-reader] run ${work.madridDate}: ${work.items.length} parcel(s)`);
+  const browser = await chromium.launch({ channel: "chrome", headless: true });
+  try {
+    for (const item of work.items) {
+      const result: ReadResult = item.carrier === "GLS"
+        ? await readGls(browser, item.url)
+        : { kind: "failed", detail: `carrier ${item.carrier} is not read by the Mac` };
+      const body = JSON.stringify({ runId: work.runId, orderId: item.orderId, url: item.url,
+        result: result.kind === "observed" ? { kind: "observed", carrier: "GLS", found: result.found } : result });
+      if (values.dry) {
+        console.log(`[pickup-reader] DRY ${item.orderId}: ${result.kind}${result.kind === "failed" ? ` (${result.detail})` : ""}`);
+      } else {
+        const out = await signedFetch(cfg, "POST", "/api/pickup/observations", body);
+        console.log(`[pickup-reader] ${item.orderId}: ${result.kind}, recorded=${out.recorded}`);
+      }
+      await new Promise((r) => setTimeout(r, 2_000));
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+main().catch((error) => {
+  console.error(`[pickup-reader] ${error?.message ?? error}`);
+  process.exitCode = 1;
+});

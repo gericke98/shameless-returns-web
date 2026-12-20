@@ -377,7 +377,8 @@ describe("standing records hold every payer (D1/D2 = A)", () => {
 
   it("R3-1: an approved (money-only) exchange line gets no Amphora hold — its line is ended by the approval", async () => {
     facts();
-    await seedRow(7, { action: "CAMBIO", newVariant: "gid://shopify/ProductVariant/42", refunded: false });
+    // Rev 7 B1 (D1 = B): a money approval is for a SETTLED line (the reconciliation found it refunded).
+    await seedRow(7, { action: "CAMBIO", newVariant: "gid://shopify/ProductVariant/42", refunded: true });
     const { recordApprovedLegacySubmission } = await import("@/lib/settlement/legacy");
     expect(await recordApprovedLegacySubmission(sys, [approval(7)])).toMatchObject({ ok: true });
     expect(await q(`SELECT action FROM submission_lines`)).toEqual([{ action: "CAMBIO" }]);
@@ -490,6 +491,72 @@ describe("an approved payment is the amount Santi stated (D1/D2, 30 Oct)", () =>
     return recordApprovedLegacySubmission(sys, [approval(id, over)]);
   };
 
+  // Rev 7.1 change 6 / Q9: a re-run resumes persisted approval GROUPS by their submission, before fresh eligibility.
+  describe("residual approvals resume by persisted group (Q9)", () => {
+    const file = (ids: number[], amountCents = 2000) => ids.map((productsorderId) => ({ productsorderId, amountCents, approvedBy: "santi" }));
+    const deps = (admitted: Array<[string, number[]]>, population: number[]) => ({
+      fresh: (r: { productsorderId: number }) =>
+        population.includes(r.productsorderId)
+          ? { ok: true as const, basis: "unpaid" as const, capCents: 5000, group: "100|ret" }
+          : { ok: false as const, reason: "not in this run's population" },
+      admit: async (submissionId: string, ids: number[]) => {
+        admitted.push([submissionId, ids]);
+        return { ok: true as const, admitted: ids };
+      },
+    });
+
+    it("crash after the acceptance commits, before admit: the re-run resumes the WHOLE two-line group and admits it; nothing is recorded twice", async () => {
+      shopify("CLOSED", 1, [20, 21]);
+      await seedRow(20);
+      await seedRow(21);
+      const { runResidualApprovals } = await import("@/lib/settlement/residualApprovals");
+      // The first run: the acceptance commits, then the process dies before admit.
+      const dying = await runResidualApprovals(sys, file([20, 21]), {
+        ...deps([], [20, 21]),
+        admit: async () => {
+          throw new Error("killed");
+        },
+      }, { write: true }).catch((e) => e);
+      expect(String(dying)).toMatch(/killed/);
+      const [{ id: submission }] = await q(`SELECT id::text AS id FROM return_submissions WHERE provenance = 'legacy' AND state = 'accepted'`);
+      // The re-run: the rows are now owned, so this run's population no longer has them — the persisted group resumes.
+      const admitted: Array<[string, number[]]> = [];
+      const run = await runResidualApprovals(sys, file([20, 21]), deps(admitted, []), { write: true });
+      expect(run).toMatchObject({ ok: true, groups: [{ source: "persisted", rows: [20, 21], submissionId: submission, refused: [] }] });
+      expect(admitted).toEqual([[submission, [20, 21]]]);
+      expect(await q(`SELECT count(*)::int AS n FROM return_submissions WHERE provenance = 'legacy'`)).toEqual([{ n: 1 }]);
+      expect(await q(`SELECT count(*)::int AS n FROM settlement_approvals`)).toEqual([{ n: 2 }]);
+      expect(await q(`SELECT count(*)::int AS n FROM parcel_decisions WHERE payload ->> 'kind' = 'approval'`)).toEqual([{ n: 1 }]);
+    });
+
+    it("a file naming PART of a persisted group is refused whole, nothing written; a mixed file resumes the persisted group and records the fresh one", async () => {
+      shopify("CLOSED", 1, [20, 21, 22]);
+      await seedRow(20);
+      await seedRow(21);
+      await seedRow(22);
+      const { recordApprovedLegacySubmission } = await import("@/lib/settlement/legacy");
+      const first = await recordApprovedLegacySubmission(sys, [20, 21].map((id) => approval(id, { amountCents: 2000 })));
+      expect(first.ok).toBe(true);
+      const { runResidualApprovals } = await import("@/lib/settlement/residualApprovals");
+      const partial = await runResidualApprovals(sys, file([20]), deps([], []), { write: true });
+      expect(partial).toEqual({ ok: false, refused: [expect.stringMatching(/rows 20,21: the file lacks 21$/)] });
+      // A changed amount on a persisted row is the resume's refusal (exit 1), never a second approval.
+      const changed = await runResidualApprovals(sys, [...file([20]), { productsorderId: 21, amountCents: 2100, approvedBy: "santi" }], deps([], []), { write: true });
+      expect(changed).toMatchObject({ ok: true, groups: [{ source: "persisted", refused: ["approval-differs:21"] }] });
+      const admitted: Array<[string, number[]]> = [];
+      const mixed = await runResidualApprovals(sys, file([20, 21, 22]), deps(admitted, [22]), { write: true });
+      expect(mixed).toMatchObject({
+        ok: true,
+        groups: [
+          { source: "persisted", rows: [20, 21], submissionId: (first as any).submissionId, refused: [] },
+          { source: "fresh", rows: [22], refused: [] },
+        ],
+      });
+      expect(admitted.map(([, ids]) => ids)).toEqual([[20, 21], [22]]);
+      expect(await q(`SELECT count(*)::int AS n FROM settlement_approvals`)).toEqual([{ n: 3 }]);
+    });
+  });
+
   it("records the approval with its submission; that line pays exactly the stated amount", async () => {
     shopify("CLOSED", 1);
     await seedRow(20);
@@ -507,7 +574,7 @@ describe("an approved payment is the amount Santi stated (D1/D2, 30 Oct)", () =>
     ]);
   });
 
-  it("T9.2 (e): a line a live submission holds is refused by the database — a held refusal, nothing recorded", async () => {
+  it("T9.2 (e) / Rev 7.1 change 7: a line a live (processing) submission OWNS is refused — a held refusal, nothing recorded", async () => {
     shopify("CLOSED", 1);
     await seedRow(20);
     // A portal submission in processing holds row 20 (drizzle/0017 one holder).
@@ -516,9 +583,10 @@ describe("an approved payment is the amount Santi stated (D1/D2, 30 Oct)", () =>
        stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at)
        VALUES ('es', 'request', '44444444-4444-4444-8444-444444444444', '100', 'processing', 'refund', 'CORREOS', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, now())`);
     await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action,
-       returned_cents, replacement_cents, pay_cents, stripe_funded_cents)
-       VALUES ('44444444-4444-4444-8444-444444444444', 'processing', 20, '720', 1, 'DEVOLUCIÓN', 0, 0, 0, 0)`);
-    expect(await approve(20)).toEqual({ ok: false, held: "line-held-by-another-submission" });
+       returned_cents, replacement_cents, pay_cents, stripe_funded_cents, carried_cents)
+       VALUES ('44444444-4444-4444-8444-444444444444', 'processing', 20, '720', 1, 'DEVOLUCIÓN', 0, 0, 0, 0, 0)`);
+    // Ownership (R2 OWN: processing / accepted / failed), not settlement eligibility, decides it.
+    expect(await approve(20)).toEqual({ ok: false, held: "already-in-submission:20" });
     expect(await q(`SELECT state FROM return_submissions`)).toEqual([{ state: "processing" }]);
     expect(await q(`SELECT * FROM settlement_approvals`)).toEqual([]);
   });
@@ -1151,15 +1219,15 @@ describe("an operator funds one legacy exchange line from its pre-S1 session (Sa
     // W4 approved 500 of cs_old for another basket's exchange line.
     const w4 = async (cents: number, po: number) => {
       const [{ id }] = await q(
-        `INSERT INTO return_submissions (order_id, state, provenance, tender, return_method, return_leg_cents,
+        `INSERT INTO return_submissions (email_locale, email_locale_basis, order_id, state, provenance, tender, return_method, return_leg_cents,
            outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
            stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at)
-         VALUES ('100', 'accepted', 'legacy', 'refund', 'CORREOS', 0, 0, 0, 5000, 5000, 0, 0, 0, 0, 0, now()) RETURNING id`
+         VALUES ('es', 'request', '100', 'accepted', 'legacy', 'refund', 'CORREOS', 0, 0, 0, 5000, 5000, 0, 0, 0, 0, 0, now()) RETURNING id`
       );
       await q(
-        `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action, new_variant_id,
+        `INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action, new_variant_id,
            returned_cents, replacement_cents, pay_cents, stripe_funded_cents, carried_cents)
-         VALUES ($1, $2, $3, 1, 'CAMBIO', '42', 5000, 5000, 0, $4, 5000)`,
+         VALUES ($1, 'accepted', $2, $3, 1, 'CAMBIO', '42', 5000, 5000, 0, $4, 5000)`,
         [id, po, String(700 + po), cents]
       );
       await q(

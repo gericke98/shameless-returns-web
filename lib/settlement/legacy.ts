@@ -39,6 +39,7 @@ import {
   type LegacyOrder,
 } from "./legacyTerms";
 import { liveParcelOfRow } from "@/lib/parcels/legacyParcel";
+import { orderLock, rowHolders, rowLocks, withFrozenMembers } from "@/lib/parcels/locks";
 import { withFrozenReturnMethod } from "@/lib/parcels/frozenReturnMethod";
 import { holdStartStatement } from "@/lib/stockHolds/start";
 import { noSkuAlert, replacementsOf } from "@/lib/stockHolds/replacements";
@@ -58,6 +59,9 @@ type Order = LegacyOrder;
  * refusal (Rev 5 R5-2a); any other violation is a defect and throws.
  */
 function namedRefusal(error: any): string | null {
+  // Rev 7 B3: a guard re-checked under the locks refused (assert_true, RG001).
+  const pg = error?.cause?.code ? error.cause : error;
+  if (pg?.code === "RG001") return String(pg.message);
   const code = error?.code ?? error?.cause?.code;
   const constraint = error?.constraint ?? error?.cause?.constraint;
   if (code === "23505" && constraint === "submission_lines_one_holder") return "line-held-by-another-submission";
@@ -248,11 +252,7 @@ export async function recordApprovedLegacySubmission(cap: WriteCapability, appro
     cap_cents: a.capCents,
     approved_by: a.approvedBy,
   }));
-  const accepted = await acceptApproved(cap, { order, terms: built.terms, records, approvedBy: approvals[0].approvedBy });
-  if (!accepted.ok) return accepted;
-  const { submissionId } = accepted;
-  const recorded = await submissionOfRow(ids[0]);
-  return recorded === submissionId ? { ok: true, submissionId } : { ok: false, held: "legacy-not-recorded" };
+  return acceptApproved(cap, { order, terms: built.terms, records, approvedBy: approvals[0].approvedBy });
 }
 
 type ApprovalRecord = {
@@ -266,53 +266,40 @@ type ApprovalRecord = {
 /**
  * The one writer of an ACCEPTED legacy submission (F4 merge Rev 6 R6-2,
  * parcel-linked; Rev 7.1 change 7: module-private — its only entry is
- * `recordApprovedLegacySubmission`, and its locks, guard and audit are built
+ * `recordApprovedLegacySubmission`, and its locks, guards and audit are built
  * here, never passed in). W4's writer is retired (Rev 7 Q2 = A).
  *
  * The rows must travel in exactly ONE live parcel (a recorded parcel
  * decision, lib/parcels/legacyParcel.ts): the approval is the human decision
- * that links the new submission to it. In ONE non-interactive transaction:
- * the locks, the approval's `parcel_decisions` row, then ONE statement — the
- * submission and its lines (`legacySubmissionCtes`, approved terms only,
- * inserted only when the ownership guards hold), its link, its shipment (the
- * parcel's method), the rows' parcel lines owned, the `settlement_approvals`
- * rows and the final SELECT — then the stock holds of its exchange lines
- * (R2-1: every acceptance writer) and, in the same transaction, the no-SKU
- * alert.
+ * that links the new submission to it.
+ *
+ * Rev 7 B3 (Codex r2 B3): F4's real lock protocol, in ONE non-interactive
+ * transaction — the order row (the common first lock, Rev 7.1 change 4),
+ * then `withFrozenMembers` + `rowLocks`: frozen holders → their submissions →
+ * shipments → the registrations (the rows' live parcel) → the productsorder
+ * rows → the membership assertion. Under those locks every fact the approval
+ * was made on is re-checked as its own assertion (RG001, typed): the parcel
+ * is still live and still holds exactly these rows unowned; each row is the
+ * one approved (order, return, return line, quantity, confirmed) and settled;
+ * no submission owns it, no line disposition and no standing reconciliation
+ * covers it. Then the approval's `parcel_decisions` row and ONE statement —
+ * the submission and its lines, its link, its shipment, the rows' parcel
+ * lines owned and the `settlement_approvals` rows — whose final SELECT
+ * asserts every dependent CTE wrote exactly what it must (no `count = 0 OR`
+ * escape: a guard that fails raised before it). Then the stock holds of its
+ * exchange lines (R2-1) and, in the same transaction, the no-SKU alert. The
+ * acceptance writes no payment: an approved residual's payment is bound by
+ * the runbook's `residual-payments` step (A6b = B; postcondition j).
  */
 async function acceptApproved(
   cap: WriteCapability,
   approved: { order: Order; terms: ApprovedLegacyTerms; records: ApprovalRecord[]; approvedBy: string }
-): Promise<{ ok: true; submissionId: string; result: Record<string, unknown> | null } | { ok: false; held: string }> {
-  const { records } = approved;
-  const ids0 = records.map((r) => r.productsorder_id).sort((a, b) => a - b);
-  // Every approved line held by a standing record, but for the swap exception.
-  const stillHeld = sql`NOT EXISTS (
-           SELECT 1 FROM settlement_operations o
-             JOIN return_submissions rs ON rs.id = o.submission_id AND ${isReconciled(sql`rs`)}
-             JOIN jsonb_to_recordset(${JSON.stringify(records)}::jsonb) AS a(productsorder_id integer, basis text)
-               ON a.productsorder_id = ANY (o.members)
-            WHERE o.state <> 'rejected'
-              AND NOT (a.basis = 'swap' AND o.state = 'done' AND o.kind = 'exchange_order'))`;
-  const input = {
-    order: approved.order,
-    terms: approved.terms,
-    decidedBy: approved.approvedBy,
-    evidence: { approvals: records } as unknown,
-    locks: [sql`SELECT id FROM productsorder WHERE id IN ${idListOf(ids0)} FOR UPDATE`],
-    guard: stillHeld,
-    audit: sql`
-      approvals AS (
-        INSERT INTO settlement_approvals (productsorder_id, submission_id, basis, amount_cents, cap_cents, approved_by)
-        SELECT a.productsorder_id, ins.id, a.basis, a.amount_cents, a.cap_cents, a.approved_by
-          FROM ins, jsonb_to_recordset(${JSON.stringify(records)}::jsonb) AS a(
-            productsorder_id integer, basis text, amount_cents integer, cap_cents integer, approved_by text)
-        RETURNING 1
-      )`,
-    select: sql`SELECT (SELECT count(*) FROM ins)::int AS n, (SELECT count(*) FROM approvals)::int AS a`,
-  };
-  const ids = input.terms.lines.map((l) => l.productsorder_id).sort((a, b) => a - b);
+): Promise<{ ok: true; submissionId: string } | { ok: false; held: string }> {
+  const { records, order, terms } = approved;
+  const ids = terms.lines.map((l) => l.productsorder_id).sort((a, b) => a - b);
   if (ids.length === 0) return { ok: false, held: "empty-basket" };
+  const recordIds = records.map((r) => r.productsorder_id).sort((a, b) => a - b);
+  if (JSON.stringify(recordIds) !== JSON.stringify(ids)) return { ok: false, held: "approval-terms-mismatch" };
   const parcels = new Set<string>();
   for (const id of ids) {
     const parcel = await liveParcelOfRow(id);
@@ -324,35 +311,57 @@ async function acceptApproved(
   const [row] = await db.select({ returnId: productsOrder.return_id }).from(productsOrder).where(eq(productsOrder.id, ids[0]));
   const returnId = String(row?.returnId ?? "");
   const skus = await replacementsOf(
-    input.terms.lines.map((l) => ({ productsorderId: l.productsorder_id, action: l.action, newVariantId: l.new_variant_id }))
+    terms.lines.map((l) => ({ productsorderId: l.productsorder_id, action: l.action, newVariantId: l.new_variant_id }))
   );
   if (!skus.ok) return { ok: false, held: `replacement-skus-unreadable:${skus.error}` };
   const { replacements, noSku } = skus;
   const submissionId = randomUUID();
   const decisionId = randomUUID();
-  try {
-    const results = await writeDb(cap).transact([
-      ...input.locks,
-      sql`SELECT id FROM parcel_registrations WHERE id = ${registrationId} AND state = 'live' FOR UPDATE`,
-      sql`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
-          VALUES (${decisionId}, ${input.order.id},
-                  ${JSON.stringify({ kind: "approval", registrationId, rows: ids, returns: [returnId] })}::jsonb,
-                  ${input.decidedBy}, ${JSON.stringify(input.evidence ?? null)}::jsonb)`,
-      sql`WITH ${legacySubmissionCtes(
-        input.order,
-        input.terms,
-        "accepted",
-        sql`${noOwningSubmission(ids)} AND ${noLineDisposition(ids)} AND ${input.guard}`,
-        submissionId
-      )},
+  const approvedLines = JSON.stringify(
+    terms.lines.map((l) => ({ productsorder_id: l.productsorder_id, return_line_item_id: l.return_line_item_id, quantity: l.quantity }))
+  );
+  const recordsJson = JSON.stringify(records);
+  const n = ids.length;
+  // Every approved line held by a standing record, but for the swap exception.
+  const stillHeld = sql`NOT EXISTS (
+           SELECT 1 FROM settlement_operations o
+             JOIN return_submissions rs ON rs.id = o.submission_id AND ${isReconciled(sql`rs`)}
+             JOIN jsonb_to_recordset(${recordsJson}::jsonb) AS a(productsorder_id integer, basis text)
+               ON a.productsorder_id = ANY (o.members)
+            WHERE o.state <> 'rejected'
+              AND NOT (a.basis = 'swap' AND o.state = 'done' AND o.kind = 'exchange_order'))`;
+  const refusal = (name: string) => `${name}:${ids.join(",")}`;
+  const revalidate: SQL[] = [
+    sql`SELECT assert_true(
+          EXISTS (SELECT 1 FROM parcel_registrations r WHERE r.id = ${registrationId} AND r.order_id = ${order.id} AND r.state = 'live')
+          AND (SELECT count(*) FROM parcel_lines pl
+                WHERE pl.registration_id = ${registrationId}::uuid AND pl.registration_state = 'live'
+                  AND pl.productsorder_id IN ${idListOf(ids)} AND pl.submission_id IS NULL) = ${n},
+          ${refusal(`parcel-changed:${registrationId}`)})`,
+    sql`SELECT assert_true((SELECT count(*) FROM productsorder p
+                             JOIN jsonb_to_recordset(${approvedLines}::jsonb) AS l(productsorder_id integer, return_line_item_id text, quantity integer)
+                               ON l.productsorder_id = p.id
+                            WHERE p.order_id = ${order.id} AND p.return_id = ${returnId} AND p.confirmed = true
+                              AND p.return_line_item_id = l.return_line_item_id AND p.quantity = l.quantity) = ${n},
+                           ${refusal("row-changed")})`,
+    sql`SELECT assert_true((SELECT count(*) FROM productsorder p
+                            WHERE p.id IN ${idListOf(ids)}
+                              AND (p.refunded IS TRUE
+                                   OR EXISTS (SELECT 1 FROM settlement_operations o WHERE o.state = 'done' AND p.id = ANY (o.members)))) = ${n},
+                           ${refusal("unsettled-row")})`,
+    sql`SELECT assert_true(${noOwningSubmission(ids)}, ${refusal("already-in-submission")})`,
+    sql`SELECT assert_true(${noLineDisposition(ids)}, ${refusal("row-disposed")})`,
+    sql`SELECT assert_true(${stillHeld}, ${refusal("reconciliation-standing")})`,
+  ];
+  const accept = sql`WITH ${legacySubmissionCtes(order, terms, "accepted", sql`true`, submissionId)},
         link AS (
           INSERT INTO registration_links (registration_id, submission_id, order_id, shopify_return_id, decided_by, decision_id)
-          SELECT ${registrationId}::uuid, ins.id, ${input.order.id}, ${returnId}, ${input.decidedBy}, ${decisionId}::uuid FROM ins
+          SELECT ${registrationId}::uuid, ins.id, ${order.id}, ${returnId}, ${approved.approvedBy}, ${decisionId}::uuid FROM ins
           RETURNING 1
         ),
         sh AS (
           INSERT INTO return_shipments (submission_id, order_id, method, registration_id)
-          SELECT ins.id, ${input.order.id},
+          SELECT ins.id, ${order.id},
                  -- How the parcel travels: the legacy decision's method; a
                  -- lifecycle parcel's one lifecycle shipment's.
                  (SELECT CASE WHEN r.origin = 'legacy' THEN d.payload ->> 'method'
@@ -375,22 +384,45 @@ async function acceptApproved(
              AND pl.productsorder_id IN ${idListOf(ids)} AND pl.submission_id IS NULL
           RETURNING 1
         ),
-        ${input.audit}
-        ${input.select}`,
-      holdStartStatement(submissionId, input.order.id, replacements, sql`true`),
-      // Rev 5 R5-2a: the no-SKU alert commits WITH the acceptance it reports.
-      ...(noSku.length > 0
-        ? [opsAlertStatement(noSkuAlert(input.order.id, noSku), sql`EXISTS (SELECT 1 FROM return_submissions WHERE id = ${submissionId})`)]
-        : []),
-    ]);
-    if (noSku.length > 0 && (await submissionOfRow(ids[0])) === submissionId) noteQueued(noSkuAlert(input.order.id, noSku));
-    const index = input.locks.length + 2;
-    return { ok: true, submissionId, result: results[index]?.[0] ?? null };
+        approvals AS (
+          INSERT INTO settlement_approvals (productsorder_id, submission_id, basis, amount_cents, cap_cents, approved_by)
+          SELECT a.productsorder_id, ins.id, a.basis, a.amount_cents, a.cap_cents, a.approved_by
+            FROM ins, jsonb_to_recordset(${recordsJson}::jsonb) AS a(
+              productsorder_id integer, basis text, amount_cents integer, cap_cents integer, approved_by text)
+          RETURNING 1
+        )
+      -- B3: every dependent write happened exactly — asserted from RETURNING.
+      SELECT assert_true(
+               (SELECT count(*) FROM ins) = 1 AND (SELECT count(*) FROM lines) = ${n}
+               AND (SELECT count(*) FROM link) = 1 AND (SELECT count(*) FROM sh) = 1
+               AND (SELECT count(*) FROM own) = ${n} AND (SELECT count(*) FROM approvals) = ${records.length},
+               ${refusal("acceptance-incomplete")})`;
+  try {
+    const frozen = await withFrozenMembers(() => rowHolders(ids), (holders) =>
+      writeDb(cap).transact([
+        orderLock(order.id),
+        ...rowLocks(ids, holders, [registrationId]),
+        ...revalidate,
+        sql`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
+            VALUES (${decisionId}, ${order.id},
+                    ${JSON.stringify({ kind: "approval", registrationId, rows: ids, returns: [returnId] })}::jsonb,
+                    ${approved.approvedBy}, ${JSON.stringify({ approvals: records })}::jsonb)`,
+        accept,
+        holdStartStatement(submissionId, order.id, replacements, sql`true`),
+        // Rev 5 R5-2a: the no-SKU alert commits WITH the acceptance it reports.
+        ...(noSku.length > 0
+          ? [opsAlertStatement(noSkuAlert(order.id, noSku), sql`EXISTS (SELECT 1 FROM return_submissions WHERE id = ${submissionId})`)]
+          : []),
+      ])
+    );
+    if (!frozen.ok) return { ok: false, held: frozen.refused };
   } catch (error) {
     const refused = namedRefusal(error);
     if (refused) return { ok: false, held: refused };
     throw error;
   }
+  if (noSku.length > 0) noteQueued(noSkuAlert(order.id, noSku));
+  return { ok: true, submissionId };
 }
 
 type ApprovalRow = {
@@ -437,5 +469,20 @@ async function resumeApproval(approvals: ApprovalInput[], prior: ApprovalRow[]):
   const submissionId = Array.from(submissions)[0];
   const all = await approvalsOf(submissionId);
   if (all.size !== approvals.length) return { ok: false, held: "approval-submission-holds-other-lines" };
+  // Rev 7 B3: the persisted parcel relation is the one the acceptance wrote —
+  // the submission linked to ONE live parcel whose lines it owns, exactly these
+  // rows. (Its payment is bound by `residual-payments`, A6b = B, not here.)
+  const ids = approvals.map((a) => a.productsorderId).sort((a, b) => a - b);
+  const result: any = await readQuery(sql`
+    SELECT k.registration_id::text AS registration_id,
+           ARRAY(SELECT pl.productsorder_id FROM parcel_lines pl
+                  WHERE pl.registration_id = k.registration_id AND pl.registration_state = 'live'
+                    AND pl.submission_id = k.submission_id ORDER BY pl.productsorder_id) AS owned
+      FROM registration_links k JOIN parcel_registrations r ON r.id = k.registration_id AND r.state = 'live'
+     WHERE k.submission_id = ${submissionId}`);
+  const links = result?.rows ?? result ?? [];
+  if (links.length !== 1) return { ok: false, held: `approval-parcel-changed:${submissionId}` };
+  const owned = (links[0].owned as unknown[]).map(Number);
+  if (JSON.stringify(owned) !== JSON.stringify(ids)) return { ok: false, held: `approval-parcel-changed:${submissionId}` };
   return { ok: true, submissionId };
 }

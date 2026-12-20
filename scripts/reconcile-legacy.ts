@@ -378,58 +378,37 @@ async function main() {
   // The approval file's rows, decided on THIS run's population and fresh
   // reads. Run by the R1 populations at the end, and by the residual census's
   // approval invocation (R1-A6a), never after its census branch has returned.
+  // Rev 7.1 change 6 / Q9: persisted approval GROUPS resume first, by their
+  // submission (lib/settlement/residualApprovals.ts); only rows with no
+  // persisted approval are decided on THIS run's population and fresh reads.
   const runApprovals = async () => {
     if (approvalRows.length > 0) {
-      const { approvalProblem, recordApprovedLegacySubmission } = await import("@/lib/settlement/legacy");
-      const byId = new Map(out.map((o) => [o.line.productsorderId, o]));
-      type Approval = import("@/lib/settlement/legacy").ApprovalInput;
-      const approvals: Approval[] = [];
-      const refused: string[] = [];
-      for (const a of approvalRows) {
-        const o = byId.get(a.productsorderId);
-        if (!o) {
-          refused.push(`${a.productsorderId}: not in this run's population`);
-          continue;
-        }
-        const basis = rec.approvalBasisOf(o.line, o.c);
-        if (!basis.ok) {
-          refused.push(`${a.productsorderId}: ${basis.reason}`);
-          continue;
-        }
-        const approval: Approval = { ...a, basis: basis.basis, capCents: basis.capCents };
-        const problem = approvalProblem(approval);
-        if (problem) refused.push(`${a.productsorderId}: ${problem}`);
-        else approvals.push(approval);
-      }
-      if (refused.length > 0) throw new Error(`--approve-file refused, nothing approved:\n  ${refused.join("\n  ")}`);
-
-      const byGroup = new Map<string, Approval[]>();
-      for (const a of approvals) {
-        const k = rec.groupKey(byId.get(a.productsorderId)!.line);
-        (byGroup.get(k) ?? byGroup.set(k, []).get(k)!).push(a);
-      }
+      const { runResidualApprovals } = await import("@/lib/settlement/residualApprovals");
       const { admit, renderRefusal } = await import("@/lib/settlement/admission");
-      for (const group of Array.from(byGroup.values())) {
-        const ids = group.map((a) => a.productsorderId);
-        const label = group.map((a) => `${a.productsorderId}=${a.amountCents} (${a.basis}, by ${a.approvedBy})`).join(", ");
-        if (!values.write) {
-          console.error(`DRY: would record and admit ${label}`);
-          continue;
-        }
-        const sub = await recordApprovedLegacySubmission(job, group);
-        if (!sub.ok) {
-          // R1 round 2 (P2-3): a refused approval is a refusal of this command — exit 1
-          // (typed `ok: false`). A recorded group whose admission is held is durable
-          // state recovery owns, not a refusal.
-          console.error(`approved ${label} NOT recorded: ${sub.held}`);
-          process.exitCode = 1;
-          continue;
-        }
-        const admitted = await admit(job, sub.submissionId, ids);
-        console.error(
-          `approved ${label}: submission ${sub.submissionId}, ` +
-            (admitted.ok ? `admitted ${admitted.admitted.join(",")} — recovery sends it` : `held: ${renderRefusal(admitted.refusal)}`)
-        );
+      const byId = new Map(out.map((o) => [o.line.productsorderId, o]));
+      const run = await runResidualApprovals(
+        job,
+        approvalRows,
+        {
+          fresh: (a) => {
+            const o = byId.get(a.productsorderId);
+            if (!o) return { ok: false, reason: "not in this run's population" };
+            const basis = rec.approvalBasisOf(o.line, o.c);
+            if (!basis.ok) return { ok: false, reason: basis.reason };
+            return { ok: true, basis: basis.basis, capCents: basis.capCents, group: rec.groupKey(o.line) };
+          },
+          admit: async (submissionId, ids) => {
+            const admitted = await admit(job, submissionId, ids);
+            return admitted.ok ? { ok: true, admitted: admitted.admitted } : { ok: false, held: renderRefusal(admitted.refusal) };
+          },
+        },
+        { write: values.write }
+      );
+      if (!run.ok) throw new Error(`--approve-file refused, nothing approved:\n  ${run.refused.join("\n  ")}`);
+      for (const g of run.groups) {
+        console.error(values.write ? g.result : `DRY: ${g.result}`);
+        // R1 round 2 (P2-3): a refused approval is a refusal of this command — exit 1.
+        if (g.refused.length > 0) process.exitCode = 1;
       }
     }
   };

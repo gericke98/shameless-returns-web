@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
 import { pg16Available, startPg16 } from "./support/pg16";
 import { sys } from "./support/verified";
@@ -8,6 +8,9 @@ import type { EvidenceItem } from "@/lib/parcels/cutover";
 // captureOrder). An existing publication is either this very capture — then
 // nothing is written — or the new one is refused whole, never merged into it.
 // PGlite for the rule; PostgreSQL 16 for two passes at once.
+
+const http = vi.hoisted(() => ({ request: vi.fn() }));
+vi.mock("axios", async (importOriginal) => ({ default: { ...(await importOriginal<any>()).default, request: http.request } }));
 
 let active: any = settlementDatabase();
 const lite = active;
@@ -81,6 +84,51 @@ describe("a published capture is never extended", () => {
     await expectPublished(q, capture(1));
   });
 });
+
+// Rev 6.1 change 10: the REAL listing reader and census provider over a mocked
+// HTTP transport; the failure is typed by its kind and status, never its text.
+describe("a throttled Amphora listing (HTTP 429)", () => {
+  const q: Query = async (text, params = []) => (await lite.pg.query(text, params)).rows;
+  beforeEach(async () => {
+    active = lite;
+    await lite.ready;
+    await lite.reset();
+    await seed(q);
+    http.request.mockReset();
+    vi.stubEnv("AMPHORA_API_KEY", "k");
+    vi.stubEnv("AMPHORA_TENANT_ID", "T");
+    vi.stubEnv("AMPHORA_COMPANY_API_URL", "https://api.amphora.test/api");
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([["by name", 0], ["by id", 1]] as const)("%s: the read is not retried and nothing is stored", async (_l, answered) => {
+    const { AxiosError } = (await import("axios")).default as unknown as typeof import("axios");
+    const page = { data: { return_orders: [listed], next_url: null } };
+    for (let i = 0; i < answered; i++) http.request.mockResolvedValueOnce(page);
+    http.request.mockRejectedValue(new AxiosError("throttled", "ERR_BAD_REQUEST", undefined, undefined, { status: 429, data: {} } as any));
+    const { cutoverProviders } = await import("@/lib/parcels/providers");
+    const { runRegistrationImport } = await import("@/lib/parcels/cutover");
+    const { AmphoraListingUnreadable } = await import("@/lib/server/amphoraListing");
+    const providers = { ...cutoverProviders, orderReturns: async () => ({ ok: true as const, returns: [] }) };
+    const error = await runRegistrationImport(sys as any, providers, { write: true }).catch((e) => e);
+    expect(error).toBeInstanceOf(AmphoraListingUnreadable);
+    expect(error.failure).toMatchObject({ kind: "http", status: 429 });
+    expect(http.request).toHaveBeenCalledTimes(answered + 1);
+    for (const table of ["cutover_evidence", "order_return_snapshots", "notification_history"]) {
+      expect(await q(`SELECT count(*)::int AS n FROM ${table}`)).toEqual([{ n: 0 }]);
+    }
+  });
+});
+/** A complete listed record (the fields tests/amphoraListing.test.ts validates). */
+const listed = {
+  id: "RET 1", order_id: `SHP ${ORDER}`, external_id: null, internal_status: "PENDING", name: "#100", time: "2026-11-01T10:00:00+00:00",
+  time_approved: null, time_travelling: null, time_carrier_delivered: null, time_received: null, time_processed: null, time_finished: null,
+  time_cancelled: null, warehouse_id: "10", shop_name: "shop.test", exchange_order_id: null, price_reimbursed: null, currency: null,
+  ecommerce_tags: [], customer_email: "c@example.test", customer_phone: "000", shipping_address: "Street 1", shipping_address2: null,
+  shipping_address_city: "City", shipping_address_country_code: "FR", shipping_address_name: "Name", shipping_address_zip: "00000",
+  carrier: null, carrier_number: null, carrier_url: null, carrier_instructions: { identificator: "x", category: "y" }, return_remark: null,
+  images: [], items: [], exchange_items: [],
+};
 
 describe.skipIf(!pg16Available)("two passes capturing one order at once (PostgreSQL 16)", () => {
   let env: Awaited<ReturnType<typeof startPg16>>;

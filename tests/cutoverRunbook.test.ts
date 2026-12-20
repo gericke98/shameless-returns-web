@@ -92,6 +92,15 @@ describe("the F4 cutover runbook (D1-A)", () => {
     expect(runbookProblems(onDisk, steps)).toEqual(["import-record needs 0029_amphora_stock_holds.sql, not applied before it"]);
   });
 
+  it("Codex r2 B8: a migration below 0017 counts only once a step PROVED it — its file name is no proof", () => {
+    expect(stepAt("verify-0016a")).toBeLessThan(stepAt("verify-0016b"));
+    expect(stepAt("verify-0016b")).toBeLessThan(stepAt("stray-command"));
+    const without = CUTOVER_RUNBOOK.filter((s) => !(s.kind === "step" && s.id === "verify-0016b"));
+    expect(runbookProblems(onDisk, without)).toEqual(["stray-command needs 0016b_legacy_terms_approvals.sql, not applied before it"]);
+    const claims = CUTOVER_RUNBOOK.map((s) => (s.kind === "step" && s.id === "verify-0016b" ? { ...s, proves: [...s.proves!, "0018_parcel_registrations.sql"] } : s));
+    expect(runbookProblems(onDisk, claims)).toEqual(["verify-0016b proves 0018_parcel_registrations.sql, which is not a migration applied before the runbook"]);
+  });
+
   it("finds a step placed after the migration it must precede", () => {
     const i = stepAt("tracking-collisions");
     const moved = [...CUTOVER_RUNBOOK];

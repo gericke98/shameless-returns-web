@@ -1,11 +1,11 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { PGlite } from "@electric-sql/pglite";
+import { readdirSync } from "node:fs";
+import type { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
-import { getTableConfig, type PgTable } from "drizzle-orm/pg-core";
 import { describe, expect, it, vi } from "vitest";
 import * as schema from "@/db/schema";
 import { runbookMigrations } from "@/lib/cutover/runbook";
-import { FROZEN_ORDER_COLUMNS_DDL, pgliteTransactions } from "./support/settlementDb";
+import { buildMainDatabase, runMigration as run } from "./support/mainDatabase";
+import { pgliteTransactions } from "./support/settlementDb";
 
 // drizzle/0016a (cancel-stray plan §3, REV 2 "Migration"): the audit columns
 // the stray command writes are the SAME columns F4's audited release writes
@@ -42,33 +42,10 @@ vi.mock("@/db/drizzle", async () => {
   } as any);
 });
 
-function createTableFromSchema(table: PgTable): string {
-  const config = getTableConfig(table);
-  const columns = config.columns.map((c) => {
-    const type = c.getSQLType() === "serial" ? "serial" : c.getSQLType();
-    return `"${c.name}" ${type}${c.primary ? " PRIMARY KEY" : ""}`;
-  });
-  return `CREATE TABLE IF NOT EXISTS "${config.name}" (${columns.join(", ")})`;
-}
-
-const run = async (pg: PGlite, file: string) => pg.exec(`BEGIN;\n${readFileSync(file, "utf8")}\nCOMMIT;`);
-
-/** Production's tables before the hand-written migrations, then every main migration (0001–0016) in order. */
+/** Production's database as main left it, through 0016 (tests/support/mainDatabase.ts). */
 async function mainDatabase() {
-  const pg = new PGlite();
-  await pg.exec(createTableFromSchema(schema.orders));
-  // Main's order columns that F4's model no longer carries (db/schema.ts FROZEN_ORDER_COLUMNS).
-  await pg.exec(FROZEN_ORDER_COLUMNS_DDL);
-  await pg.exec(createTableFromSchema(schema.productsOrder));
-  await pg.exec(createTableFromSchema(schema.returnLabels));
-  await pg.exec(`ALTER TABLE "productsorder" ADD COLUMN IF NOT EXISTS "gift_card_id" text`);
-  const main = readdirSync("drizzle")
-    .filter((f) => /^\d{4}_.*\.sql$/.test(f) && f < "0017")
-    .sort();
-  expect(main.at(-1)).toBe("0016_operator_hold.sql");
-  for (const f of main) await run(pg, `drizzle/${f}`);
-  current = pg;
-  return pg;
+  current = await buildMainDatabase();
+  return current;
 }
 
 /** The F4 migrations, from the files that ship, in the runbook's order. */

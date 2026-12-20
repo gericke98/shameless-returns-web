@@ -42,6 +42,12 @@ export type RunbookStep =
       needs: readonly MigrationFile[];
       /** A migration that depends on what this step completes: it must come after the step. */
       before?: MigrationFile;
+      /**
+       * Codex r2 B8: the migrations applied BEFORE this runbook (main's, below
+       * 0017) that this step proves against the database. A file name on disk
+       * proves nothing; a later step may need one only once a step proved it.
+       */
+      proves?: readonly MigrationFile[];
       checks: string;
       aborts: string;
     };
@@ -97,7 +103,8 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     id: "verify-0016a",
     sha: "none",
     runs: "SELECT column_name FROM information_schema.columns WHERE table_name = 'return_submissions' AND column_name IN ('cancelled_by', 'cancel_evidence')",
-    needs: [M.m0016a],
+    needs: [],
+    proves: [M.m0016a],
     checks: "2 rows (0016a applied by #58's runbook: documented, verified here)",
     aborts: "fewer than 2 rows: apply drizzle/0016a first",
   },
@@ -109,9 +116,10 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     id: "verify-0016b",
     sha: "f4@cutover",
     runs: `${TSX} scripts/f4-verify-preflight.ts --json <preflight.json> (read-only SQL: lib/cutover/preflight.ts)`,
-    needs: [M.m0016a, M.m0016b],
+    needs: [M.m0016a],
+    proves: [M.m0016b],
     before: M.m0017,
-    checks: "exit 0: drizzle/0016b's schema exactly (lib/cutover/preflight.ts); NO legacy_terms_approvals row (Rev 7.1 Q5 = A: W4 frozen, its writer retired); no submission holds a submit command without its request (0030's CHECK); parcel_dispositions, line_dispositions, residual_census and residual_census_runs do not exist (0018 never applied to this database)",
+    checks: "exit 0: drizzle/0016b's schema exactly (lib/cutover/preflight.ts) and its backfill (a line carries its returned value, or returned − pay under an approval); NO legacy_terms_approvals row (Rev 7.1 Q5 = A: W4 frozen, its writer retired); no submission holds a submit command without its request (0030's CHECK); parcel_dispositions, line_dispositions, residual_census and residual_census_runs do not exist (0018 never applied to this database)",
     aborts: "exit ≠ 0: apply 0016b first / a W4 approval or a command without its request exists (Santi decides) / 0018 was applied (its edited-in-place form cannot run: stop)",
   },
   {
@@ -383,8 +391,9 @@ export const runbookMigrations = (steps: readonly RunbookStep[] = CUTOVER_RUNBOO
 /**
  * Every inconsistency of the graph (empty when it holds):
  *   - every F4 migration on disk (0017 on) is applied exactly once, in file order;
- *   - every step's `needs` is applied before it — 0016a (main's, applied by
- *     #58's runbook) counts as applied before the pause;
+ *   - every step's `needs` is in force before it: applied by the runbook, or
+ *     — main's, below 0017 — proven by an earlier step (`proves`); a proof
+ *     names a file that exists and that the runbook does not apply itself;
  *   - every step's `before` comes after it.
  */
 export function runbookProblems(onDisk: readonly MigrationFile[], steps: readonly RunbookStep[] = CUTOVER_RUNBOOK): string[] {
@@ -394,8 +403,7 @@ export function runbookProblems(onDisk: readonly MigrationFile[], steps: readonl
   if (JSON.stringify(applied) !== JSON.stringify(f4OnDisk)) {
     problems.push(`the runbook applies [${applied.join(", ")}] but drizzle/ holds [${f4OnDisk.join(", ")}] from 0017 on`);
   }
-  const preApplied = new Set<MigrationFile>(onDisk.filter((f) => f < "0017"));
-  const seen = new Set<MigrationFile>(preApplied);
+  const seen = new Set<MigrationFile>();
   const position = new Map<MigrationFile, number>(applied.map((f) => [f, steps.findIndex((s) => s.kind === "migration" && s.file === f)]));
   steps.forEach((s, i) => {
     if (s.kind === "migration") {
@@ -403,6 +411,10 @@ export function runbookProblems(onDisk: readonly MigrationFile[], steps: readonl
       return;
     }
     for (const need of s.needs) if (!seen.has(need)) problems.push(`${s.id} needs ${need}, not applied before it`);
+    for (const proven of s.proves ?? []) {
+      if (!onDisk.includes(proven) || applied.includes(proven)) problems.push(`${s.id} proves ${proven}, which is not a migration applied before the runbook`);
+      else seen.add(proven);
+    }
     if (s.before !== undefined) {
       const at = position.get(s.before);
       if (at === undefined) problems.push(`${s.id} must precede ${s.before}, which the runbook never applies`);

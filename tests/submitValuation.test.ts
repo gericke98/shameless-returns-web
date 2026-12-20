@@ -12,12 +12,9 @@
 // only the fields the query selects, the valuation, the proposal, the
 // agreement, the submission rows (PGlite with the real migrations) and the
 // Stripe line items. Mocked: the order/delivery reads, Amphora coverage,
-// fulfillment lines, Stripe's API, the carrier booking and the outbox.
-import { readFileSync } from "node:fs";
+// fulfillment lines, Stripe's API, the lifecycle start and the outbox.
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { PGlite } from "@electric-sql/pglite";
-import { drizzle } from "drizzle-orm/pglite";
-import * as schema from "@/db/schema";
+import { settlementDatabase } from "./support/settlementDb";
 import { customerCtx } from "./support/verified";
 import { fakeShopifyNodes } from "./support/shopifyFake";
 import { CASE_313055, pgid, vgid } from "./support/facts";
@@ -29,20 +26,17 @@ vi.mock("react", async (importOriginal) => {
   return { ...actual, cache: (fn: unknown) => fn };
 });
 
-const pg = new PGlite();
-const db = drizzle(pg, { schema });
-// Reads that go through `readQuery` (the replacement-funding lookup) are
-// compiled by production's own wrapper (db/transactions.ts) and run on the
-// same PGlite.
-vi.mock("@/db/drizzle", async () => {
-  const { transactionsOver } = await import("@/db/transactions");
-  const { readQuery } = transactionsOver(async (statements) => {
-    const out: any[][] = [];
-    for (const s of statements) out.push((await pg.query<any>(s.sql, s.params as any[])).rows);
-    return out;
-  });
-  return (await import("./support/drizzleMock")).drizzleModule({ default: db, readQuery });
-});
+// Every migration that ships, with production's own transaction wrapper: the
+// proposal, its lines and (free path) the acceptance are the real statements.
+const env = settlementDatabase();
+const { pg } = env;
+vi.mock("@/db/drizzle", async () =>
+  (await import("./support/drizzleMock")).drizzleModule({
+    default: env.db,
+    transact: (s: any[]) => env.transact(s),
+    readQuery: (s: any) => env.readQuery(s),
+  } as any)
+);
 
 const C = CASE_313055;
 
@@ -117,13 +111,12 @@ const FEE_TABLE = { "*": [{ maxGrams: 2147483647, returnFeeCents: 500, exchangeF
 const queued: { dedupeKey: string; subject: string; body: string }[] = [];
 const alerts: { subject: string; body: string }[] = [];
 const sessions: any[] = [];
-const methodWrites: string[] = [];
 const localeWrites: string[] = [];
 /** Every read the submit makes of the order, its deliveries, Shopify and the fee table, in order. */
 const reads: string[] = [];
 let windowClosed = false;
-let methodPersists = true;
-const shipments: string[] = [];
+/** The lifecycle runs started: nothing is booked before one (F4-2). */
+const starts: string[] = [];
 
 vi.mock("@/db/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/db/queries")>()),
@@ -154,16 +147,14 @@ vi.mock("@/lib/server/returnSubmission", () => ({
   persistOrderLocale: async (id: string) => {
     localeWrites.push(id);
   },
-  persistReturnMethod: async (_id: string, method: string) => {
-    methodWrites.push(method);
-    return methodPersists;
-  },
-  createReturnShipment: async (_id: string, method: string) => {
-    shipments.push(method);
-    return 200;
+  agreementEmailLocale: async () => "es",
+}));
+vi.mock("@/lib/lifecycle/run", () => ({
+  startLifecycle: async (_orderId: string, submissionId: string) => {
+    starts.push(submissionId);
+    return { runId: "r", recorded: true };
   },
 }));
-vi.mock("@/lib/submissionConfirmation", () => ({ confirmSubmission: async () => {}, revertFinalOrder: async () => {} }));
 vi.mock("@/lib/server/opsAlertOutbox", () => ({
   enqueueOpsAlert: async (alert: { dedupeKey: string; subject: string; body: string }) => {
     queued.push(alert);
@@ -197,25 +188,26 @@ vi.mock("@/lib/stripe", () => ({
 }));
 
 beforeAll(async () => {
-  await pg.exec(readFileSync("drizzle/0006_return_submissions.sql", "utf8"));
-  await pg.exec(readFileSync("drizzle/0007_settlement_operations.sql", "utf8"));
-  await pg.exec(readFileSync("drizzle/0016b_legacy_terms_approvals.sql", "utf8"));
-});
+  await env.ready;
+  // Loaded here, so no test's own time pays for the module graph.
+  await import("@/lib/server/handlers/customer/submitReturn");
+  await import("@/lib/server/replacementOrder");
+  await import("@/actions/return");
+}, 60_000);
 
 beforeEach(async () => {
-  await pg.exec("DELETE FROM replacement_lines; DELETE FROM settlement_operations; DELETE FROM submission_lines; DELETE FROM return_submissions");
+  await env.reset();
+  await pg.query(`INSERT INTO orders (id, order_number, locale, shipping_country) VALUES ($1, $2, 'es', 'Spain')`, [order.id, order.orderNumber]);
   shop = shopState();
   shopifyDown = false;
   order.products = [garnetRow(), hoodieRow()];
   queued.length = 0;
   alerts.length = 0;
   sessions.length = 0;
-  methodWrites.length = 0;
   localeWrites.length = 0;
   reads.length = 0;
   windowClosed = false;
-  methodPersists = true;
-  shipments.length = 0;
+  starts.length = 0;
   vi.stubEnv("SHOPIFY_SHOP_URL", "https://shop.invalid");
   vi.stubEnv("SHOPIFY_ADMIN_TOKEN", "placeholder");
   vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://returns.test");
@@ -336,7 +328,14 @@ describe("#313055 end to end: a DRAFT original exchanged for an ACTIVE product",
     // ledger.ts recordDone): its operation done, and one replacement line
     // carrying the persisted line's Stripe funding.
     const opId = "6f1e2d3c-0000-4000-8000-000000000001";
-    await pg.query("UPDATE return_submissions SET state = 'accepted'");
+    // Paid (the webhook's acceptance), then its lifecycle created the Shopify return.
+    const { acceptPaidSubmission, submissionOf } = await import("@/lib/server/submissionScope");
+    const { vid } = await import("./support/verified");
+    const submission = (await submissionOf(vid(order.id), String(row.id)))!;
+    expect(await acceptPaidSubmission(submission, {
+      sessionId: "cs_1", paymentIntent: "pi_1", amountTotal: 850, currency: "eur", paymentStatus: "paid",
+    } as any)).toMatchObject({ kind: "accepted" });
+    await pg.query("UPDATE return_submissions SET state = 'accepted', accepted_at = now()");
     await pg.query(
       `INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request, state, effect_ref)
        VALUES ($1, $2, 'exchange_order', $3, '{1}', '{"kind":"exchange_order"}'::jsonb, 'done', 'gid://shopify/Order/555')`,
@@ -440,7 +439,6 @@ describe("a line that cannot be valued is refused before anything is saved or ch
     expect(queued.some((a) => a.dedupeKey.startsWith("submit-refused"))).toBe(false);
     expect(sessions).toHaveLength(0);
     expect(await submissions()).toEqual([]);
-    expect(methodWrites).toEqual([]);
   });
 
   it("the other selected line is still valued from its own facts", async () => {
@@ -610,16 +608,17 @@ describe("terms the customer has not seen are never accepted (R5, rev 3.1 #3)", 
 
     expect(result).toMatchObject({ ok: false, reason: "terms-changed", detail: { terms: shown } });
     expect(await submissions()).toEqual([]);
-    expect(shipments).toEqual([]);
+    expect(starts).toEqual([]);
   });
 
-  it("free path: the same terms go through and are booked", async () => {
+  it("free path: the same terms go through: accepted with their lane, and one lifecycle run started to book them", async () => {
     order.products = [{ ...hoodieRow(), action: "DEVOLUCIÓN" }];
     const { shown } = await portalTerms(false);
-    expect(await submit(shown!, "refund")).toEqual({ ok: true, value: { navigate: "/success" } });
-    expect(shipments).toEqual(["CORREOS"]);
+    const result = await submit(shown!, "refund");
     const [row] = await submissions();
-    expect(row).toMatchObject({ net_cents: 4345, stripe_charge_cents: 0 });
+    expect(result).toEqual({ ok: true, value: { navigate: `/success?submission=${row.id}` } });
+    expect(starts).toEqual([row.id]);
+    expect(row).toMatchObject({ state: "processing", return_method: "CORREOS", net_cents: 4345, stripe_charge_cents: 0 });
   });
 
   const orangeAt = (price: string, compareAt: string) => {
@@ -670,7 +669,7 @@ describe("terms the customer has not seen are never accepted (R5, rev 3.1 #3)", 
     expect(result).toMatchObject({ ok: false, reason: "terms-changed" });
     expect((result as any).detail.terms.lines[0]).toMatchObject({ replacementCents: 1500 });
     expect(await submissions()).toEqual([]);
-    expect(shipments).toEqual([]);
+    expect(starts).toEqual([]);
   });
 
   it("the action boundary carries the server's terms back to the browser", async () => {
@@ -705,8 +704,7 @@ describe("SELF is withdrawn for new returns (17 Dec 2026); the lane is bound", (
       expect(await submit(terms, null, method)).toEqual({ ok: false, reason: "self-booking-withdrawn" });
       expect(reads).toEqual([]);
       expect(localeWrites).toEqual([]);
-      expect(methodWrites).toEqual([]);
-      expect(shipments).toEqual([]);
+      expect(starts).toEqual([]);
       expect(sessions).toHaveLength(0);
       expect(await submissions()).toEqual([]);
       expect(queued.map((a) => a.dedupeKey)).toHaveLength(1);

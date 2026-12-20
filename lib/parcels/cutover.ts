@@ -277,7 +277,7 @@ export async function readEvidence(
       payload: { trackingNumber: l.tracking_number, shipmentId: l.shipment_id, createdAt: l.created_at },
     });
   }
-  items.push({ orderId: order.id, kind: "order_returns", id: order.id, payload: { returns: shopify.returns.map((r) => r.id) } });
+  items.push({ orderId: order.id, kind: "order_returns", id: order.id, payload: { returns: shopify.returns.map((r) => r.id).sort() } });
   return { ok: true, items };
 }
 
@@ -374,8 +374,13 @@ export async function storeEvidence(job: SystemTarget, items: readonly EvidenceI
 /**
  * Rev 5 R5-3a: ONE order's capture in ONE transaction — its evidence items,
  * its snapshot and notification history, and its `order_returns` marker — so
- * the marker exists only with everything read for it. An order already
- * captured is not rewritten (write-once): the caller reports its drift instead.
+ * the marker exists only with everything read for it.
+ *
+ * Codex r2 B7: a capture is PUBLISHED once, by its marker. Under the order
+ * lock, before anything is inserted, an existing publication must be this very
+ * capture — the same subjects both ways, each with the same payload, and the
+ * same marker — and then nothing is written (0 returned); any other is refused
+ * (RG001 `capture-published:<order>`) without extending it.
  */
 export async function captureOrder(job: SystemTarget, orderId: string, items: readonly EvidenceItem[]): Promise<number> {
   const subjects = items.filter((i) => i.kind !== "order_returns");
@@ -399,8 +404,16 @@ export async function captureOrder(job: SystemTarget, orderId: string, items: re
   const readSet = read.length ? sql`(VALUES ${sql.join(read, sql`, `)}) AS v(kind, id, payload)` : null;
   const subjectInserts = subjects.map(insert);
   const markerInsert = insert(marker[0]);
+  const readAll = sql`(VALUES ${sql.join([...read, sql`('order_returns', ${orderId}, ${JSON.stringify(marker[0].payload)}::jsonb)`], sql`, `)}) AS v(kind, id, payload)`;
+  const CAPTURE_KINDS = sql`('shopify_return', 'amphora_record', 'label', 'order_returns')`;
   const statements = [
     sql`SELECT id FROM orders WHERE id = ${orderId} FOR UPDATE`,
+    sql`SELECT assert_true(NOT ${CAPTURED(sql`${orderId}`)} OR NOT EXISTS (
+          SELECT 1 FROM ${readAll}
+            FULL JOIN (SELECT subject_kind, subject_id, payload FROM cutover_evidence
+                        WHERE order_id = ${orderId} AND subject_kind IN ${CAPTURE_KINDS}) e
+              ON e.subject_kind = v.kind AND e.subject_id = v.id
+           WHERE e.payload IS DISTINCT FROM v.payload OR v.id IS NULL OR e.subject_id IS NULL), ${`capture-published:${orderId}`})`,
     ...subjectInserts,
     ...(readSet
       ? [
@@ -1486,8 +1499,11 @@ export async function runRegistrationImport(
     }
     if (opts.write) {
       try {
-        evidenceWritten += await captureOrder(job, order.id, read.items);
-        captured += 1;
+        const written = await captureOrder(job, order.id, read.items);
+        evidenceWritten += written;
+        // 0: another pass published this very capture since the check above.
+        if (written === 0) alreadyCaptured += 1;
+        else captured += 1;
       } catch (error) {
         const conflict = captureConflictOf(order.id, error);
         if (!conflict) throw error;

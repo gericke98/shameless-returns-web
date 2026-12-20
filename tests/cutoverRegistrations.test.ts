@@ -21,6 +21,9 @@ import { decisionOf, fileOf, rowDecision, publishedRun } from "./support/decisio
 // 0019–0023 before the payments phase and `registration-ops bind`, the rest
 // before the final check.
 
+// Each test migrates and cuts over a whole database: seconds of real SQL, more on a busy machine.
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 60_000 });
+
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
 let env = settlementDatabase({ through: "0018" });
 vi.mock("@/db/drizzle", async () =>
@@ -693,7 +696,7 @@ describe("cutover-registrations — the decided cutover", () => {
     expect(gate.postconditions).toEqual({ b: [], c: [], d: [], e: [], f: [], g: [], h: [] });
     expect(gate.ok).toBe(true);
     expect(paid.postconditions).toEqual({ j: [], k: [] });
-    expect(report.postconditions).toEqual({ a: [], b: [], c: [], d: [], e: [], f: [], g: [], h: [], i: [], j: [], k: [], l: [] });
+    expect(report.postconditions).toEqual({ a: [], b: [], c: [], d: [], e: [], f: [], g: [], h: [], i: [], j: [], k: [], l: [], m: [] });
     expect(report.ok).toBe(true);
 
     const s = await state();

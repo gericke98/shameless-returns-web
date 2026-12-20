@@ -165,7 +165,8 @@ export function mirrorAccesses(source: string): Hit[] {
   // row's `.action` cannot be told apart by text and is not scanned). Text
   // inside a "…" string is no property access: cutover/preflight.ts names
   // other tables' columns there (`"column legacy_terms_approvals.return_id …"`).
-  const properties = noLiterals(text).replace(/"[^"\n]*"/g, '""');
+  // A "…" string ends at the first quote that is not escaped (`\"` stays inside).
+  const properties = noLiterals(text).replace(/"(?:[^"\\\n]|\\.)*"/g, '""');
   for (const m of Array.from(properties.matchAll(/\.(confirmed|return_id)\b/g))) {
     hits.push({ column: m[1], kind: "read", line: lineOf(text, m.index!) });
   }
@@ -394,5 +395,10 @@ describe("productsorder mirror columns (R11)", () => {
     expect(kinds('const facts = ["column legacy_terms_approvals.return_id text not null"];')).toEqual([]);
     expect(kinds('log("legacy_terms_approvals.return_id", row.return_id, row["x"].confirmed)')).toEqual(["read:confirmed", "read:return_id"]);
     expect(kinds('sql`SELECT "productsorder".return_id FROM "productsorder"`')).toEqual(["read:return_id"]);
+    // An escaped quote does not end the string early (or late): the column named
+    // inside stays inside, and a real access after the string is still caught.
+    expect(kinds('const note = "the \\"legacy_terms_approvals.return_id\\" fact";')).toEqual([]);
+    expect(kinds('log("a \\"quoted\\" word", row.return_id)')).toEqual(["read:return_id"]);
+    expect(kinds('log("ends with a backslash \\\\", row.confirmed)')).toEqual(["read:confirmed"]);
   });
 });

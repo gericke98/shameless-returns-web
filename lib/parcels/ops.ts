@@ -629,7 +629,13 @@ export async function link(
 }
 
 export const LINE_DISPOSITIONS = ["not-a-return", "paid-outside", "no-payment-decided"] as const;
-export const PARCEL_DISPOSITIONS = ["never-shipped", "historical-settled", "duplicate-record"] as const;
+/** The per-kind vocabulary (drizzle/0018 and 0037's `parcel_dispositions_disposition_check`, Rev 7.1 change 1). */
+export const PARCEL_DISPOSITIONS = {
+  shopify_return: ["never-shipped", "historical-settled", "duplicate-record", "closed-without-refund", "declined-request"],
+  amphora_record: ["never-shipped", "historical-settled", "duplicate-record", "closed-return-parcel"],
+  label: ["never-shipped", "historical-settled", "duplicate-record", "closed-return-parcel"],
+} as const;
+export type ParcelSubjectKind = keyof typeof PARCEL_DISPOSITIONS;
 
 /**
  * A row's terminal disposition: from now on nothing pays for it (Codex F2).
@@ -693,9 +699,10 @@ export async function disposeSubject(
 ): Promise<string> {
   need(input.by, "--by");
   need(input.evidence, "--evidence");
-  if (!["shopify_return", "amphora_record", "label"].includes(input.kind)) return `refused: --kind ${input.kind}`;
-  if (!(PARCEL_DISPOSITIONS as readonly string[]).includes(input.disposition)) {
-    return `refused: --disposition must be one of ${PARCEL_DISPOSITIONS.join(", ")}`;
+  if (!Object.hasOwn(PARCEL_DISPOSITIONS, input.kind)) return `refused: --kind ${input.kind}`;
+  const allowed: readonly string[] = PARCEL_DISPOSITIONS[input.kind as ParcelSubjectKind];
+  if (!allowed.includes(input.disposition)) {
+    return `refused: --disposition for a ${input.kind} must be one of ${allowed.join(", ")}`;
   }
   if (!opts.write) return `would dispose ${input.kind} ${input.subjectId} as ${input.disposition}`;
   // Rev 5 code review (P1-4): ownership and exclusion proven at the write, in

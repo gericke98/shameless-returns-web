@@ -103,11 +103,13 @@ describe("drizzle/0018 parcel registrations", () => {
       DELETE FROM receipt_reservations; ALTER TABLE receipt_reservations ENABLE TRIGGER receipt_reservations_write_once;
       ALTER TABLE line_dispositions DISABLE TRIGGER line_dispositions_write_once;
       DELETE FROM line_dispositions; ALTER TABLE line_dispositions ENABLE TRIGGER line_dispositions_write_once;
+      ALTER TABLE parcel_dispositions DISABLE TRIGGER parcel_dispositions_write_once;
+      DELETE FROM parcel_dispositions; ALTER TABLE parcel_dispositions ENABLE TRIGGER parcel_dispositions_write_once;
       ALTER TABLE order_return_snapshots DISABLE TRIGGER order_return_snapshots_immutable;
       DELETE FROM order_return_snapshots; ALTER TABLE order_return_snapshots ENABLE TRIGGER order_return_snapshots_immutable;`);
     await pg.exec(`
       UPDATE return_submissions SET holder_command = NULL; DELETE FROM registration_commands;
-      DELETE FROM cutover_evidence; DELETE FROM parcel_dispositions;
+      DELETE FROM cutover_evidence;
       DELETE FROM notification_history; DELETE FROM receipt_shortfalls; DELETE FROM parcel_lines;
       DELETE FROM return_shipments; DELETE FROM registration_links; DELETE FROM parcel_registrations;
       DELETE FROM parcel_decisions; DELETE FROM submission_lines; DELETE FROM return_submissions;

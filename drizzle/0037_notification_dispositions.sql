@@ -18,7 +18,7 @@
 --                           (subject_kind, subject_id) refuses a second
 --                           disposition of the row
 --   disposition             'unbindable' (only for this kind; the other
---                           kinds keep their three values)
+--                           kinds keep drizzle/0018's per-kind vocabulary)
 --   decided_by, decided_at, evidence   who decided, when, why and on what.
 -- Postcondition l (lib/parcels/cutover.ts) and the activation gate count an
 -- unbound mapped notification as resolved only through such a row.
@@ -53,9 +53,15 @@ ALTER TABLE "parcel_dispositions" ADD CONSTRAINT "parcel_dispositions_subject_ki
   CHECK ("subject_kind" IN ('shopify_return', 'amphora_record', 'label', 'notification'));
 
 ALTER TABLE "parcel_dispositions" DROP CONSTRAINT IF EXISTS "parcel_dispositions_disposition_check";
+-- The FULL per-kind vocabulary (F4 merge Rev 7.1 change 1): drizzle/0018's,
+-- restated, plus the notification kind — so a disposition written between
+-- 0018 and here (the cutover's `decide`) passes this CHECK unchanged.
 ALTER TABLE "parcel_dispositions" ADD CONSTRAINT "parcel_dispositions_disposition_check"
   CHECK (("subject_kind" = 'notification' AND "disposition" = 'unbindable')
-      OR ("subject_kind" <> 'notification' AND "disposition" IN ('never-shipped', 'historical-settled', 'duplicate-record')));
+      OR ("subject_kind" = 'shopify_return'
+          AND "disposition" IN ('never-shipped', 'historical-settled', 'duplicate-record', 'closed-without-refund', 'declined-request'))
+      OR ("subject_kind" IN ('amphora_record', 'label')
+          AND "disposition" IN ('never-shipped', 'historical-settled', 'duplicate-record', 'closed-return-parcel')));
 
 -- Exactly one target per kind: a notification disposition names its history
 -- row (and only it); any other kind names a discovered subject and no row.

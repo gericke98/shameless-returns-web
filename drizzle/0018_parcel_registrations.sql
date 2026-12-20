@@ -399,17 +399,36 @@ CREATE TABLE IF NOT EXISTS "residual_census" (
     CHECK (("admits" AND "basis" IS NOT NULL AND "cap_cents" > 0) OR (NOT "admits" AND "basis" IS NULL))
 );
 
+-- The disposition vocabulary is per subject kind (F4 merge Rev 7.1 change 1;
+-- drizzle/0037 restates the same CHECK with the notification kind added):
+--   shopify_return           never-shipped, historical-settled, duplicate-record,
+--                            closed-without-refund (Q1: closed in Shopify with no
+--                            refund; the writer asserts the captured status
+--                            CLOSED), declined-request (Q6: a REQUESTED return a
+--                            person declined; the writer asserts DECLINED)
+--   amphora_record / label   never-shipped, historical-settled, duplicate-record,
+--                            closed-return-parcel (change 2: a parcel that carried
+--                            only returns disposed closed-without-refund)
+-- Write-once (as line_dispositions): a terminal human decision is history.
 CREATE TABLE IF NOT EXISTS "parcel_dispositions" (
   "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   "order_id" text NOT NULL,
   "subject_kind" text NOT NULL CHECK ("subject_kind" IN ('shopify_return', 'amphora_record', 'label')),
   "subject_id" text NOT NULL,
-  "disposition" text NOT NULL CHECK ("disposition" IN ('never-shipped', 'historical-settled', 'duplicate-record')),
+  "disposition" text NOT NULL,
   "evidence" jsonb NOT NULL,
   "decided_by" text NOT NULL,
   "decided_at" timestamp with time zone NOT NULL DEFAULT now(),
-  CONSTRAINT "parcel_dispositions_subject_uq" UNIQUE ("subject_kind", "subject_id")
+  CONSTRAINT "parcel_dispositions_subject_uq" UNIQUE ("subject_kind", "subject_id"),
+  CONSTRAINT "parcel_dispositions_disposition_check" CHECK (
+       ("subject_kind" = 'shopify_return'
+        AND "disposition" IN ('never-shipped', 'historical-settled', 'duplicate-record', 'closed-without-refund', 'declined-request'))
+    OR ("subject_kind" IN ('amphora_record', 'label')
+        AND "disposition" IN ('never-shipped', 'historical-settled', 'duplicate-record', 'closed-return-parcel')))
 );
+DROP TRIGGER IF EXISTS "parcel_dispositions_write_once" ON "parcel_dispositions";
+CREATE TRIGGER "parcel_dispositions_write_once" BEFORE UPDATE OR DELETE ON "parcel_dispositions"
+  FOR EACH ROW EXECUTE FUNCTION refuse_change();
 
 -- ── what the cutover read (§6.2, R3-2) ────────────────────────────────────
 CREATE TABLE IF NOT EXISTS "cutover_evidence" (

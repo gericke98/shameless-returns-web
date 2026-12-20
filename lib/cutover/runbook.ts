@@ -48,6 +48,7 @@ export type RunbookStep =
 
 const M = {
   m0016a: "0016a_submission_cancel_audit.sql",
+  m0016b: "0016b_legacy_terms_approvals.sql",
   m0017: "0017_return_lifecycle.sql",
   m0018: "0018_parcel_registrations.sql",
   m0019: "0019_parcel_registrations_validate.sql",
@@ -101,11 +102,24 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     aborts: "fewer than 2 rows: apply drizzle/0016a first",
   },
   {
+    // F4 merge R6-8 / Rev 7.1 change 1 / Codex r2 B8: main's 0016b is in
+    // production (verified here, not assumed from its file name), and F4's
+    // 0018 — edited in place by Rev 7 — has never been applied to the target.
+    kind: "step",
+    id: "verify-0016b",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/f4-verify-preflight.ts --json <preflight.json> (read-only SQL: lib/cutover/preflight.ts)`,
+    needs: [M.m0016a, M.m0016b],
+    before: M.m0017,
+    checks: "exit 0: drizzle/0016b's schema exactly (lib/cutover/preflight.ts); NO legacy_terms_approvals row (Rev 7.1 Q5 = A: W4 frozen, its writer retired); parcel_dispositions, line_dispositions and residual_census do not exist (0018 never applied to this database)",
+    aborts: "exit ≠ 0: apply 0016b first / a W4 approval exists (Santi decides) / 0018 was applied (its edited-in-place form cannot run: stop)",
+  },
+  {
     kind: "step",
     id: "stray-command",
     sha: "main@cutover",
     runs: `${TSX} scripts/cancel-stray-submission.ts --list; per order to cancel: --order <id> --by --evidence (dry), then the same with --barrier "<pause evidence>" --write; keep every output`,
-    needs: [M.m0016a],
+    needs: [M.m0016a, M.m0016b],
     before: M.m0017,
     checks: "main's own runbook steps 3–6: dry run, write, re-run prints already-cancelled, --list relisted",
     aborts: "a refusal on an order meant to be cancelled: decide it by hand, record its disposition",

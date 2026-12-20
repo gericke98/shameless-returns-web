@@ -162,8 +162,11 @@ export function mirrorAccesses(source: string): Hit[] {
   }
   // Row properties: only productsorder has columns named `confirmed` and
   // `return_id` (`.action` is also submission_lines' — the agreement — so a
-  // row's `.action` cannot be told apart by text and is not scanned).
-  for (const m of Array.from(noLiterals(text).matchAll(/\.(confirmed|return_id)\b/g))) {
+  // row's `.action` cannot be told apart by text and is not scanned). Text
+  // inside a "…" string is no property access: cutover/preflight.ts names
+  // other tables' columns there (`"column legacy_terms_approvals.return_id …"`).
+  const properties = noLiterals(text).replace(/"[^"\n]*"/g, '""');
+  for (const m of Array.from(properties.matchAll(/\.(confirmed|return_id)\b/g))) {
     hits.push({ column: m[1], kind: "read", line: lineOf(text, m.index!) });
   }
   return hits;
@@ -387,5 +390,9 @@ describe("productsorder mirror columns (R11)", () => {
     // Not the mirror: the agreement's lines, an effect state, a comment.
     expect(kinds("sql`SELECT sl.action FROM submission_lines sl WHERE e.state = 'confirmed'`")).toEqual([]);
     expect(kinds("// productsorder.confirmed is a projection")).toEqual([]);
+    // Nor is another table's column named inside a string; the same line's real access still is.
+    expect(kinds('const facts = ["column legacy_terms_approvals.return_id text not null"];')).toEqual([]);
+    expect(kinds('log("legacy_terms_approvals.return_id", row.return_id, row["x"].confirmed)')).toEqual(["read:confirmed", "read:return_id"]);
+    expect(kinds('sql`SELECT "productsorder".return_id FROM "productsorder"`')).toEqual(["read:return_id"]);
   });
 });

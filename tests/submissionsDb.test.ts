@@ -1,8 +1,7 @@
 import { readFileSync } from "node:fs";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
-import { drizzle } from "drizzle-orm/pglite";
-import * as schema from "@/db/schema";
+import { settlementDatabase } from "./support/settlementDb";
 import { agreed } from "./support/agreed";
 import type { ValuedLine } from "@/lib/basket";
 import type { VerifiedSubmission } from "@/lib/server/identity";
@@ -12,15 +11,16 @@ import { aCommand } from "./support/submitCommand";
 // The submission guarantees live in SQL: one awaiting submission per order,
 // conditional transitions, the confirm write by row id. These run the REAL
 // lib/server/submissionScope.ts (and db/submissions.ts) against the REAL
-// migration in an in-process Postgres.
+// migrations, the whole shipped chain (support/settlementDb MIGRATIONS), in an
+// in-process Postgres.
 
-const pg = new PGlite();
-const db = drizzle(pg, { schema });
-vi.mock("@/db/drizzle", async () => {
-  const { pgliteTransactions } = await import("./support/settlementDb");
-  const { transact, readQuery } = pgliteTransactions(pg);
-  return (await import("./support/drizzleMock")).drizzleModule({ default: db, transact, readQuery });
-});
+const env = settlementDatabase();
+const pg = env.pg;
+vi.mock("@/db/drizzle", async () =>
+  (await import("./support/drizzleMock")).drizzleModule(
+    await (() => ({ default: env.db, transact: (s: any) => env.transact(s), readQuery: (s: any) => env.readQuery(s) }))()
+  )
+);
 
 const repo = async () => ({ ...(await import("@/lib/server/submissionScope")), ...(await import("@/db/submissions")) });
 
@@ -81,45 +81,26 @@ async function propose(orderId: string, lines = [line(rowId(orderId, 1), "DEVOLU
 const stateOf = async (sub: VerifiedSubmission) =>
   (await pg.query<any>("SELECT state FROM return_submissions WHERE id = $1", [sub.id])).rows[0]?.state;
 
-beforeAll(async () => {
-  await pg.exec(`CREATE TABLE productsorder (
-    id serial PRIMARY KEY, order_id text, line_item text, variant_id text, action text, new_variant_id text,
-    confirmed boolean, return_id text, return_line_item_id text, transaction_id text,
-    transaction_amount text, credit boolean)`);
-  const migration = readFileSync("drizzle/0006_return_submissions.sql", "utf8");
-  await pg.exec(migration);
-  // Applied by hand, so applying it twice must be harmless.
-  await pg.exec(migration);
-  // 0007 (S2) adds columns db/schema.ts now selects.
-  const s2 = readFileSync("drizzle/0007_settlement_operations.sql", "utf8");
-  await pg.exec(s2);
-  await pg.exec(s2);
-  // 0016b (W4, S1): every submission line states the value its replacement carries.
-  await pg.exec(readFileSync("drizzle/0016b_legacy_terms_approvals.sql", "utf8"));
-  // 0017 (F4) adds columns db/schema.ts now selects, and alters return_labels.
-  await pg.exec(`CREATE TABLE return_labels (id serial PRIMARY KEY, order_id text NOT NULL)`);
-  const f4 = readFileSync("drizzle/0017_return_lifecycle.sql", "utf8");
-  await pg.exec(f4);
-  await pg.exec(f4);
-  // 0018 (F4-4a): a shipment travels in a parcel registration, written at
-  // intent. It binds receipt_shortfalls (0005) and productsorder's order.
-  await pg.exec(`CREATE TABLE IF NOT EXISTS orders (id text PRIMARY KEY, locale text)`);
-  await pg.exec(readFileSync("drizzle/0005_receipt_shortfalls.sql", "utf8"));
-  await pg.exec(readFileSync("drizzle/0018_parcel_registrations.sql", "utf8"));
-  await pg.exec(readFileSync("drizzle/0020_customer_paths_and_observation.sql", "utf8"));
-  // 0022 (W2): db/schema.ts selects `self_woken_attempt_id` (0021 first: it is the chain).
-  await pg.exec(readFileSync("drizzle/0021_track17_auto_check.sql", "utf8"));
-  await pg.exec(readFileSync("drizzle/0022_self_woken_attempt.sql", "utf8"));
-  // 0023 (cm R3-1): the paid acceptance writes submission_payments in its statement.
-  await pg.exec(readFileSync("drizzle/0023_submission_payments.sql", "utf8"));
-  // 0030 (D11-A/D12-A): the proposal insert stores the command's request and email language.
-  await pg.exec(readFileSync("drizzle/0030_email_language_and_command_payload.sql", "utf8"));
-});
+beforeAll(() => env.ready);
+beforeEach(() => env.reset());
 
-beforeEach(async () => {
-  await pg.exec(
-    "DELETE FROM submission_payments; DELETE FROM shipment_effects; DELETE FROM return_shipments; DELETE FROM registration_links; DELETE FROM parcel_registrations; DELETE FROM submission_lines; DELETE FROM return_submissions; DELETE FROM productsorder"
-  );
+// Applied by hand in production, so applying one twice must be harmless.
+it("0006, 0007 and 0017 can each be applied twice", async () => {
+  const twice = new PGlite();
+  const apply = async (file: string) => twice.exec(readFileSync(`drizzle/${file}`, "utf8"));
+  await twice.exec(`CREATE TABLE productsorder (
+                      id serial PRIMARY KEY, order_id text, line_item text, variant_id text, action text,
+                      new_variant_id text, confirmed boolean, return_id text, return_line_item_id text,
+                      transaction_id text, transaction_amount text, credit boolean);
+                    CREATE TABLE return_labels (id serial PRIMARY KEY, order_id text NOT NULL)`);
+  for (const file of ["0006_return_submissions.sql", "0007_settlement_operations.sql"]) {
+    await apply(file);
+    await apply(file);
+  }
+  await apply("0016b_legacy_terms_approvals.sql");
+  await apply("0017_return_lifecycle.sql");
+  await apply("0017_return_lifecycle.sql");
+  await twice.close();
 });
 
 describe("db/submissions against Postgres", () => {

@@ -367,9 +367,16 @@ describe("--approve-file", () => {
     expect(parseApprovalFile("productsorder_id,amount_cents,approved_by\n101,2000,santi\n102, 350 ,santi\n")).toEqual({
       ok: true,
       rows: [
-        { productsorderId: 101, amountCents: 2000, approvedBy: "santi" },
-        { productsorderId: 102, amountCents: 350, approvedBy: "santi" },
+        { productsorderId: 101, amountCents: 2000, approvedBy: "santi", censusRunId: null },
+        { productsorderId: 102, amountCents: 350, approvedBy: "santi", censusRunId: null },
       ],
+    });
+  });
+  it("a residual file names the census run each row was reviewed under (B4)", () => {
+    const run = "7f6f2c1e-3c0b-4b51-9d0e-1a2b3c4d5e6f";
+    expect(parseApprovalFile(`productsorder_id,amount_cents,approved_by,census_run_id\n101,2000,santi,${run}\n`)).toEqual({
+      ok: true,
+      rows: [{ productsorderId: 101, amountCents: 2000, approvedBy: "santi", censusRunId: run }],
     });
   });
   it.each([
@@ -381,6 +388,8 @@ describe("--approve-file", () => {
     ["no approver", "productsorder_id,amount_cents,approved_by\n101,2000,"],
     ["twice", "productsorder_id,amount_cents,approved_by\n101,2000,santi\n101,100,santi"],
     ["extra column", "productsorder_id,amount_cents,approved_by\n101,2000,santi,x"],
+    ["census run missing", "productsorder_id,amount_cents,approved_by,census_run_id\n101,2000,santi,"],
+    ["census run not an id", "productsorder_id,amount_cents,approved_by,census_run_id\n101,2000,santi,latest"],
     ["empty", ""],
   ])("refuses the whole file: %s", (_why, text) => {
     expect(parseApprovalFile(text).ok).toBe(false);

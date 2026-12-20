@@ -361,6 +361,35 @@ CREATE TRIGGER "parcel_investigations_no_delete" BEFORE DELETE ON "parcel_invest
   FOR EACH ROW EXECUTE FUNCTION refuse_change();
 
 -- ── terminal dispositions (R3-3, R3-2) ────────────────────────────────────
+-- F4 merge Rev 7.1 change 3 (review 2826ba8 P1-8): ONE authority for every
+-- disposition decision id, row and subject alike. A writer claims the id here
+-- in its own transaction before anything else; the primary key serialises two
+-- writers of one id (the second waits for the first, then sees its claim), and
+-- each disposition table references the claim WITH its own table name, so an id
+-- names exactly one decision in exactly one table. Write-once.
+CREATE TABLE IF NOT EXISTS "disposition_decisions" (
+  "decision_id" uuid PRIMARY KEY,
+  "decision_table" text NOT NULL CHECK ("decision_table" IN ('line_dispositions', 'parcel_dispositions')),
+  "claimed_at" timestamp with time zone NOT NULL DEFAULT now(),
+  CONSTRAINT "disposition_decisions_table_uq" UNIQUE ("decision_id", "decision_table")
+);
+DROP TRIGGER IF EXISTS "disposition_decisions_write_once" ON "disposition_decisions";
+CREATE TRIGGER "disposition_decisions_write_once" BEFORE UPDATE OR DELETE ON "disposition_decisions"
+  FOR EACH ROW EXECUTE FUNCTION refuse_change();
+-- Every disposition insert claims its id first, whoever writes it: an id
+-- already claimed by the OTHER table (committed, or committed while this one
+-- waited on the key) refuses the insert.
+CREATE OR REPLACE FUNCTION claim_disposition_decision() RETURNS trigger AS $$
+BEGIN
+  INSERT INTO disposition_decisions (decision_id, decision_table) VALUES (NEW.decision_id, TG_TABLE_NAME)
+  ON CONFLICT (decision_id) DO NOTHING;
+  IF NOT EXISTS (SELECT 1 FROM disposition_decisions
+                  WHERE decision_id = NEW.decision_id AND decision_table = TG_TABLE_NAME) THEN
+    RAISE EXCEPTION 'decision-id-reused:%', NEW.decision_id USING ERRCODE = 'RG001';
+  END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
 CREATE TABLE IF NOT EXISTS "line_dispositions" (
   "productsorder_id" integer PRIMARY KEY,
   "order_id" text NOT NULL,
@@ -373,10 +402,16 @@ CREATE TABLE IF NOT EXISTS "line_dispositions" (
   -- "evidence", what the writer read from persisted data.
   "decision_id" uuid NOT NULL,
   "decision" jsonb NOT NULL,
+  "decision_table" text NOT NULL DEFAULT 'line_dispositions' CHECK ("decision_table" = 'line_dispositions'),
   CONSTRAINT "line_dispositions_decision_uq" UNIQUE ("decision_id"),
+  CONSTRAINT "line_dispositions_decision_fk"
+    FOREIGN KEY ("decision_id", "decision_table") REFERENCES "disposition_decisions" ("decision_id", "decision_table"),
   CONSTRAINT "line_dispositions_row_fk"
     FOREIGN KEY ("productsorder_id", "order_id") REFERENCES "productsorder" ("id", "order_id")
 );
+DROP TRIGGER IF EXISTS "line_dispositions_claim" ON "line_dispositions";
+CREATE TRIGGER "line_dispositions_claim" BEFORE INSERT ON "line_dispositions"
+  FOR EACH ROW EXECUTE FUNCTION claim_disposition_decision();
 DROP TRIGGER IF EXISTS "line_dispositions_write_once" ON "line_dispositions";
 CREATE TRIGGER "line_dispositions_write_once" BEFORE UPDATE OR DELETE ON "line_dispositions"
   FOR EACH ROW EXECUTE FUNCTION refuse_change();
@@ -434,6 +469,46 @@ DROP TRIGGER IF EXISTS "residual_census_runs_no_delete" ON "residual_census_runs
 CREATE TRIGGER "residual_census_runs_no_delete" BEFORE DELETE ON "residual_census_runs"
   FOR EACH ROW EXECUTE FUNCTION refuse_change();
 
+-- Review 2826ba8 P1-1/P1-2: ONE definition of a residual row's persisted
+-- material facts, shared by the census writer (stored per run row), the row
+-- disposition writer and the residual acceptance (compared under their locks):
+-- the productsorder row (identity, line, tender, action, replacement, refund
+-- evidence, quantity, price), its BASKET (the confirmed rows of its order on the
+-- same Shopify return and tender, by id), and every processing / effect record
+-- that names it (settlement operations with their kind and state, replacement
+-- lines, submission lines with their state, the approval, a line-action
+-- decision, effect decisions, replacement funding decisions). plpgsql: checked
+-- when run, so a migration-only test without every legacy column can apply it.
+CREATE OR REPLACE FUNCTION residual_row_facts(po integer) RETURNS jsonb AS $$
+BEGIN
+  RETURN (
+    SELECT jsonb_build_object(
+      'row', jsonb_build_object(
+        'order_id', p.order_id, 'line_item', p.line_item, 'variant_id', p.variant_id,
+        'return_id', p.return_id, 'return_line_item_id', p.return_line_item_id,
+        'action', p.action, 'new_variant_id', p.new_variant_id, 'confirmed', p.confirmed IS TRUE,
+        'credit', p.credit IS TRUE, 'refunded', p.refunded IS TRUE, 'price', p.price::text, 'quantity', p.quantity,
+        'transaction_id', p.transaction_id, 'transaction_amount', p.transaction_amount::text),
+      'basket', (SELECT coalesce(jsonb_agg(b.id ORDER BY b.id), '[]'::jsonb) FROM productsorder b
+                  WHERE b.order_id = p.order_id AND b.confirmed IS TRUE
+                    AND b.return_id IS NOT DISTINCT FROM p.return_id AND (b.credit IS TRUE) = (p.credit IS TRUE)),
+      'operations', (SELECT coalesce(jsonb_agg(jsonb_build_array(o.id, o.kind, o.state, o.submission_id) ORDER BY o.id), '[]'::jsonb)
+                       FROM settlement_operations o WHERE p.id = ANY (o.members)),
+      'replacement_lines', (SELECT coalesce(jsonb_agg(jsonb_build_array(r.exchange_operation_id, r.line_item_id, r.quantity)
+                                                      ORDER BY r.exchange_operation_id), '[]'::jsonb)
+                              FROM replacement_lines r WHERE r.source_productsorder_id = p.id),
+      'submission_lines', (SELECT coalesce(jsonb_agg(jsonb_build_array(sl.submission_id, sl.submission_state) ORDER BY sl.submission_id), '[]'::jsonb)
+                             FROM submission_lines sl WHERE sl.productsorder_id = p.id),
+      'approval', (SELECT jsonb_build_array(a.submission_id, a.basis, a.amount_cents, a.cap_cents)
+                     FROM settlement_approvals a WHERE a.productsorder_id = p.id),
+      'line_action', (SELECT jsonb_build_array(d.action, d.new_variant_id) FROM line_action_decisions d WHERE d.productsorder_id = p.id),
+      'effect_decisions', (SELECT coalesce(jsonb_agg(jsonb_build_array(e.effect_id, e.verdict) ORDER BY e.effect_id), '[]'::jsonb)
+                             FROM reconciliation_effect_decisions e WHERE e.productsorder_id = p.id),
+      'funding', (SELECT coalesce(jsonb_agg(jsonb_build_array(f.order_id, f.stripe_session_id, f.funded_cents) ORDER BY f.id), '[]'::jsonb)
+                    FROM replacement_funding_decisions f WHERE f.source_productsorder_id = p.id))
+      FROM productsorder p WHERE p.id = po);
+END $$ LANGUAGE plpgsql STABLE;
+
 CREATE TABLE IF NOT EXISTS "residual_census" (
   "run_id" uuid NOT NULL REFERENCES "residual_census_runs" ("id"),
   "productsorder_id" integer NOT NULL,
@@ -446,6 +521,12 @@ CREATE TABLE IF NOT EXISTS "residual_census" (
   -- The material facts the classification was made on (return identity,
   -- line, tender, the classification's evidence): what a decision compares.
   "facts" jsonb NOT NULL,
+  -- Review 2826ba8 P1-1/P1-2: the row's PERSISTED material facts at the census,
+  -- `residual_row_facts(productsorder_id)` computed by the census insert itself
+  -- (the row, its basket's members, every processing and effect record naming
+  -- it). Every writer that acts on a reviewed census row compares this with
+  -- `residual_row_facts` under its locks: equal, or `census-changed`.
+  "persisted_facts" jsonb NOT NULL,
   "classified_by" text NOT NULL,
   "classified_at" timestamp with time zone NOT NULL DEFAULT now(),
   PRIMARY KEY ("run_id", "productsorder_id"),
@@ -504,7 +585,10 @@ CREATE TABLE IF NOT EXISTS "parcel_dispositions" (
   -- Rev 7.1 change 3: as line_dispositions.
   "decision_id" uuid NOT NULL,
   "decision" jsonb NOT NULL,
+  "decision_table" text NOT NULL DEFAULT 'parcel_dispositions' CHECK ("decision_table" = 'parcel_dispositions'),
   CONSTRAINT "parcel_dispositions_decision_uq" UNIQUE ("decision_id"),
+  CONSTRAINT "parcel_dispositions_decision_fk"
+    FOREIGN KEY ("decision_id", "decision_table") REFERENCES "disposition_decisions" ("decision_id", "decision_table"),
   CONSTRAINT "parcel_dispositions_subject_uq" UNIQUE ("subject_kind", "subject_id"),
   CONSTRAINT "parcel_dispositions_disposition_check" CHECK (
        ("subject_kind" = 'shopify_return'
@@ -512,6 +596,9 @@ CREATE TABLE IF NOT EXISTS "parcel_dispositions" (
     OR ("subject_kind" IN ('amphora_record', 'label')
         AND "disposition" IN ('never-shipped', 'historical-settled', 'duplicate-record', 'closed-return-parcel')))
 );
+DROP TRIGGER IF EXISTS "parcel_dispositions_claim" ON "parcel_dispositions";
+CREATE TRIGGER "parcel_dispositions_claim" BEFORE INSERT ON "parcel_dispositions"
+  FOR EACH ROW EXECUTE FUNCTION claim_disposition_decision();
 DROP TRIGGER IF EXISTS "parcel_dispositions_write_once" ON "parcel_dispositions";
 CREATE TRIGGER "parcel_dispositions_write_once" BEFORE UPDATE OR DELETE ON "parcel_dispositions"
   FOR EACH ROW EXECUTE FUNCTION refuse_change();

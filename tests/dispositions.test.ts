@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
-import { pg16Available, startPg16 } from "./support/pg16";
+import { lockWaiters as waitForLockWaiters, pg16Available, startPg16 } from "./support/pg16";
 import { sys } from "./support/verified";
 import { decisionOf, fileOf, rowDecision, publishedRun } from "./support/decisions";
 
@@ -89,6 +89,10 @@ describe("the decision file is typed (Q7)", () => {
       /carrier outcome delivered does not support never-shipped/
     );
     expect(problems(label("closed-return-parcel", { reviewed: {} })).join()).toMatch(/carrier_evidence is required/);
+    // Review P1-5: affirmative evidence names the carrier's events — none is no evidence.
+    expect(problems(label("closed-return-parcel", { reviewed: {}, carrier_evidence: { ...carrier("PQ7", "delivered"), events: [] } })).join()).toMatch(
+      /events must name the carrier's events/
+    );
     expect(problems(label("duplicate-record", { reviewed: {} })).join()).toMatch(/duplicate_of/);
     expect(problems({ ...label("never-shipped", { reviewed: {} }), target: { kind: "label", order_id: "100", subject_id: "7", carried_returns: [] } }).join()).toMatch(
       /carried_returns must name/
@@ -196,6 +200,80 @@ describe("the one disposition contract on PGlite", () => {
     ).rejects.toMatchObject({ code: "RG001" });
   });
 
+  it("P1-1: a row whose persisted facts moved since the census is refused — basket membership, processing records, tender", async () => {
+    const d = await rowDecision(active.pg, 1, "no-payment-decided");
+    // A new confirmed sibling on the same return and tender changes the row's basket.
+    await q(`INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price, quantity, changed,
+               action, confirmed, return_id, return_line_item_id, refunded, credit)
+             VALUES (3, '100', 'li-3', 'p', 't', 'M', 'v', '50.00', 1, false, 'DEVOLUCIÓN', true, $1, $2, false, false)`, [R1, rli(3)]);
+    expect((await one(d)).result).toBe("refused: census-changed:1");
+    await q(`UPDATE productsorder SET confirmed = false WHERE id = 3`);
+    expect((await one(d)).result).toBe("disposed row 1 as no-payment-decided");
+    // An operator's line-action decision is a processing record of the row.
+    const d2 = await rowDecision(active.pg, 2, "no-payment-decided");
+    await q(`INSERT INTO line_action_decisions (productsorder_id, action, decided_by, evidence) VALUES (2, 'DEVOLUCIÓN', 'santi', 'x')`);
+    expect((await one(d2)).result).toBe("refused: census-changed:2");
+  });
+
+  it("P1-5: a never-shipped parcel is refused when Amphora received it; any received count that is not a number contradicts too", async () => {
+    await one(returnDecision(R1, "closed-without-refund"));
+    const reviewed = await captured(active.pg, "label", "7");
+    const neverShipped = () =>
+      decisionOf({ kind: "label", order_id: "100", subject_id: "7", carried_returns: [R1] }, "never-shipped", {
+        facts: { reviewed, carrier_evidence: carrier("PQ7", "not-shipped") },
+      });
+    // The Amphora record of this order for the same parcel (its carrier number) received one unit.
+    await q(`UPDATE cutover_evidence SET payload = $1::jsonb WHERE subject_kind = 'amphora_record' AND subject_id = 'RET 9'`, [
+      JSON.stringify({ id: "RET 9", order_id: "SHP 100", carrier_number: "PQ7", items: [{ sku: "SKU-1", quantity: 1, quantity_received: 1 }] }),
+    ]);
+    expect((await one(neverShipped())).result).toBe("refused: physical-evidence-contradicts:label:7:received");
+    await q(`UPDATE cutover_evidence SET payload = $1::jsonb WHERE subject_kind = 'amphora_record' AND subject_id = 'RET 9'`, [
+      JSON.stringify({ id: "RET 9", order_id: "SHP 100", carrier_number: "PQ7", items: [{ sku: "SKU-1", quantity: 1, quantity_received: "?" }] }),
+    ]);
+    expect((await one(neverShipped())).result).toBe("refused: physical-evidence-contradicts:label:7:received");
+    await q(`UPDATE cutover_evidence SET payload = $1::jsonb WHERE subject_kind = 'amphora_record' AND subject_id = 'RET 9'`, [
+      JSON.stringify({ id: "RET 9", order_id: "SHP 100", carrier_number: "PQ7", items: [{ sku: "SKU-1", quantity: 1, quantity_received: 0 }] }),
+    ]);
+    expect((await one(neverShipped())).result).toBe("disposed label 7 as never-shipped");
+  });
+
+  it("P1-5: a duplicate is a same-kind record of the same parcel (same carrier number) that stays; historical-settled needs every carried row settled", async () => {
+    const reviewed9 = await captured(active.pg, "amphora_record", "RET 9");
+    const dup = (twin: { subject_kind: string; subject_id: string }) =>
+      decisionOf({ kind: "amphora_record", order_id: "100", subject_id: "RET 9", carried_returns: [R1] }, "duplicate-record", {
+        facts: { reviewed: reviewed9, duplicate_of: twin },
+      });
+    // Another subject of the order is not a duplicate: the label is another kind; a Shopify return is no record of the parcel.
+    expect((await one(dup({ subject_kind: "label", subject_id: "7" }))).result).toBe("refused: duplicate-unproven:amphora_record:RET 9");
+    await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ('100', 'amphora_record', 'RET 10', $1::jsonb)`, [
+      JSON.stringify({ id: "RET 10", order_id: "SHP 100", carrier_number: "1Z10", items: [] }),
+    ]);
+    expect((await one(dup({ subject_kind: "amphora_record", subject_id: "RET 10" }))).result).toBe("refused: duplicate-unproven:amphora_record:RET 9");
+    await q(`UPDATE cutover_evidence SET payload = jsonb_set(payload, '{carrier_number}', '"1Z9"') WHERE subject_id = 'RET 10'`);
+    expect((await one(dup({ subject_kind: "amphora_record", subject_id: "RET 10" }))).result).toBe("disposed amphora_record RET 9 as duplicate-record");
+
+    const reviewed7 = await captured(active.pg, "label", "7");
+    const settled = decisionOf({ kind: "label", order_id: "100", subject_id: "7", carried_returns: [R1] }, "historical-settled", { facts: { reviewed: reviewed7 } });
+    expect((await one(settled)).result).toBe("refused: historical-settled-unproven:label:7");
+    await q(`UPDATE productsorder SET refunded = true WHERE id = 1`);
+    expect((await one(settled)).result).toBe("disposed label 7 as historical-settled");
+  });
+
+  it("P1-6: a link that exists is refused, never answered with a new decision", async () => {
+    const reg = "11111111-1111-4111-8111-000000000001";
+    const sub = "22222222-2222-4222-8222-000000000002";
+    await q(`INSERT INTO parcel_registrations (id, order_id, origin, status, email_locale, email_locale_basis) VALUES ($1, '100', 'lifecycle', 'PENDING', 'es', 'order-record')`, [reg]);
+    await q(`INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, email_locale, email_locale_basis,
+               return_leg_cents, outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
+               stripe_charge_cents, waived_cents, owed_cents, residual_cents)
+             VALUES ($1, '100', 'cancelled', 'agreed', 'refund', 'CORREOS', 'es', 'request', 0,0,0,0,0,0,0,0,0,0)`, [sub]);
+    const { link } = await import("@/lib/parcels/ops");
+    const go = () => link(sys as any, { registrationId: reg, submissionId: sub, shopifyReturnId: R2, by: "santi", evidence: "x" }, { write: true });
+    expect(await go()).toMatch(/^linked/);
+    expect(await go()).toBe(`refused: already-linked:${reg}:${sub}`);
+    expect(await q(`SELECT count(*)::int AS n FROM parcel_decisions WHERE payload ->> 'kind' = 'link'`)).toEqual([{ n: 1 }]);
+  });
+
   it("Q7: a notification decision names the mapped key it reviewed; bound XOR disposed; replay by id", async () => {
     await q(`INSERT INTO notification_history (order_id, key, nudge_stage, source) VALUES ('100', 'received', 0, 'orders')`);
     const d = decisionOf({ kind: "notification", order_id: "100", key: "received" }, "unbindable");
@@ -224,22 +302,36 @@ describe.skipIf(!pg16Available)("change 4 on PostgreSQL 16: the order lock seria
     await seed(pg16.pool as any);
     run = await publishedRun(pg16.pool as any);
   });
-  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const lockWaiters = (n: number) => waitForLockWaiters(pg16.pool as any, n);
 
-  /** Hold order 100's row, start `first` then `second`, release: the lock queue runs them in that order. */
-  async function inOrder<A, B>(first: () => Promise<A>, second: () => Promise<B>): Promise<[PromiseSettledResult<A>, PromiseSettledResult<B>]> {
+  /**
+   * Hold the orders' rows, start `first` and wait until it either waits on a
+   * lock or has already finished (a writer that takes another lock first, like
+   * the notification binder, never queues on the order row), start `second` and
+   * wait until it waits too, release: `first` is ahead of `second` in every case.
+   * Observed lock waits, never sleeps, decide the order.
+   */
+  async function inOrder<A, B>(first: () => Promise<A>, second: () => Promise<B>, orders: string[] = ["100"]): Promise<[PromiseSettledResult<A>, PromiseSettledResult<B>]> {
     const holder = await pg16.pool.connect();
-    await holder.query("BEGIN");
-    await holder.query(`SELECT id FROM orders WHERE id = '100' FOR UPDATE`);
-    const a = first();
-    await wait(200);
-    const b = second();
-    await wait(200);
-    await holder.query("COMMIT");
-    holder.release();
-    const [ra] = await Promise.allSettled([a]);
-    const [rb] = await Promise.allSettled([b]);
-    return [ra, rb];
+    try {
+      await holder.query("BEGIN");
+      await holder.query(`SELECT id FROM orders WHERE id = ANY ($1::text[]) ORDER BY id FOR UPDATE`, [orders]);
+      let firstDone = false;
+      const a = first().finally(() => {
+        firstDone = true;
+      });
+      const aSettled = a.then(() => undefined, () => undefined);
+      await Promise.race([aSettled, lockWaiters(1)]);
+      const b = second();
+      await lockWaiters(firstDone ? 1 : 2);
+      await holder.query("COMMIT");
+      const [ra] = await Promise.allSettled([a]);
+      const [rb] = await Promise.allSettled([b]);
+      return [ra, rb];
+    } finally {
+      await holder.query("ROLLBACK").catch(() => undefined);
+      holder.release();
+    }
   }
   const legacy = () => import("@/lib/parcels/legacyParcel");
   const decideR2 = async () =>
@@ -328,4 +420,73 @@ describe.skipIf(!pg16Available)("change 4 on PostgreSQL 16: the order lock seria
     expect(b).toMatchObject({ status: "fulfilled", value: { ok: true } });
     expect(x).toMatchObject({ status: "fulfilled", value: { result: "refused: notification-not-disposable:100" } });
   }, 30_000);
+
+  it("P1-8: one decision id, a row decision and a subject decision on DIFFERENT orders at once: one writes, the other is refused (the shared authority)", async () => {
+    await pg16.pool.query(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ('200', 'shopify_return', 'gid://shopify/Return/3', $1::jsonb)`, [
+      JSON.stringify({ orderGid: "gid://shopify/Order/200", status: "CLOSED", lines: [] }),
+    ]);
+    const row = await rowDecision(pg16.pool as any, 1, "no-payment-decided");
+    const subject = { ...returnDecision("gid://shopify/Return/3", "closed-without-refund", "200"), decision_id: row.decision_id };
+    // Both wait on their own order (100, 200), released together: neither sees the other's decision row when it checks.
+    const [a, b] = await inOrder(() => one(row), () => one(subject), ["100", "200"]);
+    const results = [a, b].map((r) => (r as PromiseFulfilledResult<any>).value.result).sort();
+    expect(results.filter((r) => r.startsWith("disposed"))).toHaveLength(1);
+    expect(results.filter((r) => r === `refused: decision-id-reused:${row.decision_id}`)).toHaveLength(1);
+    const { rows } = await pg16.pool.query(`SELECT decision_table FROM disposition_decisions WHERE decision_id = $1`, [row.decision_id]);
+    expect(rows).toHaveLength(1);
+    const written = await pg16.pool.query(
+      `SELECT (SELECT count(*) FROM line_dispositions WHERE decision_id = $1) + (SELECT count(*) FROM parcel_dispositions WHERE decision_id = $1) AS n`,
+      [row.decision_id]
+    );
+    expect(Number(written.rows[0].n)).toBe(1);
+  }, 30_000);
+
+  it("P1-1: a row's facts that change while its disposition waits for the lock refuse it (census-changed): tender, under the lock", async () => {
+    const d = await rowDecision(pg16.pool as any, 1, "no-payment-decided");
+    const holder = await pg16.pool.connect();
+    await holder.query("BEGIN");
+    await holder.query(`SELECT id FROM orders WHERE id = '100' FOR UPDATE`);
+    const pending = one(d);
+    await lockWaiters(1);
+    await holder.query(`UPDATE productsorder SET credit = true WHERE id = 1`);
+    await holder.query("COMMIT");
+    holder.release();
+    expect((await pending).result).toBe("refused: census-changed:1");
+    expect((await pg16.pool.query(`SELECT count(*)::int AS n FROM line_dispositions`)).rows).toEqual([{ n: 0 }]);
+  }, 30_000);
+
+  it("P1-7: a row settled while the record writer waits for the lock refuses the record (row-state-changed); nothing registers", async () => {
+    const decisionId = await decideR2();
+    const holder = await pg16.pool.connect();
+    await holder.query("BEGIN");
+    await holder.query(`SELECT id FROM orders WHERE id = '100' FOR UPDATE`);
+    const pending = (await legacy()).recordLegacyParcel(sys as any, decisionId);
+    await lockWaiters(1);
+    await holder.query(`UPDATE productsorder SET refunded = true WHERE id = 2`);
+    await holder.query("COMMIT");
+    holder.release();
+    expect(await pending).toEqual({ ok: false, held: "row-state-changed:100" });
+    expect((await pg16.pool.query(`SELECT count(*)::int AS n FROM parcel_registrations`)).rows).toEqual([{ n: 0 }]);
+  }, 30_000);
+
+  it("P1-6: a registration cancelled while the link waits for the lock refuses the link (registration-not-live)", async () => {
+    const reg = "11111111-1111-4111-8111-000000000001";
+    const sub = "22222222-2222-4222-8222-000000000002";
+    await pg16.pool.query(`INSERT INTO parcel_registrations (id, order_id, origin, status, email_locale, email_locale_basis) VALUES ($1, '100', 'lifecycle', 'PENDING', 'es', 'order-record')`, [reg]);
+    await pg16.pool.query(`INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, email_locale, email_locale_basis,
+               return_leg_cents, outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
+               stripe_charge_cents, waived_cents, owed_cents, residual_cents)
+             VALUES ($1, '100', 'cancelled', 'agreed', 'refund', 'CORREOS', 'es', 'request', 0,0,0,0,0,0,0,0,0,0)`, [sub]);
+    const holder = await pg16.pool.connect();
+    await holder.query("BEGIN");
+    await holder.query(`SELECT id FROM orders WHERE id = '100' FOR UPDATE`);
+    const pending = (await import("@/lib/parcels/ops")).link(sys as any, { registrationId: reg, submissionId: sub, shopifyReturnId: R2, by: "santi", evidence: "x" }, { write: true });
+    await lockWaiters(1);
+    await holder.query(`UPDATE parcel_registrations SET state = 'cancelled', cancelled_at = now() WHERE id = $1`, [reg]);
+    await holder.query("COMMIT");
+    holder.release();
+    expect(await pending).toBe(`refused: registration-not-live:${reg}`);
+    expect((await pg16.pool.query(`SELECT count(*)::int AS n FROM registration_links`)).rows).toEqual([{ n: 0 }]);
+  }, 30_000);
+
 });

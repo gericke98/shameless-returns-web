@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { pg16Available, startPg16 } from "./support/pg16";
+import { lockWaiters, pg16Available, startPg16 } from "./support/pg16";
 import { sys } from "./support/verified";
-import { fileOf, publishedRun, rowDecision } from "./support/decisions";
+import { censusFactsOf, fileOf, publishedRun, rowDecision } from "./support/decisions";
 
 // Rev 7 B3 + Rev 7.1 change 4 on PostgreSQL 16: the residual acceptance
 // (recordApprovedLegacySubmission) and a row disposition take the SAME locks
@@ -42,7 +42,6 @@ vi.mock("@/lib/lifecycle/variantSkus", () => {
 
 const RETURN = "gid://shopify/Return/9";
 const PARCEL = "22222222-2222-4222-8222-000000000100";
-const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function shopify(ids: number[]) {
   answers.SettlementAdmissionReturn = () => ({
@@ -115,15 +114,15 @@ describe.skipIf(!pg16Available)("B3 / change 4: residual acceptance vs row dispo
     await publishedRun(pg16.pool as any);
   });
 
-  /** Hold order 100's row, start `first` then `second`, release: the lock queue runs them in that order. */
+  /** Hold order 100's row, start `first`, wait until it waits, start `second`, wait until it waits, release: the lock queue runs them in that order. */
   async function inOrder<A, B>(first: () => Promise<A>, second: () => Promise<B>) {
     const holder = await pg16.pool.connect();
     await holder.query("BEGIN");
     await holder.query(`SELECT id FROM orders WHERE id = '100' FOR UPDATE`);
     const a = first();
-    await wait(300);
+    await lockWaiters(pg16.pool as any, 1);
     const b = second();
-    await wait(300);
+    await lockWaiters(pg16.pool as any, 2);
     await holder.query("COMMIT");
     holder.release();
     return [await a, await b] as const;
@@ -162,11 +161,36 @@ describe.skipIf(!pg16Available)("B3 / change 4: residual acceptance vs row dispo
     await holder.query("BEGIN");
     await holder.query(`SELECT id FROM orders WHERE id = '100' FOR UPDATE`);
     const p = accept();
-    await wait(300);
+    await lockWaiters(pg16.pool as any, 1);
     await holder.query(`UPDATE parcel_registrations SET state = 'cancelled', cancelled_at = now() WHERE id = $1`, [PARCEL]);
     await holder.query("COMMIT");
     holder.release();
     expect(await p).toEqual({ ok: false, held: `parcel-changed:${PARCEL}:20` });
     expect(await q(`SELECT count(*)::int AS n FROM return_submissions`)).toEqual([{ n: 0 }]);
   }, 30_000);
+
+  it("P1-2: the census comparison runs UNDER the acceptance's locks — a row fact that changes while it waits refuses it (census-changed), nothing written", async () => {
+    // A real admitting census run over row 20 (the real writer: script-stated facts, persisted facts computed at insert).
+    const { recordResidualCensusRun, publishResidualCensus } = await import("@/lib/parcels/cutover");
+    const run = await recordResidualCensusRun(sys as any, { operator: "santi", orderId: null }, [
+      { productsorderId: 20, orderId: "100", admits: true, basis: "unpaid", capCents: 5000, cls: "unpaid", reason: null, facts: await censusFactsOf(q, 20) },
+    ]);
+    expect(await publishResidualCensus(sys as any, run)).toEqual({ ok: true });
+    const holder = await pg16.pool.connect();
+    await holder.query("BEGIN");
+    await holder.query(`SELECT id FROM orders WHERE id = '100' FOR UPDATE`);
+    const p = (await import("@/lib/settlement/legacy")).recordApprovedLegacySubmission(sys as any, [
+      { productsorderId: 20, basis: "unpaid", amountCents: 3000, capCents: 5000, approvedBy: "santi", censusRunId: run },
+    ]);
+    await lockWaiters(pg16.pool as any, 1);
+    // An operator's effect decision binds a refund to the row while the acceptance waits.
+    await holder.query(`INSERT INTO reconciliation_effect_decisions (effect_id, verdict, productsorder_id, decided_by, evidence)
+                        VALUES ('gid://shopify/Refund/1', 'binds', 20, 'santi', 'x')`);
+    await holder.query("COMMIT");
+    holder.release();
+    expect(await p).toEqual({ ok: false, held: "census-changed:20" });
+    expect(await q(`SELECT count(*)::int AS n FROM return_submissions`)).toEqual([{ n: 0 }]);
+    expect(await q(`SELECT count(*)::int AS n FROM settlement_approvals`)).toEqual([{ n: 0 }]);
+  }, 30_000);
+
 });

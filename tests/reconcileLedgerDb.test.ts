@@ -505,25 +505,62 @@ describe("an approved payment is the amount Santi stated (D1/D2, 30 Oct)", () =>
       },
     });
 
-    it("crash after the acceptance commits, before admit: the re-run resumes the WHOLE two-line group and admits it; nothing is recorded twice", async () => {
+    /**
+     * Review 2826ba8 P2: the census identity is REAL — a full run recorded and
+     * published by the real writer (each row's facts as the script states them,
+     * its persisted facts as the census insert computes them) — and so is the
+     * admission (lib/settlement/admission `admit`).
+     */
+    async function publishedCensus(ids: number[]): Promise<string> {
+      const { recordResidualCensusRun, publishResidualCensus } = await import("@/lib/parcels/cutover");
+      const { censusFactsOf } = await import("./support/decisions");
+      const rows = [];
+      for (const po of ids) {
+        rows.push({ productsorderId: po, orderId: "100", admits: true, basis: "unpaid" as const, capCents: 5000, cls: "unpaid", reason: null, facts: await censusFactsOf(q, po) });
+      }
+      const run = await recordResidualCensusRun(sys as any, { operator: "santi", orderId: null }, rows);
+      expect(await publishResidualCensus(sys as any, run)).toEqual({ ok: true });
+      return run;
+    }
+    const realAdmit = async (submissionId: string, ids: number[]) => {
+      const { admit, renderRefusal } = await import("@/lib/settlement/admission");
+      const admitted = await admit(sys, submissionId, ids);
+      return admitted.ok ? { ok: true as const, admitted: admitted.admitted } : { ok: false as const, held: renderRefusal(admitted.refusal) };
+    };
+
+    it("crash after the acceptance commits, before admit: the re-run resumes the WHOLE two-line group on its census run and the real admission admits it; nothing is recorded twice", async () => {
       shopify("CLOSED", 1, [20, 21]);
       await seedRow(20);
       await seedRow(21);
+      const run = await publishedCensus([20, 21]);
+      const onRun = (ids: number[]) => file(ids).map((r) => ({ ...r, censusRunId: run }));
+      const freshOnRun = (population: number[]) => async (r: { productsorderId: number }) =>
+        population.includes(r.productsorderId)
+          ? { ok: true as const, basis: "unpaid" as const, capCents: 5000, group: "100|ret", censusRunId: run }
+          : { ok: false as const, reason: "not in this run's population" };
       const { runResidualApprovals } = await import("@/lib/settlement/residualApprovals");
       // The first run: the acceptance commits, then the process dies before admit.
-      const dying = await runResidualApprovals(sys, file([20, 21]), {
-        ...deps([], [20, 21]),
+      const dying = await runResidualApprovals(sys, onRun([20, 21]), {
+        fresh: freshOnRun([20, 21]),
         admit: async () => {
           throw new Error("killed");
         },
       }, { write: true }).catch((e) => e);
       expect(String(dying)).toMatch(/killed/);
       const [{ id: submission }] = await q(`SELECT id::text AS id FROM return_submissions WHERE provenance = 'legacy' AND state = 'accepted'`);
+      expect(await q(`SELECT productsorder_id, census_run_id::text AS run FROM settlement_approvals ORDER BY productsorder_id`)).toEqual([
+        { productsorder_id: 20, run }, { productsorder_id: 21, run },
+      ]);
+      expect(await q(`SELECT count(*)::int AS n FROM settlement_admissions`)).toEqual([{ n: 0 }]);
+      // A re-run naming another census run than the one approved is refused whole (P1-3): never substituted.
+      const other = "00000000-0000-4000-8000-0000000000ff";
+      const wrongRun = await runResidualApprovals(sys, file([20, 21]).map((r) => ({ ...r, censusRunId: other })), { fresh: freshOnRun([]), admit: realAdmit }, { write: true });
+      expect(wrongRun).toEqual({ ok: false, refused: [expect.stringMatching(/were approved on census run .*not the run the file names/)] });
       // The re-run: the rows are now owned, so this run's population no longer has them — the persisted group resumes.
-      const admitted: Array<[string, number[]]> = [];
-      const run = await runResidualApprovals(sys, file([20, 21]), deps(admitted, []), { write: true });
-      expect(run).toMatchObject({ ok: true, groups: [{ source: "persisted", rows: [20, 21], submissionId: submission, refused: [] }] });
-      expect(admitted).toEqual([[submission, [20, 21]]]);
+      const run2 = await runResidualApprovals(sys, onRun([20, 21]), { fresh: freshOnRun([]), admit: realAdmit }, { write: true });
+      expect(run2).toMatchObject({ ok: true, groups: [{ source: "persisted", rows: [20, 21], submissionId: submission, refused: [] }] });
+      expect((run2 as any).groups[0].result).toMatch(/admitted 20,21$/);
+      expect(await q(`SELECT submission_id::text AS s FROM settlement_admissions`)).toEqual([{ s: submission }]);
       expect(await q(`SELECT count(*)::int AS n FROM return_submissions WHERE provenance = 'legacy'`)).toEqual([{ n: 1 }]);
       expect(await q(`SELECT count(*)::int AS n FROM settlement_approvals`)).toEqual([{ n: 2 }]);
       expect(await q(`SELECT count(*)::int AS n FROM parcel_decisions WHERE payload ->> 'kind' = 'approval'`)).toEqual([{ n: 1 }]);

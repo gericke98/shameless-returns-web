@@ -95,8 +95,15 @@ export type DispositionTarget =
   | { kind: "label" | "amphora_record"; order_id: string; subject_id: string; carried_returns: string[] }
   | { kind: "notification"; order_id: string; key: string };
 
-/** Rev 7 B4: the published census run's row a row decision was reviewed on, as the person saw it. */
-export type ReviewedCensusRow = { class: string; admits: boolean; basis: string | null; cap_cents: number | null; facts: Record<string, unknown> };
+/**
+ * Rev 7 B4: the published census run's row a row decision was reviewed on, as
+ * the person saw it — its classification, the facts it was made on, and the
+ * row's persisted facts at the census (`residual_row_facts`, drizzle/0018).
+ */
+export type ReviewedCensusRow = {
+  class: string; admits: boolean; basis: string | null; cap_cents: number | null;
+  facts: Record<string, unknown>; persisted: Record<string, unknown>;
+};
 
 export type DispositionDecision = {
   decision_id: string;
@@ -154,8 +161,8 @@ export function parseDispositionDecision(raw: unknown): { ok: true; decision: Di
         if (!text(raw.census_run_id) || !UUID_ANY.test(raw.census_run_id)) problems.push("census_run_id (the published census run) is required for a row");
         {
           const c = isObject(raw.facts) ? raw.facts.census : undefined;
-          if (!isObject(c) || !text(c.class) || typeof c.admits !== "boolean" || !("basis" in c) || !("cap_cents" in c) || !isObject(c.facts)) {
-            problems.push("facts.census {class, admits, basis, cap_cents, facts} — the run's row as reviewed — is required for a row");
+          if (!isObject(c) || !text(c.class) || typeof c.admits !== "boolean" || !("basis" in c) || !("cap_cents" in c) || !isObject(c.facts) || !isObject(c.persisted)) {
+            problems.push("facts.census {class, admits, basis, cap_cents, facts, persisted} — the run's row as reviewed — is required for a row");
           }
         }
         if (text(raw.disposition) && !(LINE_DISPOSITIONS as readonly string[]).includes(raw.disposition)) {
@@ -219,7 +226,10 @@ function physicalFactProblems(disposition: string, facts: Record<string, unknown
       }
       if (!text(c.locator)) problems.push("facts.carrier_evidence.locator is required");
       if (!text(c.read_at)) problems.push("facts.carrier_evidence.read_at is required");
-      if (!Array.isArray(c.events) || !c.events.every((e) => typeof e === "string")) problems.push("facts.carrier_evidence.events must be strings");
+      // Q8: affirmative evidence is the carrier's own events — at least one.
+      if (!Array.isArray(c.events) || c.events.length === 0 || !c.events.every(text)) {
+        problems.push("facts.carrier_evidence.events must name the carrier's events (at least one)");
+      }
       if (!(CARRIER_OUTCOMES as readonly string[]).includes(String(c.outcome))) problems.push(`facts.carrier_evidence.outcome must be one of ${CARRIER_OUTCOMES.join(", ")}`);
       else if (!needed.includes(c.outcome as CarrierOutcome)) {
         problems.push(`carrier outcome ${String(c.outcome)} does not support ${disposition} (needs ${needed.join(" / ")})`);
@@ -227,6 +237,8 @@ function physicalFactProblems(disposition: string, facts: Record<string, unknown
     }
   }
   if (disposition === "duplicate-record") {
+    // The twin is a record of the SAME kind and the same physical parcel (its
+    // carrier number), asserted at the write — never merely another subject.
     const d = facts.duplicate_of;
     if (!isObject(d) || !text(d.subject_kind) || !text(d.subject_id)) problems.push("facts.duplicate_of {subject_kind, subject_id} is required for duplicate-record");
   }
@@ -353,7 +365,8 @@ async function writeRow(job: SystemTarget, decision: DispositionDecision, t: Ext
              WHERE c.run_id = ${runId}::uuid AND c.productsorder_id = ${po} AND c.order_id = ${t.order_id}
                AND c.class = ${census.class} AND c.admits = ${census.admits}
                AND c.basis IS NOT DISTINCT FROM ${census.basis}::text AND c.cap_cents IS NOT DISTINCT FROM ${census.cap_cents}::integer
-               AND c.facts = ${JSON.stringify(census.facts)}::jsonb), ${`census-changed:${po}`})`,
+               AND c.facts = ${JSON.stringify(census.facts)}::jsonb
+               AND c.persisted_facts = ${JSON.stringify(census.persisted)}::jsonb), ${`census-changed:${po}`})`,
       sql`SELECT assert_true(${replay} OR NOT EXISTS (
             SELECT 1 FROM submission_lines sl
              WHERE sl.productsorder_id = ${po}
@@ -361,6 +374,13 @@ async function writeRow(job: SystemTarget, decision: DispositionDecision, t: Ext
       sql`SELECT assert_true(${replay} OR NOT EXISTS (
             SELECT 1 FROM settlement_operations o JOIN return_submissions s ON s.id = o.submission_id
              WHERE ${po} = ANY (o.members) AND NOT ${isReconciled(sql`s`)}), ${`row-has-admitted-obligation:${po}`})`,
+      // Review P1-1: and the row is, NOW, under these locks, what that census
+      // row recorded — tender, refund evidence, basket membership, processing
+      // and effect records (one definition, residual_row_facts) — or the
+      // reviewed decision no longer describes it.
+      sql`SELECT assert_true(${replay} OR EXISTS (
+            SELECT 1 FROM residual_census c WHERE c.run_id = ${runId}::uuid AND c.productsorder_id = ${po}
+               AND c.persisted_facts = residual_row_facts(${po})), ${`census-changed:${po}`})`,
       sql`
         INSERT INTO line_dispositions (productsorder_id, order_id, disposition, evidence, decided_by, decision_id, decision, census_run_id)
         SELECT p.id, p.order_id, ${decision.disposition},
@@ -446,23 +466,62 @@ async function writeSubject(
               ${`carried-return-not-disposed:${kind}:${id}`})`
       );
     }
+    // The subject's own carrier number: a label's tracking number, an Amphora record's carrier number.
+    const numberOf = (k: string, subject: SQL) =>
+      k === "label"
+        ? sql`(SELECT nullif(btrim(l.tracking_number), '') FROM return_labels l WHERE l.id::text = ${subject} AND l.order_id = ${t.order_id})`
+        : sql`(SELECT nullif(btrim(e.payload ->> 'carrier_number'), '') FROM cutover_evidence e
+                WHERE e.subject_kind = 'amphora_record' AND e.subject_id = ${subject} AND e.order_id = ${t.order_id})`;
+    const ownNumber = numberOf(kind, sql`${id}`);
     if (facts.carrier_evidence) {
       // The carrier read is for THIS subject's own number (association).
-      const ownNumber =
-        kind === "label"
-          ? sql`(SELECT l.tracking_number FROM return_labels l WHERE l.id::text = ${id} AND l.order_id = ${t.order_id})`
-          : sql`(${captured} ->> 'carrier_number')`;
       checks.push(
         sql`SELECT assert_true(${replay} OR ${ownNumber} = ${facts.carrier_evidence.locator}, ${`carrier-evidence-not-for-subject:${kind}:${id}`})`
       );
     }
+    if (decision.disposition === "never-shipped") {
+      // Q8: no physical evidence contradicts "never shipped" — no Amphora record
+      // of this order for this parcel (the record itself, or one carrying its
+      // number) received, or answered a received count that is not a number.
+      checks.push(
+        sql`SELECT assert_true(${replay} OR NOT EXISTS (
+              SELECT 1 FROM cutover_evidence e, jsonb_array_elements(coalesce(e.payload -> 'items', '[]'::jsonb)) AS i
+               WHERE e.subject_kind = 'amphora_record' AND e.order_id = ${t.order_id}
+                 AND (${kind === "amphora_record" ? sql`e.subject_id = ${id} OR ` : sql``}
+                      nullif(btrim(e.payload ->> 'carrier_number'), '') = ${ownNumber})
+                 AND i ->> 'quantity_received' IS NOT NULL
+                 AND NOT (i ->> 'quantity_received' ~ '^\s*0+(\.0+)?\s*$')),
+              ${`physical-evidence-contradicts:${kind}:${id}:received`})`
+      );
+    }
+    if (decision.disposition === "historical-settled") {
+      // Affirmative evidence of a historically settled parcel: every return it
+      // carried has rows on this order, and every one of them is settled
+      // (refunded, or in a done settlement operation).
+      checks.push(
+        sql`SELECT assert_true(${replay} OR NOT EXISTS (
+              SELECT 1 FROM ${list} c
+               WHERE NOT EXISTS (SELECT 1 FROM productsorder p WHERE p.order_id = ${t.order_id} AND p.return_id = c.gid)
+                  OR EXISTS (SELECT 1 FROM productsorder p
+                              WHERE p.order_id = ${t.order_id} AND p.return_id = c.gid AND p.refunded IS NOT TRUE
+                                AND NOT EXISTS (SELECT 1 FROM settlement_operations o WHERE o.state = 'done' AND p.id = ANY (o.members)))),
+              ${`historical-settled-unproven:${kind}:${id}`})`
+      );
+    }
     if (decision.disposition === "duplicate-record" && facts.duplicate_of) {
+      // A real duplicate: another record of the SAME kind on this order, for the
+      // same physical parcel (the same carrier number, present on both), that
+      // stays — it is not itself disposed.
+      const twin = facts.duplicate_of;
       checks.push(
         sql`SELECT assert_true(${replay} OR (
-              (${facts.duplicate_of.subject_kind}::text, ${facts.duplicate_of.subject_id}::text) <> (${kind}::text, ${id}::text)
-              AND EXISTS (SELECT 1 FROM cutover_evidence e WHERE e.subject_kind = ${facts.duplicate_of.subject_kind}
-                             AND e.subject_id = ${facts.duplicate_of.subject_id} AND e.order_id = ${t.order_id})),
-              ${`duplicate-of-not-of-order:${kind}:${id}`})`
+              ${twin.subject_kind}::text = ${kind}::text AND ${twin.subject_id}::text <> ${id}::text
+              AND EXISTS (SELECT 1 FROM cutover_evidence e WHERE e.subject_kind = ${kind}
+                             AND e.subject_id = ${twin.subject_id} AND e.order_id = ${t.order_id})
+              AND ${ownNumber} IS NOT NULL
+              AND ${numberOf(kind, sql`${twin.subject_id}`)} = ${ownNumber}
+              AND NOT EXISTS (SELECT 1 FROM parcel_dispositions x WHERE x.subject_kind = ${kind} AND x.subject_id = ${twin.subject_id})),
+              ${`duplicate-unproven:${kind}:${id}`})`
       );
     }
   }

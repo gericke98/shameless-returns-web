@@ -308,6 +308,23 @@ export const DRIFT_FACTS = {
     // Rev 5 code review (P2): the item's whole identity — product, name, SKU, quantity.
     items: [...(p?.items ?? [])].map((i: any) => [i.product_id ?? null, i.name ?? null, i.sku ?? null, String(i.quantity)].map(String)).sort(),
   }),
+  // Review 2826ba8 P1-5: a label is captured evidence too — its number and shipment.
+  label: (p: any) => ({ trackingNumber: p?.trackingNumber ?? null, shipmentId: p?.shipmentId ?? null }),
+} as const;
+
+/**
+ * Review 2826ba8 P1-5: what a DISPOSED physical subject was decided on, beyond
+ * its identity. No registration's refresh owns a disposed record, so the
+ * carrier, carrier number, status and received counts it was decided on must
+ * be the ones read now (a never-shipped record that later received is drift).
+ */
+export const DISPOSED_PHYSICAL_FACTS = {
+  amphora_record: (p: any) => ({
+    status: p?.internal_status ?? p?.status ?? null,
+    carrier: p?.carrier ?? null,
+    carrier_number: p?.carrier_number ?? null,
+    received: [...(p?.items ?? [])].map((i: any) => [i.product_id ?? null, i.sku ?? null, String(i.quantity_received ?? null)].map(String)).sort(),
+  }),
 } as const;
 
 export async function evidenceDrift(orderId: string, items: readonly EvidenceItem[]): Promise<string[]> {
@@ -316,14 +333,19 @@ export async function evidenceDrift(orderId: string, items: readonly EvidenceIte
       SELECT e.subject_kind, e.subject_id, e.payload,
              e.subject_kind = 'shopify_return'
                AND (${subjectRegistrations(sql`e.subject_kind`, sql`e.subject_id`, sql`e.order_id`)} > 0
-                    OR EXISTS (SELECT 1 FROM parcel_dispositions x WHERE x.subject_kind = e.subject_kind AND x.subject_id = e.subject_id)) AS decided
+                    OR EXISTS (SELECT 1 FROM parcel_dispositions x WHERE x.subject_kind = e.subject_kind AND x.subject_id = e.subject_id)) AS decided,
+             EXISTS (SELECT 1 FROM parcel_dispositions x WHERE x.subject_kind = e.subject_kind AND x.subject_id = e.subject_id) AS disposed
         FROM cutover_evidence e
-       WHERE e.order_id = ${orderId} AND e.subject_kind IN ('shopify_return', 'amphora_record')`)
+       WHERE e.order_id = ${orderId} AND e.subject_kind IN ('shopify_return', 'amphora_record', 'label')`)
   );
   const key = (kind: string, id: string) => `${kind}:${id}`;
-  const storedMap = new Map(stored.map((r) => [key(String(r.subject_kind), String(r.subject_id)), { decided: r.decided === true, payload: r.payload }]));
+  const storedMap = new Map(
+    stored.map((r) => [key(String(r.subject_kind), String(r.subject_id)), { decided: r.decided === true, disposed: r.disposed === true, payload: r.payload }])
+  );
   const readMap = new Map(
-    items.filter((i) => i.kind === "shopify_return" || i.kind === "amphora_record").map((i) => [key(i.kind, i.id), { kind: i.kind, payload: i.payload as any }])
+    items
+      .filter((i) => i.kind === "shopify_return" || i.kind === "amphora_record" || i.kind === "label")
+      .map((i) => [key(i.kind, i.id), { kind: i.kind, payload: i.payload as any }])
   );
   const out: string[] = [];
   for (const k of Array.from(readMap.keys())) if (!storedMap.has(k)) out.push(`new ${k}`);
@@ -333,6 +355,10 @@ export async function evidenceDrift(orderId: string, items: readonly EvidenceIte
     if (!then) continue;
     const facts = DRIFT_FACTS[now.kind as keyof typeof DRIFT_FACTS];
     if (JSON.stringify(facts(then.payload)) !== JSON.stringify(facts(now.payload))) out.push(`changed ${k}`);
+    const disposedFacts = DISPOSED_PHYSICAL_FACTS[now.kind as keyof typeof DISPOSED_PHYSICAL_FACTS];
+    if (then.disposed && disposedFacts && JSON.stringify(disposedFacts(then.payload)) !== JSON.stringify(disposedFacts(now.payload))) {
+      out.push(`disposed ${k}: the carrier, status or receipt it was decided on changed`);
+    }
     if (then.decided && (then.payload?.status ?? null) !== (now.payload?.status ?? null)) {
       out.push(`status ${k}: decided on ${then.payload?.status ?? "(none)"}, now ${now.payload?.status ?? "(none)"}`);
     }
@@ -741,8 +767,29 @@ export async function recordResidualCensusRun(
   await writeDb(job).transact([
     sql`INSERT INTO residual_census_runs (id, operator, scope, scope_order_id, state, row_count)
         VALUES (${id}, ${run.operator}, ${run.orderId ? "order" : "full"}, ${run.orderId}, 'open', ${rows.length})`,
-    sql`INSERT INTO residual_census (run_id, productsorder_id, order_id, admits, basis, cap_cents, class, reason, facts, classified_by)
-        SELECT ${id}::uuid, v.productsorder_id, v.order_id, v.admits, v.basis, v.cap_cents, v.class, v.reason, v.facts, ${run.operator}
+    // Review P1-2: the classification was made on rows read earlier — each
+    // row's own facts it states must still be the row's, or the run is refused
+    // whole (nothing written); then each run row stores the shared persisted
+    // facts (`residual_row_facts`, drizzle/0018) as of this insert.
+    sql`SELECT assert_true(NOT EXISTS (
+          SELECT 1 FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS v(productsorder_id integer, order_id text, facts jsonb)
+           -- compared through the one facts definition (residual_row_facts), not column by column
+           WHERE NOT EXISTS (
+             SELECT 1 FROM (SELECT residual_row_facts(v.productsorder_id) -> 'row' AS r) n
+              WHERE n.r IS NOT NULL AND n.r ->> 'order_id' = v.order_id
+                AND n.r ->> 'return_id' IS NOT DISTINCT FROM v.facts ->> 'return_id'
+                AND n.r ->> 'return_line_item_id' IS NOT DISTINCT FROM v.facts ->> 'return_line_item_id'
+                AND n.r ->> 'line_item' IS NOT DISTINCT FROM v.facts ->> 'line_item_id'
+                AND n.r ->> 'action' IS NOT DISTINCT FROM v.facts ->> 'action'
+                AND n.r ->> 'new_variant_id' IS NOT DISTINCT FROM v.facts ->> 'new_variant_id'
+                AND (n.r ->> 'credit')::boolean = (v.facts ->> 'credit')::boolean
+                AND (n.r ->> 'refunded')::boolean = (v.facts ->> 'refunded')::boolean
+                AND n.r ->> 'price' IS NOT DISTINCT FROM v.facts ->> 'price'
+                AND (n.r ->> 'quantity')::integer = (v.facts ->> 'quantity')::integer)),
+          ${`census-observed-changed:${id}`})`,
+    sql`INSERT INTO residual_census (run_id, productsorder_id, order_id, admits, basis, cap_cents, class, reason, facts, persisted_facts, classified_by)
+        SELECT ${id}::uuid, v.productsorder_id, v.order_id, v.admits, v.basis, v.cap_cents, v.class, v.reason, v.facts,
+               residual_row_facts(v.productsorder_id), ${run.operator}
           FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
                AS v(productsorder_id integer, order_id text, admits boolean, basis text, cap_cents integer, class text, reason text, facts jsonb)`,
     sql`SELECT assert_true((SELECT count(*) FROM residual_census WHERE run_id = ${id}) = ${rows.length}, ${`census-rows-not-written:${id}`})`,

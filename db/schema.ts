@@ -821,6 +821,13 @@ export const parcelInvestigations = pgTable("parcel_investigations", {
   resolutionEvidence: jsonb("resolution_evidence"),
 });
 
+/** F4 merge Rev 7.1 change 3 (review P1-8, drizzle/0018): the one authority for disposition decision ids. */
+export const dispositionDecisions = pgTable("disposition_decisions", {
+  decisionId: uuid("decision_id").primaryKey(),
+  decisionTable: text("decision_table").notNull(),
+  claimedAt: timestamp("claimed_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const lineDispositions = pgTable("line_dispositions", {
   productsorderId: integer("productsorder_id").primaryKey(),
   orderId: text("order_id").notNull(),
@@ -831,6 +838,7 @@ export const lineDispositions = pgTable("line_dispositions", {
   // F4 merge Rev 7.1 change 3: the reviewed decision as given, and its stable id.
   decisionId: uuid("decision_id").notNull().unique(),
   decision: jsonb("decision").notNull(),
+  decisionTable: text("decision_table").notNull().default("line_dispositions"),
   // Rev 7 B4: the published census run (and so the classified row) it was decided on.
   censusRunId: uuid("census_run_id").notNull(),
 });
@@ -859,6 +867,8 @@ export const residualCensus = pgTable("residual_census", {
   class: text("class").notNull(),
   reason: text("reason"),
   facts: jsonb("facts").notNull(),
+  /** Review P1-1/P1-2: `residual_row_facts(productsorder_id)` at the census, written by the census insert. */
+  persistedFacts: jsonb("persisted_facts").notNull(),
   classifiedBy: text("classified_by").notNull(),
   classifiedAt: timestamp("classified_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [primaryKey({ columns: [t.runId, t.productsorderId] })]);
@@ -874,6 +884,7 @@ export const parcelDispositions = pgTable("parcel_dispositions", {
   decidedAt: timestamp("decided_at", { withTimezone: true }).notNull().defaultNow(),
   decisionId: uuid("decision_id").notNull().unique(),
   decision: jsonb("decision").notNull(),
+  decisionTable: text("decision_table").notNull().default("parcel_dispositions"),
   // Rev 4 A7 (drizzle/0037): the notification_history row a `notification` disposition decides.
   notificationOrderId: text("notification_order_id"),
 });

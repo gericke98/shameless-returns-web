@@ -78,10 +78,16 @@ const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(t
  */
 async function publishCensus(classified: import("@/lib/parcels/cutover").ResidualCensusRow[]) {
   const { residualPopulationRows, recordResidualCensusRun, publishResidualCensus } = await import("@/lib/parcels/cutover");
+  const { censusFactsOf } = await import("./support/decisions");
   const given = new Map(classified.map((r) => [r.productsorderId, r]));
-  const rows = (await residualPopulationRows()).map(
-    (p) => given.get(p.productsorderId) ?? { ...p, admits: false, basis: null, capCents: null, cls: "fixture", reason: "fixture", facts: {} }
-  );
+  const rows = [];
+  for (const p of await residualPopulationRows()) {
+    // The facts the census script states for the row (its own builder over the
+    // row as persisted), plus whatever classification evidence the test gives.
+    const g = given.get(p.productsorderId);
+    const facts = await censusFactsOf(q, p.productsorderId, g?.facts ?? {});
+    rows.push(g ? { ...g, facts } : { ...p, admits: false, basis: null, capCents: null, cls: "fixture", reason: "fixture", facts });
+  }
   const run = await recordResidualCensusRun(sys as any, { operator: "santi", orderId: null }, rows);
   expect(await publishResidualCensus(sys as any, run)).toEqual({ ok: true });
   return run;
@@ -644,10 +650,22 @@ describe("Rev 5 code review: capture consistency, Amphora contradictions, the cu
     expect(await q(`SELECT count(*)::int AS n FROM parcel_registrations`)).toEqual([{ n: 0 }]);
   });
 
+  /**
+   * Review 2826ba8 P1-5: a duplicate is a real one — a second Amphora record of
+   * order 300 for the same physical parcel (the same carrier number on both).
+   */
+  const twinOf300 = () => {
+    world.amphora = [
+      ...world.amphora.map((r) => (r.id === "RET 300" ? { ...r, carrier_number: "1Z300" } : r)),
+      { ...record("RET 301", "300"), carrier_number: "1Z300" },
+    ];
+  };
+
   it("P1-4: a disposition proves its subject is the order's; a second, different disposition is refused, not reported done", async () => {
+    twinOf300();
     await imp(true);
     const captured = (await q(`SELECT payload FROM cutover_evidence WHERE subject_kind = 'amphora_record' AND subject_id = 'RET 300'`))[0].payload;
-    const facts = { reviewed: captured, duplicate_of: { subject_kind: "shopify_return", subject_id: gid("300") } };
+    const facts = { reviewed: captured, duplicate_of: { subject_kind: "amphora_record", subject_id: "RET 301" } };
     expect((await disposeSubject("200", "amphora_record", "RET 300", "duplicate-record", { facts, carried: [gid("300")] })).result)
       .toBe("refused: subject-not-of-order:amphora_record:RET 300");
     const first = subjectDecision("300", "amphora_record", "RET 300", "duplicate-record", { facts, carried: [gid("300")] });
@@ -661,13 +679,15 @@ describe("Rev 5 code review: capture consistency, Amphora contradictions, the cu
   });
 
   it("P1-4: a decision some of whose subjects were disposed is held (partially-disposed), never recorded", async () => {
+    twinOf300();
     await imp(true);
     const { recordParcelDecision } = await import("@/lib/parcels/legacyParcel");
     await recordParcelDecision(sys as any, { decisionId: randomUUID(), orderId: "300", payload: { returns: [gid("300")], method: "AMPHORA", amphoraReturnId: "RET 300", labelId: null }, decidedBy: "santi", censusRunId: await publishedRun(env.pg as any), evidence: {} });
     // The decision is recorded but not yet in a registration: a person may still dispose one of its subjects.
     const captured = (await q(`SELECT payload FROM cutover_evidence WHERE subject_kind = 'amphora_record' AND subject_id = 'RET 300'`))[0].payload;
-    expect((await disposeSubject("300", "amphora_record", "RET 300", "historical-settled", { facts: { reviewed: captured }, carried: [gid("300")] })).result)
-      .toBe("disposed amphora_record RET 300 as historical-settled");
+    const twin = { reviewed: captured, duplicate_of: { subject_kind: "amphora_record", subject_id: "RET 301" } };
+    expect((await disposeSubject("300", "amphora_record", "RET 300", "duplicate-record", { facts: twin, carried: [gid("300")] })).result)
+      .toBe("disposed amphora_record RET 300 as duplicate-record");
     const report = await (await cut()).runRegistrationRecord(sys as any, { write: true, order: "300" });
     expect(report.decisions.map((d) => [d.orderId, d.outcome])).toEqual([["300", "held:partially-disposed"]]);
     expect(report.ok).toBe(false);

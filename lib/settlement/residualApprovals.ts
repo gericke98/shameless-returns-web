@@ -94,11 +94,19 @@ export async function runResidualApprovals(
       refused.push(`approval group of submission ${submissionId} is recorded with rows ${members.map((m) => m.productsorder_id).join(",")}: the file lacks ${missing.join(",")}`);
       continue;
     }
+    // Review P1-3: the file states what was approved — the census run it was
+    // reviewed on included — and the resume VERIFIES it against the persisted
+    // approval and its decision; the persisted values are never substituted.
+    const differs = members.filter((m) => (byRow.get(m.productsorder_id)!.censusRunId ?? null) !== m.census_run_id);
+    if (differs.length > 0) {
+      refused.push(`approval group of submission ${submissionId}: rows ${differs.map((m) => m.productsorder_id).join(",")} were approved on census run ${differs.map((m) => m.census_run_id ?? "(none)").join(",")}, not the run the file names`);
+      continue;
+    }
     const approvals = members.map((m) => {
       const r = byRow.get(m.productsorder_id)!;
       return {
         productsorderId: m.productsorder_id, basis: m.basis, capCents: m.cap_cents, amountCents: r.amountCents, approvedBy: r.approvedBy,
-        censusRunId: m.census_run_id,
+        censusRunId: r.censusRunId ?? null,
       };
     });
     groups.push({ source: "persisted", approvals });

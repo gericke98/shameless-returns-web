@@ -67,7 +67,11 @@ const cutover = () => import("@/lib/parcels/cutover");
 /** The residual census as the script records it: the whole population, the exchange rows admitted. */
 async function census() {
   const c = await cutover();
-  const rows = (await c.residualPopulationRows()).map((p) => ({ ...p, admits: true, basis: "unpaid" as const, capCents: 5000, cls: "unpaid", reason: null, facts: { po: p.productsorderId } }));
+  const { censusFactsOf } = await import("./support/decisions");
+  const rows = [];
+  for (const p of await c.residualPopulationRows()) {
+    rows.push({ ...p, admits: true, basis: "unpaid" as const, capCents: 5000, cls: "unpaid", reason: null, facts: await censusFactsOf(q, p.productsorderId) });
+  }
   expect(rows.map((r) => r.productsorderId)).toEqual([2, 3]);
   const run = await c.recordResidualCensusRun(sys as any, { operator: "santi", orderId: null }, rows);
   expect(await c.publishResidualCensus(sys as any, run)).toEqual({ ok: true });

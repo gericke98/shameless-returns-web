@@ -359,14 +359,18 @@ async function acceptApproved(
     sql`SELECT assert_true(${noOwningSubmission(ids)}, ${refusal("already-in-submission")})`,
     sql`SELECT assert_true(${noLineDisposition(ids)}, ${refusal("row-disposed")})`,
     sql`SELECT assert_true(${stillHeld}, ${refusal("reconciliation-standing")})`,
-    // Rev 7 B4: an approval reviewed on a census run is made on the PUBLISHED run,
-    // whose row for it still admits exactly this basis and cap.
+    // Rev 7 B4 + review P1-2: an approval reviewed on a census run is made on
+    // the PUBLISHED run, whose row for it still admits exactly this basis and
+    // cap, AND whose persisted facts (residual_row_facts: the row, its basket's
+    // members, every processing and effect record) are the row's NOW, under
+    // these locks — the full comparison happens here, not before the lock.
     sql`SELECT assert_true(NOT EXISTS (
           SELECT 1 FROM jsonb_to_recordset(${recordsJson}::jsonb) AS a(productsorder_id integer, basis text, cap_cents integer, census_run_id uuid)
            WHERE a.census_run_id IS NOT NULL
              AND NOT EXISTS (SELECT 1 FROM residual_census c JOIN residual_census_runs r ON r.id = c.run_id AND r.state = 'published'
                               WHERE c.run_id = a.census_run_id AND c.productsorder_id = a.productsorder_id
-                                AND c.admits AND c.basis = a.basis AND c.cap_cents = a.cap_cents)),
+                                AND c.admits AND c.basis = a.basis AND c.cap_cents = a.cap_cents
+                                AND c.persisted_facts = residual_row_facts(a.productsorder_id))),
           ${refusal("census-changed")})`,
   ];
   const accept = sql`WITH ${legacySubmissionCtes(order, terms, "accepted", sql`true`, submissionId)},
@@ -450,11 +454,13 @@ type ApprovalRow = {
   amount_cents: number;
   cap_cents: number;
   approved_by: string;
+  census_run_id: string | null;
 };
 
 async function approvalRowsOf(ids: number[]): Promise<ApprovalRow[]> {
   const result: any = await readQuery(sql`
-    SELECT productsorder_id, submission_id::text AS submission_id, basis, amount_cents, cap_cents, approved_by
+    SELECT productsorder_id, submission_id::text AS submission_id, basis, amount_cents, cap_cents, approved_by,
+           census_run_id::text AS census_run_id
       FROM settlement_approvals WHERE productsorder_id IN ${idListOf(ids)}`);
   return (result?.rows ?? result ?? []).map((r: any) => ({
     productsorder_id: Number(r.productsorder_id),
@@ -463,6 +469,7 @@ async function approvalRowsOf(ids: number[]): Promise<ApprovalRow[]> {
     amount_cents: Number(r.amount_cents),
     cap_cents: Number(r.cap_cents),
     approved_by: String(r.approved_by),
+    census_run_id: r.census_run_id === null || r.census_run_id === undefined ? null : String(r.census_run_id),
   }));
 }
 
@@ -473,11 +480,14 @@ async function resumeApproval(approvals: ApprovalInput[], prior: ApprovalRow[]):
   for (const a of approvals) {
     const p = byLine.get(a.productsorderId);
     if (!p) return { ok: false, held: `approval-partly-recorded:${a.productsorderId}` };
+    // Review P1-3: the SUPPLIED approval is compared with the persisted one —
+    // including the census run it was reviewed on — never replaced by it.
     if (
       p.basis !== a.basis ||
       p.amount_cents !== a.amountCents ||
       p.cap_cents !== a.capCents ||
-      p.approved_by !== a.approvedBy
+      p.approved_by !== a.approvedBy ||
+      p.census_run_id !== (a.censusRunId ?? null)
     ) {
       return { ok: false, held: `approval-differs:${a.productsorderId}` };
     }
@@ -492,15 +502,39 @@ async function resumeApproval(approvals: ApprovalInput[], prior: ApprovalRow[]):
   // rows. (Its payment is bound by `residual-payments`, A6b = B, not here.)
   const ids = approvals.map((a) => a.productsorderId).sort((a, b) => a - b);
   const result: any = await readQuery(sql`
-    SELECT k.registration_id::text AS registration_id,
+    SELECT k.registration_id::text AS registration_id, d.payload AS decision_payload, d.evidence AS decision_evidence,
            ARRAY(SELECT pl.productsorder_id FROM parcel_lines pl
                   WHERE pl.registration_id = k.registration_id AND pl.registration_state = 'live'
                     AND pl.submission_id = k.submission_id ORDER BY pl.productsorder_id) AS owned
       FROM registration_links k JOIN parcel_registrations r ON r.id = k.registration_id AND r.state = 'live'
+      LEFT JOIN parcel_decisions d ON d.id = k.decision_id
      WHERE k.submission_id = ${submissionId}`);
   const links = result?.rows ?? result ?? [];
   if (links.length !== 1) return { ok: false, held: `approval-parcel-changed:${submissionId}` };
   const owned = (links[0].owned as unknown[]).map(Number);
   if (JSON.stringify(owned) !== JSON.stringify(ids)) return { ok: false, held: `approval-parcel-changed:${submissionId}` };
+  // Review P1-3: the link's decision is the approval decision the acceptance
+  // wrote for exactly these rows and this parcel, and the approvals it recorded
+  // are, field by field, the ones supplied now.
+  const payload = links[0].decision_payload as { kind?: string; registrationId?: string; rows?: number[] } | null;
+  const recorded = ((links[0].decision_evidence as { approvals?: ApprovalRecord[] } | null)?.approvals ?? []) as ApprovalRecord[];
+  const canonical = (list: ApprovalRecord[]) =>
+    JSON.stringify(
+      [...list]
+        .map((r) => [Number(r.productsorder_id), r.basis, Number(r.amount_cents), Number(r.cap_cents), r.approved_by, r.census_run_id ?? null])
+        .sort((x, y) => Number(x[0]) - Number(y[0]))
+    );
+  const supplied: ApprovalRecord[] = approvals.map((a) => ({
+    productsorder_id: a.productsorderId, basis: a.basis, amount_cents: a.amountCents, cap_cents: a.capCents,
+    approved_by: a.approvedBy, census_run_id: a.censusRunId ?? null,
+  }));
+  if (
+    payload?.kind !== "approval" ||
+    payload.registrationId !== String(links[0].registration_id) ||
+    JSON.stringify([...(payload.rows ?? [])].map(Number).sort((x, y) => x - y)) !== JSON.stringify(ids) ||
+    canonical(recorded) !== canonical(supplied)
+  ) {
+    return { ok: false, held: `approval-decision-differs:${submissionId}` };
+  }
   return { ok: true, submissionId };
 }

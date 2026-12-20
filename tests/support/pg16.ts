@@ -108,3 +108,19 @@ export async function startPg16() {
 
   return { pool, db, transact, readQuery, stop, reset };
 }
+
+/**
+ * Review 2826ba8 P2: race order by explicit synchronisation, never a sleep —
+ * resolves once `n` backends of this database wait on a lock (PostgreSQL's own
+ * pg_stat_activity), failing loudly if they never do.
+ */
+export async function lockWaiters(pool: { query: (text: string) => Promise<{ rows: any[] }> }, n: number): Promise<void> {
+  for (let i = 0; i < 2000; i += 1) {
+    const { rows } = await pool.query(
+      `SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`
+    );
+    if (rows[0].n >= n) return;
+    await new Promise((r) => setImmediate(r));
+  }
+  throw new Error(`fewer than ${n} backends ever waited on a lock`);
+}

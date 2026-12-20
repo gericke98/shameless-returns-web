@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
-import { pg16Available, startPg16 } from "./support/pg16";
+import { lockWaiters, pg16Available, startPg16 } from "./support/pg16";
 import { sys } from "./support/verified";
 import { fileOf, rowDecision } from "./support/decisions";
 
@@ -49,9 +49,15 @@ type Row = import("@/lib/parcels/cutover").ResidualCensusRow;
 const row = (po: number, over: Partial<Row> = {}): Row => ({
   productsorderId: po, orderId: "100", admits: false, basis: null, capCents: null, cls: "settled", reason: null, facts: { po }, ...over,
 });
-const record = async (rows: Row[], orderId: string | null = null) => (await cutover()).recordResidualCensusRun(sys as any, { operator: "santi", orderId }, rows);
+/** Records a run through the real writer, each row's facts as the census script states them (plus the test's own). */
+const record = async (rows: Row[], orderId: string | null = null) => {
+  const { censusFactsOf } = await import("./support/decisions");
+  const stated: Row[] = [];
+  for (const r of rows) stated.push({ ...r, facts: await censusFactsOf(q, r.productsorderId, r.facts) });
+  return (await cutover()).recordResidualCensusRun(sys as any, { operator: "santi", orderId }, stated);
+};
 const publish = async (run: string) => (await cutover()).publishResidualCensus(sys as any, run);
-const q = async (text: string, params: any[] = []) => (await active.pg.query(text, params)).rows;
+const q = async (text: string, params: any[] = []) => (await (active.pg ?? active.pool).query(text, params)).rows;
 const runs = async () => q(`SELECT id::text AS id, state, operator, scope, row_count FROM residual_census_runs ORDER BY started_at, id`);
 const raised = async (p: Promise<unknown>) => {
   try {
@@ -132,6 +138,22 @@ describe("census runs (B4) on PGlite", () => {
     ]);
   });
 
+  it("review P1-2: the run stores each row's persisted facts (residual_row_facts) and refuses rows whose stated facts are no longer the row's", async () => {
+    const run = await record([row(1), row(2), row(3)]);
+    const [stored] = await q(`SELECT persisted_facts AS f FROM residual_census WHERE run_id = $1 AND productsorder_id = 1`, [run]);
+    const [now] = await q(`SELECT residual_row_facts(1) AS f`);
+    expect(stored.f).toEqual(now.f);
+    expect(stored.f).toMatchObject({ row: { return_id: R1, credit: false, refunded: false }, basket: [1, 2], operations: [], submission_lines: [] });
+    // The classification read the row before it changed: the whole run is refused, nothing written.
+    const { censusFactsOf } = await import("./support/decisions");
+    const stale = { ...row(1), facts: await censusFactsOf(q, 1) };
+    await q(`UPDATE productsorder SET refunded = true WHERE id = 1`);
+    const before = (await runs()).length;
+    const refused = await raised((await cutover()).recordResidualCensusRun(sys as any, { operator: "santi", orderId: null }, [stale]));
+    expect(refused).toMatch(/^census-observed-changed:/);
+    expect(await runs()).toHaveLength(before);
+  });
+
   it("the decide sheet needs the published run and names it; a parcel decision keeps the run's snapshot and the registration revalidates it", async () => {
     const ops = await import("@/lib/parcels/ops");
     await expect(ops.sheet({ stage: "decide" })).rejects.toThrow(/no published residual census run/);
@@ -154,7 +176,7 @@ describe("census runs (B4) on PGlite", () => {
     const [d] = await q(`SELECT evidence -> 'census' AS census FROM parcel_decisions WHERE id = $1`, [decided.decisionId]);
     expect(d.census).toEqual({
       run_id: first,
-      rows: [1, 2].map((po) => ({ productsorder_id: po, admits: false, basis: null, cap_cents: null, class: "settled", facts: { po } })),
+      rows: [1, 2].map((po) => ({ productsorder_id: po, admits: false, basis: null, cap_cents: null, class: "settled", facts: expect.objectContaining({ po }) })),
     });
     // Re-published with a material fact of row 2 changed: the decision is held, nothing written.
     const second = await record([row(1), row(2, { facts: { po: 2, shopify_return_status: "OPEN" } }), row(3)]);
@@ -191,9 +213,9 @@ describe.skipIf(!pg16Available)("census publication on PostgreSQL 16 (B4)", () =
     await holder.query(`LOCK TABLE line_dispositions IN EXCLUSIVE MODE`);
     const { dispose } = await import("@/lib/parcels/dispositions");
     const disposing = dispose(sys as any, fileOf(d), { write: true });
-    await new Promise((r) => setTimeout(r, 300));
+    await lockWaiters(pg16.pool as any, 1);
     const publishing = publish(next);
-    await new Promise((r) => setTimeout(r, 300));
+    await lockWaiters(pg16.pool as any, 2);
     await holder.query("COMMIT");
     holder.release();
     expect((await disposing)[0].result).toBe("disposed row 3 as no-payment-decided");

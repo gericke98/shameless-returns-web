@@ -11,9 +11,11 @@ const rowsOfAny = (r: any): any[] => r?.rows ?? r ?? [];
 
 /**
  * Rev 7 B4 fixture: a residual census run classifying `only` (default: every
- * confirmed row) as `class` with no admission and empty facts. Published when
- * asked (superseding the published one) — written directly, as a fixture; the
- * publication's own coverage rule is tested in tests/residualCensusRuns.test.ts.
+ * confirmed row) as `class` with no admission and empty classification facts,
+ * and the row's real persisted facts (`residual_row_facts`, drizzle/0018).
+ * Published when asked (superseding the published one) — written directly, as
+ * a fixture; the real writer and the publication's coverage and decided-run
+ * rules are tested in tests/residualCensusRuns.test.ts.
  */
 export async function censusRun(run: Run, opts: { publish?: boolean; only?: number[]; cls?: string } = {}): Promise<string> {
   const id = randomUUID();
@@ -28,8 +30,8 @@ export async function censusRun(run: Run, opts: { publish?: boolean; only?: numb
   await run(`INSERT INTO residual_census_runs (id, operator, scope, state, row_count) VALUES ($1, 'test', 'full', 'open', $2)`, [id, rows.length]);
   for (const r of rows) {
     await run(
-      `INSERT INTO residual_census (run_id, productsorder_id, order_id, admits, basis, cap_cents, class, reason, facts, classified_by)
-       VALUES ($1, $2, $3, false, NULL, NULL, $4, 'fixture', '{}'::jsonb, 'test')`,
+      `INSERT INTO residual_census (run_id, productsorder_id, order_id, admits, basis, cap_cents, class, reason, facts, persisted_facts, classified_by)
+       VALUES ($1, $2, $3, false, NULL, NULL, $4, 'fixture', '{}'::jsonb, residual_row_facts($2), 'test')`,
       [id, Number(r.id), String(r.order_id), opts.cls ?? "fixture"]
     );
   }
@@ -38,6 +40,33 @@ export async function censusRun(run: Run, opts: { publish?: boolean; only?: numb
     await run(`UPDATE residual_census_runs SET state = 'published', published_at = now() WHERE id = $1`, [id]);
   }
   return id;
+}
+
+/**
+ * The classification facts the census script states for a row, built by its
+ * own builder (lib/settlement/reconcile.ts residualCensusFacts) from the row as
+ * persisted — what the census writer checks against the row before it stores a
+ * run (`census-observed-changed`). `extra` adds classification evidence.
+ */
+export async function censusFactsOf(run: Run, productsorderId: number, extra: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+  const [r] = rowsOfAny(
+    await run(
+      `SELECT id, order_id, return_id, return_line_item_id, line_item, action, new_variant_id, credit, refunded, price, quantity
+         FROM productsorder WHERE id = $1`,
+      [productsorderId]
+    )
+  );
+  if (!r) throw new Error(`no row ${productsorderId}`);
+  const { residualCensusFacts } = await import("@/lib/settlement/reconcile");
+  const facts = residualCensusFacts(
+    {
+      orderId: String(r.order_id), returnId: r.return_id ?? null, returnLineItemId: r.return_line_item_id ?? null,
+      lineItemId: String(r.line_item), action: r.action ?? null, newVariantId: r.new_variant_id ?? null,
+      credit: r.credit === true, refunded: r.refunded === true, price: String(r.price), quantity: Number(r.quantity), isReplacement: false,
+    },
+    { lane: null as any, cls: "fixture" as any, returnStatus: null as any, moneyEffects: [], unattributed: [] } as any
+  );
+  return { ...facts, ...extra };
 }
 
 /** The published census run's id — a fixture run over every confirmed row is published when none is. */
@@ -87,7 +116,7 @@ export async function rowDecision(pg: Q, productsorderId: number, disposition: s
   const find = async () =>
     rowsOfAny(
       await run(
-        `SELECT c.run_id::text AS run_id, c.class, c.admits, c.basis, c.cap_cents, c.facts
+        `SELECT c.run_id::text AS run_id, c.class, c.admits, c.basis, c.cap_cents, c.facts, c.persisted_facts
            FROM residual_census c JOIN residual_census_runs r ON r.id = c.run_id AND r.state = 'published'
           WHERE c.productsorder_id = $1`,
         [productsorderId]
@@ -100,7 +129,10 @@ export async function rowDecision(pg: Q, productsorderId: number, disposition: s
   }
   const d = decisionOf(await rowTarget(pg, productsorderId), disposition, {
     ...extra,
-    facts: { ...(extra.facts ?? {}), census: { class: c.class, admits: c.admits, basis: c.basis, cap_cents: c.cap_cents === null ? null : Number(c.cap_cents), facts: c.facts } },
+    facts: { ...(extra.facts ?? {}), census: {
+      class: c.class, admits: c.admits, basis: c.basis, cap_cents: c.cap_cents === null ? null : Number(c.cap_cents),
+      facts: c.facts, persisted: c.persisted_facts,
+    } },
   });
   return { ...d, census_run_id: String(c.run_id) };
 }

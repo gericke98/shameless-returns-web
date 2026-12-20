@@ -1,0 +1,314 @@
+{
+ "number": "0082800000000000000000001",
+ "carrier": 100114,
+ "param": null,
+ "tag": "",
+ "track_info": {
+  "shipping_info": {
+   "shipper_address": {
+    "country": null,
+    "state": "Algete, Madrid",
+    "city": "Algete, Madrid",
+    "street": null,
+    "postal_code": null,
+    "coordinates": {
+     "longitude": null,
+     "latitude": null
+    }
+   },
+   "recipient_address": {
+    "country": null,
+    "state": "Oliveira de Azemeis",
+    "city": "Oliveira de Azemeis",
+    "street": null,
+    "postal_code": null,
+    "coordinates": {
+     "longitude": null,
+     "latitude": null
+    }
+   }
+  },
+  "latest_status": {
+   "status": "Delivered",
+   "sub_status": "Delivered_Other",
+   "sub_status_descr": null
+  },
+  "latest_event": {
+   "time_iso": "2026-12-04T12:43:15+01:00",
+   "time_utc": "2026-12-04T11:43:15Z",
+   "time_raw": {
+    "date": "2026-12-04",
+    "time": "12:43:15",
+    "timezone": "+01:00"
+   },
+   "description": "Entregado, El envío fue entregado correctamente",
+   "location": null,
+   "stage": "Delivered",
+   "sub_status": "Delivered_Other",
+   "address": {
+    "country": null,
+    "state": null,
+    "city": null,
+    "street": null,
+    "postal_code": null,
+    "coordinates": {
+     "longitude": null,
+     "latitude": null
+    }
+   }
+  },
+  "time_metrics": {
+   "days_after_order": 2,
+   "days_of_transit": 1,
+   "days_of_transit_done": 1,
+   "days_after_last_update": 0,
+   "estimated_delivery_date": {
+    "source": null,
+    "from": null,
+    "to": null
+   }
+  },
+  "milestone": [
+   {
+    "key_stage": "InfoReceived",
+    "time_iso": "2026-12-02T13:16:10+01:00",
+    "time_utc": "2026-12-02T12:16:10Z",
+    "time_raw": {
+     "date": "2026-12-02",
+     "time": "13:16:10",
+     "timezone": "+01:00"
+    }
+   },
+   {
+    "key_stage": "PickedUp",
+    "time_iso": null,
+    "time_utc": null,
+    "time_raw": {
+     "date": null,
+     "time": null,
+     "timezone": null
+    }
+   },
+   {
+    "key_stage": "Departure",
+    "time_iso": null,
+    "time_utc": null,
+    "time_raw": {
+     "date": null,
+     "time": null,
+     "timezone": null
+    }
+   },
+   {
+    "key_stage": "Arrival",
+    "time_iso": null,
+    "time_utc": null,
+    "time_raw": {
+     "date": null,
+     "time": null,
+     "timezone": null
+    }
+   },
+   {
+    "key_stage": "AvailableForPickup",
+    "time_iso": null,
+    "time_utc": null,
+    "time_raw": {
+     "date": null,
+     "time": null,
+     "timezone": null
+    }
+   },
+   {
+    "key_stage": "OutForDelivery",
+    "time_iso": "2026-12-04T10:36:10+01:00",
+    "time_utc": "2026-12-04T09:36:10Z",
+    "time_raw": {
+     "date": "2026-12-04",
+     "time": "10:36:10",
+     "timezone": "+01:00"
+    }
+   },
+   {
+    "key_stage": "Delivered",
+    "time_iso": "2026-12-04T12:43:15+01:00",
+    "time_utc": "2026-12-04T11:43:15Z",
+    "time_raw": {
+     "date": "2026-12-04",
+     "time": "12:43:15",
+     "timezone": "+01:00"
+    }
+   },
+   {
+    "key_stage": "Returning",
+    "time_iso": null,
+    "time_utc": null,
+    "time_raw": {
+     "date": null,
+     "time": null,
+     "timezone": null
+    }
+   },
+   {
+    "key_stage": "Returned",
+    "time_iso": null,
+    "time_utc": null,
+    "time_raw": {
+     "date": null,
+     "time": null,
+     "timezone": null
+    }
+   }
+  ],
+  "misc_info": {
+   "risk_factor": 0,
+   "service_type": null,
+   "weight_raw": "1.35",
+   "weight_kg": null,
+   "pieces": null,
+   "dimensions": null,
+   "customer_number": null,
+   "reference_number": null,
+   "local_number": null,
+   "local_provider": null,
+   "local_key": 0
+  },
+  "tracking": {
+   "providers_hash": 1160055348,
+   "providers": [
+    {
+     "provider": {
+      "key": 100114,
+      "name": "CTT Express",
+      "alias": "CTT Express",
+      "tel": "+351 916 602 200",
+      "homepage": "https://www.cttexpress.com/",
+      "country": "PT"
+     },
+     "provider_lang": null,
+     "service_type": null,
+     "latest_sync_status": "Success",
+     "latest_sync_time": "2026-12-19T22:50:28Z",
+     "events_hash": 852811664,
+     "provider_tips": null,
+     "events": [
+      {
+       "time_iso": "2026-12-04T12:43:15+01:00",
+       "time_utc": "2026-12-04T11:43:15Z",
+       "time_raw": {
+        "date": "2026-12-04",
+        "time": "12:43:15",
+        "timezone": "+01:00"
+       },
+       "description": "Entregado, El envío fue entregado correctamente",
+       "location": null,
+       "stage": "Delivered",
+       "sub_status": "Delivered_Other",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-04T10:36:10+01:00",
+       "time_utc": "2026-12-04T09:36:10Z",
+       "time_raw": {
+        "date": "2026-12-04",
+        "time": "10:36:10",
+        "timezone": "+01:00"
+       },
+       "description": "En reparto, Tu envío se entregará hoy",
+       "location": null,
+       "stage": "OutForDelivery",
+       "sub_status": "OutForDelivery_Other",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-03T20:59:53+01:00",
+       "time_utc": "2026-12-03T19:59:53Z",
+       "time_raw": {
+        "date": "2026-12-03",
+        "time": "20:59:53",
+        "timezone": "+01:00"
+       },
+       "description": "Enviado, Tu envío está en camino",
+       "location": null,
+       "stage": null,
+       "sub_status": "InTransit_Other",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-02T13:16:10+01:00",
+       "time_utc": "2026-12-02T12:16:10Z",
+       "time_raw": {
+        "date": "2026-12-02",
+        "time": "13:16:10",
+        "timezone": "+01:00"
+       },
+       "description": "Pendiente de recepción en CTT Express",
+       "location": null,
+       "stage": "InfoReceived",
+       "sub_status": "InfoReceived",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "lang": null,
+ "destination_postal_code": null,
+ "origin_country": null,
+ "origin_city": null,
+ "origin_state": null,
+ "origin_postal_code": null,
+ "destination_country": null,
+ "destination_city": null,
+ "destination_state": null,
+ "service_type": null,
+ "ship_date": null,
+ "shipper": null,
+ "consignee": null,
+ "phone_number_last_4": null,
+ "phone_number": null,
+ "cpf_or_cnpj": null,
+ "special_tracking_info": null,
+ "labels": null
+}

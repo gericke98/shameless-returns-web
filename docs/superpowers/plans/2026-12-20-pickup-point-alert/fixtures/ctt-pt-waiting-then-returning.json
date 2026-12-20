@@ -1,0 +1,626 @@
+{
+ "number": "DS000000001PT",
+ "carrier": 16101,
+ "param": null,
+ "tag": "",
+ "track_info": {
+  "shipping_info": {
+   "shipper_address": {
+    "country": "PT",
+    "state": null,
+    "city": null,
+    "street": null,
+    "postal_code": null,
+    "coordinates": {
+     "longitude": null,
+     "latitude": null
+    }
+   },
+   "recipient_address": {
+    "country": "ES",
+    "state": null,
+    "city": null,
+    "street": null,
+    "postal_code": null,
+    "coordinates": {
+     "longitude": null,
+     "latitude": null
+    }
+   }
+  },
+  "latest_status": {
+   "status": "Exception",
+   "sub_status": "Exception_Returning",
+   "sub_status_descr": null
+  },
+  "latest_event": {
+   "time_iso": "2026-12-16T00:40:21+00:00",
+   "time_utc": "2026-12-16T00:40:21Z",
+   "time_raw": {
+    "date": "2026-12-16",
+    "time": "00:40:21",
+    "timezone": null
+   },
+   "description": "Em trânsito, Saiu do centro operacional.",
+   "location": "PTPRFP - (CO) C.O. PERAFITA (OPE)",
+   "stage": null,
+   "sub_status": "Exception_Returning",
+   "address": {
+    "country": null,
+    "state": null,
+    "city": null,
+    "street": null,
+    "postal_code": null,
+    "coordinates": {
+     "longitude": null,
+     "latitude": null
+    }
+   }
+  },
+  "time_metrics": {
+   "days_after_order": 2,
+   "days_of_transit": 1,
+   "days_of_transit_done": 1,
+   "days_after_last_update": 5,
+   "estimated_delivery_date": {
+    "source": null,
+    "from": null,
+    "to": null
+   }
+  },
+  "milestone": [
+   {
+    "key_stage": "InfoReceived",
+    "time_iso": "2026-12-02T13:16:10+00:00",
+    "time_utc": "2026-12-02T13:16:10Z",
+    "time_raw": {
+     "date": "2026-12-02",
+     "time": "13:16:10",
+     "timezone": null
+    }
+   },
+   {
+    "key_stage": "PickedUp",
+    "time_iso": null,
+    "time_utc": null,
+    "time_raw": {
+     "date": null,
+     "time": null,
+     "timezone": null
+    }
+   },
+   {
+    "key_stage": "Departure",
+    "time_iso": null,
+    "time_utc": null,
+    "time_raw": {
+     "date": null,
+     "time": null,
+     "timezone": null
+    }
+   },
+   {
+    "key_stage": "Arrival",
+    "time_iso": null,
+    "time_utc": null,
+    "time_raw": {
+     "date": null,
+     "time": null,
+     "timezone": null
+    }
+   },
+   {
+    "key_stage": "AvailableForPickup",
+    "time_iso": null,
+    "time_utc": null,
+    "time_raw": {
+     "date": null,
+     "time": null,
+     "timezone": null
+    }
+   },
+   {
+    "key_stage": "OutForDelivery",
+    "time_iso": "2026-12-04T09:36:10+00:00",
+    "time_utc": "2026-12-04T09:36:10Z",
+    "time_raw": {
+     "date": "2026-12-04",
+     "time": "09:36:10",
+     "timezone": null
+    }
+   },
+   {
+    "key_stage": "Delivered",
+    "time_iso": "2026-12-04T11:43:15+00:00",
+    "time_utc": "2026-12-04T11:43:15Z",
+    "time_raw": {
+     "date": "2026-12-04",
+     "time": "11:43:15",
+     "timezone": null
+    }
+   },
+   {
+    "key_stage": "Returning",
+    "time_iso": "2026-12-15T18:43:15+00:00",
+    "time_utc": "2026-12-15T18:43:15Z",
+    "time_raw": {
+     "date": "2026-12-15",
+     "time": "18:43:15",
+     "timezone": null
+    }
+   },
+   {
+    "key_stage": "Returned",
+    "time_iso": null,
+    "time_utc": null,
+    "time_raw": {
+     "date": null,
+     "time": null,
+     "timezone": null
+    }
+   }
+  ],
+  "misc_info": {
+   "risk_factor": 0,
+   "service_type": null,
+   "weight_raw": null,
+   "weight_kg": null,
+   "pieces": null,
+   "dimensions": null,
+   "customer_number": null,
+   "reference_number": null,
+   "local_number": null,
+   "local_provider": null,
+   "local_key": 0
+  },
+  "tracking": {
+   "providers_hash": -1175652353,
+   "providers": [
+    {
+     "provider": {
+      "key": 16101,
+      "name": "CTT",
+      "alias": "CTT",
+      "tel": "",
+      "homepage": "http://www.ctt.pt/",
+      "country": "PT"
+     },
+     "provider_lang": null,
+     "service_type": null,
+     "latest_sync_status": "Success",
+     "latest_sync_time": "2026-12-19T23:06:21Z",
+     "events_hash": -1913669907,
+     "provider_tips": null,
+     "events": [
+      {
+       "time_iso": "2026-12-16T00:40:21+00:00",
+       "time_utc": "2026-12-16T00:40:21Z",
+       "time_raw": {
+        "date": "2026-12-16",
+        "time": "00:40:21",
+        "timezone": null
+       },
+       "description": "Em trânsito, Saiu do centro operacional.",
+       "location": "PTPRFP - (CO) C.O. PERAFITA (OPE)",
+       "stage": null,
+       "sub_status": "Exception_Returning",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-15T21:57:39+00:00",
+       "time_utc": "2026-12-15T21:57:39Z",
+       "time_raw": {
+        "date": "2026-12-15",
+        "time": "21:57:39",
+        "timezone": null
+       },
+       "description": "Em trânsito, Chegou ao centro operacional",
+       "location": "Centro operacional Maia",
+       "stage": null,
+       "sub_status": "Exception_Returning",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-15T21:57:39+00:00",
+       "time_utc": "2026-12-15T21:57:39Z",
+       "time_raw": {
+        "date": "2026-12-15",
+        "time": "21:57:39",
+        "timezone": null
+       },
+       "description": "Em espera, O envio encontra-se em espera.",
+       "location": "Centro operacional Maia",
+       "stage": null,
+       "sub_status": "Exception_Returning",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-15T19:16:45+00:00",
+       "time_utc": "2026-12-15T19:16:45Z",
+       "time_raw": {
+        "date": "2026-12-15",
+        "time": "19:16:45",
+        "timezone": null
+       },
+       "description": "Em trânsito, Saiu do centro operacional.",
+       "location": "PTODAA - (CDP) 3720 OLIVEIRA DE AZEMÉIS",
+       "stage": null,
+       "sub_status": "Exception_Returning",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-15T18:43:15+00:00",
+       "time_utc": "2026-12-15T18:43:15Z",
+       "time_raw": {
+        "date": "2026-12-15",
+        "time": "18:43:15",
+        "timezone": null
+       },
+       "description": "Em devolução, O envio está em devolução.",
+       "location": "Centro operacional 3720 Oliveira de Azemeis",
+       "stage": "Returning",
+       "sub_status": "Exception_Returning",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-15T18:43:14+00:00",
+       "time_utc": "2026-12-15T18:43:14Z",
+       "time_raw": {
+        "date": "2026-12-15",
+        "time": "18:43:14",
+        "timezone": null
+       },
+       "description": "Em trânsito, Chegou ao centro operacional",
+       "location": "Centro operacional 3720 Oliveira de Azemeis",
+       "stage": null,
+       "sub_status": "Delivered_Other",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-15T16:49:38+00:00",
+       "time_utc": "2026-12-15T16:49:38Z",
+       "time_raw": {
+        "date": "2026-12-15",
+        "time": "16:49:38",
+        "timezone": null
+       },
+       "description": "Aguarda entrada nos CTT, O envio foi recolhido.",
+       "location": "Centro operacional 3720 Oliveira de Azemeis",
+       "stage": null,
+       "sub_status": "Delivered_Other",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-15T09:39:31+00:00",
+       "time_utc": "2026-12-15T09:39:31Z",
+       "time_raw": {
+        "date": "2026-12-15",
+        "time": "09:39:31",
+        "timezone": null
+       },
+       "description": "Não entregue, A entrega do envio não foi conseguida.",
+       "location": "9903145 - (PC) Ponto CTT Santiago Riba Ul 3720",
+       "stage": null,
+       "sub_status": "Delivered_Other",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-04T12:07:23+00:00",
+       "time_utc": "2026-12-04T12:07:23Z",
+       "time_raw": {
+        "date": "2026-12-04",
+        "time": "12:07:23",
+        "timezone": null
+       },
+       "description": "No ponto de entrega, O envio está disponível para levantamento no Ponto de Entrega.",
+       "location": "Ponto CTT Santiago Riba Ul 3720",
+       "stage": null,
+       "sub_status": "Delivered_Other",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-04T11:43:15+00:00",
+       "time_utc": "2026-12-04T11:43:15Z",
+       "time_raw": {
+        "date": "2026-12-04",
+        "time": "11:43:15",
+        "timezone": null
+       },
+       "description": "Entregue, O envio foi entregue. O processo de envio terminou.",
+       "location": "006022 - (PL) CO AVEIRO",
+       "stage": "Delivered",
+       "sub_status": "Delivered_Other",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-04T09:36:10+00:00",
+       "time_utc": "2026-12-04T09:36:10Z",
+       "time_raw": {
+        "date": "2026-12-04",
+        "time": "09:36:10",
+        "timezone": null
+       },
+       "description": "Em entrega, O envio saiu para entrega. Será entregue durante o dia.",
+       "location": "006022 - (PL) CO AVEIRO",
+       "stage": "OutForDelivery",
+       "sub_status": "OutForDelivery_Other",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-04T07:36:59+00:00",
+       "time_utc": "2026-12-04T07:36:59Z",
+       "time_raw": {
+        "date": "2026-12-04",
+        "time": "07:36:59",
+        "timezone": null
+       },
+       "description": "Em trânsito, Chegou ao centro operacional",
+       "location": "006022 - (PL) CO AVEIRO",
+       "stage": null,
+       "sub_status": "InTransit_Other",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-04T07:31:18+00:00",
+       "time_utc": "2026-12-04T07:31:18Z",
+       "time_raw": {
+        "date": "2026-12-04",
+        "time": "07:31:18",
+        "timezone": null
+       },
+       "description": "Em trânsito, Chegou ao centro operacional",
+       "location": "Centro operacional Aveiro",
+       "stage": null,
+       "sub_status": "InTransit_Other",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-03T20:59:53+00:00",
+       "time_utc": "2026-12-03T20:59:53Z",
+       "time_raw": {
+        "date": "2026-12-03",
+        "time": "20:59:53",
+        "timezone": null
+       },
+       "description": "Em trânsito, Chegou ao centro operacional",
+       "location": "Madrid",
+       "stage": null,
+       "sub_status": "InTransit_Other",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-03T20:59:52+00:00",
+       "time_utc": "2026-12-03T20:59:52Z",
+       "time_raw": {
+        "date": "2026-12-03",
+        "time": "20:59:52",
+        "timezone": null
+       },
+       "description": "Aceite, O envio foi aceite. O processo de envio foi iniciado.",
+       "location": null,
+       "stage": null,
+       "sub_status": "InfoReceived",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-02T13:40:01+00:00",
+       "time_utc": "2026-12-02T13:40:01Z",
+       "time_raw": {
+        "date": "2026-12-02",
+        "time": "13:40:01",
+        "timezone": null
+       },
+       "description": "Aguarda entrada nos CTT, A informação sobre o envio foi recebida.",
+       "location": null,
+       "stage": null,
+       "sub_status": "InfoReceived",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      },
+      {
+       "time_iso": "2026-12-02T13:16:10+00:00",
+       "time_utc": "2026-12-02T13:16:10Z",
+       "time_raw": {
+        "date": "2026-12-02",
+        "time": "13:16:10",
+        "timezone": null
+       },
+       "description": "Aguarda entrada nos CTT, A informação sobre o envio foi recebida.",
+       "location": "Madrid",
+       "stage": "InfoReceived",
+       "sub_status": "InfoReceived",
+       "address": {
+        "country": null,
+        "state": null,
+        "city": null,
+        "street": null,
+        "postal_code": null,
+        "coordinates": {
+         "longitude": null,
+         "latitude": null
+        }
+       }
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "lang": null,
+ "destination_postal_code": null,
+ "origin_country": null,
+ "origin_city": null,
+ "origin_state": null,
+ "origin_postal_code": null,
+ "destination_country": null,
+ "destination_city": null,
+ "destination_state": null,
+ "service_type": null,
+ "ship_date": null,
+ "shipper": null,
+ "consignee": null,
+ "phone_number_last_4": null,
+ "phone_number": null,
+ "cpf_or_cnpj": null,
+ "special_tracking_info": null,
+ "labels": null
+}

@@ -25,10 +25,11 @@ export type WizardState = {
   readonly method: NewReturnMethod;
   /**
    * F4-2 R5: the tab's submit command — its id AND the canonical request it
-   * was minted for (Codex r2 B6). Read it through `currentCommand`: it speaks
-   * only for that request, so terms that changed under it (a reload, a
-   * repricing, another payout or lane) never travel under its id. An edited
-   * selection and the server's own refusals drop it outright.
+   * was minted for (Codex r2 B6). Rev 6.1 item 8: EVERY payload change voids
+   * it — an item edit, an address save, another payout, a newly resolved lane,
+   * the server's changed terms or refusals — so a customer who goes back to an
+   * earlier request gets a new command, never the old one. `currentCommand`
+   * also checks it against the request on screen before it is sent.
    */
   readonly command: TabCommand | null;
 };
@@ -179,17 +180,18 @@ export function wizardReducer(state: WizardState, event: WizardEvent): WizardSta
     case "addressSaved": {
       // Idempotent by construction: a second save (double-tap, retried POST)
       // lands on the same step as the first, whatever order they resolve in.
-      // The old `prevState + 1` counted them.
+      // The old `prevState + 1` counted them. A saved address is a payload
+      // change (Rev 6.1 item 8): the command is void.
       const after = repriced(state);
-      return { ...after, step: stepAfter("address", event.ctx) };
+      return { ...after, step: stepAfter("address", event.ctx), command: null };
     }
     case "laneResolved": {
       if (event.lane === state.method) return state;
-      return { ...state, method: event.lane };
+      return { ...state, method: event.lane, command: null };
     }
     case "payoutChosen":
       if (event.payout === state.payout) return state;
-      return { ...state, payout: event.payout };
+      return { ...state, payout: event.payout, command: null };
     case "payoutRefused":
       return { ...state, payout: null, step: "payout", command: null };
     case "commandMinted":

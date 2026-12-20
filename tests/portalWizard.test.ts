@@ -148,6 +148,10 @@ describe("the submit command", () => {
     ["the server's terms", { type: "termsChanged", terms: { method: "CORREOS" } }],
     ["a refused payout", { type: "payoutRefused" }],
     ["the server saying it is spent", { type: "commandSpent" }],
+    // Rev 6.1 item 8: every payload change, the address and the lane included.
+    ["a saved address", { type: "addressSaved", ctx: owed }],
+    ["another payout", { type: "payoutChosen", payout: "credit" }],
+    ["a newly resolved lane", { type: "laneResolved", lane: "AMPHORA" }],
   ])("is dropped by %s", (_l, event) => {
     expect(run([event], minted).command).toBeNull();
   });
@@ -165,12 +169,18 @@ describe("the submit command", () => {
     }
   });
 
-  it("restored by a reload, it survives the walk back to the same request", () => {
+  it("is kept by what changes nothing: the same payout chosen again, the same lane resolved again", () => {
+    const chosen = run([{ type: "payoutChosen", payout: "refund" }, mint(ID1)]);
+    expect(run([{ type: "payoutChosen", payout: "refund" }, { type: "laneResolved", lane: "CORREOS" }], chosen).command?.id).toBe(ID1);
+  });
+
+  it("restored by a reload, it does not survive the walk back: the address step's save voids it, even for the same request", () => {
     const reloaded = initialWizard("CORREOS", { id: ID1, request: request() });
     const walked = run(
       [{ type: "next", ctx: owed }, { type: "addressSaved", ctx: owed }, { type: "payoutChosen", payout: "refund" }, { type: "next", ctx: owed }],
       reloaded
     );
-    expect(currentCommand(walked, request())?.id).toBe(ID1);
+    expect(walked.command).toBeNull();
+    expect(currentCommand(walked, request())).toBeNull();
   });
 });

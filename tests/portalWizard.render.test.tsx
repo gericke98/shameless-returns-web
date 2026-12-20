@@ -626,13 +626,14 @@ describe("the submit command", () => {
     expect(sent[1]).not.toBe(sent[0]);
   });
 
-  // Codex r2 B6: the tab keeps the command WITH its request. A reload that
-  // walks back to the same terms re-sends the same command; a reload after the
-  // server repriced sends another one.
+  // Codex r2 B6 + Rev 6.1 item 8: the tab keeps the command WITH its request,
+  // and every payload change voids it — the walk back after a reload saves the
+  // address again, so even the same terms go under a new command (a duplicate
+  // of an earlier submit is answered by the server's stored winner).
   it.each([
-    ["the same terms: the same command is sent again", "4.00", true],
-    ["repriced terms: a new command", "3.00", false],
-  ])("a reload — %s", async (_l, price, same) => {
+    ["the same terms", "4.00", true],
+    ["repriced terms", "3.00", false],
+  ])("a reload — %s: a new command", async (_l, price, sameShown) => {
     const walk = async (user: ReturnType<typeof userEvent.setup>) => {
       await toAddress(user);
       await user.click(continueButton());
@@ -649,8 +650,9 @@ describe("the submit command", () => {
     renderPortal(price);
     await walk(user);
     const [first, second] = returnFunction.mock.calls.map((c) => c[0] as { commandId: string; shownTerms: ShownTerms });
-    expect(second.commandId === first.commandId).toBe(same);
-    expect(sameTerms(second.shownTerms, first.shownTerms)).toBe(same);
+    expect(second.commandId).toMatch(UUID);
+    expect(second.commandId).not.toBe(first.commandId);
+    expect(sameTerms(second.shownTerms, first.shownTerms)).toBe(sameShown);
     expect(JSON.parse(window.sessionStorage.getItem(`return-command:${ORDER_ID}`)!)).toMatchObject({
       id: second.commandId, request: { payout: null, shownTerms: second.shownTerms },
     });

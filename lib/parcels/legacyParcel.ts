@@ -38,6 +38,7 @@ import { decisionTouched, parcelCensusRows } from "./cutover";
 import { withFrozenReturnMethod } from "./frozenReturnMethod";
 import { ownerOfRow, standingReconciliations } from "@/lib/settlement/ledger";
 import { idListOf } from "@/lib/settlement/legacyTerms";
+import { holdsRow, isReconciled } from "@/lib/submissionStates";
 import { orderRecordLanguage } from "@/lib/emailLanguage";
 import type { WriterSchema } from "@/lib/cutover/writerSchema";
 
@@ -360,6 +361,31 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
   const spent = ids.filter((po) => settled.has(po)).map(asLine);
 
   const legacyLanguage = orderRecordLanguage(sql`${orderId}`);
+  // Review P1-7: the per-row state read above decides what is written (owned
+  // or unowned lines, which owner is linked, which units are spent). Under the
+  // locks it must still be exactly that state — owner, settled, disposed,
+  // standing reconciliation — or nothing is written (the decision stays held).
+  const expected = JSON.stringify(
+    ids.map((po) => ({
+      po,
+      owner: ownerOf.get(po) ?? null,
+      settled: settled.has(po),
+      disposed: disposed.has(po),
+      reconciled: reconciled.has(po),
+    }))
+  );
+  const stateUnchanged = sql`SELECT assert_true(NOT EXISTS (
+        SELECT 1 FROM jsonb_to_recordset(${expected}::jsonb) AS x(po integer, owner text, settled boolean, disposed boolean, reconciled boolean)
+          JOIN productsorder p ON p.id = x.po
+         WHERE (SELECT string_agg(DISTINCT sl.submission_id::text, ',') FROM submission_lines sl
+                  JOIN return_submissions s ON s.id = sl.submission_id
+                 WHERE sl.productsorder_id = p.id AND ${holdsRow(sql`s`, sql`sl`, sql`p`)}) IS DISTINCT FROM x.owner
+            OR (p.refunded IS TRUE
+                OR EXISTS (SELECT 1 FROM settlement_operations o WHERE o.state = 'done' AND p.id = ANY (o.members))) <> x.settled
+            OR EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = p.id) <> x.disposed
+            OR EXISTS (SELECT 1 FROM settlement_operations o JOIN return_submissions s ON s.id = o.submission_id AND ${isReconciled(sql`s`)}
+                        WHERE o.state <> 'rejected' AND p.id = ANY (o.members)) <> x.reconciled),
+        ${`row-state-changed:${orderId}`})`;
   try {
     const results = await withFrozenMembers(() => rowHolders(ids), (holders) => writeDb(cap).transact([
       // Rev 7.1 change 4: the order row first (the common first lock of every
@@ -393,6 +419,7 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
                     AS x(productsorder_id integer, admits boolean, basis text, cap_cents integer, class text, facts jsonb))),
             ${`census-changed:decision:${decisionId}`})
             FROM parcel_decisions d WHERE d.id = ${decisionId}`,
+      stateUnchanged,
       sql`
         INSERT INTO parcel_registrations (id, order_id, origin, decision_id, amphora_return_id, locator, carrier, carrier_url, status
                                           ${schema === "final" ? sql`, email_locale, email_locale_basis` : sql``})

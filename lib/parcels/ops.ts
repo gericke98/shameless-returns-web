@@ -702,6 +702,15 @@ export async function link(
     // counts this link as membership — subjectRegistrations).
     orderLock(String(reg.order_id)),
     ...registrationLocks(input.registrationId, members),
+    // Review P1-6: the facts read before the locks, re-checked under them — the
+    // registration is still live (a cancellation may have won meanwhile), the
+    // submission is this order's, and it is not already linked to this parcel
+    // (an existing link is refused, never answered with a new decision).
+    sql`SELECT assert_true(EXISTS (SELECT 1 FROM parcel_registrations r
+                                    WHERE r.id = ${input.registrationId} AND r.order_id = ${reg.order_id} AND r.state = 'live'),
+                           ${`registration-not-live:${input.registrationId}`})`,
+    sql`SELECT assert_true(EXISTS (SELECT 1 FROM return_submissions s WHERE s.id = ${input.submissionId} AND s.order_id = ${reg.order_id}),
+                           ${`submission-not-of-order:${input.submissionId}`})`,
     sql`SELECT assert_true(EXISTS (SELECT 1 FROM cutover_evidence e
                                     WHERE e.subject_kind = 'shopify_return' AND e.subject_id = ${input.shopifyReturnId}
                                       AND e.order_id = ${reg.order_id}),
@@ -709,13 +718,15 @@ export async function link(
     sql`SELECT assert_true(NOT EXISTS (SELECT 1 FROM parcel_dispositions x
                                         WHERE x.subject_kind = 'shopify_return' AND x.subject_id = ${input.shopifyReturnId}),
                            ${`subject-disposed:shopify_return:${input.shopifyReturnId}`})`,
+    sql`SELECT assert_true(NOT EXISTS (SELECT 1 FROM registration_links k
+                                        WHERE k.registration_id = ${input.registrationId} AND k.submission_id = ${input.submissionId}),
+                           ${`already-linked:${input.registrationId}:${input.submissionId}`})`,
     sql`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
         VALUES (${decisionId}, ${reg.order_id},
                 ${JSON.stringify({ kind: "link", registrationId: input.registrationId, submissionId: input.submissionId, returns: [input.shopifyReturnId] })}::jsonb,
                 ${input.by}, ${JSON.stringify({ note: input.evidence })}::jsonb)`,
     sql`INSERT INTO registration_links (registration_id, submission_id, order_id, shopify_return_id, decided_by, decision_id)
-        VALUES (${input.registrationId}, ${input.submissionId}, ${reg.order_id}, ${input.shopifyReturnId}, ${input.by}, ${decisionId})
-        ON CONFLICT (registration_id, submission_id) DO NOTHING`,
+        VALUES (${input.registrationId}, ${input.submissionId}, ${reg.order_id}, ${input.shopifyReturnId}, ${input.by}, ${decisionId})`,
   ]));
   } catch (error: any) {
     const pg = error?.cause?.code ? error.cause : error;

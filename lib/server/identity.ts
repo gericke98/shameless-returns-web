@@ -32,6 +32,15 @@ export type AdminTarget = { readonly admin: string; readonly [verified]: "admin"
 /** A scheduled job acting on rows it selected itself (F1 spec §11), minted at the cron entry. */
 export type SystemTarget = { readonly job: string; readonly [verified]: "system" };
 
+/**
+ * The pickup reader on Santi's Mac, once its signed request was verified
+ * (plan 2026-12-20-pickup-point-mac-reader.md §3). NOT a WriteCapability: it
+ * reaches only `pickupReaderWriter` (db/drizzle.ts), through
+ * lib/server/pickupReaderStore.ts, whose every statement is bound to a run item
+ * the server assigned.
+ */
+export type ReaderGrant = { readonly reader: string; readonly [verified]: "reader" };
+
 /** The capabilities that may obtain a write handle (db/drizzle.ts `writeDb`). */
 export type WriteCapability = VerifiedOrderId | VerifiedSubmission | AdminTarget | SystemTarget;
 
@@ -112,4 +121,13 @@ export function verifiedByAmphoraSecret(order: { id: string | number }): Verifie
  */
 export function boundSubmission(orderId: VerifiedOrderId, submissionId: string): VerifiedSubmission {
   return { id: String(submissionId), orderId } as VerifiedSubmission;
+}
+
+/**
+ * The reader whose HMAC over method, path, timestamp, nonce and body matched
+ * the shared reader secret, inside the skew window, with a nonce never seen
+ * before. Only lib/server/pickupReaderAuth.ts calls this, after those checks.
+ */
+export function verifiedByReaderSignature(reader: string): ReaderGrant {
+  return { reader: String(reader) } as ReaderGrant;
 }

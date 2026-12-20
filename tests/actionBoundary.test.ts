@@ -169,6 +169,8 @@ const MINT_CALLERS: Record<string, string[]> = {
   adminTarget: ["lib/server/actions.ts"],
   systemTarget: ["app/api/cron/", "scripts/"],
   verifiedByAmphoraSecret: ["app/api/webhooks/amphora/route.ts"],
+  // The pickup reader: minted only after its signature, skew and nonce were checked.
+  verifiedByReaderSignature: ["lib/server/pickupReaderAuth.ts"],
   // The submission capability: minted only for a row the scope just read or inserted.
   boundSubmission: ["lib/server/submissionScope.ts"],
 };
@@ -188,7 +190,7 @@ describe("rule 4: identities are minted only where the credential is", () => {
             const target = resolved(t.typeName);
             if (
               declaredIn(target) === "lib/server/identity.ts" &&
-              ["VerifiedOrderId", "VerifiedSubmission", "AdminTarget", "SystemTarget", "WriteCapability"].includes(target!.name)
+              ["VerifiedOrderId", "VerifiedSubmission", "AdminTarget", "SystemTarget", "WriteCapability", "ReaderGrant"].includes(target!.name)
             ) {
               named = true;
             }
@@ -225,7 +227,7 @@ describe("rule 4: identities are minted only where the credential is", () => {
     const file = sources.find((f) => rel(f.fileName) === "lib/server/identity.ts")!;
     const exports = checker.getExportsOfModule(checker.getSymbolAtLocation(file)!).map((s) => s.name).sort();
     expect(exports).toEqual(
-      [...Object.keys(MINT_CALLERS), "VerifiedOrderId", "VerifiedSubmission", "AdminTarget", "SystemTarget", "WriteCapability"].sort()
+      [...Object.keys(MINT_CALLERS), "VerifiedOrderId", "VerifiedSubmission", "AdminTarget", "SystemTarget", "WriteCapability", "ReaderGrant"].sort()
     );
   });
 });
@@ -271,7 +273,7 @@ describe("rule 6: a write handle needs a capability", () => {
   });
 
   it("each table-bound writer is referenced only from its own table's module", () => {
-    const from: Record<string, Set<string>> = { opsAlertsWriter: new Set(), lookupAttemptsWriter: new Set() };
+    const from: Record<string, Set<string>> = { opsAlertsWriter: new Set(), lookupAttemptsWriter: new Set(), pickupReaderWriter: new Set() };
     for (const file of sources) {
       const name = rel(file.fileName);
       if (name === "db/drizzle.ts") continue;
@@ -284,7 +286,12 @@ describe("rule 6: a write handle needs a capability", () => {
     expect({
       opsAlertsWriter: Array.from(from.opsAlertsWriter),
       lookupAttemptsWriter: Array.from(from.lookupAttemptsWriter),
-    }).toEqual({ opsAlertsWriter: ["db/opsAlerts.ts"], lookupAttemptsWriter: ["db/lookupAttempts.ts"] });
+      pickupReaderWriter: Array.from(from.pickupReaderWriter),
+    }).toEqual({
+      opsAlertsWriter: ["db/opsAlerts.ts"],
+      lookupAttemptsWriter: ["db/lookupAttempts.ts"],
+      pickupReaderWriter: ["lib/server/pickupReaderStore.ts"],
+    });
   });
 
   it("nothing outside scripts/ and tests/ imports from scripts/ (scripts may mint systemTarget)", () => {

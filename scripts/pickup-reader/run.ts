@@ -13,7 +13,8 @@
  * reported as a read failure and never worked around. It never emails
  * anyone and never writes to Shopify.
  *
- * Config: ~/.config/shameless/pickup-reader.env (chmod 600):
+ * Config: ~/.config/shameless/pickup-reader.env (chmod 600), or the file
+ * PICKUP_READER_CONFIG names:
  *   PICKUP_READER_URL=https://<returns-web host>
  *   PICKUP_READER_ID=<id the server expects>
  *   PICKUP_READER_SECRET=<shared secret, ≥ 32 chars>
@@ -32,7 +33,8 @@ import { sign, signingString } from "@/lib/pickup/readerSignature";
 type Item = { orderId: string; carrier: string; url: string };
 
 function loadConfig() {
-  const file = join(homedir(), ".config", "shameless", "pickup-reader.env");
+  // PICKUP_READER_CONFIG names another file (a local proof run against localhost).
+  const file = process.env.PICKUP_READER_CONFIG || join(homedir(), ".config", "shameless", "pickup-reader.env");
   const env: Record<string, string> = {};
   for (const line of readFileSync(file, "utf8").split("\n")) {
     const m = line.match(/^\s*([A-Z_]+)\s*=\s*(.*)\s*$/);

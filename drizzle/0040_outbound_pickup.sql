@@ -3,10 +3,11 @@
 -- Additive: new tables only.
 
 -- Every Amphora outbound order, from the moment we first see it (discovery).
--- Identity (decision A): the Amphora order id, 'SHP <shopify legacy id>'.
+-- Identity (decision A): the Amphora order id, whatever its kind ('SHP <shopify
+-- legacy id>', 'API ...-REP', 'CHN ...').
 CREATE TABLE IF NOT EXISTS outbound_orders (
   amphora_order_id text PRIMARY KEY,
-  shopify_order_id text NOT NULL,
+  shopify_order_id text,  -- only an SHP order names one; NULL = no recipient source
   order_name text,
   carrier text,
   carrier_number text,
@@ -17,7 +18,8 @@ CREATE TABLE IF NOT EXISTS outbound_orders (
   amphora_created_at timestamptz,
   amphora_status text,
   -- unshipped: re-read by id until it ships; open: read by the Mac each day;
-  -- closed: carrier reported delivered; review: a person decides (no email).
+  -- closed: carrier reported delivered, Amphora cancelled it, or it shipped
+-- before go-live; review: a person decides (no email).
   stage text NOT NULL DEFAULT 'unshipped' CHECK (stage IN ('unshipped', 'open', 'closed', 'review')),
   first_seen_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()

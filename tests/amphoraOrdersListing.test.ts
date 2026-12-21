@@ -32,6 +32,18 @@ describe("readAmphoraOrders", () => {
     expect(pages.calls[0].query).toEqual({ created_after: "2026-12-01T00:00:00" });
   });
 
+  it("keeps every Amphora order kind by its own id; only an SHP id names a Shopify order", async () => {
+    pages.byUrl.set(BASE, { orders: [order(1), order(0, { id: "API 8D0F0EC5-#314365-REP", name: "#314365-REP" }), order(0, { id: "CHN 179690981522472896", name: null })], next_url: null });
+    const r = await readAmphoraOrders({ kind: "since", at: new Date("2026-12-01T00:00:00Z") }, Date.now() + 10_000, cfg);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.orders.map((o) => [o.amphoraOrderId, o.shopifyOrderId])).toEqual([
+      ["SHP 1", "1"],
+      ["API 8D0F0EC5-#314365-REP", null],
+      ["CHN 179690981522472896", null],
+    ]);
+  });
+
   it("refuses two different records with one id, a foreign next link, and a repeated page", async () => {
     pages.byUrl.set(BASE, { orders: [order(1)], next_url: "/t1/orders?page=2" });
     pages.byUrl.set(`${BASE}?page=2`, { orders: [order(1, { name: "#other" })], next_url: null });

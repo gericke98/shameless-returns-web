@@ -108,6 +108,42 @@ describe("discovery", () => {
     expect(await q(`SELECT stage FROM outbound_orders WHERE amphora_order_id = 'SHP 3'`)).toEqual([{ stage: "open" }]);
   });
 
+  it("shipped means Amphora's shipping stamp: a link alone is not shipped, a cancelled order is closed", async () => {
+    await store.recordDiscovered(cap, [
+      // Being packed already has a tracking link (46 of 1,083 live orders, 20 Dec).
+      order(1, { shippedAt: null, status: "PROCESSING" }),
+      order(2, { carrierUrl: null, carrierNumber: null, shippedAt: null, status: "CANCELLED" }),
+      // Shipped from the go-live date with no link: a person looks, it is never re-read forever.
+      order(3, { carrierUrl: null, carrierNumber: null }),
+    ], OPEN_FROM);
+    expect(await q(`SELECT amphora_order_id, stage FROM outbound_orders ORDER BY 1`)).toEqual([
+      { amphora_order_id: "SHP 1", stage: "unshipped" },
+      { amphora_order_id: "SHP 2", stage: "closed" },
+      { amphora_order_id: "SHP 3", stage: "review" },
+    ]);
+    expect(await q(`SELECT amphora_order_id, reason FROM parcel_reviews`)).toEqual([
+      { amphora_order_id: "SHP 3", reason: "no_tracking_link" },
+    ]);
+    expect(await store.unshippedOrderIds()).toEqual(["SHP 1"]);
+    // The packed order ships later and opens; a later cancel of a waiting order closes it.
+    await store.recordDiscovered(cap, [order(1), order(4, { shippedAt: null, status: "PROCESSING" })], OPEN_FROM);
+    await store.recordDiscovered(cap, [order(4, { shippedAt: null, status: "CANCELLED" })], OPEN_FROM);
+    expect(await q(`SELECT amphora_order_id, stage FROM outbound_orders WHERE amphora_order_id IN ('SHP 1','SHP 4') ORDER BY 1`)).toEqual([
+      { amphora_order_id: "SHP 1", stage: "open" },
+      { amphora_order_id: "SHP 4", stage: "closed" },
+    ]);
+  });
+
+  it("an order with no Shopify reference is read, and at a pickup point goes to a person, never to an email", async () => {
+    await store.recordDiscovered(cap, [order(7, { amphoraOrderId: "API 8D0F0EC5-#314365-REP", shopifyOrderId: null })], OPEN_FROM);
+    await store.ensureRun(cap, TODAY);
+    const work = (await reader.readerWork(grant, TODAY))!;
+    const item = work.items.find((i) => i.orderId === "API 8D0F0EC5-#314365-REP")!;
+    expect(await reader.recordGlsObservation(grant, { runId: work.runId, orderId: item.orderId, url: item.url }, obs("waiting-at-shop"))).toBe(true);
+    expect(await store.proposalCandidates(TODAY)).toEqual([]);
+    expect(await q(`SELECT reason FROM parcel_reviews`)).toEqual([{ reason: "no_recipient_source" }]);
+  });
+
   it("a second Amphora carrier number sends the order to review, never to a second email", async () => {
     await store.recordDiscovered(cap, [order(1)], OPEN_FROM);
     await store.recordDiscovered(cap, [order(1, { carrierNumber: "RELABEL" })], OPEN_FROM);

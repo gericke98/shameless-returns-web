@@ -18,7 +18,10 @@ import { describeError } from "@/lib/describeError";
 import type { DiscoveredOrder } from "./pickupStore";
 
 const OrderSchema = z.looseObject({
-  id: z.string().regex(/^SHP \d+$/),
+  // Amphora's id is the order's identity, whatever its kind: SHP (Shopify),
+  // API (our replacement orders, "#<n>-REP"), CHN (Amphora exchanges) and
+  // test orders all appear in /orders (1,083 live orders read 21 Dec: 17 not SHP).
+  id: z.string().min(1),
   name: z.string().nullish(),
   time: z.string().nullish(),
   time_shipping: z.string().nullish(),
@@ -27,6 +30,8 @@ const OrderSchema = z.looseObject({
   carrier_number: z.string().nullish(),
   carrier_url: z.string().nullish(),
 });
+
+const SHOPIFY_ORDER = /^SHP (\d+)$/;
 
 const PageSchema = z.looseObject({
   orders: z.array(z.unknown()),
@@ -44,9 +49,11 @@ const MIN_REQUEST_MS = 1_000;
 function toDiscovered(o: z.infer<typeof OrderSchema>): DiscoveredOrder & { createdAt: string | null } {
   return {
     amphoraOrderId: o.id,
-    // Amphora's id for a Shopify order is "SHP " + the Shopify legacy id
-    // (lib/server/amphora.ts amphoraOrderIdFromShopifyId, verified on live data).
-    shopifyOrderId: o.id.slice(4),
+    // Only Amphora's Shopify integration names a Shopify order: its id is
+    // "SHP " + the Shopify legacy id (lib/server/amphora.ts
+    // amphoraOrderIdFromShopifyId). Any other kind carries no Shopify reference,
+    // so it has no recipient source and never gets an email.
+    shopifyOrderId: SHOPIFY_ORDER.exec(o.id)?.[1] ?? null,
     name: o.name ?? null,
     carrier: o.carrier ?? null,
     carrierNumber: o.carrier_number || null,

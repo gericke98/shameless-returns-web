@@ -194,3 +194,25 @@ a relabel or a second parcel could earn a second first email.
 
 **Decided by Santi, 20 Dec: A.** One pickup entitlement per Amphora order. Orders whose carrier reference changes, or
 that have more than one expedition, go to manual review with no email.
+
+## Real proof, live data (21 Dec): three corrections
+The first live discovery (Neon branch `pickup-proof`, schema only, policy `open_from` 5 Dec) refused the whole
+Amphora listing. Reading the 1,083 orders created since 28 Nov (ids, statuses and field names only) showed why (1,066 SHP, 17 not):
+
+1. **Not every Amphora order is a Shopify order.** 17 of 1,083 are `API 8D0F0EC5-#<n>-REP` (10) / `-EX` (1) (our own
+   replacement orders), `CHN <n>` (1, an Amphora exchange) and `API ...-TEST-*` reservations (5). They carry the same fields
+   as SHP orders, but no Shopify reference. Identity stays the Amphora id, whatever its kind (rule 4); only an
+   `SHP <n>` id names a Shopify order, so `shopify_order_id` is NULL for the rest. Such a parcel is read like any
+   other; waiting at a point, it opens review `no_recipient_source` and is never emailed.
+2. **A tracking link is not "shipped".** 46 `PROCESSING` and 12 `PROCESSING_WAIT` orders already had a carrier link.
+   The build had recorded those as `closed` (link present, no shipping time), so they would never have been read.
+   Shipped now means Amphora's `time_shipping`. `discoveredStage`: CANCELLED → closed; no `time_shipping` →
+   unshipped; shipped before `open_from` → closed; shipped from `open_from` with a link → open, without one → review
+   `no_tracking_link`.
+3. **Cancelled orders never ship**, so they were re-read by id forever. CANCELLED now closes the order.
+
+The observation route had the same `SHP`-only id rule; it now takes any id, bounded by the assigned-item check.
+
+Open for Santi (A/B), not blocking: replacement parcels (`-REP`/`-EX`) waiting at a point.
+- A: a person tells the customer (built now: review `no_recipient_source`).
+- B: resolve the recipient from our own replacement-order record, then email like any order (a later change).

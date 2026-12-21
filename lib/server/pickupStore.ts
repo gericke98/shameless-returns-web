@@ -53,7 +53,8 @@ export async function discoveryCursor(openFrom: Date): Promise<Date> {
 
 export type DiscoveredOrder = {
   amphoraOrderId: string;
-  shopifyOrderId: string;
+  /** Only an SHP order names one; null = no recipient source, never an email. */
+  shopifyOrderId: string | null;
   name: string | null;
   carrier: string | null;
   carrierNumber: string | null;
@@ -63,18 +64,32 @@ export type DiscoveredOrder = {
   createdAt?: string | null;
 };
 
+type Stage = "unshipped" | "open" | "closed" | "review";
+
 /**
- * Store every order the first time it is seen, and keep it current. An order
- * becomes `open` when it has a carrier link and shipped on or after `openFrom`
- * (the go-live boundary: older parcels are recorded `closed` and never read).
+ * Where an order stands from Amphora's own fields. Shipped means Amphora's
+ * shipping stamp (`time_shipping`): orders being packed already carry a
+ * tracking link (46 of 1,083 live orders, 20 Dec), so a link is not shipped.
+ * Cancelled never ships. Shipped before go-live is never read. Shipped from
+ * go-live with no link has nothing to read: a person looks.
+ */
+export function discoveredStage(o: DiscoveredOrder, openFrom: Date): Stage {
+  if (o.status === "CANCELLED") return "closed";
+  if (!o.shippedAt) return "unshipped";
+  if (Date.parse(o.shippedAt) < openFrom.getTime()) return "closed";
+  return o.carrierUrl ? "open" : "review";
+}
+
+/**
+ * Store every order the first time it is seen, and keep it current. Only an
+ * `unshipped` order moves on a later read (to the stage its fields now give);
+ * open, closed and review orders are moved by the reader or by a person.
  * A second Amphora carrier number for one order sends it to review.
  */
 export async function recordDiscovered(cap: WriteCapability, orders: readonly DiscoveredOrder[], openFrom: Date): Promise<void> {
   if (orders.length === 0) return;
   const statements = orders.flatMap((o) => {
-    const initial = o.carrierUrl
-      ? o.shippedAt && Date.parse(o.shippedAt) >= openFrom.getTime() ? "open" : "closed"
-      : "unshipped";
+    const initial = discoveredStage(o, openFrom);
     const out = [
       sql`INSERT INTO outbound_orders (amphora_order_id, shopify_order_id, order_name, carrier, carrier_number,
                                        carrier_url, shipped_at, amphora_created_at, amphora_status, stage)
@@ -101,6 +116,12 @@ export async function recordDiscovered(cap: WriteCapability, orders: readonly Di
                AND (SELECT count(*) FROM outbound_carrier_refs
                      WHERE amphora_order_id = ${o.amphoraOrderId} AND kind = 'amphora_carrier_number') > 1`
       );
+    }
+    if (initial === "review") {
+      out.push(sql`INSERT INTO parcel_reviews (id, amphora_order_id, reason, detail)
+          SELECT ${randomUUID()}, ${o.amphoraOrderId}, 'no_tracking_link', 'Amphora shipped it with no carrier link'
+           WHERE (SELECT stage FROM outbound_orders WHERE amphora_order_id = ${o.amphoraOrderId}) = 'review'
+          ON CONFLICT (amphora_order_id, reason) WHERE resolved_at IS NULL DO NOTHING`);
     }
     // CTT Portugal is never read unattended: each open CTT parcel is a durable manual case.
     if (o.carrier === "CTT" && initial === "open") {
@@ -216,6 +237,7 @@ export async function proposalCandidates(today: string): Promise<Candidate[]> {
              s.evidence_version, s.reading, (s.reading->>'deadline')::date AS deadline
         FROM outbound_orders o JOIN parcel_state s USING (amphora_order_id)
        WHERE o.stage = 'open' AND s.reading->>'kind' = 'at_point'
+         AND o.shopify_order_id IS NOT NULL
          AND (s.reading->>'deadline')::date >= ${today}::date
     ), firsts AS (
       SELECT w.*, 'first'::text AS purpose, ${today}::date AS send_on FROM waiting w

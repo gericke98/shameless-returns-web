@@ -120,6 +120,20 @@ export async function recordGlsObservation(
            AND (SELECT reading->>'kind' FROM parcel_state WHERE amphora_order_id = ${s.orderId})
                = 'carrier_reported_delivered'`,
   ];
+  // Waiting at a point, but the order names no Shopify order (our own API
+  // replacement orders, Amphora exchanges): no recipient source, so a person
+  // tells the customer; it is never emailed.
+  if (reading.kind === "at_point") {
+    statements.push(
+      sql`INSERT INTO parcel_reviews (id, amphora_order_id, reason, detail)
+          SELECT ${randomUUID()}, ${s.orderId}, 'no_recipient_source', 'waiting at a pickup point; the order names no Shopify order'
+           WHERE ${isAssigned}
+             AND (SELECT shopify_order_id FROM outbound_orders WHERE amphora_order_id = ${s.orderId}) IS NULL
+          ON CONFLICT (amphora_order_id, reason) WHERE resolved_at IS NULL DO NOTHING`,
+      sql`UPDATE outbound_orders SET stage = 'review', updated_at = now()
+           WHERE amphora_order_id = ${s.orderId} AND stage = 'open' AND shopify_order_id IS NULL AND ${isAssigned}`
+    );
+  }
   if (reading.kind === "unknown") {
     statements.push(sql`INSERT INTO parcel_reviews (id, amphora_order_id, reason, detail)
         SELECT ${randomUUID()}, ${s.orderId}, 'unknown_carrier_state', ${reading.reason}

@@ -12,7 +12,9 @@ export const dynamic = "force-dynamic";
 
 const Body = z.object({
   runId: z.string().uuid(),
-  orderId: z.string().regex(/^SHP \d+$/),
+  // Any Amphora order kind (SHP, API ...-REP, CHN); what binds it is the
+  // assigned-item check in recordGlsObservation, not the id's shape.
+  orderId: z.string().min(1).max(200),
   url: z.string().url(),
   result: z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("observed"), carrier: z.literal("GLS"), found: z.unknown() }),

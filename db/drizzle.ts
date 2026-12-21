@@ -124,6 +124,16 @@ export const opsAlertsWriter = boundTo(schema.opsAlerts);
 export const lookupAttemptsWriter = boundTo(schema.lookupAttempts);
 
 /**
+ * The pickup reader's writer (plan 2026-12-20-pickup-point-mac-reader.md §3):
+ * `transact` only, no drizzle handle. Referenced only from
+ * lib/server/pickupReaderStore.ts, which takes a `ReaderGrant` and binds every
+ * statement to a run item the server assigned (tests/actionBoundary.test.ts).
+ */
+export const pickupReaderWriter = Object.freeze({
+  transact: (statements: SQL[]) => transactions.transact(statements),
+});
+
+/**
  * Run ONE raw statement inside a Postgres `READ ONLY` transaction (the Neon
  * driver's own `transaction([...], { readOnly: true })`) and return
  * `{ rows }`, the shape `db.execute` callers read with `rowsOf`.

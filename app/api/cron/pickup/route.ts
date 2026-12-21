@@ -1,0 +1,184 @@
+// Pickup-point notices, the server's side (plan docs/superpowers/plans/
+// 2026-12-20-pickup-point-mac-reader.md). Every 15 minutes; each step decides
+// by the Madrid clock, so the schedule's UTC cadence and daylight saving do
+// not matter:
+//   1. discovery: Amphora orders since the stored cursor, and every order seen
+//      unshipped re-read by id (an old order shipped today is still found);
+//   2. from 07:00 Madrid, today's run and its assigned items (the Mac reads
+//      them from 09:00, or when it wakes);
+//   3. proposals from the parcels the Mac has observed;
+//   4. from 09:00 to 20:59 Madrid, the fenced dispatch of approved emails,
+//      only when PICKUP_EMAILS_ENABLED is exactly "true" (a kill switch; the
+//      authorization is the persisted approval or policy);
+//   5. housekeeping: abandoned dispatches → uncertain, parcels open > 30 days;
+//   6. from 11:00 Madrid, coverage computed from the items: a missing or
+//      partial run alerts ops once; then the day's digest, once.
+// Nothing runs until an operator has set the policy row (go-live boundary).
+import { NextResponse } from "next/server";
+import { verifyCronRequest } from "@/lib/server/cron";
+import { systemTarget } from "@/lib/server/identity";
+import { madridDate } from "@/lib/returnWindow";
+import { readAmphoraOrders } from "@/lib/server/amphoraOrdersListing";
+import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
+import { describeError } from "@/lib/describeError";
+import {
+  discoveryCursor,
+  ensureRun,
+  openAgedReviews,
+  readDigest,
+  readSendDigest,
+  readPolicy,
+  recordDiscovered,
+  runCoverage,
+  settleAbandonedDispatches,
+  liveOrderIds,
+} from "@/lib/server/pickupStore";
+import { dispatchDue, proposeDue } from "@/lib/server/pickupNotices";
+
+export const maxDuration = 300;
+export const dynamic = "force-dynamic";
+
+const madridHour = (now: Date) =>
+  Number(new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Madrid", hour: "2-digit", hour12: false }).format(now));
+
+function intEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  const n = raw ? Number(raw) : NaN;
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+export async function GET(req: Request) {
+  if (!verifyCronRequest(req)) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const cap = systemTarget("pickup");
+  const now = new Date();
+  const today = madridDate(now);
+  const hour = madridHour(now);
+  const report: Record<string, unknown> = { today, hour };
+
+  const policy = await readPolicy();
+  if (!policy) return NextResponse.json({ ...report, skipped: "no pickup_policy row: not live" });
+
+  // Each step is independent: one that throws is reported and alerted, and the
+  // rest (the coverage check above all) still run (Codex code review M10).
+  const step = async (name: string, fn: () => Promise<unknown>) => {
+    try {
+      report[name] = await fn();
+    } catch (error) {
+      report[name] = `failed: ${describeError(error)}`;
+      await enqueueOpsAlert({
+        dedupeKey: `pickup-step-failed:${name}:${today}`,
+        subject: `Pickup notices: step ${name} failed`,
+        body: `The pickup cron's ${name} step failed on ${today}: ${describeError(error)}`,
+      }).catch(() => undefined);
+    }
+  };
+
+  // 1. Discovery: new orders since the cursor, then every unshipped or open
+  //    order again by id (shipped since, new link or number, cancelled).
+  await step("discovered", async () => {
+    const since = await readAmphoraOrders({ kind: "since", at: await discoveryCursor(policy.openFrom) }, Date.now() + 60_000);
+    if (!since.ok) {
+      await enqueueOpsAlert({
+        dedupeKey: `pickup-discovery-unreadable:${today}`,
+        subject: "Pickup notices: Amphora orders listing unreadable",
+        body: `Discovery could not read Amphora /orders: ${since.detail}. No order was skipped: the cursor did not move.`,
+      });
+      return since.detail;
+    }
+    await recordDiscovered(cap, since.orders, policy.openFrom);
+    return since.orders.length;
+  });
+  await step("reread", async () => {
+    const live = await liveOrderIds();
+    if (live.length === 0) return 0;
+    const reread = await readAmphoraOrders({ kind: "ids", ids: live }, Date.now() + 60_000);
+    if (!reread.ok) return reread.detail;
+    await recordDiscovered(cap, reread.orders, policy.openFrom);
+    if (reread.missing.length) {
+      await enqueueOpsAlert({
+        dedupeKey: `pickup-reread-missing:${today}`,
+        subject: "Pickup notices: Amphora did not return some orders",
+        body: `Asked Amphora for ${live.length} orders by id; these did not come back and were not updated:\n${reread.missing.join("\n")}`,
+      });
+    }
+    return { read: reread.orders.length, missing: reread.missing.length };
+  });
+
+  // 2. Today's run.
+  if (hour >= 7) await step("run", () => ensureRun(cap, today));
+
+  // 3. Proposals: only for parcels read in today's run; approved under the
+  //    standing approval in force, otherwise waiting for an approval by id.
+  await step("proposals", () => proposeDue(cap, today));
+
+  // 4. Dispatch of approved versions.
+  if (process.env.PICKUP_EMAILS_ENABLED === "true" && hour >= 9 && hour <= 20) {
+    await step("dispatch", () => dispatchDue(cap, today, intEnv("PICKUP_MAX_EMAILS_PER_RUN", 20)));
+  }
+
+  // 5. Housekeeping.
+  await step("abandoned", () => settleAbandonedDispatches(cap));
+  await step("aged", () => openAgedReviews(cap));
+
+  // 6. Coverage and the digest. The outbox's dedupe key is the only "sent once"
+  //    marker: an alert is never marked before it is queued.
+  if (hour >= 11) {
+    const cov = await runCoverage(today);
+    const complete = cov !== null && cov.startedAt !== null && cov.pending === 0;
+    report.coverage = cov;
+    if (!cov) {
+      await enqueueOpsAlert({
+        dedupeKey: `pickup-coverage:${today}`,
+        subject: `Pickup reader: no run for ${today}`,
+        body: "The cron did not create today's run. Check the pickup cron's logs.",
+      });
+    } else if (!complete || cov.failed > 0) {
+      await enqueueOpsAlert({
+        dedupeKey: `pickup-coverage:${cov.runId}`,
+        subject: `Pickup reader: ${cov.startedAt ? "incomplete" : "did not run"} on ${today}`,
+        body: cov.startedAt
+          ? `The Mac reader read ${cov.observed} of ${cov.total} assigned GLS parcels; ${cov.failed} failed, ${cov.pending} not read. Those customers get no pickup email until a later run reads them.`
+          : `The Mac reader has not started today's run (${cov.total} GLS parcels assigned). Is the Mac on and awake? It catches up when it wakes.`,
+      });
+    }
+    if (complete) {
+      const d = await readDigest(today, cov!.runId);
+      const lines = [
+        `Run ${today}: ${cov!.observed}/${cov!.total} GLS parcels read, ${cov!.failed} failed.`,
+        "",
+        `Emails to send today (proposed or approved; what went out is in the evening digest): ${d.proposed.length}`,
+        ...d.proposed.map((p) => `  ${p.order_name} ${p.purpose} [${p.state}] id ${p.id} — ${p.shop}, until ${p.deadline}`),
+        `Read failures: ${d.failedItems.length}`,
+        ...d.failedItems.map((f) => `  ${f.order_name}: ${f.detail}`),
+        `GLS incidences (read, not interpreted): ${d.incidences.length}`,
+        ...d.incidences.map((i) => `  ${i.order_name} ${i.carrier_url}`),
+        `Open reviews: ${d.openReviews.length}`,
+        ...d.openReviews.map((r) => `  [${r.reason}] ${r.order_name} ${r.carrier ?? ""} ${r.carrier_url ?? ""} (review ${r.id})`),
+        `Open parcels no machine reads (DHL, UPS, CTT, others): ${d.manualCarriers.length}`,
+        ...d.manualCarriers.map((m) => `  ${m.carrier ?? "?"} ${m.order_name} shipped ${m.shipped} ${m.carrier_url ?? "(no link)"}`),
+      ];
+      await enqueueOpsAlert({ dedupeKey: `pickup:${cov!.runId}`, subject: `Pickup points — ${today}`, body: lines.join("\n") });
+    }
+  }
+
+  // 7. The evening send digest, after the dispatch window (09:00–20:59) has
+  //    closed: what the attempt ledger says went out today, whatever the
+  //    reader's coverage was. One per Madrid date.
+  if (hour >= 21) {
+    await step("send-digest", async () => {
+      const d = await readSendDigest(today);
+      const outcome = (a: any) =>
+        a.outcome === "accepted" ? `sent, Postmark ${a.message_id}` : a.outcome ? `${a.outcome}${a.error ? `: ${a.error}` : ""}` : "no outcome yet (becomes uncertain, goes to review)";
+      const lines = [
+        `Pickup emails dispatched on ${today}: ${d.dispatched.length}`,
+        ...d.dispatched.map((a) => `  ${a.order_name} ${a.purpose} (${a.locale}) — ${a.shop}, until ${a.deadline}: ${outcome(a)}`),
+        `Due by today and not sent: ${d.notSent.length}`,
+        ...d.notSent.map((p) => `  ${p.order_name} ${p.purpose} [${p.state}] id ${p.id}, until ${p.deadline}`),
+      ];
+      await enqueueOpsAlert({ dedupeKey: `pickup-sent:${today}`, subject: `Pickup emails — ${today}`, body: lines.join("\n") });
+      return { dispatched: d.dispatched.length, notSent: d.notSent.length };
+    });
+  }
+
+  return NextResponse.json(report);
+}

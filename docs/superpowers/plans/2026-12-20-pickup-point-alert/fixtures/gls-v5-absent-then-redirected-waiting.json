@@ -1,0 +1,82 @@
+{
+ "_source": "POST api.consignee.gls-spain.es/api/v5/expeditions/find, captured 2026-12-20 with Playwright (headless Chrome); allow-listed fields only, consignee data and QR removed",
+ "_case": "absent-then-redirected-waiting",
+ "found": {
+  "expeditionCode": 900000001,
+  "state": {
+   "code": "receivedOnParcel",
+   "description": "Depositado en Parcel Shop",
+   "steps": {
+    "current": 4,
+    "last": 5
+   },
+   "parcelShopExpirationDate": "2026-12-26"
+  },
+  "selectedOption": {
+   "option": null
+  },
+  "parcelShop": {
+   "id": 342951,
+   "active": true,
+   "type": "shop",
+   "name": "PS PAPELERIA CAMPING",
+   "address": {
+    "street": "Calle Manuel de Falla 2",
+    "locality": "Córdoba",
+    "postalCode": "14012",
+    "country": "ES"
+   },
+   "schedules": [
+    "L a V, 09:30 a 13:30 y 17:15 a 20:00"
+   ],
+   "notes": ""
+  },
+  "tracking": [
+   {
+    "code": "deliveredOnParcel",
+    "at": "2026-12-19T12:09:00Z",
+    "description": "Depositado en PS PAPELERIA CAMPING"
+   },
+   {
+    "code": "receivedOnParcel",
+    "at": "2026-12-19T12:08:00Z",
+    "description": "Recepcionado en PS PAPELERIA CAMPING"
+   },
+   {
+    "code": "incidence",
+    "at": "2026-12-19T11:01:00Z",
+    "description": "Envío redirigido al GLS Point PS PAPELERIA CAMPING"
+   },
+   {
+    "code": "incidence",
+    "at": "2026-12-19T11:00:00Z",
+    "description": "Ausente"
+   },
+   {
+    "code": "onDelivery",
+    "at": "2026-12-19T08:16:00Z",
+    "description": "En reparto"
+   },
+   {
+    "code": "onTransit",
+    "at": "2026-12-19T07:20:00Z",
+    "description": "En agencia de destino"
+   },
+   {
+    "code": "onTransit",
+    "at": "2026-12-19T05:25:00Z",
+    "description": "En tránsito a destino"
+   },
+   {
+    "code": "picked",
+    "at": "2026-12-18T17:29:00Z",
+    "description": "Envío recogido por GLS. Pendiente de tránsito a destino"
+   },
+   {
+    "code": "dataReceived",
+    "at": "2026-12-18T11:36:00Z",
+    "description": "Etiqueta creada. El envio aún no ha sido entregado a GLS por el remitente"
+   }
+  ]
+ }
+}

@@ -580,3 +580,123 @@ export function buildSelfTrackingRejectedEmail(
     HtmlBody: selfReturnShell(c, name, orderId, portalUrl, intro),
   };
 }
+
+/* -------------------------------------------------------------------------- */
+/* Outbound parcel waiting at a pickup point (plan 2026-12-20-pickup-point-    */
+/* mac-reader.md §7). Every fact comes from GLS's coded fields, as GLS gives  */
+/* them: the shop, its address, its hours, and GLS's own last day. Nothing is */
+/* computed and no opening is promised beyond the hours GLS lists.            */
+/* -------------------------------------------------------------------------- */
+
+export type PickupNoticeContent = {
+  purpose: "first" | "reminder";
+  orderName: string | null;
+  point: {
+    name: string;
+    street: string | null;
+    postalCode: string | null;
+    locality: string | null;
+    schedules: string[];
+  };
+  /** GLS's `parcelShopExpirationDate`, YYYY-MM-DD, unchanged. */
+  deadline: string;
+  /** The GLS tracking page (Amphora `carrier_url`), which shows the collection QR. */
+  trackingUrl: string;
+};
+
+const MONTHS = {
+  es: ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"],
+  en: ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"],
+} as const;
+
+/** "26 de diciembre" / "26 December" from YYYY-MM-DD, read as a calendar date (no time zone). */
+export function pickupDateLabel(ymd: string, locale: EmailLocale): string {
+  const [, m, d] = ymd.split("-").map(Number);
+  return locale === "es" ? `${d} de ${MONTHS.es[m - 1]}` : `${d} ${MONTHS.en[m - 1]}`;
+}
+
+const PICKUP_COPY = {
+  es: {
+    subject: (order: string) => `Tu pedido ${order} te espera en un punto de recogida`,
+    reminderSubject: (date: string) => `Recuerda: tu pedido te espera hasta el ${date}`,
+    intro: (order: string) => `Tu pedido <strong>${order}</strong> ya está en un punto de recogida de GLS y te espera allí.`,
+    reminderIntro: (order: string) => `Te recordamos que tu pedido <strong>${order}</strong> sigue esperándote en el punto de recogida de GLS.`,
+    until: (date: string) => `GLS lo guarda hasta el <strong>${date}</strong>.`,
+    where: "Dónde recogerlo:",
+    hours: "Horario",
+    how: "Para recogerlo, enseña en la tienda el código QR que aparece en la página de seguimiento de GLS:",
+    cta: "Ver mi envío en GLS",
+    contact: `Si tienes alguna pregunta, escríbenos a ${MAILTO}.`,
+    signoff: "Saludos cordiales,<br/><strong>El equipo de Shameless Collective</strong>",
+  },
+  en: {
+    subject: (order: string) => `Your order ${order} is waiting at a pickup point`,
+    reminderSubject: (date: string) => `Reminder: your order is waiting for you until ${date}`,
+    intro: (order: string) => `Your order <strong>${order}</strong> is at a GLS pickup point, waiting for you.`,
+    reminderIntro: (order: string) => `A reminder that your order <strong>${order}</strong> is still waiting for you at the GLS pickup point.`,
+    until: (date: string) => `GLS keeps it until <strong>${date}</strong>.`,
+    where: "Where to collect it:",
+    hours: "Opening hours",
+    how: "To collect it, show the QR code from the GLS tracking page at the shop:",
+    cta: "See my parcel on GLS",
+    contact: `If you have any questions, write to us at ${MAILTO}.`,
+    signoff: "Kind regards,<br/><strong>The Shameless Collective team</strong>",
+  },
+} as const;
+
+export function buildPickupNoticeEmail(content: PickupNoticeContent, locale: EmailLocale): EmailPayload {
+  const c = PICKUP_COPY[locale];
+  const order = escapeHtml(content.orderName ?? "");
+  const date = pickupDateLabel(content.deadline, locale);
+  const pt = content.point;
+  const addressLines = [pt.street, [pt.postalCode, pt.locality].filter(Boolean).join(" ")]
+    .filter((x): x is string => Boolean(x && x.trim()))
+    .map(escapeHtml);
+  const hours = pt.schedules.map(escapeHtml);
+  const url = escapeHtml(content.trackingUrl);
+  const intro = content.purpose === "reminder" ? c.reminderIntro(order) : c.intro(order);
+  const subject = content.purpose === "reminder" ? c.reminderSubject(date) : c.subject(content.orderName ?? "");
+  const p = 'style="font-size:16px;color:#555;"';
+  const strip = (html: string) => html.replace(/<br\/>/g, "\n").replace(/<[^>]+>/g, "").replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
+
+  const text = [
+    strip(intro),
+    strip(c.until(date)),
+    "",
+    c.where,
+    strip(escapeHtml(pt.name)),
+    ...addressLines.map(strip),
+    ...(hours.length ? [`${c.hours}: ${hours.map(strip).join(" / ")}`] : []),
+    "",
+    c.how,
+    content.trackingUrl,
+    "",
+    strip(c.contact),
+    strip(c.signoff),
+  ].join("\n");
+
+  return {
+    From: FROM,
+    To: "",
+    Subject: subject,
+    TextBody: text,
+    HtmlBody: `
+      <div style="font-family: Arial, sans-serif; line-height:1.6; color:#333; background:#f9f9f9; padding:20px; border:1px solid #ddd; border-radius:8px; max-width:600px; margin:20px auto;">
+        <p ${p}>${locale === "es" ? "Hola," : "Hello,"}</p>
+        <p ${p}>${intro}</p>
+        <p ${p}>${c.until(date)}</p>
+        <div style="background:#fff; border:1px solid #e3e3e3; border-radius:6px; padding:14px 16px; margin:16px 0;">
+          <p style="font-size:14px;color:#888;margin:0 0 6px;">${c.where}</p>
+          <p style="font-size:16px;color:#333;margin:0;"><strong>${escapeHtml(pt.name)}</strong></p>
+          ${addressLines.map((l) => `<p style="font-size:16px;color:#555;margin:0;">${l}</p>`).join("")}
+          ${hours.length ? `<p style="font-size:14px;color:#555;margin:8px 0 0;">${c.hours}: ${hours.join("<br/>")}</p>` : ""}
+        </div>
+        <p ${p}>${c.how}</p>
+        <p style="text-align:center;margin:20px 0;">
+          <a href="${url}" style="background:#111;color:#fff;text-decoration:none;padding:12px 20px;border-radius:6px;font-size:16px;display:inline-block;">${c.cta}</a>
+        </p>
+        <p ${p}>${c.contact}</p>
+        <p ${p}>${c.signoff}</p>
+      </div>`,
+  };
+}

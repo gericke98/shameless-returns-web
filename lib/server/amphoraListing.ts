@@ -274,11 +274,12 @@ const TIMEOUT_CODES = new Set(["ECONNABORTED", "ETIMEDOUT", "ERR_CANCELED"]);
  */
 export function nextAmphoraPage(
   cfg: Pick<AmphoraEnv, "base" | "tenant">,
-  next: string
+  next: string,
+  resource: "returns" | "orders" = "returns"
 ): { ok: true; url: string } | { ok: false; detail: string } {
   const base = new URL(cfg.base);
   const basePath = base.pathname.replace(/\/+$/, "");
-  const expected = new URL(`${base.origin}${basePath}/${encodeURIComponent(cfg.tenant)}/returns`);
+  const expected = new URL(`${base.origin}${basePath}/${encodeURIComponent(cfg.tenant)}/${resource}`);
   let url: URL;
   try {
     if (/^https:\/\//i.test(next)) url = new URL(next);

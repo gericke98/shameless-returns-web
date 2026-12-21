@@ -1,0 +1,32 @@
+{
+ "_source": "POST api.consignee.gls-spain.es/api/v5/expeditions/find, captured 2026-12-20 with Playwright (headless Chrome); allow-listed fields only, consignee data and QR removed",
+ "_case": "picked-in-transit",
+ "found": {
+  "expeditionCode": 900000005,
+  "state": {
+   "code": "picked",
+   "description": "Recogido por GLS",
+   "steps": {
+    "current": 2,
+    "last": 5
+   },
+   "parcelShopExpirationDate": null
+  },
+  "selectedOption": {
+   "option": null
+  },
+  "parcelShop": null,
+  "tracking": [
+   {
+    "code": "picked",
+    "at": "2026-12-18T17:27:00Z",
+    "description": "Envío recogido por GLS. Pendiente de tránsito a destino"
+   },
+   {
+    "code": "dataReceived",
+    "at": "2026-12-17T10:06:00Z",
+    "description": "Etiqueta creada. El envio aún no ha sido entregado a GLS por el remitente"
+   }
+  ]
+ }
+}

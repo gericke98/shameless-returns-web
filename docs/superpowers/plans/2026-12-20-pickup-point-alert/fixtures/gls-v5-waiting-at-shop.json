@@ -1,0 +1,77 @@
+{
+ "_source": "POST api.consignee.gls-spain.es/api/v5/expeditions/find, captured 2026-12-20 with Playwright (headless Chrome); allow-listed fields only, consignee data and QR removed",
+ "_case": "waiting-at-shop",
+ "found": {
+  "expeditionCode": 900000000,
+  "state": {
+   "code": "receivedOnParcel",
+   "description": "Depositado en Parcel Shop",
+   "steps": {
+    "current": 4,
+    "last": 5
+   },
+   "parcelShopExpirationDate": "2026-12-26"
+  },
+  "selectedOption": {
+   "option": "deriveToParcel"
+  },
+  "parcelShop": {
+   "id": 445764,
+   "active": true,
+   "type": "shop",
+   "name": "PS IBA SAT VIGO",
+   "address": {
+    "street": "Avenida de García Barbón 101",
+    "locality": "Vigo",
+    "postalCode": "36201",
+    "country": "ES"
+   },
+   "schedules": [
+    "L a V, 10:00 a 14:00 y 17:00 a 20:00"
+   ],
+   "notes": ""
+  },
+  "tracking": [
+   {
+    "code": "deliveredOnParcel",
+    "at": "2026-12-19T10:59:00Z",
+    "description": "Depositado en PS IBA SAT VIGO"
+   },
+   {
+    "code": "receivedOnParcel",
+    "at": "2026-12-19T10:58:00Z",
+    "description": "Recepcionado en PS IBA SAT VIGO"
+   },
+   {
+    "code": "onDelivery",
+    "at": "2026-12-19T10:44:00Z",
+    "description": "En reparto"
+   },
+   {
+    "code": "onTransit",
+    "at": "2026-12-19T07:13:00Z",
+    "description": "En agencia de destino"
+   },
+   {
+    "code": "onTransit",
+    "at": "2026-12-19T06:49:00Z",
+    "description": "En tránsito a destino"
+   },
+   {
+    "code": "picked",
+    "at": "2026-12-18T17:47:00Z",
+    "description": "Envío redirigido al GLS Point PS IBA SAT VIGO"
+   },
+   {
+    "code": "picked",
+    "at": "2026-12-18T17:30:00Z",
+    "description": "Envío recogido por GLS. Pendiente de tránsito a destino"
+   },
+   {
+    "code": "dataReceived",
+    "at": "2026-12-17T23:06:00Z",
+    "description": "Etiqueta creada. El envio aún no ha sido entregado a GLS por el remitente"
+   }
+  ]
+ }
+}

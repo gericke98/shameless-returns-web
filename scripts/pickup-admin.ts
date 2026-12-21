@@ -3,7 +3,10 @@
  * 2026-12-20-pickup-point-mac-reader.md §8). Dry by default; --write applies.
  *
  *   go live (sets the boundary; parcels shipped before it are never read):
- *     ... scripts/pickup-admin.ts policy --open-from 2026-12-06T00:00:00Z --by <name> [--write]   (set once; every email is still approved by id)
+ *     ... scripts/pickup-admin.ts policy --open-from 2026-12-06T00:00:00Z --by <name> [--write]   (set once)
+ *   standing approval (Santi, 21 Dec 2026: emails go out from the template with no approval by id):
+ *     ... scripts/pickup-admin.ts standing --by <name> [--write]        grant (recorded: who, when)
+ *     ... scripts/pickup-admin.ts standing --revoke --by <name> [--write]   new versions wait for approval by id again
  *   see what is waiting:
  *     ... scripts/pickup-admin.ts list
  *   approve named emails (only `proposed` ones move; a superseded id does nothing):
@@ -27,6 +30,7 @@ async function main() {
       disposition: { type: "string" },
       evidence: { type: "string" },
       by: { type: "string" },
+      revoke: { type: "boolean", default: false },
       write: { type: "boolean", default: false },
     },
   });
@@ -59,6 +63,10 @@ async function main() {
     if (!from || Number.isNaN(from.getTime())) throw new Error("--open-from <ISO instant> is required");
     console.log(`policy: open_from=${from.toISOString()} by=${by} (kept if already set)`);
     if (values.write) await store.setPolicy(job, by, from);
+  } else if (verb === "standing") {
+    const who = values.revoke ? null : by;
+    console.log(values.revoke ? `standing approval: revoke (by ${by})` : `standing approval: grant to ${by}`);
+    if (values.write && !(await store.setStandingApproval(job, who))) throw new Error("no pickup_policy row: set the policy first");
   } else if (verb === "approve") {
     const ids = (values.ids ?? "").split(",").map((s) => s.trim()).filter(Boolean);
     if (!ids.length) throw new Error("--ids <id,id> is required");
@@ -73,7 +81,7 @@ async function main() {
     if (values.write) console.log(`resolved: ${await store.resolveReview(job, values.id, by, d, values.evidence)}`);
     else console.log(`would resolve ${values.id} as ${d}`);
   } else {
-    throw new Error("verb: list | policy | approve | review");
+    throw new Error("verb: list | policy | standing | approve | review");
   }
   if (!values.write) console.log("DRY: nothing written. Pass --write.");
 }

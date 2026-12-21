@@ -69,7 +69,7 @@ export function noticeContent(c: Candidate): PickupNoticeContent {
 
 export type ProposeReport = { proposed: number; skipped: { orderId: string; why: string }[] };
 
-/** Build today's versions, all `proposed`: each is sent only after a person approves it by id (plan §8). */
+/** Build today's versions: `approved` under the standing approval, otherwise `proposed` until approved by id. */
 export async function proposeDue(cap: WriteCapability, today: string): Promise<ProposeReport> {
   const report: ProposeReport = { proposed: 0, skipped: [] };
   for (const c of await proposalCandidates(today)) {

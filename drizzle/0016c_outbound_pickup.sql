@@ -159,15 +159,21 @@ CREATE TABLE IF NOT EXISTS pickup_attempts (
   UNIQUE (proposal_id, lease_gen)
 );
 
--- The go-live boundary, set once by an operator script. Sending needs a
--- per-email approval by name (plan §8); there is no standing approval.
+-- The go-live boundary, set once by an operator script, and the standing
+-- approval (Santi, 21 Dec 2026: emails go out from the fixed template without a
+-- per-email approval). While standing_approval_by is set, every new version is
+-- created `approved` with approved_by 'standing:<who>'; while it is null each
+-- version waits `proposed` for an approval by id.
 CREATE TABLE IF NOT EXISTS pickup_policy (
   id integer PRIMARY KEY CHECK (id = 1),
   -- Go-live boundary: parcels shipped before it are recorded closed and never
   -- read; discovery starts here. Without this row the cron does nothing.
   open_from timestamptz NOT NULL,
   set_by text NOT NULL,
-  set_at timestamptz NOT NULL DEFAULT now()
+  set_at timestamptz NOT NULL DEFAULT now(),
+  standing_approval_by text,
+  standing_approval_at timestamptz,
+  CHECK ((standing_approval_by IS NULL) = (standing_approval_at IS NULL))
 );
 
 -- What a person must look at: CTT/DHL/UPS parcels, carrier references that

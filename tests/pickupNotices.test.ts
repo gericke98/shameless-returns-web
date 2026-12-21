@@ -108,6 +108,21 @@ describe("propose, approve, send", () => {
     expect((await env.pg.query<any>(`SELECT message_id FROM pickup_proposals`)).rows).toEqual([{ message_id: "msg-1" }]);
   });
 
+  it("with the standing approval, the day's email goes out with no approval by id, once", async () => {
+    await store.setPolicy(cap, "santi", new Date("2026-12-10T00:00:00Z"));
+    await store.setStandingApproval(cap, "santi");
+    await waitingParcel();
+    expect((await notices.proposeDue(cap, TODAY)).proposed).toBe(1);
+    expect((await notices.dispatchDue(cap, TODAY, 10)).sent).toBe(1);
+    expect(io.postmark).toHaveLength(1);
+    expect(io.postmark[0].To).toBe("customer@example.com");
+    expect((await notices.proposeDue(cap, TODAY)).proposed).toBe(0);
+    expect((await notices.dispatchDue(cap, TODAY, 10)).sent).toBe(0);
+    expect((await env.pg.query<any>(`SELECT approved_by, message_id FROM pickup_proposals`)).rows).toEqual([
+      { approved_by: "standing:santi", message_id: "msg-1" },
+    ]);
+  });
+
   it("a changed recipient before the send supersedes the version: nothing is sent", async () => {
     await waitingParcel();
     await proposeAndApprove();

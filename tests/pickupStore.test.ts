@@ -317,10 +317,33 @@ describe("dispatch", () => {
     await observe(1, "waiting-at-shop");
   });
 
-  it("every version is proposed, never approved at creation; an unapproved one is never claimed (B2)", async () => {
+  it("without a standing approval every version is proposed; an unapproved one is never claimed (B2)", async () => {
     await proposeAll();
     expect(await q(`SELECT state, approved_by FROM pickup_proposals`)).toEqual([{ state: "proposed", approved_by: null }]);
     expect(await store.claimProposal(cap, ME, TODAY)).toBeNull();
+  });
+
+  it("with the standing approval recorded, a version is created approved by it, and its revocation stops new ones", async () => {
+    await store.setPolicy(cap, "santi", OPEN_FROM);
+    expect(await store.setStandingApproval(cap, "santi")).toBe(true);
+    expect((await store.readPolicy())?.standingApprovalBy).toBe("santi");
+    await proposeAll();
+    const [p] = await q(`SELECT state, approved_by, approved_at FROM pickup_proposals`);
+    expect(p).toMatchObject({ state: "approved", approved_by: "standing:santi" });
+    expect(p.approved_at).not.toBeNull();
+    // Every fence still holds: today's read, the evidence, the entitlement.
+    expect(await store.claimProposal(cap, ME, TODAY)).not.toBeNull();
+
+    await store.setStandingApproval(cap, null);
+    expect(await q(`SELECT standing_approval_by, standing_approval_at FROM pickup_policy`)).toEqual([
+      { standing_approval_by: null, standing_approval_at: null },
+    ]);
+  });
+
+  it("a standing approval cannot be recorded before the go-live policy exists", async () => {
+    expect(await store.setStandingApproval(cap, "santi")).toBe(false);
+    await proposeAll();
+    expect(await q(`SELECT state FROM pickup_proposals`)).toEqual([{ state: "proposed" }]);
   });
 
   it("claim, dispatch, accept: the entitlement is spent, the attempt kept, nothing proposed again", async () => {

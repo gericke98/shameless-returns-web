@@ -26,14 +26,28 @@ import { GLS_LINK_PATTERN, parseGlsLink } from "@/lib/pickup/readerProtocol";
 // ── Policy ──────────────────────────────────────────────────────────────────
 
 /**
- * The go-live boundary. There is no standing approval: every email is approved
- * by name (plan §8; Codex code review B2 removed `auto_approve`).
+ * The go-live boundary and the standing approval (Santi, 21 Dec 2026: emails
+ * go out from the fixed template with no per-email approval). The standing
+ * approval is a recorded decision, who and when; without it every version
+ * waits for an approval by id.
  */
-export type PickupPolicy = { setBy: string; openFrom: Date } | null;
+export type PickupPolicy = { setBy: string; openFrom: Date; standingApprovalBy: string | null } | null;
 
 export async function readPolicy(): Promise<PickupPolicy> {
-  const { rows } = await readQuery(sql`SELECT set_by, open_from FROM pickup_policy WHERE id = 1`);
-  return rows[0] ? { setBy: rows[0].set_by, openFrom: new Date(rows[0].open_from) } : null;
+  const { rows } = await readQuery(sql`SELECT set_by, open_from, standing_approval_by FROM pickup_policy WHERE id = 1`);
+  return rows[0]
+    ? { setBy: rows[0].set_by, openFrom: new Date(rows[0].open_from), standingApprovalBy: rows[0].standing_approval_by ?? null }
+    : null;
+}
+
+/** Grant (who) or revoke (null) the standing approval. Versions already created keep their state. */
+export async function setStandingApproval(cap: WriteCapability, who: string | null): Promise<boolean> {
+  const [rows] = await writeDb(cap).transact([
+    sql`UPDATE pickup_policy
+           SET standing_approval_by = ${who}, standing_approval_at = CASE WHEN ${who}::text IS NULL THEN NULL ELSE now() END
+         WHERE id = 1 RETURNING id`,
+  ]);
+  return rows.length === 1;
 }
 
 /** Set once by an operator script. `openFrom` is never moved: moving it would re-open or hide parcels. */
@@ -317,7 +331,8 @@ export type NewProposal = {
 };
 
 /**
- * Insert one `proposed` version, under the order lock (the lock every
+ * Insert one version — `approved` (by 'standing:<who>') while the policy holds
+ * a standing approval, otherwise `proposed` — under the order lock (the lock every
  * observation takes first, Codex code review M4), only if the evidence it was
  * built from is still current and eligible today, the tracking link unchanged,
  * the entitlement open, and no other version live (the partial unique index).
@@ -331,10 +346,14 @@ export async function insertProposal(cap: WriteCapability, p: NewProposal, today
     sql`INSERT INTO pickup_entitlements (id, amphora_order_id, purpose)
         VALUES (${randomUUID()}, ${c.orderId}, ${c.purpose}) ON CONFLICT (amphora_order_id, purpose) DO NOTHING`,
     sql`INSERT INTO pickup_proposals (id, entitlement_id, evidence_version, recipient, locale, content, content_hash,
-                                      carrier_url, send_on, state)
+                                      carrier_url, send_on, state, approved_by, approved_at)
         SELECT ${id}, e.id, ${c.evidenceVersion}, ${p.recipient}, ${p.locale}, ${JSON.stringify(p.content)}::jsonb,
-               ${p.contentHash}, ${c.carrierUrl}, ${c.sendOn}::date, 'proposed'
-          FROM pickup_entitlements e, outbound_orders o, parcel_state s
+               ${p.contentHash}, ${c.carrierUrl}, ${c.sendOn}::date,
+               CASE WHEN pp.standing_approval_by IS NULL THEN 'proposed' ELSE 'approved' END,
+               'standing:' || pp.standing_approval_by,
+               CASE WHEN pp.standing_approval_by IS NULL THEN NULL ELSE now() END
+          FROM pickup_entitlements e CROSS JOIN outbound_orders o CROSS JOIN parcel_state s
+          LEFT JOIN pickup_policy pp ON pp.id = 1
          WHERE e.amphora_order_id = ${c.orderId} AND e.purpose = ${c.purpose} AND e.state = 'open'
            AND o.amphora_order_id = ${c.orderId} AND s.amphora_order_id = ${c.orderId}
            AND s.evidence_version = ${c.evidenceVersion} AND o.carrier_url = ${c.carrierUrl}

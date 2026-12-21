@@ -44,8 +44,7 @@ CREATE TABLE IF NOT EXISTS reader_runs (
   madrid_date date NOT NULL UNIQUE,
   created_at timestamptz NOT NULL DEFAULT now(),
   started_at timestamptz,
-  reader_id text,
-  coverage_alerted_at timestamptz
+  reader_id text
 );
 
 CREATE TABLE IF NOT EXISTS reader_run_items (
@@ -86,7 +85,12 @@ CREATE TABLE IF NOT EXISTS parcel_state (
   reading jsonb NOT NULL,
   evidence_hash text NOT NULL,
   evidence_version integer NOT NULL DEFAULT 1,
+  -- The newest carrier event seen; it only moves forward (an older answer is
+  -- kept in parcel_observations but never applied).
   newest_event_at timestamptz,
+  -- The Madrid date of the run whose answer was last applied. A notice is
+  -- proposed, claimed and sent only on a parcel read in TODAY's run.
+  observed_on date NOT NULL,
   observation_id uuid NOT NULL REFERENCES parcel_observations (id),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
@@ -114,6 +118,9 @@ CREATE TABLE IF NOT EXISTS pickup_proposals (
   locale text NOT NULL CHECK (locale IN ('es', 'en')),
   content jsonb NOT NULL,
   content_hash text NOT NULL,
+  -- What the approval is bound to besides the evidence version: the tracking
+  -- link and language in the email. Dispatch needs both still current.
+  carrier_url text NOT NULL,
   -- the Madrid date this version may be sent on (first: from it until the
   -- deadline; reminder: only on it).
   send_on date NOT NULL,
@@ -121,6 +128,7 @@ CREATE TABLE IF NOT EXISTS pickup_proposals (
     'proposed', 'approved', 'claimed', 'dispatched', 'accepted', 'rejected', 'uncertain', 'superseded')),
   approved_by text,
   approved_at timestamptz,
+  -- The current claim (the fence): who, which generation, until when.
   owner uuid,
   lease_gen integer NOT NULL DEFAULT 0,
   lease_until timestamptz,
@@ -135,11 +143,26 @@ CREATE TABLE IF NOT EXISTS pickup_proposals (
 CREATE UNIQUE INDEX IF NOT EXISTS pickup_proposals_one_live
   ON pickup_proposals (entitlement_id) WHERE state NOT IN ('superseded', 'rejected');
 
--- Persisted authorization for sending without a per-email approval (Codex
--- round 1: an env flag is not authorization). One row; set by an operator script.
+-- Every claim of a proposal, kept: a claim that expires and is taken over
+-- keeps its own row (Codex code review M6). The proposal row holds the fence.
+CREATE TABLE IF NOT EXISTS pickup_attempts (
+  id uuid PRIMARY KEY,
+  proposal_id uuid NOT NULL REFERENCES pickup_proposals (id),
+  owner uuid NOT NULL,
+  lease_gen integer NOT NULL,
+  claimed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  dispatched_at timestamptz,
+  outcome text CHECK (outcome IN ('accepted', 'rejected', 'uncertain', 'superseded', 'expired')),
+  message_id text,
+  error_code integer,
+  error text,
+  UNIQUE (proposal_id, lease_gen)
+);
+
+-- The go-live boundary, set once by an operator script. Sending needs a
+-- per-email approval by name (plan §8); there is no standing approval.
 CREATE TABLE IF NOT EXISTS pickup_policy (
   id integer PRIMARY KEY CHECK (id = 1),
-  auto_approve boolean NOT NULL DEFAULT false,
   -- Go-live boundary: parcels shipped before it are recorded closed and never
   -- read; discovery starts here. Without this row the cron does nothing.
   open_from timestamptz NOT NULL,

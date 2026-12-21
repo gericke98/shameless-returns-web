@@ -5,6 +5,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { allowListGls } from "@/lib/pickup/glsObservation";
+import { READ_FAILURE_CODES } from "@/lib/pickup/readerProtocol";
 import { verifyReaderRequest } from "@/lib/server/pickupReaderAuth";
 import { recordGlsObservation, recordReadFailure } from "@/lib/server/pickupReaderStore";
 
@@ -17,8 +18,11 @@ const Body = z.object({
   orderId: z.string().min(1).max(200),
   url: z.string().url(),
   result: z.discriminatedUnion("kind", [
-    z.object({ kind: z.literal("observed"), carrier: z.literal("GLS"), found: z.unknown() }),
-    z.object({ kind: z.literal("failed"), detail: z.string().max(500) }),
+    // `reference`: the carrier number the reader asked GLS about (the request is
+    // what binds GLS's answer to the parcel); checked against the order.
+    z.object({ kind: z.literal("observed"), carrier: z.literal("GLS"), reference: z.string().regex(/^\d{6,30}$/), found: z.unknown() }),
+    // A fixed code only: no page or carrier text is stored or mailed.
+    z.object({ kind: z.literal("failed"), detail: z.enum(READ_FAILURE_CODES) }),
   ]),
 });
 
@@ -42,7 +46,7 @@ export async function POST(req: Request) {
   }
   const kept = allowListGls({ found: b.result.found });
   if (!kept.ok) {
-    return NextResponse.json({ recorded: await recordReadFailure(grant, item, kept.detail) });
+    return NextResponse.json({ recorded: await recordReadFailure(grant, item, "shape") });
   }
-  return NextResponse.json({ recorded: await recordGlsObservation(grant, item, kept.observation) });
+  return NextResponse.json({ recorded: await recordGlsObservation(grant, item, b.result.reference, kept.observation) });
 }

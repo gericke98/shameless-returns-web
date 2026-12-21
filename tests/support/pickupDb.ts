@@ -9,7 +9,7 @@ import { transactionsOver, type RunTransaction } from "@/db/transactions";
 export function pickupDatabase() {
   const pg = new PGlite();
   const ready = (async () => {
-    await pg.exec(readFileSync("drizzle/0040_outbound_pickup.sql", "utf8"));
+    await pg.exec(readFileSync("drizzle/0016c_outbound_pickup.sql", "utf8"));
   })();
   const db = drizzle(pg, { schema });
   const run: RunTransaction = async (statements, mode) => {
@@ -24,7 +24,7 @@ export function pickupDatabase() {
   const { transact, readQuery } = transactionsOver(run);
   async function reset() {
     await pg.exec(`
-      DELETE FROM parcel_reviews; DELETE FROM pickup_policy; DELETE FROM pickup_proposals; DELETE FROM pickup_entitlements;
+      DELETE FROM parcel_reviews; DELETE FROM pickup_policy; DELETE FROM pickup_attempts; DELETE FROM pickup_proposals; DELETE FROM pickup_entitlements;
       DELETE FROM parcel_state; DELETE FROM parcel_observations; DELETE FROM reader_nonces; DELETE FROM reader_run_items;
       DELETE FROM reader_runs; DELETE FROM outbound_carrier_refs; DELETE FROM outbound_orders;`);
   }

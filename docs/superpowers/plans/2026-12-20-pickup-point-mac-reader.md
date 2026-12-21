@@ -216,3 +216,31 @@ The observation route had the same `SHP`-only id rule; it now takes any id, boun
 Open for Santi (A/B), not blocking: replacement parcels (`-REP`/`-EX`) waiting at a point.
 - A: a person tells the customer (built now: review `no_recipient_source`).
 - B: resolve the recipient from our own replacement-order record, then email like any order (a later change).
+
+## Codex code review (21 Dec): `scratchpad/codex/code_phaseA.md` — CHANGE BEFORE SHIP, 7 blockers, 11 majors
+Implementation mistakes against this spec, all fixed in the next commit (no redesign):
+
+| # | Finding | Fix |
+|---|---|---|
+| B1 | An approved notice could go out on yesterday's evidence | Proposal, claim and dispatch need an observation of that parcel in today's Madrid run (`parcel_state.observed_on`) |
+| B2 | `--auto-approve` was never in the spec (§8: Santi approves listed ids) | Removed: column, script flag and code path |
+| B3 | A GLS response was not bound to the assigned parcel | The reader keeps only the `expeditions/find` POST whose `reference` and `postalCode` equal the assigned link's; it sends the reference; the server refuses one that is not the order's Amphora carrier number |
+| B4 | The reader grant was ignored; a failure could race an observation | Both writes lock the run item first (`FOR UPDATE`), check the run's reader, and consume the item once |
+| B5 | A new tracking link, recipient or locale kept the approval | The proposal stores its carrier link and locale; dispatch needs both to match; a binding change supersedes |
+| B6 | A resolved review could be "reopened"; a reference change kept approvals | One statement resolves and moves the order; a reference change supersedes every undispatched proposal |
+| B7 | `deliveredOnParcel` counted as waiting | Only the current state `receivedOnParcel` is waiting; anything else is `unknown` (review) |
+| M1/M2 | Open orders were never re-read; by-id reads did not check what came back | Open and unshipped orders are re-read by id each run; a missing id is an alert; carrier link changes apply to open orders |
+| M3 | A stale observation could replace newer evidence | The newest event time only moves forward; an observation older than it, or with no events once one is known, is stored but not applied |
+| M4 | Proposal insertion raced evidence writes | Insertion locks the order first |
+| M5 | Lease checked against transaction start | `clock_timestamp()` |
+| M6 | Attempts were overwritten | `pickup_attempts`, one row per claim; claim checks the full eligibility too |
+| M7 | The reader carried on after a challenge and opened any URL | Only `https://mygls.gls-spain.es/e/<n>/<postcode>` is opened; a challenge or block stops the run |
+| M8 | Event descriptions and free failure text were kept | Events keep code and time only; failures are a fixed set of codes |
+| M9 | Missing Shopify email, DHL/UPS and incidence were invisible | Missing email → review `no_recipient`; the digest lists open DHL/UPS/CTT parcels with links and incidence readings (§9) |
+| M10 | Coverage marker written before the alert | The outbox dedupe key is the only marker |
+| M11 | `0040` broke the migration-history test | Renamed `0016c_outbound_pickup.sql`, main's convention (0016a, 0016b) |
+| m1 | Impossible dates passed | Real calendar check |
+| m2 | No run at wake/login; "yesterday" by 24 h | `RunAtLoad`; previous Madrid calendar day |
+
+Not changed, for Santi (A/B): standing approval for daily sends (B2 removed it); a review per DHL/UPS parcel
+(spec §8, about 1,000 a month) vs the digest list (§9, built).

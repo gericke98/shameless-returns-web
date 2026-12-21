@@ -41,7 +41,8 @@ const PageSchema = z.looseObject({
 export type OrdersQuery = { kind: "since"; at: Date } | { kind: "ids"; ids: readonly string[] };
 
 export type OrdersRead =
-  | { ok: true; orders: (DiscoveredOrder & { createdAt: string | null })[] }
+  // `missing`: ids asked for by id that Amphora did not return (always [] for `since`).
+  | { ok: true; orders: (DiscoveredOrder & { createdAt: string | null })[]; missing: string[] }
   | { ok: false; detail: string };
 
 const MIN_REQUEST_MS = 1_000;
@@ -73,7 +74,8 @@ export async function readAmphoraOrders(query: OrdersQuery, deadline: number, co
       if (!part.ok) return part;
       all.push(...part.orders);
     }
-    return { ok: true, orders: all };
+    const got = new Set(all.map((o) => o.amphoraOrderId));
+    return { ok: true, orders: all, missing: query.ids.filter((id) => !got.has(id)) };
   }
   return readPaged({ created_after: amphoraStamp(query.at) }, deadline, config);
 }
@@ -125,5 +127,5 @@ async function readPaged(params: Record<string, string>, deadline: number, confi
     url = resolved.url;
     first = undefined;
   }
-  return { ok: true, orders: Array.from(kept.values(), (o) => toDiscovered(OrderSchema.parse(o))) };
+  return { ok: true, orders: Array.from(kept.values(), (o) => toDiscovered(OrderSchema.parse(o))), missing: [] };
 }

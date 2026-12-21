@@ -33,10 +33,11 @@ const ParcelShop = z.object({
   schedules: z.array(z.string()).nullish(),
 });
 
+// Code and time only: GLS's free-text description could carry anything (a
+// name, a phone) and no decision reads it (Codex code review M8).
 const Event = z.object({
   code: z.string(),
   at: z.string().datetime({ offset: true }),
-  description: z.string().nullish(),
 });
 
 const Found = z.object({
@@ -66,7 +67,7 @@ export type GlsObservation = {
     country: string | null;
     schedules: string[];
   } | null;
-  events: { code: string; at: string; description: string | null }[];
+  events: { code: string; at: string }[];
 };
 
 export type AllowListResult = { ok: true; observation: GlsObservation } | { ok: false; detail: string };
@@ -99,15 +100,20 @@ export function allowListGls(body: unknown): AllowListResult {
             schedules: ps.schedules ?? [],
           }
         : null,
-      events: f.tracking.map((e) => ({ code: e.code, at: e.at, description: e.description ?? null })),
+      events: f.tracking.map((e) => ({ code: e.code, at: e.at })),
     },
   };
 }
 
 /** GLS states that mean the parcel is still travelling to the customer. */
 const IN_TRANSIT = new Set(["dataReceived", "picked", "onTransit", "onDelivery"]);
-/** GLS states that mean the parcel sits at a Parcel Shop. Both were observed as the current state of a waiting parcel. */
-const AT_POINT = new Set(["receivedOnParcel", "deliveredOnParcel"]);
+/**
+ * The one current state that means "waiting at a Parcel Shop": both waiting
+ * fixtures carry `receivedOnParcel` as `state.code` with a shop and an expiry
+ * (round-2 fix §1). `deliveredOnParcel` was only ever seen in event HISTORY,
+ * so as a current state it is unknown and goes to a person (Codex code review B7).
+ */
+const AT_POINT = "receivedOnParcel";
 
 export type PickupPoint = {
   shopId: number;
@@ -126,16 +132,21 @@ export type ParcelReading =
   | { kind: "carrier_reported_delivered" }
   | { kind: "unknown"; reason: string };
 
-const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+/** A real calendar date in YYYY-MM-DD (2026-02-31 is refused, not cast later). */
+function isCalendarDate(s: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = new Date(`${s}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
 
 /** The one decision taken from a GLS answer, from its current state only. */
 export function readGls(o: GlsObservation): ParcelReading {
   if (IN_TRANSIT.has(o.stateCode)) return { kind: "in_transit" };
   if (o.stateCode === "incidence") return { kind: "incidence" };
   if (o.stateCode === "delivered") return { kind: "carrier_reported_delivered" };
-  if (AT_POINT.has(o.stateCode)) {
+  if (o.stateCode === AT_POINT) {
     if (!o.parcelShop) return { kind: "unknown", reason: `${o.stateCode} without a parcelShop` };
-    if (!o.expirationDate || !ISO_DATE.test(o.expirationDate)) {
+    if (!o.expirationDate || !isCalendarDate(o.expirationDate)) {
       return { kind: "unknown", reason: `${o.stateCode} without a parcelShopExpirationDate` };
     }
     const s = o.parcelShop;

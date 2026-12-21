@@ -44,6 +44,13 @@ describe("readAmphoraOrders", () => {
     ]);
   });
 
+  it("by id: an id Amphora does not return is reported as missing (M1)", async () => {
+    pages.byUrl.set(BASE, { orders: [order(1)], next_url: null });
+    const r = await readAmphoraOrders({ kind: "ids", ids: ["SHP 1", "SHP 2"] }, Date.now() + 10_000, cfg);
+    expect(r.ok && r.missing).toEqual(["SHP 2"]);
+    expect(pages.calls[0].query).toEqual({ ids: "SHP 1,SHP 2" });
+  });
+
   it("refuses two different records with one id, a foreign next link, and a repeated page", async () => {
     pages.byUrl.set(BASE, { orders: [order(1)], next_url: "/t1/orders?page=2" });
     pages.byUrl.set(`${BASE}?page=2`, { orders: [order(1, { name: "#other" })], next_url: null });

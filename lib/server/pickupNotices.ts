@@ -19,28 +19,34 @@ import {
   claimProposal,
   dispatchProposal,
   insertProposal,
+  openNoRecipientReview,
   proposalCandidates,
   recordOutcome,
   supersedeClaimed,
   type Candidate,
-  type PickupPolicy,
   type SendOutcome,
 } from "./pickupStore";
 
-export type Recipient = { email: string; locale: "es" | "en" } | { error: string };
+/**
+ * `lasting`: the order itself has no email (or is not a Shopify order): a
+ * person must act, so it becomes a review. Otherwise Shopify did not answer:
+ * tried again on the next run.
+ */
+export type Recipient = { email: string; locale: "es" | "en" } | { error: string; lasting: boolean };
 
 const ORDER_RECIPIENT = `query PickupRecipient($id: ID!) { order(id: $id) { email customerLocale } }`;
 
 /** The order's contact email and language, from Shopify, by the order's own id. */
 export async function readRecipient(shopifyOrderId: string): Promise<Recipient> {
-  if (!/^\d+$/.test(shopifyOrderId)) return { error: "not a Shopify order id" };
+  if (!/^\d+$/.test(shopifyOrderId)) return { error: "not a Shopify order id", lasting: true };
   const answer = await shopifyGraphQL(ORDER_RECIPIENT, { id: `gid://shopify/Order/${shopifyOrderId}` });
-  if (answer.kind !== "answer") return { error: `shopify: ${answer.error}` };
+  if (answer.kind !== "answer") return { error: `shopify: ${answer.error}`, lasting: false };
   const errors = graphQLErrors(answer.body);
-  if (errors) return { error: `shopify: ${errors}` };
+  if (errors) return { error: `shopify: ${errors}`, lasting: false };
   const order = answer.body?.data?.order;
-  const email = typeof order?.email === "string" ? order.email.trim() : "";
-  if (!order || !email) return { error: "the order has no email" };
+  if (!order) return { error: "Shopify has no such order", lasting: true };
+  const email = typeof order.email === "string" ? order.email.trim() : "";
+  if (!email) return { error: "the order has no email", lasting: true };
   const locale = typeof order.customerLocale === "string" && order.customerLocale.toLowerCase().startsWith("es") ? "es" : "en";
   return { email, locale };
 }
@@ -63,12 +69,13 @@ export function noticeContent(c: Candidate): PickupNoticeContent {
 
 export type ProposeReport = { proposed: number; skipped: { orderId: string; why: string }[] };
 
-/** Build today's versions. Approved at creation only under a persisted auto-approve policy. */
-export async function proposeDue(cap: WriteCapability, today: string, policy: NonNullable<PickupPolicy>): Promise<ProposeReport> {
+/** Build today's versions, all `proposed`: each is sent only after a person approves it by id (plan §8). */
+export async function proposeDue(cap: WriteCapability, today: string): Promise<ProposeReport> {
   const report: ProposeReport = { proposed: 0, skipped: [] };
   for (const c of await proposalCandidates(today)) {
     const r = await readRecipient(c.shopifyOrderId);
     if ("error" in r) {
+      if (r.lasting) await openNoRecipientReview(cap, c.orderId, r.error);
       report.skipped.push({ orderId: c.orderId, why: r.error });
       continue;
     }
@@ -79,8 +86,7 @@ export async function proposeDue(cap: WriteCapability, today: string, policy: No
       locale: r.locale,
       content,
       contentHash: evidenceHash({ content, recipient: r.email, locale: r.locale }),
-      approvedBy: policy.autoApprove ? `policy:${policy.setBy}` : null,
-    });
+    }, today);
     if (id) report.proposed += 1;
   }
   return report;
@@ -122,7 +128,10 @@ export async function dispatchDue(cap: WriteCapability, today: string, max: numb
     const c = await claimProposal(cap, me, today);
     if (!c) break;
     const now = await readRecipient(c.shopifyOrderId);
-    const current = "error" in now ? "" : now.email;
+    // Shopify did not answer: leave the claim to expire; it is claimed again
+    // on a later run (its attempt is then marked expired). Nothing is sent.
+    if ("error" in now && !now.lasting) continue;
+    const current = "error" in now ? { recipient: "", locale: c.locale } : { recipient: now.email, locale: now.locale };
     if (!(await dispatchProposal(cap, c, me, today, current))) {
       await supersedeClaimed(cap, c, me);
       report.superseded += 1;

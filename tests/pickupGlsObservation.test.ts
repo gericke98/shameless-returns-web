@@ -103,3 +103,29 @@ describe("toFoundShape", () => {
     expect(again.ok && again.observation).toEqual(r.observation);
   });
 });
+
+describe("Codex code review B7, M8, m1", () => {
+  const edited = (edit: (f: any) => void) => {
+    const body = fixture("waiting-at-shop");
+    edit(body.found);
+    const r = allowListGls(body);
+    if (!r.ok) throw new Error(r.detail);
+    return r.observation;
+  };
+
+  it("deliveredOnParcel as the CURRENT state is unknown, never waiting", () => {
+    const r = readGls(edited((f) => (f.state.code = "deliveredOnParcel")));
+    expect(r.kind).toBe("unknown");
+  });
+
+  it("an impossible calendar date is unknown, not a deadline", () => {
+    const r = readGls(edited((f) => (f.state.parcelShopExpirationDate = "2026-02-31")));
+    expect(r.kind).toBe("unknown");
+  });
+
+  it("event descriptions are not kept", () => {
+    const o = edited((f) => (f.tracking[0].description = "Llamar al 600 000 000"));
+    expect(JSON.stringify(o)).not.toContain("600 000 000");
+    expect(Object.keys(o.events[0]).sort()).toEqual(["at", "code"]);
+  });
+});

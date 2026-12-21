@@ -24,14 +24,13 @@ import { describeError } from "@/lib/describeError";
 import {
   discoveryCursor,
   ensureRun,
-  markCoverageAlerted,
   openAgedReviews,
   readDigest,
   readPolicy,
   recordDiscovered,
   runCoverage,
   settleAbandonedDispatches,
-  unshippedOrderIds,
+  liveOrderIds,
 } from "@/lib/server/pickupStore";
 import { dispatchDue, proposeDue } from "@/lib/server/pickupNotices";
 
@@ -58,64 +57,86 @@ export async function GET(req: Request) {
   const policy = await readPolicy();
   if (!policy) return NextResponse.json({ ...report, skipped: "no pickup_policy row: not live" });
 
-  // 1. Discovery.
-  const deadline = Date.now() + 60_000;
-  const since = await readAmphoraOrders({ kind: "since", at: await discoveryCursor(policy.openFrom) }, deadline);
-  if (!since.ok) {
-    await enqueueOpsAlert({
-      dedupeKey: `pickup-discovery-unreadable:${today}`,
-      subject: "Pickup notices: Amphora orders listing unreadable",
-      body: `Discovery could not read Amphora /orders: ${since.detail}. No order was skipped: the cursor did not move.`,
-    });
-  } else {
+  // Each step is independent: one that throws is reported and alerted, and the
+  // rest (the coverage check above all) still run (Codex code review M10).
+  const step = async (name: string, fn: () => Promise<unknown>) => {
+    try {
+      report[name] = await fn();
+    } catch (error) {
+      report[name] = `failed: ${describeError(error)}`;
+      await enqueueOpsAlert({
+        dedupeKey: `pickup-step-failed:${name}:${today}`,
+        subject: `Pickup notices: step ${name} failed`,
+        body: `The pickup cron's ${name} step failed on ${today}: ${describeError(error)}`,
+      }).catch(() => undefined);
+    }
+  };
+
+  // 1. Discovery: new orders since the cursor, then every unshipped or open
+  //    order again by id (shipped since, new link or number, cancelled).
+  await step("discovered", async () => {
+    const since = await readAmphoraOrders({ kind: "since", at: await discoveryCursor(policy.openFrom) }, Date.now() + 60_000);
+    if (!since.ok) {
+      await enqueueOpsAlert({
+        dedupeKey: `pickup-discovery-unreadable:${today}`,
+        subject: "Pickup notices: Amphora orders listing unreadable",
+        body: `Discovery could not read Amphora /orders: ${since.detail}. No order was skipped: the cursor did not move.`,
+      });
+      return since.detail;
+    }
     await recordDiscovered(cap, since.orders, policy.openFrom);
-    report.discovered = since.orders.length;
-  }
-  const waiting = await unshippedOrderIds();
-  if (waiting.length) {
-    const reread = await readAmphoraOrders({ kind: "ids", ids: waiting }, Date.now() + 40_000);
-    if (reread.ok) await recordDiscovered(cap, reread.orders, policy.openFrom);
-    report.reread = reread.ok ? reread.orders.length : reread.detail;
-  }
+    return since.orders.length;
+  });
+  await step("reread", async () => {
+    const live = await liveOrderIds();
+    if (live.length === 0) return 0;
+    const reread = await readAmphoraOrders({ kind: "ids", ids: live }, Date.now() + 60_000);
+    if (!reread.ok) return reread.detail;
+    await recordDiscovered(cap, reread.orders, policy.openFrom);
+    if (reread.missing.length) {
+      await enqueueOpsAlert({
+        dedupeKey: `pickup-reread-missing:${today}`,
+        subject: "Pickup notices: Amphora did not return some orders",
+        body: `Asked Amphora for ${live.length} orders by id; these did not come back and were not updated:\n${reread.missing.join("\n")}`,
+      });
+    }
+    return { read: reread.orders.length, missing: reread.missing.length };
+  });
 
   // 2. Today's run.
-  if (hour >= 7) await ensureRun(cap, today);
+  if (hour >= 7) await step("run", () => ensureRun(cap, today));
 
-  // 3. Proposals.
-  report.proposals = await proposeDue(cap, today, policy);
+  // 3. Proposals: only for parcels read in today's run; all wait for approval.
+  await step("proposals", () => proposeDue(cap, today));
 
-  // 4. Dispatch.
+  // 4. Dispatch of approved versions.
   if (process.env.PICKUP_EMAILS_ENABLED === "true" && hour >= 9 && hour <= 20) {
-    try {
-      report.dispatch = await dispatchDue(cap, today, intEnv("PICKUP_MAX_EMAILS_PER_RUN", 20));
-    } catch (error) {
-      report.dispatch = `refused: ${describeError(error)}`;
-    }
+    await step("dispatch", () => dispatchDue(cap, today, intEnv("PICKUP_MAX_EMAILS_PER_RUN", 20)));
   }
 
   // 5. Housekeeping.
-  report.abandoned = await settleAbandonedDispatches(cap);
-  await openAgedReviews(cap);
+  await step("abandoned", () => settleAbandonedDispatches(cap));
+  await step("aged", () => openAgedReviews(cap));
 
-  // 6. Coverage and the digest.
+  // 6. Coverage and the digest. The outbox's dedupe key is the only "sent once"
+  //    marker: an alert is never marked before it is queued.
   if (hour >= 11) {
     const cov = await runCoverage(today);
     const complete = cov !== null && cov.startedAt !== null && cov.pending === 0;
     report.coverage = cov;
-    if (cov && !cov.alertedAt && (!complete || cov.failed > 0) && (await markCoverageAlerted(cap, cov.runId))) {
-      await enqueueOpsAlert({
-        dedupeKey: `pickup-coverage:${today}`,
-        subject: `Pickup reader: ${cov.startedAt ? "incomplete" : "did not run"} on ${today}`,
-        body: cov.startedAt
-          ? `The Mac reader read ${cov.observed} of ${cov.total} assigned GLS parcels; ${cov.failed} failed, ${cov.pending} not read. Those customers get no pickup email until a later run reads them.`
-          : `The Mac reader has not started today's run (${cov.total} GLS parcels assigned). Is the Mac on and awake? It catches up when it wakes.`,
-      });
-    }
     if (!cov) {
       await enqueueOpsAlert({
         dedupeKey: `pickup-coverage:${today}`,
         subject: `Pickup reader: no run for ${today}`,
         body: "The cron did not create today's run. Check the pickup cron's logs.",
+      });
+    } else if (!complete || cov.failed > 0) {
+      await enqueueOpsAlert({
+        dedupeKey: `pickup-coverage:${cov.runId}`,
+        subject: `Pickup reader: ${cov.startedAt ? "incomplete" : "did not run"} on ${today}`,
+        body: cov.startedAt
+          ? `The Mac reader read ${cov.observed} of ${cov.total} assigned GLS parcels; ${cov.failed} failed, ${cov.pending} not read. Those customers get no pickup email until a later run reads them.`
+          : `The Mac reader has not started today's run (${cov.total} GLS parcels assigned). Is the Mac on and awake? It catches up when it wakes.`,
       });
     }
     if (complete) {
@@ -131,10 +152,14 @@ export async function GET(req: Request) {
         ...d.uncertainOrRefused.map((p) => `  ${p.order_name} ${p.purpose} [${p.state}]`),
         `Read failures: ${d.failedItems.length}`,
         ...d.failedItems.map((f) => `  ${f.order_name}: ${f.detail}`),
+        `GLS incidences (read, not interpreted): ${d.incidences.length}`,
+        ...d.incidences.map((i) => `  ${i.order_name} ${i.carrier_url}`),
         `Open reviews: ${d.openReviews.length}`,
         ...d.openReviews.map((r) => `  [${r.reason}] ${r.order_name} ${r.carrier ?? ""} ${r.carrier_url ?? ""} (review ${r.id})`),
+        `Open parcels no machine reads (DHL, UPS, CTT, others): ${d.manualCarriers.length}`,
+        ...d.manualCarriers.map((m) => `  ${m.carrier ?? "?"} ${m.order_name} shipped ${m.shipped} ${m.carrier_url ?? "(no link)"}`),
       ];
-      await enqueueOpsAlert({ dedupeKey: `pickup-digest:${today}`, subject: `Pickup points — ${today}`, body: lines.join("\n") });
+      await enqueueOpsAlert({ dedupeKey: `pickup:${cov!.runId}`, subject: `Pickup points — ${today}`, body: lines.join("\n") });
     }
   }
 

@@ -15,6 +15,10 @@ export async function GET(req: Request) {
   if (!grant) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   const now = new Date();
   const hour = Number(new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Madrid", hour: "2-digit", hour12: false }).format(now));
-  const day = hour >= 9 ? madridDate(now) : madridDate(new Date(now.getTime() - 24 * 3_600_000));
+  const today = madridDate(now);
+  // The previous Madrid CALENDAR day (not now − 24 h, which differs across a DST change).
+  const [y, m, d] = today.split("-").map(Number);
+  const yesterday = new Date(Date.UTC(y, m - 1, d - 1)).toISOString().slice(0, 10);
+  const day = hour >= 9 ? today : yesterday;
   return NextResponse.json({ work: await readerWork(grant, day) });
 }

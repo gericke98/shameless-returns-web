@@ -14,8 +14,10 @@
   <array>
     <string>/bin/zsh</string>
     <string>-lc</string>
-    <string>cd "__REPO__" &amp;&amp; npx tsx --tsconfig tsconfig.scripts.json scripts/pickup-reader/run.ts</string>
+    <string>cd "__REPO__" &amp;&amp; ./node_modules/.bin/tsx --tsconfig tsconfig.scripts.json scripts/pickup-reader/run.ts</string>
   </array>
+  <!-- Also at login/load: a Mac switched on at 09:06 Madrid reads then, not at 10:05. -->
+  <key>RunAtLoad</key><true/>
   <key>StartCalendarInterval</key>
   <dict><key>Minute</key><integer>5</integer></dict>
   <key>StandardOutPath</key><string>__HOME__/Library/Logs/shameless-pickup-reader.log</string>

@@ -3,7 +3,7 @@
  * 2026-12-20-pickup-point-mac-reader.md §8). Dry by default; --write applies.
  *
  *   go live (sets the boundary; parcels shipped before it are never read):
- *     ... scripts/pickup-admin.ts policy --open-from 2026-12-06T00:00:00Z --by <name> [--auto-approve] [--write]
+ *     ... scripts/pickup-admin.ts policy --open-from 2026-12-06T00:00:00Z --by <name> [--write]   (set once; every email is still approved by id)
  *   see what is waiting:
  *     ... scripts/pickup-admin.ts list
  *   approve named emails (only `proposed` ones move; a superseded id does nothing):
@@ -22,7 +22,6 @@ async function main() {
     allowPositionals: true,
     options: {
       "open-from": { type: "string" },
-      "auto-approve": { type: "boolean", default: false },
       ids: { type: "string" },
       id: { type: "string" },
       disposition: { type: "string" },
@@ -58,8 +57,8 @@ async function main() {
   if (verb === "policy") {
     const from = values["open-from"] ? new Date(values["open-from"]) : null;
     if (!from || Number.isNaN(from.getTime())) throw new Error("--open-from <ISO instant> is required");
-    console.log(`policy: auto_approve=${values["auto-approve"]} open_from=${from.toISOString()} by=${by}`);
-    if (values.write) await store.setPolicy(job, values["auto-approve"]!, by, from);
+    console.log(`policy: open_from=${from.toISOString()} by=${by} (kept if already set)`);
+    if (values.write) await store.setPolicy(job, by, from);
   } else if (verb === "approve") {
     const ids = (values.ids ?? "").split(",").map((s) => s.trim()).filter(Boolean);
     if (!ids.length) throw new Error("--ids <id,id> is required");

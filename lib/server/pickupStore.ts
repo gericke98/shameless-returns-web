@@ -20,33 +20,47 @@ import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "./identity";
+import { supersedeUnlessOpen } from "./pickupSql";
+import { GLS_LINK_PATTERN, parseGlsLink } from "@/lib/pickup/readerProtocol";
 
 // ── Policy ──────────────────────────────────────────────────────────────────
 
-export type PickupPolicy = { autoApprove: boolean; setBy: string; openFrom: Date } | null;
+/**
+ * The go-live boundary. There is no standing approval: every email is approved
+ * by name (plan §8; Codex code review B2 removed `auto_approve`).
+ */
+export type PickupPolicy = { setBy: string; openFrom: Date } | null;
 
 export async function readPolicy(): Promise<PickupPolicy> {
-  const { rows } = await readQuery(sql`SELECT auto_approve, set_by, open_from FROM pickup_policy WHERE id = 1`);
-  return rows[0]
-    ? { autoApprove: rows[0].auto_approve === true, setBy: rows[0].set_by, openFrom: new Date(rows[0].open_from) }
-    : null;
+  const { rows } = await readQuery(sql`SELECT set_by, open_from FROM pickup_policy WHERE id = 1`);
+  return rows[0] ? { setBy: rows[0].set_by, openFrom: new Date(rows[0].open_from) } : null;
 }
 
-/** Set by an operator script only. `openFrom` is kept once set: moving it later would re-open or hide parcels. */
-export async function setPolicy(cap: WriteCapability, autoApprove: boolean, setBy: string, openFrom: Date): Promise<void> {
+/** Set once by an operator script. `openFrom` is never moved: moving it would re-open or hide parcels. */
+export async function setPolicy(cap: WriteCapability, setBy: string, openFrom: Date): Promise<void> {
   await writeDb(cap).transact([
-    sql`INSERT INTO pickup_policy (id, auto_approve, set_by, open_from) VALUES (1, ${autoApprove}, ${setBy}, ${openFrom.toISOString()}::timestamptz)
-        ON CONFLICT (id) DO UPDATE SET auto_approve = EXCLUDED.auto_approve, set_by = EXCLUDED.set_by, set_at = now()`,
+    sql`INSERT INTO pickup_policy (id, set_by, open_from) VALUES (1, ${setBy}, ${openFrom.toISOString()}::timestamptz)
+        ON CONFLICT (id) DO NOTHING`,
   ]);
 }
 
-/** Where discovery resumes: an hour before the newest Amphora creation time stored, or the go-live boundary. */
+/** How far before go-live the first listing starts: orders created up to 90 days earlier and still unshipped are stored. */
+export const INITIAL_LOOKBACK_DAYS = 90;
+/** Re-listing overlap behind the newest creation time stored (upserts make re-reading harmless). */
+export const CURSOR_OVERLAP_HOURS = 24;
+
+/**
+ * Where discovery resumes. Amphora's listing filters only by `created_after`
+ * (company-api.yaml getOrders), so the first read reaches back
+ * INITIAL_LOOKBACK_DAYS before go-live; an older order shipped after go-live
+ * is not seen (stated to Santi as the residual gap). Later reads overlap a day.
+ */
 export async function discoveryCursor(openFrom: Date): Promise<Date> {
   const { rows } = await readQuery(sql`SELECT max(amphora_created_at) AS newest FROM outbound_orders`);
   const newest = rows[0]?.newest ? new Date(rows[0].newest) : null;
-  // Orders are created before they ship: start a week before the boundary so a parcel shipped after it is seen.
-  const floor = new Date(openFrom.getTime() - 7 * 86_400_000);
-  return newest && newest > floor ? new Date(newest.getTime() - 3_600_000) : floor;
+  const floor = new Date(openFrom.getTime() - INITIAL_LOOKBACK_DAYS * 86_400_000);
+  const resume = newest ? new Date(newest.getTime() - CURSOR_OVERLAP_HOURS * 3_600_000) : floor;
+  return resume > floor ? resume : floor;
 }
 
 // ── Discovery ───────────────────────────────────────────────────────────────
@@ -99,8 +113,19 @@ export async function recordDiscovered(cap: WriteCapability, orders: readonly Di
             amphora_created_at = COALESCE(EXCLUDED.amphora_created_at, outbound_orders.amphora_created_at),
             order_name = EXCLUDED.order_name, carrier = EXCLUDED.carrier, carrier_number = EXCLUDED.carrier_number,
             carrier_url = EXCLUDED.carrier_url, shipped_at = EXCLUDED.shipped_at, amphora_status = EXCLUDED.amphora_status,
-            stage = CASE WHEN outbound_orders.stage = 'unshipped' THEN EXCLUDED.stage ELSE outbound_orders.stage END,
+            stage = CASE
+              WHEN outbound_orders.stage = 'unshipped' THEN EXCLUDED.stage
+              -- Amphora cancelled an order already being read: nothing will be collected.
+              WHEN outbound_orders.stage = 'open' AND EXCLUDED.amphora_status = 'CANCELLED' THEN 'closed'
+              ELSE outbound_orders.stage END,
             updated_at = now()`,
+      // A new tracking link: an approval made for the old one is void (Codex code review B5).
+      sql`UPDATE pickup_proposals p SET state = 'superseded', updated_at = now()
+            FROM pickup_entitlements e, outbound_orders o
+           WHERE p.entitlement_id = e.id AND e.amphora_order_id = ${o.amphoraOrderId}
+             AND o.amphora_order_id = ${o.amphoraOrderId}
+             AND p.state IN ('proposed', 'approved', 'claimed') AND p.dispatched_at IS NULL
+             AND p.carrier_url IS DISTINCT FROM o.carrier_url`,
     ];
     if (o.carrierNumber) {
       out.push(
@@ -123,22 +148,33 @@ export async function recordDiscovered(cap: WriteCapability, orders: readonly Di
            WHERE (SELECT stage FROM outbound_orders WHERE amphora_order_id = ${o.amphoraOrderId}) = 'review'
           ON CONFLICT (amphora_order_id, reason) WHERE resolved_at IS NULL DO NOTHING`);
     }
-    // CTT Portugal is never read unattended: each open CTT parcel is a durable manual case.
-    if (o.carrier === "CTT" && initial === "open") {
+    // CTT Portugal is never read unattended, and a GLS link that is not GLS
+    // Spain's tracking page (gls-group.eu) is not read by the Mac: each open one
+    // is a durable manual case.
+    const manual =
+      o.carrier === "CTT" ? "CTT Portugal: read by a person"
+      : o.carrier === "GLS" && o.carrierUrl && !parseGlsLink(o.carrierUrl) ? "GLS link the reader does not read"
+      : null;
+    if (manual && initial === "open") {
       out.push(sql`INSERT INTO parcel_reviews (id, amphora_order_id, reason, detail)
-          SELECT ${randomUUID()}, ${o.amphoraOrderId}, 'manual_carrier', 'CTT Portugal: read by a person'
+          SELECT ${randomUUID()}, ${o.amphoraOrderId}, 'manual_carrier', ${manual}
            WHERE (SELECT stage FROM outbound_orders WHERE amphora_order_id = ${o.amphoraOrderId}) = 'open'
           ON CONFLICT (amphora_order_id, reason) WHERE resolved_at IS NULL DO NOTHING`);
     }
+    out.push(supersedeUnlessOpen(o.amphoraOrderId));
     return out;
   });
   await writeDb(cap).transact(statements);
 }
 
-/** Orders seen but not shipped yet: re-read by id until they ship (an old order shipped today is still found). */
-export async function unshippedOrderIds(): Promise<string[]> {
+/**
+ * Orders Amphora may still change: unshipped ones until they ship (an old order
+ * shipped today is still found) and open ones while they are read (a new
+ * carrier number or link, a cancellation) — Codex code review M1/M2.
+ */
+export async function liveOrderIds(): Promise<string[]> {
   const { rows } = await readQuery(
-    sql`SELECT amphora_order_id FROM outbound_orders WHERE stage = 'unshipped' ORDER BY first_seen_at`
+    sql`SELECT amphora_order_id FROM outbound_orders WHERE stage IN ('unshipped', 'open') ORDER BY first_seen_at`
   );
   return rows.map((r) => r.amphora_order_id);
 }
@@ -147,6 +183,7 @@ export async function unshippedOrderIds(): Promise<string[]> {
 
 /** The carriers the Mac reads. Every other carrier is manual or ops-only. */
 export const READ_CARRIERS = ["GLS"] as const;
+
 
 /**
  * Today's run and its items: every open GLS order. Items are added only until
@@ -160,7 +197,8 @@ export async function ensureRun(cap: WriteCapability, madridDate: string): Promi
         SELECT r.id, o.amphora_order_id, o.carrier, o.carrier_url
           FROM reader_runs r, outbound_orders o
          WHERE r.madrid_date = ${madridDate}::date AND r.started_at IS NULL
-           AND o.stage = 'open' AND o.carrier = ANY(string_to_array(${READ_CARRIERS.join(",")}, ',')) AND o.carrier_url IS NOT NULL
+           AND o.stage = 'open' AND o.carrier = ANY(string_to_array(${READ_CARRIERS.join(",")}, ','))
+           AND o.carrier_url ~ ${GLS_LINK_PATTERN}
         ON CONFLICT (run_id, amphora_order_id) DO NOTHING`,
   ]);
 }
@@ -169,7 +207,6 @@ export type Coverage = {
   runId: string;
   madridDate: string;
   startedAt: string | null;
-  alertedAt: string | null;
   total: number;
   observed: number;
   failed: number;
@@ -179,7 +216,7 @@ export type Coverage = {
 /** Coverage computed from the items' recorded outcomes, never from the reader's word. */
 export async function runCoverage(madridDate: string): Promise<Coverage> {
   const { rows } = await readQuery(sql`
-    SELECT r.id, to_char(r.madrid_date, 'YYYY-MM-DD') AS madrid_date, r.started_at, r.coverage_alerted_at,
+    SELECT r.id, to_char(r.madrid_date, 'YYYY-MM-DD') AS madrid_date, r.started_at,
            count(i.amphora_order_id)::int AS total,
            count(*) FILTER (WHERE i.outcome = 'observed')::int AS observed,
            count(*) FILTER (WHERE i.outcome = 'failed')::int AS failed,
@@ -193,20 +230,11 @@ export async function runCoverage(madridDate: string): Promise<Coverage> {
     runId: r.id,
     madridDate: r.madrid_date,
     startedAt: r.started_at ? new Date(r.started_at).toISOString() : null,
-    alertedAt: r.coverage_alerted_at ? new Date(r.coverage_alerted_at).toISOString() : null,
     total: r.total,
     observed: r.observed,
     failed: r.failed,
     pending: r.pending,
   };
-}
-
-/** Mark the run's coverage alert as raised; true only for the first caller. */
-export async function markCoverageAlerted(cap: WriteCapability, runId: string): Promise<boolean> {
-  const [rows] = await writeDb(cap).transact([
-    sql`UPDATE reader_runs SET coverage_alerted_at = now() WHERE id = ${runId} AND coverage_alerted_at IS NULL RETURNING id`,
-  ]);
-  return rows.length === 1;
 }
 
 // ── Proposals ───────────────────────────────────────────────────────────────
@@ -225,10 +253,20 @@ export type Candidate = {
 };
 
 /**
- * What may be proposed today. `first`: an open order whose parcel GLS reports
- * at a shop, deadline not passed, whose first entitlement is not used and has
- * no live version. `reminder`: Madrid date = deadline − 2, the first email
- * accepted on an EARLIER Madrid date, still at the shop, no live reminder.
+ * The parcel facts every step re-checks: open, a Shopify order to email,
+ * waiting at a shop, deadline not passed, and READ IN TODAY'S RUN (Codex code
+ * review B1: an approval never travels on yesterday's evidence).
+ */
+const eligible = (o: string, s: string, today: string) => sql.raw(`
+  ${o}.stage = 'open' AND ${o}.shopify_order_id IS NOT NULL
+  AND ${s}.reading->>'kind' = 'at_point'`).append(sql`
+  AND (${sql.raw(s)}.reading->>'deadline')::date >= ${today}::date
+  AND ${sql.raw(s)}.observed_on = ${today}::date`);
+
+/**
+ * What may be proposed today. `first`: an eligible parcel whose first
+ * entitlement is not used and has no live version. `reminder`: Madrid date =
+ * deadline − 2, the first email accepted on an EARLIER Madrid date, no live reminder.
  */
 export async function proposalCandidates(today: string): Promise<Candidate[]> {
   const { rows } = await readQuery(sql`
@@ -236,9 +274,7 @@ export async function proposalCandidates(today: string): Promise<Candidate[]> {
       SELECT o.amphora_order_id, o.shopify_order_id, o.order_name, o.carrier_url,
              s.evidence_version, s.reading, (s.reading->>'deadline')::date AS deadline
         FROM outbound_orders o JOIN parcel_state s USING (amphora_order_id)
-       WHERE o.stage = 'open' AND s.reading->>'kind' = 'at_point'
-         AND o.shopify_order_id IS NOT NULL
-         AND (s.reading->>'deadline')::date >= ${today}::date
+       WHERE ${eligible("o", "s", today)}
     ), firsts AS (
       SELECT w.*, 'first'::text AS purpose, ${today}::date AS send_on FROM waiting w
        WHERE NOT EXISTS (
@@ -278,30 +314,31 @@ export type NewProposal = {
   locale: "es" | "en";
   content: unknown;
   contentHash: string;
-  approvedBy: string | null;
 };
 
 /**
- * Insert one version, only if the evidence it was built from is still current,
- * the entitlement is still open, and no other version is live (the partial
- * unique index). Returns the new proposal id, or null when nothing was written.
+ * Insert one `proposed` version, under the order lock (the lock every
+ * observation takes first, Codex code review M4), only if the evidence it was
+ * built from is still current and eligible today, the tracking link unchanged,
+ * the entitlement open, and no other version live (the partial unique index).
+ * Returns the new proposal id, or null when nothing was written.
  */
-export async function insertProposal(cap: WriteCapability, p: NewProposal): Promise<string | null> {
+export async function insertProposal(cap: WriteCapability, p: NewProposal, today: string): Promise<string | null> {
   const c = p.candidate;
   const id = randomUUID();
-  const [, rows] = await writeDb(cap).transact([
+  const [, , rows] = await writeDb(cap).transact([
+    sql`SELECT amphora_order_id FROM outbound_orders WHERE amphora_order_id = ${c.orderId} FOR UPDATE`,
     sql`INSERT INTO pickup_entitlements (id, amphora_order_id, purpose)
         VALUES (${randomUUID()}, ${c.orderId}, ${c.purpose}) ON CONFLICT (amphora_order_id, purpose) DO NOTHING`,
     sql`INSERT INTO pickup_proposals (id, entitlement_id, evidence_version, recipient, locale, content, content_hash,
-                                      send_on, state, approved_by, approved_at)
+                                      carrier_url, send_on, state)
         SELECT ${id}, e.id, ${c.evidenceVersion}, ${p.recipient}, ${p.locale}, ${JSON.stringify(p.content)}::jsonb,
-               ${p.contentHash}, ${c.sendOn}::date,
-               ${p.approvedBy ? "approved" : "proposed"}, ${p.approvedBy},
-               CASE WHEN ${p.approvedBy}::text IS NULL THEN NULL ELSE now() END
-          FROM pickup_entitlements e
+               ${p.contentHash}, ${c.carrierUrl}, ${c.sendOn}::date, 'proposed'
+          FROM pickup_entitlements e, outbound_orders o, parcel_state s
          WHERE e.amphora_order_id = ${c.orderId} AND e.purpose = ${c.purpose} AND e.state = 'open'
-           AND (SELECT evidence_version FROM parcel_state WHERE amphora_order_id = ${c.orderId}) = ${c.evidenceVersion}
-           AND (SELECT stage FROM outbound_orders WHERE amphora_order_id = ${c.orderId}) = 'open'
+           AND o.amphora_order_id = ${c.orderId} AND s.amphora_order_id = ${c.orderId}
+           AND s.evidence_version = ${c.evidenceVersion} AND o.carrier_url = ${c.carrierUrl}
+           AND ${eligible("o", "s", today)}
         ON CONFLICT (entitlement_id) WHERE state NOT IN ('superseded', 'rejected') DO NOTHING
         RETURNING id`,
   ]);
@@ -335,25 +372,49 @@ export type Claimed = {
 const LEASE_SECONDS = 120;
 
 /**
- * Claim the oldest approved version due today, or one whose claim expired
- * before it was dispatched (a crash before the send is safely re-claimed).
+ * The email is still true for this version (checked at claim AND under the
+ * order lock at dispatch): its evidence version is the parcel's, the parcel is
+ * eligible today, the link is the order's, the entitlement is open, and the
+ * day is right for its purpose.
+ */
+const stillTrue = (today: string) => sql`
+  e.id = p.entitlement_id AND e.state = 'open'
+  AND s.amphora_order_id = e.amphora_order_id AND o.amphora_order_id = e.amphora_order_id
+  AND s.evidence_version = p.evidence_version AND p.carrier_url = o.carrier_url
+  AND ${eligible("o", "s", today)}
+  AND CASE WHEN e.purpose = 'reminder' THEN p.send_on = ${today}::date ELSE p.send_on <= ${today}::date END`;
+
+/**
+ * Claim the oldest approved version that is still true today, or one whose
+ * claim expired before it was dispatched (a crash before the send is safely
+ * re-claimed). Each claim is its own attempt row (Codex code review M6).
  */
 export async function claimProposal(cap: WriteCapability, me: string, today: string): Promise<Claimed | null> {
   const attempt = randomUUID();
   const [rows] = await writeDb(cap).transact([
-    sql`UPDATE pickup_proposals p
-           SET state = 'claimed', owner = ${me}, lease_gen = p.lease_gen + 1,
-               lease_until = now() + make_interval(secs => ${LEASE_SECONDS}), attempt_id = ${attempt}, updated_at = now()
-         WHERE p.id = (
-           SELECT q.id FROM pickup_proposals q
-            WHERE (q.state = 'approved' OR (q.state = 'claimed' AND q.lease_until < now() AND q.dispatched_at IS NULL))
-              AND q.send_on <= ${today}::date
-            ORDER BY q.created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
-        RETURNING p.*,
-          (SELECT e.amphora_order_id FROM pickup_entitlements e WHERE e.id = p.entitlement_id) AS amphora_order_id,
-          (SELECT e.purpose FROM pickup_entitlements e WHERE e.id = p.entitlement_id) AS purpose,
-          (SELECT o.shopify_order_id FROM pickup_entitlements e JOIN outbound_orders o USING (amphora_order_id)
-            WHERE e.id = p.entitlement_id) AS shopify_order_id`,
+    sql`WITH picked AS (
+          SELECT p.id FROM pickup_proposals p, pickup_entitlements e, parcel_state s, outbound_orders o
+           WHERE (p.state = 'approved'
+                  OR (p.state = 'claimed' AND p.lease_until < clock_timestamp() AND p.dispatched_at IS NULL))
+             AND ${stillTrue(today)}
+           ORDER BY p.created_at LIMIT 1 FOR UPDATE OF p SKIP LOCKED
+        ), claimed AS (
+          UPDATE pickup_proposals p
+             SET state = 'claimed', owner = ${me}, lease_gen = p.lease_gen + 1,
+                 lease_until = clock_timestamp() + make_interval(secs => ${LEASE_SECONDS}),
+                 attempt_id = ${attempt}, updated_at = now()
+            FROM picked WHERE p.id = picked.id
+          RETURNING p.*
+        ), expired AS (
+          UPDATE pickup_attempts a SET outcome = 'expired'
+            FROM claimed WHERE a.proposal_id = claimed.id AND a.outcome IS NULL AND a.dispatched_at IS NULL
+        ), logged AS (
+          INSERT INTO pickup_attempts (id, proposal_id, owner, lease_gen)
+          SELECT ${attempt}, claimed.id, claimed.owner, claimed.lease_gen FROM claimed
+        )
+        SELECT claimed.*, e.amphora_order_id, e.purpose, o.shopify_order_id
+          FROM claimed JOIN pickup_entitlements e ON e.id = claimed.entitlement_id
+          JOIN outbound_orders o ON o.amphora_order_id = e.amphora_order_id`,
   ]);
   const r = rows[0];
   if (!r) return null;
@@ -373,41 +434,45 @@ export async function claimProposal(cap: WriteCapability, me: string, today: str
 /**
  * The only authorization to call Postmark. ONE transaction: lock the order row
  * (the lock every observation takes first), then move claimed → dispatched only
- * if the claim is still ours and alive AND the email is still true: same
- * evidence version, still at the shop, deadline not passed, due today, the
- * entitlement still open, the order still open, the recipient unchanged.
+ * if the claim is still ours and alive by the clock NOW (not the transaction's
+ * start, Codex code review M5) AND the email is still true, AND the recipient
+ * and language read from Shopify just now are the approved ones.
  */
 export async function dispatchProposal(
   cap: WriteCapability,
   c: Claimed,
   me: string,
   today: string,
-  currentRecipient: string
+  current: { recipient: string; locale: "es" | "en" }
 ): Promise<boolean> {
   const [, rows] = await writeDb(cap).transact([
     sql`SELECT amphora_order_id FROM outbound_orders WHERE amphora_order_id = ${c.orderId} FOR UPDATE`,
-    sql`UPDATE pickup_proposals p SET state = 'dispatched', dispatched_at = now(), updated_at = now()
-          FROM pickup_entitlements e, parcel_state s, outbound_orders o
-         WHERE p.id = ${c.id} AND p.owner = ${me} AND p.lease_gen = ${c.leaseGen}
-           AND p.state = 'claimed' AND p.lease_until > now() AND p.dispatched_at IS NULL
-           AND e.id = p.entitlement_id AND e.state = 'open'
-           AND s.amphora_order_id = e.amphora_order_id AND o.amphora_order_id = e.amphora_order_id
-           AND o.stage = 'open'
-           AND s.evidence_version = p.evidence_version
-           AND s.reading->>'kind' = 'at_point'
-           AND (s.reading->>'deadline')::date >= ${today}::date
-           AND CASE WHEN e.purpose = 'reminder' THEN p.send_on = ${today}::date ELSE p.send_on <= ${today}::date END
-           AND p.recipient = ${currentRecipient}
-        RETURNING p.id`,
+    sql`WITH sent AS (
+          UPDATE pickup_proposals p SET state = 'dispatched', dispatched_at = now(), updated_at = now()
+            FROM pickup_entitlements e, parcel_state s, outbound_orders o
+           WHERE p.id = ${c.id} AND p.owner = ${me} AND p.lease_gen = ${c.leaseGen}
+             AND p.state = 'claimed' AND p.lease_until > clock_timestamp() AND p.dispatched_at IS NULL
+             AND ${stillTrue(today)}
+             AND p.recipient = ${current.recipient} AND p.locale = ${current.locale}
+          RETURNING p.id
+        ), logged AS (
+          UPDATE pickup_attempts a SET dispatched_at = now()
+            FROM sent WHERE a.id = ${c.attemptId} AND a.proposal_id = sent.id
+        )
+        SELECT id FROM sent`,
   ]);
   return rows.length === 1;
 }
 
-/** The claim can no longer be sent (evidence or recipient moved): this version is superseded, the entitlement kept. */
+/** The claim can no longer be sent (evidence, link, recipient or language moved): this version is superseded, the entitlement kept. */
 export async function supersedeClaimed(cap: WriteCapability, c: Claimed, me: string): Promise<void> {
   await writeDb(cap).transact([
-    sql`UPDATE pickup_proposals SET state = 'superseded', updated_at = now()
-         WHERE id = ${c.id} AND owner = ${me} AND lease_gen = ${c.leaseGen} AND state = 'claimed'`,
+    sql`WITH gone AS (
+          UPDATE pickup_proposals SET state = 'superseded', updated_at = now()
+           WHERE id = ${c.id} AND owner = ${me} AND lease_gen = ${c.leaseGen} AND state = 'claimed'
+          RETURNING id
+        )
+        UPDATE pickup_attempts a SET outcome = 'superseded' FROM gone WHERE a.id = ${c.attemptId} AND a.proposal_id = gone.id`,
   ]);
 }
 
@@ -420,23 +485,24 @@ export type SendOutcome =
 export async function recordOutcome(cap: WriteCapability, c: Claimed, me: string, outcome: SendOutcome): Promise<boolean> {
   const fence = sql`id = ${c.id} AND state = 'dispatched' AND owner = ${me} AND lease_gen = ${c.leaseGen}`;
   const entitlementState = outcome.kind === "accepted" ? "spent" : outcome.kind === "rejected" ? "refused" : "uncertain";
+  const messageId = outcome.kind === "accepted" ? outcome.messageId : null;
+  const errorCode = outcome.kind === "rejected" ? outcome.errorCode : null;
+  const error = outcome.kind === "accepted" ? null : outcome.error.slice(0, 500);
+  const recorded = sql`EXISTS (SELECT 1 FROM pickup_proposals WHERE id = ${c.id} AND state = ${outcome.kind}
+                                AND owner = ${me} AND lease_gen = ${c.leaseGen})`;
   const statements = [
-    sql`UPDATE pickup_proposals SET state = ${outcome.kind},
-           message_id = ${outcome.kind === "accepted" ? outcome.messageId : null},
-           error_code = ${outcome.kind === "rejected" ? outcome.errorCode : null},
-           error = ${outcome.kind === "accepted" ? null : outcome.error.slice(0, 500)},
-           updated_at = now()
+    sql`UPDATE pickup_proposals SET state = ${outcome.kind}, message_id = ${messageId}, error_code = ${errorCode},
+           error = ${error}, updated_at = now()
          WHERE ${fence} RETURNING entitlement_id`,
+    sql`UPDATE pickup_attempts SET outcome = ${outcome.kind}, message_id = ${messageId}, error_code = ${errorCode}, error = ${error}
+         WHERE id = ${c.attemptId} AND proposal_id = ${c.id} AND ${recorded}`,
     sql`UPDATE pickup_entitlements SET state = ${entitlementState}, updated_at = now()
-         WHERE id = (SELECT entitlement_id FROM pickup_proposals WHERE id = ${c.id}
-                      AND state = ${outcome.kind} AND owner = ${me} AND lease_gen = ${c.leaseGen})
-           AND state = 'open'`,
+         WHERE id = (SELECT entitlement_id FROM pickup_proposals WHERE id = ${c.id}) AND state = 'open' AND ${recorded}`,
   ];
   if (outcome.kind !== "accepted") {
     statements.push(sql`INSERT INTO parcel_reviews (id, amphora_order_id, reason, detail)
         SELECT ${randomUUID()}, ${c.orderId}, ${`notice_${outcome.kind}`}, ${`${c.purpose}: ${outcome.error}`.slice(0, 500)}
-         WHERE EXISTS (SELECT 1 FROM pickup_proposals WHERE id = ${c.id} AND state = ${outcome.kind}
-                        AND owner = ${me} AND lease_gen = ${c.leaseGen})
+         WHERE ${recorded}
         ON CONFLICT (amphora_order_id, reason) WHERE resolved_at IS NULL DO NOTHING`);
   }
   const [rows] = await writeDb(cap).transact(statements);
@@ -452,8 +518,11 @@ export async function settleAbandonedDispatches(cap: WriteCapability): Promise<n
   const [rows] = await writeDb(cap).transact([
     sql`WITH lost AS (
           UPDATE pickup_proposals SET state = 'uncertain', error = 'dispatched, no outcome recorded', updated_at = now()
-           WHERE state = 'dispatched' AND lease_until < now() - interval '10 minutes'
-          RETURNING id, entitlement_id
+           WHERE state = 'dispatched' AND lease_until < clock_timestamp() - interval '10 minutes'
+          RETURNING id, entitlement_id, attempt_id
+        ), att AS (
+          UPDATE pickup_attempts a SET outcome = 'uncertain', error = 'dispatched, no outcome recorded'
+            FROM lost WHERE a.id = lost.attempt_id AND a.outcome IS NULL
         ), ent AS (
           UPDATE pickup_entitlements e SET state = 'uncertain', updated_at = now()
             FROM lost WHERE e.id = lost.entitlement_id AND e.state = 'open'
@@ -479,7 +548,22 @@ export async function openAgedReviews(cap: WriteCapability): Promise<void> {
   ]);
 }
 
-/** A person resolves a review: who, what, on what evidence. A CTT review resolved as collected or returned closes the order. */
+/** A Shopify order with no email to write to: a durable case, not a line in one run's report (Codex code review M9). */
+export async function openNoRecipientReview(cap: WriteCapability, orderId: string, why: string): Promise<void> {
+  await writeDb(cap).transact([
+    sql`INSERT INTO parcel_reviews (id, amphora_order_id, reason, detail)
+        VALUES (${randomUUID()}, ${orderId}, 'no_recipient', ${why.slice(0, 300)})
+        ON CONFLICT (amphora_order_id, reason) WHERE resolved_at IS NULL DO NOTHING`,
+  ]);
+}
+
+/**
+ * A person resolves a review: who, what, on what evidence. ONE statement: the
+ * order moves only if THIS call resolved the review (Codex code review B6).
+ * Collected or returned closes the order. Reopen puts a review order back
+ * under the reader; its old proposals were superseded when it left `open`, so
+ * only a fresh read in a later run can lead to a new one.
+ */
 export async function resolveReview(
   cap: WriteCapability,
   reviewId: string,
@@ -488,15 +572,19 @@ export async function resolveReview(
   evidence: string
 ): Promise<boolean> {
   const [rows] = await writeDb(cap).transact([
-    sql`UPDATE parcel_reviews SET reviewer = ${who}, disposition = ${disposition}, evidence = ${evidence}, resolved_at = now()
-         WHERE id = ${reviewId} AND resolved_at IS NULL RETURNING amphora_order_id`,
-    sql`UPDATE outbound_orders SET stage = 'closed', updated_at = now()
-         WHERE amphora_order_id = (SELECT amphora_order_id FROM parcel_reviews WHERE id = ${reviewId})
-           AND ${disposition} IN ('collected', 'returned') AND stage IN ('open', 'review')`,
-    // A person checked a review (e.g. the relabel is the same parcel) and puts it back under the reader.
-    sql`UPDATE outbound_orders SET stage = 'open', updated_at = now()
-         WHERE amphora_order_id = (SELECT amphora_order_id FROM parcel_reviews WHERE id = ${reviewId})
-           AND ${disposition} = 'reopen' AND stage = 'review'`,
+    sql`WITH resolved AS (
+          UPDATE parcel_reviews SET reviewer = ${who}, disposition = ${disposition}, evidence = ${evidence}, resolved_at = now()
+           WHERE id = ${reviewId} AND resolved_at IS NULL RETURNING amphora_order_id
+        ), moved AS (
+          UPDATE outbound_orders o
+             SET stage = CASE WHEN ${disposition} IN ('collected', 'returned') THEN 'closed' ELSE 'open' END,
+                 updated_at = now()
+            FROM resolved
+           WHERE o.amphora_order_id = resolved.amphora_order_id
+             AND ((${disposition} IN ('collected', 'returned') AND o.stage IN ('open', 'review'))
+                  OR (${disposition} = 'reopen' AND o.stage = 'review'))
+        )
+        SELECT amphora_order_id FROM resolved`,
   ]);
   return rows.length === 1;
 }
@@ -507,8 +595,11 @@ export type Digest = {
   uncertainOrRefused: any[];
   openReviews: any[];
   failedItems: any[];
+  manualCarriers: any[];
+  incidences: any[];
 };
 
+/** The ops digest (plan §9). Reviews, failures, and every open parcel no machine reads, with its link. */
 export async function readDigest(today: string, runId: string | null): Promise<Digest> {
   const proposals = await readQuery(sql`
     SELECT p.id, p.state, e.purpose, e.amphora_order_id, o.order_name, p.send_on, p.content->>'deadline' AS deadline,
@@ -529,6 +620,15 @@ export async function readDigest(today: string, runId: string | null): Promise<D
           JOIN outbound_orders o USING (amphora_order_id)
          WHERE i.run_id = ${runId} AND i.outcome = 'failed' ORDER BY o.order_name`)
     : { rows: [] };
+  const manual = await readQuery(sql`
+    SELECT o.order_name, o.carrier, o.carrier_url, to_char(o.shipped_at, 'YYYY-MM-DD') AS shipped
+      FROM outbound_orders o
+     WHERE o.stage = 'open' AND NOT (o.carrier = ANY(string_to_array(${READ_CARRIERS.join(",")}, ','))
+                                     AND o.carrier_url ~ ${GLS_LINK_PATTERN})
+     ORDER BY o.carrier, o.shipped_at`);
+  const incidences = await readQuery(sql`
+    SELECT o.order_name, o.carrier_url FROM outbound_orders o JOIN parcel_state s USING (amphora_order_id)
+     WHERE o.stage = 'open' AND s.reading->>'kind' = 'incidence' ORDER BY o.order_name`);
   const rows = proposals.rows;
   return {
     proposed: rows.filter((r) => r.state === "proposed" || r.state === "approved"),
@@ -536,5 +636,7 @@ export async function readDigest(today: string, runId: string | null): Promise<D
     uncertainOrRefused: rows.filter((r) => r.state === "rejected" || r.state === "uncertain"),
     openReviews: reviews.rows,
     failedItems: failed.rows,
+    manualCarriers: manual.rows,
+    incidences: incidences.rows,
   };
 }

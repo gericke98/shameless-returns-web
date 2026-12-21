@@ -46,15 +46,21 @@ const TODAY = "2026-12-20";
 
 async function waitingParcel() {
   await store.recordDiscovered(cap, [{
-    amphoraOrderId: "SHP 1", shopifyOrderId: "1", name: "#315090", carrier: "GLS", carrierNumber: "CN1",
-    carrierUrl: "https://mygls.gls-spain.es/e/1/36201", shippedAt: "2026-12-18T12:00:00Z", status: "SHIPPED",
+    amphoraOrderId: "SHP 1", shopifyOrderId: "1", name: "#315090", carrier: "GLS", carrierNumber: "610000000001",
+    carrierUrl: "https://mygls.gls-spain.es/e/610000000001/36201", shippedAt: "2026-12-18T12:00:00Z", status: "SHIPPED",
   }], new Date("2026-12-10T00:00:00Z"));
   await store.ensureRun(cap, TODAY);
   const work = (await reader.readerWork(grant, TODAY))!;
   const body = JSON.parse(readFileSync("docs/superpowers/plans/2026-12-20-pickup-point-alert/fixtures/gls-v5-waiting-at-shop.json", "utf8"));
   const r = allowListGls(body);
   if (!r.ok) throw new Error(r.detail);
-  await reader.recordGlsObservation(grant, { runId: work.runId, orderId: "SHP 1", url: work.items[0].url }, r.observation);
+  await reader.recordGlsObservation(grant, { runId: work.runId, orderId: "SHP 1", url: work.items[0].url }, "610000000001", r.observation);
+}
+
+async function proposeAndApprove() {
+  await notices.proposeDue(cap, TODAY);
+  const ids = (await env.pg.query<any>(`SELECT id FROM pickup_proposals WHERE state = 'proposed'`)).rows.map((r) => r.id);
+  await store.approveProposals(cap, ids, "santi");
 }
 
 beforeAll(async () => {
@@ -85,10 +91,9 @@ describe("sendViaPostmark classifies Postmark's answer", () => {
 });
 
 describe("propose, approve, send", () => {
-  it("without an auto-approve policy nothing is sent until an operator approves the version", async () => {
+  it("nothing is sent until an operator approves the version by id", async () => {
     await waitingParcel();
-    const policy = { autoApprove: false, setBy: "santi", openFrom: new Date() };
-    expect((await notices.proposeDue(cap, TODAY, policy)).proposed).toBe(1);
+    expect((await notices.proposeDue(cap, TODAY)).proposed).toBe(1);
     expect(await notices.dispatchDue(cap, TODAY, 10)).toEqual({ sent: 0, superseded: 0, refused: 0, uncertain: 0 });
     const [p] = (await env.pg.query<any>(`SELECT id FROM pickup_proposals`)).rows;
     await store.approveProposals(cap, [p.id], "santi");
@@ -97,7 +102,7 @@ describe("propose, approve, send", () => {
     expect(io.postmark[0].To).toBe("customer@example.com");
     expect(io.postmark[0].Subject).toBe("Tu pedido #315090 te espera en un punto de recogida");
     // Never twice.
-    expect((await notices.proposeDue(cap, TODAY, policy)).proposed).toBe(0);
+    expect((await notices.proposeDue(cap, TODAY)).proposed).toBe(0);
     expect((await notices.dispatchDue(cap, TODAY, 10)).sent).toBe(0);
     expect(io.postmark).toHaveLength(1);
     expect((await env.pg.query<any>(`SELECT message_id FROM pickup_proposals`)).rows).toEqual([{ message_id: "msg-1" }]);
@@ -105,7 +110,7 @@ describe("propose, approve, send", () => {
 
   it("a changed recipient before the send supersedes the version: nothing is sent", async () => {
     await waitingParcel();
-    await notices.proposeDue(cap, TODAY, { autoApprove: true, setBy: "santi", openFrom: new Date() });
+    await proposeAndApprove();
     io.recipient = { email: "new@example.com", customerLocale: "es" };
     expect(await notices.dispatchDue(cap, TODAY, 10)).toMatchObject({ sent: 0, superseded: 1 });
     expect(io.postmark).toHaveLength(0);
@@ -113,11 +118,11 @@ describe("propose, approve, send", () => {
 
   it("an uncertain send is never repeated", async () => {
     await waitingParcel();
-    await notices.proposeDue(cap, TODAY, { autoApprove: true, setBy: "santi", openFrom: new Date() });
+    await proposeAndApprove();
     io.postmarkAnswer = new Error("ETIMEDOUT");
     expect((await notices.dispatchDue(cap, TODAY, 10)).uncertain).toBe(1);
     io.postmarkAnswer = { status: 200, data: { ErrorCode: 0, MessageID: "m" } };
-    await notices.proposeDue(cap, TODAY, { autoApprove: true, setBy: "santi", openFrom: new Date() });
+    await proposeAndApprove();
     expect((await notices.dispatchDue(cap, TODAY, 10)).sent).toBe(0);
     expect(io.postmark).toHaveLength(1);
   });
@@ -125,8 +130,23 @@ describe("propose, approve, send", () => {
   it("a customer with an English locale gets English", async () => {
     io.recipient = { email: "c@example.com", customerLocale: "en" };
     await waitingParcel();
-    await notices.proposeDue(cap, TODAY, { autoApprove: true, setBy: "santi", openFrom: new Date() });
+    await proposeAndApprove();
     await notices.dispatchDue(cap, TODAY, 10);
     expect(io.postmark[0].Subject).toBe("Your order #315090 is waiting at a pickup point");
+  });
+
+  it("a Shopify order with no email becomes a durable review, not a line in one run's report (M9)", async () => {
+    io.recipient = { email: null, customerLocale: "es" };
+    await waitingParcel();
+    expect((await notices.proposeDue(cap, TODAY)).proposed).toBe(0);
+    expect((await env.pg.query<any>(`SELECT reason FROM parcel_reviews`)).rows).toEqual([{ reason: "no_recipient" }]);
+  });
+
+  it("a changed customer language voids the approval: nothing is sent (B5)", async () => {
+    await waitingParcel();
+    await proposeAndApprove();
+    io.recipient = { email: "customer@example.com", customerLocale: "en" };
+    expect(await notices.dispatchDue(cap, TODAY, 10)).toMatchObject({ sent: 0, superseded: 1 });
+    expect(io.postmark).toHaveLength(0);
   });
 });

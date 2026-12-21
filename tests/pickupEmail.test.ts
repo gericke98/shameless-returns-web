@@ -32,6 +32,18 @@ describe("buildPickupNoticeEmail", () => {
     expect(buildPickupNoticeEmail(content, "en").TextBody).not.toMatch(/saturday|\bID\b|passport/i);
   });
 
+  it("both emails, in both languages, say an uncollected parcel is refunded minus shipping by GLS's last day (Santi, 21 Dec)", () => {
+    for (const purpose of ["first", "reminder"] as const) {
+      const es = buildPickupNoticeEmail({ ...content, purpose }, "es");
+      const esNote = "Ten en cuenta que, si no lo recoges como tarde el 26 de diciembre, procederemos automáticamente al reembolso, descontando los gastos de envío.";
+      expect(es.TextBody).toContain(esNote);
+      expect(es.HtmlBody).toContain(esNote);
+      const en = buildPickupNoticeEmail({ ...content, purpose }, "en");
+      expect(en.TextBody).toContain("Please note that if you don't collect it by 26 December, we will automatically refund your order, minus the shipping costs.");
+      expect(en.HtmlBody).toContain("we will automatically refund your order, minus the shipping costs.");
+    }
+  });
+
   it("the reminder names the date in its subject", () => {
     expect(buildPickupNoticeEmail({ ...content, purpose: "reminder" }, "en").Subject).toBe(
       "Reminder: your order is waiting for you until 26 December"

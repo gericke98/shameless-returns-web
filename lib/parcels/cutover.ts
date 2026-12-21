@@ -1189,8 +1189,8 @@ export function subjectRegistrations(kind: SQL, subjectId: SQL, orderId: SQL): S
            AND (d.payload -> 'returns') ? ${subjectId}) m)
     WHEN 'amphora_record' THEN (SELECT count(*) FROM parcel_registrations r
          WHERE r.amphora_return_id = ${subjectId} AND r.order_id = ${orderId} AND r.superseded_at IS NULL)
-    WHEN 'label' THEN (SELECT count(*) FROM return_labels l JOIN parcel_registrations r ON r.id = l.registration_id
-         WHERE l.id::text = ${subjectId} AND r.order_id = l.order_id AND l.order_id = ${orderId} AND r.superseded_at IS NULL)
+    WHEN 'label' THEN (SELECT count(*) FROM return_labels rl JOIN parcel_registrations r ON r.id = rl.registration_id
+         WHERE rl.id::text = ${subjectId} AND r.order_id = rl.order_id AND rl.order_id = ${orderId} AND r.superseded_at IS NULL)
     ELSE 0 END)`;
 }
 

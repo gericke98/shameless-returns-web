@@ -1207,6 +1207,20 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
     expect(report.postconditions.c).toContainEqual(expect.objectContaining({ problem: "shopify return: 1 registrations + 1 dispositions", subject: gid("300") }));
   });
 
+  it("(c) F-B8R3-2: with two bound labels, each label counts only its own registration", async () => {
+    // Order 300's parcel gets a label too: every label is in exactly one registration, so c holds.
+    const [reg300] = await q(`SELECT id FROM parcel_registrations WHERE order_id = '300' AND superseded_at IS NULL`);
+    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64, registration_id) VALUES ('300', 'PQ300', 'x', $1)`, [reg300.id]);
+    const report = await final();
+    expect(report.postconditions.c.filter((p: any) => String(p.problem).startsWith("label:"))).toEqual([]);
+    // A label of a superseded parcel still counts 0, not another label's registration.
+    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64) VALUES ('300', 'PQ301', 'x')`);
+    const after = await final();
+    expect(after.postconditions.c.filter((p: any) => String(p.problem).startsWith("label:"))).toEqual([
+      expect.objectContaining({ problem: "label: 0 registrations + 0 dispositions", detail: "300" }),
+    ]);
+  });
+
   it("(d) a parcel line whose owner is not the live submission holding the row", async () => {
     await q(`UPDATE parcel_lines SET submission_id = NULL WHERE productsorder_id = 31`);
     await failsOn("d");

@@ -622,6 +622,7 @@ const PICKUP_COPY = {
     intro: (order: string) => `Tu pedido <strong>${order}</strong> ya está en un punto de recogida de GLS y te espera allí.`,
     reminderIntro: (order: string) => `Te recordamos que tu pedido <strong>${order}</strong> sigue esperándote en el punto de recogida de GLS.`,
     until: (date: string) => `GLS lo guarda hasta el <strong>${date}</strong>.`,
+    refund: (date: string) => `Ten en cuenta que, si no lo recoges como tarde el ${date}, procederemos automáticamente al reembolso, descontando los gastos de envío.`,
     where: "Dónde recogerlo:",
     hours: "Horario",
     how: "Para recogerlo, enseña en la tienda el código QR que aparece en la página de seguimiento de GLS:",
@@ -635,6 +636,7 @@ const PICKUP_COPY = {
     intro: (order: string) => `Your order <strong>${order}</strong> is at a GLS pickup point, waiting for you.`,
     reminderIntro: (order: string) => `A reminder that your order <strong>${order}</strong> is still waiting for you at the GLS pickup point.`,
     until: (date: string) => `GLS keeps it until <strong>${date}</strong>.`,
+    refund: (date: string) => `Please note that if you don't collect it by ${date}, we will automatically refund your order, minus the shipping costs.`,
     where: "Where to collect it:",
     hours: "Opening hours",
     how: "To collect it, show the QR code from the GLS tracking page at the shop:",
@@ -662,6 +664,7 @@ export function buildPickupNoticeEmail(content: PickupNoticeContent, locale: Ema
   const text = [
     strip(intro),
     strip(c.until(date)),
+    c.refund(date),
     "",
     c.where,
     strip(escapeHtml(pt.name)),
@@ -685,6 +688,7 @@ export function buildPickupNoticeEmail(content: PickupNoticeContent, locale: Ema
         <p ${p}>${locale === "es" ? "Hola," : "Hello,"}</p>
         <p ${p}>${intro}</p>
         <p ${p}>${c.until(date)}</p>
+        <p ${p}>${escapeHtml(c.refund(date))}</p>
         <div style="background:#fff; border:1px solid #e3e3e3; border-radius:6px; padding:14px 16px; margin:16px 0;">
           <p style="font-size:14px;color:#888;margin:0 0 6px;">${c.where}</p>
           <p style="font-size:16px;color:#333;margin:0;"><strong>${escapeHtml(pt.name)}</strong></p>

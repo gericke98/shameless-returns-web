@@ -98,6 +98,29 @@ describe("census runs (B4) on PGlite", () => {
     expect(await q(`SELECT count(*)::int AS n FROM residual_census WHERE run_id = $1`, [first])).toEqual([{ n: 3 }]);
   });
 
+  it("Q11 A: a row decided on a superseded run keeps its decision only while its facts equal that run's", async () => {
+    const first = await record([row(1), row(2), row(3)]);
+    expect(await publish(first)).toEqual({ ok: true });
+    const { dispose } = await import("@/lib/parcels/dispositions");
+    const d = await rowDecision(active.pg, 1, "no-payment-decided");
+    expect((await dispose(sys as any, fileOf(d), { write: true }))[0].result).toBe("disposed row 1 as no-payment-decided");
+    // Row 1 is out of the population now; a republication over rows 2–3 keeps its decision while its facts hold.
+    const second = await record([row(2), row(3)]);
+    expect(await publish(second)).toEqual({ ok: true });
+    const { checkPostconditions } = await cutover();
+    const i = async () => (await checkPostconditions("final")).i;
+    expect(await i()).toEqual([]);
+    // The decided row's facts change after the decision: postcondition i names it, and a further publication refuses whole.
+    await q(`UPDATE productsorder SET refunded = true WHERE id = 1`);
+    expect(await i()).toEqual([{ problem: "decided on a superseded run, facts changed", id: 1 }]);
+    const third = await record([row(2), row(3)]);
+    expect(await publish(third)).toEqual({ ok: false, refusal: "census-decision-facts-changed:1" });
+    expect(Object.fromEntries((await runs()).map((r: any) => [r.id, r.state]))).toEqual({ [first]: "superseded", [second]: "published", [third]: "open" });
+    // Facts restored: the same decision holds again and the publication goes through.
+    await q(`UPDATE productsorder SET refunded = false WHERE id = 1`);
+    expect(await publish(third)).toEqual({ ok: true });
+  });
+
   it("runs and their rows are immutable: rows only while open, a run only moves open → published → superseded, nothing is deleted", async () => {
     const run = await record([row(1), row(2), row(3)]);
     expect(await publish(run)).toEqual({ ok: true });

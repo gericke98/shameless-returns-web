@@ -691,6 +691,25 @@ export const residualPopulation = (p: SQL) => sql`(
                    WHERE sl.productsorder_id = ${p}.id AND ${holdsRow(sql`s`, sql`sl`, p)})
   AND NOT EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = ${p}.id))`;
 
+/**
+ * Q11 A (Santi, 20 Dec): a row decision made on a census run that a later
+ * publication superseded stays valid only while the row's persisted facts
+ * (`residual_row_facts`, the one definition) still equal the facts its run
+ * stored. Decisions are the row dispositions and the live residual approvals
+ * that name a run. `offRun(run)` selects which decisions' runs are examined:
+ * every run but the one being published (publication), or every run that is
+ * not the published one (postcondition i). Returns the rows, ascending.
+ */
+export const decidedRowsWithChangedFacts = (offRun: (run: SQL) => SQL) => sql`
+  SELECT DISTINCT d.po FROM (
+      SELECT x.productsorder_id AS po, x.census_run_id AS run FROM line_dispositions x
+      UNION ALL
+      SELECT a.productsorder_id, a.census_run_id FROM settlement_approvals a
+        JOIN return_submissions s ON s.id = a.submission_id AND ${settlementEligible(sql`s`)}
+       WHERE a.census_run_id IS NOT NULL) d
+    JOIN residual_census c ON c.run_id = d.run AND c.productsorder_id = d.po
+   WHERE ${offRun(sql`d.run`)} AND c.persisted_facts IS DISTINCT FROM residual_row_facts(d.po)`;
+
 /** The residual population now, as rows (read by the census fixtures and the runbook check). */
 export async function residualPopulationRows(): Promise<{ productsorderId: number; orderId: string }[]> {
   return rowsOf(await readQuery(sql`SELECT p.id, p.order_id FROM productsorder p WHERE ${residualPopulation(sql`p`)} ORDER BY p.id`)).map(
@@ -802,7 +821,8 @@ export async function recordResidualCensusRun(
  * exactly, both ways, now — under an exclusive lock on the runs, so no other
  * publication interleaves. The previous published run is superseded (kept).
  * Refused (RG001, nothing changed): a scoped or already published run,
- * `census-coverage:<missing>|<extra>` otherwise.
+ * `census-coverage:<missing>|<extra>`, or `census-decision-facts-changed:<rows>`
+ * when a row decided on an earlier run no longer has that run's facts (Q11 A).
  */
 export async function publishResidualCensus(job: SystemTarget, runId: string): Promise<{ ok: true } | { ok: false; refusal: string }> {
   try {
@@ -820,6 +840,11 @@ export async function publishResidualCensus(job: SystemTarget, runId: string): P
                       WHERE c.run_id = ${runId}::uuid
                         AND NOT EXISTS (SELECT 1 FROM productsorder p WHERE p.id = c.productsorder_id AND p.order_id = c.order_id
                                           AND ${residualPopulation(sql`p`)})) AS extra) x`,
+      // Q11 A: rows decided on an earlier run are outside the population above;
+      // their decisions survive this supersession only on unchanged facts.
+      sql`SELECT assert_true(x.changed IS NULL, 'census-decision-facts-changed:' || coalesce(x.changed, ''))
+            FROM (SELECT string_agg(f.po::text, ',' ORDER BY f.po) AS changed
+                    FROM (${decidedRowsWithChangedFacts((run) => sql`${run} <> ${runId}::uuid`)}) f) x`,
       sql`UPDATE residual_census_runs SET state = 'superseded', superseded_at = now() WHERE state = 'published'`,
       sql`UPDATE residual_census_runs SET state = 'published', published_at = now() WHERE id = ${runId}`,
     ]);
@@ -1334,7 +1359,7 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
          AND NOT EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = m)`,
   },
   i: {
-    what: "residual census (Rev 7 B4): no published full census run; a row of the residual population the published run does not classify; or one it admits with neither an approval nor a no-payment-decided disposition",
+    what: "residual census (Rev 7 B4): no published full census run; a row of the residual population the published run does not classify; one it admits with neither an approval nor a no-payment-decided disposition; or a row decided on a superseded run whose facts no longer equal that run's (Q11 A)",
     query: () => sql`
       SELECT 'no published census run' AS problem, NULL::integer AS id
        WHERE NOT EXISTS (SELECT 1 FROM residual_census_runs WHERE state = 'published')
@@ -1351,7 +1376,11 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
                           JOIN return_submissions s ON s.id = a.submission_id AND ${live(sql`s`)}
                          WHERE a.productsorder_id = c.productsorder_id)
          AND NOT EXISTS (SELECT 1 FROM line_dispositions d
-                          WHERE d.productsorder_id = c.productsorder_id AND d.disposition = 'no-payment-decided')`,
+                          WHERE d.productsorder_id = c.productsorder_id AND d.disposition = 'no-payment-decided')
+      UNION ALL
+      SELECT 'decided on a superseded run, facts changed', f.po FROM (${decidedRowsWithChangedFacts(
+        (run) => sql`NOT EXISTS (SELECT 1 FROM residual_census_runs r WHERE r.id = ${run} AND r.state = 'published')`
+      )}) f`,
   },
   j: {
     what: "payment ownership (Q1): a submission in a paid state with neither a payment nor an evidenced no-payment; an order's frozen PaymentIntent with no Stripe evidence",

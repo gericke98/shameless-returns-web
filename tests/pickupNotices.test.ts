@@ -110,7 +110,7 @@ describe("propose, approve, send", () => {
 
   it("with the standing approval, the day's email goes out with no approval by id, once", async () => {
     await store.setPolicy(cap, "santi", new Date("2026-12-10T00:00:00Z"));
-    await store.setStandingApproval(cap, "santi");
+    const sa = await store.grantStandingApproval(cap, "santi");
     await waitingParcel();
     expect((await notices.proposeDue(cap, TODAY)).proposed).toBe(1);
     expect((await notices.dispatchDue(cap, TODAY, 10)).sent).toBe(1);
@@ -118,9 +118,26 @@ describe("propose, approve, send", () => {
     expect(io.postmark[0].To).toBe("customer@example.com");
     expect((await notices.proposeDue(cap, TODAY)).proposed).toBe(0);
     expect((await notices.dispatchDue(cap, TODAY, 10)).sent).toBe(0);
-    expect((await env.pg.query<any>(`SELECT approved_by, message_id FROM pickup_proposals`)).rows).toEqual([
-      { approved_by: "standing:santi", message_id: "msg-1" },
+    expect((await env.pg.query<any>(`SELECT approved_by, standing_approval_id, message_id FROM pickup_proposals`)).rows).toEqual([
+      { approved_by: null, standing_approval_id: sa, message_id: "msg-1" },
     ]);
+    // The evening digest reads the attempt ledger by the Madrid date of the dispatch.
+    const { madridDate } = await import("@/lib/returnWindow");
+    const digest = await store.readSendDigest(madridDate(new Date()));
+    expect(digest.dispatched).toEqual([
+      expect.objectContaining({ order_name: "#315090", purpose: "first", outcome: "accepted", message_id: "msg-1", locale: "es" }),
+    ]);
+    expect(digest.notSent).toEqual([]);
+  });
+
+  it("under a standing approval a changed recipient before the send still supersedes: nothing is sent", async () => {
+    await store.setPolicy(cap, "santi", new Date("2026-12-10T00:00:00Z"));
+    await store.grantStandingApproval(cap, "santi");
+    await waitingParcel();
+    await notices.proposeDue(cap, TODAY);
+    io.recipient = { email: "changed@example.com", customerLocale: "es-ES" };
+    expect(await notices.dispatchDue(cap, TODAY, 10)).toMatchObject({ sent: 0, superseded: 1 });
+    expect(io.postmark).toHaveLength(0);
   });
 
   it("a changed recipient before the send supersedes the version: nothing is sent", async () => {

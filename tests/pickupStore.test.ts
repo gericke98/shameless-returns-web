@@ -182,6 +182,25 @@ describe("discovery", () => {
     await store.recordDiscovered(cap, [order(1, { carrierUrl: `https://mygls.gls-spain.es/e/${ref(1)}/28001` })], OPEN_FROM);
     expect(await q(`SELECT state FROM pickup_proposals WHERE id = '${id}'`)).toEqual([{ state: "superseded" }]);
   });
+
+  it("after a link change nothing is proposed, claimed or sent on the old link's read, until the new link is read (standing B1)", async () => {
+    await store.setPolicy(cap, "santi", OPEN_FROM);
+    await store.grantStandingApproval(cap, "santi");
+    await store.recordDiscovered(cap, [order(1)], OPEN_FROM);
+    await observe(1, "waiting-at-shop");
+    await proposeAll();
+    const newLink = `https://mygls.gls-spain.es/e/${ref(1)}/28001`;
+    await store.recordDiscovered(cap, [order(1, { carrierUrl: newLink })], OPEN_FROM);
+    expect(await store.proposalCandidates(TODAY)).toEqual([]);
+    expect(await proposeAll()).toEqual([]);
+    expect(await store.claimProposal(cap, ME, TODAY)).toBeNull();
+    // Tomorrow's run is assigned the new link; its read makes the parcel eligible again.
+    const TOMORROW = "2026-12-21";
+    await observe(1, "waiting-at-shop", undefined, TOMORROW);
+    expect(await q(`SELECT carrier_url FROM reader_run_items ri JOIN reader_runs r ON r.id = ri.run_id WHERE r.madrid_date = '${TOMORROW}'`))
+      .toEqual([{ carrier_url: newLink }]);
+    expect(await proposeAll(TOMORROW)).toHaveLength(1);
+  });
 });
 
 describe("the reader writes only what it was assigned to it", () => {
@@ -323,27 +342,82 @@ describe("dispatch", () => {
     expect(await store.claimProposal(cap, ME, TODAY)).toBeNull();
   });
 
-  it("with the standing approval recorded, a version is created approved by it, and its revocation stops new ones", async () => {
+  it("with a standing approval in force, a version is created approved and names it; a person's approval stays separate", async () => {
     await store.setPolicy(cap, "santi", OPEN_FROM);
-    expect(await store.setStandingApproval(cap, "santi")).toBe(true);
-    expect((await store.readPolicy())?.standingApprovalBy).toBe("santi");
+    const sa = await store.grantStandingApproval(cap, "santi");
+    expect(sa).toMatch(/^[0-9a-f-]{36}$/);
+    expect((await store.readPolicy())?.standingApproval).toMatchObject({ id: sa, grantedBy: "santi" });
+    // A second grant while one is in force records nothing new.
+    expect(await store.grantStandingApproval(cap, "someone")).toBe(sa);
+    expect(await q(`SELECT count(*)::int AS n FROM pickup_standing_approvals`)).toEqual([{ n: 1 }]);
     await proposeAll();
-    const [p] = await q(`SELECT state, approved_by, approved_at FROM pickup_proposals`);
-    expect(p).toMatchObject({ state: "approved", approved_by: "standing:santi" });
+    const [p] = await q(`SELECT state, approved_by, standing_approval_id, approved_at FROM pickup_proposals`);
+    expect(p).toMatchObject({ state: "approved", approved_by: null, standing_approval_id: sa });
     expect(p.approved_at).not.toBeNull();
-    // Every fence still holds: today's read, the evidence, the entitlement.
+    expect(await store.claimProposal(cap, ME, TODAY)).not.toBeNull();
+  });
+
+  it("revocation is kept and prospective: an approved, unclaimed version stays claimable; a new version waits for a person", async () => {
+    await store.setPolicy(cap, "santi", OPEN_FROM);
+    const sa = await store.grantStandingApproval(cap, "santi");
+    await proposeAll();
+    expect(await store.revokeStandingApproval(cap, "ops")).toBe(sa);
+    expect(await store.revokeStandingApproval(cap, "ops")).toBeNull();
+    expect(await q(`SELECT granted_by, revoked_by, revoked_at IS NOT NULL AS revoked FROM pickup_standing_approvals`)).toEqual([
+      { granted_by: "santi", revoked_by: "ops", revoked: true },
+    ]);
+    expect((await store.readPolicy())?.standingApproval).toBeNull();
+    // Already approved before the revocation: still claimable.
     expect(await store.claimProposal(cap, ME, TODAY)).not.toBeNull();
 
-    await store.setStandingApproval(cap, null);
-    expect(await q(`SELECT standing_approval_by, standing_approval_at FROM pickup_policy`)).toEqual([
-      { standing_approval_by: null, standing_approval_at: null },
+    // A new version after the revocation (new evidence supersedes the old one) is proposed.
+    await env.reset();
+    await store.setPolicy(cap, "santi", OPEN_FROM);
+    await store.grantStandingApproval(cap, "santi");
+    await store.revokeStandingApproval(cap, "ops");
+    await store.recordDiscovered(cap, [order(1)], OPEN_FROM);
+    await observe(1, "waiting-at-shop");
+    await proposeAll();
+    expect(await q(`SELECT state, approved_by, standing_approval_id FROM pickup_proposals`)).toEqual([
+      { state: "proposed", approved_by: null, standing_approval_id: null },
     ]);
+    expect(await store.claimProposal(cap, ME, TODAY)).toBeNull();
+
+    // A new grant is a new decision with a new id; the revoked one is kept.
+    const again = await store.grantStandingApproval(cap, "santi");
+    expect(again).not.toBe(sa);
+    expect(await q(`SELECT count(*)::int AS n FROM pickup_standing_approvals`)).toEqual([{ n: 2 }]);
+  });
+
+  it("the schema refuses a half-recorded revocation and an approval by both a person and a standing approval", async () => {
+    await store.setPolicy(cap, "santi", OPEN_FROM);
+    const sa = await store.grantStandingApproval(cap, "santi");
+    await expect(env.pg.query(`UPDATE pickup_standing_approvals SET revoked_by = 'x'`)).rejects.toThrow();
+    await expect(env.pg.query(`UPDATE pickup_standing_approvals SET revoked_at = now()`)).rejects.toThrow();
+    await proposeAll();
+    await expect(env.pg.query(`UPDATE pickup_proposals SET approved_by = 'santi'`)).rejects.toThrow();
+    expect(await q(`SELECT standing_approval_id FROM pickup_proposals`)).toEqual([{ standing_approval_id: sa }]);
   });
 
   it("a standing approval cannot be recorded before the go-live policy exists", async () => {
-    expect(await store.setStandingApproval(cap, "santi")).toBe(false);
+    expect(await store.grantStandingApproval(cap, "santi")).toBeNull();
     await proposeAll();
     expect(await q(`SELECT state FROM pickup_proposals`)).toEqual([{ state: "proposed" }]);
+  });
+
+  it("under a standing approval every fence still holds: no read today, no claim; an expired lease is a new attempt", async () => {
+    await store.setPolicy(cap, "santi", OPEN_FROM);
+    await store.grantStandingApproval(cap, "santi");
+    await proposeAll();
+    // The next Madrid day, before that day's read: nothing is claimable.
+    expect(await store.claimProposal(cap, ME, "2026-12-21")).toBeNull();
+    const first = await store.claimProposal(cap, ME, TODAY);
+    expect(first).not.toBeNull();
+    await env.pg.query(`UPDATE pickup_proposals SET lease_until = now() - interval '1 minute'`);
+    const OTHER = "00000000-0000-0000-0000-000000000002";
+    const second = await store.claimProposal(cap, OTHER, TODAY);
+    expect(second?.attemptId).not.toBe(first?.attemptId);
+    expect(await store.dispatchProposal(cap, first!, ME, TODAY, CUSTOMER)).toBe(false);
   });
 
   it("claim, dispatch, accept: the entitlement is spent, the attempt kept, nothing proposed again", async () => {

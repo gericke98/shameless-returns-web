@@ -110,6 +110,24 @@ CREATE TABLE IF NOT EXISTS pickup_entitlements (
 
 -- Versions of one entitlement's email. At most one live version at a time;
 -- a superseded version keeps its history.
+-- Standing approvals (Santi, 21 Dec 2026: the emails go out from the fixed
+-- template with no per-email approval). Each grant is a decision with its own
+-- id, kept forever: who granted it and when, who revoked it and when. At most
+-- one is in force. While one is, a new version is created `approved` and
+-- names it; otherwise a version waits `proposed` for an approval by id.
+-- Revocation is prospective: versions already approved keep their approval
+-- (the kill switch for sends in flight is PICKUP_EMAILS_ENABLED).
+CREATE TABLE IF NOT EXISTS pickup_standing_approvals (
+  id uuid PRIMARY KEY,
+  granted_by text NOT NULL,
+  granted_at timestamptz NOT NULL DEFAULT now(),
+  revoked_by text,
+  revoked_at timestamptz,
+  CHECK ((revoked_by IS NULL) = (revoked_at IS NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS pickup_standing_approvals_one_in_force
+  ON pickup_standing_approvals ((true)) WHERE revoked_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS pickup_proposals (
   id uuid PRIMARY KEY,
   entitlement_id uuid NOT NULL REFERENCES pickup_entitlements (id),
@@ -126,7 +144,10 @@ CREATE TABLE IF NOT EXISTS pickup_proposals (
   send_on date NOT NULL,
   state text NOT NULL DEFAULT 'proposed' CHECK (state IN (
     'proposed', 'approved', 'claimed', 'dispatched', 'accepted', 'rejected', 'uncertain', 'superseded')),
+  -- Who approved it: a person by id (approved_by), or a standing approval
+  -- (standing_approval_id), never both. approved_at: when it became approved.
   approved_by text,
+  standing_approval_id uuid REFERENCES pickup_standing_approvals (id),
   approved_at timestamptz,
   -- The current claim (the fence): who, which generation, until when.
   owner uuid,
@@ -138,7 +159,8 @@ CREATE TABLE IF NOT EXISTS pickup_proposals (
   error_code integer,
   error text,
   created_at timestamptz NOT NULL DEFAULT now(),
-  updated_at timestamptz NOT NULL DEFAULT now()
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (approved_by IS NULL OR standing_approval_id IS NULL)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS pickup_proposals_one_live
   ON pickup_proposals (entitlement_id) WHERE state NOT IN ('superseded', 'rejected');
@@ -159,21 +181,14 @@ CREATE TABLE IF NOT EXISTS pickup_attempts (
   UNIQUE (proposal_id, lease_gen)
 );
 
--- The go-live boundary, set once by an operator script, and the standing
--- approval (Santi, 21 Dec 2026: emails go out from the fixed template without a
--- per-email approval). While standing_approval_by is set, every new version is
--- created `approved` with approved_by 'standing:<who>'; while it is null each
--- version waits `proposed` for an approval by id.
+-- The go-live boundary, set once by an operator script.
 CREATE TABLE IF NOT EXISTS pickup_policy (
   id integer PRIMARY KEY CHECK (id = 1),
   -- Go-live boundary: parcels shipped before it are recorded closed and never
   -- read; discovery starts here. Without this row the cron does nothing.
   open_from timestamptz NOT NULL,
   set_by text NOT NULL,
-  set_at timestamptz NOT NULL DEFAULT now(),
-  standing_approval_by text,
-  standing_approval_at timestamptz,
-  CHECK ((standing_approval_by IS NULL) = (standing_approval_at IS NULL))
+  set_at timestamptz NOT NULL DEFAULT now()
 );
 
 -- What a person must look at: CTT/DHL/UPS parcels, carrier references that

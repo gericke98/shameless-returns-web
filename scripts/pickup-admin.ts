@@ -64,9 +64,13 @@ async function main() {
     console.log(`policy: open_from=${from.toISOString()} by=${by} (kept if already set)`);
     if (values.write) await store.setPolicy(job, by, from);
   } else if (verb === "standing") {
-    const who = values.revoke ? null : by;
-    console.log(values.revoke ? `standing approval: revoke (by ${by})` : `standing approval: grant to ${by}`);
-    if (values.write && !(await store.setStandingApproval(job, who))) throw new Error("no pickup_policy row: set the policy first");
+    console.log(values.revoke ? `standing approval: revoke (by ${by})` : `standing approval: grant (by ${by})`);
+    if (values.write && values.revoke) console.log(`revoked: ${(await store.revokeStandingApproval(job, by)) ?? "(none in force)"}`);
+    else if (values.write) {
+      const id = await store.grantStandingApproval(job, by);
+      if (!id) throw new Error("no pickup_policy row: set the policy first");
+      console.log(`in force: ${id}`);
+    }
   } else if (verb === "approve") {
     const ids = (values.ids ?? "").split(",").map((s) => s.trim()).filter(Boolean);
     if (!ids.length) throw new Error("--ids <id,id> is required");

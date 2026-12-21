@@ -26,6 +26,7 @@ import {
   ensureRun,
   openAgedReviews,
   readDigest,
+  readSendDigest,
   readPolicy,
   recordDiscovered,
   runCoverage,
@@ -106,7 +107,8 @@ export async function GET(req: Request) {
   // 2. Today's run.
   if (hour >= 7) await step("run", () => ensureRun(cap, today));
 
-  // 3. Proposals: only for parcels read in today's run; all wait for approval.
+  // 3. Proposals: only for parcels read in today's run; approved under the
+  //    standing approval in force, otherwise waiting for an approval by id.
   await step("proposals", () => proposeDue(cap, today));
 
   // 4. Dispatch of approved versions.
@@ -144,12 +146,8 @@ export async function GET(req: Request) {
       const lines = [
         `Run ${today}: ${cov!.observed}/${cov!.total} GLS parcels read, ${cov!.failed} failed.`,
         "",
-        `Emails sent today: ${d.sentToday.length}`,
-        ...d.sentToday.map((p) => `  ${p.order_name} ${p.purpose} — ${p.shop}, until ${p.deadline}`),
-        `Waiting for approval or sending: ${d.proposed.length}`,
+        `Emails to send today (proposed or approved; what went out is in the evening digest): ${d.proposed.length}`,
         ...d.proposed.map((p) => `  ${p.order_name} ${p.purpose} [${p.state}] id ${p.id} — ${p.shop}, until ${p.deadline}`),
-        `Refused or uncertain: ${d.uncertainOrRefused.length}`,
-        ...d.uncertainOrRefused.map((p) => `  ${p.order_name} ${p.purpose} [${p.state}]`),
         `Read failures: ${d.failedItems.length}`,
         ...d.failedItems.map((f) => `  ${f.order_name}: ${f.detail}`),
         `GLS incidences (read, not interpreted): ${d.incidences.length}`,
@@ -161,6 +159,25 @@ export async function GET(req: Request) {
       ];
       await enqueueOpsAlert({ dedupeKey: `pickup:${cov!.runId}`, subject: `Pickup points — ${today}`, body: lines.join("\n") });
     }
+  }
+
+  // 7. The evening send digest, after the dispatch window (09:00–20:59) has
+  //    closed: what the attempt ledger says went out today, whatever the
+  //    reader's coverage was. One per Madrid date.
+  if (hour >= 21) {
+    await step("send-digest", async () => {
+      const d = await readSendDigest(today);
+      const outcome = (a: any) =>
+        a.outcome === "accepted" ? `sent, Postmark ${a.message_id}` : a.outcome ? `${a.outcome}${a.error ? `: ${a.error}` : ""}` : "no outcome yet (becomes uncertain, goes to review)";
+      const lines = [
+        `Pickup emails dispatched on ${today}: ${d.dispatched.length}`,
+        ...d.dispatched.map((a) => `  ${a.order_name} ${a.purpose} (${a.locale}) — ${a.shop}, until ${a.deadline}: ${outcome(a)}`),
+        `Due by today and not sent: ${d.notSent.length}`,
+        ...d.notSent.map((p) => `  ${p.order_name} ${p.purpose} [${p.state}] id ${p.id}, until ${p.deadline}`),
+      ];
+      await enqueueOpsAlert({ dedupeKey: `pickup-sent:${today}`, subject: `Pickup emails — ${today}`, body: lines.join("\n") });
+      return { dispatched: d.dispatched.length, notSent: d.notSent.length };
+    });
   }
 
   return NextResponse.json(report);

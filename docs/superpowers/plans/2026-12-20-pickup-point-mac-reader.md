@@ -244,3 +244,29 @@ Implementation mistakes against this spec, all fixed in the next commit (no rede
 
 Not changed, for Santi (A/B): standing approval for daily sends (B2 removed it); a review per DHL/UPS parcel
 (spec §8, about 1,000 a month) vs the digest list (§9, built).
+
+## Santi's decision (21 Dec 2026): send automatically, no per-email approval
+
+Santi, in chat on 21 Dec: "Send automatically: every day the system builds each email from the fixed template and sends
+it by itself. No approval by anyone. You get the daily digest of what went out." This supersedes §8's approval by id
+and the "Codex code review B2" removal of `auto_approve` (that flag was unrecorded and not decided; this is decided and
+recorded). The email text (es/en, first and reminder, `lib/emails.ts` `PICKUP_COPY`) was shown to him on 21 Dec for
+approval; emails stay off (`PICKUP_EMAILS_ENABLED` unset) until he approves it.
+
+Built:
+- `pickup_standing_approvals` (id, granted_by/at, revoked_by/at; at most one in force). A new version is created
+  `approved` with `standing_approval_id` naming the grant in force, otherwise `proposed`. A person's approval
+  (`approved_by`) and a standing one are separate and never both (CHECK). Revocation is prospective and kept;
+  `PICKUP_EMAILS_ENABLED` stays the kill switch for versions already approved.
+- `pickup-admin standing --by <who> [--revoke] --write`.
+
+### Codex code review of the standing approval (21 Dec): CHANGE BEFORE SHIP → fixed
+
+Review: scratchpad `codex/code_standing.md` (prompt `code_standing_prompt.md`); Codex reproduced B1 on PGlite.
+
+| # | Finding | Fix |
+|---|---|---|
+| B1 | A changed tracking link could be emailed on a reading taken from the OLD link (the version is superseded, but the reading stayed eligible; with no human in between, the replacement was sent). | Eligibility (`eligible()`: proposal, insert, claim, dispatch) requires the applied observation's run item — the exact link it was read from — to equal the order's current link. Regression test proves fail-without/pass-with. |
+| M1 | Standing approval history lost on revoke; `standing:<who>` free text indistinguishable from a person. | Grants are rows with stable ids, kept on revoke; proposals reference the grant by id. |
+| M2 | The 11:00 digest could miss sends made later in the day (dispatch runs to 20:59). | Evening send digest at ≥ 21:00 Madrid from the attempt ledger, dedupe `pickup-sent:<date>`, independent of reader coverage. The 11:00 digest keeps coverage, reviews and manual carriers. |
+| m1 | Revocation test did not test a post-revocation version. | Tests: grant→revoke→new version proposed; approved-before-revoke stays claimable; CHECKs refuse half states; fences under standing approval (stale read, expired lease, changed recipient). |

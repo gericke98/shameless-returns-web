@@ -25,29 +25,47 @@ import { GLS_LINK_PATTERN, parseGlsLink } from "@/lib/pickup/readerProtocol";
 
 // ── Policy ──────────────────────────────────────────────────────────────────
 
-/**
- * The go-live boundary and the standing approval (Santi, 21 Dec 2026: emails
- * go out from the fixed template with no per-email approval). The standing
- * approval is a recorded decision, who and when; without it every version
- * waits for an approval by id.
- */
-export type PickupPolicy = { setBy: string; openFrom: Date; standingApprovalBy: string | null } | null;
+/** The go-live boundary (set once) and the standing approval in force, if any. */
+export type StandingApproval = { id: string; grantedBy: string; grantedAt: Date };
+export type PickupPolicy = { setBy: string; openFrom: Date; standingApproval: StandingApproval | null } | null;
 
 export async function readPolicy(): Promise<PickupPolicy> {
-  const { rows } = await readQuery(sql`SELECT set_by, open_from, standing_approval_by FROM pickup_policy WHERE id = 1`);
-  return rows[0]
-    ? { setBy: rows[0].set_by, openFrom: new Date(rows[0].open_from), standingApprovalBy: rows[0].standing_approval_by ?? null }
-    : null;
+  const { rows } = await readQuery(sql`
+    SELECT p.set_by, p.open_from, sa.id AS sa_id, sa.granted_by, sa.granted_at
+      FROM pickup_policy p LEFT JOIN pickup_standing_approvals sa ON sa.revoked_at IS NULL
+     WHERE p.id = 1`);
+  const r = rows[0];
+  if (!r) return null;
+  return {
+    setBy: r.set_by,
+    openFrom: new Date(r.open_from),
+    standingApproval: r.sa_id ? { id: r.sa_id, grantedBy: r.granted_by, grantedAt: new Date(r.granted_at) } : null,
+  };
 }
 
-/** Grant (who) or revoke (null) the standing approval. Versions already created keep their state. */
-export async function setStandingApproval(cap: WriteCapability, who: string | null): Promise<boolean> {
-  const [rows] = await writeDb(cap).transact([
-    sql`UPDATE pickup_policy
-           SET standing_approval_by = ${who}, standing_approval_at = CASE WHEN ${who}::text IS NULL THEN NULL ELSE now() END
-         WHERE id = 1 RETURNING id`,
+/**
+ * Santi's standing approval (21 Dec 2026): a new decision with its own id,
+ * recorded only once the go-live policy exists and while none is in force.
+ * Returns the id in force afterwards (the new one, or the one already in
+ * force), or null when there is no policy.
+ */
+export async function grantStandingApproval(cap: WriteCapability, who: string): Promise<string | null> {
+  const [, rows] = await writeDb(cap).transact([
+    sql`INSERT INTO pickup_standing_approvals (id, granted_by)
+        SELECT ${randomUUID()}, ${who} WHERE EXISTS (SELECT 1 FROM pickup_policy WHERE id = 1)
+        ON CONFLICT ((true)) WHERE revoked_at IS NULL DO NOTHING`,
+    sql`SELECT id FROM pickup_standing_approvals WHERE revoked_at IS NULL`,
   ]);
-  return rows.length === 1;
+  return rows[0]?.id ?? null;
+}
+
+/** Revoke the standing approval in force (prospective). Returns the revoked id, or null if none was in force. */
+export async function revokeStandingApproval(cap: WriteCapability, who: string): Promise<string | null> {
+  const [rows] = await writeDb(cap).transact([
+    sql`UPDATE pickup_standing_approvals SET revoked_by = ${who}, revoked_at = now()
+         WHERE revoked_at IS NULL RETURNING id`,
+  ]);
+  return rows[0]?.id ?? null;
 }
 
 /** Set once by an operator script. `openFrom` is never moved: moving it would re-open or hide parcels. */
@@ -275,7 +293,16 @@ const eligible = (o: string, s: string, today: string) => sql.raw(`
   ${o}.stage = 'open' AND ${o}.shopify_order_id IS NOT NULL
   AND ${s}.reading->>'kind' = 'at_point'`).append(sql`
   AND (${sql.raw(s)}.reading->>'deadline')::date >= ${today}::date
-  AND ${sql.raw(s)}.observed_on = ${today}::date`);
+  AND ${sql.raw(s)}.observed_on = ${today}::date`).append(sql.raw(`
+  AND EXISTS (
+    -- The applied reading was taken from the order's CURRENT tracking link: the
+    -- run item it answered holds the exact link it was read from (Codex review
+    -- of the standing approval, B1). A link that changed after the read makes
+    -- the parcel ineligible until a run reads the new link.
+    SELECT 1 FROM parcel_observations po
+      JOIN reader_run_items ri ON ri.run_id = po.run_id AND ri.amphora_order_id = po.amphora_order_id
+     WHERE po.id = ${s}.observation_id AND po.amphora_order_id = ${o}.amphora_order_id
+       AND ri.carrier_url = ${o}.carrier_url)`));
 
 /**
  * What may be proposed today. `first`: an eligible parcel whose first
@@ -331,8 +358,8 @@ export type NewProposal = {
 };
 
 /**
- * Insert one version — `approved` (by 'standing:<who>') while the policy holds
- * a standing approval, otherwise `proposed` — under the order lock (the lock every
+ * Insert one version — `approved`, naming the standing approval in force, or
+ * `proposed` when none is — under the order lock (the lock every
  * observation takes first, Codex code review M4), only if the evidence it was
  * built from is still current and eligible today, the tracking link unchanged,
  * the entitlement open, and no other version live (the partial unique index).
@@ -346,14 +373,14 @@ export async function insertProposal(cap: WriteCapability, p: NewProposal, today
     sql`INSERT INTO pickup_entitlements (id, amphora_order_id, purpose)
         VALUES (${randomUUID()}, ${c.orderId}, ${c.purpose}) ON CONFLICT (amphora_order_id, purpose) DO NOTHING`,
     sql`INSERT INTO pickup_proposals (id, entitlement_id, evidence_version, recipient, locale, content, content_hash,
-                                      carrier_url, send_on, state, approved_by, approved_at)
+                                      carrier_url, send_on, state, standing_approval_id, approved_at)
         SELECT ${id}, e.id, ${c.evidenceVersion}, ${p.recipient}, ${p.locale}, ${JSON.stringify(p.content)}::jsonb,
                ${p.contentHash}, ${c.carrierUrl}, ${c.sendOn}::date,
-               CASE WHEN pp.standing_approval_by IS NULL THEN 'proposed' ELSE 'approved' END,
-               'standing:' || pp.standing_approval_by,
-               CASE WHEN pp.standing_approval_by IS NULL THEN NULL ELSE now() END
+               CASE WHEN sa.id IS NULL THEN 'proposed' ELSE 'approved' END,
+               sa.id,
+               CASE WHEN sa.id IS NULL THEN NULL ELSE now() END
           FROM pickup_entitlements e CROSS JOIN outbound_orders o CROSS JOIN parcel_state s
-          LEFT JOIN pickup_policy pp ON pp.id = 1
+          LEFT JOIN pickup_standing_approvals sa ON sa.revoked_at IS NULL
          WHERE e.amphora_order_id = ${c.orderId} AND e.purpose = ${c.purpose} AND e.state = 'open'
            AND o.amphora_order_id = ${c.orderId} AND s.amphora_order_id = ${c.orderId}
            AND s.evidence_version = ${c.evidenceVersion} AND o.carrier_url = ${c.carrierUrl}
@@ -610,13 +637,37 @@ export async function resolveReview(
 
 export type Digest = {
   proposed: any[];
-  sentToday: any[];
-  uncertainOrRefused: any[];
   openReviews: any[];
   failedItems: any[];
   manualCarriers: any[];
   incidences: any[];
 };
+
+/**
+ * The evening send digest (Codex review of the standing approval, M2): every
+ * attempt dispatched on this Madrid date, from the durable attempt ledger, and
+ * every version due by today that was not sent. Built after the dispatch
+ * window closes (21:00 Madrid), so it covers the whole day's sends.
+ */
+export type SendDigest = { dispatched: any[]; notSent: any[] };
+
+export async function readSendDigest(today: string): Promise<SendDigest> {
+  const dispatched = await readQuery(sql`
+    SELECT o.order_name, e.purpose, a.outcome, a.message_id, a.error, p.content->>'deadline' AS deadline,
+           p.content->'point'->>'name' AS shop, p.locale
+      FROM pickup_attempts a JOIN pickup_proposals p ON p.id = a.proposal_id
+      JOIN pickup_entitlements e ON e.id = p.entitlement_id
+      JOIN outbound_orders o ON o.amphora_order_id = e.amphora_order_id
+     WHERE a.dispatched_at IS NOT NULL AND (a.dispatched_at AT TIME ZONE 'Europe/Madrid')::date = ${today}::date
+     ORDER BY a.dispatched_at`);
+  const notSent = await readQuery(sql`
+    SELECT o.order_name, e.purpose, p.state, p.id, p.content->>'deadline' AS deadline
+      FROM pickup_proposals p JOIN pickup_entitlements e ON e.id = p.entitlement_id
+      JOIN outbound_orders o ON o.amphora_order_id = e.amphora_order_id
+     WHERE p.state IN ('proposed', 'approved', 'claimed') AND p.send_on <= ${today}::date
+     ORDER BY o.order_name`);
+  return { dispatched: dispatched.rows, notSent: notSent.rows };
+}
 
 /** The ops digest (plan §9). Reviews, failures, and every open parcel no machine reads, with its link. */
 export async function readDigest(today: string, runId: string | null): Promise<Digest> {
@@ -626,8 +677,6 @@ export async function readDigest(today: string, runId: string | null): Promise<D
       FROM pickup_proposals p JOIN pickup_entitlements e ON e.id = p.entitlement_id
       JOIN outbound_orders o ON o.amphora_order_id = e.amphora_order_id
      WHERE p.state IN ('proposed', 'approved')
-        OR (p.state IN ('accepted', 'rejected', 'uncertain')
-            AND (p.updated_at AT TIME ZONE 'Europe/Madrid')::date = ${today}::date)
      ORDER BY o.order_name`);
   const reviews = await readQuery(sql`
     SELECT r.id, r.reason, r.detail, r.opened_at, o.order_name, o.carrier, o.carrier_url
@@ -651,8 +700,6 @@ export async function readDigest(today: string, runId: string | null): Promise<D
   const rows = proposals.rows;
   return {
     proposed: rows.filter((r) => r.state === "proposed" || r.state === "approved"),
-    sentToday: rows.filter((r) => r.state === "accepted"),
-    uncertainOrRefused: rows.filter((r) => r.state === "rejected" || r.state === "uncertain"),
     openReviews: reviews.rows,
     failedItems: failed.rows,
     manualCarriers: manual.rows,

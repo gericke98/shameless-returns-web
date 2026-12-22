@@ -42,5 +42,6 @@ export function drizzleModule(module: { default: any; transact?: (s: any[]) => P
       },
     },
     lookupAttemptsWriter: boundTo(writable, lookupAttempts),
+    pickupReaderWriter: { transact: (s: any[]) => (module.transact ? module.transact(s) : Promise.resolve([])) },
   };
 }

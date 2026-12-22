@@ -1,0 +1,52 @@
+{
+ "_source": "POST api.consignee.gls-spain.es/api/v5/expeditions/find, captured 2026-12-20 with Playwright (headless Chrome); allow-listed fields only, consignee data and QR removed",
+ "_case": "absent-no-shop",
+ "found": {
+  "expeditionCode": 900000002,
+  "state": {
+   "code": "incidence",
+   "description": "En incidencia",
+   "steps": {
+    "current": 4,
+    "last": 5
+   },
+   "parcelShopExpirationDate": null
+  },
+  "selectedOption": {
+   "option": null
+  },
+  "parcelShop": null,
+  "tracking": [
+   {
+    "code": "incidence",
+    "at": "2026-12-19T10:47:00Z",
+    "description": "Ausente"
+   },
+   {
+    "code": "onDelivery",
+    "at": "2026-12-19T07:52:00Z",
+    "description": "En reparto"
+   },
+   {
+    "code": "onTransit",
+    "at": "2026-12-19T07:50:00Z",
+    "description": "En agencia de destino"
+   },
+   {
+    "code": "onTransit",
+    "at": "2026-12-19T07:47:00Z",
+    "description": "En tránsito a destino"
+   },
+   {
+    "code": "picked",
+    "at": "2026-12-18T17:30:00Z",
+    "description": "Envío recogido por GLS. Pendiente de tránsito a destino"
+   },
+   {
+    "code": "dataReceived",
+    "at": "2026-12-17T19:06:00Z",
+    "description": "Etiqueta creada. El envio aún no ha sido entregado a GLS por el remitente"
+   }
+  ]
+ }
+}

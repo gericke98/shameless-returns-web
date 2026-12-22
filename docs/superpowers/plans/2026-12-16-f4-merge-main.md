@@ -1190,3 +1190,37 @@ shim is not used.
 4. **B3** R6-7 items 2–4, tests.
 5. Full suite (single fork, dated test included), tsc 0, `next build --webpack`; ONE Codex code review; fix P0/P1 PATCH.
 6. Rehearsal 3 on a new branch `b8-rehearsal-3` (steps 1–26, not 27), same isolation as rehearsal 2.
+
+## Merge of main 53249d2 (22 Dec 2026, F-B8R3-5)
+
+rev6-build (fd34162) merged with origin/main 53249d2 (17 commits: pickup-point alert PR #67/#68, auto-approve hourly #65,
+hold-refusal-announced-once #66). Local only; not pushed.
+
+- Migrations: main adds `0016c_outbound_pickup.sql`; F4's are `0017`–`0037`. No name clash, no renumbering. 0016c is
+  already applied on prod, so the cutover's migration order is unchanged.
+- `vercel.json`: both kept — F4's `lifecycle-recovery` and `tracking-verify`, main's `pickup` (every 15 min) and
+  auto-approve hourly (`0 * * * *`).
+- `lib/emails.ts`: both sides only added code (F4 self/cancel/method-change emails; main's pickup notice). Kept both.
+- `lib/server/amphoraListing.ts` `nextAmphoraPage`: both generalised it. Kept F4's signature (a `ListingResource`); main's
+  pickup caller `amphoraOrdersListing.ts` now passes `AMPHORA_ORDERS`, and imports `amphoraCall` from
+  `amphoraTransport.ts` (where F4 B1 moved it). FOLLOW-UP (not done in the merge): `amphoraOrdersListing.ts` is a second
+  pager over `/orders`; it should become a reader on F4's one listing core (AMPHORA_ORDERS with `since`/`ids` filters).
+- `lib/settlement/admission.ts`, `settle.ts`, `app/api/cron/auto-approve/route.ts`: kept F4's. Main's e92ef22 (a hold's
+  refusal must not be re-announced every run) is already F4's design: the refusal is typed (`settlement-hold` carries
+  `holdId`) and F4's auto-approve records holds (`recordCheck`) and sends only once-per-run health/threw alerts; it has
+  no per-run "NOT SETTLED" alert to suppress.
+- Tests: `autoApproveRoute`, `reconcileLedgerDb`, `settlementHolds`, `settlementOperatorHold` kept F4's;
+  `prepareAdmission.test.ts` stays deleted (F4 removed it; main only touched the old `holdId` shape).
+- Checks after the merge: `tsc --noEmit` 0. Full suite (single fork, no DATABASE_URL): 3531 passed, 10 failed in 6
+  files; after updating `tests/amphoraOrdersListing.test.ts`'s mock to `amphoraTransport` (4 fixed) and re-running
+  `lockOrderMatrix` alone (10/10: the 5 s timeout was load), **5 fail**, all F4 architecture guards meeting main's new
+  pickup code. OPEN, need a cutover decision (not patched in the merge):
+  1. `activationInventory` — `/api/cron/pickup` is not in the cutover's cron inventory, and `app/api/cron/pickup/route.ts`
+     queues alerts but is not in `ALERT_PRODUCERS`. Needs its population(s) (approved `pickup_proposals` awaiting
+     dispatch; reader runs) and its pause/resume rule at cutover.
+  2. `routeBudgets` — the pickup route declares `maxDuration` but is not in `lib/routeBudgets.ts`'s table.
+  3. `amphoraSingleReaderGuard` — `amphoraOrdersListing.ts` follows `next_url` itself; F4 allows only the one listing core.
+     Root fix = the follow-up above (pickup discovery as a reader on the core).
+  4. `submissionStatesGuard` — flags `pickup_proposals` state comparisons (`p.state …` in pickupStore.ts, pickup-admin.ts)
+     as submission-state comparisons: the guard's matcher cannot tell the table. Fix the guard's identification of the
+     table, not an allow-list.

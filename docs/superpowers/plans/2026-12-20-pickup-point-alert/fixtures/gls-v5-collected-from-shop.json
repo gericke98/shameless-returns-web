@@ -1,0 +1,82 @@
+{
+ "_source": "POST api.consignee.gls-spain.es/api/v5/expeditions/find, captured 2026-12-20 with Playwright (headless Chrome); allow-listed fields only, consignee data and QR removed",
+ "_case": "collected-from-shop",
+ "found": {
+  "expeditionCode": 900000003,
+  "state": {
+   "code": "delivered",
+   "description": "Entregado",
+   "steps": {
+    "current": 5,
+    "last": 5
+   },
+   "parcelShopExpirationDate": null
+  },
+  "selectedOption": {
+   "option": "deriveToParcel"
+  },
+  "parcelShop": {
+   "id": 294628,
+   "active": true,
+   "type": "shop",
+   "name": "PS MI CANDELA 24H",
+   "address": {
+    "street": "Avenida las Flores 74",
+    "locality": "Algeciras",
+    "postalCode": "11204",
+    "country": "ES"
+   },
+   "schedules": [
+    "L a S, 00:00 a 18:00 y 18:05 a 23:59"
+   ],
+   "notes": ""
+  },
+  "tracking": [
+   {
+    "code": "delivered",
+    "at": "2026-12-18T13:24:00Z",
+    "description": "Entregado"
+   },
+   {
+    "code": "deliveredOnParcel",
+    "at": "2026-12-18T09:40:00Z",
+    "description": "Depositado en PS MI CANDELA 24H"
+   },
+   {
+    "code": "receivedOnParcel",
+    "at": "2026-12-18T09:39:00Z",
+    "description": "Recepcionado en PS MI CANDELA 24H"
+   },
+   {
+    "code": "onDelivery",
+    "at": "2026-12-18T09:21:00Z",
+    "description": "En reparto"
+   },
+   {
+    "code": "onTransit",
+    "at": "2026-12-18T08:36:00Z",
+    "description": "En agencia de destino"
+   },
+   {
+    "code": "onTransit",
+    "at": "2026-12-18T07:13:00Z",
+    "description": "En tránsito a destino"
+   },
+   {
+    "code": "picked",
+    "at": "2026-12-17T16:25:00Z",
+    "description": "Envío redirigido al GLS Point PS MI CANDELA 24H"
+   },
+   {
+    "code": "picked",
+    "at": "2026-12-17T15:10:00Z",
+    "description": "Envío recogido por GLS. Pendiente de tránsito a destino"
+   },
+   {
+    "code": "dataReceived",
+    "at": "2026-12-16T21:16:00Z",
+    "description": "Etiqueta creada. El envio aún no ha sido entregado a GLS por el remitente"
+   }
+  ]
+ }
+}

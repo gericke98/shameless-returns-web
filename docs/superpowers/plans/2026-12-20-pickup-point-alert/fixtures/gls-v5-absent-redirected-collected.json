@@ -1,0 +1,83 @@
+{
+ "_source": "POST api.consignee.gls-spain.es/api/v5/expeditions/find, captured 2026-12-20 with Playwright (headless Chrome); allow-listed fields only, consignee data and QR removed",
+ "_case": "absent-redirected-collected",
+ "found": {
+  "expeditionCode": 900000004,
+  "state": {
+   "code": "delivered",
+   "description": "Entregado",
+   "steps": {
+    "current": 5,
+    "last": 5
+   },
+   "parcelShopExpirationDate": null
+  },
+  "selectedOption": {
+   "option": null
+  },
+  "parcelShop": {
+   "id": 122580,
+   "active": true,
+   "type": "shop",
+   "name": "PS KIOSKO ROMI",
+   "address": {
+    "street": "Calle General Suárez Valdés 11",
+    "locality": "Gijón",
+    "postalCode": "33204",
+    "country": "ES"
+   },
+   "schedules": [
+    "L a V, 08:30 a 15:00 y 17:00 a 21:00",
+    "S, 09:00 a 14:00"
+   ],
+   "notes": ""
+  },
+  "tracking": [
+   {
+    "code": "delivered",
+    "at": "2026-12-19T13:54:00Z",
+    "description": "Entregado"
+   },
+   {
+    "code": "receivedOnParcel",
+    "at": "2026-12-19T12:27:00Z",
+    "description": "Recepcionado en PS KIOSKO ROMI"
+   },
+   {
+    "code": "deliveredOnParcel",
+    "at": "2026-12-19T12:11:00Z",
+    "description": "Depositado en PS KIOSKO ROMI"
+   },
+   {
+    "code": "incidence",
+    "at": "2026-12-19T11:09:00Z",
+    "description": "Envío redirigido al GLS Point PS KIOSKO ROMI"
+   },
+   {
+    "code": "incidence",
+    "at": "2026-12-19T11:06:00Z",
+    "description": "Ausente"
+   },
+   {
+    "code": "onDelivery",
+    "at": "2026-12-19T08:29:00Z",
+    "description": "En reparto"
+   },
+   {
+    "code": "onTransit",
+    "at": "2026-12-19T08:10:00Z",
+    "description": "En agencia de destino"
+   },
+   {
+    "code": "picked",
+    "at": "2026-12-18T17:35:00Z",
+    "description": "Envío recogido por GLS. Pendiente de tránsito a destino"
+   },
+   {
+    "code": "dataReceived",
+    "at": "2026-12-17T13:46:00Z",
+    "description": "Etiqueta creada. El envio aún no ha sido entregado a GLS por el remitente"
+   }
+  ]
+ }
+}

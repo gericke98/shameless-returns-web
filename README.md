@@ -43,7 +43,7 @@ A Next.js application for managing product returns and exchanges in an e-commerc
 | Variable | Description |
 |----------|-------------|
 | `CRON_SECRET` | Shared secret every cron route checks as `Authorization: Bearer $CRON_SECRET`. **Load-bearing: unset means every cron 401s and silently stops running** — the auto-approve and Amphora-sync routes are public (middleware matches only `/dashboard` and `/login`), so this is the only thing in front of them. Unset closes them rather than opening them, by design. It has been missing from this production environment before; a blank value counts as unset. |
-| `AUTO_APPROVE_ENABLED` | Set to `true` to let the daily auto-approve cron actually pay. Anything else (including unset) makes it a dry run that logs what it would have settled. |
+| `AUTO_APPROVE_ENABLED` | Set to `true` to let the hourly auto-approve cron actually pay. Anything else (including unset) makes it a dry run that logs what it would have settled. |
 | `AUTO_APPROVE_GRACE_DAYS` | Days after Amphora's `time_received` before a return may settle. Default `2`. |
 | `AUTO_APPROVE_MAX_PER_RUN` | Lines settled per daily run. Default `25`. |
 | `TRACKING_EMAILS_ENABLED` | Set to `true` to let the daily tracking cron actually email customers. Anything else (including unset) makes it a dry run that logs what it would have sent. |

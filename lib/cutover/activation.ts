@@ -46,6 +46,9 @@ import { undecidedConflicts } from "@/lib/server/identityConflicts";
 import { registrationsToObserve } from "@/lib/parcels/receipt";
 import { collectionTargetCurrent } from "@/lib/collection/predicates";
 import { POSTCONDITIONS } from "@/lib/parcels/cutover";
+import { madridDate } from "@/lib/returnWindow";
+import { activationMember } from "@/lib/pickup/proposalStates";
+import { dispatchedOn, grantInForce, latestRunOnOrBefore, liveOrder, openReview, pendingItem, sendDigestKey } from "@/lib/pickup/selections";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -60,7 +63,8 @@ export type CronPath =
   | "/api/cron/lifecycle-recovery"
   | "/api/cron/auto-approve"
   | "/api/cron/tracking-sync"
-  | "/api/cron/tracking-verify";
+  | "/api/cron/tracking-verify"
+  | "/api/cron/pickup";
 
 export type PopulationId =
   | "stale-proposals"
@@ -82,7 +86,21 @@ export type PopulationId =
   | "identity-conflicts"
   | "settlement-candidates"
   | "correos-parcels"
-  | "tracking-attempts";
+  | "tracking-attempts"
+  | "pickup-authorities"
+  | "pickup-live-orders"
+  | "pickup-reader-runs"
+  | "pickup-reader-items"
+  | "pickup-notice-proposals"
+  | "pickup-dispatched-attempts"
+  | "pickup-open-reviews";
+
+/**
+ * What every population of one inventory read shares: ONE Madrid business
+ * date (plan 2026-12-23-f4-pickup-integration.md §3C), so a read that spans
+ * midnight never mixes two days' selections.
+ */
+export type InventoryClock = { madridDate: string };
 
 export type Population = {
   id: PopulationId;
@@ -90,10 +108,29 @@ export type Population = {
   /** The native authority that acts on an item (file and function), and the verb that disposes of one. */
   authority: string;
   /** Stable ids of every item, at most `limit`. */
-  read: (limit: number) => Promise<string[]>;
+  read: (limit: number, clock: InventoryClock) => Promise<string[]>;
 };
 
 const ids = async (query: ReturnType<typeof sql>) => rowsOf(await readQuery(query)).map((r) => String(r.id));
+
+/**
+ * The reader runs still able to act or be acted on for Madrid date `today`
+ * (plan 2026-12-23 §3C), each by its own selection:
+ *   - today's run (even with zero items: coverage and the morning digest read it);
+ *   - the run the reader is given today and before 09:00 (the latest run on or
+ *     before today, and on or before the previous calendar day — readerWork's
+ *     own `latestRunOnOrBefore`; the union is the superset across the hour);
+ *   - any run bound to a reader with an item still pending: the observations
+ *     route accepts a submission for it whatever the run's age.
+ * Historical runs with nothing pending, and unbound runs no longer selectable,
+ * are out: no executor can reach them.
+ */
+const pickupRuns = (today: string) => sql`
+  SELECT r.id, r.madrid_date = ${today}::date AS current FROM reader_runs r
+   WHERE r.madrid_date = ${today}::date
+      OR r.madrid_date = ${latestRunOnOrBefore(sql`${today}::date`)}
+      OR r.madrid_date = ${latestRunOnOrBefore(sql`(${today}::date - 1)`)}
+      OR (r.reader_id IS NOT NULL AND EXISTS (SELECT 1 FROM reader_run_items i WHERE i.run_id = r.id AND ${pendingItem(sql`i`)}))`;
 
 export const POPULATIONS: readonly Population[] = [
   {
@@ -235,6 +272,104 @@ export const POPULATIONS: readonly Population[] = [
     read: (limit) =>
       ids(sql`SELECT t.id FROM tracking_attempts t WHERE t.auto_check AND t.state = 'submitted' ORDER BY t.submitted_at, t.id LIMIT ${limit}`),
   },
+  // Pickup-point notices (drizzle/0016c; plan 2026-12-23-f4-pickup-integration.md
+  // §5.5, sections 3B/3C): seven populations, each by its own stable id, each
+  // the executor's own predicate (lib/pickup/selections.ts, proposalStates.ts).
+  // Every read returns DISTINCT ids before its limit.
+  {
+    // P1. The go-live policy starts the whole cron (discovery, the daily run,
+    // the digests); a standing approval creates versions `approved`. Tagged
+    // ids keep them apart: a policy never stands for a grant, and a revoked
+    // grant followed by a new one is a new item.
+    id: "pickup-authorities",
+    cron: "/api/cron/pickup",
+    authority:
+      "app/api/cron/pickup/route.ts (pickup_policy: discovery, ensureRun, coverage, digests — `policy:1`) and lib/server/pickupStore.ts createProposal under the grant in force (`grant:<uuid>`); scripts/pickup-admin.ts policy, standing [--revoke]",
+    read: (limit) =>
+      ids(sql`
+        SELECT id FROM (
+          SELECT 'policy:' || p.id::text AS id FROM pickup_policy p
+          UNION
+          SELECT 'grant:' || sa.id::text FROM pickup_standing_approvals sa WHERE ${grantInForce(sql`sa`)}
+        ) a ORDER BY id LIMIT ${limit}`),
+  },
+  {
+    // P2. Every order the cron still works on, by Amphora order id: the by-id
+    // reread, run assignment, aged reviews, the manual-carrier and incidence
+    // lists, and the superset of proposal candidates — BOTH purposes (a first
+    // notice and a future reminder) for every live order, with or without a
+    // version yet. Signing an order does not sign an existing version: P5
+    // lists those by their own id.
+    id: "pickup-live-orders",
+    cron: "/api/cron/pickup",
+    authority:
+      "lib/server/pickupStore.ts liveOrderIds → refreshOrders; ensureRun; proposalCandidates → createProposal (first and reminder); openAgedReviews; readDigest (manual carriers, incidences); a review closes or reopens it (scripts/pickup-admin.ts review)",
+    read: (limit) => ids(sql`SELECT o.amphora_order_id AS id FROM outbound_orders o WHERE ${liveOrder(sql`o`)} ORDER BY o.amphora_order_id LIMIT ${limit}`),
+  },
+  {
+    // P3. Runs that can still be started, assigned, covered, reported or
+    // receive an assigned submission (pickupRuns above). A run is never hidden
+    // inside its items: it may have none.
+    id: "pickup-reader-runs",
+    cron: "/api/cron/pickup",
+    authority:
+      "lib/server/pickupStore.ts ensureRun, runCoverage, readDigest (today's run); lib/server/pickupReaderStore.ts readerWork (today or the catch-up run), recordGlsObservation / recordReadFailure (a bound run's pending items)",
+    read: (limit, clock) => ids(sql`SELECT DISTINCT r.id FROM (${pickupRuns(clock.madridDate)}) r ORDER BY r.id LIMIT ${limit}`),
+  },
+  {
+    // P4. Items, by `<run uuid>:<amphora order id>` (lossless: a uuid is 36
+    // characters with no `:`, so the first `:` splits it). Every item of
+    // today's run (coverage counts each outcome; the digest lists failures),
+    // and the pending items of every other run in P3 (assignable to the
+    // reader, or already assigned and submittable). Answered items of older
+    // runs have no remaining role.
+    id: "pickup-reader-items",
+    cron: "/api/cron/pickup",
+    authority:
+      "lib/server/pickupReaderStore.ts readerWork (pending items), recordGlsObservation (parcel_state, reviews, stage), recordReadFailure; lib/server/pickupStore.ts runCoverage, readDigest (today's outcomes)",
+    read: (limit, clock) =>
+      ids(sql`
+        SELECT DISTINCT i.run_id::text || ':' || i.amphora_order_id AS id
+          FROM reader_run_items i JOIN (${pickupRuns(clock.madridDate)}) r ON r.id = i.run_id
+         WHERE r.current OR ${pendingItem(sql`i`)}
+         ORDER BY id LIMIT ${limit}`),
+  },
+  {
+    // P5. Every version that can still be approved, claimed, dispatched or
+    // settled as abandoned, and both digests' unsent lists — `proposed`
+    // included (it is reported, and a person may approve it). Independent of
+    // PICKUP_EMAILS_ENABLED: a kill switch is not a disposition.
+    id: "pickup-notice-proposals",
+    cron: "/api/cron/pickup",
+    authority:
+      "lib/server/pickupNotices.ts dispatchDue → claimProposal, dispatchProposal, recordOutcome; lib/server/pickupStore.ts settleAbandonedDispatches, readDigest, readSendDigest; scripts/pickup-admin.ts approve; superseded natively when its evidence, link or stage moves",
+    read: (limit) => ids(sql`SELECT p.id FROM pickup_proposals p WHERE ${activationMember(sql`p`)} ORDER BY p.id LIMIT ${limit}`),
+  },
+  {
+    // P6. Dispatched attempts, by attempt id: every one with no outcome yet,
+    // at any age (abandoned-dispatch settlement), and every one dispatched on
+    // today's Madrid date while the evening digest's marker is not queued —
+    // whatever its outcome (an accepted attempt's proposal has left P5).
+    id: "pickup-dispatched-attempts",
+    cron: "/api/cron/pickup",
+    authority:
+      "lib/server/pickupStore.ts settleAbandonedDispatches (no outcome recorded), readSendDigest → the evening digest `pickup-sent:<Madrid date>` (app/api/cron/pickup/route.ts)",
+    read: (limit, clock) =>
+      ids(sql`
+        SELECT DISTINCT a.id FROM pickup_attempts a
+         WHERE (a.dispatched_at IS NOT NULL AND a.outcome IS NULL)
+            OR (${dispatchedOn(sql`a`, clock.madridDate)}
+                AND NOT EXISTS (SELECT 1 FROM ops_alerts m WHERE m.dedupe_key = ${sendDigestKey(clock.madridDate)}))
+         ORDER BY a.id LIMIT ${limit}`),
+  },
+  {
+    // P7. Every unresolved review, whatever its order's stage or age: the
+    // morning digest lists it, and its resolution closes or reopens the order.
+    id: "pickup-open-reviews",
+    cron: "/api/cron/pickup",
+    authority: "lib/server/pickupStore.ts readDigest (open reviews); scripts/pickup-admin.ts review → resolveReview (collected, returned, customer_told, no_action, reopen)",
+    read: (limit) => ids(sql`SELECT r.id FROM parcel_reviews r WHERE ${openReview(sql`r`)} ORDER BY r.id LIMIT ${limit}`),
+  },
 ];
 
 /**
@@ -254,12 +389,26 @@ export const WRITERS: ReadonlyArray<{ table: string; writers: string; listedBy: 
   { table: "lifecycle_wakes", writers: "method change, tracking confirm", listedBy: ["lifecycle-runs", "change-wakes"] },
   { table: "amphora_stock_holds", writers: "acceptance, legacy record, backfill-stock-holds (cutover)", listedBy: ["stock-holds", "lifecycle-effects"] },
   { table: "provider_identity_conflicts (drizzle/0032, B4)", writers: "amphora create/reserve/release confirmations, stock-hold observe and attach", listedBy: ["identity-conflicts"] },
-  { table: "ops_alerts", writers: "every alert, evidence-health alerts (B5), identity-conflict alerts (B4)", listedBy: ["queued-communications"] },
+  { table: "ops_alerts", writers: "every alert, evidence-health alerts (B5), identity-conflict alerts (B4), the pickup cron's alerts and digests", listedBy: ["queued-communications"] },
   { table: "receipt_shortfalls", writers: "receipt sweep", listedBy: ["open-shortfalls"] },
   { table: "parcel_investigations", writers: "refresh (D1/D6 causes), receipt sweep, auto-approve holds", listedBy: ["open-investigations"] },
   { table: "collection_requests", writers: "collection apply (cutover), method change", listedBy: ["lifecycle-effects", "collection-chases"] },
   { table: "tracking_attempts", writers: "portal SELF tracking, legacy SELF attempts (cutover)", listedBy: ["tracking-attempts"] },
   { table: "parcel_registrations", writers: "lifecycle intent, legacy import (cutover)", listedBy: ["registrations-to-refresh", "correos-parcels", "receipt-sweep-parcels"] },
+  // Pickup (drizzle/0016c; plan 2026-12-23 §5.5). reader_nonces is replay
+  // protection for the reader's signed requests: no executor acts on a nonce.
+  { table: "pickup_policy", writers: "scripts/pickup-admin.ts policy (pickupStore setPolicy)", listedBy: ["pickup-authorities"] },
+  { table: "pickup_standing_approvals", writers: "scripts/pickup-admin.ts standing [--revoke] (pickupStore grantStandingApproval, revokeStandingApproval)", listedBy: ["pickup-authorities"] },
+  { table: "outbound_orders", writers: "pickup cron recordDiscovered, refreshOrders; Mac reader recordGlsObservation (review, closed); pickup-admin review (resolveReview)", listedBy: ["pickup-live-orders", "pickup-notice-proposals", "pickup-open-reviews"] },
+  { table: "outbound_carrier_refs", writers: "pickup cron recordDiscovered, refreshOrders; Mac reader recordGlsObservation (GLS expedition)", listedBy: ["pickup-live-orders", "pickup-open-reviews"] },
+  { table: "reader_runs", writers: "pickup cron ensureRun; Mac reader readerWork (start, bind)", listedBy: ["pickup-reader-runs", "pickup-reader-items"] },
+  { table: "reader_run_items", writers: "pickup cron ensureRun; Mac reader recordGlsObservation, recordReadFailure", listedBy: ["pickup-reader-runs", "pickup-reader-items"] },
+  { table: "parcel_observations", writers: "Mac reader recordGlsObservation", listedBy: ["pickup-live-orders", "pickup-reader-items", "pickup-notice-proposals", "pickup-open-reviews"] },
+  { table: "parcel_state", writers: "Mac reader recordGlsObservation", listedBy: ["pickup-live-orders", "pickup-reader-items", "pickup-notice-proposals", "pickup-open-reviews"] },
+  { table: "pickup_entitlements", writers: "pickup cron proposeDue (createProposal), recordOutcome, settleAbandonedDispatches", listedBy: ["pickup-live-orders", "pickup-notice-proposals"] },
+  { table: "pickup_proposals", writers: "pickup cron proposeDue, dispatchDue (claimProposal, dispatchProposal, recordOutcome), settleAbandonedDispatches; Mac reader and refreshOrders (supersede); pickup-admin approve", listedBy: ["pickup-notice-proposals"] },
+  { table: "pickup_attempts", writers: "pickup cron claimProposal, dispatchProposal, recordOutcome, settleAbandonedDispatches", listedBy: ["pickup-notice-proposals", "pickup-dispatched-attempts"] },
+  { table: "parcel_reviews", writers: "pickup cron openAgedReviews, openNoRecipientReview, recordOutcome (refused, uncertain), settleAbandonedDispatches, recordDiscovered / refreshOrders; Mac reader recordGlsObservation; pickup-admin review (resolveReview: closes or reopens the order)", listedBy: ["pickup-open-reviews", "pickup-live-orders"] },
 ];
 
 /**
@@ -314,13 +463,14 @@ export type PopulationRead = { id: PopulationId; cron: CronPath; authority: stri
 export const OWNERSHIP_POSTCONDITIONS = ["j", "l"] as const satisfies ReadonlyArray<keyof typeof POSTCONDITIONS>;
 export type OwnershipGap = { postcondition: (typeof OWNERSHIP_POSTCONDITIONS)[number]; problem: string; id: string };
 
-export type Inventory = { takenAt: string; populations: PopulationRead[]; ownershipGaps: OwnershipGap[] };
+export type Inventory = { takenAt: string; madridDate: string; populations: PopulationRead[]; ownershipGaps: OwnershipGap[] };
 
 /** Read every population and every ownership postcondition (read-only). A read that reaches `limit` is INCOMPLETE. */
-export async function takeInventory(limit = INVENTORY_LIMIT, populations: readonly Population[] = POPULATIONS): Promise<Inventory> {
+export async function takeInventory(limit = INVENTORY_LIMIT, populations: readonly Population[] = POPULATIONS, now = new Date()): Promise<Inventory> {
+  const clock: InventoryClock = { madridDate: madridDate(now) };
   const out: PopulationRead[] = [];
   for (const p of populations) {
-    const items = Array.from(new Set(await p.read(limit)));
+    const items = Array.from(new Set(await p.read(limit, clock)));
     out.push({ id: p.id, cron: p.cron, authority: p.authority, items, complete: items.length < limit });
   }
   const ownershipGaps: OwnershipGap[] = [];
@@ -329,7 +479,7 @@ export async function takeInventory(limit = INVENTORY_LIMIT, populations: readon
       ownershipGaps.push({ postcondition: key, problem: String(r.problem), id: String(r.id) });
     }
   }
-  return { takenAt: new Date().toISOString(), populations: out, ownershipGaps };
+  return { takenAt: now.toISOString(), madridDate: clock.madridDate, populations: out, ownershipGaps };
 }
 
 /**
@@ -396,7 +546,7 @@ export function judgeActivation(inv: Inventory, record: CutoverRecord): Activati
 
 /** Presentation only. */
 export function renderActivation(inv: Inventory, verdict: ActivationVerdict | null): string {
-  const lines = [`F4 ACTIVATION INVENTORY ${inv.takenAt}${verdict ? `: ${verdict.pass ? "PASS" : "BLOCKED"}` : ""}`, ""];
+  const lines = [`F4 ACTIVATION INVENTORY ${inv.takenAt} (Madrid ${inv.madridDate})${verdict ? `: ${verdict.pass ? "PASS" : "BLOCKED"}` : ""}`, ""];
   for (const p of inv.populations) {
     lines.push(`${p.complete ? "    " : "INCOMPLETE "}${p.cron} ${p.id}: ${p.items.length}`);
     lines.push(`      ${p.authority}`);

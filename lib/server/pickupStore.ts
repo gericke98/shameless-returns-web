@@ -23,6 +23,7 @@ import type { WriteCapability } from "./identity";
 import { supersedeUnlessOpen } from "./pickupSql";
 import * as PS from "@/lib/pickup/proposalStates";
 import { GLS_LINK_PATTERN, parseGlsLink } from "@/lib/pickup/readerProtocol";
+import * as SEL from "@/lib/pickup/selections";
 
 // ── Policy ──────────────────────────────────────────────────────────────────
 
@@ -33,7 +34,7 @@ export type PickupPolicy = { setBy: string; openFrom: Date; standingApproval: St
 export async function readPolicy(): Promise<PickupPolicy> {
   const { rows } = await readQuery(sql`
     SELECT p.set_by, p.open_from, sa.id AS sa_id, sa.granted_by, sa.granted_at
-      FROM pickup_policy p LEFT JOIN pickup_standing_approvals sa ON sa.revoked_at IS NULL
+      FROM pickup_policy p LEFT JOIN pickup_standing_approvals sa ON ${SEL.grantInForce(sql`sa`)}
      WHERE p.id = 1`);
   const r = rows[0];
   if (!r) return null;
@@ -55,7 +56,7 @@ export async function grantStandingApproval(cap: WriteCapability, who: string): 
     sql`INSERT INTO pickup_standing_approvals (id, granted_by)
         SELECT ${randomUUID()}, ${who} WHERE EXISTS (SELECT 1 FROM pickup_policy WHERE id = 1)
         ON CONFLICT ((true)) WHERE revoked_at IS NULL DO NOTHING`,
-    sql`SELECT id FROM pickup_standing_approvals WHERE revoked_at IS NULL`,
+    sql`SELECT id FROM pickup_standing_approvals WHERE ${SEL.grantInForce()}`,
   ]);
   return rows[0]?.id ?? null;
 }
@@ -261,7 +262,7 @@ function factStatements(o: OrderFacts, openFrom: Date, write: SQL, opts: { onlyI
  */
 export async function liveOrderIds(): Promise<string[]> {
   const { rows } = await readQuery(
-    sql`SELECT amphora_order_id FROM outbound_orders WHERE stage IN ('unshipped', 'open') ORDER BY first_seen_at`
+    sql`SELECT amphora_order_id FROM outbound_orders WHERE ${SEL.liveOrder()} ORDER BY first_seen_at`
   );
   return rows.map((r) => r.amphora_order_id);
 }
@@ -744,7 +745,7 @@ export async function readSendDigest(today: string): Promise<SendDigest> {
       FROM pickup_attempts a JOIN pickup_proposals p ON p.id = a.proposal_id
       JOIN pickup_entitlements e ON e.id = p.entitlement_id
       JOIN outbound_orders o ON o.amphora_order_id = e.amphora_order_id
-     WHERE a.dispatched_at IS NOT NULL AND (a.dispatched_at AT TIME ZONE 'Europe/Madrid')::date = ${today}::date
+     WHERE ${SEL.dispatchedOn(sql`a`, today)}
      ORDER BY a.dispatched_at`);
   const notSent = await readQuery(sql`
     SELECT o.order_name, e.purpose, p.state, p.id, p.content->>'deadline' AS deadline
@@ -767,7 +768,7 @@ export async function readDigest(today: string, runId: string | null): Promise<D
   const reviews = await readQuery(sql`
     SELECT r.id, r.reason, r.detail, r.opened_at, o.order_name, o.carrier, o.carrier_url
       FROM parcel_reviews r JOIN outbound_orders o USING (amphora_order_id)
-     WHERE r.resolved_at IS NULL ORDER BY r.reason, o.order_name`);
+     WHERE ${SEL.openReview(sql`r`)} ORDER BY r.reason, o.order_name`);
   const failed = runId
     ? await readQuery(sql`
         SELECT i.amphora_order_id, o.order_name, i.detail FROM reader_run_items i

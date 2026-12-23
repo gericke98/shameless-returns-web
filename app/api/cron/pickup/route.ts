@@ -47,6 +47,7 @@ import {
   liveOrderIds,
 } from "@/lib/server/pickupStore";
 import { dispatchDue, proposeDue } from "@/lib/server/pickupNotices";
+import { sendDigestKey } from "@/lib/pickup/selections";
 
 export const maxDuration = 300;
 export const dynamic = "force-dynamic";
@@ -216,7 +217,7 @@ export async function GET(req: Request) {
         `Due by today and not sent: ${d.notSent.length}`,
         ...d.notSent.map((p) => `  ${p.order_name} ${p.purpose} [${p.state}] id ${p.id}, until ${p.deadline}`),
       ];
-      await enqueueOpsAlert({ dedupeKey: `pickup-sent:${today}`, subject: `Pickup emails — ${today}`, body: lines.join("\n") });
+      await enqueueOpsAlert({ dedupeKey: sendDigestKey(today), subject: `Pickup emails — ${today}`, body: lines.join("\n") });
       return { dispatched: d.dispatched.length, notSent: d.notSent.length };
     });
   }

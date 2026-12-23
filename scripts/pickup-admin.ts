@@ -39,6 +39,7 @@ async function main() {
   const { readQuery } = await import("@/db/drizzle");
   const { sql } = await import("drizzle-orm");
   const { adminVisible } = await import("@/lib/pickup/proposalStates");
+  const { openReview } = await import("@/lib/pickup/selections");
   // Its write capability, minted here (F1 spec §11): the operator running it.
   const { systemTarget } = await import("@/lib/server/identity");
   const job = systemTarget("pickup-admin");
@@ -54,7 +55,7 @@ async function main() {
     console.table(p.rows);
     const r = await readQuery(sql`
       SELECT r.id, r.reason, o.order_name, o.carrier, r.detail FROM parcel_reviews r
-        JOIN outbound_orders o USING (amphora_order_id) WHERE r.resolved_at IS NULL ORDER BY r.opened_at`);
+        JOIN outbound_orders o USING (amphora_order_id) WHERE ${openReview(sql`r`)} ORDER BY r.opened_at`);
     console.table(r.rows);
     return;
   }

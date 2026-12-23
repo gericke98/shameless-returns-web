@@ -14,6 +14,7 @@ import {
   type HealthAlert,
   type RegistrationReadHealth,
   type ShopifyStatusHealth,
+  utcDay,
 } from "@/lib/evidenceHealth";
 import type { StockFailure } from "@/lib/stockCoverage";
 import type { LineStatus } from "./types";
@@ -330,7 +331,7 @@ export async function runAutoApprove(budget: Budget, caps: Capabilities, options
  */
 async function reportHealth(caps: Capabilities, report: AutoApproveReport, now: Date): Promise<void> {
   if (caps.mode === "manual-dry") return;
-  const alerts: HealthAlert[] = [healthAlert("auto-approve", report.evidence.amphora, now), healthAlert("auto-approve", report.evidence.shopify, now)].filter(
+  const alerts: HealthAlert[] = [healthAlert("auto-approve", report.evidence.amphora, utcDay(now)), healthAlert("auto-approve", report.evidence.shopify, utcDay(now))].filter(
     (a): a is HealthAlert => a !== null
   );
   if (report.threw.length > 0) alerts.push(threwAlert(report));

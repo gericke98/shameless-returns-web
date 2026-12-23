@@ -220,25 +220,42 @@ const isOrderListing = (h: { source: string }): h is OrderListingHealth =>
 export type EvidenceConsumer = "amphora-sync" | "receipt-shortfalls" | "auto-approve" | "pickup";
 export type HealthAlert = { dedupeKey: string; subject: string; body: string };
 
+/**
+ * The day an evidence alert is deduplicated by, with the calendar that
+ * defines it (Codex review S5, 23 Dec). The amphora-sync, receipt-shortfalls
+ * and auto-approve consumers keep their UTC day (`utcDay`); the pickup cron
+ * passes the Madrid business date it already computed for every other
+ * marker of its run (`madridDay`), so a day's pickup markers share one
+ * boundary.
+ */
+export type AlertDay = { date: string; calendar: "UTC" | "Madrid" };
+export const utcDay = (now: Date): AlertDay => ({ date: now.toISOString().slice(0, 10), calendar: "UTC" });
+/** `date` is the caller's Madrid calendar date (lib/returnWindow.ts madridDate), YYYY-MM-DD. */
+export const madridDay = (date: string): AlertDay => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error(`madridDay: not a calendar date: ${date}`);
+  return { date, calendar: "Madrid" };
+};
+
 const LIST_MAX = 20;
 const listed = (ids: readonly string[]) =>
   ids.length <= LIST_MAX ? ids.join(", ") : `${ids.slice(0, LIST_MAX).join(", ")} … and ${ids.length - LIST_MAX} more`;
 
-/** The durable alert one incomplete source owes (null when none or complete). One per UTC day per consumer, source and status. */
+/** The durable alert one incomplete source owes (null when none or complete). One per `at` day per consumer, source and status. */
 export function healthAlert(
   consumer: EvidenceConsumer,
   health: RegistrationReadHealth | ShopifyStatusHealth | OrderListingHealth,
-  now: Date
+  at: AlertDay
 ): HealthAlert | null {
   if (health.status === "none" || health.status === "complete") return null;
-  const day = now.toISOString().slice(0, 10);
+  const day = at.date;
+  const cal = at.calendar;
   const dedupeKey = `evidence-incomplete:${consumer}:${health.source}:${health.status}:${day}`;
   if (isOrderListing(health)) {
     const discovery = health.source === "amphora-orders-discovery";
     const why = health.status === "budget-exhausted" ? "the run's own time share ran out during the read" : "Amphora did not give a complete read";
     return {
       dedupeKey,
-      subject: `[returns] ${consumer.toUpperCase()}: AMPHORA ORDERS ${discovery ? "DISCOVERY" : "REREAD"} ${health.status.toUpperCase()} (${day} UTC)`,
+      subject: `[returns] ${consumer.toUpperCase()}: AMPHORA ORDERS ${discovery ? "DISCOVERY" : "REREAD"} ${health.status.toUpperCase()} (${day} ${cal})`,
       body: [
         discovery
           ? `Discovery could not read Amphora /orders since its cursor: ${why}.`
@@ -247,18 +264,18 @@ export function healthAlert(
         discovery
           ? `Nothing was recorded: no order was skipped and the cursor did not move.`
           : `Nothing was written: every order keeps its stored facts until a run reads it.`,
-        `The next run reads again; this alert is sent once per UTC day per status.`,
+        `The next run reads again; this alert is sent once per ${cal} day per status.`,
       ].join("\n"),
     };
   }
   if (health.source === "shopify-return-statuses") {
     return {
       dedupeKey,
-      subject: `[returns] ${consumer.toUpperCase()}: SHOPIFY RETURN STATUSES ${health.status.toUpperCase()} (${day} UTC)`,
+      subject: `[returns] ${consumer.toUpperCase()}: SHOPIFY RETURN STATUSES ${health.status.toUpperCase()} (${day} ${cal})`,
       body: [
         `${consumer} could not read the Shopify status of ${health.requested} return(s): ${health.detail ?? health.status}.`,
         `Nothing was decided from Shopify for them this run (no investigation was opened on a read that did not answer).`,
-        `The next run reads again; this alert is sent once per UTC day.`,
+        `The next run reads again; this alert is sent once per ${cal} day.`,
       ].join("\n"),
     };
   }
@@ -269,7 +286,7 @@ export function healthAlert(
   };
   return {
     dedupeKey,
-    subject: `[returns] ${consumer.toUpperCase()}: AMPHORA PARCEL READS ${health.status.toUpperCase()} (${day} UTC)`,
+    subject: `[returns] ${consumer.toUpperCase()}: AMPHORA PARCEL READS ${health.status.toUpperCase()} (${day} ${cal})`,
     body: [
       `${consumer} read ${health.answered} parcel(s) from Amphora; ${health.missed.length} did not answer and ${health.unattemptedComplete ? "" : "at least "}${health.unattempted.length} were not reached.`,
       `Committed: ${health.committed.refreshed} refreshed, ${health.committed.absent} absent, ${health.committed.notWritten} answered but not written (a newer write won).`,
@@ -280,7 +297,7 @@ export function healthAlert(
       ...(health.unattempted.length ? [`Not reached (${health.unattempted.length}): ${listed(health.unattempted)}`] : []),
       ``,
       `Nothing was decided for a parcel whose read did not answer: its stored facts stand until a run reads it.`,
-      `This alert is sent once per UTC day per status.`,
+      `This alert is sent once per ${cal} day per status.`,
     ].join("\n"),
   };
 }

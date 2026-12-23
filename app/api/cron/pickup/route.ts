@@ -31,7 +31,7 @@ import { madridDate } from "@/lib/returnWindow";
 import { readAmphoraOrders } from "@/lib/server/amphoraOrdersListing";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import { describeError } from "@/lib/describeError";
-import { healthAlert, orderListingHealth } from "@/lib/evidenceHealth";
+import { healthAlert, madridDay, orderListingHealth } from "@/lib/evidenceHealth";
 import { routeBudget, shareOf } from "@/lib/routeBudgets";
 import {
   discoveryCursor,
@@ -109,7 +109,8 @@ export async function GET(req: Request) {
     );
     if (since.ok) await recordDiscovered(cap, since.orders, policy.openFrom);
     const health = orderListingHealth("amphora-orders-discovery", null, since);
-    const alert = healthAlert("pickup", health, now);
+    // The run's Madrid business date, like every other marker of this cron.
+    const alert = healthAlert("pickup", health, madridDay(today));
     if (alert) await enqueueOpsAlert(alert);
     return { ...health, recorded: since.ok ? since.orders.length : 0 };
   });
@@ -122,7 +123,7 @@ export async function GET(req: Request) {
     );
     if (reread.ok) await refreshOrders(cap, reread.orders, policy.openFrom);
     const health = orderListingHealth("amphora-orders-reread", live, reread);
-    const alert = healthAlert("pickup", health, now);
+    const alert = healthAlert("pickup", health, madridDay(today));
     if (alert) await enqueueOpsAlert(alert);
     if (health.absent.length) {
       await enqueueOpsAlert({

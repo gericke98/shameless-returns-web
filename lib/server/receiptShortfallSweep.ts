@@ -28,6 +28,7 @@ import {
   shopifyStatusHealth,
   type RegistrationReadHealth,
   type ShopifyStatusHealth,
+  utcDay,
 } from "@/lib/evidenceHealth";
 import { refreshRegistrations } from "@/lib/parcels/refresh";
 import {
@@ -266,7 +267,7 @@ export async function sweepReceiptShortfalls(
       return stage ? [investigationAlert(row, labels.get(row.orderId) ?? null, stage)] : [];
     }),
     // R2-8: an incomplete source is alerted durably, once per UTC day.
-    ...[healthAlert("receipt-shortfalls", evidence.amphora, now), healthAlert("receipt-shortfalls", evidence.shopify, now)].filter(
+    ...[healthAlert("receipt-shortfalls", evidence.amphora, utcDay(now)), healthAlert("receipt-shortfalls", evidence.shopify, utcDay(now))].filter(
       (a): a is NonNullable<typeof a> => a !== null
     ),
   ];

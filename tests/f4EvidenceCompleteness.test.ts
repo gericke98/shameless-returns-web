@@ -10,7 +10,7 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("server-only", () => ({}));
 
 import { Budget, BudgetExhausted } from "@/lib/budget";
-import { healthAlert, readStatuses, registrationReadHealth, shopifyStatusHealth, type ReadOutcome } from "@/lib/evidenceHealth";
+import { healthAlert, madridDay, orderListingHealth, readStatuses, registrationReadHealth, shopifyStatusHealth, utcDay, type ReadOutcome } from "@/lib/evidenceHealth";
 import type { ListingFailure } from "@/lib/server/amphoraListing";
 
 const failure = (kind: "http" | "budget-exhausted"): ListingFailure =>
@@ -39,12 +39,23 @@ describe("D8-A: registration read health, typed by the read's own failure", () =
 
   it("the durable alert is one per UTC day per consumer, source and status — never per run", () => {
     const h = registrationReadHealth([unreadable("a", "http")]);
-    const morning = healthAlert("amphora-sync", h, new Date("2026-12-16T01:00:00Z"))!;
-    const evening = healthAlert("amphora-sync", h, new Date("2026-12-16T23:00:00Z"))!;
+    const morning = healthAlert("amphora-sync", h, utcDay(new Date("2026-12-16T01:00:00Z")))!;
+    const evening = healthAlert("amphora-sync", h, utcDay(new Date("2026-12-16T23:00:00Z")))!;
     expect(morning.dedupeKey).toBe("evidence-incomplete:amphora-sync:amphora-registrations:unreadable:2026-12-16");
     expect(evening.dedupeKey).toBe(morning.dedupeKey);
-    expect(healthAlert("receipt-shortfalls", h, new Date("2026-12-16T01:00:00Z"))!.dedupeKey).not.toBe(morning.dedupeKey);
-    expect(healthAlert("amphora-sync", registrationReadHealth([refreshed("a")]), new Date())).toBeNull();
+    expect(morning.subject).toMatch(/\(2026-12-16 UTC\)$/);
+    expect(morning.body).toMatch(/once per UTC day per status/);
+    expect(healthAlert("receipt-shortfalls", h, utcDay(new Date("2026-12-16T01:00:00Z")))!.dedupeKey).not.toBe(morning.dedupeKey);
+    expect(healthAlert("amphora-sync", registrationReadHealth([refreshed("a")]), utcDay(new Date()))).toBeNull();
+  });
+
+  it("a pickup marker carries the Madrid date it is given, and says so", () => {
+    const h = orderListingHealth("amphora-orders-discovery", null, { ok: false, failure: { kind: "http", resource: "orders", page: 1, detail: "503", caller: "pickup-discovery", tenant: null } } as any);
+    const a = healthAlert("pickup", h, madridDay("2026-12-21"))!;
+    expect(a.dedupeKey).toBe("evidence-incomplete:pickup:amphora-orders-discovery:unreadable:2026-12-21");
+    expect(a.subject).toMatch(/\(2026-12-21 Madrid\)$/);
+    expect(a.body).toMatch(/once per Madrid day per status/);
+    expect(() => madridDay("2026-12-21T00:00:00Z")).toThrow(/not a calendar date/);
   });
 });
 

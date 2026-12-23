@@ -77,6 +77,7 @@ const ORDERS = "https://api.amphora.test/v1/Shameless/orders";
 
 const q = async (text: string) => (await env.pg.query<any>(text)).rows;
 const alerts = async () => (await q(`SELECT dedupe_key FROM ops_alerts ORDER BY dedupe_key`)).map((r) => r.dedupe_key);
+const evidenceAlerts = async () => (await alerts()).filter((k) => k.startsWith("evidence-incomplete:"));
 const run = async () => (await GET(new Request("https://x.test/api/cron/pickup", { headers: { authorization: "Bearer cron" } }))).json();
 /** The clock: the route and its budget read Date.now(). */
 const at = (iso: string) => vi.setSystemTime(new Date(iso));
@@ -181,6 +182,30 @@ describe("discovery and reread through the one reader (§5.1)", () => {
     expect(report.discovered).toMatchObject({ status: "budget-exhausted", failure: "budget-exhausted" });
     expect(await q(`SELECT count(*)::int AS n FROM outbound_orders`)).toEqual([{ n: 0 }]);
     expect(await alerts()).toEqual(["evidence-incomplete:pickup:amphora-orders-discovery:budget-exhausted:2026-12-20"]);
+  });
+
+  // Codex review S5: the health markers' day is the run's Madrid date (CET in
+  // December: Madrid midnight is 23:00 UTC), not the UTC date.
+  it("two failures in one Madrid day that straddle UTC midnight share one marker (00:45 and 01:15 Madrid)", async () => {
+    amphoraAnswers(http503());
+    at("2026-12-20T23:45:00Z"); // 00:45 Madrid on the 21st; the 20th in UTC
+    expect((await run()).discovered).toMatchObject({ status: "unreadable" });
+    at("2026-12-21T00:15:00Z"); // 01:15 Madrid on the 21st; the 21st in UTC
+    expect((await run()).discovered).toMatchObject({ status: "unreadable" });
+    expect(await evidenceAlerts()).toEqual(["evidence-incomplete:pickup:amphora-orders-discovery:unreadable:2026-12-21"]);
+  });
+
+  it("two failures on either side of Madrid midnight within one UTC day are two markers (23:45 and 00:15 Madrid)", async () => {
+    amphoraAnswers(http503());
+    at("2026-12-20T22:45:00Z"); // 23:45 Madrid on the 20th
+    await run();
+    at("2026-12-20T23:15:00Z"); // 00:15 Madrid on the 21st; still the 20th in UTC
+    await run();
+    // (At 23:45 Madrid the coverage step alerts too; only the evidence markers are compared.)
+    expect(await evidenceAlerts()).toEqual([
+      "evidence-incomplete:pickup:amphora-orders-discovery:unreadable:2026-12-20",
+      "evidence-incomplete:pickup:amphora-orders-discovery:unreadable:2026-12-21",
+    ]);
   });
 
   it("a reread answer naming an order it was not asked about writes nothing and is unreadable; absence is reported as absence", async () => {

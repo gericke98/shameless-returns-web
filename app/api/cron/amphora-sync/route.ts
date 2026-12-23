@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { routeBudget, shareOf } from "@/lib/routeBudgets";
-import { healthAlert, registrationReadHealth } from "@/lib/evidenceHealth";
+import { healthAlert, registrationReadHealth, utcDay } from "@/lib/evidenceHealth";
 import { refreshRegistrations, registrationsToRefresh, type RefreshOutcome } from "@/lib/parcels/refresh";
 import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
 import { settleStaleProposals } from "@/lib/server/checkoutSettlement";
@@ -139,7 +139,7 @@ export async function GET(req: Request) {
   // budget-exhausted — and alerted DURABLY once per UTC day when incomplete
   // (2026-09-03: ~15 h of silence was an every-read failure nobody heard).
   const health = registrationReadHealth(outcomes, unattempted, unattemptedComplete);
-  const healthAlertDue = healthAlert("amphora-sync", health, new Date());
+  const healthAlertDue = healthAlert("amphora-sync", health, utcDay(new Date()));
   if (healthAlertDue) alertsToQueue.push(healthAlertDue);
   if (pagingFailed !== null) {
     // R1-A10: the registrations past the failure were not reached; said durably, once per UTC day.

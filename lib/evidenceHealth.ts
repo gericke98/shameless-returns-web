@@ -24,6 +24,7 @@
 import { BudgetExhausted, type Budget } from "@/lib/budget";
 import { describeError } from "@/lib/describeError";
 import type { ListingFailureKind } from "@/lib/server/amphoraListing";
+import type { OrdersFailure, OrdersRead } from "@/lib/server/amphoraOrdersListing";
 import type { RefreshOutcome } from "@/lib/parcels/refresh";
 
 export type ReadMissClass = "budget-exhausted" | "provider-unreadable" | "error";
@@ -172,7 +173,51 @@ export async function readStatuses(
   }
 }
 
-export type EvidenceConsumer = "amphora-sync" | "receipt-shortfalls" | "auto-approve";
+/**
+ * One pickup /orders read (plan 2026-12-23-f4-pickup-integration.md §5.1):
+ * discovery (since the cursor) or the reread (every live order by id). A
+ * listing read is complete or not at all, so its status is one of:
+ *   none              nothing to read (no live order to reread);
+ *   complete          every page answered — ids it did not return are
+ *                     `absent`, a successful answer, never a failure;
+ *   budget-exhausted  the route's own share ran out (not the provider's fault);
+ *   unreadable        Amphora or the environment did not give a complete read.
+ */
+export type OrderListingHealth = {
+  source: "amphora-orders-discovery" | "amphora-orders-reread";
+  status: Exclude<HealthStatus, "partial">;
+  /** Ids asked for (the reread); null for discovery, which asks by time. */
+  requested: number | null;
+  /** Asked for, and a complete read did not return them (successful absence). */
+  absent: string[];
+  /** The read's own typed failure, when it did not answer. */
+  failure: OrdersFailure["kind"] | null;
+  detail: string | null;
+};
+
+export function orderListingHealth(
+  source: OrderListingHealth["source"],
+  requested: readonly string[] | null,
+  read: OrdersRead | null
+): OrderListingHealth {
+  const asked = requested === null ? null : requested.length;
+  if (read === null) return { source, status: "none", requested: asked, absent: [], failure: null, detail: null };
+  if (read.ok) return { source, status: "complete", requested: asked, absent: [...read.missing], failure: null, detail: null };
+  const f = read.failure;
+  return {
+    source,
+    status: f.kind === "budget-exhausted" ? "budget-exhausted" : "unreadable",
+    requested: asked,
+    absent: [],
+    failure: f.kind,
+    detail: `GET /${f.resource} page ${f.page}: ${f.detail} [${f.caller}, tenant ${f.tenant ?? "?"}]`,
+  };
+}
+
+const isOrderListing = (h: { source: string }): h is OrderListingHealth =>
+  h.source === "amphora-orders-discovery" || h.source === "amphora-orders-reread";
+
+export type EvidenceConsumer = "amphora-sync" | "receipt-shortfalls" | "auto-approve" | "pickup";
 export type HealthAlert = { dedupeKey: string; subject: string; body: string };
 
 const LIST_MAX = 20;
@@ -180,10 +225,32 @@ const listed = (ids: readonly string[]) =>
   ids.length <= LIST_MAX ? ids.join(", ") : `${ids.slice(0, LIST_MAX).join(", ")} … and ${ids.length - LIST_MAX} more`;
 
 /** The durable alert one incomplete source owes (null when none or complete). One per UTC day per consumer, source and status. */
-export function healthAlert(consumer: EvidenceConsumer, health: RegistrationReadHealth | ShopifyStatusHealth, now: Date): HealthAlert | null {
+export function healthAlert(
+  consumer: EvidenceConsumer,
+  health: RegistrationReadHealth | ShopifyStatusHealth | OrderListingHealth,
+  now: Date
+): HealthAlert | null {
   if (health.status === "none" || health.status === "complete") return null;
   const day = now.toISOString().slice(0, 10);
   const dedupeKey = `evidence-incomplete:${consumer}:${health.source}:${health.status}:${day}`;
+  if (isOrderListing(health)) {
+    const discovery = health.source === "amphora-orders-discovery";
+    const why = health.status === "budget-exhausted" ? "the run's own time share ran out during the read" : "Amphora did not give a complete read";
+    return {
+      dedupeKey,
+      subject: `[returns] ${consumer.toUpperCase()}: AMPHORA ORDERS ${discovery ? "DISCOVERY" : "REREAD"} ${health.status.toUpperCase()} (${day} UTC)`,
+      body: [
+        discovery
+          ? `Discovery could not read Amphora /orders since its cursor: ${why}.`
+          : `The reread of ${health.requested} live outbound order(s) by id did not answer: ${why}.`,
+        `Failure: ${health.failure}${health.detail ? ` — ${health.detail}` : ""}.`,
+        discovery
+          ? `Nothing was recorded: no order was skipped and the cursor did not move.`
+          : `Nothing was written: every order keeps its stored facts until a run reads it.`,
+        `The next run reads again; this alert is sent once per UTC day per status.`,
+      ].join("\n"),
+    };
+  }
   if (health.source === "shopify-return-statuses") {
     return {
       dedupeKey,

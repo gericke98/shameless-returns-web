@@ -85,6 +85,16 @@ export const ROUTE_BUDGETS = {
     // One Correos lookup takes up to 10 s; a backlog of 84 would need 840 s.
     workMs: 240_000,
   },
+  "cron/pickup": {
+    file: "app/api/cron/pickup/route.ts",
+    maxDurationS: 300,
+    // Plan 2026-12-23-f4-pickup-integration.md §5.2 (initial allocation): ONE
+    // absolute work deadline; discovery, the reread and proposal construction
+    // each at most their share, dispatch the rest. The 60 s reserve keeps
+    // housekeeping, coverage and the digests reachable after the work.
+    workMs: 240_000,
+    shares: { discovery: 60_000, reread: 60_000, proposals: 60_000 },
+  },
   "cron/ops-alerts": {
     file: "app/api/cron/ops-alerts/route.ts",
     maxDurationS: 60,

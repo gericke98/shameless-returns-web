@@ -614,13 +614,30 @@ describe("reader — the /orders resource (M1: the #RSV- read-back)", () => {
     expect(await readAmphoraReturns({ kind: "all" }, opts())).toMatchObject({ ok: false, failure: { kind: "cursor", resource: "returns" } });
   });
 
-  it.each<[string, ListingQuery]>([
-    ["all", { kind: "all" }],
-    ["since", { kind: "since", at: new Date("2026-12-01T00:00:00Z") }],
-    ["ids", { kind: "ids", ids: ["API a-1"] }],
-  ])("a %s query on /orders is not a filter this resource takes: a programming error, nothing sent", async (_, query) => {
-    await expect(readOrders(query)).rejects.toThrow(/\/orders takes no/);
+  it("an all query on /orders is not a filter this resource takes: a programming error, nothing sent", async () => {
+    await expect(readOrders({ kind: "all" })).rejects.toThrow(/\/orders takes no/);
     expect(http.request).not.toHaveBeenCalled();
+  });
+
+  it("since and ids are /orders filters (pickup discovery and its reread), each on the first request only", async () => {
+    http.request.mockResolvedValueOnce(ordersPage([order("API a-1")], null));
+    expect((await readOrders({ kind: "since", at: new Date("2026-12-01T00:00:00Z") }, opts({ caller: "pickup-discovery" }))).ok).toBe(true);
+    expect(http.request.mock.calls[0][0].params).toEqual({ created_after: "2026-12-01T00:00:00" });
+    http.request.mockResolvedValueOnce(ordersPage([order("API a-1")], null));
+    expect((await readOrders({ kind: "ids", ids: ["API a-1", "SHP 2"] }, opts({ caller: "pickup-reread" }))).ok).toBe(true);
+    expect(http.request.mock.calls[1][0].params).toEqual({ ids: "API a-1,SHP 2" });
+  });
+
+  it("pickup's outbound facts are validated when sent: an Amphora instant or null, a string or null; an absent key reads", async () => {
+    http.request.mockResolvedValueOnce(ordersPage([order("API a-1", { time_shipping: "2026-12-19T10:00:00", carrier: "GLS", carrier_number: "1", carrier_url: null })], null));
+    expect((await readOrders({ kind: "names", names: ["#RSV-1"] })).ok).toBe(true);
+    for (const [field, bad] of [["time", "soon"], ["time_shipping", "2026-13-01T00:00:00"], ["carrier", 7], ["carrier_url", false]] as const) {
+      http.request.mockResolvedValueOnce(ordersPage([order("API a-1", { [field]: bad })], null));
+      expect(await readOrders({ kind: "names", names: ["#RSV-1"] })).toMatchObject({
+        ok: false,
+        failure: { kind: "shape", paths: [`orders.0.${field}`] },
+      });
+    }
   });
 });
 

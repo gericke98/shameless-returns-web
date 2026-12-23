@@ -17,7 +17,7 @@ import "server-only";
 // Postmark has no idempotency key, so a dispatched attempt whose outcome is
 // unknown becomes `uncertain`, goes to a person, and is never resent.
 import { randomUUID } from "node:crypto";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "./identity";
 import { supersedeUnlessOpen } from "./pickupSql";
@@ -87,6 +87,12 @@ export const CURSOR_OVERLAP_HOURS = 24;
  * (company-api.yaml getOrders), so the first read reaches back
  * INITIAL_LOOKBACK_DAYS before go-live; an older order shipped after go-live
  * is not seen (stated to Santi as the residual gap). Later reads overlap a day.
+ *
+ * The cursor is the newest `amphora_created_at` stored, and only a COMPLETE
+ * discovery read writes that column (`recordDiscovered`); the by-id reread
+ * (`refreshOrders`) can neither insert an order nor touch it (plan
+ * 2026-12-23-f4-pickup-integration.md appendix A), so a reread after a failed
+ * discovery can never move the cursor past orders discovery has not seen.
  */
 export async function discoveryCursor(openFrom: Date): Promise<Date> {
   const { rows } = await readQuery(sql`SELECT max(amphora_created_at) AS newest FROM outbound_orders`);
@@ -98,7 +104,8 @@ export async function discoveryCursor(openFrom: Date): Promise<Date> {
 
 // ── Discovery ───────────────────────────────────────────────────────────────
 
-export type DiscoveredOrder = {
+/** An order's facts Amphora may still change: what both writers keep current. */
+export type OrderFacts = {
   amphoraOrderId: string;
   /** Only an SHP order names one; null = no recipient source, never an email. */
   shopifyOrderId: string | null;
@@ -108,8 +115,10 @@ export type DiscoveredOrder = {
   carrierUrl: string | null;
   shippedAt: string | null;
   status: string | null;
-  createdAt?: string | null;
 };
+
+/** An order as a complete discovery read gives it: its facts and Amphora's creation time (the cursor's source). */
+export type DiscoveredOrder = OrderFacts & { createdAt?: string | null };
 
 type Stage = "unshipped" | "open" | "closed" | "review";
 
@@ -120,84 +129,129 @@ type Stage = "unshipped" | "open" | "closed" | "review";
  * Cancelled never ships. Shipped before go-live is never read. Shipped from
  * go-live with no link has nothing to read: a person looks.
  */
-export function discoveredStage(o: DiscoveredOrder, openFrom: Date): Stage {
+export function discoveredStage(o: OrderFacts, openFrom: Date): Stage {
   if (o.status === "CANCELLED") return "closed";
   if (!o.shippedAt) return "unshipped";
   if (Date.parse(o.shippedAt) < openFrom.getTime()) return "closed";
   return o.carrierUrl ? "open" : "review";
 }
 
+/** The stage an order already stored moves to on a read: only `unshipped` moves; an open order Amphora cancels closes. */
+const nextStage = (current: SQL, incoming: SQL, status: SQL) => sql`CASE
+  WHEN ${current} = 'unshipped' THEN ${incoming}
+  -- Amphora cancelled an order already being read: nothing will be collected.
+  WHEN ${current} = 'open' AND ${status} = 'CANCELLED' THEN 'closed'
+  ELSE ${current} END`;
+
 /**
- * Store every order the first time it is seen, and keep it current. Only an
- * `unshipped` order moves on a later read (to the stage its fields now give);
- * open, closed and review orders are moved by the reader or by a person.
- * A second Amphora carrier number for one order sends it to review.
+ * Store every order the first time a COMPLETE discovery read sees it, and keep
+ * it current. The only writer that inserts an order or records Amphora's
+ * creation time (the discovery cursor). Only an `unshipped` order moves on a
+ * later read (to the stage its fields now give); open, closed and review
+ * orders are moved by the reader or by a person. A second Amphora carrier
+ * number for one order sends it to review.
  */
 export async function recordDiscovered(cap: WriteCapability, orders: readonly DiscoveredOrder[], openFrom: Date): Promise<void> {
   if (orders.length === 0) return;
-  const statements = orders.flatMap((o) => {
-    const initial = discoveredStage(o, openFrom);
-    const out = [
-      sql`INSERT INTO outbound_orders (amphora_order_id, shopify_order_id, order_name, carrier, carrier_number,
-                                       carrier_url, shipped_at, amphora_created_at, amphora_status, stage)
-          VALUES (${o.amphoraOrderId}, ${o.shopifyOrderId}, ${o.name}, ${o.carrier}, ${o.carrierNumber},
-                  ${o.carrierUrl}, ${o.shippedAt}::timestamptz, ${o.createdAt ?? null}::timestamptz, ${o.status}, ${initial})
-          ON CONFLICT (amphora_order_id) DO UPDATE SET
-            amphora_created_at = COALESCE(EXCLUDED.amphora_created_at, outbound_orders.amphora_created_at),
-            order_name = EXCLUDED.order_name, carrier = EXCLUDED.carrier, carrier_number = EXCLUDED.carrier_number,
-            carrier_url = EXCLUDED.carrier_url, shipped_at = EXCLUDED.shipped_at, amphora_status = EXCLUDED.amphora_status,
-            stage = CASE
-              WHEN outbound_orders.stage = 'unshipped' THEN EXCLUDED.stage
-              -- Amphora cancelled an order already being read: nothing will be collected.
-              WHEN outbound_orders.stage = 'open' AND EXCLUDED.amphora_status = 'CANCELLED' THEN 'closed'
-              ELSE outbound_orders.stage END,
-            updated_at = now()`,
-      // A new tracking link: an approval made for the old one is void (Codex code review B5).
-      sql`UPDATE pickup_proposals p SET state = 'superseded', updated_at = now()
-            FROM pickup_entitlements e, outbound_orders o
-           WHERE p.entitlement_id = e.id AND e.amphora_order_id = ${o.amphoraOrderId}
-             AND o.amphora_order_id = ${o.amphoraOrderId}
-             AND ${PS.supersedable(sql`p`)} AND p.dispatched_at IS NULL
-             AND p.carrier_url IS DISTINCT FROM o.carrier_url`,
-    ];
-    if (o.carrierNumber) {
-      out.push(
-        sql`INSERT INTO outbound_carrier_refs (amphora_order_id, kind, reference)
-            VALUES (${o.amphoraOrderId}, 'amphora_carrier_number', ${o.carrierNumber}) ON CONFLICT DO NOTHING`,
-        sql`INSERT INTO parcel_reviews (id, amphora_order_id, reason, detail)
-            SELECT ${randomUUID()}, ${o.amphoraOrderId}, 'carrier_reference_changed', 'more than one Amphora carrier number'
-             WHERE (SELECT count(*) FROM outbound_carrier_refs
-                     WHERE amphora_order_id = ${o.amphoraOrderId} AND kind = 'amphora_carrier_number') > 1
-            ON CONFLICT (amphora_order_id, reason) WHERE resolved_at IS NULL DO NOTHING`,
-        sql`UPDATE outbound_orders SET stage = 'review', updated_at = now()
-             WHERE amphora_order_id = ${o.amphoraOrderId} AND stage = 'open'
-               AND (SELECT count(*) FROM outbound_carrier_refs
-                     WHERE amphora_order_id = ${o.amphoraOrderId} AND kind = 'amphora_carrier_number') > 1`
-      );
-    }
-    if (initial === "review") {
-      out.push(sql`INSERT INTO parcel_reviews (id, amphora_order_id, reason, detail)
-          SELECT ${randomUUID()}, ${o.amphoraOrderId}, 'no_tracking_link', 'Amphora shipped it with no carrier link'
-           WHERE (SELECT stage FROM outbound_orders WHERE amphora_order_id = ${o.amphoraOrderId}) = 'review'
-          ON CONFLICT (amphora_order_id, reason) WHERE resolved_at IS NULL DO NOTHING`);
-    }
-    // CTT Portugal is never read unattended, and a GLS link that is not GLS
-    // Spain's tracking page (gls-group.eu) is not read by the Mac: each open one
-    // is a durable manual case.
-    const manual =
-      o.carrier === "CTT" ? "CTT Portugal: read by a person"
-      : o.carrier === "GLS" && o.carrierUrl && !parseGlsLink(o.carrierUrl) ? "GLS link the reader does not read"
-      : null;
-    if (manual && initial === "open") {
-      out.push(sql`INSERT INTO parcel_reviews (id, amphora_order_id, reason, detail)
-          SELECT ${randomUUID()}, ${o.amphoraOrderId}, 'manual_carrier', ${manual}
-           WHERE (SELECT stage FROM outbound_orders WHERE amphora_order_id = ${o.amphoraOrderId}) = 'open'
-          ON CONFLICT (amphora_order_id, reason) WHERE resolved_at IS NULL DO NOTHING`);
-    }
-    out.push(supersedeUnlessOpen(o.amphoraOrderId));
-    return out;
-  });
-  await writeDb(cap).transact(statements);
+  await writeDb(cap).transact(
+    orders.flatMap((o) =>
+      factStatements(o, openFrom, sql`
+        INSERT INTO outbound_orders (amphora_order_id, shopify_order_id, order_name, carrier, carrier_number,
+                                     carrier_url, shipped_at, amphora_created_at, amphora_status, stage)
+        VALUES (${o.amphoraOrderId}, ${o.shopifyOrderId}, ${o.name}, ${o.carrier}, ${o.carrierNumber},
+                ${o.carrierUrl}, ${o.shippedAt}::timestamptz, ${o.createdAt ?? null}::timestamptz, ${o.status},
+                ${discoveredStage(o, openFrom)})
+        ON CONFLICT (amphora_order_id) DO UPDATE SET
+          amphora_created_at = COALESCE(EXCLUDED.amphora_created_at, outbound_orders.amphora_created_at),
+          order_name = EXCLUDED.order_name, carrier = EXCLUDED.carrier, carrier_number = EXCLUDED.carrier_number,
+          carrier_url = EXCLUDED.carrier_url, shipped_at = EXCLUDED.shipped_at, amphora_status = EXCLUDED.amphora_status,
+          stage = ${nextStage(sql`outbound_orders.stage`, sql`EXCLUDED.stage`, sql`EXCLUDED.amphora_status`)},
+          updated_at = now()`)
+    )
+  );
+}
+
+/**
+ * The by-id reread's writer: UPDATE-only, the mutable facts of orders already
+ * stored. It never inserts an order and never writes `amphora_created_at`
+ * (whatever the read says), so it cannot move the discovery cursor. The
+ * shared consequences (carrier references, reviews, supersession) are the
+ * same as discovery's, in the same transaction.
+ */
+export async function refreshOrders(cap: WriteCapability, orders: readonly OrderFacts[], openFrom: Date): Promise<void> {
+  if (orders.length === 0) return;
+  await writeDb(cap).transact(
+    orders.flatMap((o) => {
+      const status = sql`${o.status}::text`;
+      return factStatements(o, openFrom, sql`
+        UPDATE outbound_orders SET
+          order_name = ${o.name}, carrier = ${o.carrier}, carrier_number = ${o.carrierNumber},
+          carrier_url = ${o.carrierUrl}, shipped_at = ${o.shippedAt}::timestamptz, amphora_status = ${status},
+          stage = ${nextStage(sql`outbound_orders.stage`, sql`${discoveredStage(o, openFrom)}::text`, status)},
+          updated_at = now()
+         WHERE amphora_order_id = ${o.amphoraOrderId}`, { onlyIfStored: true });
+    })
+  );
+}
+
+/**
+ * One order's write (`write`: discovery's upsert or the reread's update) and
+ * its consequences, each conditional on the stored row. `onlyIfStored`: the
+ * reread's consequences apply only to an order already stored (it never
+ * inserts one, so a carrier reference for an unknown order is not written).
+ */
+function factStatements(o: OrderFacts, openFrom: Date, write: SQL, opts: { onlyIfStored?: boolean } = {}): SQL[] {
+  const initial = discoveredStage(o, openFrom);
+  const stored = opts.onlyIfStored
+    ? sql` AND EXISTS (SELECT 1 FROM outbound_orders WHERE amphora_order_id = ${o.amphoraOrderId})`
+    : sql``;
+  const out = [
+    write,
+    // A new tracking link: an approval made for the old one is void (Codex code review B5).
+    sql`UPDATE pickup_proposals p SET state = 'superseded', updated_at = now()
+          FROM pickup_entitlements e, outbound_orders o
+         WHERE p.entitlement_id = e.id AND e.amphora_order_id = ${o.amphoraOrderId}
+           AND o.amphora_order_id = ${o.amphoraOrderId}
+           AND ${PS.supersedable(sql`p`)} AND p.dispatched_at IS NULL
+           AND p.carrier_url IS DISTINCT FROM o.carrier_url`,
+  ];
+  if (o.carrierNumber) {
+    out.push(
+      sql`INSERT INTO outbound_carrier_refs (amphora_order_id, kind, reference)
+          SELECT ${o.amphoraOrderId}, 'amphora_carrier_number', ${o.carrierNumber} WHERE true${stored}
+          ON CONFLICT DO NOTHING`,
+      sql`INSERT INTO parcel_reviews (id, amphora_order_id, reason, detail)
+          SELECT ${randomUUID()}, ${o.amphoraOrderId}, 'carrier_reference_changed', 'more than one Amphora carrier number'
+           WHERE (SELECT count(*) FROM outbound_carrier_refs
+                   WHERE amphora_order_id = ${o.amphoraOrderId} AND kind = 'amphora_carrier_number') > 1
+          ON CONFLICT (amphora_order_id, reason) WHERE resolved_at IS NULL DO NOTHING`,
+      sql`UPDATE outbound_orders SET stage = 'review', updated_at = now()
+           WHERE amphora_order_id = ${o.amphoraOrderId} AND stage = 'open'
+             AND (SELECT count(*) FROM outbound_carrier_refs
+                   WHERE amphora_order_id = ${o.amphoraOrderId} AND kind = 'amphora_carrier_number') > 1`
+    );
+  }
+  if (initial === "review") {
+    out.push(sql`INSERT INTO parcel_reviews (id, amphora_order_id, reason, detail)
+        SELECT ${randomUUID()}, ${o.amphoraOrderId}, 'no_tracking_link', 'Amphora shipped it with no carrier link'
+         WHERE (SELECT stage FROM outbound_orders WHERE amphora_order_id = ${o.amphoraOrderId}) = 'review'
+        ON CONFLICT (amphora_order_id, reason) WHERE resolved_at IS NULL DO NOTHING`);
+  }
+  // CTT Portugal is never read unattended, and a GLS link that is not GLS
+  // Spain's tracking page (gls-group.eu) is not read by the Mac: each open one
+  // is a durable manual case.
+  const manual =
+    o.carrier === "CTT" ? "CTT Portugal: read by a person"
+    : o.carrier === "GLS" && o.carrierUrl && !parseGlsLink(o.carrierUrl) ? "GLS link the reader does not read"
+    : null;
+  if (manual && initial === "open") {
+    out.push(sql`INSERT INTO parcel_reviews (id, amphora_order_id, reason, detail)
+        SELECT ${randomUUID()}, ${o.amphoraOrderId}, 'manual_carrier', ${manual}
+         WHERE (SELECT stage FROM outbound_orders WHERE amphora_order_id = ${o.amphoraOrderId}) = 'open'
+        ON CONFLICT (amphora_order_id, reason) WHERE resolved_at IS NULL DO NOTHING`);
+  }
+  out.push(supersedeUnlessOpen(o.amphoraOrderId));
+  return out;
 }
 
 /**

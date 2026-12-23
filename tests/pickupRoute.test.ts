@@ -1,0 +1,201 @@
+import { readFileSync } from "node:fs";
+import { sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { pickupDatabase } from "./support/pickupDb";
+
+// The pickup cron end to end (plan 2026-12-23-f4-pickup-integration.md §5.1,
+// §5.2, §5.6) on PGlite with the pickup schema and the ops-alert outbox, with
+// only the outside transports controlled: Amphora (the transport under the one
+// paged reader), Shopify (the recipient), Postmark — and the clock.
+
+const env = pickupDatabase();
+vi.mock("@/db/drizzle", async () =>
+  (await import("./support/drizzleMock")).drizzleModule({
+    get default() {
+      return env.db;
+    },
+    transact: (s: any) => env.transact(s),
+    readQuery: (s: any) => env.readQuery(s),
+  })
+);
+
+const io = vi.hoisted(() => ({
+  /** Amphora's answer to one request (url, query) → page, or an Error to throw. */
+  amphora: (_url: string, _query: any): any => ({ orders: [], next_url: null }),
+  amphoraCalls: [] as any[],
+  recipient: { email: "customer@example.com", customerLocale: "es-ES" } as any,
+  shopifyCalls: [] as any[],
+  shopify: null as null | (() => any),
+  postmark: [] as any[],
+  postmarkAnswer: null as null | ((payload: any, opts: any) => any),
+}));
+vi.mock("@/lib/server/amphoraTransport", () => ({
+  amphoraCall: async (_cfg: any, _m: string, url: string, opts: any) => {
+    io.amphoraCalls.push({ url, query: opts.query, timeout: opts.timeout });
+    const page = io.amphora(url, opts.query);
+    if (page instanceof Error) throw page;
+    return page;
+  },
+}));
+vi.mock("@/lib/settlement/shopify", () => ({
+  shopifyGraphQL: async (_q: string, _v: any, timeoutMs?: number) => {
+    io.shopifyCalls.push({ timeoutMs });
+    if (io.shopify) return io.shopify();
+    return { kind: "answer", body: { data: { order: io.recipient } } };
+  },
+  graphQLErrors: () => null,
+}));
+vi.mock("axios", async (importOriginal) => {
+  const actual = (await importOriginal<any>()).default;
+  return {
+    default: {
+      ...actual,
+      post: async (_url: string, payload: any, opts: any) => {
+        io.postmark.push({ payload, timeout: opts?.timeout });
+        if (io.postmarkAnswer) return io.postmarkAnswer(payload, opts);
+        return { status: 200, data: { ErrorCode: 0, MessageID: `msg-${io.postmark.length}` } };
+      },
+    },
+  };
+});
+vi.mock("@/lib/server/opsAlertOutbox", async () => {
+  const { opsAlertInsert } = await import("@/db/opsAlertInsert");
+  return {
+    enqueueOpsAlert: async (alert: any) => ((await env.transact([opsAlertInsert(alert)]))[0] ?? []).length === 1,
+  };
+});
+
+const { GET } = await import("@/app/api/cron/pickup/route");
+const store = await import("@/lib/server/pickupStore");
+const reader = await import("@/lib/server/pickupReaderStore");
+const { allowListGls } = await import("@/lib/pickup/glsObservation");
+
+const cap = { job: "test" } as any;
+const grant = { reader: "mac" } as any;
+const OPEN_FROM = new Date("2026-12-10T00:00:00Z");
+const ORDERS = "https://api.amphora.test/v1/Shameless/orders";
+
+const q = async (text: string) => (await env.pg.query<any>(text)).rows;
+const alerts = async () => (await q(`SELECT dedupe_key FROM ops_alerts ORDER BY dedupe_key`)).map((r) => r.dedupe_key);
+const run = async () => (await GET(new Request("https://x.test/api/cron/pickup", { headers: { authorization: "Bearer cron" } }))).json();
+/** The clock: the route and its budget read Date.now(). */
+const at = (iso: string) => vi.setSystemTime(new Date(iso));
+const advance = (ms: number) => vi.setSystemTime(new Date(Date.now() + ms));
+
+const amphoraOrder = (n: number, over: any = {}) => ({
+  id: `SHP ${n}`,
+  name: `#${n}`,
+  time: "2026-12-18T10:00:00+00:00",
+  time_shipping: "2026-12-18T12:00:00+00:00",
+  internal_status: "SHIPPED",
+  carrier: "GLS",
+  carrier_number: String(610000000000 + n),
+  carrier_url: `https://mygls.gls-spain.es/e/${610000000000 + n}/36201`,
+  ...over,
+});
+/** Amphora answers discovery with `since` and each id batch with the asked ids found in `byId`. */
+function amphoraAnswers(since: any[] | Error, byId: Record<string, any> = {}) {
+  io.amphora = (_url, query) => {
+    if (query?.created_after) return since instanceof Error ? since : { orders: since, next_url: null };
+    if (query?.ids) return { orders: String(query.ids).split(",").flatMap((id) => (byId[id] ? [byId[id]] : [])), next_url: null };
+    return new Error("unexpected request");
+  };
+}
+const http503 = () => Object.assign(new Error("503"), { response: { status: 503 } });
+
+const facts = (n: number) => ({
+  amphoraOrderId: `SHP ${n}`, shopifyOrderId: String(n), name: `#${n}`, carrier: "GLS", carrierNumber: String(610000000000 + n),
+  carrierUrl: `https://mygls.gls-spain.es/e/${610000000000 + n}/36201`, shippedAt: "2026-12-18T12:00:00Z", status: "SHIPPED",
+});
+
+async function waitingParcel(n = 1, today = "2026-12-20") {
+  await store.recordDiscovered(cap, [{
+    amphoraOrderId: `SHP ${n}`, shopifyOrderId: String(n), name: `#${n}`, carrier: "GLS", carrierNumber: String(610000000000 + n),
+    carrierUrl: `https://mygls.gls-spain.es/e/${610000000000 + n}/36201`, shippedAt: "2026-12-18T12:00:00Z", status: "SHIPPED",
+    createdAt: "2026-12-18T10:00:00Z",
+  }], OPEN_FROM);
+  await store.ensureRun(cap, today);
+  const work = (await reader.readerWork(grant, today))!;
+  const item = work.items.find((i) => i.orderId === `SHP ${n}`)!;
+  const body = JSON.parse(readFileSync("docs/superpowers/plans/2026-12-20-pickup-point-alert/fixtures/gls-v5-waiting-at-shop.json", "utf8"));
+  const r = allowListGls(body);
+  if (!r.ok) throw new Error(r.detail);
+  await reader.recordGlsObservation(grant, { runId: work.runId, orderId: item.orderId, url: item.url }, String(610000000000 + n), r.observation);
+}
+
+beforeAll(async () => {
+  await env.ready;
+  await env.pg.exec(readFileSync("drizzle/0004_ops_alerts.sql", "utf8"));
+});
+afterAll(async () => {
+  await env.pg.close();
+});
+beforeEach(async () => {
+  await env.reset();
+  await env.pg.exec(`DELETE FROM ops_alerts`);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.stubEnv("CRON_SECRET", "cron");
+  vi.stubEnv("AMPHORA_API_KEY", "amphora-key");
+  vi.stubEnv("AMPHORA_TENANT_ID", "Shameless");
+  vi.stubEnv("AMPHORA_COMPANY_API_URL", "https://api.amphora.test/v1");
+  vi.stubEnv("POSTMARK_SERVER_TOKEN", "pm-token");
+  vi.stubEnv("PICKUP_EMAILS_ENABLED", "true");
+  io.amphoraCalls = [];
+  io.shopifyCalls = [];
+  io.shopify = null;
+  io.postmark = [];
+  io.postmarkAnswer = null;
+  io.recipient = { email: "customer@example.com", customerLocale: "es-ES" };
+  amphoraAnswers([]);
+  await store.setPolicy(cap, "santi", OPEN_FROM);
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+});
+
+describe("discovery and reread through the one reader (§5.1)", () => {
+  it("an unreadable discovery records nothing, keeps the cursor, and is reported durably as unreadable", async () => {
+    at("2026-12-20T05:00:00Z"); // 06:00 Madrid
+    await store.recordDiscovered(cap, [{ ...facts(1), createdAt: "2026-12-18T10:00:00Z" }], OPEN_FROM);
+    const before = await store.discoveryCursor(OPEN_FROM);
+    amphoraAnswers(http503(), { "SHP 1": amphoraOrder(1, { time: "2026-12-23T10:00:00+00:00", internal_status: "DELIVERED_TO_CARRIER" }) });
+    const report = await run();
+    expect(report.discovered).toMatchObject({ status: "unreadable", failure: "http" });
+    // The reread still refreshes the live order's facts, but never the cursor.
+    expect(report.reread).toMatchObject({ status: "complete", requested: 1, absent: [] });
+    expect(await store.discoveryCursor(OPEN_FROM)).toEqual(before);
+    expect(await q(`SELECT amphora_status FROM outbound_orders`)).toEqual([{ amphora_status: "DELIVERED_TO_CARRIER" }]);
+    expect(await alerts()).toEqual(["evidence-incomplete:pickup:amphora-orders-discovery:unreadable:2026-12-20"]);
+  });
+
+  it("a discovery cut by its own time share is budget-exhausted, a different status from unreadable", async () => {
+    at("2026-12-20T05:00:00Z");
+    io.amphora = (_url, query) => {
+      if (query?.created_after) {
+        advance(61_000); // the page arrives after the 60 s discovery share
+        return { orders: [amphoraOrder(1)], next_url: null };
+      }
+      return { orders: [], next_url: null };
+    };
+    const report = await run();
+    expect(report.discovered).toMatchObject({ status: "budget-exhausted", failure: "budget-exhausted" });
+    expect(await q(`SELECT count(*)::int AS n FROM outbound_orders`)).toEqual([{ n: 0 }]);
+    expect(await alerts()).toEqual(["evidence-incomplete:pickup:amphora-orders-discovery:budget-exhausted:2026-12-20"]);
+  });
+
+  it("a reread answer naming an order it was not asked about writes nothing and is unreadable; absence is reported as absence", async () => {
+    at("2026-12-20T05:00:00Z");
+    await store.recordDiscovered(cap, [{ ...facts(1), shippedAt: null, status: "PROCESSING" }], OPEN_FROM);
+    io.amphora = (_url, query) => (query?.ids ? { orders: [amphoraOrder(1), amphoraOrder(2)], next_url: null } : { orders: [], next_url: null });
+    let report = await run();
+    expect(report.reread).toMatchObject({ status: "unreadable", failure: "foreign-id" });
+    expect(await q(`SELECT amphora_order_id, stage FROM outbound_orders`)).toEqual([{ amphora_order_id: "SHP 1", stage: "unshipped" }]);
+    expect(await alerts()).toEqual(["evidence-incomplete:pickup:amphora-orders-reread:unreadable:2026-12-20"]);
+    // A complete answer without the order: successful absence, its own report.
+    amphoraAnswers([], {});
+    report = await run();
+    expect(report.reread).toMatchObject({ status: "complete", absent: ["SHP 1"] });
+    expect(await alerts()).toContain("pickup-reread-missing:2026-12-20");
+  });
+});

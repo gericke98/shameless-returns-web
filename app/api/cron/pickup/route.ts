@@ -14,6 +14,16 @@
 //   6. from 11:00 Madrid, coverage computed from the items: a missing or
 //      partial run alerts ops once; then the day's digest, once.
 // Nothing runs until an operator has set the policy row (go-live boundary).
+//
+// Time (plan 2026-12-23-f4-pickup-integration.md §5.2): ONE budget for the
+// whole run (lib/routeBudgets.ts "cron/pickup"; the literal below must equal
+// it — Next reads it from the AST), created on the handler's first line;
+// every external call takes its timeout from it or from a share of it.
+//
+// Amphora (§5.1): both reads go through the one paged reader. Only a complete
+// discovery writes orders and their creation time (the cursor); the reread
+// only updates the mutable facts of orders it asked about. Each read's
+// evidence is reported by its typed status (lib/evidenceHealth.ts).
 import { NextResponse } from "next/server";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { systemTarget } from "@/lib/server/identity";
@@ -21,6 +31,8 @@ import { madridDate } from "@/lib/returnWindow";
 import { readAmphoraOrders } from "@/lib/server/amphoraOrdersListing";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import { describeError } from "@/lib/describeError";
+import { healthAlert, orderListingHealth } from "@/lib/evidenceHealth";
+import { routeBudget, shareOf } from "@/lib/routeBudgets";
 import {
   discoveryCursor,
   ensureRun,
@@ -29,6 +41,7 @@ import {
   readSendDigest,
   readPolicy,
   recordDiscovered,
+  refreshOrders,
   runCoverage,
   settleAbandonedDispatches,
   liveOrderIds,
@@ -48,6 +61,7 @@ function intEnv(name: string, fallback: number): number {
 }
 
 export async function GET(req: Request) {
+  const budget = routeBudget("cron/pickup");
   if (!verifyCronRequest(req)) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   const cap = systemTarget("pickup");
   const now = new Date();
@@ -75,33 +89,39 @@ export async function GET(req: Request) {
 
   // 1. Discovery: new orders since the cursor, then every unshipped or open
   //    order again by id (shipped since, new link or number, cancelled).
+  //    An incomplete read writes nothing and is alerted durably by its typed
+  //    status; ids a complete reread did not return are a separate report.
   await step("discovered", async () => {
-    const since = await readAmphoraOrders({ kind: "since", at: await discoveryCursor(policy.openFrom) }, Date.now() + 60_000);
-    if (!since.ok) {
-      await enqueueOpsAlert({
-        dedupeKey: `pickup-discovery-unreadable:${today}`,
-        subject: "Pickup notices: Amphora orders listing unreadable",
-        body: `Discovery could not read Amphora /orders: ${since.detail}. No order was skipped: the cursor did not move.`,
-      });
-      return since.detail;
-    }
-    await recordDiscovered(cap, since.orders, policy.openFrom);
-    return since.orders.length;
+    const at = await discoveryCursor(policy.openFrom);
+    const since = await readAmphoraOrders(
+      { kind: "since", at },
+      { caller: "pickup-discovery", budget: shareOf(budget, "cron/pickup", "discovery") }
+    );
+    if (since.ok) await recordDiscovered(cap, since.orders, policy.openFrom);
+    const health = orderListingHealth("amphora-orders-discovery", null, since);
+    const alert = healthAlert("pickup", health, now);
+    if (alert) await enqueueOpsAlert(alert);
+    return { ...health, recorded: since.ok ? since.orders.length : 0 };
   });
   await step("reread", async () => {
     const live = await liveOrderIds();
-    if (live.length === 0) return 0;
-    const reread = await readAmphoraOrders({ kind: "ids", ids: live }, Date.now() + 60_000);
-    if (!reread.ok) return reread.detail;
-    await recordDiscovered(cap, reread.orders, policy.openFrom);
-    if (reread.missing.length) {
+    if (live.length === 0) return orderListingHealth("amphora-orders-reread", live, null);
+    const reread = await readAmphoraOrders(
+      { kind: "ids", ids: live },
+      { caller: "pickup-reread", budget: shareOf(budget, "cron/pickup", "reread") }
+    );
+    if (reread.ok) await refreshOrders(cap, reread.orders, policy.openFrom);
+    const health = orderListingHealth("amphora-orders-reread", live, reread);
+    const alert = healthAlert("pickup", health, now);
+    if (alert) await enqueueOpsAlert(alert);
+    if (health.absent.length) {
       await enqueueOpsAlert({
         dedupeKey: `pickup-reread-missing:${today}`,
         subject: "Pickup notices: Amphora did not return some orders",
-        body: `Asked Amphora for ${live.length} orders by id; these did not come back and were not updated:\n${reread.missing.join("\n")}`,
+        body: `Asked Amphora for ${live.length} orders by id; a complete answer did not include these, so they were not updated:\n${health.absent.join("\n")}`,
       });
     }
-    return { read: reread.orders.length, missing: reread.missing.length };
+    return { ...health, refreshed: reread.ok ? reread.orders.length : 0 };
   });
 
   // 2. Today's run.

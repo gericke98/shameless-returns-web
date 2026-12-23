@@ -72,7 +72,11 @@ export type ListingCaller =
   /** scripts/collection.ts — the collection cutover census. */
   | "collection-census"
   /** scripts/amphora-request-pickup.ts — the read-only pickup report. */
-  | "amphora-request-pickup";
+  | "amphora-request-pickup"
+  /** app/api/cron/pickup/route.ts — pickup discovery: every order created since the cursor (lib/server/amphoraOrdersListing.ts). */
+  | "pickup-discovery"
+  /** app/api/cron/pickup/route.ts — pickup reread: every live outbound order by id (lib/server/amphoraOrdersListing.ts). */
+  | "pickup-reread";
 
 /** The budget a CLI read or a census gives one listing (plan 2026-12-14 R4). */
 export const LISTING_BUDGET_MS = 25_000;
@@ -180,12 +184,25 @@ export type ListedReturn = z.infer<typeof ListedReturnSchema>;
 /**
  * One record of `GET /orders` (company-api.yaml `Order`): the fields the
  * stock-hold read-back decides on — Amphora's id, our name (`#RSV-<hold id>`,
- * drizzle/0029) and the status — strict; everything else passes through raw.
+ * drizzle/0029) and the status — strict (live reads, 23 Dec 2026: the name may
+ * be null, the status is never blank); everything else passes through raw.
+ *
+ * The outbound facts pickup discovery decides on (plan 2026-12-23-f4-pickup-
+ * integration.md §5.1) are validated whenever they are sent: the creation
+ * time (the discovery cursor) and the shipping stamp must be Amphora
+ * instants, the carrier fields strings. Their PRESENCE is not proven by any
+ * live read or fixture (no company-api.yaml is tracked), so an absent key
+ * reads as null — never tightened past what the evidence shows.
  */
 export const ListedOrderSchema = z.looseObject({
   id: StableId,
   name: z.string().nullable(),
   internal_status: z.string().regex(/\S/),
+  time: NullableStamp.optional(),
+  time_shipping: NullableStamp.optional(),
+  carrier: z.string().nullable().optional(),
+  carrier_number: z.string().nullable().optional(),
+  carrier_url: z.string().nullable().optional(),
 });
 
 /** A validated `/orders` record. Separate from what `POST /orders` answers (201 `{}`). */
@@ -227,7 +244,9 @@ export const AMPHORA_ORDERS: Readonly<ListingResource<ListedOrder>> = Object.fre
   itemsKey: "orders",
   schema: ListedOrderSchema,
   identity: { field: "id", cardinality: "unique" },
-  filters: { names: "order_names" },
+  // Names: the stock-hold read-back. Since and ids: pickup discovery and its
+  // reread (plan 2026-12-23-f4-pickup-integration.md §5.1).
+  filters: { since: "created_after", ids: "ids", names: "order_names" },
 });
 
 /** A list filter's values: 1–50, each non-blank, unpadded, comma-free, unique. A programming error otherwise. */

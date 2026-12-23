@@ -111,7 +111,7 @@ describe("discovery", () => {
     ]);
     expect((await store.liveOrderIds()).sort()).toEqual(["SHP 1", "SHP 3"]);
     // An older order that ships today is found when re-read by id.
-    await store.recordDiscovered(cap, [order(3, { shippedAt: "2026-12-20T08:00:00Z" })], OPEN_FROM);
+    await store.refreshOrders(cap, [order(3, { shippedAt: "2026-12-20T08:00:00Z" })], OPEN_FROM);
     expect(await q(`SELECT stage FROM outbound_orders WHERE amphora_order_id = 'SHP 3'`)).toEqual([{ stage: "open" }]);
   });
 
@@ -200,6 +200,64 @@ describe("discovery", () => {
     expect(await q(`SELECT carrier_url FROM reader_run_items ri JOIN reader_runs r ON r.id = ri.run_id WHERE r.madrid_date = '${TOMORROW}'`))
       .toEqual([{ carrier_url: newLink }]);
     expect(await proposeAll(TOMORROW)).toHaveLength(1);
+  });
+});
+
+describe("cursor ownership: only a complete discovery moves the cursor (plan 2026-12-23 §5.1, appendix A)", () => {
+  const cursor = () => store.discoveryCursor(OPEN_FROM);
+  const at = (iso: string) => ({ createdAt: iso });
+
+  it("a reread with a later creation time for a live order does not move the cursor; its mutable facts still refresh", async () => {
+    await store.recordDiscovered(cap, [order(1, { ...at("2026-12-20T12:00:00Z"), shippedAt: null, status: "PROCESSING" })], OPEN_FROM);
+    const before = await cursor();
+    // Discovery fails (nothing recorded); the reread answers a changed creation time.
+    await store.refreshOrders(cap, [order(1, { ...at("2026-12-23T12:00:00Z"), status: "SHIPPED" })], OPEN_FROM);
+    expect(await cursor()).toEqual(before);
+    expect(await q(`SELECT amphora_status, stage, amphora_created_at FROM outbound_orders`)).toEqual([
+      { amphora_status: "SHIPPED", stage: "open", amphora_created_at: new Date("2026-12-20T12:00:00Z") },
+    ]);
+  });
+
+  it("a reread never fills a creation time discovery did not record", async () => {
+    await store.recordDiscovered(cap, [order(1, { ...at("2026-12-20T12:00:00Z") }), order(2, { createdAt: null, shippedAt: null })], OPEN_FROM);
+    const before = await cursor();
+    await store.refreshOrders(cap, [order(2, { ...at("2026-12-23T12:00:00Z") })], OPEN_FROM);
+    expect(await cursor()).toEqual(before);
+    expect(await q(`SELECT amphora_created_at, stage FROM outbound_orders WHERE amphora_order_id = 'SHP 2'`)).toEqual([
+      { amphora_created_at: null, stage: "open" },
+    ]);
+  });
+
+  it("a reread never inserts an order: an id it was not asked about writes nothing", async () => {
+    await store.recordDiscovered(cap, [order(1, { ...at("2026-12-20T12:00:00Z") })], OPEN_FROM);
+    const before = await cursor();
+    await store.refreshOrders(cap, [order(9, { ...at("2026-12-23T12:00:00Z"), carrierNumber: null })], OPEN_FROM);
+    expect(await q(`SELECT amphora_order_id FROM outbound_orders ORDER BY 1`)).toEqual([{ amphora_order_id: "SHP 1" }]);
+    expect(await cursor()).toEqual(before);
+  });
+
+  it("an unchanged creation time: the cursor stays and the facts refresh", async () => {
+    await store.recordDiscovered(cap, [order(1, { ...at("2026-12-20T12:00:00Z"), shippedAt: null, status: "PROCESSING" })], OPEN_FROM);
+    const before = await cursor();
+    await store.refreshOrders(cap, [order(1, { ...at("2026-12-20T12:00:00Z"), status: "CANCELLED", shippedAt: null })], OPEN_FROM);
+    expect(await cursor()).toEqual(before);
+    expect(await q(`SELECT stage, amphora_status FROM outbound_orders`)).toEqual([{ stage: "closed", amphora_status: "CANCELLED" }]);
+  });
+
+  it("a complete discovery is the cursor's writer: a newer creation time moves it", async () => {
+    await store.recordDiscovered(cap, [order(1, { ...at("2026-12-20T12:00:00Z") })], OPEN_FROM);
+    await store.recordDiscovered(cap, [order(2, { ...at("2026-12-22T12:00:00Z") })], OPEN_FROM);
+    expect(await cursor()).toEqual(new Date("2026-12-21T12:00:00Z"));
+  });
+
+  it("the reread keeps the shared consequences: a new link voids an approval, a second number sends the order to review", async () => {
+    await store.recordDiscovered(cap, [order(1), order(2)], OPEN_FROM);
+    await observe(1, "waiting-at-shop");
+    const [id] = await proposeAndApprove();
+    await store.refreshOrders(cap, [order(1, { carrierUrl: `https://mygls.gls-spain.es/e/${ref(1)}/28001` })], OPEN_FROM);
+    expect(await q(`SELECT state FROM pickup_proposals WHERE id = '${id}'`)).toEqual([{ state: "superseded" }]);
+    await store.refreshOrders(cap, [order(2, { carrierNumber: "610000099999" })], OPEN_FROM);
+    expect(await q(`SELECT stage FROM outbound_orders WHERE amphora_order_id = 'SHP 2'`)).toEqual([{ stage: "review" }]);
   });
 });
 

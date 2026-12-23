@@ -49,6 +49,12 @@ export type LineFacts = {
   newVariantId: string | null;
   credit: boolean;
   refunded: boolean;
+  /**
+   * F-B8R3-4: the row is SETTLED — `refunded`, or a `done` settlement
+   * operation names it — read with the one definition
+   * (lib/settlement/settled.ts `settledRow`) the approval writer uses.
+   */
+  settled: boolean;
   price: string;
   quantity: number;
   giftCardId: string | null;
@@ -637,8 +643,8 @@ export function reconcilePopulation<T extends Pick<LineFacts, "productsorderId" 
  * marked settled that hold no terminal state: no live submission owns them,
  * no `done` operation covers them, no `line_dispositions` row disposes of
  * them. Classified by the same explicit-identity rules as R1: `paid` → a
- * reconciled `done` op (--write); `unpaid` → a parcel decision
- * (registration-ops decide → recordLegacyParcel); `ambiguous` → unresolved op
+ * reconciled `done` op (--write); `unpaid` (unsettled, F-B8R3-4 / D1 = B) →
+ * `registration-ops dispose`; `ambiguous` → unresolved op
  * + alert (not terminal); no identity → `registration-ops dispose`. Age is
  * never evidence.
  */
@@ -675,7 +681,7 @@ export function residualCensusPopulation<T extends Pick<LineFacts, "productsorde
  * reviewed on (never class / basis / cap alone).
  */
 export function residualCensusFacts(
-  line: Pick<LineFacts, "returnId" | "returnLineItemId" | "lineItemId" | "action" | "newVariantId" | "credit" | "refunded" | "price" | "quantity" | "isReplacement" | "orderId">,
+  line: Pick<LineFacts, "returnId" | "returnLineItemId" | "lineItemId" | "action" | "newVariantId" | "credit" | "refunded" | "settled" | "price" | "quantity" | "isReplacement" | "orderId">,
   c: Pick<Classification, "lane" | "cls" | "returnStatus" | "moneyEffects" | "unattributed">
 ): Record<string, unknown> {
   return {
@@ -686,6 +692,10 @@ export function residualCensusFacts(
     new_variant_id: line.newVariantId,
     credit: line.credit,
     refunded: line.refunded,
+    // F-B8R3-4: whether an approval is admitted at all; the census writer
+    // checks it against the row (lib/parcels/cutover.ts), and its inputs are in
+    // residual_row_facts (refunded, every operation's state).
+    settled: line.settled,
     price: line.price,
     quantity: line.quantity,
     is_replacement: line.isReplacement,
@@ -699,7 +709,7 @@ export function residualCensusFacts(
 
 /** One row's residual-census record: whether `approvalBasisOf` admits a payment, and the facts it was decided on. */
 export function residualCensusRecord(
-  line: Pick<LineFacts, "productsorderId" | "orderId" | "price" | "quantity" | "returnId" | "returnLineItemId" | "lineItemId" | "action" | "newVariantId" | "credit" | "refunded" | "isReplacement">,
+  line: Pick<LineFacts, "productsorderId" | "orderId" | "price" | "quantity" | "returnId" | "returnLineItemId" | "lineItemId" | "action" | "newVariantId" | "credit" | "refunded" | "settled" | "isReplacement">,
   c: Classification
 ): {
   productsorderId: number; orderId: string; admits: boolean; basis: "unpaid" | "swap" | null; capCents: number | null; cls: string;
@@ -719,7 +729,7 @@ export function residualCensusRecord(
  * the one audited command that ends it (spec §6 table).
  */
 export function residualNeed(
-  line: Pick<LineFacts, "returnId" | "returnLineItemId">,
+  line: Pick<LineFacts, "returnId" | "returnLineItemId" | "settled">,
   c: Pick<Classification, "cls">
 ): string {
   if (!line.returnId || !line.returnLineItemId) return "registration-ops dispose (missing identity)";
@@ -727,7 +737,9 @@ export function residualNeed(
     case "paid":
       return "reconcile-legacy --population unrefunded-unowned --write (records it done)";
     case "unpaid":
-      return "registration-ops decide → recordLegacyParcel";
+      // F-B8R3-4 / D1 = B: an unsettled row has no approval writer (legacy.ts
+      // `unsettled-row`); it is disposed, never paid.
+      return line.settled ? "registration-ops decide → recordLegacyParcel" : "registration-ops dispose (unsettled: D1 = B)";
     case "ambiguous":
       return "resolve-operation on its unresolved operation";
     default:
@@ -754,11 +766,15 @@ export function lineValues(line: Pick<LineFacts, "price" | "quantity">, c: Class
  *    than what came back, with NO refund or gift card found for the line
  *    (D1, `swap`); cap = returned − replacement.
  * Returned is the line total, rounded once (lib/basket.ts lineTotalCents).
+ * F-B8R3-4: only for a SETTLED row, whatever the basis — exactly what the
+ * approval writer accepts (lib/settlement/legacy.ts `unsettled-row`); under
+ * D1 = B an unsettled row is disposed, never paid.
  */
 export function approvalBasisOf(
-  line: Pick<LineFacts, "price" | "quantity">,
+  line: Pick<LineFacts, "price" | "quantity" | "settled">,
   c: Classification
 ): { ok: true; basis: "unpaid" | "swap"; capCents: number } | { ok: false; reason: string } {
+  if (!line.settled) return { ok: false, reason: "unsettled: dispose it (D1 = B)" };
   const { returnedCents, replacementCents } = lineValues(line, c);
   // A line whose stored price or quantity is not a number has no value to cap.
   if (returnedCents === null) return { ok: false, reason: "line price or quantity is invalid" };

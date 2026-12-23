@@ -23,11 +23,17 @@ describe("unrefunded-unowned population", () => {
 });
 
 describe("residualNeed — the one command that ends each row", () => {
-  const ids = { returnId: "gid://shopify/Return/1", returnLineItemId: "gid://shopify/ReturnLineItem/1" };
+  const ids = { returnId: "gid://shopify/Return/1", returnLineItemId: "gid://shopify/ReturnLineItem/1", settled: true };
   it("no identity → dispose, whatever the class", () => {
-    expect(residualNeed({ returnId: null, returnLineItemId: null }, { cls: "unpaid" })).toMatch(/dispose \(missing identity\)/);
+    expect(residualNeed({ returnId: null, returnLineItemId: null, settled: true }, { cls: "unpaid" })).toMatch(/dispose \(missing identity\)/);
   });
-  it("unpaid → a parcel decision; paid → the --write; ambiguous → resolve-operation", () => {
+  it("F-B8R3-4: an unsettled unpaid row → registration-ops dispose (D1 = B: its approval writer refuses it)", () => {
+    expect(residualNeed({ ...ids, settled: false }, { cls: "unpaid" })).toMatch(/^registration-ops dispose/);
+    // A writer still exists for an unsettled paid or ambiguous row.
+    expect(residualNeed({ ...ids, settled: false }, { cls: "paid" })).toMatch(/--write/);
+    expect(residualNeed({ ...ids, settled: false }, { cls: "ambiguous" })).toMatch(/resolve-operation/);
+  });
+  it("settled unpaid → a parcel decision; paid → the --write; ambiguous → resolve-operation", () => {
     expect(residualNeed(ids, { cls: "unpaid" })).toMatch(/registration-ops decide/);
     expect(residualNeed(ids, { cls: "paid" })).toMatch(/--write/);
     expect(residualNeed(ids, { cls: "ambiguous" })).toMatch(/resolve-operation/);

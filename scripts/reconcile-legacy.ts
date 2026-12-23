@@ -176,8 +176,11 @@ async function main() {
   // Every confirmed line is read (shared identities span them all); the
   // population is chosen below. gift_card_id is read by name — the
   // schema no longer models it (R4).
+  // F-B8R3-4: each row's settled fact in the same read, by the one definition
+  // the approval writer uses (lib/settlement/settled.ts).
+  const { settledRow } = await import("@/lib/settlement/settled");
   const result: any = await readQuery(sql`
-    SELECT p.*, p.gift_card_id AS gift_card_id_raw, o.order_number, o.exchange_of
+    SELECT p.*, p.gift_card_id AS gift_card_id_raw, o.order_number, o.exchange_of, ${settledRow(sql`p`)} AS settled
       FROM productsorder p JOIN orders o ON o.id = p.order_id
      WHERE p.confirmed = true
        ${values.order ? sql`AND p.order_id = ${values.order}` : sql``}
@@ -195,6 +198,7 @@ async function main() {
       newVariantId: r.new_variant_id ?? null,
       credit: r.credit === true,
       refunded: r.refunded === true,
+      settled: r.settled === true,
       price: String(r.price),
       quantity: Number(r.quantity),
       giftCardId: r.gift_card_id_raw ?? null,

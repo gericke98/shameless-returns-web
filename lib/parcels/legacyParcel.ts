@@ -38,6 +38,7 @@ import { decisionTouched, parcelCensusRows } from "./cutover";
 import { withFrozenReturnMethod } from "./frozenReturnMethod";
 import { ownerOfRow, standingReconciliations } from "@/lib/settlement/ledger";
 import { idListOf } from "@/lib/settlement/legacyTerms";
+import { settledRow, settledRows } from "@/lib/settlement/settled";
 import { holdsRow, isReconciled } from "@/lib/submissionStates";
 import { orderRecordLanguage } from "@/lib/emailLanguage";
 import type { WriterSchema } from "@/lib/cutover/writerSchema";
@@ -237,20 +238,6 @@ async function evidenceOf(orderId: string, gid: string): Promise<ReturnEvidence 
   return row ? (row.payload as ReturnEvidence) : null;
 }
 
-/** Settled before the ledger, or by a `done` operation: the row's received unit is spent. */
-async function settledRows(ids: number[]): Promise<Set<number>> {
-  if (ids.length === 0) return new Set();
-  const rows = rowsOf(
-    await readQuery(sql`
-      SELECT p.id FROM productsorder p
-       WHERE p.id IN ${idListOf(ids)}
-         AND (p.refunded IS TRUE
-              OR EXISTS (SELECT 1 FROM settlement_operations o
-                          WHERE o.state = 'done' AND p.id = ANY (o.members)))`)
-  );
-  return new Set(rows.map((r) => Number(r.id)));
-}
-
 /**
  * The LIVE writer (final schema): an operator's decision recorded after the
  * cutover (`registration-ops record`). The parcel records its email language.
@@ -380,8 +367,7 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
          WHERE (SELECT string_agg(DISTINCT sl.submission_id::text, ',') FROM submission_lines sl
                   JOIN return_submissions s ON s.id = sl.submission_id
                  WHERE sl.productsorder_id = p.id AND ${holdsRow(sql`s`, sql`sl`, sql`p`)}) IS DISTINCT FROM x.owner
-            OR (p.refunded IS TRUE
-                OR EXISTS (SELECT 1 FROM settlement_operations o WHERE o.state = 'done' AND p.id = ANY (o.members))) <> x.settled
+            OR ${settledRow(sql`p`)} <> x.settled
             OR EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = p.id) <> x.disposed
             OR EXISTS (SELECT 1 FROM settlement_operations o JOIN return_submissions s ON s.id = o.submission_id AND ${isReconciled(sql`s`)}
                         WHERE o.state <> 'rejected' AND p.id = ANY (o.members)) <> x.reconciled),

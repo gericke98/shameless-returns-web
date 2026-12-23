@@ -107,6 +107,7 @@ const lineFacts = (id: number, over: any = {}) => ({
   newVariantId: null,
   credit: false,
   refunded: true,
+  settled: true,
   price: "50.00",
   quantity: 1,
   giftCardId: null,
@@ -746,6 +747,51 @@ describe("an approved payment is the amount Santi stated (D1/D2, 30 Oct)", () =>
        JOIN return_submissions s ON s.id = o.submission_id WHERE s.state = 'accepted'`);
     expect(ops).toEqual([{ kind: "root_refund", amount_cents: 2000 }]);
   });
+
+  // F-B8R3-4: the residual census (the list a person approves payments from)
+  // admits exactly the rows the approval writer accepts — the row's settled
+  // fact read with the ONE definition (lib/settlement/settled.ts) the writer uses.
+  it("F-B8R3-4: the census admits exactly the rows the approval writer accepts (settled and unsettled, unpaid and swap)", async () => {
+    shopify("CLOSED", 1, [30, 31, 32, 33]);
+    const exchangePaid = (id: number) => ({
+      productsorderId: id, lane: "exchange" as const, cls: "paid" as const, reason: "exchange order #500", returnStatus: "CLOSED",
+      evidence: {
+        lane: "exchange" as const, orderGid: "gid://shopify/Order/500", orderName: "#500", lineItemId: "gid://shopify/LineItem/9",
+        variantGid: "gid://shopify/ProductVariant/42", quantity: 1, unitCents: 3000, currency: "EUR",
+      },
+    });
+    await seedRow(30); // settled (refunded), unpaid
+    await seedRow(31, { refunded: false }); // unsettled, unpaid
+    await seedRow(32, { action: "CAMBIO", newVariant: "42", refunded: false }); // unsettled, a cheaper exchange
+    await seedRow(33, { action: "CAMBIO", newVariant: "42", refunded: false }); // settled by its done exchange operation
+    await write([{ id: 33, c: exchangePaid(33), over: { action: "CAMBIO", newVariantId: "42", refunded: false } }], "CAMBIO");
+    const classified = new Map<number, any>([[30, unpaid(30)], [31, unpaid(31)], [32, exchangePaid(32)], [33, exchangePaid(33)]]);
+    const { settledRows } = await import("@/lib/settlement/settled");
+    const { residualCensusRecord } = await import("@/lib/settlement/reconcile");
+    const settled = await settledRows([30, 31, 32, 33]);
+    expect(Array.from(settled).sort()).toEqual([30, 33]);
+    const refunded = new Set((await q(`SELECT id FROM productsorder WHERE refunded IS TRUE`)).map((r: any) => Number(r.id)));
+    const records = [30, 31, 32, 33].map((id) =>
+      residualCensusRecord(lineFacts(id, { refunded: refunded.has(id), settled: settled.has(id) }), classified.get(id))
+    );
+    expect(records.map((r) => [r.productsorderId, r.admits, r.basis, r.reason])).toEqual([
+      [30, true, "unpaid", null],
+      [31, false, null, "unsettled: dispose it (D1 = B)"],
+      [32, false, null, "unsettled: dispose it (D1 = B)"],
+      [33, true, "swap", null],
+    ]);
+    // The writer on every census row: every admitted row is accepted; every
+    // refused one is refused by the writer's own `unsettled-row` — never an
+    // admitted row refused for being unsettled.
+    for (const r of records) {
+      // A refused row is tried with the basis its class would claim.
+      const basis = r.basis ?? (classified.get(r.productsorderId).cls === "unpaid" ? "unpaid" : "swap");
+      const cap = r.capCents ?? 2000;
+      const result = await approve(r.productsorderId, { basis, amountCents: cap, capCents: cap });
+      if (r.admits) expect(result).toMatchObject({ ok: true });
+      else expect(result).toEqual({ ok: false, held: `unsettled-row:${r.productsorderId}` });
+    }
+  });
 });
 
 // Concern 6: a confirmed line with no Shopify return is listed as needs-human
@@ -908,7 +954,7 @@ describe("line totals round once on the approval path (Codex #7)", () => {
     await seedRow(44);
     await q(`UPDATE productsorder SET price = '15.505', quantity = 2 WHERE id = 44`);
     const { approvalBasisOf } = await import("@/lib/settlement/reconcile");
-    const basis = approvalBasisOf({ price: "15.505", quantity: 2 }, { productsorderId: 44, lane: "refund", cls: "unpaid", reason: "", returnStatus: "CLOSED" });
+    const basis = approvalBasisOf({ price: "15.505", quantity: 2, settled: true }, { productsorderId: 44, lane: "refund", cls: "unpaid", reason: "", returnStatus: "CLOSED" });
     expect(basis).toEqual({ ok: true, basis: "unpaid", capCents: 3101 });
     const { recordApprovedLegacySubmission } = await import("@/lib/settlement/legacy");
     expect(await recordApprovedLegacySubmission(sys, [approval(44, { amountCents: 3102, capCents: 3101 })])).toMatchObject({ ok: false });

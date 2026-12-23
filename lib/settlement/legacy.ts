@@ -39,6 +39,7 @@ import {
   type LegacyOrder,
 } from "./legacyTerms";
 import { liveParcelOfRow } from "@/lib/parcels/legacyParcel";
+import { settledRow, settledRows } from "./settled";
 import { censusReadLock, orderLock, rowHolders, rowLocks, withFrozenMembers } from "@/lib/parcels/locks";
 import { withFrozenReturnMethod } from "@/lib/parcels/frozenReturnMethod";
 import { holdStartStatement } from "@/lib/stockHolds/start";
@@ -140,17 +141,6 @@ async function disposedRows(ids: number[]): Promise<Map<number, string>> {
     sql`SELECT productsorder_id, disposition FROM line_dispositions WHERE productsorder_id IN ${idListOf(ids)}`
   );
   return new Map((result?.rows ?? result ?? []).map((r: any) => [Number(r.productsorder_id), String(r.disposition)]));
-}
-
-/** Settled before the ledger (`refunded`), or by a `done` operation. */
-async function settledRows(ids: number[]): Promise<Set<number>> {
-  if (ids.length === 0) return new Set();
-  const result: any = await readQuery(sql`
-    SELECT p.id FROM productsorder p
-     WHERE p.id IN ${idListOf(ids)}
-       AND (p.refunded IS TRUE
-            OR EXISTS (SELECT 1 FROM settlement_operations o WHERE o.state = 'done' AND p.id = ANY (o.members)))`);
-  return new Set((result?.rows ?? result ?? []).map((r: any) => Number(r.id)));
 }
 
 /**
@@ -352,9 +342,7 @@ async function acceptApproved(
                               AND p.return_line_item_id = l.return_line_item_id AND p.quantity = l.quantity) = ${n},
                            ${refusal("row-changed")})`,
     sql`SELECT assert_true((SELECT count(*) FROM productsorder p
-                            WHERE p.id IN ${idListOf(ids)}
-                              AND (p.refunded IS TRUE
-                                   OR EXISTS (SELECT 1 FROM settlement_operations o WHERE o.state = 'done' AND p.id = ANY (o.members)))) = ${n},
+                            WHERE p.id IN ${idListOf(ids)} AND ${settledRow(sql`p`)}) = ${n},
                            ${refusal("unsettled-row")})`,
     sql`SELECT assert_true(${noOwningSubmission(ids)}, ${refusal("already-in-submission")})`,
     sql`SELECT assert_true(${noLineDisposition(ids)}, ${refusal("row-disposed")})`,

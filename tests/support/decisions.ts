@@ -57,12 +57,19 @@ export async function censusFactsOf(run: Run, productsorderId: number, extra: Re
     )
   );
   if (!r) throw new Error(`no row ${productsorderId}`);
+  // F-B8R3-4: the row's settled fact, read with the ONE definition (lib/settlement/settled.ts).
+  const { settledRow } = await import("@/lib/settlement/settled");
+  const { sql } = await import("drizzle-orm");
+  const { PgDialect } = await import("drizzle-orm/pg-core");
+  const settledSql = new PgDialect().sqlToQuery(settledRow(sql.raw("p"))).sql;
+  const [s] = rowsOfAny(await run(`SELECT ${settledSql} AS settled FROM productsorder p WHERE p.id = $1`, [productsorderId]));
   const { residualCensusFacts } = await import("@/lib/settlement/reconcile");
   const facts = residualCensusFacts(
     {
       orderId: String(r.order_id), returnId: r.return_id ?? null, returnLineItemId: r.return_line_item_id ?? null,
       lineItemId: String(r.line_item), action: r.action ?? null, newVariantId: r.new_variant_id ?? null,
-      credit: r.credit === true, refunded: r.refunded === true, price: String(r.price), quantity: Number(r.quantity), isReplacement: false,
+      credit: r.credit === true, refunded: r.refunded === true, settled: s?.settled === true, price: String(r.price), quantity: Number(r.quantity),
+      isReplacement: false,
     },
     { lane: null as any, cls: "fixture" as any, returnStatus: null as any, moneyEffects: [], unattributed: [] } as any
   );

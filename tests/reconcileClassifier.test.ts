@@ -32,6 +32,7 @@ const line = (over: Partial<LineFacts> = {}): LineFacts => ({
   newVariantId: null,
   credit: false,
   refunded: true,
+  settled: true,
   price: "50.00",
   quantity: 1,
   giftCardId: null,
@@ -327,6 +328,40 @@ describe("R2: the approval a line admits — never an amount", () => {
     const l = { ...line(), productsorderId: 1, orderId: "100" };
     expect(residualCensusRecord(l, exchangePaid(3000))).toMatchObject({ admits: true, basis: "swap", capCents: 2000, cls: "paid" });
     expect(residualCensusRecord(l, exchangePaid(6200))).toMatchObject({ admits: false, basis: null, capCents: null });
+  });
+
+  // F-B8R3-4: the census offers for payment exactly what the approval writer
+  // accepts (lib/settlement/legacy.ts `unsettled-row`): an unsettled row admits
+  // no approval, whatever its class (D1 = B: it is disposed, never paid).
+  describe("F-B8R3-4: an unsettled row admits no approval", () => {
+    const unpaidC = { productsorderId: 1, lane: "refund" as const, cls: "unpaid" as const, reason: "none", returnStatus: "CLOSED" };
+    const unsettled = { ...line({ refunded: false, settled: false }), productsorderId: 1, orderId: "100" };
+    it("an unsettled unpaid row → admits=false, told to dispose it", async () => {
+      const { residualCensusRecord } = await import("@/lib/settlement/reconcile");
+      expect(approvalBasisOf(unsettled, unpaidC)).toEqual({ ok: false, reason: "unsettled: dispose it (D1 = B)" });
+      expect(residualCensusRecord(unsettled, unpaidC)).toMatchObject({
+        admits: false, basis: null, capCents: null, cls: "unpaid", reason: "unsettled: dispose it (D1 = B)",
+      });
+    });
+    it("a settled unpaid row → admits=true, basis unpaid (as before)", async () => {
+      const { residualCensusRecord } = await import("@/lib/settlement/reconcile");
+      const settled = { ...line({ refunded: true, settled: true }), productsorderId: 1, orderId: "100" };
+      expect(residualCensusRecord(settled, unpaidC)).toMatchObject({ admits: true, basis: "unpaid", capCents: 5000, reason: null });
+      // Settled by a done operation alone (refunded not set) is settled too.
+      const byOp = { ...line({ refunded: false, settled: true }), productsorderId: 1, orderId: "100" };
+      expect(residualCensusRecord(byOp, unpaidC)).toMatchObject({ admits: true, basis: "unpaid", capCents: 5000 });
+    });
+    it("an unsettled cheaper exchange (swap) → admits=false", async () => {
+      const { residualCensusRecord } = await import("@/lib/settlement/reconcile");
+      expect(residualCensusRecord(unsettled, exchangePaid(3000))).toMatchObject({
+        admits: false, basis: null, reason: "unsettled: dispose it (D1 = B)",
+      });
+    });
+    it("the settled fact is one of the census's material facts", async () => {
+      const { residualCensusFacts } = await import("@/lib/settlement/reconcile");
+      expect(residualCensusFacts(unsettled, unpaidC)).toMatchObject({ refunded: false, settled: false });
+      expect(residualCensusFacts(line(), unpaidC)).toMatchObject({ settled: true });
+    });
   });
 
   it("the invalid-input guard refuses only an invalid line; valid amounts keep exactly their values", () => {

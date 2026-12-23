@@ -70,6 +70,7 @@ import { milestoneKey, type JourneyMilestone } from "@/lib/registrationFacts";
 import { acceptTrackingNumber } from "@/lib/trackingNumber";
 import type { TrackingKey } from "@/lib/trackingUpdate";
 import { importLegacyParcel, recordLegacyParcel, type ManifestLine } from "./legacyParcel";
+import { settledRow } from "@/lib/settlement/settled";
 import { amphoraOrderIdFromShopifyId } from "@/lib/server/amphora";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -804,7 +805,10 @@ export async function recordResidualCensusRun(
                 AND (n.r ->> 'credit')::boolean = (v.facts ->> 'credit')::boolean
                 AND (n.r ->> 'refunded')::boolean = (v.facts ->> 'refunded')::boolean
                 AND n.r ->> 'price' IS NOT DISTINCT FROM v.facts ->> 'price'
-                AND (n.r ->> 'quantity')::integer = (v.facts ->> 'quantity')::integer)),
+                AND (n.r ->> 'quantity')::integer = (v.facts ->> 'quantity')::integer
+                -- F-B8R3-4: the settled fact the admission was decided on, by the one definition.
+                AND (v.facts ->> 'settled')::boolean IS NOT DISTINCT FROM
+                    (SELECT ${settledRow(sql`sp`)} FROM productsorder sp WHERE sp.id = v.productsorder_id))),
           ${`census-observed-changed:${id}`})`,
     sql`INSERT INTO residual_census (run_id, productsorder_id, order_id, admits, basis, cap_cents, class, reason, facts, persisted_facts, classified_by)
         SELECT ${id}::uuid, v.productsorder_id, v.order_id, v.admits, v.basis, v.cap_cents, v.class, v.reason, v.facts,

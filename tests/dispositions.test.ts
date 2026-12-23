@@ -466,6 +466,123 @@ describe("the one disposition contract on PGlite", () => {
       expect(await counts()).toEqual({ lines: 0, parcels: 0 });
     });
   });
+
+  // F-B8R3-3 part 2 (Codex review finding 1): a file holds only independent
+  // decisions — by explicit stable ids — so its dry run equals its write.
+  describe("a decision file holds only independent decisions", () => {
+    const counts = async () =>
+      (await q(`SELECT (SELECT count(*)::int FROM line_dispositions) AS lines, (SELECT count(*)::int FROM parcel_dispositions) AS parcels`))[0];
+    const history = () => q(`INSERT INTO notification_history (order_id, key, nudge_stage, source) VALUES ('100', 'received', 0, 'orders')`);
+    const notification = () => decisionOf({ kind: "notification", order_id: "100", key: "received" }, "unbindable");
+    const label = async (disposition: string, carried: string[], facts: Record<string, unknown> = {}) =>
+      decisionOf({ kind: "label", order_id: "100", subject_id: "7", carried_returns: carried }, disposition, {
+        facts: { reviewed: await captured(active.pg, "label", "7"), ...facts },
+      });
+    const amphora = async (disposition: string, facts: Record<string, unknown> = {}) =>
+      decisionOf({ kind: "amphora_record", order_id: "100", subject_id: "RET 9", carried_returns: [R2] }, disposition, {
+        facts: { reviewed: await captured(active.pg, "amphora_record", "RET 9"), ...facts },
+      });
+    /** Both modes refuse the whole file with exactly `codes`, and nothing is written. */
+    const refusedInBothModes = async (text: string, codes: string[]) => {
+      const before = await counts();
+      for (const write of [false, true]) {
+        const out = await disposeText(text, write);
+        expect(out).toEqual([{ decisionId: "", target: "(file)", result: `refused: ${codes.join("; ")}`, refused: codes }]);
+        expect(await counts()).toEqual(before);
+      }
+    };
+
+    const cases: Array<[string, () => Promise<{ text: string; codes: string[] }>]> = [
+      ["the same row twice", async () => {
+        const a = await rowDecision(active.pg, 1, "no-payment-decided");
+        const b = await rowDecision(active.pg, 1, "paid-outside");
+        return { text: fileOf(a, b), codes: ["decision-file-same-target:row:1"] };
+      }],
+      ["the same subject twice (review case 1)", async () => ({
+        text: fileOf(returnDecision(R1, "closed-without-refund"), returnDecision(R1, "never-shipped")),
+        codes: [`decision-file-same-target:shopify_return:${R1}`],
+      })],
+      ["the same notification twice", async () => {
+        await history();
+        return { text: fileOf(notification(), notification()), codes: ["decision-file-same-target:notification:100"] };
+      }],
+      ["a label carrying a return disposed in the same file (review case 2)", async () => ({
+        text: fileOf(returnDecision(R1, "closed-without-refund"), await label("closed-return-parcel", [R1], { carrier_evidence: carrier("PQ7", "delivered") })),
+        codes: [`decision-file-depends:label:7:carried:${R1}`],
+      })],
+      ["a duplicate whose twin is disposed in the same file", async () => {
+        await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ('100', 'amphora_record', 'RET 10', $1::jsonb)`, [
+          JSON.stringify({ id: "RET 10", order_id: "SHP 100", carrier_number: "1Z9", items: [] }),
+        ]);
+        const twin = decisionOf({ kind: "amphora_record", order_id: "100", subject_id: "RET 10", carried_returns: [R2] }, "historical-settled", {
+          facts: { reviewed: await captured(active.pg, "amphora_record", "RET 10") },
+        });
+        const dup = await amphora("duplicate-record", { duplicate_of: { subject_kind: "amphora_record", subject_id: "RET 10" } });
+        return { text: fileOf(twin, dup), codes: ["decision-file-depends:amphora_record:RET 9:duplicate_of:amphora_record:RET 10"] };
+      }],
+    ];
+
+    it.each(cases.map(([name, setup]) => ({ name, setup })))("$name: refused before anything runs, in both modes, writing nothing", async ({ setup }) => {
+      const { text, codes } = await setup();
+      await refusedInBothModes(text, codes);
+    });
+
+    it("a file of independent decisions still runs: the dry run would dispose each, the write disposes each", async () => {
+      await history();
+      const file = fileOf(
+        await rowDecision(active.pg, 2, "no-payment-decided"),
+        returnDecision(R1, "closed-without-refund"),
+        returnDecision(R2, "never-shipped"),
+        notification()
+      );
+      const before = await counts();
+      const dry = await disposeText(file, false);
+      expect(dry.map((o) => o.result)).toEqual([
+        expect.stringMatching(/^would dispose row 2 /),
+        expect.stringMatching(/^would dispose shopify_return gid:\/\/shopify\/Return\/1 /),
+        expect.stringMatching(/^would dispose shopify_return gid:\/\/shopify\/Return\/2 /),
+        expect.stringMatching(/^would dispose notification 100 /),
+      ]);
+      expect(await counts()).toEqual(before);
+      const wet = await disposeText(file, true);
+      expect(wet.map((o) => o.result)).toEqual([
+        "disposed row 2 as no-payment-decided",
+        `disposed shopify_return ${R1} as closed-without-refund`,
+        `disposed shopify_return ${R2} as never-shipped`,
+        "disposed notification 100 as unbindable",
+      ]);
+    });
+
+    /** Run one file: the dry run's outcome per decision equals the write's (would dispose ↔ disposed; the same refusal). */
+    const dryEqualsWrite = async (text: string) => {
+      const before = await counts();
+      const dry = await disposeText(text, false);
+      expect(await counts()).toEqual(before);
+      const wet = await disposeText(text, true);
+      expect(dry.map((o) => [o.decisionId, o.refused])).toEqual(wet.map((o) => [o.decisionId, o.refused]));
+      dry.forEach((o, n) => {
+        if (o.refused.length === 0) {
+          expect(o.result).toMatch(/^would dispose /);
+          expect(wet[n].result).toMatch(/^disposed /);
+        }
+      });
+      return wet;
+    };
+
+    it("review case 1 in two files, in order: each file's dry run equals its write", async () => {
+      const first = returnDecision(R1, "closed-without-refund");
+      const second = returnDecision(R1, "never-shipped");
+      expect((await dryEqualsWrite(fileOf(first)))[0].refused).toEqual([]);
+      expect((await dryEqualsWrite(fileOf(second)))[0].refused).toEqual([`subject-already-disposed:shopify_return:${R1}`]);
+    });
+
+    it("review case 2 in two files, in order: both succeed, each file's dry run equals its write", async () => {
+      const ret = returnDecision(R1, "closed-without-refund");
+      const parcel = await label("closed-return-parcel", [R1], { carrier_evidence: carrier("PQ7", "delivered") });
+      expect((await dryEqualsWrite(fileOf(ret)))[0].result).toBe(`disposed shopify_return ${R1} as closed-without-refund`);
+      expect((await dryEqualsWrite(fileOf(parcel)))[0].result).toBe("disposed label 7 as closed-return-parcel");
+    });
+  });
 });
 
 // ── the races, on two real connections ───────────────────────────────────────

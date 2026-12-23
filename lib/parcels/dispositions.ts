@@ -34,6 +34,7 @@ import { readQuery, writeDb } from "@/db/drizzle";
 import type { SystemTarget } from "@/lib/server/identity";
 import { isReconciled } from "@/lib/submissionStates";
 import { censusReadLock, MEMBERSHIP_CHANGED, orderLock, rowHolders, rowLocks, withFrozenMembers } from "./locks";
+import { settledRow } from "@/lib/settlement/settled";
 import { assertVerdict, isMappedTrackingKey, subjectRegistrations, verdictNow } from "./cutover";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -245,7 +246,56 @@ function physicalFactProblems(disposition: string, facts: Record<string, unknown
   return problems;
 }
 
-/** The decision file: one decision, or an array of them. */
+/** A decision's target by its stable ids — the key a later decision in the same file could read. */
+const targetKey = (t: DispositionTarget): readonly [string, string] =>
+  t.kind === "row" ? ["row", String(t.productsorder_id)] : t.kind === "notification" ? ["notification", t.order_id] : [t.kind, t.subject_id];
+const keyOf = (k: readonly [string, string]) => JSON.stringify(k);
+const nameOf = (k: readonly [string, string]) => `${k[0]}:${k[1]}`;
+
+/**
+ * F-B8R3-3 (Codex finding 1): a file holds only INDEPENDENT decisions, so its
+ * dry run (which cannot see the write's earlier effects — the database takes
+ * only non-interactive transactions, db/transactions.ts) equals its write.
+ * Every verdict read of line_dispositions / parcel_dispositions that another
+ * decision could change is by one of these explicit ids:
+ *   - the target itself (row-already-disposed, subject-already-disposed,
+ *     notification-already-disposed) — the same target twice;
+ *   - a physical parcel's carried returns (carried-return-not-disposed);
+ *   - a duplicate record's twin (duplicate-unproven).
+ * (decision-id-reused reads by decision_id: a repeated id is refused above.)
+ * Dependent decisions go in separate files, run in order.
+ */
+function dependencyProblems(decisions: readonly DispositionDecision[]): string[] {
+  const problems: string[] = [];
+  const counts = new Map<string, number>();
+  const names = new Map<string, string>();
+  for (const d of decisions) {
+    const k = targetKey(d.target);
+    counts.set(keyOf(k), (counts.get(keyOf(k)) ?? 0) + 1);
+    names.set(keyOf(k), nameOf(k));
+  }
+  counts.forEach((n, k) => {
+    if (n > 1) problems.push(`decision-file-same-target:${names.get(k)}`);
+  });
+  /** Another decision of the file targets `k`. */
+  const targetedByAnother = (k: readonly [string, string], own: readonly [string, string]) =>
+    (counts.get(keyOf(k)) ?? 0) - (keyOf(k) === keyOf(own) ? 1 : 0) > 0;
+  for (const d of decisions) {
+    const t = d.target;
+    if (t.kind !== "label" && t.kind !== "amphora_record") continue;
+    const own = targetKey(t);
+    for (const gid of t.carried_returns) {
+      if (targetedByAnother(["shopify_return", gid], own)) problems.push(`decision-file-depends:${nameOf(own)}:carried:${gid}`);
+    }
+    const twin = d.disposition === "duplicate-record" ? (d.facts as { duplicate_of?: { subject_kind: string; subject_id: string } }).duplicate_of : undefined;
+    if (twin && targetedByAnother([twin.subject_kind, twin.subject_id], own)) {
+      problems.push(`decision-file-depends:${nameOf(own)}:duplicate_of:${twin.subject_kind}:${twin.subject_id}`);
+    }
+  }
+  return problems;
+}
+
+/** The decision file: one decision, or an array of independent ones (`dependencyProblems`). */
 export function parseDecisionFile(text: string): { ok: true; decisions: DispositionDecision[] } | { ok: false; problems: string[] } {
   let raw: unknown;
   try {
@@ -264,6 +314,7 @@ export function parseDecisionFile(text: string): { ok: true; decisions: Disposit
   });
   const ids = decisions.map((d) => d.decision_id);
   if (new Set(ids).size !== ids.length) problems.push("a decision_id appears twice in the file");
+  if (problems.length === 0) problems.push(...dependencyProblems(decisions));
   return problems.length ? { ok: false, problems } : { ok: true, decisions };
 }
 
@@ -552,14 +603,13 @@ export function subjectDispositionVerdict(decision: DispositionDecision): SQL {
     if (decision.disposition === "historical-settled") {
       // Affirmative evidence of a historically settled parcel: every return it
       // carried has rows on this order, and every one of them is settled
-      // (refunded, or in a done settlement operation).
+      // (`settledRow`, the one definition: refunded, or in a done settlement operation).
       checks.push([
         sql`${replay} OR NOT EXISTS (
               SELECT 1 FROM ${list} c
                WHERE NOT EXISTS (SELECT 1 FROM productsorder p WHERE p.order_id = ${t.order_id} AND p.return_id = c.gid)
                   OR EXISTS (SELECT 1 FROM productsorder p
-                              WHERE p.order_id = ${t.order_id} AND p.return_id = c.gid AND p.refunded IS NOT TRUE
-                                AND NOT EXISTS (SELECT 1 FROM settlement_operations o WHERE o.state = 'done' AND p.id = ANY (o.members))))`,
+                              WHERE p.order_id = ${t.order_id} AND p.return_id = c.gid AND NOT ${settledRow(sql`p`)}))`,
         `historical-settled-unproven:${kind}:${id}`,
       ]);
     }

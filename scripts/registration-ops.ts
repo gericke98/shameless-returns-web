@@ -22,7 +22,10 @@
  *                         REVIEWED decisions (lib/parcels/dispositions.ts): a row, a
  *                         Shopify return, an Amphora record, a label or a mapped
  *                         notification; each with its own decision_id (replay: the same
- *                         id and decision is "already recorded"; anything else refuses)
+ *                         id and decision is "already recorded"; anything else refuses).
+ *                         A file holds only independent decisions; dependent ones (the
+ *                         same target, a carried return, a duplicate's twin) go in
+ *                         separate files, each run dry then --write before the next
  *   allocate              --registration <id> --sku <sku> --rows <po,po>  (each row's whole quantity) --by --evidence
  *   awaiting-registration --registration <id> --by
  *   release-stale         --submission <id> --by

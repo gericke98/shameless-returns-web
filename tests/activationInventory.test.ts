@@ -517,6 +517,37 @@ describe("pickup populations (P1–P7)", () => {
     expect(items(inv, "pickup-reader-items")).toEqual([`${r}:API 1-REP`, `${r}:CHN 9`, `${r}:SHP 1`]);
   });
 
+  it("§5.7 (D2): revocation removes the grant from the signed inventory, while the version it approved stays an unsigned blocker", async () => {
+    const { judgeActivation } = await activation();
+    await q(`INSERT INTO pickup_policy (id, open_from, set_by) VALUES (1, '2026-12-21T00:00:00Z', 'santi')`);
+    await q(`INSERT INTO pickup_standing_approvals (id, granted_by) VALUES ($1, 'santi')`, [uuid(1)]);
+    await order("SHP 1");
+    const ent = await entitlement(2, "SHP 1");
+    const approved = await proposal(3, ent, "approved");
+    await q(`UPDATE pickup_proposals SET standing_approval_id = $1, approved_at = now() WHERE id = $2`, [uuid(1), approved]);
+    // The person signs the policy, the grant and the live order, NOT the approved version (it is unwanted).
+    const record = {
+      signedBy: "santi",
+      evidence: "e",
+      expected: {
+        "pickup-authorities": { why: "go-live", ids: ["policy:1", `grant:${uuid(1)}`] },
+        "pickup-live-orders": { why: "read on", ids: ["SHP 1"] },
+      },
+    };
+    const blocked = judgeActivation(await take(), record);
+    expect(blocked.unexpected).toEqual([expect.objectContaining({ population: "pickup-notice-proposals", id: approved })]);
+    // Revoking the standing approval (prospective): the grant leaves, the approved version does not.
+    await q(`UPDATE pickup_standing_approvals SET revoked_by = 'santi', revoked_at = now() WHERE id = $1`, [uuid(1)]);
+    const inv = await take();
+    expect(items(inv, "pickup-authorities")).toEqual(["policy:1"]);
+    expect(items(inv, "pickup-notice-proposals")).toEqual([approved]);
+    expect(await q(`SELECT state, standing_approval_id::text AS sa FROM pickup_proposals`)).toEqual([{ state: "approved", sa: uuid(1) }]);
+    const after = judgeActivation(inv, record);
+    expect(after.gone).toEqual([{ population: "pickup-authorities", id: `grant:${uuid(1)}` }]);
+    expect(after.unexpected).toEqual([expect.objectContaining({ population: "pickup-notice-proposals", id: approved })]);
+    expect(after.pass).toBe(false);
+  });
+
   // §5.6: each communication the pickup cron produces is owned by a source
   // population BEFORE anything is queued (zero outbox rows); once queued, its
   // pending delivery is covered by queued-communications on its own.

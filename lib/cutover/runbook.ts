@@ -350,7 +350,13 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     runs: `${TSX} scripts/f4-activation-inventory.ts --draft <cutover-record.json>; a person reviews every item, removes what must not run (and gives it its native disposition), signs it (by, evidence); then --expected <cutover-record.json>`,
     // The pickup populations read drizzle/0016c's tables: proven, not assumed.
     needs: [M.m0033, M.m0016c],
-    checks: "D4-A: every cron's executable population read completely; every item named in the signed record; Rev 4: no undecided ownership (postconditions j and l)",
+    // Plan 2026-12-23 §5.7 (D2 = A): no withdrawal verb; the consequence of a
+    // standing-approval revocation is stated here, where the person signs.
+    checks:
+      "D4-A: every cron's executable population read completely; every item named in the signed record; Rev 4: no undecided ownership (postconditions j and l). " +
+      "Pickup approvals (D2): sign an approved pickup version (pickup-notice-proposals) ONLY if it is meant to remain eligible to send on resume; " +
+      "revoking the standing approval (scripts/pickup-admin.ts standing --revoke) stops automatic approval of FUTURE versions only — versions already approved keep their approval and stay individually inventoried; " +
+      "an unwanted approved version with no legitimate native disposition (superseded by new evidence, link or stage; accepted, rejected or uncertain by its own send) keeps resume blocked — never the email switch, never fabricated evidence",
     aborts: "exit ≠ 0: an unnamed executable item, an incomplete population, a paid-state submission with no bound payment, or a mapped notification neither bound nor disposed",
   },
   {

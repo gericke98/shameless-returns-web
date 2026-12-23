@@ -134,6 +134,15 @@ describe("the F4 cutover runbook (D1-A)", () => {
     }
   });
 
+  it("plan 2026-12-23 §5.7 (D2): the activation inventory states what revoking the standing approval does and does not do", () => {
+    const step = CUTOVER_RUNBOOK[stepAt("activation-inventory")] as Extract<RunbookStep, { kind: "step" }>;
+    expect(step.checks).toMatch(/sign an approved pickup version \(pickup-notice-proposals\) ONLY if it is meant to remain eligible/);
+    expect(step.checks).toMatch(/stops automatic approval of FUTURE versions only/);
+    expect(step.checks).toMatch(/versions already approved keep their approval and stay individually inventoried/);
+    expect(step.checks).toMatch(/an unwanted approved version with no legitimate native disposition .* keeps resume blocked/);
+    expect(step.checks).toMatch(/never the email switch, never fabricated evidence/);
+  });
+
   it("finds a step placed after the migration it must precede", () => {
     const i = stepAt("tracking-collisions");
     const moved = [...CUTOVER_RUNBOOK];

@@ -244,3 +244,58 @@ describe("one budget from the handler's first line (§5.2)", () => {
     expect((await run()).proposals).toMatchObject({ proposed: 1, exhausted: false });
   });
 });
+
+describe("its communications: once each, by Madrid date, classified (§5.6)", () => {
+  const count = async (key: string) => (await q(`SELECT count(*)::int AS n FROM ops_alerts WHERE dedupe_key = '${key}'`))[0].n;
+
+  it("coverage is alerted once per run, the morning digest once per run, and a delivered alert is never queued again", async () => {
+    at("2026-12-20T10:00:00Z"); // 11:00 Madrid
+    amphoraAnswers([], { "SHP 1": amphoraOrder(1) });
+    await store.recordDiscovered(cap, [{ ...facts(1), createdAt: "2026-12-18T10:00:00Z" }], OPEN_FROM);
+    const first = await run();
+    const runId = first.coverage.runId;
+    expect(first.coverage).toMatchObject({ startedAt: null, total: 1, pending: 1 });
+    await run();
+    expect(await count(`pickup-coverage:${runId}`)).toBe(1);
+    // The outbox delivered it; the next run still finds the marker and queues nothing.
+    await env.pg.query(`UPDATE ops_alerts SET accepted_at = now()`);
+    await run();
+    expect(await count(`pickup-coverage:${runId}`)).toBe(1);
+    // The Mac reads the parcel: coverage complete, the digest goes out once.
+    await waitingParcel(1);
+    await run();
+    await run();
+    expect(await count(`pickup:${runId}`)).toBe(1);
+    expect(await alerts()).toEqual([`pickup-coverage:${runId}`, `pickup:${runId}`]);
+  });
+
+  it("the evening digest is keyed by the Madrid date: none after Madrid midnight, the next one the next Madrid evening", async () => {
+    const { sendDigestKey } = await import("@/lib/pickup/selections");
+    vi.stubEnv("PICKUP_EMAILS_ENABLED", "false");
+    at("2026-12-20T20:30:00Z"); // 21:30 Madrid on the 20th
+    await run();
+    await run();
+    expect(await count(sendDigestKey("2026-12-20"))).toBe(1);
+    at("2026-12-20T23:30:00Z"); // 00:30 Madrid on the 21st (still the 20th in UTC)
+    expect((await run()).hour).toBe(0);
+    expect((await alerts()).filter((k) => k.startsWith("pickup-sent:"))).toEqual(["pickup-sent:2026-12-20"]);
+    at("2026-12-21T20:30:00Z");
+    await run();
+    expect((await alerts()).filter((k) => k.startsWith("pickup-sent:"))).toEqual(["pickup-sent:2026-12-20", "pickup-sent:2026-12-21"]);
+  });
+
+  it("a step that throws is classified as that step's failure, once per Madrid date, and the other steps still run", async () => {
+    at("2026-12-20T05:00:00Z"); // 06:00 Madrid
+    await env.pg.exec(`ALTER TABLE parcel_reviews RENAME TO parcel_reviews_away`);
+    try {
+      const report = await run();
+      expect(report.abandoned).toMatch(/^failed: /);
+      expect(report.aged).toMatch(/^failed: /);
+      expect(report.discovered).toMatchObject({ status: "complete" });
+      await run();
+    } finally {
+      await env.pg.exec(`ALTER TABLE parcel_reviews_away RENAME TO parcel_reviews`);
+    }
+    expect(await alerts()).toEqual(["pickup-step-failed:abandoned:2026-12-20", "pickup-step-failed:aged:2026-12-20"]);
+  });
+});

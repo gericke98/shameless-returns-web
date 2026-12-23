@@ -421,6 +421,22 @@ export const WRITERS: ReadonlyArray<{ table: string; writers: string; listedBy: 
 export const ALERT_PRODUCERS: Readonly<Record<string, readonly PopulationId[] | "request">> = {
   "app/api/client-error/route.ts": "request",
   "app/api/cron/amphora-sync/route.ts": ["registrations-to-refresh", "stale-proposals", "pay-links"],
+  // Plan 2026-12-23 §5.6: the union of what each of its communications is
+  // about — step failures (the step's own population), discovery unreadable
+  // and the missing daily run (P1), reread unreadable or missing ids (P2),
+  // incomplete coverage (P3, P4), the morning digest (P2, P3, P4, P5, P7), the
+  // evening digest (P5, P6; P1 for a day with nothing dispatched), budget
+  // exhaustion (proposals: P2; dispatch: P5). Pending delivery of any of them
+  // is queued-communications, as for every producer.
+  "app/api/cron/pickup/route.ts": [
+    "pickup-authorities",
+    "pickup-live-orders",
+    "pickup-reader-runs",
+    "pickup-reader-items",
+    "pickup-notice-proposals",
+    "pickup-dispatched-attempts",
+    "pickup-open-reviews",
+  ],
   "app/api/cron/receipt-shortfalls/route.ts": ["receipt-sweep-parcels", "open-shortfalls", "open-investigations"],
   "app/api/webhooks/amphora/route.ts": "request",
   "app/api/webhooks/stripe/route.ts": "request",

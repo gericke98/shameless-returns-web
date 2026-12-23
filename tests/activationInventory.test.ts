@@ -516,4 +516,75 @@ describe("pickup populations (P1–P7)", () => {
     expect(items(inv, "pickup-live-orders")).toEqual(["API 1-REP", "CHN 9", "SHP 1"]);
     expect(items(inv, "pickup-reader-items")).toEqual([`${r}:API 1-REP`, `${r}:CHN 9`, `${r}:SHP 1`]);
   });
+
+  // §5.6: each communication the pickup cron produces is owned by a source
+  // population BEFORE anything is queued (zero outbox rows); once queued, its
+  // pending delivery is covered by queued-communications on its own.
+  describe("its communications' sources (§5.6)", () => {
+    const ROUTE = "app/api/cron/pickup/route.ts";
+    const policy = () => q(`INSERT INTO pickup_policy (id, open_from, set_by) VALUES (1, '2026-12-21T00:00:00Z', 'santi')`);
+    const cases: Array<[string, () => Promise<unknown>, string, string[]]> = [
+      ["discovery unreadable, and the missing daily run", policy, `evidence-incomplete:pickup:amphora-orders-discovery:unreadable:${TODAY}`, ["pickup-authorities"]],
+      ["reread unreadable or missing ids", () => order("SHP 1", { stage: "unshipped" }), `pickup-reread-missing:${TODAY}`, ["pickup-live-orders"]],
+      ["incomplete coverage", async () => {
+        await order("SHP 1");
+        await item(await run(1, TODAY, "mac"), "SHP 1", "pending");
+      }, `pickup-coverage:${uuid(1)}`, ["pickup-live-orders", "pickup-reader-runs", "pickup-reader-items"]],
+      ["the morning digest of a complete run", async () => {
+        await order("SHP 1", { stage: "review" });
+        await item(await run(1, TODAY, "mac"), "SHP 1", "observed");
+        await review(2, "SHP 1", "carrier_reference_changed");
+      }, `pickup:${uuid(1)}`, ["pickup-reader-runs", "pickup-reader-items", "pickup-open-reviews"]],
+      ["the evening digest", async () => {
+        await order("SHP 1", { stage: "closed" });
+        const ent = await entitlement(1, "SHP 1", "first", "spent");
+        await attempt(3, await proposal(2, ent, "accepted", { dispatchedAt: "2026-12-23T10:00:00Z" }), "2026-12-23T10:00:00Z", "accepted");
+      }, `pickup-sent:${TODAY}`, ["pickup-dispatched-attempts"]],
+      ["a step that failed (abandoned-dispatch settlement)", async () => {
+        await order("SHP 1", { stage: "closed" });
+        const ent = await entitlement(1, "SHP 1");
+        await attempt(3, await proposal(2, ent, "dispatched", { dispatchedAt: "2026-12-20T10:00:00Z" }), "2026-12-20T10:00:00Z", null);
+      }, `pickup-step-failed:abandoned:${TODAY}`, ["pickup-notice-proposals", "pickup-dispatched-attempts"]],
+    ];
+
+    it.each(cases)("%s: its source blocks an unsigned resume with no outbox row; queued, its delivery is covered on its own", async (_l, seed, key, sources) => {
+      const { ALERT_PRODUCERS, judgeActivation } = await activation();
+      await seed();
+      expect(await q(`SELECT count(*)::int AS n FROM ops_alerts`)).toEqual([{ n: 0 }]);
+      const before = judgeActivation(await take(), { signedBy: "santi", evidence: "e", expected: {} });
+      expect(before.pass).toBe(false);
+      expect(Array.from(new Set(before.unexpected.map((u) => u.population))).sort()).toEqual([...sources].sort());
+      for (const p of sources) expect(ALERT_PRODUCERS[ROUTE]).toContain(p);
+      // Queued (pending delivery): the outbox row is listed by its own population.
+      const [row] = await q(`INSERT INTO ops_alerts (dedupe_key, subject, body) VALUES ($1, 's', 'b') RETURNING id`, [key]);
+      const queued = await take();
+      expect(items(queued, "queued-communications")).toEqual([String(row.id)]);
+      expect(judgeActivation(queued, { signedBy: "santi", evidence: "e", expected: {} }).unexpected).toContainEqual(
+        expect.objectContaining({ population: "queued-communications", id: String(row.id) })
+      );
+      // Accepted: it leaves the outbox population; its marker stays.
+      await q(`UPDATE ops_alerts SET accepted_at = now() WHERE id = $1`, [row.id]);
+      expect(items(await take(), "queued-communications")).toEqual([]);
+    });
+
+    it("the evening digest's marker is per Madrid date: one queued for the UTC date does not cover a send after Madrid midnight", async () => {
+      const { INVENTORY_LIMIT, POPULATIONS, takeInventory } = await activation();
+      const NEXT = new Date("2026-12-24T11:00:00Z"); // 12:00 Madrid on the 24th
+      await order("SHP 1", { stage: "closed" });
+      const e1 = await entitlement(1, "SHP 1", "first", "spent");
+      const e2 = await entitlement(2, "SHP 1", "reminder", "spent");
+      // 23:30 Madrid on the 23rd: the 23rd's digest, no longer anyone's work on the 24th.
+      await attempt(5, await proposal(3, e1, "accepted", { dispatchedAt: "2026-12-23T22:30:00Z" }), "2026-12-23T22:30:00Z", "accepted");
+      // 00:30 Madrid on the 24th (still the 23rd in UTC): the 24th's digest.
+      const late = await attempt(6, await proposal(4, e2, "accepted", { dispatchedAt: "2026-12-23T23:30:00Z" }), "2026-12-23T23:30:00Z", "accepted");
+      const read = async () => items(await takeInventory(INVENTORY_LIMIT, POPULATIONS, NEXT), "pickup-dispatched-attempts");
+      expect(await read()).toEqual([late]);
+      await q(`INSERT INTO ops_alerts (dedupe_key, subject, body) VALUES ('pickup-sent:2026-12-23', 's', 'b')`);
+      expect(await read()).toEqual([late]);
+      // Queued twice for the same date: one marker (the outbox's dedupe), and the attempt leaves P6.
+      for (let i = 0; i < 2; i++) await q(`INSERT INTO ops_alerts (dedupe_key, subject, body) VALUES ('pickup-sent:2026-12-24', 's', 'b') ON CONFLICT (dedupe_key) DO NOTHING`);
+      expect(await q(`SELECT count(*)::int AS n FROM ops_alerts WHERE dedupe_key = 'pickup-sent:2026-12-24'`)).toEqual([{ n: 1 }]);
+      expect(await read()).toEqual([]);
+    });
+  });
 });

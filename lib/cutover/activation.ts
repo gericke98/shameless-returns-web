@@ -284,7 +284,7 @@ export const POPULATIONS: readonly Population[] = [
     id: "pickup-authorities",
     cron: "/api/cron/pickup",
     authority:
-      "app/api/cron/pickup/route.ts (pickup_policy: discovery, ensureRun, coverage, digests — `policy:1`) and lib/server/pickupStore.ts createProposal under the grant in force (`grant:<uuid>`); scripts/pickup-admin.ts policy, standing [--revoke]",
+      "app/api/cron/pickup/route.ts (pickup_policy: discovery, ensureRun, coverage, digests — `policy:1`) and lib/server/pickupStore.ts insertProposal under the grant in force (`grant:<uuid>`); scripts/pickup-admin.ts policy, standing [--revoke]",
     read: (limit) =>
       ids(sql`
         SELECT id FROM (
@@ -303,7 +303,7 @@ export const POPULATIONS: readonly Population[] = [
     id: "pickup-live-orders",
     cron: "/api/cron/pickup",
     authority:
-      "lib/server/pickupStore.ts liveOrderIds → refreshOrders; ensureRun; proposalCandidates → createProposal (first and reminder); openAgedReviews; readDigest (manual carriers, incidences); a review closes or reopens it (scripts/pickup-admin.ts review)",
+      "lib/server/pickupStore.ts liveOrderIds → refreshOrders; ensureRun; proposalCandidates → insertProposal (first and reminder); openAgedReviews; readDigest (manual carriers, incidences); a review closes or reopens it (scripts/pickup-admin.ts review)",
     read: (limit) => ids(sql`SELECT o.amphora_order_id AS id FROM outbound_orders o WHERE ${liveOrder(sql`o`)} ORDER BY o.amphora_order_id LIMIT ${limit}`),
   },
   {
@@ -342,7 +342,7 @@ export const POPULATIONS: readonly Population[] = [
     id: "pickup-notice-proposals",
     cron: "/api/cron/pickup",
     authority:
-      "lib/server/pickupNotices.ts dispatchDue → claimProposal, dispatchProposal, recordOutcome; lib/server/pickupStore.ts settleAbandonedDispatches, readDigest, readSendDigest; scripts/pickup-admin.ts approve; superseded natively when its evidence, link or stage moves",
+      "lib/server/pickupNotices.ts dispatchDue → claimProposal, dispatchProposal, recordOutcome; lib/server/pickupStore.ts settleAbandonedDispatches, readDigest, readSendDigest; scripts/pickup-admin.ts approve; superseded natively — by discovery and the by-id reread (lib/server/pickupStore.ts recordDiscovered / refreshOrders → factStatements: a changed tracking link, and supersedeUnlessOpen when the order leaves `open`, including to review on a second Amphora carrier number), by the Mac reader (lib/server/pickupReaderStore.ts recordGlsObservation: evidence moved, or the order left `open`) and at dispatch (supersedeClaimed)",
     read: (limit) => ids(sql`SELECT p.id FROM pickup_proposals p WHERE ${activationMember(sql`p`)} ORDER BY p.id LIMIT ${limit}`),
   },
   {
@@ -400,13 +400,13 @@ export const WRITERS: ReadonlyArray<{ table: string; writers: string; listedBy: 
   { table: "pickup_policy", writers: "scripts/pickup-admin.ts policy (pickupStore setPolicy)", listedBy: ["pickup-authorities"] },
   { table: "pickup_standing_approvals", writers: "scripts/pickup-admin.ts standing [--revoke] (pickupStore grantStandingApproval, revokeStandingApproval)", listedBy: ["pickup-authorities"] },
   { table: "outbound_orders", writers: "pickup cron recordDiscovered, refreshOrders; Mac reader recordGlsObservation (review, closed); pickup-admin review (resolveReview)", listedBy: ["pickup-live-orders", "pickup-notice-proposals", "pickup-open-reviews"] },
-  { table: "outbound_carrier_refs", writers: "pickup cron recordDiscovered, refreshOrders; Mac reader recordGlsObservation (GLS expedition)", listedBy: ["pickup-live-orders", "pickup-open-reviews"] },
+  { table: "outbound_carrier_refs", writers: "pickup cron recordDiscovered, refreshOrders; Mac reader recordGlsObservation (GLS expedition) — a second reference moves an open order to review and supersedes its live version", listedBy: ["pickup-live-orders", "pickup-notice-proposals", "pickup-open-reviews"] },
   { table: "reader_runs", writers: "pickup cron ensureRun; Mac reader readerWork (start, bind)", listedBy: ["pickup-reader-runs", "pickup-reader-items"] },
   { table: "reader_run_items", writers: "pickup cron ensureRun; Mac reader recordGlsObservation, recordReadFailure", listedBy: ["pickup-reader-runs", "pickup-reader-items"] },
   { table: "parcel_observations", writers: "Mac reader recordGlsObservation", listedBy: ["pickup-live-orders", "pickup-reader-items", "pickup-notice-proposals", "pickup-open-reviews"] },
   { table: "parcel_state", writers: "Mac reader recordGlsObservation", listedBy: ["pickup-live-orders", "pickup-reader-items", "pickup-notice-proposals", "pickup-open-reviews"] },
-  { table: "pickup_entitlements", writers: "pickup cron proposeDue (createProposal), recordOutcome, settleAbandonedDispatches", listedBy: ["pickup-live-orders", "pickup-notice-proposals"] },
-  { table: "pickup_proposals", writers: "pickup cron proposeDue, dispatchDue (claimProposal, dispatchProposal, recordOutcome), settleAbandonedDispatches; Mac reader and refreshOrders (supersede); pickup-admin approve", listedBy: ["pickup-notice-proposals"] },
+  { table: "pickup_entitlements", writers: "pickup cron proposeDue (insertProposal), recordOutcome, settleAbandonedDispatches", listedBy: ["pickup-live-orders", "pickup-notice-proposals"] },
+  { table: "pickup_proposals", writers: "pickup cron proposeDue (insertProposal), dispatchDue (claimProposal, dispatchProposal, supersedeClaimed, recordOutcome), settleAbandonedDispatches; supersession by discovery and the by-id reread (recordDiscovered / refreshOrders → factStatements: link change, supersedeUnlessOpen) and by the Mac reader (recordGlsObservation); pickup-admin approve", listedBy: ["pickup-notice-proposals"] },
   { table: "pickup_attempts", writers: "pickup cron claimProposal, dispatchProposal, recordOutcome, settleAbandonedDispatches", listedBy: ["pickup-notice-proposals", "pickup-dispatched-attempts"] },
   { table: "parcel_reviews", writers: "pickup cron openAgedReviews, openNoRecipientReview, recordOutcome (refused, uncertain), settleAbandonedDispatches, recordDiscovered / refreshOrders; Mac reader recordGlsObservation; pickup-admin review (resolveReview: closes or reopens the order)", listedBy: ["pickup-open-reviews", "pickup-live-orders"] },
 ];

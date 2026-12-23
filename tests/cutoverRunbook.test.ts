@@ -138,6 +138,9 @@ describe("the F4 cutover runbook (D1-A)", () => {
     const step = CUTOVER_RUNBOOK[stepAt("activation-inventory")] as Extract<RunbookStep, { kind: "step" }>;
     expect(step.checks).toMatch(/sign an approved pickup version \(pickup-notice-proposals\) ONLY if it is meant to remain eligible/);
     expect(step.checks).toMatch(/stops automatic approval of FUTURE versions only/);
+    // Codex review N2: the executable form (the script requires --by, and only --write revokes) and its check.
+    expect(step.checks).toMatch(/scripts\/pickup-admin\.ts standing --revoke --by <operator> --write/);
+    expect(step.checks).toMatch(/grant's id \(grant:<uuid>\) has left pickup-authorities \(P1\)/);
     expect(step.checks).toMatch(/versions already approved keep their approval and stay individually inventoried/);
     expect(step.checks).toMatch(/an unwanted approved version with no legitimate native disposition .* keeps resume blocked/);
     expect(step.checks).toMatch(/never the email switch, never fabricated evidence/);

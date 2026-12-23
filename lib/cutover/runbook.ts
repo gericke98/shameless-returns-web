@@ -355,7 +355,7 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     checks:
       "D4-A: every cron's executable population read completely; every item named in the signed record; Rev 4: no undecided ownership (postconditions j and l). " +
       "Pickup approvals (D2): sign an approved pickup version (pickup-notice-proposals) ONLY if it is meant to remain eligible to send on resume; " +
-      "revoking the standing approval (scripts/pickup-admin.ts standing --revoke) stops automatic approval of FUTURE versions only — versions already approved keep their approval and stay individually inventoried; " +
+      `revoking the standing approval (${TSX} scripts/pickup-admin.ts standing --revoke --by <operator> --write; without --write it is a dry run), then re-running the inventory to check that the grant's id (grant:<uuid>) has left pickup-authorities (P1), stops automatic approval of FUTURE versions only — versions already approved keep their approval and stay individually inventoried; ` +
       "an unwanted approved version with no legitimate native disposition (superseded by new evidence, link or stage; accepted, rejected or uncertain by its own send) keeps resume blocked — never the email switch, never fabricated evidence",
     aborts: "exit ≠ 0: an unnamed executable item, an incomplete population, a paid-state submission with no bound payment, or a mapped notification neither bound nor disposed",
   },

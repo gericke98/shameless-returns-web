@@ -100,7 +100,9 @@ export async function releaseHoldDraftsForMigration(
     } else {
       const authority = { orderId, draftOrderId, by: "migration" } as HoldReleaseAuthority;
       const answer = await releaseHoldDraft(authority);
-      detail.answer = answer.kind === "answer" ? answer.body?.data?.draftOrderDelete ?? answer.body : answer;
+      // A no-answer is recorded as it always was ({ kind, error }): its typed
+      // cause (and any thrown error) is the transport's, not this record's.
+      detail.answer = answer.kind === "answer" ? answer.body?.data?.draftOrderDelete ?? answer.body : { kind: answer.kind, error: answer.error };
       // Whatever Shopify answered, its state decides.
       const after = await draftNow(draftOrderId);
       if (!after.ok) {

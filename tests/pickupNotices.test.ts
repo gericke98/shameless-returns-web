@@ -36,12 +36,14 @@ const io = vi.hoisted(() => ({
   postmarkAnswer: { status: 200, data: { ErrorCode: 0, MessageID: "msg-1" } } as any,
   shopifyCalls: [] as any[],
   onShopify: null as null | (() => void),
+  /** When set, the transport's result instead of an answer carrying `recipient` (a typed no-answer, S2). */
+  shopifyAnswer: null as any,
 }));
 vi.mock("@/lib/settlement/shopify", () => ({
   shopifyGraphQL: async (_q: string, _v: any, timeoutMs?: number) => {
     io.shopifyCalls.push({ timeoutMs });
     io.onShopify?.();
-    return { kind: "answer", body: { data: { order: io.recipient } } };
+    return io.shopifyAnswer ?? { kind: "answer", body: { data: { order: io.recipient } } };
   },
   graphQLErrors: () => null,
 }));
@@ -105,6 +107,7 @@ beforeEach(async () => {
   io.postmarkOpts = [];
   io.shopifyCalls = [];
   io.onShopify = null;
+  io.shopifyAnswer = null;
   tx.before = null;
   tx.after = null;
   io.recipient = { email: "customer@example.com", customerLocale: "es-ES" };
@@ -121,6 +124,54 @@ describe("sendViaPostmark classifies Postmark's answer", () => {
   ])("%j → %s", async (answer, kind) => {
     io.postmarkAnswer = answer;
     expect((await notices.sendViaPostmark({}, "t", { ms: 10_000, setBy: "call-cap" })).kind).toBe(kind);
+  });
+});
+
+describe("readRecipient keeps Shopify's typed cause (Codex review S2)", () => {
+  let t = 0;
+  const clock = () => t;
+  const timeoutError = () => new DOMException("The operation was aborted due to timeout", "TimeoutError");
+
+  beforeEach(() => {
+    t = 0;
+  });
+
+  it("the transport's own TimeoutError on a deadline-set allocation is the budget's", async () => {
+    io.shopifyAnswer = { kind: "no-answer", error: "TimeoutError", cause: "transport", thrown: timeoutError() };
+    const r = await notices.readRecipient("1", Budget.of(4_000, clock));
+    expect(io.shopifyCalls).toEqual([{ timeoutMs: 4_000 }]);
+    expect(r).toMatchObject({ lasting: false, exhausted: true });
+  });
+
+  it("the deadline's abort counts even when the clock has not yet crossed the deadline", async () => {
+    io.shopifyAnswer = { kind: "no-answer", error: "TimeoutError", cause: "transport", thrown: timeoutError() };
+    // The clock never moves: no reading of it afterwards could say "exhausted".
+    expect(await notices.readRecipient("1", Budget.of(4_000, clock))).toMatchObject({ exhausted: true });
+  });
+
+  it("an HTTP 503 Shopify answered is Shopify's, even when the deadline has passed by the time it is classified", async () => {
+    io.shopifyAnswer = { kind: "no-answer", error: "HTTP 503", cause: "http", status: 503 };
+    io.onShopify = () => {
+      t += 5_000; // response processing crosses the 4 s deadline
+    };
+    const r = await notices.readRecipient("1", Budget.of(4_000, clock));
+    expect(r).toEqual({ error: "shopify: HTTP 503", lasting: false });
+  });
+
+  it("a network failure on a deadline-set allocation is Shopify's", async () => {
+    const reset = Object.assign(new Error("fetch failed"), { name: "TypeError" });
+    io.shopifyAnswer = { kind: "no-answer", error: "fetch failed", cause: "transport", thrown: reset };
+    io.onShopify = () => {
+      t += 5_000;
+    };
+    expect(await notices.readRecipient("1", Budget.of(4_000, clock))).toEqual({ error: "shopify: fetch failed", lasting: false });
+  });
+
+  it("a time-out at the 10 s per-call cap, with deadline left, is Shopify's", async () => {
+    io.shopifyAnswer = { kind: "no-answer", error: "TimeoutError", cause: "transport", thrown: timeoutError() };
+    const r = await notices.readRecipient("1", Budget.of(240_000, clock));
+    expect(io.shopifyCalls).toEqual([{ timeoutMs: CALL_TIMEOUT_MS }]);
+    expect(r).toEqual({ error: "shopify: TimeoutError", lasting: false });
   });
 });
 

@@ -23,7 +23,7 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import axios from "axios";
 import { buildPickupNoticeEmail, type PickupNoticeContent } from "@/lib/emails";
-import { BudgetExhausted, CALL_TIMEOUT_MS, type Budget, type CallTimeout } from "@/lib/budget";
+import { BudgetExhausted, CALL_TIMEOUT_MS, deadlineCut, type Budget, type CallTimeout } from "@/lib/budget";
 import { evidenceHash } from "@/lib/pickup/glsObservation";
 import { shopifyGraphQL, graphQLErrors } from "@/lib/settlement/shopify";
 import { postmarkEnv } from "./serviceEnv";
@@ -66,11 +66,13 @@ export async function readRecipient(shopifyOrderId: string, budget: Budget): Pro
   const timeout = budget.timeoutFor("a Shopify recipient read");
   const answer = await shopifyGraphQL(ORDER_RECIPIENT, { id: `gid://shopify/Order/${shopifyOrderId}` }, timeout.ms);
   if (answer.kind !== "answer") {
-    // Cut by the caller's own deadline (the timeout was the deadline's and it
-    // has now passed): the budget's. Anything else: Shopify's.
-    if (timeout.setBy === "deadline" && budget.exhausted()) {
-      return { error: `shopify: ${answer.error} (the budget's deadline)`, lasting: false, exhausted: true };
-    }
+    // The one classifier (lib/budget.ts), on THIS call's allocation and the
+    // transport's typed cause: a request the transport reports as cut by its
+    // own signal, when that signal's time was the caller's deadline, is the
+    // budget's. A status Shopify answered with (even past the deadline), a
+    // network failure, or a time-out at the 10 s per-call cap: Shopify's.
+    const cut = answer.cause === "transport" ? deadlineCut(timeout, answer.thrown, "a Shopify recipient read") : null;
+    if (cut) return { error: `shopify: ${answer.error} (the budget's deadline)`, lasting: false, exhausted: true };
     return { error: `shopify: ${answer.error}`, lasting: false };
   }
   const errors = graphQLErrors(answer.body);

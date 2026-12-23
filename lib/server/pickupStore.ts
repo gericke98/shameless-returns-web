@@ -21,6 +21,7 @@ import { sql } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "./identity";
 import { supersedeUnlessOpen } from "./pickupSql";
+import * as PS from "@/lib/pickup/proposalStates";
 import { GLS_LINK_PATTERN, parseGlsLink } from "@/lib/pickup/readerProtocol";
 
 // ── Policy ──────────────────────────────────────────────────────────────────
@@ -156,7 +157,7 @@ export async function recordDiscovered(cap: WriteCapability, orders: readonly Di
             FROM pickup_entitlements e, outbound_orders o
            WHERE p.entitlement_id = e.id AND e.amphora_order_id = ${o.amphoraOrderId}
              AND o.amphora_order_id = ${o.amphoraOrderId}
-             AND p.state IN ('proposed', 'approved', 'claimed') AND p.dispatched_at IS NULL
+             AND ${PS.supersedable(sql`p`)} AND p.dispatched_at IS NULL
              AND p.carrier_url IS DISTINCT FROM o.carrier_url`,
     ];
     if (o.carrierNumber) {
@@ -321,19 +322,19 @@ export async function proposalCandidates(today: string): Promise<Candidate[]> {
        WHERE NOT EXISTS (
          SELECT 1 FROM pickup_entitlements e WHERE e.amphora_order_id = w.amphora_order_id AND e.purpose = 'first'
             AND (e.state <> 'open' OR EXISTS (
-              SELECT 1 FROM pickup_proposals p WHERE p.entitlement_id = e.id AND p.state NOT IN ('superseded', 'rejected'))))
+              SELECT 1 FROM pickup_proposals p WHERE p.entitlement_id = e.id AND ${PS.occupiesLiveSlot(sql`p`)})))
     ), reminders AS (
       SELECT w.*, 'reminder'::text AS purpose, (w.deadline - 2) AS send_on FROM waiting w
        WHERE (w.deadline - 2) = ${today}::date
          AND EXISTS (
            SELECT 1 FROM pickup_entitlements e JOIN pickup_proposals p ON p.entitlement_id = e.id
             WHERE e.amphora_order_id = w.amphora_order_id AND e.purpose = 'first' AND e.state = 'spent'
-              AND p.state = 'accepted'
+              AND ${PS.acceptedNotice(sql`p`)}
               AND (p.dispatched_at AT TIME ZONE 'Europe/Madrid')::date < ${today}::date)
          AND NOT EXISTS (
            SELECT 1 FROM pickup_entitlements e WHERE e.amphora_order_id = w.amphora_order_id AND e.purpose = 'reminder'
               AND (e.state <> 'open' OR EXISTS (
-                SELECT 1 FROM pickup_proposals p WHERE p.entitlement_id = e.id AND p.state NOT IN ('superseded', 'rejected'))))
+                SELECT 1 FROM pickup_proposals p WHERE p.entitlement_id = e.id AND ${PS.occupiesLiveSlot(sql`p`)})))
     )
     SELECT * FROM firsts UNION ALL SELECT * FROM reminders
      ORDER BY amphora_order_id, purpose`);
@@ -385,7 +386,7 @@ export async function insertProposal(cap: WriteCapability, p: NewProposal, today
            AND o.amphora_order_id = ${c.orderId} AND s.amphora_order_id = ${c.orderId}
            AND s.evidence_version = ${c.evidenceVersion} AND o.carrier_url = ${c.carrierUrl}
            AND ${eligible("o", "s", today)}
-        ON CONFLICT (entitlement_id) WHERE state NOT IN ('superseded', 'rejected') DO NOTHING
+        ON CONFLICT (entitlement_id) WHERE ${PS.oneLiveConflictTarget()} DO NOTHING
         RETURNING id`,
   ]);
   return rows[0]?.id ?? null;
@@ -396,7 +397,7 @@ export async function approveProposals(cap: WriteCapability, ids: readonly strin
   if (ids.length === 0) return [];
   const [rows] = await writeDb(cap).transact([
     sql`UPDATE pickup_proposals SET state = 'approved', approved_by = ${who}, approved_at = now(), updated_at = now()
-         WHERE id = ANY(string_to_array(${ids.join(",")}, ',')::uuid[]) AND state = 'proposed' RETURNING id`,
+         WHERE id = ANY(string_to_array(${ids.join(",")}, ',')::uuid[]) AND ${PS.approvable()} RETURNING id`,
   ]);
   return rows.map((r: any) => r.id);
 }
@@ -440,8 +441,8 @@ export async function claimProposal(cap: WriteCapability, me: string, today: str
   const [rows] = await writeDb(cap).transact([
     sql`WITH picked AS (
           SELECT p.id FROM pickup_proposals p, pickup_entitlements e, parcel_state s, outbound_orders o
-           WHERE (p.state = 'approved'
-                  OR (p.state = 'claimed' AND p.lease_until < clock_timestamp() AND p.dispatched_at IS NULL))
+           WHERE (${PS.claimableFresh(sql`p`)}
+                  OR (${PS.claimHeld(sql`p`)} AND p.lease_until < clock_timestamp() AND p.dispatched_at IS NULL))
              AND ${stillTrue(today)}
            ORDER BY p.created_at LIMIT 1 FOR UPDATE OF p SKIP LOCKED
         ), claimed AS (
@@ -497,7 +498,7 @@ export async function dispatchProposal(
           UPDATE pickup_proposals p SET state = 'dispatched', dispatched_at = now(), updated_at = now()
             FROM pickup_entitlements e, parcel_state s, outbound_orders o
            WHERE p.id = ${c.id} AND p.owner = ${me} AND p.lease_gen = ${c.leaseGen}
-             AND p.state = 'claimed' AND p.lease_until > clock_timestamp() AND p.dispatched_at IS NULL
+             AND ${PS.claimHeld(sql`p`)} AND p.lease_until > clock_timestamp() AND p.dispatched_at IS NULL
              AND ${stillTrue(today)}
              AND p.recipient = ${current.recipient} AND p.locale = ${current.locale}
           RETURNING p.id
@@ -515,7 +516,7 @@ export async function supersedeClaimed(cap: WriteCapability, c: Claimed, me: str
   await writeDb(cap).transact([
     sql`WITH gone AS (
           UPDATE pickup_proposals SET state = 'superseded', updated_at = now()
-           WHERE id = ${c.id} AND owner = ${me} AND lease_gen = ${c.leaseGen} AND state = 'claimed'
+           WHERE id = ${c.id} AND owner = ${me} AND lease_gen = ${c.leaseGen} AND ${PS.claimHeld()}
           RETURNING id
         )
         UPDATE pickup_attempts a SET outcome = 'superseded' FROM gone WHERE a.id = ${c.attemptId} AND a.proposal_id = gone.id`,
@@ -529,12 +530,12 @@ export type SendOutcome =
 
 /** Record the Postmark outcome under the dispatch fence. A worker whose claim was taken over records nothing. */
 export async function recordOutcome(cap: WriteCapability, c: Claimed, me: string, outcome: SendOutcome): Promise<boolean> {
-  const fence = sql`id = ${c.id} AND state = 'dispatched' AND owner = ${me} AND lease_gen = ${c.leaseGen}`;
+  const fence = sql`id = ${c.id} AND ${PS.pendingOutcome()} AND owner = ${me} AND lease_gen = ${c.leaseGen}`;
   const entitlementState = outcome.kind === "accepted" ? "spent" : outcome.kind === "rejected" ? "refused" : "uncertain";
   const messageId = outcome.kind === "accepted" ? outcome.messageId : null;
   const errorCode = outcome.kind === "rejected" ? outcome.errorCode : null;
   const error = outcome.kind === "accepted" ? null : outcome.error.slice(0, 500);
-  const recorded = sql`EXISTS (SELECT 1 FROM pickup_proposals WHERE id = ${c.id} AND state = ${outcome.kind}
+  const recorded = sql`EXISTS (SELECT 1 FROM pickup_proposals WHERE id = ${c.id} AND ${PS.recordedAs(outcome.kind)}
                                 AND owner = ${me} AND lease_gen = ${c.leaseGen})`;
   const statements = [
     sql`UPDATE pickup_proposals SET state = ${outcome.kind}, message_id = ${messageId}, error_code = ${errorCode},
@@ -564,7 +565,7 @@ export async function settleAbandonedDispatches(cap: WriteCapability): Promise<n
   const [rows] = await writeDb(cap).transact([
     sql`WITH lost AS (
           UPDATE pickup_proposals SET state = 'uncertain', error = 'dispatched, no outcome recorded', updated_at = now()
-           WHERE state = 'dispatched' AND lease_until < clock_timestamp() - interval '10 minutes'
+           WHERE ${PS.pendingOutcome()} AND lease_until < clock_timestamp() - interval '10 minutes'
           RETURNING id, entitlement_id, attempt_id
         ), att AS (
           UPDATE pickup_attempts a SET outcome = 'uncertain', error = 'dispatched, no outcome recorded'
@@ -664,7 +665,7 @@ export async function readSendDigest(today: string): Promise<SendDigest> {
     SELECT o.order_name, e.purpose, p.state, p.id, p.content->>'deadline' AS deadline
       FROM pickup_proposals p JOIN pickup_entitlements e ON e.id = p.entitlement_id
       JOIN outbound_orders o ON o.amphora_order_id = e.amphora_order_id
-     WHERE p.state IN ('proposed', 'approved', 'claimed') AND p.send_on <= ${today}::date
+     WHERE ${PS.dueUnsent(sql`p`)} AND p.send_on <= ${today}::date
      ORDER BY o.order_name`);
   return { dispatched: dispatched.rows, notSent: notSent.rows };
 }
@@ -676,7 +677,7 @@ export async function readDigest(today: string, runId: string | null): Promise<D
            p.content->'point'->>'name' AS shop, p.dispatched_at
       FROM pickup_proposals p JOIN pickup_entitlements e ON e.id = p.entitlement_id
       JOIN outbound_orders o ON o.amphora_order_id = e.amphora_order_id
-     WHERE p.state IN ('proposed', 'approved')
+     WHERE ${PS.morningDigest(sql`p`)}
      ORDER BY o.order_name`);
   const reviews = await readQuery(sql`
     SELECT r.id, r.reason, r.detail, r.opened_at, o.order_name, o.carrier, o.carrier_url
@@ -699,7 +700,7 @@ export async function readDigest(today: string, runId: string | null): Promise<D
      WHERE o.stage = 'open' AND s.reading->>'kind' = 'incidence' ORDER BY o.order_name`);
   const rows = proposals.rows;
   return {
-    proposed: rows.filter((r) => r.state === "proposed" || r.state === "approved"),
+    proposed: rows.filter((r) => PS.isMorningDigest(r.state)),
     openReviews: reviews.rows,
     failedItems: failed.rows,
     manualCarriers: manual.rows,

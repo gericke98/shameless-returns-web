@@ -18,6 +18,7 @@ import type { ReaderGrant } from "./identity";
 import { evidenceHash, newestEventAt, readGls, type GlsObservation } from "@/lib/pickup/glsObservation";
 import type { ReadFailure } from "@/lib/pickup/readerProtocol";
 import { supersedeUnlessOpen } from "./pickupSql";
+import { supersedable } from "@/lib/pickup/proposalStates";
 
 export type WorkItem = { orderId: string; carrier: string; url: string };
 export type Work = { runId: string; madridDate: string; items: WorkItem[] } | null;
@@ -124,7 +125,7 @@ export async function recordGlsObservation(
           FROM pickup_entitlements e, parcel_state ps
          WHERE p.entitlement_id = e.id AND e.amphora_order_id = ${s.orderId}
            AND ps.amphora_order_id = ${s.orderId}
-           AND p.state IN ('proposed', 'approved', 'claimed') AND p.dispatched_at IS NULL
+           AND ${supersedable(sql`p`)} AND p.dispatched_at IS NULL
            AND p.evidence_version <> ps.evidence_version
            AND ${bound}`,
     // A second GLS expedition for one order: a person decides, no email (decision A).

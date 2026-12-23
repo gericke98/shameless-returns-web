@@ -27,6 +27,9 @@ const EFFECT_MODULE = join("lib", "lifecycle", "effectStates.ts");
 // Change-method B2: method changes have `awaiting_payment` and `failed` too
 // (drizzle/0025); their comparisons live in their own one place.
 const METHOD_CHANGE_MODULE = join("lib", "methodChange", "states.ts");
+// Pickup notices: proposals have `accepted`, `rejected` and `superseded` too
+// (drizzle/0016c); their comparisons live in their own one place.
+const PICKUP_PROPOSAL_MODULE = join("lib", "pickup", "proposalStates.ts");
 
 function walk(dir: string): string[] {
   let entries: string[] = [];
@@ -86,7 +89,7 @@ export function rawStateComparisons(text: string): string[] {
 
 describe("submission states guard", () => {
   it("no raw submission-state comparison outside lib/submissionStates.ts", () => {
-    const files = ROOTS.flatMap(walk).filter((path) => path !== MODULE && path !== ATTEMPT_MODULE && path !== EFFECT_MODULE && path !== METHOD_CHANGE_MODULE);
+    const files = ROOTS.flatMap(walk).filter((path) => path !== MODULE && path !== ATTEMPT_MODULE && path !== EFFECT_MODULE && path !== METHOD_CHANGE_MODULE && path !== PICKUP_PROPOSAL_MODULE);
     expect(files.length).toBeGreaterThan(100);
     const offenders = files.flatMap((path) =>
       rawStateComparisons(readFileSync(path, "utf8")).map((hit) => `${path}:${hit}`)

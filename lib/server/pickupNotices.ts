@@ -142,14 +142,37 @@ const POSTMARK_URL = "https://api.postmarkapp.com/email";
  * One Postmark call, classified, with the timeout the caller's budget gives it
  * at the call (D1: at most 10 s). Postmark has no idempotency key: anything
  * short of an answer is uncertain.
+ *
+ * The transport protections are the Amphora reader's (lib/server/
+ * amphoraListing.ts, its `amphoraCall` options), for the same two reasons:
+ *   · `timeout` alone is not a wall-clock bound — the redirect transport
+ *     (follow-redirects) clears its timer once response headers arrive, so a
+ *     body streamed slowly could outlive D1 and the route. `signal:
+ *     AbortSignal.timeout(ms)` (axios's cancellation primitive) aborts the
+ *     whole exchange, body included, at the allocation;
+ *   · `maxRedirects: 0`: a 307/308 would replay the POST under the same
+ *     dispatch authorization, a second submission the ledger cannot tell
+ *     apart. A redirect is returned, never followed.
+ * An abort and a 3xx are both uncertain: never resent.
+ * `endpoint` is Postmark's; a test points it at a local server.
  */
-export async function sendViaPostmark(payload: Record<string, unknown>, token: string, timeout: CallTimeout): Promise<SendOutcome> {
+export async function sendViaPostmark(
+  payload: Record<string, unknown>,
+  token: string,
+  timeout: CallTimeout,
+  endpoint: string = POSTMARK_URL
+): Promise<SendOutcome> {
   try {
-    const res = await axios.post(POSTMARK_URL, payload, {
+    const res = await axios.post(endpoint, payload, {
       headers: { Accept: "application/json", "Content-Type": "application/json", "X-Postmark-Server-Token": token },
       timeout: timeout.ms,
+      signal: AbortSignal.timeout(timeout.ms),
+      maxRedirects: 0,
       validateStatus: () => true,
     });
+    if (res.status >= 300 && res.status < 400) {
+      return { kind: "uncertain", error: `HTTP ${res.status}: a redirect, not followed` };
+    }
     const body = res.data ?? {};
     const code = typeof body.ErrorCode === "number" ? body.ErrorCode : null;
     if (res.status === 200 && code === 0 && typeof body.MessageID === "string" && body.MessageID) {

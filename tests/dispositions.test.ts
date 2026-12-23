@@ -284,6 +284,188 @@ describe("the one disposition contract on PGlite", () => {
     const [row] = await q(`SELECT evidence, decision_id::text AS id FROM parcel_dispositions WHERE subject_kind = 'notification'`);
     expect(row).toMatchObject({ id: d.decision_id, evidence: { source: "notification_history", key: "received" } });
   });
+
+  // F-B8R3-3 / R2-P2-2: the dry run makes the write's decision — one verdict
+  // per target kind, read by the dry run, asserted by the write after its locks.
+  describe("R2-P2-2: the dry run reads the write's verdict", () => {
+    const counts = async () =>
+      (await q(`SELECT (SELECT count(*)::int FROM line_dispositions) AS lines, (SELECT count(*)::int FROM parcel_dispositions) AS parcels`))[0];
+    const REG = "11111111-1111-4111-8111-000000000001";
+    const SUB = "22222222-2222-4222-8222-000000000002";
+    const submission = (state: string, extra = "") =>
+      q(`INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, email_locale, email_locale_basis,
+               return_leg_cents, outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
+               stripe_charge_cents, waived_cents, owed_cents, residual_cents${extra ? ", accepted_at" : ""})
+             VALUES ($1, '100', $2, 'agreed', 'refund', 'CORREOS', 'es', 'request', 0,0,0,0,0,0,0,0,0,0${extra ? ", now()" : ""})`, [SUB, state]);
+    /** R2 travels in a registration through its link (the Q8 fixture above). */
+    const linkR2 = async () => {
+      await q(`INSERT INTO parcel_registrations (id, order_id, origin, status, email_locale, email_locale_basis) VALUES ($1, '100', 'lifecycle', 'PENDING', 'es', 'order-record')`, [REG]);
+      await submission("cancelled");
+      await q(`INSERT INTO registration_links (registration_id, submission_id, order_id, shopify_return_id, decided_by) VALUES ($1, $2, '100', $3, 'lifecycle')`, [REG, SUB, R2]);
+    };
+    const label = async (disposition: string, carried: string[], facts: Record<string, unknown> = {}) =>
+      decisionOf({ kind: "label", order_id: "100", subject_id: "7", carried_returns: carried }, disposition, {
+        facts: { reviewed: await captured(active.pg, "label", "7"), ...facts },
+      });
+    const notification = (key = "received") => decisionOf({ kind: "notification", order_id: "100", key }, "unbindable");
+    const history = () => q(`INSERT INTO notification_history (order_id, key, nudge_stage, source) VALUES ('100', 'received', 0, 'orders')`);
+    const written = async (d: ReturnType<typeof decisionOf>) => expect((await one(d)).refused).toEqual([]);
+
+    /** Every refusal code the write can produce, one fixture each: the state, then the decision. */
+    const cases: Array<[string, () => Promise<ReturnType<typeof decisionOf>>]> = [
+      // row
+      ["decision-id-reused:<id>", async () => {
+        const d = await rowDecision(active.pg, 1, "no-payment-decided");
+        await written(d);
+        return { ...d, note: "edited" };
+      }],
+      ["row-already-disposed:1", async () => {
+        await written(await rowDecision(active.pg, 1, "no-payment-decided"));
+        return rowDecision(active.pg, 1, "no-payment-decided");
+      }],
+      ["decision-target-changed:row:1", async () => {
+        const d = await rowDecision(active.pg, 1, "no-payment-decided");
+        return { ...d, target: { ...(d.target as any), quantity: 2 } };
+      }],
+      ["census-changed:1", async () => {
+        // The run's row is not the one reviewed.
+        const d = await rowDecision(active.pg, 1, "no-payment-decided");
+        return { ...d, facts: { ...d.facts, census: { ...(d.facts as any).census, class: "other" } } };
+      }],
+      ["row-held-by-live-submission:1", async () => {
+        const d = await rowDecision(active.pg, 1, "no-payment-decided");
+        await submission("accepted", "accepted_at");
+        await q(`INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action,
+                   returned_cents, carried_cents, replacement_cents, pay_cents, stripe_funded_cents)
+                 VALUES ($1, 'accepted', 1, 'li-1', 1, 'DEVOLUCIÓN', 5000, 5000, 0, 5000, 0)`, [SUB]);
+        return d;
+      }],
+      ["row-has-admitted-obligation:1", async () => {
+        const d = await rowDecision(active.pg, 1, "no-payment-decided");
+        await submission("cancelled");
+        await q(`INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request, state)
+                 VALUES (gen_random_uuid(), $1, 'process_refund', 'money:x', '{1}', '{}', 'unresolved')`, [SUB]);
+        return d;
+      }],
+      ["census-changed:1", async () => {
+        // The row's persisted facts moved since the census (P1-1).
+        const d = await rowDecision(active.pg, 1, "no-payment-decided");
+        await q(`INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price, quantity, changed,
+                   action, confirmed, return_id, return_line_item_id, refunded, credit)
+                 VALUES (3, '100', 'li-3', 'p', 't', 'M', 'v', '50.00', 1, false, 'DEVOLUCIÓN', true, $1, $2, false, false)`, [R1, rli(3)]);
+        return d;
+      }],
+      // shopify_return / label / amphora_record
+      ["decision-id-reused:<id>", async () => {
+        const d = returnDecision(R1, "closed-without-refund");
+        await written(d);
+        return { ...d, note: "edited" };
+      }],
+      [`subject-already-disposed:shopify_return:${R1}`, async () => {
+        await written(returnDecision(R1, "closed-without-refund"));
+        return returnDecision(R1, "closed-without-refund");
+      }],
+      [`subject-not-of-order:shopify_return:${R1}`, async () => returnDecision(R1, "closed-without-refund", "200")],
+      [`subject-registered:shopify_return:${R2}`, async () => {
+        await linkR2();
+        return returnDecision(R2, "never-shipped");
+      }],
+      [`return-not-closed:${R2}`, async () => returnDecision(R2, "closed-without-refund")],
+      [`return-not-declined:${R1}`, async () => returnDecision(R1, "declined-request")],
+      ["physical-facts-changed:label:7", async () => {
+        const d = await label("closed-return-parcel", [R1], { carrier_evidence: carrier("PQ7", "delivered") });
+        return { ...d, facts: { ...d.facts, reviewed: { ...(d.facts as any).reviewed, trackingNumber: "X" } } };
+      }],
+      ["carried-return-not-of-order:label:7", async () =>
+        label("closed-return-parcel", [R1, "gid://shopify/Return/99"], { carrier_evidence: carrier("PQ7", "delivered") })],
+      ["carried-return-registered:label:7", async () => {
+        await linkR2();
+        return label("never-shipped", [R2], { carrier_evidence: carrier("PQ7", "not-shipped") });
+      }],
+      ["carried-return-not-disposed:label:7", async () => label("closed-return-parcel", [R1], { carrier_evidence: carrier("PQ7", "delivered") })],
+      ["carrier-evidence-not-for-subject:label:7", async () => {
+        await written(returnDecision(R1, "closed-without-refund"));
+        return label("closed-return-parcel", [R1], { carrier_evidence: carrier("PQ8", "delivered") });
+      }],
+      ["physical-evidence-contradicts:label:7:received", async () => {
+        await written(returnDecision(R1, "closed-without-refund"));
+        await q(`UPDATE cutover_evidence SET payload = $1::jsonb WHERE subject_kind = 'amphora_record' AND subject_id = 'RET 9'`, [
+          JSON.stringify({ id: "RET 9", order_id: "SHP 100", carrier_number: "PQ7", items: [{ sku: "SKU-1", quantity: 1, quantity_received: 1 }] }),
+        ]);
+        return label("never-shipped", [R1], { carrier_evidence: carrier("PQ7", "not-shipped") });
+      }],
+      ["historical-settled-unproven:label:7", async () => label("historical-settled", [R1])],
+      ["duplicate-unproven:amphora_record:RET 9", async () =>
+        decisionOf({ kind: "amphora_record", order_id: "100", subject_id: "RET 9", carried_returns: [R1] }, "duplicate-record", {
+          facts: { reviewed: await captured(active.pg, "amphora_record", "RET 9"), duplicate_of: { subject_kind: "label", subject_id: "7" } },
+        })],
+      // notification
+      ["decision-id-reused:<id>", async () => {
+        await history();
+        const d = notification();
+        await written(d);
+        return { ...d, note: "edited" };
+      }],
+      ["notification-already-disposed:100", async () => {
+        await history();
+        await written(notification());
+        return notification();
+      }],
+      ["notification-not-disposable:100", async () => {
+        await history();
+        return notification("in_transit");
+      }],
+      ["notification-unmapped-key:100", async () => {
+        await history();
+        return notification("devuelto");
+      }],
+    ];
+
+    it.each(cases.map(([code, setup], n) => ({ code, setup, n })))("#$n $code: the dry run refuses exactly as the write, and writes nothing", async ({ code, setup }) => {
+      const d = await setup();
+      const expected = code.replace("<id>", d.decision_id);
+      const before = await counts();
+      const dry = (await disposeText(fileOf(d), false))[0];
+      expect(dry).toMatchObject({ result: `refused: ${expected}`, refused: [expected] });
+      expect(await counts()).toEqual(before);
+      const wet = (await disposeText(fileOf(d), true))[0];
+      expect(wet).toMatchObject({ result: `refused: ${expected}`, refused: [expected] });
+      expect(await counts()).toEqual(before);
+    });
+
+    it("a valid decision: the dry run would dispose and writes nothing, the write then writes; a replay is already recorded in both", async () => {
+      await history();
+      const decisions = [await rowDecision(active.pg, 1, "no-payment-decided"), returnDecision(R1, "closed-without-refund"), notification()];
+      for (const d of decisions) {
+        const before = await counts();
+        expect((await disposeText(fileOf(d), false))[0]).toMatchObject({ result: expect.stringMatching(/^would dispose /), refused: [] });
+        expect(await counts()).toEqual(before);
+        expect((await disposeText(fileOf(d), true))[0]).toMatchObject({ result: expect.stringMatching(/^disposed /), refused: [] });
+        expect(await counts()).not.toEqual(before);
+        const after = await counts();
+        for (const write of [false, true]) {
+          expect((await disposeText(fileOf(d), write))[0]).toMatchObject({ result: expect.stringMatching(new RegExp(`: decision ${d.decision_id} was already recorded$`)), refused: [] });
+        }
+        expect(await counts()).toEqual(after);
+      }
+    });
+
+    it("the CLI: a refused dry run exits 1, a valid one exits 0", async () => {
+      const { runRegistrationOps } = await import("@/lib/parcels/registrationOpsCli");
+      const { mkdtempSync, writeFileSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      const { tmpdir } = await import("node:os");
+      const dir = mkdtempSync(join(tmpdir(), "dispose-dry-"));
+      writeFileSync(join(dir, "refused.json"), fileOf(returnDecision(R2, "closed-without-refund")));
+      writeFileSync(join(dir, "valid.json"), fileOf(returnDecision(R1, "closed-without-refund")));
+      const mint = ((..._a: string[]) => sys) as any;
+      const refused = await runRegistrationOps(["dispose", "--decision", join(dir, "refused.json")], mint);
+      expect(refused.exitCode).toBe(1);
+      expect(refused.errors.join()).toContain(`return-not-closed:${R2}`);
+      expect((await runRegistrationOps(["dispose", "--decision", join(dir, "valid.json")], mint)).exitCode).toBe(0);
+      expect(await counts()).toEqual({ lines: 0, parcels: 0 });
+    });
+  });
 });
 
 // ── the races, on two real connections ───────────────────────────────────────

@@ -875,12 +875,12 @@ const refusal = (error: any): string | null => {
 export type BindingOutcome = { ok: true; text: string } | { ok: false; refusal: string };
 
 /** The refusal a verdict expression returns now (null: the write would proceed). Read-only. */
-async function verdictNow(verdict: SQL): Promise<string | null> {
+export async function verdictNow(verdict: SQL): Promise<string | null> {
   const [row] = rowsOf(await readQuery(sql`SELECT ${verdict} AS v`));
   return row?.v ? String(row.v) : null;
 }
 /** The same verdict asserted inside the write, after its rows are locked. */
-const assertVerdict = (verdict: SQL) => sql`SELECT assert_true(x.v IS NULL, coalesce(x.v, '')) FROM (SELECT ${verdict} AS v) x`;
+export const assertVerdict = (verdict: SQL) => sql`SELECT assert_true(x.v IS NULL, coalesce(x.v, '')) FROM (SELECT ${verdict} AS v) x`;
 
 /**
  * R1 round 2 (P2-2): THE refusal predicate of a payment binding — what

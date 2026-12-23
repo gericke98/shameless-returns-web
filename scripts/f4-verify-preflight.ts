@@ -1,6 +1,9 @@
 /**
  * F4 cutover — runbook step `verify-0016b` (lib/cutover/preflight.ts).
  * READ-ONLY, inside the pause, before main's stray command and drizzle/0017.
+ * It proves the MERGED main baseline F4 starts from: drizzle/0016b and
+ * drizzle/0016c (pickup-point notices), each from the catalog, plus the
+ * rows 0016b and 0030 constrain and F4's 0018 never applied.
  *
  *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/f4-verify-preflight.ts [--json <report.json>]
  *

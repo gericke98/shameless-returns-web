@@ -1,6 +1,7 @@
 // Production's database as MAIN left it: the tables that predate the
 // hand-written migrations, then main's own migration files 0001–0016 in order.
-// The cutover's own files (0016a, 0016b, 0017 on) are the caller's to apply.
+// The lettered files (0016a, 0016b, 0016c — main's merged pickup schema) and
+// the cutover's own (0017 on) are the caller's to apply.
 import { readdirSync, readFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
 import { getTableConfig, type PgTable } from "drizzle-orm/pg-core";

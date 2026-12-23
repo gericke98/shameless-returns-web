@@ -55,6 +55,10 @@ export type RunbookStep =
 const M = {
   m0016a: "0016a_submission_cancel_audit.sql",
   m0016b: "0016b_legacy_terms_approvals.sql",
+  // Main's pickup-point notices (plan 2026-12-23-f4-pickup-integration.md
+  // appendix D): a main-schema prerequisite, proven by verify-0016b, never
+  // applied by this runbook (the F4 sequence starts at 0017).
+  m0016c: "0016c_outbound_pickup.sql",
   m0017: "0017_return_lifecycle.sql",
   m0018: "0018_parcel_registrations.sql",
   m0019: "0019_parcel_registrations_validate.sql",
@@ -95,7 +99,7 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     sha: "none",
     runs: "PAUSE the Vercel project (the write barrier). Note who paused it and when (UTC).",
     needs: [],
-    checks: "drain: the maximum function duration has passed since the pause; per the Vercel logs the crons are idle; the Stripe webhook is held by Stripe; the Amphora webhook is unregistered; no script runs; no preview points at prod",
+    checks: "drain: the maximum function duration has passed since the pause; per the Vercel logs the crons are idle (the pickup cron included); the Stripe webhook is held by Stripe; the Amphora webhook is unregistered; the pickup Mac reader is stopped on the Mac (its signed /api/pickup requests are refused while paused, and none is in flight); no script runs (scripts/pickup-admin.ts included: no policy, standing-approval, approve or review verb in progress); no preview points at prod",
     aborts: "any writer still active",
   },
   {
@@ -112,15 +116,17 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     // F4 merge R6-8 / Rev 7.1 change 1 / Codex r2 B8: main's 0016b is in
     // production (verified here, not assumed from its file name), and F4's
     // 0018 — edited in place by Rev 7 — has never been applied to the target.
+    // Plan 2026-12-23 §5.4: main's 0016c (pickup) is proven by the same
+    // preflight, from the catalog — the merged baseline F4 starts from.
     kind: "step",
     id: "verify-0016b",
     sha: "f4@cutover",
     runs: `${TSX} scripts/f4-verify-preflight.ts --json <preflight.json> (read-only SQL: lib/cutover/preflight.ts)`,
     needs: [M.m0016a],
-    proves: [M.m0016b],
+    proves: [M.m0016b, M.m0016c],
     before: M.m0017,
-    checks: "exit 0: drizzle/0016b's schema exactly (lib/cutover/preflight.ts) and its backfill (a line carries its returned value, or returned − pay under an approval); NO legacy_terms_approvals row (Rev 7.1 Q5 = A: W4 frozen, its writer retired); no submission holds a submit command without its request (0030's CHECK); parcel_dispositions, line_dispositions, residual_census and residual_census_runs do not exist (0018 never applied to this database)",
-    aborts: "exit ≠ 0: apply 0016b first / a W4 approval or a command without its request exists (Santi decides) / 0018 was applied (its edited-in-place form cannot run: stop)",
+    checks: "exit 0: drizzle/0016c's pickup schema exactly (its thirteen tables: columns, validated constraints and FKs, keys, the one-live-proposal, one-standing-approval and one-open-review partial indexes; lib/cutover/preflight.ts SCHEMA_0016C); drizzle/0016b's schema exactly (lib/cutover/preflight.ts) and its backfill (a line carries its returned value, or returned − pay under an approval); NO legacy_terms_approvals row (Rev 7.1 Q5 = A: W4 frozen, its writer retired); no submission holds a submit command without its request (0030's CHECK); parcel_dispositions, line_dispositions, residual_census and residual_census_runs do not exist (0018 never applied to this database)",
+    aborts: "exit ≠ 0: apply 0016b / 0016c first (a pickup table missing or altered: stop and decide) / a W4 approval or a command without its request exists (Santi decides) / 0018 was applied (its edited-in-place form cannot run: stop)",
   },
   {
     kind: "step",
@@ -342,7 +348,8 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     id: "activation-inventory",
     sha: "f4@cutover",
     runs: `${TSX} scripts/f4-activation-inventory.ts --draft <cutover-record.json>; a person reviews every item, removes what must not run (and gives it its native disposition), signs it (by, evidence); then --expected <cutover-record.json>`,
-    needs: [M.m0033],
+    // The pickup populations read drizzle/0016c's tables: proven, not assumed.
+    needs: [M.m0033, M.m0016c],
     checks: "D4-A: every cron's executable population read completely; every item named in the signed record; Rev 4: no undecided ownership (postconditions j and l)",
     aborts: "exit ≠ 0: an unnamed executable item, an incomplete population, a paid-state submission with no bound payment, or a mapped notification neither bound nor disposed",
   },
@@ -350,7 +357,7 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     kind: "step",
     id: "verify-activation",
     sha: "f4@cutover",
-    runs: `R2-13: the 8 crons of vercel.json and their routes in the build; \`npm ls\` clean; every production env name the cutover code reads is set; vercel env pull --environment=production <scratch>/prod.env, then ${TSX} scripts/f4-verify-config.ts --config <activation-config.json> --env <scratch>/prod.env --report <prearm.json> (R1-A11: deployed, recorded and forecast configuration agree, cap 5); TRACK17_TOKEN and its quota; the live approve-without-carrier check; the Neon-branch #RSV- read-back (B8)`,
+    runs: `R2-13: after \`next build\` of the cutover sha, ${TSX} scripts/f4-verify-schedule.ts (exit 0: vercel.json's scheduled paths, the build's routes in .next/app-path-routes-manifest.json and the activation inventory's crons are ONE set — lib/cutover/schedule.ts; no count is assumed); \`npm ls\` clean; every production env name the cutover code reads is set; vercel env pull --environment=production <scratch>/prod.env, then ${TSX} scripts/f4-verify-config.ts --config <activation-config.json> --env <scratch>/prod.env --report <prearm.json> (R1-A11: deployed, recorded and forecast configuration agree, cap 5); TRACK17_TOKEN and its quota; the live approve-without-carrier check; the Neon-branch #RSV- read-back (B8)`,
     needs: [M.m0033],
     checks: "each item evidenced in the cutover record",
     aborts: "any item missing",
@@ -369,7 +376,7 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     id: "activation-inventory-final",
     sha: "f4@cutover",
     runs: `${TSX} scripts/f4-activation-inventory.ts --expected <cutover-record.json> — after the LAST authorized writer, immediately before resume`,
-    needs: [M.m0033],
+    needs: [M.m0033, M.m0016c],
     checks: "D4-A: still nothing executable outside the signed record",
     aborts: "exit ≠ 0",
   },

@@ -20,6 +20,15 @@ import "server-only";
 //                     backfilled it and the portal writes it; only a line with
 //                     an approval (settlement_approvals / W4) may carry
 //                     returned − pay instead.
+//   0016c-schema      main's drizzle/0016c (pickup-point notices) is in force:
+//                     every column, constraint (VALIDATED, the state CHECKs and
+//                     FKs included), key and VALID index — the partial unique
+//                     indexes (one live proposal per entitlement, one standing
+//                     approval in force, one open review per reason) with
+//                     their predicates — of its thirteen tables, from the
+//                     catalog, both ways (plan 2026-12-23-f4-pickup-
+//                     integration.md §5.4, appendix D). A main-schema
+//                     prerequisite proven here, outside the F4 sequence.
 //   no-w4-approval    Rev 7.1 Q5 = A: W4 is frozen and its writer retired, so
 //                     no legacy_terms_approvals row enters the cutover (the
 //                     final gate asserts it again: postcondition m).
@@ -57,6 +66,173 @@ async function f4NeverApplied(): Promise<PreflightCheck> {
     problems: present.map((t) => `table ${t} exists: drizzle/0018 was applied here`),
   };
 }
+
+/** drizzle/0016c as the catalog describes it (PostgreSQL 16 and PGlite agree: tests/cutoverPreflight.test.ts). */
+export const SCHEMA_0016C: readonly string[] = [
+  "column outbound_carrier_refs.amphora_order_id text not null",
+  "column outbound_carrier_refs.first_seen_at timestamp with time zone not null default now()",
+  "column outbound_carrier_refs.kind text not null",
+  "column outbound_carrier_refs.reference text not null",
+  "column outbound_orders.amphora_created_at timestamp with time zone",
+  "column outbound_orders.amphora_order_id text not null",
+  "column outbound_orders.amphora_status text",
+  "column outbound_orders.carrier text",
+  "column outbound_orders.carrier_number text",
+  "column outbound_orders.carrier_url text",
+  "column outbound_orders.first_seen_at timestamp with time zone not null default now()",
+  "column outbound_orders.order_name text",
+  "column outbound_orders.shipped_at timestamp with time zone",
+  "column outbound_orders.shopify_order_id text",
+  "column outbound_orders.stage text not null default 'unshipped'::text",
+  "column outbound_orders.updated_at timestamp with time zone not null default now()",
+  "column parcel_observations.amphora_order_id text not null",
+  "column parcel_observations.carrier text not null",
+  "column parcel_observations.id uuid not null",
+  "column parcel_observations.newest_event_at timestamp with time zone",
+  "column parcel_observations.observed_at timestamp with time zone not null default now()",
+  "column parcel_observations.payload jsonb not null",
+  "column parcel_observations.payload_hash text not null",
+  "column parcel_observations.run_id uuid not null",
+  "column parcel_reviews.amphora_order_id text not null",
+  "column parcel_reviews.detail text",
+  "column parcel_reviews.disposition text",
+  "column parcel_reviews.evidence text",
+  "column parcel_reviews.id uuid not null",
+  "column parcel_reviews.opened_at timestamp with time zone not null default now()",
+  "column parcel_reviews.reason text not null",
+  "column parcel_reviews.resolved_at timestamp with time zone",
+  "column parcel_reviews.reviewer text",
+  "column parcel_state.amphora_order_id text not null",
+  "column parcel_state.evidence_hash text not null",
+  "column parcel_state.evidence_version integer not null default 1",
+  "column parcel_state.newest_event_at timestamp with time zone",
+  "column parcel_state.observation_id uuid not null",
+  "column parcel_state.observed_on date not null",
+  "column parcel_state.reading jsonb not null",
+  "column parcel_state.updated_at timestamp with time zone not null default now()",
+  "column pickup_attempts.claimed_at timestamp with time zone not null default clock_timestamp()",
+  "column pickup_attempts.dispatched_at timestamp with time zone",
+  "column pickup_attempts.error text",
+  "column pickup_attempts.error_code integer",
+  "column pickup_attempts.id uuid not null",
+  "column pickup_attempts.lease_gen integer not null",
+  "column pickup_attempts.message_id text",
+  "column pickup_attempts.outcome text",
+  "column pickup_attempts.owner uuid not null",
+  "column pickup_attempts.proposal_id uuid not null",
+  "column pickup_entitlements.amphora_order_id text not null",
+  "column pickup_entitlements.created_at timestamp with time zone not null default now()",
+  "column pickup_entitlements.id uuid not null",
+  "column pickup_entitlements.purpose text not null",
+  "column pickup_entitlements.state text not null default 'open'::text",
+  "column pickup_entitlements.updated_at timestamp with time zone not null default now()",
+  "column pickup_policy.id integer not null",
+  "column pickup_policy.open_from timestamp with time zone not null",
+  "column pickup_policy.set_at timestamp with time zone not null default now()",
+  "column pickup_policy.set_by text not null",
+  "column pickup_proposals.approved_at timestamp with time zone",
+  "column pickup_proposals.approved_by text",
+  "column pickup_proposals.attempt_id uuid",
+  "column pickup_proposals.carrier_url text not null",
+  "column pickup_proposals.content jsonb not null",
+  "column pickup_proposals.content_hash text not null",
+  "column pickup_proposals.created_at timestamp with time zone not null default now()",
+  "column pickup_proposals.dispatched_at timestamp with time zone",
+  "column pickup_proposals.entitlement_id uuid not null",
+  "column pickup_proposals.error text",
+  "column pickup_proposals.error_code integer",
+  "column pickup_proposals.evidence_version integer not null",
+  "column pickup_proposals.id uuid not null",
+  "column pickup_proposals.lease_gen integer not null default 0",
+  "column pickup_proposals.lease_until timestamp with time zone",
+  "column pickup_proposals.locale text not null",
+  "column pickup_proposals.message_id text",
+  "column pickup_proposals.owner uuid",
+  "column pickup_proposals.recipient text not null",
+  "column pickup_proposals.send_on date not null",
+  "column pickup_proposals.standing_approval_id uuid",
+  "column pickup_proposals.state text not null default 'proposed'::text",
+  "column pickup_proposals.updated_at timestamp with time zone not null default now()",
+  "column pickup_standing_approvals.granted_at timestamp with time zone not null default now()",
+  "column pickup_standing_approvals.granted_by text not null",
+  "column pickup_standing_approvals.id uuid not null",
+  "column pickup_standing_approvals.revoked_at timestamp with time zone",
+  "column pickup_standing_approvals.revoked_by text",
+  "column reader_nonces.nonce text not null",
+  "column reader_nonces.seen_at timestamp with time zone not null default now()",
+  "column reader_run_items.amphora_order_id text not null",
+  "column reader_run_items.carrier text not null",
+  "column reader_run_items.carrier_url text not null",
+  "column reader_run_items.detail text",
+  "column reader_run_items.outcome text not null default 'pending'::text",
+  "column reader_run_items.run_id uuid not null",
+  "column reader_run_items.updated_at timestamp with time zone not null default now()",
+  "column reader_runs.created_at timestamp with time zone not null default now()",
+  "column reader_runs.id uuid not null",
+  "column reader_runs.madrid_date date not null",
+  "column reader_runs.reader_id text",
+  "column reader_runs.started_at timestamp with time zone",
+  "constraint outbound_carrier_refs.outbound_carrier_refs_amphora_order_id_fkey FOREIGN KEY (amphora_order_id) REFERENCES outbound_orders(amphora_order_id)",
+  "constraint outbound_carrier_refs.outbound_carrier_refs_kind_check CHECK ((kind = ANY (ARRAY['amphora_carrier_number'::text, 'gls_expedition'::text])))",
+  "constraint outbound_carrier_refs.outbound_carrier_refs_pkey PRIMARY KEY (amphora_order_id, kind, reference)",
+  "constraint outbound_orders.outbound_orders_pkey PRIMARY KEY (amphora_order_id)",
+  "constraint outbound_orders.outbound_orders_stage_check CHECK ((stage = ANY (ARRAY['unshipped'::text, 'open'::text, 'closed'::text, 'review'::text])))",
+  "constraint parcel_observations.parcel_observations_amphora_order_id_fkey FOREIGN KEY (amphora_order_id) REFERENCES outbound_orders(amphora_order_id)",
+  "constraint parcel_observations.parcel_observations_pkey PRIMARY KEY (id)",
+  "constraint parcel_observations.parcel_observations_run_id_fkey FOREIGN KEY (run_id) REFERENCES reader_runs(id)",
+  "constraint parcel_reviews.parcel_reviews_amphora_order_id_fkey FOREIGN KEY (amphora_order_id) REFERENCES outbound_orders(amphora_order_id)",
+  "constraint parcel_reviews.parcel_reviews_pkey PRIMARY KEY (id)",
+  "constraint parcel_state.parcel_state_amphora_order_id_fkey FOREIGN KEY (amphora_order_id) REFERENCES outbound_orders(amphora_order_id)",
+  "constraint parcel_state.parcel_state_observation_id_fkey FOREIGN KEY (observation_id) REFERENCES parcel_observations(id)",
+  "constraint parcel_state.parcel_state_pkey PRIMARY KEY (amphora_order_id)",
+  "constraint pickup_attempts.pickup_attempts_outcome_check CHECK ((outcome = ANY (ARRAY['accepted'::text, 'rejected'::text, 'uncertain'::text, 'superseded'::text, 'expired'::text])))",
+  "constraint pickup_attempts.pickup_attempts_pkey PRIMARY KEY (id)",
+  "constraint pickup_attempts.pickup_attempts_proposal_id_fkey FOREIGN KEY (proposal_id) REFERENCES pickup_proposals(id)",
+  "constraint pickup_attempts.pickup_attempts_proposal_id_lease_gen_key UNIQUE (proposal_id, lease_gen)",
+  "constraint pickup_entitlements.pickup_entitlements_amphora_order_id_fkey FOREIGN KEY (amphora_order_id) REFERENCES outbound_orders(amphora_order_id)",
+  "constraint pickup_entitlements.pickup_entitlements_amphora_order_id_purpose_key UNIQUE (amphora_order_id, purpose)",
+  "constraint pickup_entitlements.pickup_entitlements_pkey PRIMARY KEY (id)",
+  "constraint pickup_entitlements.pickup_entitlements_purpose_check CHECK ((purpose = ANY (ARRAY['first'::text, 'reminder'::text])))",
+  "constraint pickup_entitlements.pickup_entitlements_state_check CHECK ((state = ANY (ARRAY['open'::text, 'spent'::text, 'uncertain'::text, 'refused'::text])))",
+  "constraint pickup_policy.pickup_policy_id_check CHECK ((id = 1))",
+  "constraint pickup_policy.pickup_policy_pkey PRIMARY KEY (id)",
+  "constraint pickup_proposals.pickup_proposals_check CHECK (((approved_by IS NULL) OR (standing_approval_id IS NULL)))",
+  "constraint pickup_proposals.pickup_proposals_entitlement_id_fkey FOREIGN KEY (entitlement_id) REFERENCES pickup_entitlements(id)",
+  "constraint pickup_proposals.pickup_proposals_locale_check CHECK ((locale = ANY (ARRAY['es'::text, 'en'::text])))",
+  "constraint pickup_proposals.pickup_proposals_pkey PRIMARY KEY (id)",
+  "constraint pickup_proposals.pickup_proposals_standing_approval_id_fkey FOREIGN KEY (standing_approval_id) REFERENCES pickup_standing_approvals(id)",
+  "constraint pickup_proposals.pickup_proposals_state_check CHECK ((state = ANY (ARRAY['proposed'::text, 'approved'::text, 'claimed'::text, 'dispatched'::text, 'accepted'::text, 'rejected'::text, 'uncertain'::text, 'superseded'::text])))",
+  "constraint pickup_standing_approvals.pickup_standing_approvals_check CHECK (((revoked_by IS NULL) = (revoked_at IS NULL)))",
+  "constraint pickup_standing_approvals.pickup_standing_approvals_pkey PRIMARY KEY (id)",
+  "constraint reader_nonces.reader_nonces_pkey PRIMARY KEY (nonce)",
+  "constraint reader_run_items.reader_run_items_amphora_order_id_fkey FOREIGN KEY (amphora_order_id) REFERENCES outbound_orders(amphora_order_id)",
+  "constraint reader_run_items.reader_run_items_outcome_check CHECK ((outcome = ANY (ARRAY['pending'::text, 'observed'::text, 'failed'::text])))",
+  "constraint reader_run_items.reader_run_items_pkey PRIMARY KEY (run_id, amphora_order_id)",
+  "constraint reader_run_items.reader_run_items_run_id_fkey FOREIGN KEY (run_id) REFERENCES reader_runs(id)",
+  "constraint reader_runs.reader_runs_madrid_date_key UNIQUE (madrid_date)",
+  "constraint reader_runs.reader_runs_pkey PRIMARY KEY (id)",
+  "index CREATE INDEX outbound_orders_stage ON public.outbound_orders USING btree (stage)",
+  "index CREATE INDEX parcel_observations_order ON public.parcel_observations USING btree (amphora_order_id, observed_at)",
+  "index CREATE UNIQUE INDEX outbound_carrier_refs_pkey ON public.outbound_carrier_refs USING btree (amphora_order_id, kind, reference)",
+  "index CREATE UNIQUE INDEX outbound_orders_pkey ON public.outbound_orders USING btree (amphora_order_id)",
+  "index CREATE UNIQUE INDEX parcel_observations_pkey ON public.parcel_observations USING btree (id)",
+  "index CREATE UNIQUE INDEX parcel_reviews_one_open ON public.parcel_reviews USING btree (amphora_order_id, reason) WHERE (resolved_at IS NULL)",
+  "index CREATE UNIQUE INDEX parcel_reviews_pkey ON public.parcel_reviews USING btree (id)",
+  "index CREATE UNIQUE INDEX parcel_state_pkey ON public.parcel_state USING btree (amphora_order_id)",
+  "index CREATE UNIQUE INDEX pickup_attempts_pkey ON public.pickup_attempts USING btree (id)",
+  "index CREATE UNIQUE INDEX pickup_attempts_proposal_id_lease_gen_key ON public.pickup_attempts USING btree (proposal_id, lease_gen)",
+  "index CREATE UNIQUE INDEX pickup_entitlements_amphora_order_id_purpose_key ON public.pickup_entitlements USING btree (amphora_order_id, purpose)",
+  "index CREATE UNIQUE INDEX pickup_entitlements_pkey ON public.pickup_entitlements USING btree (id)",
+  "index CREATE UNIQUE INDEX pickup_policy_pkey ON public.pickup_policy USING btree (id)",
+  "index CREATE UNIQUE INDEX pickup_proposals_one_live ON public.pickup_proposals USING btree (entitlement_id) WHERE (state <> ALL (ARRAY['superseded'::text, 'rejected'::text]))",
+  "index CREATE UNIQUE INDEX pickup_proposals_pkey ON public.pickup_proposals USING btree (id)",
+  "index CREATE UNIQUE INDEX pickup_standing_approvals_one_in_force ON public.pickup_standing_approvals USING btree ((true)) WHERE (revoked_at IS NULL)",
+  "index CREATE UNIQUE INDEX pickup_standing_approvals_pkey ON public.pickup_standing_approvals USING btree (id)",
+  "index CREATE UNIQUE INDEX reader_nonces_pkey ON public.reader_nonces USING btree (nonce)",
+  "index CREATE UNIQUE INDEX reader_run_items_pkey ON public.reader_run_items USING btree (run_id, amphora_order_id)",
+  "index CREATE UNIQUE INDEX reader_runs_madrid_date_key ON public.reader_runs USING btree (madrid_date)",
+  "index CREATE UNIQUE INDEX reader_runs_pkey ON public.reader_runs USING btree (id)",
+];
 
 /** drizzle/0016b as the catalog describes it (PostgreSQL 16 and 17 agree: tests/cutoverPreflight.test.ts). */
 export const SCHEMA_0016B: readonly string[] = [
@@ -103,6 +279,68 @@ export const SCHEMA_0016B: readonly string[] = [
   "index CREATE UNIQUE INDEX legacy_terms_funding_unique ON public.legacy_terms_funding USING btree (submission_id, productsorder_id, stripe_session_id)",
 ];
 
+/** The comparison every schema check makes: the catalog's facts against the expected list, both ways. */
+function schemaCheck(id: string, what: string, expected: readonly string[], rows: any[], label: string): PreflightCheck {
+  const found = new Set(rows.map((r) => String(r.fact)));
+  const want = new Set(expected);
+  return {
+    id,
+    what,
+    problems: [
+      ...expected.filter((f) => !found.has(f)).map((f) => `missing: ${f}`),
+      ...Array.from(found).filter((f) => !want.has(f)).sort().map((f) => `not ${label}'s: ${f}`),
+    ],
+  };
+}
+
+/** drizzle/0016c's tables (pickup-point notices). */
+export const PICKUP_0016C_TABLES = [
+  "outbound_orders",
+  "outbound_carrier_refs",
+  "reader_runs",
+  "reader_run_items",
+  "reader_nonces",
+  "parcel_observations",
+  "parcel_state",
+  "pickup_entitlements",
+  "pickup_standing_approvals",
+  "pickup_proposals",
+  "pickup_attempts",
+  "pickup_policy",
+  "parcel_reviews",
+] as const;
+
+/** Every column, constraint and valid index of whole tables, as catalog facts (the same fact shapes as 0016b's). */
+const tableFacts = (tables: readonly string[]) => sql`
+  WITH t AS (SELECT c.oid, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'public' AND c.relkind = 'r'
+                AND c.relname = ANY(${`{${tables.join(",")}}`}::text[]))
+  SELECT 'column ' || t.relname || '.' || a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
+         || CASE WHEN a.attnotnull THEN ' not null' ELSE '' END
+         || coalesce(' default ' || pg_get_expr(d.adbin, d.adrelid), '') AS fact
+    FROM pg_attribute a JOIN t ON t.oid = a.attrelid
+    LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+   WHERE a.attnum > 0 AND NOT a.attisdropped
+  UNION ALL
+  SELECT 'constraint ' || t.relname || '.' || k.conname || ' ' || pg_get_constraintdef(k.oid)
+         || CASE WHEN k.convalidated OR pg_get_constraintdef(k.oid) LIKE '%NOT VALID' THEN '' ELSE ' NOT VALID' END
+    FROM pg_constraint k JOIN t ON t.oid = k.conrelid
+   WHERE k.contype <> 'n'
+  UNION ALL
+  SELECT 'index ' || pg_get_indexdef(i.indexrelid)
+    FROM pg_index i JOIN t ON t.oid = i.indrelid
+   WHERE i.indisvalid`;
+
+async function schema0016c(): Promise<PreflightCheck> {
+  return schemaCheck(
+    "0016c-schema",
+    "drizzle/0016c's pickup tables — columns, validated constraints, keys, FKs and valid (partial) indexes — are in force, exactly",
+    SCHEMA_0016C,
+    rowsOf(await readQuery(tableFacts(PICKUP_0016C_TABLES))),
+    "0016c"
+  );
+}
+
 async function schema0016b(): Promise<PreflightCheck> {
   const rows = rowsOf(
     await readQuery(sql`
@@ -127,16 +365,7 @@ async function schema0016b(): Promise<PreflightCheck> {
         FROM pg_index i JOIN t ON t.oid = i.indrelid
        WHERE t.relname <> 'submission_lines' AND i.indisvalid`)
   );
-  const found = new Set(rows.map((r) => String(r.fact)));
-  const expected = new Set(SCHEMA_0016B);
-  return {
-    id: "0016b-schema",
-    what: "drizzle/0016b's columns, validated constraints, keys and indexes are in force, exactly",
-    problems: [
-      ...SCHEMA_0016B.filter((f) => !found.has(f)).map((f) => `missing: ${f}`),
-      ...Array.from(found).filter((f) => !expected.has(f)).sort().map((f) => `not 0016b's: ${f}`),
-    ],
-  };
+  return schemaCheck("0016b-schema", "drizzle/0016b's columns, validated constraints, keys and indexes are in force, exactly", SCHEMA_0016B, rows, "0016b");
 }
 
 async function backfill0016b(): Promise<PreflightCheck> {
@@ -188,7 +417,7 @@ async function noCommandWithoutRequest(): Promise<PreflightCheck> {
 
 export async function preflight(): Promise<PreflightReport> {
   const schema = await schema0016b();
-  const checks = [await f4NeverApplied(), schema, await noCommandWithoutRequest()];
+  const checks = [await f4NeverApplied(), schema, await schema0016c(), await noCommandWithoutRequest()];
   // The rows 0016b holds are read only from a database that has it: without
   // its schema the report already blocks, and there is nothing to read.
   if (schema.problems.length === 0) checks.push(await backfill0016b(), await noW4Approval());

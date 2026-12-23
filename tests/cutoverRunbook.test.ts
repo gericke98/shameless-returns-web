@@ -96,9 +96,42 @@ describe("the F4 cutover runbook (D1-A)", () => {
     expect(stepAt("verify-0016a")).toBeLessThan(stepAt("verify-0016b"));
     expect(stepAt("verify-0016b")).toBeLessThan(stepAt("stray-command"));
     const without = CUTOVER_RUNBOOK.filter((s) => !(s.kind === "step" && s.id === "verify-0016b"));
-    expect(runbookProblems(onDisk, without)).toEqual(["stray-command needs 0016b_legacy_terms_approvals.sql, not applied before it"]);
+    expect(runbookProblems(onDisk, without)).toEqual([
+      "stray-command needs 0016b_legacy_terms_approvals.sql, not applied before it",
+      "activation-inventory needs 0016c_outbound_pickup.sql, not applied before it",
+      "activation-inventory-final needs 0016c_outbound_pickup.sql, not applied before it",
+    ]);
     const claims = CUTOVER_RUNBOOK.map((s) => (s.kind === "step" && s.id === "verify-0016b" ? { ...s, proves: [...s.proves!, "0018_parcel_registrations.sql"] } : s));
     expect(runbookProblems(onDisk, claims)).toEqual(["verify-0016b proves 0018_parcel_registrations.sql, which is not a migration applied before the runbook"]);
+  });
+
+  it("plan 2026-12-23 §5.4: main's 0016c is proven before 0017 and needed by BOTH activation inventories; the F4 sequence is unchanged", () => {
+    const proof = CUTOVER_RUNBOOK[stepAt("verify-0016b")] as Extract<RunbookStep, { kind: "step" }>;
+    expect(proof.proves).toEqual(["0016b_legacy_terms_approvals.sql", "0016c_outbound_pickup.sql"]);
+    expect(proof.before).toBe("0017_return_lifecycle.sql");
+    expect(migrationAt("0016c_outbound_pickup.sql")).toBe(-1);
+    for (const id of ["activation-inventory", "activation-inventory-final"]) {
+      expect((CUTOVER_RUNBOOK[stepAt(id)] as Extract<RunbookStep, { kind: "step" }>).needs).toContain("0016c_outbound_pickup.sql");
+    }
+    // Removing the 0016c proof leaves both activation steps unproven, by name.
+    const unproven = CUTOVER_RUNBOOK.map((s) => (s.kind === "step" && s.id === "verify-0016b" ? { ...s, proves: ["0016b_legacy_terms_approvals.sql" as const] } : s));
+    expect(runbookProblems(onDisk, unproven)).toEqual([
+      "activation-inventory needs 0016c_outbound_pickup.sql, not applied before it",
+      "activation-inventory-final needs 0016c_outbound_pickup.sql, not applied before it",
+    ]);
+  });
+
+  it("the drain names the pickup writers, and the schedule is verified as one set with no assumed cron count", () => {
+    const step = (id: string) => CUTOVER_RUNBOOK[stepAt(id)] as Extract<RunbookStep, { kind: "step" }>;
+    const pause = step("pause");
+    expect(pause.checks).toMatch(/pickup cron/);
+    expect(pause.checks).toMatch(/Mac reader/);
+    expect(pause.checks).toMatch(/pickup-admin/);
+    const verify = step("verify-activation");
+    expect(verify.runs).toMatch(/scripts\/f4-verify-schedule\.ts/);
+    for (const s of CUTOVER_RUNBOOK) {
+      expect(`${s.kind === "step" ? s.runs : ""} ${s.checks}`).not.toMatch(/\b(\d+|eight|nine|ten) crons\b/i);
+    }
   });
 
   it("finds a step placed after the migration it must precede", () => {

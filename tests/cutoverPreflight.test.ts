@@ -1,12 +1,14 @@
 // Runbook step `verify-0016b` (lib/cutover/preflight.ts), run on the schema
-// the step meets — main's, through drizzle/0016b — and then after F4's 0018,
+// the step meets — main's merged baseline, through drizzle/0016c (pickup) —
+// and then after F4's 0018,
 // which it must refuse (Rev 7.1 change 1: 0018 is edited in place, so it may
 // only run on a database that never applied it).
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { pg16Available, startPg16 } from "./support/pg16";
 import { applyMigrations, settlementDatabase } from "./support/settlementDb";
+import { PICKUP_0016C_TABLES, SCHEMA_0016C } from "@/lib/cutover/preflight";
 
-const env = settlementDatabase({ through: "0016b" });
+const env = settlementDatabase({ through: "0016c" });
 const active: any = { db: env.db, transact: env.transact, readQuery: env.readQuery };
 vi.mock("@/db/drizzle", async () =>
   (await import("./support/drizzleMock")).drizzleModule({
@@ -17,6 +19,11 @@ vi.mock("@/db/drizzle", async () =>
     readQuery: (s: any) => active.readQuery(s),
   } as any)
 );
+/** 0016c back as it ships (its tables are empty here; the file is re-runnable once they are dropped). */
+async function restorePickup() {
+  await env.pg.exec(PICKUP_0016C_TABLES.map((t) => `DROP TABLE IF EXISTS ${t} CASCADE;`).join("\n"));
+  await applyMigrations(env.pg, ["0016c_outbound_pickup.sql"]);
+}
 /** 0016b back as it ships (its tables are empty here; the file is re-runnable). */
 async function restore() {
   await env.pg.exec(`DROP TABLE IF EXISTS legacy_terms_funding; DROP TABLE IF EXISTS legacy_terms_approvals;
@@ -32,11 +39,11 @@ describe("cutover preflight (verify-0016b)", () => {
     await env.ready;
   });
 
-  it("main's schema, F4 never applied, nothing stored against the rules: every check passes", async () => {
+  it("main's merged schema (0016b and 0016c), F4 never applied, nothing stored against the rules: every check passes", async () => {
     const r = await preflight();
     expect(r).toMatchObject({ pass: true });
     expect(r.checks.map((c) => [c.id, c.problems])).toEqual([
-      ["f4-never-applied", []], ["0016b-schema", []], ["no-command-without-request", []], ["0016b-backfill", []], ["no-w4-approval", []],
+      ["f4-never-applied", []], ["0016b-schema", []], ["0016c-schema", []], ["no-command-without-request", []], ["0016b-backfill", []], ["no-w4-approval", []],
     ]);
   });
 
@@ -67,6 +74,61 @@ describe("cutover preflight (verify-0016b)", () => {
     }
   });
 
+  it.each<[string, string, string[]]>([
+    ["a missing pickup table", `DROP TABLE pickup_policy`, [
+      "missing: column pickup_policy.id integer not null",
+      "missing: column pickup_policy.open_from timestamp with time zone not null",
+      "missing: column pickup_policy.set_at timestamp with time zone not null default now()",
+      "missing: column pickup_policy.set_by text not null",
+      "missing: constraint pickup_policy.pickup_policy_id_check CHECK ((id = 1))",
+      "missing: constraint pickup_policy.pickup_policy_pkey PRIMARY KEY (id)",
+      "missing: index CREATE UNIQUE INDEX pickup_policy_pkey ON public.pickup_policy USING btree (id)",
+    ]],
+    ["an altered proposal-state constraint", `ALTER TABLE pickup_proposals DROP CONSTRAINT pickup_proposals_state_check;
+       ALTER TABLE pickup_proposals ADD CONSTRAINT pickup_proposals_state_check CHECK (state IN ('proposed', 'approved', 'claimed', 'dispatched', 'accepted', 'rejected', 'uncertain'))`, [
+      "missing: constraint pickup_proposals.pickup_proposals_state_check CHECK ((state = ANY (ARRAY['proposed'::text, 'approved'::text, 'claimed'::text, 'dispatched'::text, 'accepted'::text, 'rejected'::text, 'uncertain'::text, 'superseded'::text])))",
+      "not 0016c's: constraint pickup_proposals.pickup_proposals_state_check CHECK ((state = ANY (ARRAY['proposed'::text, 'approved'::text, 'claimed'::text, 'dispatched'::text, 'accepted'::text, 'rejected'::text, 'uncertain'::text])))",
+    ]],
+    ["no live-proposal partial index", `DROP INDEX pickup_proposals_one_live`, [
+      "missing: index CREATE UNIQUE INDEX pickup_proposals_one_live ON public.pickup_proposals USING btree (entitlement_id) WHERE (state <> ALL (ARRAY['superseded'::text, 'rejected'::text]))",
+    ]],
+    ["a live-proposal index with another predicate", `DROP INDEX pickup_proposals_one_live;
+       CREATE UNIQUE INDEX pickup_proposals_one_live ON pickup_proposals (entitlement_id) WHERE state NOT IN ('superseded')`, [
+      "missing: index CREATE UNIQUE INDEX pickup_proposals_one_live ON public.pickup_proposals USING btree (entitlement_id) WHERE (state <> ALL (ARRAY['superseded'::text, 'rejected'::text]))",
+      "not 0016c's: index CREATE UNIQUE INDEX pickup_proposals_one_live ON public.pickup_proposals USING btree (entitlement_id) WHERE (state <> 'superseded'::text)",
+    ]],
+    ["no standing-approval uniqueness", `DROP INDEX pickup_standing_approvals_one_in_force`, [
+      "missing: index CREATE UNIQUE INDEX pickup_standing_approvals_one_in_force ON public.pickup_standing_approvals USING btree ((true)) WHERE (revoked_at IS NULL)",
+    ]],
+    ["an unvalidated foreign key", `ALTER TABLE pickup_attempts DROP CONSTRAINT pickup_attempts_proposal_id_fkey;
+       ALTER TABLE pickup_attempts ADD CONSTRAINT pickup_attempts_proposal_id_fkey FOREIGN KEY (proposal_id) REFERENCES pickup_proposals(id) NOT VALID`, [
+      "missing: constraint pickup_attempts.pickup_attempts_proposal_id_fkey FOREIGN KEY (proposal_id) REFERENCES pickup_proposals(id)",
+      "not 0016c's: constraint pickup_attempts.pickup_attempts_proposal_id_fkey FOREIGN KEY (proposal_id) REFERENCES pickup_proposals(id) NOT VALID",
+    ]],
+  ])("0016c-schema: %s is found", async (_l, ddl, problems) => {
+    await env.pg.exec(ddl);
+    try {
+      const r = await preflight();
+      expect(r.pass).toBe(false);
+      expect(check(r, "0016c-schema").problems).toEqual(problems);
+    } finally {
+      await restorePickup();
+    }
+  });
+
+  it("main's baseline without 0016c is blocked by name, never an SQL error", async () => {
+    await env.pg.exec(PICKUP_0016C_TABLES.map((t) => `DROP TABLE ${t} CASCADE;`).join("\n"));
+    try {
+      const r = await preflight();
+      expect(r.pass).toBe(false);
+      expect(check(r, "0016c-schema").problems).toHaveLength(SCHEMA_0016C.length);
+      expect(check(r, "0016c-schema").problems.every((p) => p.startsWith("missing: "))).toBe(true);
+      expect(check(r, "0016b-schema").problems).toEqual([]);
+    } finally {
+      await restorePickup();
+    }
+  });
+
   it("a database without 0016b is blocked by name, never an SQL error", async () => {
     await env.pg.exec(`DROP TABLE legacy_terms_funding; DROP TABLE legacy_terms_approvals; ALTER TABLE submission_lines DROP COLUMN carried_cents`);
     try {
@@ -84,7 +146,9 @@ describe("cutover preflight (verify-0016b)", () => {
     const lite = { ...active };
     try {
       Object.assign(active, { db: pg16.db, transact: pg16.transact, readQuery: pg16.readQuery });
-      expect(check(await preflight(), "0016b-schema").problems).toEqual([]);
+      const r = await preflight();
+      expect(check(r, "0016b-schema").problems).toEqual([]);
+      expect(check(r, "0016c-schema").problems).toEqual([]);
     } finally {
       Object.assign(active, lite);
       await pg16.stop();

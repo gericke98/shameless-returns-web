@@ -4,14 +4,17 @@
 // `orders`, `productsorder` and `return_labels` predate the hand-written migrations, so their
 // columns are generated from db/schema.ts (names and types only — no FKs, no
 // defaults beyond the primary key). Everything settlement owns comes from the
-// migration files themselves: 0004 (ops_alerts), 0006–0012, 0014, 0016, 0016a, 0016b, 0017–0037 (0015 is
-// applied only by the test that proves it).
+// migration files themselves: 0004 (ops_alerts), 0006–0012, 0014, 0016, 0016a, 0016b, 0016c, 0017–0037 (0015 is
+// applied only by the test that proves it). 0016c (pickup-point notices) is
+// main's too: the merged baseline F4's sequence starts from (plan
+// 2026-12-23-f4-pickup-integration.md appendix D).
 import { readFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import { getTableConfig, type PgTable } from "drizzle-orm/pg-core";
 import { transactionsOver, type RunTransaction } from "@/db/transactions";
 import * as schema from "@/db/schema";
+import { PICKUP_RESET } from "./pickupDb";
 
 /**
  * Production's frozen order columns (db/schema.ts FROZEN_ORDER_COLUMNS): no
@@ -44,6 +47,7 @@ export const MIGRATIONS = [
   "drizzle/0016_operator_hold.sql",
   "drizzle/0016a_submission_cancel_audit.sql",
   "drizzle/0016b_legacy_terms_approvals.sql",
+  "drizzle/0016c_outbound_pickup.sql",
   "drizzle/0017_return_lifecycle.sql",
   "drizzle/0018_parcel_registrations.sql",
   "drizzle/0020_customer_paths_and_observation.sql",
@@ -175,6 +179,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
   const withStockHolds = migrations.includes("drizzle/0029_amphora_stock_holds.sql");
   const withAdmissions = migrations.includes("drizzle/0031_settlement_admissions.sql");
   const withConflicts = migrations.includes("drizzle/0032_provider_identity.sql");
+  const withPickup = migrations.includes("drizzle/0016c_outbound_pickup.sql");
   const pg = new PGlite();
   const ready = (async () => {
     await pg.exec(createTableFromSchema(schema.orders));
@@ -195,6 +200,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
   async function reset() {
     await pg.exec(`
       ${withConflicts ? PROVIDER_CONFLICTS_RESET : ""}
+      ${withPickup ? PICKUP_RESET : ""}
       DELETE FROM line_action_decisions; DELETE FROM settlement_approvals;
       DELETE FROM legacy_terms_funding; DELETE FROM legacy_terms_approvals;
       DELETE FROM reconciliation_effect_decisions; DELETE FROM legacy_replacement_orders;

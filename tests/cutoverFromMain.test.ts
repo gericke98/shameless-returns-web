@@ -8,7 +8,9 @@ import { pgliteTransactions } from "./support/settlementDb";
 import { sys } from "./support/verified";
 
 // Codex r2 B8: the sequence production runs, from MAIN's own database to the
-// final gate, each step on the schema it meets — 0016a, 0016b, the preflight,
+// final gate, each step on the schema it meets — 0016a, 0016b, 0016c (main's
+// merged pickup schema, live before F4: appendix D of
+// docs/superpowers/plans/2026-12-23-f4-pickup-integration.md), the preflight,
 // the stray gate, 0017/0018, then the early census, the decision and the
 // membership import on 0018's schema, then every later migration and the
 // residual acceptance. Shopify and Amphora are fakes at
@@ -64,6 +66,37 @@ const migrate = async (from: string, through: string) => {
   for (const f of files.slice(files.findIndex((x) => x.startsWith(from)), files.findIndex((x) => x.startsWith(through)) + 1)) await runMigration(pg, `drizzle/${f}`);
 };
 const cutover = () => import("@/lib/parcels/cutover");
+
+/** main's live pickup data, one row in every 0016c table, before the cutover. */
+async function seedPickup() {
+  const id = (n: number) => `00000000-0000-4000-8000-0000000001${String(n).padStart(2, "0")}`;
+  await pg.exec(`
+    INSERT INTO pickup_policy (id, open_from, set_by) VALUES (1, '2026-12-21T00:00:00Z', 'santi');
+    INSERT INTO pickup_standing_approvals (id, granted_by) VALUES ('${id(1)}', 'santi');
+    INSERT INTO outbound_orders (amphora_order_id, shopify_order_id, order_name, carrier, carrier_number, carrier_url, stage)
+      VALUES ('SHP 900', '900', '#900', 'Correos', 'PQ1', 'https://track/PQ1', 'open');
+    INSERT INTO outbound_carrier_refs (amphora_order_id, kind, reference) VALUES ('SHP 900', 'amphora_carrier_number', 'PQ1');
+    INSERT INTO reader_runs (id, madrid_date, reader_id) VALUES ('${id(2)}', '2026-12-22', 'mac');
+    INSERT INTO reader_run_items (run_id, amphora_order_id, carrier, carrier_url, outcome) VALUES ('${id(2)}', 'SHP 900', 'Correos', 'https://track/PQ1', 'observed');
+    INSERT INTO reader_nonces (nonce) VALUES ('n-1');
+    INSERT INTO parcel_observations (id, amphora_order_id, run_id, carrier, payload, payload_hash)
+      VALUES ('${id(3)}', 'SHP 900', '${id(2)}', 'Correos', '{"state":"at_pickup_point"}', 'h1');
+    INSERT INTO parcel_state (amphora_order_id, reading, evidence_hash, observed_on, observation_id)
+      VALUES ('SHP 900', '{"state":"at_pickup_point"}', 'h1', '2026-12-22', '${id(3)}');
+    INSERT INTO pickup_entitlements (id, amphora_order_id, purpose) VALUES ('${id(4)}', 'SHP 900', 'first');
+    INSERT INTO pickup_proposals (id, entitlement_id, evidence_version, recipient, locale, content, content_hash, carrier_url, send_on, state, standing_approval_id, approved_at)
+      VALUES ('${id(5)}', '${id(4)}', 1, 'a@example.com', 'es', '{}', 'c1', 'https://track/PQ1', '2026-12-22', 'approved', '${id(1)}', now());
+    INSERT INTO pickup_attempts (id, proposal_id, owner, lease_gen, outcome) VALUES ('${id(6)}', '${id(5)}', '${id(7)}', 1, 'expired');
+    INSERT INTO parcel_reviews (id, amphora_order_id, reason) VALUES ('${id(8)}', 'SHP 900', 'carrier-unknown');
+  `);
+}
+/** Every 0016c table's rows, as text: what the cutover must leave untouched. */
+async function pickupRows() {
+  const { PICKUP_0016C_TABLES } = await import("@/lib/cutover/preflight");
+  const out: Record<string, string[]> = {};
+  for (const t of PICKUP_0016C_TABLES) out[t] = (await q(`SELECT t::text AS r FROM ${t} t ORDER BY 1`)).map((r) => r.r);
+  return out;
+}
 /** The residual census as the script records it: the whole population, the exchange rows admitted. */
 async function census() {
   const c = await cutover();
@@ -109,9 +142,18 @@ describe("the cutover from main's database to the final gate (Codex r2 B8)", () 
   it("each step runs on the schema it meets, and the residual acceptance closes the last gap", async () => {
     const { preflight } = await import("@/lib/cutover/preflight");
     await runMigration(pg, "drizzle/0016a_submission_cancel_audit.sql");
-    // verify-0016b, before 0016b: blocked by name; after it: every check passes on main's own rows.
+    // verify-0016b, before 0016b: blocked by name; 0016b alone is not main's
+    // merged baseline (0016c-schema names every pickup fact); after 0016c every
+    // check passes on main's own rows.
     expect((await preflight()).pass).toBe(false);
     await runMigration(pg, "drizzle/0016b_legacy_terms_approvals.sql");
+    const without = await preflight();
+    expect(without.pass).toBe(false);
+    expect(without.checks.filter((c) => c.problems.length > 0).map((c) => c.id)).toEqual(["0016c-schema"]);
+    await runMigration(pg, "drizzle/0016c_outbound_pickup.sql");
+    await seedPickup();
+    const pickupBefore = await pickupRows();
+    expect(Object.values(pickupBefore).every((rows) => rows.length === 1)).toBe(true);
     expect(await preflight()).toMatchObject({ pass: true });
     const { strayGate } = await import("@/lib/cutover/strayGate");
     expect(await strayGate({ signedBy: "santi", evidence: "e", dispositions: [] })).toMatchObject({ pass: true, census: [] });
@@ -174,5 +216,7 @@ describe("the cutover from main's database to the final gate (Codex r2 B8)", () 
     const final = await c.checkFinal();
     expect(Object.entries(final.postconditions).filter(([, rows]) => rows.length > 0)).toEqual([]);
     expect(final.ok).toBe(true);
+    // The whole main → F4 sequence left main's pickup data exactly as it was.
+    expect(await pickupRows()).toEqual(pickupBefore);
   }, 60_000);
 });

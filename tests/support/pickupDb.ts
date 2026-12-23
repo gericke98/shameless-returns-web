@@ -6,6 +6,16 @@ import { drizzle } from "drizzle-orm/pglite";
 import * as schema from "@/db/schema";
 import { transactionsOver, type RunTransaction } from "@/db/transactions";
 
+/**
+ * drizzle/0016c's rows, children first — the ONE reset of the pickup tables,
+ * shared by this database and the merged one (tests/support/settlementDb.ts).
+ */
+export const PICKUP_RESET = `
+  DELETE FROM parcel_reviews; DELETE FROM pickup_policy; DELETE FROM pickup_attempts; DELETE FROM pickup_proposals;
+  DELETE FROM pickup_standing_approvals; DELETE FROM pickup_entitlements;
+  DELETE FROM parcel_state; DELETE FROM parcel_observations; DELETE FROM reader_nonces; DELETE FROM reader_run_items;
+  DELETE FROM reader_runs; DELETE FROM outbound_carrier_refs; DELETE FROM outbound_orders;`;
+
 export function pickupDatabase() {
   const pg = new PGlite();
   const ready = (async () => {
@@ -23,10 +33,7 @@ export function pickupDatabase() {
   };
   const { transact, readQuery } = transactionsOver(run);
   async function reset() {
-    await pg.exec(`
-      DELETE FROM parcel_reviews; DELETE FROM pickup_policy; DELETE FROM pickup_attempts; DELETE FROM pickup_proposals; DELETE FROM pickup_standing_approvals; DELETE FROM pickup_entitlements;
-      DELETE FROM parcel_state; DELETE FROM parcel_observations; DELETE FROM reader_nonces; DELETE FROM reader_run_items;
-      DELETE FROM reader_runs; DELETE FROM outbound_carrier_refs; DELETE FROM outbound_orders;`);
+    await pg.exec(PICKUP_RESET);
   }
   return { pg, db, transact, readQuery, reset, ready };
 }

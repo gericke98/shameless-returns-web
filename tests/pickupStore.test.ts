@@ -86,6 +86,7 @@ async function proposeAndApprove(today = TODAY) {
 
 const ME = "00000000-0000-0000-0000-000000000001";
 const CUSTOMER = { recipient: "customer@example.com", locale: "es" as const };
+const LOCK_MS = 5_000;
 
 beforeAll(async () => {
   await env.ready;
@@ -384,7 +385,7 @@ describe("evidence versions and freshness", () => {
   it("a claim made before today's read went stale cannot dispatch after the day turns (B1)", async () => {
     await proposeAndApprove();
     const c = (await store.claimProposal(cap, ME, TODAY))!;
-    expect(await store.dispatchProposal(cap, c, ME, "2026-12-21", CUSTOMER)).toBe(false);
+    expect(await store.dispatchProposal(cap, c, ME, "2026-12-21", CUSTOMER, LOCK_MS)).toBe("invalid");
   });
 });
 
@@ -475,13 +476,13 @@ describe("dispatch", () => {
     const OTHER = "00000000-0000-0000-0000-000000000002";
     const second = await store.claimProposal(cap, OTHER, TODAY);
     expect(second?.attemptId).not.toBe(first?.attemptId);
-    expect(await store.dispatchProposal(cap, first!, ME, TODAY, CUSTOMER)).toBe(false);
+    expect(await store.dispatchProposal(cap, first!, ME, TODAY, CUSTOMER, LOCK_MS)).toBe("fence-lost");
   });
 
   it("claim, dispatch, accept: the entitlement is spent, the attempt kept, nothing proposed again", async () => {
     await proposeAndApprove();
     const c = (await store.claimProposal(cap, ME, TODAY))!;
-    expect(await store.dispatchProposal(cap, c, ME, TODAY, CUSTOMER)).toBe(true);
+    expect(await store.dispatchProposal(cap, c, ME, TODAY, CUSTOMER, LOCK_MS)).toBe("dispatched");
     expect(await store.recordOutcome(cap, c, ME, { kind: "accepted", messageId: "m1" })).toBe(true);
     expect(await q(`SELECT state FROM pickup_entitlements`)).toEqual([{ state: "spent" }]);
     expect(await q(`SELECT outcome, message_id, dispatched_at IS NOT NULL AS sent FROM pickup_attempts`)).toEqual([
@@ -494,14 +495,16 @@ describe("dispatch", () => {
     await proposeAndApprove();
     const c = (await store.claimProposal(cap, ME, TODAY))!;
     await observe(1, "collected-from-shop", undefined, "2026-12-21");
-    expect(await store.dispatchProposal(cap, c, ME, TODAY, CUSTOMER)).toBe(false);
+    // The reader's answer already superseded the claimed version under the order lock.
+    expect(await store.dispatchProposal(cap, c, ME, TODAY, CUSTOMER, LOCK_MS)).toBe("fence-lost");
+    expect(await q(`SELECT state FROM pickup_proposals`)).toEqual([{ state: "superseded" }]);
   });
 
   it("a changed recipient or language: no send under the old version (B5)", async () => {
     await proposeAndApprove();
     const c = (await store.claimProposal(cap, ME, TODAY))!;
-    expect(await store.dispatchProposal(cap, c, ME, TODAY, { recipient: "new@example.com", locale: "es" })).toBe(false);
-    expect(await store.dispatchProposal(cap, c, ME, TODAY, { recipient: "customer@example.com", locale: "en" })).toBe(false);
+    expect(await store.dispatchProposal(cap, c, ME, TODAY, { recipient: "new@example.com", locale: "es" }, LOCK_MS)).toBe("invalid");
+    expect(await store.dispatchProposal(cap, c, ME, TODAY, { recipient: "customer@example.com", locale: "en" }, LOCK_MS)).toBe("invalid");
     await store.supersedeClaimed(cap, c, ME);
     expect(await q(`SELECT state FROM pickup_proposals`)).toEqual([{ state: "superseded" }]);
     expect(await q(`SELECT outcome FROM pickup_attempts`)).toEqual([{ outcome: "superseded" }]);
@@ -516,8 +519,8 @@ describe("dispatch", () => {
     const cb = (await store.claimProposal(cap, b, TODAY))!;
     expect(cb.leaseGen).toBe(ca.leaseGen + 1);
     expect(cb.attemptId).not.toBe(ca.attemptId);
-    expect(await store.dispatchProposal(cap, ca, a, TODAY, CUSTOMER)).toBe(false);
-    expect(await store.dispatchProposal(cap, cb, b, TODAY, CUSTOMER)).toBe(true);
+    expect(await store.dispatchProposal(cap, ca, a, TODAY, CUSTOMER, LOCK_MS)).toBe("fence-lost");
+    expect(await store.dispatchProposal(cap, cb, b, TODAY, CUSTOMER, LOCK_MS)).toBe("dispatched");
     expect(await store.recordOutcome(cap, ca, a, { kind: "accepted", messageId: "x" })).toBe(false);
     expect(await store.recordOutcome(cap, cb, b, { kind: "accepted", messageId: "m" })).toBe(true);
     expect(await q(`SELECT lease_gen, outcome FROM pickup_attempts ORDER BY lease_gen`)).toEqual([
@@ -529,7 +532,7 @@ describe("dispatch", () => {
   it("dispatched with no outcome becomes uncertain, goes to a person, and is never resent", async () => {
     await proposeAndApprove();
     const c = (await store.claimProposal(cap, ME, TODAY))!;
-    await store.dispatchProposal(cap, c, ME, TODAY, CUSTOMER);
+    await store.dispatchProposal(cap, c, ME, TODAY, CUSTOMER, LOCK_MS);
     await env.pg.exec(`UPDATE pickup_proposals SET lease_until = now() - interval '1 hour'`);
     expect(await store.settleAbandonedDispatches(cap)).toBe(1);
     expect(await q(`SELECT state FROM pickup_entitlements`)).toEqual([{ state: "uncertain" }]);
@@ -542,7 +545,7 @@ describe("dispatch", () => {
   it("a Postmark refusal refuses the entitlement and opens a review", async () => {
     await proposeAndApprove();
     const c = (await store.claimProposal(cap, ME, TODAY))!;
-    await store.dispatchProposal(cap, c, ME, TODAY, CUSTOMER);
+    await store.dispatchProposal(cap, c, ME, TODAY, CUSTOMER, LOCK_MS);
     await store.recordOutcome(cap, c, ME, { kind: "rejected", errorCode: 406, error: "inactive recipient" });
     expect(await q(`SELECT state FROM pickup_entitlements`)).toEqual([{ state: "refused" }]);
     expect(await q(`SELECT reason FROM parcel_reviews`)).toEqual([{ reason: "notice_rejected" }]);
@@ -589,7 +592,7 @@ describe("the reminder", () => {
     if (today !== TODAY) await observe(1, "waiting-at-shop", undefined, today);
     await proposeAndApprove(today);
     const c = (await store.claimProposal(cap, ME, today))!;
-    await store.dispatchProposal(cap, c, ME, today, CUSTOMER);
+    await store.dispatchProposal(cap, c, ME, today, CUSTOMER, LOCK_MS);
     await store.recordOutcome(cap, c, ME, { kind: "accepted", messageId: "m" });
     await env.pg.exec(`UPDATE pickup_proposals SET dispatched_at = '${sentAt}'`);
   }

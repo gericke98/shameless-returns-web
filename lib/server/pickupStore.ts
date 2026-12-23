@@ -533,20 +533,48 @@ export async function claimProposal(cap: WriteCapability, me: string, today: str
 }
 
 /**
+ * What the authorization found, under the order lock:
+ *   dispatched  the claim was ours and alive and the email still true: Postmark may be called;
+ *   invalid     the claim was ours and alive, but the email is no longer true
+ *               (evidence, link, recipient, language, date): the version is superseded;
+ *   fence-lost  the claim was no longer ours and alive (its lease expired, another
+ *               worker took it over, or the reader already superseded the
+ *               version): nothing is decided here — an expired claim stays
+ *               recoverable, a superseded version stays superseded.
+ */
+export type DispatchAuthorization = "dispatched" | "invalid" | "fence-lost";
+
+/** Postgres's lock_not_available (SQLSTATE 55P03): `lock_timeout` fired while waiting for the order lock. */
+export const LOCK_NOT_AVAILABLE = "55P03";
+
+/**
  * The only authorization to call Postmark. ONE transaction: lock the order row
  * (the lock every observation takes first), then move claimed → dispatched only
  * if the claim is still ours and alive by the clock NOW (not the transaction's
  * start, Codex code review M5) AND the email is still true, AND the recipient
  * and language read from Shopify just now are the approved ones.
+ *
+ * `lockTimeoutMs` (plan 2026-12-23-f4-pickup-integration.md §5.2): the wait for
+ * the order lock is bounded by the caller's budget (`SET LOCAL lock_timeout`);
+ * when it fires the transaction rolls back with SQLSTATE 55P03 (thrown, read
+ * by `code`), leaving the claim undispatched and recoverable.
  */
 export async function dispatchProposal(
   cap: WriteCapability,
   c: Claimed,
   me: string,
   today: string,
-  current: { recipient: string; locale: "es" | "en" }
-): Promise<boolean> {
-  const [, rows] = await writeDb(cap).transact([
+  current: { recipient: string; locale: "es" | "en" },
+  lockTimeoutMs: number
+): Promise<DispatchAuthorization> {
+  if (!Number.isSafeInteger(lockTimeoutMs) || lockTimeoutMs < 1) throw new Error(`dispatchProposal: lockTimeoutMs ${lockTimeoutMs}`);
+  const fenceHeld = sql`EXISTS (
+    SELECT 1 FROM pickup_proposals f
+     WHERE f.id = ${c.id} AND f.owner = ${me} AND f.lease_gen = ${c.leaseGen}
+       AND ${PS.claimHeld(sql`f`)} AND f.lease_until > clock_timestamp() AND f.dispatched_at IS NULL)`;
+  const [, , rows] = await writeDb(cap).transact([
+    // A constant from a checked integer: SET takes no bind parameter.
+    sql.raw(`SET LOCAL lock_timeout = ${lockTimeoutMs}`),
     sql`SELECT amphora_order_id FROM outbound_orders WHERE amphora_order_id = ${c.orderId} FOR UPDATE`,
     sql`WITH sent AS (
           UPDATE pickup_proposals p SET state = 'dispatched', dispatched_at = now(), updated_at = now()
@@ -560,9 +588,12 @@ export async function dispatchProposal(
           UPDATE pickup_attempts a SET dispatched_at = now()
             FROM sent WHERE a.id = ${c.attemptId} AND a.proposal_id = sent.id
         )
-        SELECT id FROM sent`,
+        -- Both read the statement's snapshot (before the update): a held fence
+        -- with no row sent means the email is no longer true.
+        SELECT EXISTS (SELECT 1 FROM sent) AS sent, ${fenceHeld} AS fence_held`,
   ]);
-  return rows.length === 1;
+  const r = rows[0];
+  return r?.sent ? "dispatched" : r?.fence_held ? "invalid" : "fence-lost";
 }
 
 /** The claim can no longer be sent (evidence, link, recipient or language moved): this version is superseded, the entitlement kept. */

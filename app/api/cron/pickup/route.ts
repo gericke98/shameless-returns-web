@@ -76,7 +76,8 @@ export async function GET(req: Request) {
   // rest (the coverage check above all) still run (Codex code review M10).
   const step = async (name: string, fn: () => Promise<unknown>) => {
     try {
-      report[name] = await fn();
+      // A step with nothing to report still says it ran (JSON drops undefined).
+      report[name] = (await fn()) ?? "done";
     } catch (error) {
       report[name] = `failed: ${describeError(error)}`;
       await enqueueOpsAlert({
@@ -86,6 +87,14 @@ export async function GET(req: Request) {
       }).catch(() => undefined);
     }
   };
+
+  // The work budget ran out inside a step: durable, once per step and Madrid date.
+  const budgetAlert = (name: string, detail: string) =>
+    enqueueOpsAlert({
+      dedupeKey: `pickup-budget-exhausted:${name}:${today}`,
+      subject: `Pickup notices: the ${name} step ran out of time`,
+      body: `The pickup cron's ${name} step stopped on its time budget on ${today}: ${detail} Nothing was superseded or sent twice; the next run continues.`,
+    });
 
   // 1. Discovery: new orders since the cursor, then every unshipped or open
   //    order again by id (shipped since, new link or number, cancelled).
@@ -129,11 +138,23 @@ export async function GET(req: Request) {
 
   // 3. Proposals: only for parcels read in today's run; approved under the
   //    standing approval in force, otherwise waiting for an approval by id.
-  await step("proposals", () => proposeDue(cap, today));
+  //    At most the proposals share of the budget; what it did not reach is
+  //    proposed on a later run.
+  await step("proposals", async () => {
+    const r = await proposeDue(cap, today, shareOf(budget, "cron/pickup", "proposals"));
+    if (r.exhausted) await budgetAlert("proposals", `${r.unattempted.length} candidate(s) not reached: ${r.unattempted.join(", ")}`);
+    return r;
+  });
 
-  // 4. Dispatch of approved versions.
+  // 4. Dispatch of approved versions, with what remains of the work budget.
   if (process.env.PICKUP_EMAILS_ENABLED === "true" && hour >= 9 && hour <= 20) {
-    await step("dispatch", () => dispatchDue(cap, today, intEnv("PICKUP_MAX_EMAILS_PER_RUN", 20)));
+    await step("dispatch", async () => {
+      const r = await dispatchDue(cap, today, intEnv("PICKUP_MAX_EMAILS_PER_RUN", 20), budget);
+      if (r.stopped === "budget-exhausted") {
+        await budgetAlert("dispatch", `${r.leftClaimed} claim(s) left undispatched (recovered when their lease expires); ${r.sent} sent before.`);
+      }
+      return r;
+    });
   }
 
   // 5. Housekeeping.

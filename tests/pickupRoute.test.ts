@@ -108,19 +108,18 @@ const facts = (n: number) => ({
   carrierUrl: `https://mygls.gls-spain.es/e/${610000000000 + n}/36201`, shippedAt: "2026-12-18T12:00:00Z", status: "SHIPPED",
 });
 
-async function waitingParcel(n = 1, today = "2026-12-20") {
-  await store.recordDiscovered(cap, [{
-    amphoraOrderId: `SHP ${n}`, shopifyOrderId: String(n), name: `#${n}`, carrier: "GLS", carrierNumber: String(610000000000 + n),
-    carrierUrl: `https://mygls.gls-spain.es/e/${610000000000 + n}/36201`, shippedAt: "2026-12-18T12:00:00Z", status: "SHIPPED",
-    createdAt: "2026-12-18T10:00:00Z",
-  }], OPEN_FROM);
+async function waitingParcel(n: number | number[] = 1, today = "2026-12-20") {
+  const ns = Array.isArray(n) ? n : [n];
+  await store.recordDiscovered(cap, ns.map((k) => ({ ...facts(k), createdAt: "2026-12-18T10:00:00Z" })), OPEN_FROM);
   await store.ensureRun(cap, today);
   const work = (await reader.readerWork(grant, today))!;
-  const item = work.items.find((i) => i.orderId === `SHP ${n}`)!;
   const body = JSON.parse(readFileSync("docs/superpowers/plans/2026-12-20-pickup-point-alert/fixtures/gls-v5-waiting-at-shop.json", "utf8"));
   const r = allowListGls(body);
   if (!r.ok) throw new Error(r.detail);
-  await reader.recordGlsObservation(grant, { runId: work.runId, orderId: item.orderId, url: item.url }, String(610000000000 + n), r.observation);
+  for (const k of ns) {
+    const item = work.items.find((i) => i.orderId === `SHP ${k}`)!;
+    await reader.recordGlsObservation(grant, { runId: work.runId, orderId: item.orderId, url: item.url }, String(610000000000 + k), r.observation);
+  }
 }
 
 beforeAll(async () => {
@@ -197,5 +196,51 @@ describe("discovery and reread through the one reader (§5.1)", () => {
     report = await run();
     expect(report.reread).toMatchObject({ status: "complete", absent: ["SHP 1"] });
     expect(await alerts()).toContain("pickup-reread-missing:2026-12-20");
+  });
+});
+
+describe("one budget from the handler's first line (§5.2)", () => {
+  it("every outside call is bounded by it, and a dispatch that runs out of time is reported durably and finished by the next run, once", async () => {
+    at("2026-12-20T09:00:00Z"); // 10:00 Madrid
+    await store.grantStandingApproval(cap, "santi");
+    await waitingParcel(1);
+    let first = true;
+    io.shopify = () => {
+      if (first) advance(225_000); // the proposal's recipient read leaves 15 s of the 240 s work budget
+      first = false;
+      return { kind: "answer", body: { data: { order: io.recipient } } };
+    };
+    const report = await run();
+    expect(report.proposals).toMatchObject({ proposed: 1, exhausted: false });
+    expect(report.dispatch).toMatchObject({ sent: 0, stopped: "budget-exhausted", leftClaimed: 0 });
+    // Housekeeping still ran after the work budget.
+    expect(report).toHaveProperty("abandoned");
+    expect(report).toHaveProperty("aged");
+    expect(io.postmark).toHaveLength(0);
+    expect(await alerts()).toContain("pickup-budget-exhausted:dispatch:2026-12-20");
+    expect(await q(`SELECT state FROM pickup_proposals`)).toEqual([{ state: "approved" }]);
+    for (const c of io.shopifyCalls) expect(c.timeoutMs).toBeLessThanOrEqual(10_000);
+    // The next run sends it, once; every Postmark call had at most 10 s.
+    advance(15 * 60_000);
+    expect((await run()).dispatch).toMatchObject({ sent: 1, stopped: null });
+    expect((await run()).dispatch).toMatchObject({ sent: 0 });
+    expect(io.postmark).toHaveLength(1);
+    expect(io.postmark[0].timeout).toBe(10_000);
+  });
+
+  it("proposal construction stops at its share and says so durably; the rest is proposed next run", async () => {
+    at("2026-12-20T09:00:00Z");
+    vi.stubEnv("PICKUP_EMAILS_ENABLED", "false");
+    await waitingParcel([1, 2]);
+    let first = true;
+    io.shopify = () => {
+      if (first) advance(61_000);
+      first = false;
+      return { kind: "answer", body: { data: { order: io.recipient } } };
+    };
+    const report = await run();
+    expect(report.proposals).toMatchObject({ proposed: 1, exhausted: true, unattempted: ["SHP 2"] });
+    expect(await alerts()).toContain("pickup-budget-exhausted:proposals:2026-12-20");
+    expect((await run()).proposals).toMatchObject({ proposed: 1, exhausted: false });
   });
 });

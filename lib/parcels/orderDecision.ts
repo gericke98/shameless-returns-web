@@ -11,7 +11,8 @@ import "server-only";
 //                 decision (number-claimed:<key>);
 //   per order     every captured subject (Shopify return, Amphora record,
 //                 label) placed EXACTLY once: in one of the sheet's parcels, or
-//                 disposed, or registered, or in a pending decision
+//                 disposed, or registered (each live registration counts), or
+//                 in a pending decision
 //                 (subject-unplaced / subject-placed-twice).
 // The write is ONE transaction: the order row lock, the cutover number lock,
 // the census read lock, the verdict, then every decision's insert (each keeps
@@ -98,7 +99,7 @@ export function orderDecisionVerdict(orderId: string, decisions: readonly OrderP
     SELECT e.subject_kind, e.subject_id,
            (SELECT count(*) FROM ${sheet} WHERE v.kind = e.subject_kind AND v.id = e.subject_id)
          + (SELECT count(*) FROM parcel_dispositions xd WHERE xd.subject_kind = e.subject_kind AND xd.subject_id = e.subject_id AND xd.order_id = e.order_id)
-         + CASE WHEN ${subjectRegistrations(sql`e.subject_kind`, sql`e.subject_id`, sql`e.order_id`)} > 0 THEN 1 ELSE 0 END
+         + ${subjectRegistrations(sql`e.subject_kind`, sql`e.subject_id`, sql`e.order_id`)}
          + (SELECT count(*) FROM parcel_decisions pd
              WHERE pd.order_id = e.order_id AND ${pending(sql`pd`)}
                AND CASE e.subject_kind WHEN 'shopify_return' THEN (pd.payload -> 'returns') ? e.subject_id

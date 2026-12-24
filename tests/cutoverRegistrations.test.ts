@@ -505,8 +505,11 @@ describe("Rev 7 B5 / R6-6: the decide sheet's facts, stable decision ids, status
     const edited = of300.map((r) => (r.subject_kind === "row" ? { ...r, parcel: "300-1", method: "AMPHORA" } : r));
     const out = await decide(edited);
     expect(out[0]).toMatchObject({ orderId: "300", refused: ["row-is-informational:31:parcel+method"] });
-    // The parcel itself is decided from its subjects alone.
-    expect(out[1]).toMatchObject({ parcel: "300-1", result: "decided" });
+    // Codex code review 8: the refused line refuses its order — the parcel is not decided.
+    expect(out[1]).toMatchObject({ parcel: "300-1", refused: ["order-not-decided:300:row-is-informational:31:parcel+method"] });
+    expect(await q(`SELECT 1 FROM parcel_decisions`)).toEqual([]);
+    // Without the line's decision columns the parcel is decided from its subjects alone.
+    expect((await decide(of300))[0]).toMatchObject({ parcel: "300-1", result: "decided" });
     const [{ subjects }] = await q(`SELECT evidence -> 'subjects' AS subjects FROM parcel_decisions`);
     expect([...subjects].sort()).toEqual(["amphora_record:RET 300", `shopify_return:${gid("300")}`]);
     const bound = await (await ops()).bind(sys as any, await csvOf(of300.map((r) => (r.subject_kind === "row" ? { ...r, payment: "free" } : r))), "santi", { write: true });
@@ -672,6 +675,65 @@ describe("F-R4-2 (M3/M4/M5): an order is decided whole — every subject placed 
     expect((await decide(of300, true, "300")).map((o) => o.result)).toEqual(["decided"]);
     const one = await lines600(() => ({ parcel: "600-1", decision_id: a, method: "AMPHORA", amphora_return_id: "RET 600" }));
     expect((await dryEqualsWrite(one)).map((o) => o.refused)).toEqual([["number-claimed:1ZSAME"]]);
+  });
+
+  it("Codex code review 6: two orders of one file claiming one number, or two parcels sharing a decision id, refuse every claimant — dry as written", async () => {
+    world.amphora = world.amphora.map((r) =>
+      r.id === "RET 600" ? { ...r, carrier: "UPS", carrier_number: "1Z-SAME" } : r.id === "RET 300" ? { ...r, carrier: "UPS", carrier_number: "1ZSAME" } : r
+    );
+    await cutover(true);
+    await publishCensus([]);
+    const of300 = (await parsed()).filter((r) => r.order_id === "300" && r.subject_kind !== "row").map((r) => ({ ...r, parcel: r.suggested_parcel }));
+    const id600 = randomUUID();
+    const one600 = await lines600(() => ({ parcel: "600-1", decision_id: id600, method: "AMPHORA", amphora_return_id: "RET 600" }));
+    const outcomes = async (write: boolean) =>
+      (await decide([...of300, ...one600], write)).filter((o) => o.orderId === "300" || o.orderId === "600").map((o) => [o.orderId, o.refused]);
+    const expected = [["300", ["number-claimed-in-file:1ZSAME"]], ["600", ["number-claimed-in-file:1ZSAME"]]];
+    expect(await outcomes(false)).toEqual(expected);
+    expect(await outcomes(true)).toEqual(expected);
+    expect(await q(`SELECT 1 FROM parcel_decisions`)).toEqual([]);
+    // One id on two parcels of 600: no allocation.
+    const a = randomUUID();
+    const sharedId = await lines600((r) =>
+      r.subject_id === gid("600b") ? { parcel: "600-B", decision_id: a, method: "CORREOS", amphora_return_id: "" } : { parcel: "600-A", decision_id: a, method: "AMPHORA", amphora_return_id: "RET 600" }
+    );
+    expect((await dryEqualsWrite(sharedId)).map((o) => o.refused)).toEqual([[`decision-id-shared:${a}`], [`decision-id-shared:${a}`]]);
+    expect(await q(`SELECT 1 FROM parcel_decisions`)).toEqual([]);
+  });
+
+  it("Codex code review 7: a replay names the order's whole recorded decision set", async () => {
+    await cutover(true);
+    await publishCensus([]);
+    const [a, b] = [randomUUID(), randomUUID()];
+    const both = await lines600((r) =>
+      r.subject_id === gid("600b") ? { parcel: "600-B", decision_id: b, method: "CORREOS", amphora_return_id: "" } : { parcel: "600-A", decision_id: a, method: "AMPHORA", amphora_return_id: "RET 600" }
+    );
+    expect((await decide(both, true, "600")).map((o) => o.result)).toEqual(["decided", "decided"]);
+    expect((await decide(both, false, "600")).map((o) => o.result)).toEqual(["decided", "decided"]);
+    // Only 600-A again: 600-B's recorded decision is left out.
+    const onlyA = both.map((r) => (r.parcel === "600-B" ? { ...r, parcel: "" } : r));
+    expect((await decide(onlyA, false, "600")).map((o) => o.refused)).toEqual([[`order-partly-replayed:600:${b}`]]);
+  });
+
+  it("Codex code review 8: a refused fact line of an order refuses that order's parcels too", async () => {
+    await cutover(true);
+    await publishCensus([]);
+    const of300 = (await parsed()).filter((r) => r.order_id === "300").map((r) => (r.subject_kind === "row" ? { ...r, method: "CORREOS" } : { ...r, parcel: r.suggested_parcel }));
+    const out = await decide(of300, true, "300");
+    const parcelOutcome = out.find((o) => o.parcel === "300-1")!;
+    expect(parcelOutcome.refused[0]).toMatch(/^order-not-decided:300:row-is-informational:/);
+    expect(await q(`SELECT 1 FROM parcel_decisions`)).toEqual([]);
+  });
+
+  it("Codex code review 10: the sheet shows a return registered as a member of a recorded decision, not only through a link", async () => {
+    await cutover(true);
+    await publishCensus([]);
+    const [d] = await q(`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence) VALUES (gen_random_uuid(), '600', $1::jsonb, 'santi', '{}') RETURNING id`, [
+      JSON.stringify({ returns: [gid("600a")], method: "CORREOS", amphoraReturnId: null, labelId: null }),
+    ]);
+    const [reg] = await q(`INSERT INTO parcel_registrations (order_id, origin, state, decision_id) VALUES ('600', 'legacy', 'live', $1) RETURNING id`, [d.id]);
+    const line = (await parsed()).find((r) => r.order_id === "600" && r.subject_kind === "shopify_return" && r.subject_id === gid("600a"))!;
+    expect(line.recorded).toBe(`registration:${reg.id}`);
   });
 });
 

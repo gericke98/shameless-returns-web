@@ -203,7 +203,7 @@ describe("the one disposition contract on PGlite", () => {
     // A disposed return cannot be linked, nor named by a parcel decision.
     await one(returnDecision(R1, "closed-without-refund"));
     const { link } = await import("@/lib/parcels/ops");
-    expect(await link(sys as any, { registrationId: reg, submissionId: "22222222-2222-4222-8222-000000000002", shopifyReturnId: R1, by: "santi", evidence: "x" }, { write: true }))
+    expect((await link(sys as any, { registrationId: reg, submissionId: "22222222-2222-4222-8222-000000000002", shopifyReturnId: R1, by: "santi", evidence: "x" }, { write: true })).result)
       .toBe(`refused: subject-disposed:shopify_return:${R1}`);
     const { recordParcelDecision } = await import("@/lib/parcels/legacyParcel");
     await expect(
@@ -285,7 +285,7 @@ describe("the one disposition contract on PGlite", () => {
                stripe_charge_cents, waived_cents, owed_cents, residual_cents)
              VALUES ($1, '100', 'cancelled', 'agreed', 'refund', 'CORREOS', 'es', 'request', 0,0,0,0,0,0,0,0,0,0)`, [sub]);
     const { link } = await import("@/lib/parcels/ops");
-    const go = () => link(sys as any, { registrationId: reg, submissionId: sub, shopifyReturnId: R2, by: "santi", evidence: "x" }, { write: true });
+    const go = async () => (await link(sys as any, { registrationId: reg, submissionId: sub, shopifyReturnId: R2, by: "santi", evidence: "x" }, { write: true })).result;
     expect(await go()).toMatch(/^linked/);
     expect(await go()).toBe(`refused: already-linked:${reg}:${sub}`);
     expect(await q(`SELECT count(*)::int AS n FROM parcel_decisions WHERE payload ->> 'kind' = 'link'`)).toEqual([{ n: 1 }]);
@@ -302,7 +302,7 @@ describe("the one disposition contract on PGlite", () => {
                stripe_charge_cents, waived_cents, owed_cents, residual_cents)
              VALUES ($1, '100', 'cancelled', 'agreed', 'refund', 'CORREOS', 'es', 'request', 0,0,0,0,0,0,0,0,0,0)`, [sub]);
     const { link } = await import("@/lib/parcels/ops");
-    const go = (reg: string, write: boolean) => link(sys as any, { registrationId: reg, submissionId: sub, shopifyReturnId: R2, by: "santi", evidence: "x" }, { write });
+    const go = async (reg: string, write: boolean) => (await link(sys as any, { registrationId: reg, submissionId: sub, shopifyReturnId: R2, by: "santi", evidence: "x" }, { write })).result;
     expect(await go(regA, true)).toMatch(/^linked/);
     expect(await go(regB, false)).toBe(`refused: return-registered-elsewhere:${R2}`);
     expect(await go(regB, true)).toBe(`refused: return-registered-elsewhere:${R2}`);
@@ -310,7 +310,7 @@ describe("the one disposition contract on PGlite", () => {
     await q(`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence) VALUES (gen_random_uuid(), '100', $1::jsonb, 'santi', '{}')`, [
       JSON.stringify({ returns: [R1], method: "CORREOS", amphoraReturnId: null, labelId: null }),
     ]);
-    const viaR1 = (write: boolean) => link(sys as any, { registrationId: regB, submissionId: sub, shopifyReturnId: R1, by: "santi", evidence: "x" }, { write });
+    const viaR1 = async (write: boolean) => (await link(sys as any, { registrationId: regB, submissionId: sub, shopifyReturnId: R1, by: "santi", evidence: "x" }, { write })).result;
     expect(await viaR1(false)).toBe(`refused: return-in-pending-decision:${R1}`);
     expect(await viaR1(true)).toBe(`refused: return-in-pending-decision:${R1}`);
   });
@@ -899,7 +899,7 @@ describe.skipIf(!pg16Available)("change 4 on PostgreSQL 16: the order lock seria
                stripe_charge_cents, waived_cents, owed_cents, residual_cents)
              VALUES ($1, '100', 'cancelled', 'agreed', 'refund', 'CORREOS', 'es', 'request', 0,0,0,0,0,0,0,0,0,0)`, [sub]);
     const link = async () =>
-      (await import("@/lib/parcels/ops")).link(sys as any, { registrationId: reg, submissionId: sub, shopifyReturnId: R2, by: "santi", evidence: "x" }, { write: true });
+      (await (await import("@/lib/parcels/ops")).link(sys as any, { registrationId: reg, submissionId: sub, shopifyReturnId: R2, by: "santi", evidence: "x" }, { write: true })).result;
     const [l, d] = await inOrder(link, () => one(returnDecision(R2, "never-shipped")));
     expect(l).toMatchObject({ status: "fulfilled", value: expect.stringMatching(/^linked/) });
     expect(d).toMatchObject({ status: "fulfilled", value: { result: `refused: subject-registered:shopify_return:${R2}` } });
@@ -986,7 +986,7 @@ describe.skipIf(!pg16Available)("change 4 on PostgreSQL 16: the order lock seria
     const holder = await pg16.pool.connect();
     await holder.query("BEGIN");
     await holder.query(`SELECT id FROM orders WHERE id = '100' FOR UPDATE`);
-    const pending = (await import("@/lib/parcels/ops")).link(sys as any, { registrationId: reg, submissionId: sub, shopifyReturnId: R2, by: "santi", evidence: "x" }, { write: true });
+    const pending = (await import("@/lib/parcels/ops")).link(sys as any, { registrationId: reg, submissionId: sub, shopifyReturnId: R2, by: "santi", evidence: "x" }, { write: true }).then((o) => o.result);
     await lockWaiters(1);
     await holder.query(`UPDATE parcel_registrations SET state = 'cancelled', cancelled_at = now() WHERE id = $1`, [reg]);
     await holder.query("COMMIT");

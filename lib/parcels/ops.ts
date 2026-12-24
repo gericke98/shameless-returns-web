@@ -219,9 +219,16 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
                WHEN 'label' THEN (SELECT 'registration:' || l.registration_id FROM return_labels l
                                    JOIN parcel_registrations r ON r.id = l.registration_id AND r.superseded_at IS NULL
                                   WHERE l.id::text = e.subject_id AND l.order_id = e.order_id)
-               ELSE (SELECT string_agg(DISTINCT 'registration:' || k.registration_id, ' ') FROM registration_links k
-                       JOIN parcel_registrations r ON r.id = k.registration_id AND r.superseded_at IS NULL
-                      WHERE k.shopify_return_id = e.subject_id AND r.order_id = e.order_id) END AS registered
+               -- Codex code review 10: a return is registered through a link OR as a
+               -- member of a recorded decision's registration (subjectRegistrations).
+               ELSE (SELECT string_agg(DISTINCT 'registration:' || m.id, ' ' ORDER BY 'registration:' || m.id) FROM (
+                       SELECT k.registration_id AS id FROM registration_links k
+                         JOIN parcel_registrations r ON r.id = k.registration_id AND r.superseded_at IS NULL
+                        WHERE k.shopify_return_id = e.subject_id AND r.order_id = e.order_id
+                       UNION
+                       SELECT r.id FROM parcel_registrations r JOIN parcel_decisions d ON d.id = r.decision_id
+                        WHERE r.superseded_at IS NULL AND r.order_id = e.order_id AND jsonb_typeof(d.payload -> 'returns') = 'array'
+                          AND (d.payload -> 'returns') ? e.subject_id) m) END AS registered
         FROM cutover_evidence e
        WHERE e.subject_kind IN ('shopify_return', 'amphora_record', 'label')
          ${order ? sql`AND e.order_id = ${order}` : sql``}
@@ -579,18 +586,41 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
         : { parcel: "", orderId, decisionId: null, result: "nothing to decide", refused: [] }
     );
   }
-  for (const [orderId, group] of Array.from(byOrder)) out.push(...(await decideOrder(job, orderId, group, by, opts)));
+  // Codex code review 6: the whole file is planned before anything is written, so
+  // claims that collide across parcels or orders refuse every claimant — never
+  // the later one by position. A decision id on two parcels, or one carrier
+  // number in fresh decisions of two orders, is no allocation at all.
+  const idParcels = new Map<string, Array<{ orderId: string; parcel: string }>>();
+  for (const [orderId, group] of Array.from(byOrder))
+    for (const [parcel, members] of group)
+      for (const id of distinct(members, "decision_id")) idParcels.set(id, [...(idParcels.get(id) ?? []), { orderId, parcel }]);
+  const fileProblem = new Map<string, string>();
+  for (const [id, where] of Array.from(idParcels)) if (where.length > 1) for (const w of where) fileProblem.set(w.orderId, `decision-id-shared:${id}`);
+  // Codex code review 8: a refused informational row of an order refuses the order.
+  for (const i of informational) if (byOrder.has(i.orderId) && !fileProblem.has(i.orderId)) fileProblem.set(i.orderId, `order-not-decided:${i.orderId}:${i.refused[0]}`);
+  const plans: Array<{ orderId: string; plan: OrderPlan }> = [];
+  for (const [orderId, group] of Array.from(byOrder)) plans.push({ orderId, plan: await planOrder(orderId, group, fileProblem.get(orderId) ?? null) });
+  const keyOrders = new Map<string, Set<string>>();
+  for (const { orderId, plan } of plans)
+    if (plan.kind === "fresh") for (const d of plan.decisions) if (d.numberKey) keyOrders.set(d.numberKey, new Set([...(keyOrders.get(d.numberKey) ?? []), orderId]));
+  const claimedTwice = new Map<string, string>();
+  for (const [key, os] of Array.from(keyOrders)) if (os.size > 1) for (const o of Array.from(os)) claimedTwice.set(o, `number-claimed-in-file:${key}`);
+  for (const { orderId, plan } of plans) {
+    if (plan.kind === "done") out.push(...plan.outcomes);
+    else if (claimedTwice.has(orderId)) out.push(...plan.refuseAll(() => claimedTwice.get(orderId)!));
+    else out.push(...(await commitOrder(job, orderId, plan, by, opts)));
+  }
   return out;
 }
 
-async function decideOrder(
-  job: SystemTarget,
-  orderId: string,
-  group: Array<[string, Array<Record<(typeof SHEET_COLUMNS)[number], string>>]>,
-  by: string,
-  opts: { write: boolean }
-): Promise<DecideOutcome[]> {
-  type Planned = { parcel: string; members: Array<Record<(typeof SHEET_COLUMNS)[number], string>>; decision: OrderParcelDecision | null; problems: string[]; recorded: boolean };
+type SheetMembers = Array<Record<(typeof SHEET_COLUMNS)[number], string>>;
+type Planned = { parcel: string; members: SheetMembers; decision: OrderParcelDecision | null; problems: string[]; recorded: boolean };
+type OrderPlan =
+  | { kind: "done"; outcomes: DecideOutcome[] }
+  | { kind: "fresh"; planned: Planned[]; decisions: OrderParcelDecision[]; refuseAll: (problemOf: (p: Planned) => string) => DecideOutcome[] };
+
+/** An order's parcels checked as a whole: refused or replayed (`done`), or fresh decisions to record. */
+async function planOrder(orderId: string, group: Array<[string, SheetMembers]>, fileProblem: string | null): Promise<OrderPlan> {
   const planned: Planned[] = [];
   for (const [parcel, members] of group) {
     const p: Planned = { parcel, members, decision: null, problems: [], recorded: false };
@@ -655,19 +685,39 @@ async function decideOrder(
       const problems = problemOf(p).split("; ");
       return { parcel: p.parcel, orderId, decisionId: null, result: `refused: ${problems.join("; ")}`, refused: problems };
     });
+  const done = (outcomes: DecideOutcome[]): OrderPlan => ({ kind: "done", outcomes });
+  if (fileProblem) return done(refuseAll(() => fileProblem));
   const first = planned.find((p) => p.problems.length > 0);
   // The order is decided whole or not at all.
-  if (first) return refuseAll((p) => (p.problems.length ? p.problems.join("; ") : `order-not-decided:${orderId}:${first.parcel}`));
+  if (first) return done(refuseAll((p) => (p.problems.length ? p.problems.join("; ") : `order-not-decided:${orderId}:${first.parcel}`)));
   if (planned.every((p) => p.recorded)) {
-    // The whole order replays (every id names its decision, exactly as recorded).
-    return planned.map((p) => ({ parcel: p.parcel, orderId, decisionId: p.decision!.decisionId, result: "decided", refused: [] }));
+    // Codex code review 7: a replay is the order's WHOLE recorded decision set —
+    // every pending decision of the order is in the sheet — and the recorded
+    // state still places every subject exactly once.
+    const inSheet = new Set(planned.map((p) => p.decision!.decisionId));
+    const missing = (await pendingDecisionIds(orderId)).find((id) => !inSheet.has(id));
+    if (missing) return done(refuseAll(() => `order-partly-replayed:${orderId}:${missing}`));
+    const placement = await orderDecisionProblem(orderId, []);
+    if (placement) return done(refuseAll(() => placement));
+    return done(planned.map((p) => ({ parcel: p.parcel, orderId, decisionId: p.decision!.decisionId, result: "decided", refused: [] })));
   }
-  if (planned.some((p) => p.recorded)) return refuseAll(() => `order-partly-decided:${orderId}`);
-  if ((await pendingDecisionIds(orderId)).length > 0) return refuseAll(() => `order-already-decided:${orderId}`);
+  if (planned.some((p) => p.recorded)) return done(refuseAll(() => `order-partly-decided:${orderId}`));
+  if ((await pendingDecisionIds(orderId)).length > 0) return done(refuseAll(() => `order-already-decided:${orderId}`));
   const keys = planned.map((p) => p.decision!.numberKey).filter((k): k is string => k !== null);
   const shared = keys.find((k, i) => keys.indexOf(k) !== i);
-  if (shared) return refuseAll(() => `parcel-number-shared:${shared}`);
-  const decisions = planned.map((p) => p.decision!);
+  if (shared) return done(refuseAll(() => `parcel-number-shared:${shared}`));
+  return { kind: "fresh", planned, decisions: planned.map((p) => p.decision!), refuseAll };
+}
+
+/** A fresh order's decisions: the dry run reads the order verdict, the write records them in one transaction. */
+async function commitOrder(
+  job: SystemTarget,
+  orderId: string,
+  plan: Extract<OrderPlan, { kind: "fresh" }>,
+  by: string,
+  opts: { write: boolean }
+): Promise<DecideOutcome[]> {
+  const { planned, decisions, refuseAll } = plan;
   if (!opts.write) {
     const problem = await orderDecisionProblem(orderId, decisions);
     if (problem) return refuseAll(() => problem);
@@ -847,21 +897,24 @@ function linkVerdict(input: { registrationId: string; submissionId: string; shop
   return sql`(SELECT CASE ${sql.join(rules.map(([ok, why]) => sql`WHEN (${ok}) IS NOT TRUE THEN ${why}`), sql` `)} END)`;
 }
 
+/** A typed refusal (Codex code review 8: registration-ops exits 1 on it, unresolvedOf). */
+const refusedOutcome = (why: string): OpOutcome => ({ result: `refused: ${why}`, refused: [why] });
+
 /** Join a submission to an existing live parcel (an operator decision, with its Shopify return). */
 export async function link(
   job: SystemTarget,
   input: { registrationId: string; submissionId: string; shopifyReturnId: string; by: string; evidence: string },
   opts: { write: boolean }
-): Promise<string> {
+): Promise<OpOutcome> {
   need(input.by, "--by");
   need(input.evidence, "--evidence");
   const [reg] = rowsOf(await readQuery(sql`SELECT id, order_id, state FROM parcel_registrations WHERE id = ${input.registrationId}`));
-  if (!reg || reg.state !== "live") return `refused: registration ${input.registrationId} is not live`;
+  if (!reg || reg.state !== "live") return refusedOutcome(`registration-not-live:${input.registrationId}`);
   // F-R4-2 (M3): ONE verdict — the dry run reads it, the write asserts it under the locks.
   const verdict = linkVerdict(input, String(reg.order_id));
   if (!opts.write) {
     const problem = await verdictNow(verdict);
-    return problem ? `refused: ${problem}` : `would link submission ${input.submissionId} to ${input.registrationId}`;
+    return problem ? refusedOutcome(problem) : { result: `would link submission ${input.submissionId} to ${input.registrationId}`, refused: [] };
   }
   const decisionId = randomUUID();
   let linked: Awaited<ReturnType<typeof withFrozenMembers<unknown>>>;
@@ -885,11 +938,11 @@ export async function link(
   ]));
   } catch (error: any) {
     const pg = error?.cause?.code ? error.cause : error;
-    if (pg?.code === "RG001") return `refused: ${pg.message}`;
+    if (pg?.code === "RG001") return refusedOutcome(String(pg.message));
     throw error;
   }
-  if (!linked.ok) return REFUSED_MEMBERSHIP;
-  return `linked submission ${input.submissionId} to ${input.registrationId} (decision ${decisionId})`;
+  if (!linked.ok) return refusedOutcome(`${MEMBERSHIP_CHANGED} — a submission joined the parcel meanwhile; nothing was written, run it again`);
+  return { result: `linked submission ${input.submissionId} to ${input.registrationId} (decision ${decisionId})`, refused: [] };
 }
 
 // dispose: one typed decision contract, lib/parcels/dispositions.ts (Rev 7.1

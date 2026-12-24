@@ -221,10 +221,7 @@ async function main() {
       `(${swapCandidates.size} already-recorded exchanges among them, for R2).`
   );
 
-  // Reads, each fetched once.
-  const returnReads = new Map<string, Awaited<ReturnType<typeof reads.readReturnEvidence>>>();
-  const rootReads = new Map<string, Awaited<ReturnType<typeof reads.readRootRefunds>>>();
-  const exchangeReads = new Map<string, Awaited<ReturnType<typeof reads.readExchangeOrders>>>();
+  // Reads, each fetched once (lib/settlement/lineClassifier.ts).
   const exchangeOf = new Map(rows.map((r) => [String(r.order_id), r.exchange_of ? String(r.exchange_of) : null]));
   const exchangeOfOf = async (id: string) => {
     if (exchangeOf.has(id)) return exchangeOf.get(id) ?? null;
@@ -233,62 +230,36 @@ async function main() {
     exchangeOf.set(id, next);
     return next;
   };
-
-  type Out = {
-    line: (typeof population)[number];
-    c: import("@/lib/settlement/reconcile").Classification;
-    customerGid: string | null;
-    detail: string[];
-  };
-  const out: Out[] = [];
-  for (const line of population) {
-    const r: import("@/lib/settlement/reconcile").LineReads = {
-      ret: { ok: false, error: "no return on the line" },
-    };
-    if (line.returnId) {
-      if (!returnReads.has(line.returnId)) returnReads.set(line.returnId, await reads.readReturnEvidence(line.returnId));
-      r.ret = returnReads.get(line.returnId)!;
-    }
-    const need = rec.readsNeeded(line);
-    const detail: string[] = [];
-    if (need.rootRefunds) {
-      try {
-        const root = await resolveRootOrderId(line.orderId, exchangeOfOf);
-        if (!rootReads.has(root)) rootReads.set(root, await reads.readRootRefunds(root));
-        r.rootRefunds = rootReads.get(root)!;
-      } catch (e: any) {
-        r.rootRefunds = { ok: false, error: `root unresolvable: ${describeError(e)}` };
-      }
-    }
-    if (need.giftCard && line.giftCardId) r.giftCard = await reads.readGiftCard(line.giftCardId);
-    if (need.exchangeOrders) {
-      if (!exchangeReads.has(line.orderNumber)) {
-        exchangeReads.set(line.orderNumber, await reads.readExchangeOrders(line.orderNumber));
-      }
-      r.exchangeOrders = exchangeReads.get(line.orderNumber)!;
-    }
-    let c = rec.classifyLine(line, r, shared);
-    if (rejected.has(line.productsorderId)) c = rec.afterOperatorRejection(c);
-    // R5: a settled null-action line is listed with what Shopify shows for it.
-    if (c.cls === "null-action") {
-      if (!r.exchangeOrders) {
-        if (!exchangeReads.has(line.orderNumber)) exchangeReads.set(line.orderNumber, await reads.readExchangeOrders(line.orderNumber));
-        r.exchangeOrders = exchangeReads.get(line.orderNumber)!;
-      }
-      const d = rec.nullActionDiagnostics(line, r.ret, r.exchangeOrders);
-      detail.push(`refunds naming the line: ${d.refunds}`, `exchange orders: ${d.exchangeOrders}`, `native exchange lines: ${d.nativeExchangeLines}`);
-    }
-    if (swapCandidates.has(line.productsorderId)) detail.push("already recorded paid (exchange order); listed for R2");
-    const ret = r.ret.ok ? r.ret.value : null;
-    out.push({ line, c, customerGid: ret?.order?.customer?.id ?? null, detail });
-  }
+  const { lineClassifier } = await import("@/lib/settlement/lineClassifier");
+  const classifier = lineClassifier<(typeof population)[number]>({
+    readReturnEvidence: reads.readReturnEvidence,
+    readRootRefunds: reads.readRootRefunds,
+    readGiftCard: reads.readGiftCard,
+    readExchangeOrders: reads.readExchangeOrders,
+    rootOf: (orderId) => resolveRootOrderId(orderId, exchangeOfOf),
+    shared,
+    rejected,
+    swapCandidates,
+    describeError,
+  });
+  type Out = import("@/lib/settlement/lineClassifier").ClassifiedLine<(typeof population)[number]>;
+  // F-R4-6 (plan 2026-12-24 M6): the residual census's approval invocation
+  // classifies ONLY the rows its file decides fresh (inside runResidualApprovals'
+  // `fresh`); a persisted group resumes with no read. Every other run classifies
+  // its whole population, as before.
+  const approvalOnly = census && approvalRows.length > 0;
+  if (!approvalOnly) for (const line of population) await classifier.classify(line);
+  const populationById = new Map(population.map((l) => [l.productsorderId, l]));
 
   // The legacy terms an approval would record, per return and tender.
-  const groups = new Map<string, Out[]>();
-  for (const o of out) {
-    const k = rec.groupKey(o.line);
-    (groups.get(k) ?? groups.set(k, []).get(k)!).push(o);
-  }
+  const groupsOf = (out: Out[]) => {
+    const groups = new Map<string, Out[]>();
+    for (const o of out) {
+      const k = rec.groupKey(o.line);
+      (groups.get(k) ?? groups.set(k, []).get(k)!).push(o);
+    }
+    return groups;
+  };
   const orderCache = new Map<string, any>();
   const loadOrder = async (id: string) => {
     if (!orderCache.has(id)) {
@@ -321,63 +292,71 @@ async function main() {
     return legacyTerms(order, all.filter((r) => ids.has(r.id)), deps);
   };
 
-  // Today's fee for the return, a REFERENCE only: the fee in force on the
-  // confirmation date is not recoverable, and nothing derives an amount from it.
-  const feeReference = new Map<number, { fee: number } | { held: string }>();
-  for (const members of Array.from(groups.values())) {
-    const t = await feeTermsFor(members);
-    for (const m of members) {
-      feeReference.set(m.line.productsorderId, t.ok ? { fee: t.terms.agreement.chargedFeeCents } : { held: t.held });
+  // The listing: every row classified by this run (with --approve-file on the
+  // residual census, only the rows it decided fresh).
+  const writeListing = async () => {
+    const out = classifier.classified();
+    const groups = groupsOf(out);
+    // Today's fee for the return, a REFERENCE only: the fee in force on the
+    // confirmation date is not recoverable, and nothing derives an amount from it.
+    const feeReference = new Map<number, { fee: number } | { held: string }>();
+    for (const members of Array.from(groups.values())) {
+      const t = await feeTermsFor(members);
+      for (const m of members) {
+        feeReference.set(m.line.productsorderId, t.ok ? { fee: t.terms.agreement.chargedFeeCents } : { held: t.held });
+      }
     }
-  }
 
-  const csv = [COLUMNS.join(",")];
-  for (const { line, c, detail } of out) {
-    const ev: any = c.evidence;
-    const f = feeReference.get(line.productsorderId);
-    const { returnedCents, replacementCents } = rec.lineValues(line, c);
-    const basis = rec.approvalBasisOf(line, c);
-    if (f && "held" in f) detail.push(`fee reference unavailable: ${f.held}`);
-    csv.push(
-      [
-        line.productsorderId,
-        line.orderId,
-        line.orderNumber,
-        line.returnId,
-        c.returnStatus,
-        ev?.lane === "native_exchange" ? "native_exchange" : c.lane,
-        line.refunded,
-        c.cls,
-        c.reason,
-        ev?.refundId ?? ev?.giftCardId ?? ev?.orderGid ?? ev?.exchangeLineItemId ?? "",
-        ev?.amountCents ?? "",
-        ev?.currency ?? "",
-        returnedCents,
-        replacementCents ?? "",
-        basis.ok ? basis.basis : "",
-        basis.ok ? basis.capCents : "",
-        f && "fee" in f ? f.fee : "",
-        (c.moneyEffects ?? []).join(" "),
-        (c.unattributed ?? []).join(" "),
-        line.credit ? "credit" : "refund",
-        detail.join("; "),
-      ]
-        .map(csvCell)
-        .join(",")
-    );
-  }
-  writeFileSync(values.out, csv.join("\n") + "\n");
-  if (unowned) {
-    // The residual listing: what each unowned row still needs (postcondition a).
-    const residual = [["productsorder_id", "order_id", "order_number", "class", "needs"].join(",")];
-    for (const { line, c } of out) {
-      residual.push([line.productsorderId, line.orderId, line.orderNumber, c.cls, rec.residualNeed(line, c)].map(csvCell).join(","));
+    const csv = [COLUMNS.join(",")];
+    for (const { line, c, detail } of out) {
+      const ev: any = c.evidence;
+      const f = feeReference.get(line.productsorderId);
+      const { returnedCents, replacementCents } = rec.lineValues(line, c);
+      const basis = rec.approvalBasisOf(line, c);
+      if (f && "held" in f) detail.push(`fee reference unavailable: ${f.held}`);
+      csv.push(
+        [
+          line.productsorderId,
+          line.orderId,
+          line.orderNumber,
+          line.returnId,
+          c.returnStatus,
+          ev?.lane === "native_exchange" ? "native_exchange" : c.lane,
+          line.refunded,
+          c.cls,
+          c.reason,
+          ev?.refundId ?? ev?.giftCardId ?? ev?.orderGid ?? ev?.exchangeLineItemId ?? "",
+          ev?.amountCents ?? "",
+          ev?.currency ?? "",
+          returnedCents,
+          replacementCents ?? "",
+          basis.ok ? basis.basis : "",
+          basis.ok ? basis.capCents : "",
+          f && "fee" in f ? f.fee : "",
+          (c.moneyEffects ?? []).join(" "),
+          (c.unattributed ?? []).join(" "),
+          line.credit ? "credit" : "refund",
+          detail.join("; "),
+        ]
+          .map(csvCell)
+          .join(",")
+      );
     }
-    writeFileSync(`${values.out}.residual.csv`, residual.join("\n") + "\n");
-    console.error(`residual (unrefunded-unowned): ${values.out}.residual.csv — ${out.length}`);
-  }
-  const counts = out.reduce<Record<string, number>>((m, o) => ((m[o.c.cls] = (m[o.c.cls] ?? 0) + 1), m), {});
-  console.error(`CSV: ${values.out} — ${JSON.stringify(counts)}`);
+    writeFileSync(values.out, csv.join("\n") + "\n");
+    if (unowned) {
+      // The residual listing: what each unowned row still needs (postcondition a).
+      const residual = [["productsorder_id", "order_id", "order_number", "class", "needs"].join(",")];
+      for (const { line, c } of out) {
+        residual.push([line.productsorderId, line.orderId, line.orderNumber, c.cls, rec.residualNeed(line, c)].map(csvCell).join(","));
+      }
+      writeFileSync(`${values.out}.residual.csv`, residual.join("\n") + "\n");
+      console.error(`residual (unrefunded-unowned): ${values.out}.residual.csv — ${out.length}`);
+    }
+    const counts = out.reduce<Record<string, number>>((m, o) => ((m[o.c.cls] = (m[o.c.cls] ?? 0) + 1), m), {});
+    console.error(`CSV: ${values.out} — ${JSON.stringify(counts)}`);
+
+    return { out, groups };
+  };
 
   // The approval file's rows, decided on THIS run's population and fresh
   // reads. Run by the R1 populations at the end, and by the residual census's
@@ -389,7 +368,6 @@ async function main() {
     if (approvalRows.length > 0) {
       const { runResidualApprovals } = await import("@/lib/settlement/residualApprovals");
       const { admit, renderRefusal } = await import("@/lib/settlement/admission");
-      const byId = new Map(out.map((o) => [o.line.productsorderId, o]));
       const { publishedCensusRun } = await import("@/lib/parcels/cutover");
       const { censusRowOf } = await import("@/lib/settlement/residualApprovals");
       const published = census ? await publishedCensusRun() : null;
@@ -399,8 +377,9 @@ async function main() {
         approvalRows,
         {
           fresh: async (a) => {
-            const o = byId.get(a.productsorderId);
-            if (!o) return { ok: false, reason: "not in this run's population" };
+            const line = populationById.get(a.productsorderId);
+            if (!line) return { ok: false, reason: "not in this run's population" };
+            const o = await classifier.classify(line);
             const basis = rec.approvalBasisOf(o.line, o.c);
             if (!basis.ok) return { ok: false, reason: basis.reason };
             if (published) {
@@ -428,6 +407,16 @@ async function main() {
     }
   };
 
+  if (approvalOnly) {
+    // The approval invocation (runbook residual-decisions, second command): the
+    // census was recorded and published by the first; this one decides the
+    // file's rows against that run (censusRowOf) and lists what it classified.
+    await runApprovals();
+    await writeListing();
+    return;
+  }
+  const { out, groups } = await writeListing();
+
   if (census) {
     // F4-4a R3-3 / S2 (Codex F3): every unowned, undisposed confirmed row,
     // classified; --write persists the census the cutover's postcondition (i)
@@ -437,12 +426,6 @@ async function main() {
     const admitting = records.filter((r) => r.admits);
     console.error(`residual census: ${records.length} rows classified, ${admitting.length} admit a payment`);
     for (const r of admitting) console.error(`  row ${r.productsorderId} (order ${r.orderId}): ${r.basis}, up to ${r.capCents} cents`);
-    if (approvalRows.length > 0) {
-      // The approval invocation (runbook residual-decisions, second command):
-      // the census was recorded by the first; this one decides admitted rows.
-      await runApprovals();
-      return;
-    }
     if (values.write) {
       // Rev 7 B4: one immutable run; a FULL run is published only on exact two-way
       // coverage of the residual population (a scoped --order run is diagnostic).
@@ -500,7 +483,7 @@ async function main() {
         (m) =>
           (m.c.cls === "paid" || m.c.cls === "ambiguous") &&
           !swapCandidates.has(m.line.productsorderId) &&
-          rec.returnOwnedRead(m.line, returnReads.get(m.line.returnId ?? "") ?? { ok: false, error: "not read" })
+          rec.returnOwnedRead(m.line, classifier.returnReadOf(m.line.returnId ?? "") ?? { ok: false, error: "not read" })
       );
       if (recorded.length === 0) continue;
       const t = await termsFor(recorded);

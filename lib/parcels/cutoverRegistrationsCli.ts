@@ -3,10 +3,11 @@
 // the providers injected; the script passes the real Shopify / Amphora /
 // Stripe reads). Usage: the script's header. Exit 1 when any postcondition
 // of the phase returns a row.
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import type { SystemTarget } from "@/lib/server/identity";
 import * as cutover from "./cutover";
+import { parseObservations, runCarrierEvidence, type CarrierProviders } from "./carrierObservations";
 
 export type CutoverCliRun = { report: cutover.PhaseReport; lines: string[]; errors: string[]; exitCode: 0 | 1 };
 
@@ -86,4 +87,53 @@ export async function runCutoverRegistrations(
         : `all ${report.phase} postconditions hold`
   );
   return { report, lines, errors, exitCode: 0 };
+}
+
+/**
+ * F-R4-1: `--phase carriers [--observations <file>] [--write] [--order <id>] [--json <file>]`
+ * (lib/parcels/carrierObservations.ts). Exit 1 when a Correos read failed or a
+ * file entry was refused; a refused file stores nothing.
+ */
+export async function runCarrierEvidenceCli(
+  argv: readonly string[],
+  job: SystemTarget,
+  providers: CarrierProviders
+): Promise<{ lines: string[]; errors: string[]; exitCode: 0 | 1 }> {
+  const { values } = parseArgs({
+    args: [...argv],
+    options: {
+      phase: { type: "string" },
+      write: { type: "boolean", default: false },
+      order: { type: "string" },
+      observations: { type: "string" },
+      json: { type: "string" },
+    },
+  });
+  if (values.phase !== "carriers") throw new Error("--phase carriers is required");
+  let observations;
+  if (values.observations) {
+    const parsed = parseObservations(readFileSync(values.observations, "utf8"));
+    if (!parsed.ok) return { lines: [], errors: ["--observations refused, nothing read or stored:", ...parsed.problems.map((p) => `  ${p}`)], exitCode: 1 };
+    observations = parsed.observations;
+  }
+  const report = await runCarrierEvidence(job, providers, { write: values.write ?? false, order: values.order, observations });
+  if (values.json) writeFileSync(values.json, JSON.stringify(report, null, 2));
+  const lines = [`CARRIERS ${report.write ? "WRITE" : "DRY RUN"}: ${report.reads.length} Correos reads, ${report.observations.length} observations`];
+  for (const r of report.reads) lines.push(`  read ${r.subject} ${r.number}: ${r.error ? `FAILED ${r.error}` : `${r.readStatus}${r.id ? ` (${r.id})` : ""}`}`);
+  for (const o of report.observations) lines.push(`  observation ${o.id}: ${o.result}${o.refused ? ` ${o.refused}` : ""}`);
+  lines.push(`subjects with no affirmative observation: ${report.withoutOutcome.length}`);
+  for (const n of report.withoutOutcome) lines.push(`    ${n}`);
+  if (!report.ok) return { lines, errors: ["CARRIERS FAILS — a read failed or an observation was refused"], exitCode: 1 };
+  return { lines, errors: [], exitCode: 0 };
+}
+
+/** The script's dispatch: the carriers phase, or the registration phases. */
+export async function runCutoverScript(
+  argv: readonly string[],
+  job: SystemTarget,
+  providers: cutover.ImportProviders & cutover.PaymentProviders & CarrierProviders
+): Promise<{ lines: string[]; errors: string[]; exitCode: 0 | 1 }> {
+  const at = argv.indexOf("--phase");
+  if (at >= 0 && argv[at + 1] === "carriers") return runCarrierEvidenceCli(argv, job, providers);
+  return runCutoverRegistrations(argv, job, providers);
 }

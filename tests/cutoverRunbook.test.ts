@@ -134,6 +134,15 @@ describe("the F4 cutover runbook (D1-A)", () => {
     }
   });
 
+  it("F-R4-1: carrier evidence is stored after the capture and before any decision, and re-read before verify", () => {
+    const step = (id: string) => CUTOVER_RUNBOOK[stepAt(id)] as Extract<RunbookStep, { kind: "step" }>;
+    expect(stepAt("import-evidence")).toBeLessThan(stepAt("carrier-evidence"));
+    expect(stepAt("carrier-evidence")).toBeLessThan(stepAt("decide"));
+    expect(step("carrier-evidence").runs).toMatch(/--phase carriers .*--observations <observations\.json> --write/);
+    expect(step("evidence-drift").runs).toMatch(/--phase carriers --write .*then --phase verify/);
+    expect(step("evidence-drift").checks).toMatch(/postcondition n empty/);
+  });
+
   it("F-R4-3: the pause freezes the Shopify admin for people and agents too, and resume records who released it", () => {
     const step = (id: string) => CUTOVER_RUNBOOK[stepAt(id)] as Extract<RunbookStep, { kind: "step" }>;
     const pause = step("pause");

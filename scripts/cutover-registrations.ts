@@ -27,24 +27,34 @@
  *                     PaymentIntent at Stripe by id; --write stores it. Then
  *                     `registration-ops bind --file <sheet>` binds each
  *                     `payment` and `notification`; re-run until j, k hold.
+ *   --phase carriers  AFTER import, BEFORE the decisions (F-R4-1). Reads
+ *                     Correos for every captured label and CORREOS Amphora
+ *                     record (stored as read, outcome unknown) and stores the
+ *                     people's observations (--observations <file>); a
+ *                     physical disposition cites one by id. Re-run just
+ *                     before verify (carrier drift).
  *   --phase final     AFTER every migration, the residual decisions and the
- *                     stock backfill. Read-only: every postcondition a–m.
+ *                     stock backfill. Read-only: every postcondition a–n.
  *
  * Exit 1 when any of the phase's postconditions returns a row; each is
  * printed. The ops items are printed for a person and never block; nothing is
  * sent to a customer. Idempotent: a second --write writes nothing new.
  *
  *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/cutover-registrations.ts \
- *     --phase import|record|verify|payments|final [--write] [--order <orders.id>] [--json <file>]
+ *     --phase import|carriers|record|verify|payments|final [--write] [--order <orders.id>] [--json <file>] [--observations <file>]
  */
 import "dotenv/config";
 import { describeErrorWithStack } from "@/lib/describeError";
 
 async function main() {
-  const { runCutoverRegistrations } = await import("@/lib/parcels/cutoverRegistrationsCli");
+  const { runCutoverScript } = await import("@/lib/parcels/cutoverRegistrationsCli");
   const { cutoverProviders } = await import("@/lib/parcels/providers");
+  const { readCorreosEvidence } = await import("@/lib/server/shipping");
   const { systemTarget } = await import("@/lib/server/identity");
-  const run = await runCutoverRegistrations(process.argv.slice(2), systemTarget("cutover-registrations"), cutoverProviders);
+  const run = await runCutoverScript(process.argv.slice(2), systemTarget("cutover-registrations"), {
+    ...cutoverProviders,
+    readCorreos: readCorreosEvidence,
+  });
   for (const line of run.lines) console.log(line);
   for (const line of run.errors) console.error(line);
   process.exit(run.exitCode);

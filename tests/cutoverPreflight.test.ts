@@ -203,6 +203,7 @@ describe("cutover preflight (verify-0016b)", () => {
       "table line_dispositions exists: drizzle/0018 was applied here",
       "table residual_census exists: drizzle/0018 was applied here",
       "table residual_census_runs exists: drizzle/0018 was applied here",
+      "table carrier_observations exists: drizzle/0018 was applied here",
     ]);
   });
 

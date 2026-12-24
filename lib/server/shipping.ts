@@ -344,32 +344,52 @@ export async function resendReturnLabel(id: VerifiedOrderId, registrationId: str
  * undeposited. Parsing lives in lib/trackingStatus.ts so those cases are
  * pinned by tests against real payloads.
  */
+/** The one authenticated GET of the Correos localizador (read-only). */
+function correosGet(
+  credentials: { username: string; password: string },
+  number: string,
+  opts: { lastOnly: boolean; timeoutMs?: number }
+) {
+  const authToken = Buffer.from(`${credentials.username}:${credentials.password}`).toString("base64");
+  const url = `https://localizador.correos.es/canonico/eventos_envio_servicio_auth/${encodeURIComponent(
+    number
+  )}?codIdioma=ES&indUltEvento=${opts.lastOnly ? "S" : "N"}`;
+  return axios.get(url, {
+    headers: { Authorization: `Basic ${authToken}`, "Content-Type": "application/json" },
+    ...(opts.timeoutMs ? { timeout: opts.timeoutMs } : {}),
+  });
+}
+
+/**
+ * F-R4-1: the localizador's whole answer for a number (every event), as
+ * evidence for the cutover's carrier observations — never interpreted here.
+ * A transport failure is an error, not an answer.
+ */
+export async function readCorreosEvidence(number: string): Promise<{ ok: true; payload: unknown } | { ok: false; error: string }> {
+  const credentials = correosCredentials();
+  if (!credentials) return { ok: false, error: "no Correos credentials (USERNAME_CORREOS / PASSWORD_CORREOS)" };
+  try {
+    const response = await correosGet(credentials, number, { lastOnly: false, timeoutMs: 10_000 });
+    return { ok: true, payload: response.data };
+  } catch (error) {
+    return { ok: false, error: describeErrorWithStack(error).split("\n")[0] };
+  }
+}
+
 export async function obtainLastStatus(
   trackingNumber: string | null
 ): Promise<TrackingStatus> {
   if (!trackingNumber) return UNKNOWN_TRACKING;
   const credentials = correosCredentials();
   if (!credentials) return UNKNOWN_TRACKING;
-  const { username, password } = credentials;
-
-  const authToken = Buffer.from(`${username}:${password}`).toString("base64");
-  const url = `https://localizador.correos.es/canonico/eventos_envio_servicio_auth/${encodeURIComponent(
-    trackingNumber
-  )}?codIdioma=ES&indUltEvento=S`;
 
   try {
-    const response = await axios.get(url, {
-      headers: {
-        Authorization: `Basic ${authToken}`,
-        "Content-Type": "application/json",
-      },
-      // Axios has NO default timeout. The hourly tracking sweep calls this
-      // sequentially inside a 300-second function, so one socket the
-      // localizador never closes stalls every parcel behind it and the run
-      // dies mid-list. A timeout reads as "unknown", which is already the
-      // honest answer for a lookup that told us nothing.
-      timeout: 10_000,
-    });
+    // Axios has NO default timeout. The hourly tracking sweep calls this
+    // sequentially inside a 300-second function, so one socket the
+    // localizador never closes stalls every parcel behind it and the run
+    // dies mid-list. A timeout reads as "unknown", which is already the
+    // honest answer for a lookup that told us nothing.
+    const response = await correosGet(credentials, trackingNumber, { lastOnly: true, timeoutMs: 10_000 });
     return parseCorreosTracking(response.data);
   } catch (error) {
     // A network failure is not evidence about the parcel. Report "unknown"
@@ -417,20 +437,9 @@ export async function readCarrierMovement(
 
   const credentials = correosCredentials();
   if (!credentials) return "unreadable";
-  const { username, password } = credentials;
-
-  const authToken = Buffer.from(`${username}:${password}`).toString("base64");
-  const url = `https://localizador.correos.es/canonico/eventos_envio_servicio_auth/${encodeURIComponent(
-    locator
-  )}?codIdioma=ES&indUltEvento=S`;
 
   try {
-    const response = await axios.get(url, {
-      headers: {
-        Authorization: `Basic ${authToken}`,
-        "Content-Type": "application/json",
-      },
-    });
+    const response = await correosGet(credentials, locator, { lastOnly: true });
     return carrierMovement(response.data);
   } catch (error) {
     console.error(`Could not read movement for ${locator}:`, describeErrorWithStack(error));

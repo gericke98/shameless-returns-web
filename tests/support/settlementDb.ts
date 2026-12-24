@@ -129,7 +129,7 @@ export const METHOD_CHANGES_RESET_TAIL = `
 export const PARCEL_TABLES_RESET = `
   UPDATE return_submissions SET holder_command = NULL WHERE holder_command IS NOT NULL;
   DELETE FROM registration_commands;
-  TRUNCATE receipt_reservations, parcel_investigations, line_dispositions, parcel_dispositions, disposition_decisions,
+  TRUNCATE carrier_observations, receipt_reservations, parcel_investigations, line_dispositions, parcel_dispositions, disposition_decisions,
            cutover_evidence, notification_history, order_return_snapshots,
            receipt_shortfalls, parcel_lines,
            -- Rev 7 B4: the census runs and their rows (immutable), with what names them.

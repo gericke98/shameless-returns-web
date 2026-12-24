@@ -125,7 +125,7 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     needs: [M.m0016a],
     proves: [M.m0016b, M.m0016c],
     before: M.m0017,
-    checks: "exit 0: drizzle/0016c's pickup schema exactly (its thirteen tables: columns, validated constraints and FKs, keys, the one-live-proposal, one-standing-approval and one-open-review partial indexes; lib/cutover/preflight.ts SCHEMA_0016C); drizzle/0016b's schema exactly (lib/cutover/preflight.ts) and its backfill (a line carries its returned value, or returned − pay under an approval); NO legacy_terms_approvals row (Rev 7.1 Q5 = A: W4 frozen, its writer retired); no submission holds a submit command without its request (0030's CHECK); parcel_dispositions, line_dispositions, residual_census and residual_census_runs do not exist (0018 never applied to this database)",
+    checks: "exit 0: drizzle/0016c's pickup schema exactly (its thirteen tables: columns, validated constraints and FKs, keys, the one-live-proposal, one-standing-approval and one-open-review partial indexes; lib/cutover/preflight.ts SCHEMA_0016C); drizzle/0016b's schema exactly (lib/cutover/preflight.ts) and its backfill (a line carries its returned value, or returned − pay under an approval); NO legacy_terms_approvals row (Rev 7.1 Q5 = A: W4 frozen, its writer retired); no submission holds a submit command without its request (0030's CHECK); parcel_dispositions, line_dispositions, residual_census, residual_census_runs and carrier_observations do not exist (0018 never applied to this database)",
     aborts: "exit ≠ 0: apply 0016b / 0016c first (a pickup table missing or altered: stop and decide) / a W4 approval or a command without its request exists (Santi decides) / 0018 was applied (its edited-in-place form cannot run: stop)",
   },
   {
@@ -159,6 +159,18 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     before: M.m0019,
     checks: "Rev 5: exit 0 — every census order (RETURN_STATE) CAPTURED: its Shopify returns, Amphora records (batched, owned by order_id) and labels read completely, stored with its snapshot and notification history in ONE transaction per order",
     aborts: "a listing failure (typed, e.g. http 429: nothing stored, re-run), or an order whose capture failed (fix its cause, re-run: captured orders are not rewritten)",
+  },
+  {
+    // F-R4-1 (plan 2026-12-24 M1): what each carrier says about each captured
+    // parcel, stored with stable ids; a physical disposition cites one.
+    kind: "step",
+    id: "carrier-evidence",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/cutover-registrations.ts --phase carriers --json <carriers-dry.json> (dry: reads Correos, stores nothing), then --write --json <carriers.json>; a person observes each parcel a physical disposition needs (interpreting a matched Correos read by its id, or independently from the carrier's own record, with where it was captured) and stores them with --phase carriers --observations <observations.json> --write`,
+    needs: [M.m0018],
+    before: M.m0019,
+    checks: "exit 0: every Correos read answered (stored as read, outcome unknown, its number check kept) and every observation stored or already stored; the list of subjects with no affirmative observation is what never-shipped / closed-return-parcel cannot yet be decided on",
+    aborts: "a read failed (nothing stored for it: re-run) or an observation refused (fix the file: a refused file stores nothing)",
   },
   {
     // Rev 7 B4 (R6-6): the residual census, early — one immutable run with its
@@ -200,10 +212,10 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     kind: "step",
     id: "evidence-drift",
     sha: "f4@cutover",
-    runs: `${TSX} scripts/cutover-registrations.ts --phase verify --json <verify.json> (read-only: the captured population against the census now, both ways, and every captured order re-read and compared with its capture)`,
+    runs: `${TSX} scripts/cutover-registrations.ts --phase carriers --write --json <carriers-recheck.json> (a fresh Correos read of every parcel, stored as read); then --phase verify --json <verify.json> (read-only: the captured population against the census now, both ways, every captured order re-read and compared with its capture, and every physical disposition's carrier evidence against every observation since — postcondition n)`,
     needs: [M.m0018],
     before: M.m0019,
-    checks: "exit 0: every census order captured, no captured order left the census, no drift (refresh-owned Amphora fields excluded, lib/parcels/cutover.ts DRIFT_FACTS; a registered or disposed Shopify return still has the status it was decided on)",
+    checks: "exit 0: every census order captured, no captured order left the census, no drift (refresh-owned Amphora fields excluded, lib/parcels/cutover.ts DRIFT_FACTS; a registered or disposed Shopify return still has the status it was decided on; postcondition n empty: no carrier observation contradicts a physical disposition and no newer matched Correos read shows other events)",
     aborts: "any drifted order: Santi decides it by hand (R5-D2 = A) before 0019",
   },
   migration(M.m0019, "exit 0 (every open shortfall bound)", "an open shortfall is unbound: back to import-record"),
@@ -322,7 +334,7 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     sha: "f4@cutover",
     runs: `${TSX} scripts/cutover-registrations.ts --phase final --json <final.json>`,
     needs: [M.m0033],
-    checks: "every postcondition a–m empty (m: still no legacy_terms_approvals row, Q5 = A)",
+    checks: "every postcondition a–n empty (m: still no legacy_terms_approvals row, Q5 = A; n: carrier evidence still supports every physical disposition)",
     aborts: "exit 1",
   },
   {

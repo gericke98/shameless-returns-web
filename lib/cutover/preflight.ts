@@ -50,7 +50,7 @@ export type PreflightCheck = { id: string; what: string; problems: string[] };
 export type PreflightReport = { pass: boolean; checks: PreflightCheck[] };
 
 /** The tables drizzle/0018 creates that Rev 7 changed: any of them present means 0018 already ran here. */
-export const F4_0018_TABLES = ["parcel_dispositions", "line_dispositions", "residual_census", "residual_census_runs"] as const;
+export const F4_0018_TABLES = ["parcel_dispositions", "line_dispositions", "residual_census", "residual_census_runs", "carrier_observations"] as const;
 
 async function f4NeverApplied(): Promise<PreflightCheck> {
   const [row] = rowsOf(

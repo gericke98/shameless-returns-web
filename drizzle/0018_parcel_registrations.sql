@@ -611,9 +611,60 @@ CREATE TABLE IF NOT EXISTS "cutover_evidence" (
   "subject_id" text NOT NULL,
   "payload" jsonb NOT NULL,
   "read_at" timestamp with time zone NOT NULL DEFAULT now(),
-  CONSTRAINT "cutover_evidence_subject_uq" UNIQUE ("subject_kind", "subject_id")
+  CONSTRAINT "cutover_evidence_subject_uq" UNIQUE ("subject_kind", "subject_id"),
+  -- F-R4-1: what a carrier observation names (its subject under its order).
+  CONSTRAINT "cutover_evidence_order_subject_uq" UNIQUE ("order_id", "subject_kind", "subject_id")
 );
 CREATE INDEX IF NOT EXISTS "cutover_evidence_order_idx" ON "cutover_evidence" ("order_id");
+
+-- ── what a carrier says about a captured parcel (F-R4-1, plan 2026-12-24 M1) ──
+-- Append-only. A Correos read (source correos) is stored as read, its outcome
+-- always 'unknown' (no wording is classified) and `read_status` the number
+-- check (lib/trackingVerification.ts correosVerdict: 'matched' or why not). A
+-- person's observation (source operator) carries the outcome: either it
+-- interprets a MATCHED Correos read of the same subject and number
+-- (`based_on`, enforced by the composite key below), or it is independent and
+-- says where the carrier's own record was captured (`ref`). `locator` is the
+-- canonical number (drizzle/0021's key). A physical disposition cites one
+-- observation by id (lib/parcels/dispositions.ts).
+CREATE TABLE IF NOT EXISTS "carrier_observations" (
+  "id" uuid PRIMARY KEY,
+  "order_id" text NOT NULL,
+  "subject_kind" text NOT NULL CHECK ("subject_kind" IN ('amphora_record', 'label')),
+  "subject_id" text NOT NULL,
+  "locator" text NOT NULL CHECK ("locator" <> '' AND "locator" = upper(regexp_replace("locator", '[^A-Za-z0-9]', '', 'g'))),
+  "carrier" text NOT NULL CHECK (btrim("carrier") <> ''),
+  "source" text NOT NULL CHECK ("source" IN ('correos', 'operator')),
+  "read_status" text,
+  "basis" text CHECK ("basis" IN ('interprets-read', 'independent')),
+  "based_on" uuid,
+  "outcome" text NOT NULL CHECK ("outcome" IN ('not-shipped', 'shipped', 'delivered', 'aged-out', 'unknown')),
+  "events" jsonb NOT NULL CHECK (jsonb_typeof("events") = 'array'),
+  "ref" text,
+  "observed_by" text NOT NULL CHECK (btrim("observed_by") <> ''),
+  "payload" jsonb NOT NULL,
+  "read_at" timestamp with time zone NOT NULL,
+  "recorded_at" timestamp with time zone NOT NULL DEFAULT now(),
+  -- A Correos read that matched its number can be interpreted; nothing else can.
+  "interpretable" boolean GENERATED ALWAYS AS ("source" = 'correos' AND "read_status" = 'matched') STORED,
+  "based_on_matched" boolean GENERATED ALWAYS AS (CASE WHEN "based_on" IS NULL THEN NULL ELSE true END) STORED,
+  CONSTRAINT "carrier_observations_subject_fk"
+    FOREIGN KEY ("order_id", "subject_kind", "subject_id") REFERENCES "cutover_evidence" ("order_id", "subject_kind", "subject_id"),
+  CONSTRAINT "carrier_observations_read_uq" UNIQUE ("id", "order_id", "subject_kind", "subject_id", "locator", "interpretable"),
+  CONSTRAINT "carrier_observations_based_on_fk"
+    FOREIGN KEY ("based_on", "order_id", "subject_kind", "subject_id", "locator", "based_on_matched")
+    REFERENCES "carrier_observations" ("id", "order_id", "subject_kind", "subject_id", "locator", "interpretable"),
+  CONSTRAINT "carrier_observations_shape_check" CHECK (
+    ("source" = 'correos' AND "carrier" = 'CORREOS' AND "outcome" = 'unknown' AND "read_status" IS NOT NULL
+       AND "basis" IS NULL AND "based_on" IS NULL AND "ref" IS NULL)
+    OR ("source" = 'operator' AND "read_status" IS NULL AND "basis" IS NOT NULL AND jsonb_array_length("events") > 0
+       AND ("basis" <> 'interprets-read' OR "based_on" IS NOT NULL)
+       AND ("basis" <> 'independent' OR ("based_on" IS NULL AND "ref" IS NOT NULL AND btrim("ref") <> ''))))
+);
+CREATE INDEX IF NOT EXISTS "carrier_observations_subject_idx" ON "carrier_observations" ("order_id", "subject_kind", "subject_id");
+DROP TRIGGER IF EXISTS "carrier_observations_write_once" ON "carrier_observations";
+CREATE TRIGGER "carrier_observations_write_once" BEFORE UPDATE OR DELETE ON "carrier_observations"
+  FOR EACH ROW EXECUTE FUNCTION refuse_change();
 
 -- ── one Amphora command per parcel (R3-9) ─────────────────────────────────
 CREATE TABLE IF NOT EXISTS "registration_commands" (

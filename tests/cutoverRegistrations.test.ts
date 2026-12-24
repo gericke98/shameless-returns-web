@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyMigrations, settlementDatabase } from "./support/settlementDb";
 import { runbookMigrations } from "@/lib/cutover/runbook";
 import { sys } from "./support/verified";
@@ -152,15 +152,20 @@ async function row(id: number, orderId: string, returnId: string | null) {
  * owns its rows; the recorded decision links it to its parcel. Written at the
  * 0018 boundary: its language and payment columns come with later migrations.
  */
-async function legacySubmission(orderId: string, rows: number[], tender: "refund" | "credit" = "refund") {
+async function legacySubmission(orderId: string, rows: number[], tender: "refund" | "credit" = "refund", method?: string) {
   const id = randomUUID();
   const n = rows.length;
+  // Addendum A1: a submission's own lane. The legacy writer stores the order's
+  // method as it stood at creation (main and F4 lib/settlement/legacyTerms.ts:
+  // `order.returnMethod ?? "LEGACY"`); a test may give another, as when a
+  // later submission overwrote the order's column (#314165).
   await q(
     `INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
        charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
        owed_cents, residual_cents, accepted_at)
-     VALUES ($1, $2, 'accepted', 'legacy', $3, 'LEGACY', 500, 0, 500, $4, 0, $5, 0, 0, $5, 0, now())`,
-    [id, orderId, tender, 5000 * n, 5000 * n - 500]
+     VALUES ($1, $2, 'accepted', 'legacy', $3, COALESCE($6::text, (SELECT return_method FROM orders WHERE id = $2), 'LEGACY'),
+             500, 0, 500, $4, 0, $5, 0, 0, $5, 0, now())`,
+    [id, orderId, tender, 5000 * n, 5000 * n - 500, method ?? null]
   );
   for (const po of rows) {
     await q(
@@ -299,6 +304,25 @@ const csvOf = async (rows: Array<Record<string, string>>) => {
 const printSheet = async (order?: string) =>
   (await ops()).sheet({ stage: AFTER_0018.slice(0, applied).some((f) => f.startsWith("0023")) ? "bind" : "decide", order });
 
+/**
+ * Addendum S2: how the person groups the S2 fixture orders' subjects (by stable
+ * ids: each parcel's decision id is its lead return's line id).
+ *   900  #314165's shape: ONE Amphora parcel carrying both returns.
+ *   910  a SELF return (own tracking) and a later AMPHORA return: two parcels.
+ *   920  two SELF returns in one SELF parcel.
+ */
+const S2_GROUPING: Record<string, (r: Record<string, string>) => { parcel: string; method: string; amphora: string; lead: string }> = {
+  "900": () => ({ parcel: "900-1", method: "AMPHORA", amphora: "SHP 900", lead: gid("900a") }),
+  "910": (r) =>
+    r.subject_id === gid("910a") || r.subject_id === "RET 911"
+      ? { parcel: "910-S", method: "SELF", amphora: "RET 911", lead: gid("910a") }
+      : { parcel: "910-A", method: "AMPHORA", amphora: "RET 910", lead: gid("910b") },
+  "920": () => ({ parcel: "920-1", method: "SELF", amphora: "", lead: gid("920a") }),
+};
+
+/** Addendum A4: a person's decision differing from the suggestion, set by one test (cleared after each). */
+const S2_DECIDED: Record<string, (r: Record<string, string>) => { parcel: string; method: string; amphora: string; lead: string }> = {};
+
 /** The operator's sheet: the suggestion taken, edited where a human must decide. */
 async function operatorSheet(): Promise<string> {
   const { sheet, parseSheet, SHEET_COLUMNS } = await ops();
@@ -314,6 +338,15 @@ async function operatorSheet(): Promise<string> {
       r.amphora_return_id = "RET 600";
     }
     if (["400", "410", "420"].includes(r.order_id)) r.method = "SELF";
+    // Addendum S2 fixtures (present only in their own tests), each grouped by the person by its stable ids.
+    const group = S2_DECIDED[r.order_id] ?? S2_GROUPING[r.order_id];
+    if (group && r.subject_kind !== "submission") {
+      const parcel = group(r);
+      r.parcel = parcel.parcel;
+      r.method = parcel.method;
+      r.amphora_return_id = parcel.amphora;
+      r.decision_id = rows.find((x) => x.order_id === r.order_id && x.subject_kind === "shopify_return" && x.subject_id === parcel.lead)!.decision_id;
+    }
     // No record and no label: the operator names the lane (no suggestion exists).
     if (r.order_id === "700") r.method = "CORREOS";
     // R1 round 2 (P1-1): the operator ACCEPTS the suggestions by copying them
@@ -1290,6 +1323,184 @@ describe("cutover-registrations — the decided cutover", () => {
     // Every decision is recorded (the undecidable manifest was refused at `decide`): nothing is pending.
     expect(again.decisions).toEqual([]);
     expect(await state()).toEqual(first);
+  });
+});
+
+describe("Addendum S2 = A: one parcel carries lines of several submissions; the SELF lane and the legacy attempt's owner are the submission's own record", { timeout: 60_000 }, () => {
+  const ATTEMPT_910 = "91091091-0910-4910-8910-000000000910";
+  const ATTEMPT_920 = "92092092-0920-4920-8920-000000000920";
+  const ATTEMPT_930 = "93093093-0930-4930-8930-000000000930";
+  const ATTEMPT_940 = "94094094-0940-4940-8940-000000000940";
+  const ATTEMPT_950 = "95095095-0950-4950-8950-000000000950";
+  afterEach(() => {
+    for (const k of Object.keys(S2_DECIDED)) delete S2_DECIDED[k];
+  });
+  const items = (...skus: string[]) => skus.map((sku) => ({ sku, quantity: "1", quantity_received: "1" }));
+
+  /** #314165: ONE Amphora parcel (DHL) booked for the AMPHORA submission, carrying its return AND the later SELF submission's; the order's method overwritten to SELF, its locator Amphora's number, no customer tracking. Both rows settled by hand. */
+  async function shape314165() {
+    await order("900", { method: "SELF", locator: "JJD-900", carrier: "DHP" });
+    await q(`UPDATE orders SET tracking_submitted_at = NULL WHERE id = '900'`);
+    await row(91, "900", gid("900a"));
+    await row(92, "900", gid("900b"));
+    await q(`UPDATE productsorder SET refunded = true WHERE id IN (91, 92)`);
+    world.returns["900"] = [
+      { id: gid("900a"), status: "CLOSED", lines: manifestOf([91]) },
+      { id: gid("900b"), status: "CLOSED", lines: manifestOf([92]) },
+    ];
+    world.amphora.push({ ...record("SHP 900", "900"), carrier: "DHP", carrier_number: "JJD900", items: [...items("SKU-91", "SKU-92"), { sku: "SKU-90", quantity: "1", quantity_received: "0" }] });
+    return { amphoraSub: await legacySubmission("900", [91], "refund", "AMPHORA"), selfSub: await legacySubmission("900", [92], "refund", "SELF") };
+  }
+
+  it("#314165's shape: one registration, two links, each line owned by its own submission, two AMPHORA shipments, two historical reservations, no attempt — every postcondition holds", async () => {
+    const { amphoraSub, selfSub } = await shape314165();
+    const { decided, report } = await cutOver();
+    expect(decided.filter((d) => d.orderId === "900").map((d) => [d.parcel, d.result])).toEqual([["900-1", "decided"]]);
+    expect(report.postconditions).toEqual({ a: [], b: [], c: [], d: [], e: [], f: [], g: [], h: [], i: [], j: [], k: [], l: [], m: [], n: [] });
+    const regs = await q(`SELECT id, amphora_return_id, locator, carrier FROM parcel_registrations WHERE order_id = '900'`);
+    expect(regs).toEqual([{ id: expect.any(String), amphora_return_id: "SHP 900", locator: "JJD900", carrier: "DHP" }]);
+    const reg = regs[0].id;
+    expect((await q(`SELECT submission_id FROM registration_links WHERE registration_id = $1 ORDER BY submission_id`, [reg])).map((r) => r.submission_id).sort())
+      .toEqual([amphoraSub, selfSub].sort());
+    expect(await q(`SELECT productsorder_id, submission_id FROM parcel_lines WHERE registration_id = $1 ORDER BY productsorder_id`, [reg])).toEqual([
+      { productsorder_id: 91, submission_id: amphoraSub },
+      { productsorder_id: 92, submission_id: selfSub },
+    ]);
+    // Each submission keeps its own lane; both travel in the one Amphora parcel.
+    expect(await q(`SELECT s.id, s.return_method, sh.method, sh.registration_id FROM return_submissions s JOIN return_shipments sh ON sh.submission_id = s.id
+                     WHERE s.order_id = '900' ORDER BY s.return_method`)).toEqual([
+      { id: amphoraSub, return_method: "AMPHORA", method: "AMPHORA", registration_id: reg },
+      { id: selfSub, return_method: "SELF", method: "AMPHORA", registration_id: reg },
+    ]);
+    expect(await q(`SELECT productsorder_id, source FROM receipt_reservations WHERE registration_id = $1 ORDER BY productsorder_id`, [reg])).toEqual([
+      { productsorder_id: 91, source: "historical" },
+      { productsorder_id: 92, source: "historical" },
+    ]);
+    expect(await q(`SELECT t.id FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id WHERE sh.order_id = '900'`)).toEqual([]);
+    expect(report.opsItems.legacySelfAwaitingTracking.filter((x: any) => x.order_id === "900")).toEqual([]);
+  });
+
+  it("the decide sheet shows what the grouping is decided from: each row's owner with its own method, the record's items, the order's tracking evidence", async () => {
+    const { amphoraSub, selfSub } = await shape314165();
+    await cutover(true);
+    await publishCensus([]);
+    const rows = (await ops()).parseSheet(await printSheet("900"));
+    const facts = Object.fromEntries(rows.filter((r) => r.subject_kind === "row").map((r) => [r.subject_id, r.owner_method]));
+    expect(facts).toEqual({ 91: `${amphoraSub}:AMPHORA`, 92: `${selfSub}:SELF` });
+    expect(rows.find((r) => r.subject_kind === "amphora_record")!.skus).toBe("SKU-91:1/1 SKU-92:1/1 SKU-90:1/0");
+    // No customer attempt on #314165: the tracking evidence is empty though the order holds a locator.
+    expect(rows.filter((r) => r.subject_kind !== "row").map((r) => r.order_tracking)).toEqual(["", "", ""]);
+    expect(rows.find((r) => r.subject_kind === "amphora_record")!.order_locator).toBe("JJD-900");
+    // A SELF order with a customer attempt shows its id, stamps and verifier.
+    const of400 = (await ops()).parseSheet(await printSheet("400")).find((r) => r.subject_kind === "shopify_return")!;
+    expect(of400.order_tracking).toMatch(new RegExp(`^attempt ${ATTEMPT_400} submitted 2026-10-01.* verified 2026-10-02.* by ops$`));
+  });
+
+  it("A1: a SELF return's tracking survives a later AMPHORA submission overwriting the order's method — the attempt lands on the SELF submission's own shipment", async () => {
+    await order("910", { method: "AMPHORA", locator: "TRK910", carrier: "NACEX", attempt: ATTEMPT_910 });
+    await row(911, "910", gid("910a"));
+    await row(912, "910", gid("910b"));
+    world.returns["910"] = [
+      { id: gid("910a"), status: "OPEN", lines: manifestOf([911]) },
+      { id: gid("910b"), status: "OPEN", lines: manifestOf([912]) },
+    ];
+    // The SELF return's Amphora ticket carries the customer's number; the AMPHORA return's record its DHL number.
+    world.amphora.push({ ...record("RET 911", "910"), carrier: "NACEX", carrier_number: "TRK910", items: items("SKU-911") });
+    world.amphora.push({ ...record("RET 910", "910"), carrier: "DHP", carrier_number: "JJD910", items: items("SKU-912") });
+    const selfSub = await legacySubmission("910", [911], "refund", "SELF");
+    await legacySubmission("910", [912], "refund", "AMPHORA");
+    const { report } = await cutOver();
+    expect(report.postconditions.g).toEqual([]);
+    expect(await q(`SELECT t.id, t.locator, t.source, sh.submission_id, sh.method FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id
+                     WHERE sh.order_id = '910'`)).toEqual([{ id: ATTEMPT_910, locator: "TRK910", source: "legacy_order", submission_id: selfSub, method: "SELF" }]);
+    expect(report.ok).toBe(true);
+  });
+
+  it("A1: two submissions recorded SELF that may take tracking — the attempt has no owner, nothing is imported, and g lists the live attempt", async () => {
+    await order("920", { method: "SELF", locator: "TRK920", carrier: "NACEX", attempt: ATTEMPT_920 });
+    await row(921, "920", gid("920a"));
+    await row(922, "920", gid("920b"));
+    world.returns["920"] = [
+      { id: gid("920a"), status: "OPEN", lines: manifestOf([921]) },
+      { id: gid("920b"), status: "OPEN", lines: manifestOf([922]) },
+    ];
+    await legacySubmission("920", [921], "refund", "SELF");
+    await legacySubmission("920", [922], "refund", "SELF");
+    const { gate } = await cutOver();
+    expect(await q(`SELECT t.id FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id WHERE sh.order_id = '920'`)).toEqual([]);
+    expect(gate.postconditions.g).toContainEqual(expect.objectContaining({ problem: "legacy attempt not imported", id: "920" }));
+  });
+
+  /** One SELF return whose customer's Amphora ticket carries the customer's number (#313359 and the 18 of rehearsal 4). */
+  async function selfWithTicket(id: string, attempt: string, ticketNumber: string, subMethod = "SELF") {
+    await order(id, { method: "SELF", locator: `TRK${id}`, carrier: "NACEX", attempt, verifiedBy: "ops" });
+    await row(Number(id) + 1, id, gid(`${id}a`));
+    world.returns[id] = [{ id: gid(`${id}a`), status: "OPEN", lines: manifestOf([Number(id) + 1]) }];
+    world.amphora.push({ ...record(`RET ${id}`, id), carrier: "NACEX", carrier_number: ticketNumber, items: items(`SKU-${Number(id) + 1}`) });
+    return legacySubmission(id, [Number(id) + 1], "refund", subMethod);
+  }
+
+  it("A2 (A4): a single SELF return with an Amphora ticket is SUGGESTED in its owner's own lane (SELF), and taking it imports the attempt", async () => {
+    const sub = await selfWithTicket("930", ATTEMPT_930, "TRK930");
+    await cutover(true);
+    await publishCensus([]);
+    const rows = (await ops()).parseSheet(await printSheet("930"));
+    expect(rows.filter((r) => r.subject_kind !== "row").map((r) => [r.subject_kind, r.method, r.amphora_return_id])).toEqual([
+      ["amphora_record", "SELF", "RET 930"],
+      ["shopify_return", "SELF", "RET 930"],
+    ]);
+    expect(rows.find((r) => r.subject_kind === "row")!.owner_method).toBe(`${sub}:SELF`);
+    expect(rows[0].order_tracking).toMatch(new RegExp(`^attempt ${ATTEMPT_930} submitted .* verified .* by ops$`));
+    const { report } = await cutOver();
+    expect(report.postconditions.g).toEqual([]);
+    expect(await q(`SELECT t.id, t.state, t.decided_by, sh.submission_id, sh.method FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id
+                     WHERE sh.order_id = '930'`)).toEqual([{ id: ATTEMPT_930, state: "verified", decided_by: "ops", submission_id: sub, method: "SELF" }]);
+  });
+
+  it("A4: the same return decided AMPHORA leaves its customer's attempt without a SELF-lane destination — g lists it (rehearsal 4's 18 dropped attempts)", async () => {
+    await selfWithTicket("930", ATTEMPT_930, "TRK930");
+    S2_DECIDED["930"] = () => ({ parcel: "930-1", method: "AMPHORA", amphora: "RET 930", lead: gid("930a") });
+    const { gate } = await cutOver();
+    expect(await q(`SELECT t.id FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id WHERE sh.order_id = '930'`)).toEqual([]);
+    expect(gate.postconditions.g).toContainEqual(expect.objectContaining({ problem: "legacy attempt not imported", id: "930" }));
+  });
+
+  it("A4: a parcel whose carrier number contradicts the order's tracking is no destination — nothing imported, g lists it", async () => {
+    await selfWithTicket("940", ATTEMPT_940, "OTHER940");
+    const { gate } = await cutOver();
+    expect(await q(`SELECT locator FROM parcel_registrations WHERE order_id = '940'`)).toEqual([{ locator: "OTHER940" }]);
+    expect(await q(`SELECT t.id FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id WHERE sh.order_id = '940'`)).toEqual([]);
+    expect(gate.postconditions.g).toContainEqual(expect.objectContaining({ problem: "legacy attempt not imported", id: "940" }));
+  });
+
+  it("A4: reconciled history — no submission recorded SELF takes tracking — carries no obligation (drizzle/0013's cohort)", async () => {
+    await selfWithTicket("950", ATTEMPT_950, "TRK950", "AMPHORA");
+    S2_DECIDED["950"] = () => ({ parcel: "950-1", method: "AMPHORA", amphora: "RET 950", lead: gid("950a") });
+    const { report } = await cutOver();
+    expect(await q(`SELECT t.id FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id WHERE sh.order_id = '950'`)).toEqual([]);
+    expect(report.postconditions.g).toEqual([]);
+  });
+
+  it("A4: the imported attempt must keep what the order recorded — a verified attempt stored as under review does not satisfy g", async () => {
+    await cutOver();
+    expect((await final()).postconditions.g).toEqual([]);
+    await q(`ALTER TABLE tracking_attempts DISABLE TRIGGER USER`);
+    await q(`UPDATE tracking_attempts SET state = 'submitted', decided_by = NULL, decided_at = NULL WHERE id = $1`, [ATTEMPT_400]);
+    await q(`ALTER TABLE tracking_attempts ENABLE TRIGGER USER`);
+    expect((await final()).postconditions.g).toContainEqual(expect.objectContaining({ problem: "legacy attempt not imported", id: "400" }));
+  });
+
+  it("A1: the attempt's own id must be found with its number, source and owner's shipment — a conflicting attempt does not satisfy it", async () => {
+    await cutOver();
+    const ok = await final();
+    expect(ok.postconditions.g).toEqual([]);
+    await q(`ALTER TABLE tracking_attempts DISABLE TRIGGER USER`);
+    await q(`UPDATE tracking_attempts SET locator = 'OTHER410' WHERE id = $1`, [ATTEMPT_410]);
+    await q(`UPDATE tracking_attempts SET source = 'amphora_override' WHERE id = $1`, [ATTEMPT_400]);
+    await q(`ALTER TABLE tracking_attempts ENABLE TRIGGER USER`);
+    const g = (await final()).postconditions.g;
+    expect(g).toContainEqual(expect.objectContaining({ problem: "legacy attempt not imported", id: "400" }));
+    expect(g).toContainEqual(expect.objectContaining({ problem: "legacy attempt not imported", id: "410" }));
   });
 });
 

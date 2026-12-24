@@ -138,6 +138,14 @@ export const SHEET_COLUMNS = [
   "return_line_item_id",
   "quantity",
   "owner_submission",
+  // Addendum A2 (plan 2026-12-24, S2): facts, never read as a decision. On a
+  // `row` line, each owner with its OWN return_method (`<submission id>:<method>`);
+  // on every subject line, the order's legacy tracking attempt as the snapshot
+  // holds it (`attempt <id> submitted <ts> verified <ts> by <who>`, or
+  // `amphora-override verified <ts> by amphora`; empty: no attempt evidence).
+  // An `amphora_record` line's `skus` are its items, `sku:quantity/received`.
+  "owner_method",
+  "order_tracking",
 ] as const;
 
 /**
@@ -147,8 +155,20 @@ export const SHEET_COLUMNS = [
  */
 const ROW_LINE_COLUMNS: ReadonlySet<string> = new Set([
   "order_id", "subject_kind", "subject_id", "census_run_id", "row_state", "residual",
-  "return_gid", "return_line_item_id", "quantity", "owner_submission",
+  "return_gid", "return_line_item_id", "quantity", "owner_submission", "owner_method",
 ]);
+
+/** Addendum A2: the order's legacy tracking attempt, from its frozen snapshot columns. */
+const orderTracking = (c: Record<string, unknown> | null | undefined): string => {
+  if (!c || !c.locator) return "";
+  const verified = c.tracking_verified_at ? ` verified ${c.tracking_verified_at} by ${c.tracking_verified_by ?? ""}` : "";
+  if (c.tracking_submission_id) return `attempt ${c.tracking_submission_id}${c.tracking_submitted_at ? ` submitted ${c.tracking_submitted_at}` : ""}${verified}`;
+  if (c.tracking_verified_by === "amphora" && c.tracking_verified_at) return `amphora-override${verified}`;
+  return "";
+};
+
+/** The lanes a submission's own return_method can name (main's writer: SELF / AMPHORA / CORREOS). */
+const LANE_METHODS: ReadonlySet<string> = new Set(["SELF", "AMPHORA", "CORREOS"]);
 
 const csvCell = (v: unknown) => {
   const s = v === null || v === undefined ? "" : String(v);
@@ -211,6 +231,7 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
     await readQuery(sql`
       SELECT e.order_id, e.subject_kind, e.subject_id, e.payload,
              (SELECT s.order_columns ->> 'locator' FROM order_return_snapshots s WHERE s.order_id = e.order_id) AS order_locator,
+             (SELECT s.order_columns FROM order_return_snapshots s WHERE s.order_id = e.order_id) AS order_columns,
              (SELECT 'disposition:' || x.decision_id || ':' || x.disposition FROM parcel_dispositions x
                WHERE x.subject_kind = e.subject_kind AND x.subject_id = e.subject_id) AS disposed,
              CASE e.subject_kind
@@ -320,13 +341,19 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
     };
     // A suggestion only while nothing is recorded about the history row.
     const historySuggestion = single && h && !h.registrationId && !h.disposed ? h.key : "";
+    // Addendum A2 (A4): a single return whose rows have ONE owner, recorded in a
+    // lane, is suggested in that submission's OWN lane (a SELF return with an
+    // Amphora ticket stays SELF); otherwise the physical rule below.
+    const owners = new Set((rowLines.get(orderId) ?? []).map((r) => r.ownerMethod));
+    const [onlyOwner] = Array.from(owners);
+    const ownerLane = single && owners.size === 1 && onlyOwner && !onlyOwner.includes(" ") ? onlyOwner.split(":")[1] : "";
     items.forEach((item) => {
       const recorded = decisions.get(`${orderId}|${item.subject_kind}:${item.subject_id}`) ?? null;
       const suggestion = recorded ? recorded.sheetParcel : single ? `${orderId}-1` : "";
       const ret = single ? amphora?.payload : item.subject_kind === "amphora_record" ? item.payload : null;
       // Suggested lane: an Amphora record → AMPHORA; a Correos label alone → CORREOS.
       const suggestedFacts = {
-        method: ret ? "AMPHORA" : label || item.subject_kind === "label" ? "CORREOS" : "",
+        method: LANE_METHODS.has(ownerLane) ? ownerLane : ret ? "AMPHORA" : label || item.subject_kind === "label" ? "CORREOS" : "",
         amphora: ret?.id ?? "",
         label: single ? label?.subject_id ?? "" : item.subject_kind === "label" ? item.subject_id : "",
       };
@@ -355,8 +382,15 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
           // A recorded decision keeps the run it was made on.
           census_run_id: census && recorded ? recorded.censusRunId : runCell,
           shopify_status: item.subject_kind === "shopify_return" ? item.payload?.status : "",
-          skus: item.subject_kind === "shopify_return" ? ((item.payload?.lines ?? []) as Array<{ sku?: string }>).map((l) => l.sku ?? "").join(" ") : "",
+          skus:
+            item.subject_kind === "shopify_return"
+              ? ((item.payload?.lines ?? []) as Array<{ sku?: string }>).map((l) => l.sku ?? "").join(" ")
+              : item.subject_kind === "amphora_record"
+                ? ((item.payload?.items ?? []) as Array<{ sku?: string; quantity?: unknown; quantity_received?: unknown }>)
+                    .map((i) => `${i.sku ?? ""}:${i.quantity ?? ""}/${i.quantity_received ?? ""}`).join(" ")
+                : "",
           order_locator: item.order_locator ?? "",
+          order_tracking: orderTracking(typeof item.order_columns === "string" ? JSON.parse(item.order_columns) : item.order_columns),
           recorded: item.disposed ?? item.registered ?? "",
         })
       );
@@ -387,6 +421,7 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
         cellsOf({
           order_id: orderId, subject_kind: "row", subject_id: r.id, census_run_id: runCell, row_state: r.state, residual: r.residual,
           return_gid: r.returnGid, return_line_item_id: r.returnLineItemId, quantity: r.quantity, owner_submission: r.ownerSubmission,
+          owner_method: r.ownerMethod,
         })
       );
     }

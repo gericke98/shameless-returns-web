@@ -65,7 +65,8 @@ import { sql, type SQL } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { ListedReturn } from "@/lib/server/amphoraListing";
 import type { SystemTarget } from "@/lib/server/identity";
-import { holdsRow, paymentTaken, settlementEligible } from "@/lib/submissionStates";
+import { holdsRow, paymentTaken, settlementEligible, takesTracking } from "@/lib/submissionStates";
+import { selfLaneHolds } from "@/lib/lifecycle/selfNotices";
 import { milestoneKey, type JourneyMilestone } from "@/lib/registrationFacts";
 import { acceptTrackingNumber } from "@/lib/trackingNumber";
 import type { TrackingKey } from "@/lib/trackingUpdate";
@@ -129,7 +130,7 @@ export const RETURN_STATE = (o: SQL) => sql`(
   OR ${NOTIFIED(o)})`;
 
 /** An order's capture (Rev 5 R5-3a): its `order_returns` item, committed in ONE transaction with everything read for it. */
-const CAPTURED = (orderId: SQL) =>
+export const CAPTURED = (orderId: SQL) =>
   sql`EXISTS (SELECT 1 FROM cutover_evidence e WHERE e.subject_kind = 'order_returns' AND e.subject_id = ${orderId} AND e.order_id = ${orderId})`;
 
 /** Every order with any return state. */
@@ -505,15 +506,83 @@ export async function snapshotOrders(job: SystemTarget, orderIds: readonly strin
   for (const orderId of orderIds) await writeDb(job).transact(snapshotStatements(orderId));
 }
 
+/** A snapshot column (order_return_snapshots.order_columns) as text, over alias `os`. */
+const snap = (os: SQL, key: string) => sql`(${os}.order_columns ->> ${sql.raw(`'${key}'`)})`;
+
+const canonicalNumber = (x: SQL) => sql`nullif(upper(regexp_replace(coalesce(${x}, ''), '[^A-Za-z0-9]', '', 'g')), '')`;
+
 /**
- * Legacy SELF tracking → an attempt on the order's ONE live SELF shipment,
- * write-once, keeping what was recorded (Codex F8): the attempt id is
- * `orders.tracking_submission_id`; its state is `verified` only when the
- * order recorded a verification (by whom, when), else `submitted` (under
- * review); `submitted_at` is the order's own stamp. Only an Amphora override —
- * which cleared the id (`lib/amphoraWebhook.ts`) and verified as `amphora` —
- * gets a minted id, with source `amphora_override`. Any other order with a
- * locator and no id is left for postcondition (g).
+ * Addendum A4 (plan 2026-12-24, S2 = A): the legacy attempt, ONE definition
+ * for the importer (recordSelfAttempts) and postcondition (g), over a frozen
+ * snapshot alias `os` (order_return_snapshots).
+ *
+ * EVIDENCE: an attempt id (`tracking_submission_id` — the attempt's own stable
+ * id: a customer claim, or drizzle/0013's backfill) with a locator; or an
+ * Amphora override (no id, verifier `amphora` with its stamp, a locator).
+ */
+const attemptEvidence = (os: SQL) => sql`(${snap(os, "locator")} IS NOT NULL
+  AND (${snap(os, "tracking_submission_id")} IS NOT NULL
+       OR (${snap(os, "tracking_verified_by")} = 'amphora' AND ${snap(os, "tracking_verified_at")} IS NOT NULL)))`;
+
+/**
+ * The CANDIDATE owners, from main's own writer contract: a customer tracking
+ * is claimed only for the order's ONE accepted submission whose own
+ * `return_method` is SELF (main `activeSelfSubmission` + `claimTracking`). The
+ * set is deliberately broader than main's admission (no holder or line
+ * checks): every submission recorded SELF that takes tracking — never the
+ * order's `return_method`, which each new submission overwrites (#314165).
+ * None: nothing in the lifecycle can carry the attempt (reconciled, settled
+ * outside the portal, or cancelled), so there is no obligation.
+ */
+const attemptCandidates = (orderId: SQL) =>
+  sql`(SELECT count(*) FROM return_submissions s WHERE s.order_id = ${orderId} AND s.return_method = 'SELF' AND ${takesTracking(sql`s`)})`;
+const attemptOwner = (orderId: SQL) => sql`(
+  SELECT CASE WHEN count(*) = 1 THEN (array_agg(s.id))[1] END FROM return_submissions s
+   WHERE s.order_id = ${orderId} AND s.return_method = 'SELF' AND ${takesTracking(sql`s`)})`;
+
+/**
+ * The DESTINATION: the single candidate's OWN live shipment, in a SELF lane
+ * (lib/lifecycle/selfNotices.ts `selfLaneHolds`, over `sh`), whose
+ * registration holds no other carrier number than the evidence's (a later
+ * provider number in the order's slot contradicts it: never imported). Two
+ * candidates, or no such shipment: none.
+ */
+const attemptDestination = (os: SQL) => sql`(
+  SELECT sh.id FROM return_shipments sh
+    LEFT JOIN parcel_registrations reg ON reg.id = sh.registration_id
+   WHERE sh.order_id = ${os}.order_id AND sh.submission_id = ${attemptOwner(sql`${os}.order_id`)}
+     AND sh.cancelled_at IS NULL AND ${selfLaneHolds}
+     AND (${canonicalNumber(sql`reg.locator`)} IS NULL OR ${canonicalNumber(sql`reg.locator`)} = ${canonicalNumber(snap(os, "locator"))}))`;
+
+/** The attempt the importer writes, field by field (what (g) requires one stored attempt to equal). */
+const attemptExpected = (os: SQL) => ({
+  source: sql`(CASE WHEN ${snap(os, "tracking_submission_id")} IS NULL THEN 'amphora_override' ELSE 'legacy_order' END)`,
+  state: sql`(CASE WHEN ${snap(os, "tracking_verified_at")} IS NOT NULL THEN 'verified' ELSE 'submitted' END)`,
+  decidedBy: sql`(CASE WHEN ${snap(os, "tracking_verified_at")} IS NOT NULL THEN ${snap(os, "tracking_verified_by")} END)`,
+  submittedAt: sql`COALESCE(${snap(os, "tracking_submitted_at")}::timestamptz, ${snap(os, "tracking_verified_at")}::timestamptz,
+                            ${snap(os, "return_submitted_at")}::timestamptz)`,
+  decidedAt: sql`${snap(os, "tracking_verified_at")}::timestamptz`,
+});
+const attemptMatches = (t: SQL, os: SQL) => {
+  const e = attemptExpected(os);
+  return sql`((CASE WHEN ${snap(os, "tracking_submission_id")} IS NULL THEN true ELSE ${t}.id = ${snap(os, "tracking_submission_id")}::uuid END)
+    AND ${t}.source = ${e.source} AND ${t}.state = ${e.state} AND ${t}.decided_by IS NOT DISTINCT FROM ${e.decidedBy}
+    AND ${t}.submitted_at = ${e.submittedAt} AND ${t}.decided_at IS NOT DISTINCT FROM ${e.decidedAt}
+    AND ${canonicalNumber(sql`${t}.locator`)} = ${canonicalNumber(snap(os, "locator"))})`;
+};
+
+/**
+ * Legacy SELF tracking → an attempt on its OWNER's own SELF-lane shipment
+ * (Addendum A4: `attemptEvidence`, `attemptOwner`, `attemptDestination`,
+ * `attemptExpected`), read from the FROZEN snapshot, write-once, keeping what
+ * was recorded (Codex F8): the attempt id is the snapshot's
+ * `tracking_submission_id`; its state is `verified` only when the order
+ * recorded a verification (by whom, when), else `submitted`; `submitted_at` is
+ * the order's own stamp. Only an Amphora override — which cleared the id
+ * (`lib/amphoraWebhook.ts`) and verified as `amphora` — gets a minted id, with
+ * source `amphora_override`. No single candidate, no SELF-lane shipment of the
+ * owner, or a parcel number that contradicts the evidence: nothing is
+ * imported, and postcondition (g) lists it (when any candidate exists).
  *
  * R4-7/R4-9: the locator is input like a customer's: stored in its LOCATOR form
  * (lib/trackingNumber, separators kept), and an order whose locator holds a character a
@@ -523,7 +592,10 @@ export async function snapshotOrders(job: SystemTarget, orderIds: readonly strin
  */
 export async function recordSelfAttempts(job: SystemTarget, orderIds: readonly string[]): Promise<void> {
   for (const orderId of orderIds) {
-    const [order] = rowsOf(await readQuery(sql`SELECT locator FROM orders WHERE id = ${orderId} AND locator IS NOT NULL`));
+    const [order] = rowsOf(
+      await readQuery(sql`SELECT ${snap(sql`os`, "locator")} AS locator FROM order_return_snapshots os
+                           WHERE os.order_id = ${orderId} AND ${snap(sql`os`, "locator")} IS NOT NULL`)
+    );
     if (!order) continue;
     const raw = String(order.locator);
     const locator = acceptTrackingNumber(raw);
@@ -531,23 +603,17 @@ export async function recordSelfAttempts(job: SystemTarget, orderIds: readonly s
       console.warn(`[cutover] order ${orderId}: SELF locator ${JSON.stringify(raw)} is not an acceptable tracking number; left for postcondition (g)`);
       continue;
     }
+    const os = sql`os`;
+    const e = attemptExpected(os);
     await writeDb(job).execute(sql`
       INSERT INTO tracking_attempts (id, shipment_id, locator, carrier, carrier_url, state, decided_by, submitted_at, decided_at, source)
-      SELECT COALESCE(o.tracking_submission_id, gen_random_uuid()), sh.id, ${locator}::text, o.carrier, COALESCE(o.carrier_url, ''),
-             CASE WHEN o.tracking_verified_at IS NOT NULL THEN 'verified' ELSE 'submitted' END,
-             CASE WHEN o.tracking_verified_at IS NOT NULL THEN o.tracking_verified_by END,
-             COALESCE(o.tracking_submitted_at, o.tracking_verified_at, o.return_submitted_at),
-             o.tracking_verified_at,
-             CASE WHEN o.tracking_submission_id IS NULL THEN 'amphora_override' ELSE 'legacy_order' END
-        FROM orders o
-        JOIN return_shipments sh ON sh.order_id = o.id AND sh.method = 'SELF' AND sh.cancelled_at IS NULL
-       WHERE o.id = ${orderId} AND o.return_method = 'SELF' AND o.locator = ${raw} AND o.carrier IS NOT NULL
-         AND (o.tracking_submission_id IS NOT NULL
-              OR (o.tracking_verified_by = 'amphora' AND o.tracking_verified_at IS NOT NULL))
-         AND COALESCE(o.tracking_submitted_at, o.tracking_verified_at, o.return_submitted_at) IS NOT NULL
-         AND (SELECT count(*) FROM return_shipments x
-               WHERE x.order_id = o.id AND x.method = 'SELF' AND x.cancelled_at IS NULL) = 1
-         AND NOT EXISTS (SELECT 1 FROM tracking_attempts t WHERE t.shipment_id = sh.id)`);
+      SELECT COALESCE(${snap(os, "tracking_submission_id")}::uuid, gen_random_uuid()), d.id, ${locator}::text, ${snap(os, "carrier")},
+             COALESCE(${snap(os, "carrier_url")}, ''), ${e.state}, ${e.decidedBy}, ${e.submittedAt}, ${e.decidedAt}, ${e.source}
+        FROM order_return_snapshots os
+        JOIN LATERAL (SELECT ${attemptDestination(os)} AS id) d ON d.id IS NOT NULL
+       WHERE os.order_id = ${orderId} AND ${attemptEvidence(os)} AND ${snap(os, "locator")} = ${raw}
+         AND ${snap(os, "carrier")} IS NOT NULL AND ${e.submittedAt} IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM tracking_attempts t WHERE t.shipment_id = d.id)`);
   }
 }
 
@@ -740,6 +806,8 @@ export type CapturedReturnRow = {
   returnLineItemId: string;
   quantity: string;
   ownerSubmission: string;
+  /** Addendum A2 (S2): each owner paired with its OWN return_method, `<submission id>:<method>`. */
+  ownerMethod: string;
 };
 
 /**
@@ -756,6 +824,9 @@ export async function capturedReturnRows(runId: string, only?: string): Promise<
              (SELECT string_agg(DISTINCT sl.submission_id::text, ' ') FROM submission_lines sl
                 JOIN return_submissions s ON s.id = sl.submission_id
                WHERE sl.productsorder_id = p.id AND ${holdsRow(sql`s`, sql`sl`, sql`p`)}) AS owner,
+             (SELECT string_agg(DISTINCT sl.submission_id::text || ':' || s.return_method, ' ') FROM submission_lines sl
+                JOIN return_submissions s ON s.id = sl.submission_id
+               WHERE sl.productsorder_id = p.id AND ${holdsRow(sql`s`, sql`sl`, sql`p`)}) AS owner_method,
              EXISTS (SELECT 1 FROM settlement_operations o WHERE o.state = 'done' AND p.id = ANY (o.members)) AS done
         FROM productsorder p
         JOIN cutover_evidence e ON e.subject_kind = 'shopify_return' AND e.subject_id = p.return_id AND e.order_id = p.order_id
@@ -774,6 +845,7 @@ export async function capturedReturnRows(runId: string, only?: string): Promise<
         returnLineItemId: String(r.return_line_item_id ?? ""),
         quantity: String(r.quantity ?? ""),
         ownerSubmission: r.owner ? String(r.owner) : "",
+        ownerMethod: r.owner_method ? String(r.owner_method) : "",
       },
     ]);
   }
@@ -1357,7 +1429,7 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
     query: () => sql`SELECT id FROM receipt_shortfalls WHERE resolved_at IS NULL AND registration_id IS NULL`,
   },
   g: {
-    what: "order with return state (RETURN_STATE) and no snapshot or no capture; SELF order with a locator and no attempt carrying it on a live SELF shipment; notified order with no notification history",
+    what: "order with return state (RETURN_STATE) and no snapshot or no capture; a snapshot locator with a live SELF-lane shipment and no attempt carrying it; an evidenced legacy attempt not imported, exactly, on its owner's own SELF-lane shipment; notified order with no notification history",
     query: () => sql`
       SELECT 'no snapshot' AS problem, o.id FROM orders o
        WHERE ${RETURN_STATE(sql`o`)}
@@ -1369,14 +1441,29 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
        WHERE ${RETURN_STATE(sql`o`)} AND NOT ${CAPTURED(sql`o.id`)}
       UNION ALL
       -- F-R4-2 (plan 2026-12-24, SELF): the attempt is the order's OWN tracking
-      -- (its canonical number) on one of its live SELF shipments — an unrelated
-      -- attempt of the order does not stand for it.
-      SELECT 'SELF locator with no attempt', o.id FROM orders o
-       WHERE o.return_method = 'SELF' AND o.locator IS NOT NULL
-         AND EXISTS (SELECT 1 FROM return_shipments sh WHERE sh.order_id = o.id AND sh.method = 'SELF' AND sh.cancelled_at IS NULL)
+      -- (its canonical number) on one of its live SELF-lane shipments — an
+      -- unrelated attempt of the order does not stand for it. Addendum A1: the
+      -- lane is the shipment's AND its submission's own (selfLaneHolds), read
+      -- against the frozen snapshot, never the order's return_method.
+      SELECT 'SELF locator with no attempt', os.order_id FROM order_return_snapshots os
+       WHERE ${snap(sql`os`, "locator")} IS NOT NULL
+         AND EXISTS (SELECT 1 FROM return_shipments sh WHERE sh.order_id = os.order_id AND sh.cancelled_at IS NULL AND ${selfLaneHolds})
          AND NOT EXISTS (SELECT 1 FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id
-                          WHERE sh.order_id = o.id AND sh.method = 'SELF' AND sh.cancelled_at IS NULL
-                            AND upper(regexp_replace(t.locator, '[^A-Za-z0-9]', '', 'g')) = upper(regexp_replace(o.locator, '[^A-Za-z0-9]', '', 'g')))
+                          WHERE sh.order_id = os.order_id AND sh.cancelled_at IS NULL AND ${selfLaneHolds}
+                            AND upper(regexp_replace(t.locator, '[^A-Za-z0-9]', '', 'g'))
+                              = upper(regexp_replace(${snap(sql`os`, "locator")}, '[^A-Za-z0-9]', '', 'g')))
+      UNION ALL
+      -- Addendum A4: an evidenced legacy attempt (an attempt id with a locator,
+      -- or an Amphora override) on an order with a candidate owner is satisfied
+      -- only by an attempt on its destination (the single candidate's own
+      -- SELF-lane shipment, its parcel's number not contradicting) that equals
+      -- what the importer writes: id or override source, number, state,
+      -- verifier and stamps. Two candidates, no destination, a contradiction or
+      -- a conflicting attempt: listed. No candidate: no obligation.
+      SELECT 'legacy attempt not imported', os.order_id FROM order_return_snapshots os
+       WHERE ${attemptEvidence(sql`os`)} AND ${attemptCandidates(sql`os.order_id`)} > 0
+         AND NOT EXISTS (SELECT 1 FROM tracking_attempts t
+                          WHERE t.shipment_id = ${attemptDestination(sql`os`)} AND ${attemptMatches(sql`t`, sql`os`)})
       UNION ALL
       SELECT 'notified order with no notification history', o.id FROM orders o
        WHERE ${NOTIFIED(sql`o`)}
@@ -1523,7 +1610,7 @@ export async function importOpsItems(): Promise<Record<string, any[]>> {
           FROM order_return_snapshots o
           JOIN return_shipments sh ON sh.order_id = o.order_id AND sh.method = 'SELF' AND sh.cancelled_at IS NULL
           JOIN return_submissions s ON s.id = sh.submission_id AND s.provenance = 'legacy' AND ${settlementEligible(sql`s`)}
-         WHERE o.order_columns ->> 'return_method' = 'SELF'
+         WHERE ${selfLaneHolds}
            AND o.order_columns ->> 'return_submitted_at' IS NOT NULL
            AND o.order_columns ->> 'tracking_submitted_at' IS NULL
            AND NOT EXISTS (SELECT 1 FROM tracking_attempts t WHERE t.shipment_id = sh.id)

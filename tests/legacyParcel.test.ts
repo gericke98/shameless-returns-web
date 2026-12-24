@@ -104,7 +104,7 @@ beforeEach(async () => {
 });
 
 describe("recordLegacyParcel", () => {
-  it("Codex F16 / F-R4-2 (M4): a CORREOS parcel keeps Correos' facts; one whose Amphora record another carrier holds is refused, never registered", async () => {
+  it("Codex F16 / F-R4-2 (M4): a CORREOS parcel keeps Correos' facts; one whose Amphora record another carrier holds is refused, never decided nor registered", async () => {
     await row(1);
     await manifest(R1, [1]);
     const recordOf = (carrier: string, number: string) =>
@@ -125,7 +125,9 @@ describe("recordLegacyParcel", () => {
         censusRunId: await publishedRun(env.pg as any),
         evidence: { sheetRow: 4 },
       });
-    expect(await record(await decided("RET 1Z7"))).toEqual({ ok: false, held: "parcel-method-mismatch:CORREOS-record-carried-by-UPS" });
+    // Codex code review 9: the decision is refused where it is made (it must carry its reviewed number).
+    await expect(decided("RET 1Z7")).rejects.toThrow(/parcel-method-mismatch:CORREOS-record-carried-by-UPS/);
+    expect(await q(`SELECT 1 FROM parcel_decisions`)).toEqual([]);
     expect(await q(`SELECT 1 FROM parcel_registrations`)).toEqual([]);
     expect(await record(await decided("RET PQ123ES"))).toMatchObject({ ok: true });
     expect(await q(`SELECT locator, carrier, carrier_url, status FROM parcel_registrations`)).toEqual([
@@ -149,6 +151,22 @@ describe("recordLegacyParcel", () => {
     expect(await record(await decided(R1, a.id))).toMatchObject({ ok: true });
     expect(await record(await decided(R2, b.id))).toEqual({ ok: false, held: "locator-registered:PQ123ES" });
     expect(await q(`SELECT count(*)::int AS n FROM parcel_registrations`)).toEqual([{ n: 1 }]);
+  });
+
+  it("Codex code review 9: a decision recorded without its reviewed number_key is held, never registered unchecked", async () => {
+    await row(1);
+    await manifest(R1, [1]);
+    const [label] = await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64) VALUES ('100', 'PQ123ES', 'x') RETURNING id`);
+    const { recordParcelDecision } = await import("@/lib/parcels/legacyParcel");
+    const id = await recordParcelDecision(sys as any, {
+      decisionId: randomUUID(), orderId: "100", payload: { returns: [R1], method: "CORREOS", amphoraReturnId: null, labelId: label.id },
+      decidedBy: "santi", censusRunId: await publishedRun(env.pg as any), evidence: {},
+    });
+    expect((await q(`SELECT evidence ->> 'number_key' AS key FROM parcel_decisions WHERE id = $1`, [id]))[0]).toEqual({ key: "PQ123ES" });
+    // A decision written some other way, without the key: held.
+    await q(`UPDATE parcel_decisions SET evidence = evidence - 'number_key' WHERE id = $1`, [id]);
+    expect(await record(id)).toEqual({ ok: false, held: `physical-facts-changed:decision:${id}` });
+    expect(await q(`SELECT 1 FROM parcel_registrations`)).toEqual([]);
   });
 
   it("Codex F13: a replay after an unowned row got its owner attaches it to the EXISTING manifest line", async () => {
@@ -312,7 +330,8 @@ describe("recordLegacyParcel", () => {
       censusRunId: await publishedRun(env.pg as any),
       evidence: {},
     });
-    await expect(other).rejects.toMatchObject({ code: "RG001" });
+    // Its physical facts are read under order 100, where RET 9 was never captured.
+    await expect(other).rejects.toThrow(/physical facts/);
     await q(`INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by, decision_id, decision)
              VALUES ('100', 'shopify_return', $1, 'never-shipped', '{}'::jsonb, 'santi', gen_random_uuid(), '{}'::jsonb)`, [R1]);
     await expect(decide([R1])).rejects.toMatchObject({ code: "RG001" });

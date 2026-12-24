@@ -240,6 +240,13 @@ export async function recordParcelDecision(
     ...(input.payload.labelId !== null && input.payload.labelId !== undefined ? [{ kind: "label", id: String(input.payload.labelId) }] : []),
   ];
   const named = sql`(VALUES ${sql.join(subjects.map((x) => sql`(${x.kind}, ${x.id})`), sql`, `)}) AS v(kind, id)`;
+  // Codex code review 9: like decide, the decision keeps the carrier number it
+  // was reviewed with (evidence.number_key), which the registration writer requires.
+  const physical = await physicalFacts(input.orderId, input.payload);
+  if (!physical.ok) throw new Error(`a parcel decision's physical facts: ${physical.held}`);
+  const physicalProblem = parcelPhysicalProblem(input.payload, physical.numbers, physical.facts);
+  if (physicalProblem) throw new Error(`a parcel decision's physical facts: ${physicalProblem}`);
+  const evidence = { ...((input.evidence ?? {}) as Record<string, unknown>), number_key: numberKey(physical.facts.locator) };
   await writeDb(cap).transact([
     // Rev 7.1 change 4: the order row lock first — the one every subject
     // decision writer (dispositions.ts, link, the record writers) takes — so
@@ -268,7 +275,7 @@ export async function recordParcelDecision(
     sql`
       INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
       VALUES (${id}, ${input.orderId}, ${JSON.stringify(input.payload)}::jsonb, ${input.decidedBy},
-              coalesce(${JSON.stringify(input.evidence ?? {})}::jsonb, '{}'::jsonb) || jsonb_build_object('census', jsonb_build_object(
+              ${JSON.stringify(evidence)}::jsonb || jsonb_build_object('census', jsonb_build_object(
                 'run_id', ${input.censusRunId}::text,
                 'rows', (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.productsorder_id), '[]'::jsonb)
                            FROM (${parcelCensusRows(sql`${input.censusRunId}::uuid`, input.orderId, input.payload.returns)}) x))))`,
@@ -433,9 +440,16 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
       // F-R4-2 (M4): one carrier number, one live registration — claims of a
       // number serialize across orders; checked again under the lock.
       cutoverNumberLock(),
-      sql`SELECT assert_true(NOT (d.evidence ? 'number_key') OR d.evidence ->> 'number_key' IS NOT DISTINCT FROM ${key},
+      // Codex code review 9: every decision carries the number it was reviewed
+      // with (decide and recordParcelDecision write it); none is recorded without it.
+      sql`SELECT assert_true(d.evidence ? 'number_key' AND d.evidence ->> 'number_key' IS NOT DISTINCT FROM ${key},
                              ${`physical-facts-changed:decision:${decisionId}`})
             FROM parcel_decisions d WHERE d.id = ${decisionId}`,
+      // The registration's identity, under the lock: the one this call found
+      // (or chose) is the decision's only registration — a concurrent call
+      // that registered it first holds this one, and the next run finds it.
+      sql`SELECT assert_true(NOT EXISTS (SELECT 1 FROM parcel_registrations r WHERE r.decision_id = ${decisionId} AND r.id <> ${registrationId}::uuid),
+                             ${`decision-registered-meanwhile:${decisionId}`})`,
       sql`SELECT assert_true(${key}::text IS NULL OR NOT EXISTS (
             SELECT 1 FROM parcel_registrations r
              WHERE r.state = 'live' AND r.id <> ${registrationId}::uuid

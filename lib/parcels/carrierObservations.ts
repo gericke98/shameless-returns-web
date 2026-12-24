@@ -153,25 +153,24 @@ const eventsOf = (payload: unknown): unknown[] => {
  */
 export function observationVerdict(o: OperatorObservation): SQL {
   const locator = canonicalNumber(o.locator);
+  const carrier = canonicalNumber(o.carrier);
+  const subject = sql`FROM cutover_evidence e
+                    WHERE e.subject_kind = ${o.subject_kind} AND e.subject_id = ${o.subject_id} AND e.order_id = ${o.order_id}`;
   const own = sql`(SELECT CASE WHEN e.subject_kind = 'label'
                                THEN ${canonicalSql(sql`(SELECT l.tracking_number FROM return_labels l WHERE l.id::text = e.subject_id AND l.order_id = e.order_id)`)}
                                ELSE ${canonicalSql(sql`e.payload ->> 'carrier_number'`)} END
-                     FROM cutover_evidence e
-                    WHERE e.subject_kind = ${o.subject_kind} AND e.subject_id = ${o.subject_id} AND e.order_id = ${o.order_id})`;
+                     ${subject})`;
+  // The subject's own carrier: our labels are Correos labels; a record's is Amphora's `carrier` code.
+  const ownCarrier = sql`(SELECT CASE WHEN e.subject_kind = 'label' THEN 'CORREOS' ELSE ${canonicalSql(sql`e.payload ->> 'carrier'`)} END ${subject})`;
   return sql`(
     SELECT CASE
-      WHEN EXISTS (SELECT 1 FROM carrier_observations x WHERE x.id = ${o.id}::uuid
-                     AND NOT (x.source = 'operator' AND x.order_id = ${o.order_id} AND x.subject_kind = ${o.subject_kind}
-                              AND x.subject_id = ${o.subject_id} AND x.locator = ${locator} AND x.carrier = ${o.carrier}
-                              AND x.outcome = ${o.outcome} AND x.events = ${JSON.stringify(o.events)}::jsonb
-                              AND x.basis = ${o.basis} AND x.based_on IS NOT DISTINCT FROM ${o.based_on}::uuid
-                              AND x.ref IS NOT DISTINCT FROM ${o.ref} AND x.observed_by = ${o.observed_by}
-                              AND x.read_at = ${o.observed_at}::timestamptz))
+      WHEN EXISTS (SELECT 1 FROM carrier_observations x WHERE x.id = ${o.id}::uuid AND NOT ${sameObservation(sql`x`, o)})
         THEN ${`observation-id-reused:${o.id}`}
       WHEN EXISTS (SELECT 1 FROM carrier_observations x WHERE x.id = ${o.id}::uuid) THEN NULL
-      WHEN NOT EXISTS (SELECT 1 FROM cutover_evidence e WHERE e.subject_kind = ${o.subject_kind} AND e.subject_id = ${o.subject_id} AND e.order_id = ${o.order_id})
+      WHEN NOT EXISTS (SELECT 1 ${subject})
         THEN ${`subject-not-captured:${o.subject_kind}:${o.subject_id}`}
       WHEN ${own} IS DISTINCT FROM ${locator} THEN ${`observation-not-for-subject-number:${o.subject_kind}:${o.subject_id}`}
+      WHEN ${ownCarrier} IS DISTINCT FROM ${carrier} THEN ${`observation-not-for-subject-carrier:${o.subject_kind}:${o.subject_id}`}
       WHEN ${o.basis} = 'independent' AND EXISTS (
              SELECT 1 FROM carrier_observations r WHERE r.order_id = ${o.order_id} AND r.subject_kind = ${o.subject_kind}
                 AND r.subject_id = ${o.subject_id} AND r.locator = ${locator} AND r.interpretable)
@@ -183,25 +182,14 @@ export function observationVerdict(o: OperatorObservation): SQL {
       ELSE NULL END)`;
 }
 
-async function storeObservation(job: SystemTarget, o: OperatorObservation, write: boolean): Promise<{ result: string; refused: string | null }> {
-  const [row] = rowsOf(await readQuery(sql`SELECT ${observationVerdict(o)} AS refused,
-                                                   EXISTS (SELECT 1 FROM carrier_observations WHERE id = ${o.id}::uuid) AS stored`));
-  if (row?.refused) return { result: "refused", refused: String(row.refused) };
-  if (row?.stored) return { result: "already stored", refused: null };
-  if (!write) return { result: "would store", refused: null };
-  const results = await writeDb(job).transact([
-    orderLock(o.order_id),
-    assertVerdict(observationVerdict(o)),
-    sql`
-      INSERT INTO carrier_observations (id, order_id, subject_kind, subject_id, locator, carrier, source, basis, based_on, outcome, events, ref, observed_by, payload, read_at)
-      VALUES (${o.id}::uuid, ${o.order_id}, ${o.subject_kind}, ${o.subject_id}, ${canonicalNumber(o.locator)}, ${o.carrier}, 'operator',
-              ${o.basis}, ${o.based_on}::uuid, ${o.outcome}, ${JSON.stringify(o.events)}::jsonb, ${o.ref}, ${o.observed_by},
-              ${JSON.stringify(o)}::jsonb, ${o.observed_at}::timestamptz)
-      ON CONFLICT (id) DO NOTHING
-      RETURNING id`,
-  ]);
-  return { result: rowsOf(results[results.length - 1]).length ? "stored" : "already stored", refused: null };
-}
+/** The stored row `x` is this observation, field for field (the carrier as its canonical code). */
+const sameObservation = (x: SQL, o: OperatorObservation): SQL => sql`(
+  ${x}.source = 'operator' AND ${x}.order_id = ${o.order_id} AND ${x}.subject_kind = ${o.subject_kind}
+  AND ${x}.subject_id = ${o.subject_id} AND ${x}.locator = ${canonicalNumber(o.locator)} AND ${x}.carrier = ${canonicalNumber(o.carrier)}
+  AND ${x}.outcome = ${o.outcome} AND ${x}.events = ${JSON.stringify(o.events)}::jsonb
+  AND ${x}.basis = ${o.basis} AND ${x}.based_on IS NOT DISTINCT FROM ${o.based_on}::uuid
+  AND ${x}.ref IS NOT DISTINCT FROM ${o.ref} AND ${x}.observed_by = ${o.observed_by}
+  AND ${x}.read_at = ${o.observed_at}::timestamptz)`;
 
 export type CarrierReport = {
   phase: "carriers";
@@ -244,11 +232,58 @@ export async function runCarrierEvidence(
     }
     reads.push({ subject: nameOf(s), number: s.number, readStatus, error: null, id });
   }
+  // The file, validated whole against the evidence this run has (its own reads
+  // included, stored or not), then stored in ONE transaction or not at all.
+  const byName = new Map(reads.map((r) => [r.subject, r]));
+  const given = (opts.observations ?? []).map((g) => ({ ...g, based_on: g.based_on ?? null, ref: g.ref ?? null }));
   const observations: CarrierReport["observations"] = [];
-  for (const given of opts.observations ?? []) {
-    const o = { ...given, based_on: given.based_on ?? null, ref: given.ref ?? null };
-    const r = await storeObservation(job, o, opts.write);
-    observations.push({ id: o.id, ...r });
+  for (const o of given) {
+    const read = byName.get(`${o.order_id} ${o.subject_kind} ${o.subject_id}`);
+    const pre =
+      opts.order && o.order_id !== opts.order
+        ? `observation-outside-order:${o.order_id}`
+        : read?.error
+          ? `carrier-read-failed:${o.subject_kind}:${o.subject_id}`
+          : o.basis === "independent" && read?.readStatus === "matched"
+            ? `matched-read-exists:${o.subject_kind}:${o.subject_id}`
+            : null;
+    const [row] = pre
+      ? [{ refused: pre, stored: false }]
+      : rowsOf(await readQuery(sql`SELECT ${observationVerdict(o)} AS refused,
+                                          EXISTS (SELECT 1 FROM carrier_observations WHERE id = ${o.id}::uuid) AS stored`));
+    observations.push(
+      row?.refused
+        ? { id: o.id, result: "refused", refused: String(row.refused) }
+        : { id: o.id, result: row?.stored ? "already stored" : opts.write ? "stored" : "would store", refused: null }
+    );
+  }
+  if (observations.some((o) => o.refused !== null)) {
+    for (const o of observations) if (o.refused === null) o.result = "not stored (the file was refused)";
+  } else if (opts.write && given.length) {
+    const orders = [...new Set(given.map((o) => o.order_id))].sort();
+    try {
+      await writeDb(job).transact([
+        ...orders.map((id) => orderLock(id)),
+        ...given.flatMap((o) => [
+          assertVerdict(observationVerdict(o)),
+          sql`
+            INSERT INTO carrier_observations (id, order_id, subject_kind, subject_id, locator, carrier, source, basis, based_on, outcome, events, ref, observed_by, payload, read_at)
+            VALUES (${o.id}::uuid, ${o.order_id}, ${o.subject_kind}, ${o.subject_id}, ${canonicalNumber(o.locator)}, ${canonicalNumber(o.carrier)}, 'operator',
+                    ${o.basis}, ${o.based_on}::uuid, ${o.outcome}, ${JSON.stringify(o.events)}::jsonb, ${o.ref}, ${o.observed_by},
+                    ${JSON.stringify(o)}::jsonb, ${o.observed_at}::timestamptz)
+            ON CONFLICT (id) DO NOTHING`,
+          // A concurrent writer of the same id (another order's lock) committed first: the
+          // row that won must be this observation, or the whole file is refused.
+          sql`SELECT assert_true(EXISTS (SELECT 1 FROM carrier_observations x WHERE x.id = ${o.id}::uuid AND ${sameObservation(sql`x`, o)}),
+                                 ${`observation-id-reused:${o.id}`})`,
+        ]),
+      ]);
+    } catch (error: any) {
+      const pg = error?.cause?.code ? error.cause : error;
+      if (pg?.code !== "RG001") throw error;
+      // The file is refused whole, for the reason its transaction gave.
+      for (const o of observations) Object.assign(o, { result: "refused", refused: String(pg.message) });
+    }
   }
   const affirmed = new Set(
     rowsOf(

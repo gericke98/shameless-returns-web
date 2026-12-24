@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
+import { lockWaiters, pg16Available, startPg16 } from "./support/pg16";
 import { sys } from "./support/verified";
 
 // F-R4-1 (plan 2026-12-24 M1): carrier observations — stored append-only with
@@ -10,7 +11,8 @@ import { sys } from "./support/verified";
 
 vi.mock("server-only", () => ({}));
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
-const active: any = settlementDatabase();
+const pglite: any = settlementDatabase();
+let active: any = pglite;
 vi.mock("@/db/drizzle", async () =>
   (await import("./support/drizzleMock")).drizzleModule({
     get default() {
@@ -22,7 +24,7 @@ vi.mock("@/db/drizzle", async () =>
 );
 
 const mod = () => import("@/lib/parcels/carrierObservations");
-const q = async (text: string, params: any[] = []) => (await active.pg.query(text, params)).rows;
+const q = async (text: string, params: any[] = []) => (await (active.pg ?? active.pool).query(text, params)).rows;
 
 /** Correos's answer for a number it knows (codEnvio matches, one event). */
 const matched = (number: string, events = [{ codEvento: "A090000V", desTextoResumen: "Prerregistrado" }]) => [
@@ -48,7 +50,7 @@ const obs = (over: Record<string, unknown> = {}) => ({
   subject_kind: "amphora_record",
   subject_id: "RET 9",
   locator: "jjd1",
-  carrier: "DHL",
+  carrier: "DHP",
   outcome: "delivered",
   events: ["Delivered to Amphora 2026-11-02"],
   observed_by: "santi",
@@ -138,7 +140,8 @@ describe("carrier observations on PGlite", () => {
     const reads = await runCarrierEvidence(sys, { readCorreos }, { write: true });
     const labelRead = reads.reads.find((r) => r.subject === "100 label 7")!.id!;
     const recordRead = reads.reads.find((r) => r.subject === "100 amphora_record RET 10")!.id!;
-    const none = { readCorreos: async () => ({ ok: false as const, error: "unused" }) };
+    // Every later run reads again (a failed read would refuse the subject's observations).
+    const none = { readCorreos };
     const refusedOf = async (o: any) => (await runCarrierEvidence(sys, none, { write: true, order: "100", observations: [o] })).observations[0].refused;
     expect(await refusedOf(obs({ locator: "JJD2" }))).toBe("observation-not-for-subject-number:amphora_record:RET 9");
     expect(await refusedOf(obs({ subject_id: "RET 99" }))).toBe("subject-not-captured:amphora_record:RET 99");
@@ -151,6 +154,53 @@ describe("carrier observations on PGlite", () => {
       `based-on-not-a-matched-read:${recordRead}`
     );
     expect(await refusedOf(interprets(labelRead, { outcome: "not-shipped" }))).toBeNull();
+  });
+
+  it("Codex code review 3: the operator's carrier must be the subject's own (a label is Correos's, a record's is Amphora's carrier code)", async () => {
+    const { runCarrierEvidence } = await mod();
+    const readCorreos = async (n: string) => ({ ok: true as const, payload: n === "PQ7" ? matched("PQ7") : noTrace });
+    const reads = await runCarrierEvidence(sys, { readCorreos }, { write: true });
+    const labelRead = reads.reads.find((r) => r.subject === "100 label 7")!.id!;
+    const none = { readCorreos: async () => ({ ok: true as const, payload: noTrace }) };
+    const refusedOf = async (o: any) => (await runCarrierEvidence(sys, none, { write: true, order: "100", observations: [o] })).observations[0].refused;
+    expect(await refusedOf(obs({ carrier: "UPS" }))).toBe("observation-not-for-subject-carrier:amphora_record:RET 9");
+    expect(
+      await refusedOf(obs({ subject_kind: "label", subject_id: "7", locator: "PQ7", carrier: "UPS", basis: "interprets-read", ref: undefined, based_on: labelRead }))
+    ).toBe("observation-not-for-subject-carrier:label:7");
+    // The code is compared canonically and stored canonically.
+    const ok = obs({ carrier: "dhp" }) as any;
+    expect(await refusedOf(ok)).toBeNull();
+    expect((await q(`SELECT carrier FROM carrier_observations WHERE id = $1`, [ok.id]))[0]).toEqual({ carrier: "DHP" });
+  });
+
+  it("Codex code review 4: the file is checked against this run's own reads, its scope and its failures, on the dry run as on the write", async () => {
+    const { runCarrierEvidence } = await mod();
+    const onLabel = obs({ subject_kind: "label", subject_id: "7", locator: "PQ7", carrier: "CORREOS" }) as any;
+    // No read stored yet: this run's matched read already rules out an independent observation, dry and write alike.
+    const matchedNow = { readCorreos: async (n: string) => ({ ok: true as const, payload: n === "PQ7" ? matched("PQ7") : noTrace }) };
+    const dry = await runCarrierEvidence(sys, matchedNow, { write: false, observations: [onLabel] });
+    expect(dry.observations[0].refused).toBe("matched-read-exists:label:7");
+    // A failed read of the subject leaves nothing to observe it against.
+    const failing = { readCorreos: async () => ({ ok: false as const, error: "ETIMEDOUT" }) };
+    expect((await runCarrierEvidence(sys, failing, { write: false, observations: [onLabel] })).observations[0].refused).toBe("carrier-read-failed:label:7");
+    // An entry for an order outside --order is refused, not processed.
+    const other = obs({ order_id: "200" }) as any;
+    expect((await runCarrierEvidence(sys, matchedNow, { write: false, order: "100", observations: [other] })).observations[0].refused).toBe("observation-outside-order:200");
+    expect(await q(`SELECT 1 FROM carrier_observations WHERE source = 'operator'`)).toEqual([]);
+  });
+
+  it("Codex code review 4: one refused entry stores none of the file", async () => {
+    const { runCarrierEvidence } = await mod();
+    const none = { readCorreos: async () => ({ ok: true as const, payload: noTrace }) };
+    const good = obs() as any;
+    const bad = obs({ subject_id: "RET 99" }) as any;
+    const run = await runCarrierEvidence(sys, none, { write: true, order: "100", observations: [good, bad] });
+    expect(run.ok).toBe(false);
+    expect(run.observations).toEqual([
+      { id: good.id, result: "not stored (the file was refused)", refused: null },
+      { id: bad.id, result: "refused", refused: "subject-not-captured:amphora_record:RET 99" },
+    ]);
+    expect(await q(`SELECT 1 FROM carrier_observations WHERE source = 'operator'`)).toEqual([]);
   });
 
   it("the table enforces it too: write-once, a based_on that is a matched read of the same subject and number, a Correos read never carries an outcome", async () => {
@@ -171,5 +221,50 @@ describe("carrier observations on PGlite", () => {
       q(`INSERT INTO carrier_observations (id, order_id, subject_kind, subject_id, locator, carrier, source, basis, ref, outcome, events, observed_by, payload, read_at)
          VALUES ($1, '200', 'label', '7', 'PQ7', 'CORREOS', 'operator', 'independent', 'r', 'delivered', '["x"]', 'p', '{}', now())`, [randomUUID()])
     ).rejects.toThrow(/carrier_observations_subject_fk/);
+  });
+});
+
+// ── the id race, on two real connections ─────────────────────────────────────
+describe.skipIf(!pg16Available)("Codex code review 5 on PostgreSQL 16: an observation id claimed concurrently by another order", () => {
+  let pg16: Awaited<ReturnType<typeof startPg16>>;
+  beforeAll(async () => {
+    pg16 = await startPg16();
+    active = pg16;
+  }, 60_000);
+  afterAll(async () => {
+    active = pglite;
+    await pg16?.stop();
+  });
+  beforeEach(async () => {
+    await pg16.reset();
+    await seed();
+    await q(`INSERT INTO orders (id, order_number) VALUES ('200', '#200')`);
+    await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ('200', 'amphora_record', 'RET 20', $1::jsonb)`, [
+      JSON.stringify({ id: "RET 20", carrier: "UPS", carrier_number: "1Z20" }),
+    ]);
+  });
+
+  it("the writer that loses the id refuses its whole file instead of reporting the winner's row as its own", async () => {
+    const { runCarrierEvidence } = await mod();
+    const mine = obs() as any;
+    const holder = await pg16.pool.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query(
+        `INSERT INTO carrier_observations (id, order_id, subject_kind, subject_id, locator, carrier, source, basis, ref, outcome, events, observed_by, payload, read_at)
+         VALUES ($1, '200', 'amphora_record', 'RET 20', '1Z20', 'UPS', 'operator', 'independent', 'r', 'delivered', '["x"]', 'p', '{}', now())`,
+        [mine.id]
+      );
+      const run = runCarrierEvidence(sys, { readCorreos: async () => ({ ok: true as const, payload: noTrace }) }, { write: true, order: "100", observations: [mine] });
+      await lockWaiters(pg16.pool as any, 1);
+      await holder.query("COMMIT");
+      const report = await run;
+      expect(report.ok).toBe(false);
+      expect(report.observations).toEqual([{ id: mine.id, result: "refused", refused: `observation-id-reused:${mine.id}` }]);
+      expect(await q(`SELECT order_id FROM carrier_observations WHERE id = $1`, [mine.id])).toEqual([{ order_id: "200" }]);
+    } finally {
+      await holder.query("ROLLBACK").catch(() => undefined);
+      holder.release();
+    }
   });
 });

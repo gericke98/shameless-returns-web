@@ -793,6 +793,8 @@ describe("F-R5-3: the sheet suggests only a parcel decide accepts — the same p
   /** 300 as #311477 / #311800 / #314471: a Correos label, and the Amphora record carried by GLS under another number. */
   const glsAndLabel = async (lane: string | null) => {
     await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64) VALUES ('300', 'PQ300', 'x')`);
+    // The customer was told about the label: a notification history the refused grouping must not suggest binding.
+    await q(`UPDATE orders SET last_tracking_key = 'in_transit', last_tracking_locator = 'PQ300' WHERE id = '300'`);
     if (lane) await q(`UPDATE return_submissions SET return_method = $1 WHERE order_id = '300'`, [lane]);
     world.amphora = world.amphora.map((r) => (r.id === "RET 300" ? { ...r, carrier: "GLS", carrier_number: "GLS-300" } : r));
     await cutover(true);
@@ -818,6 +820,7 @@ describe("F-R5-3: the sheet suggests only a parcel decide accepts — the same p
       // The method is a decision input: ungrouped, the person chooses it.
       expect(r.method).toBe("");
     }
+    expect(await q(`SELECT key FROM notification_history WHERE order_id = '300'`)).toEqual([{ key: "in_transit" }]);
     // No payment or notification suggestion rides on a refused grouping.
     expect((await parsed()).filter((r) => r.order_id === "300").every((r) => !r.suggested_notification && !r.suggested_payment)).toBe(true);
     // The grouping the count rule used to suggest is still refused by decide.
@@ -927,11 +930,51 @@ describe("F-R5-3: the sheet suggests only a parcel decide accepts — the same p
     // Stored as printed: the issued id, the payload and the census run.
     for (const o of suggested) {
       const lines = subjects(rows, o);
-      const [d] = await q(`SELECT id::text AS id, payload, evidence -> 'census' ->> 'run_id' AS run FROM parcel_decisions WHERE order_id = $1`, [o]);
+      const [d] = await q(`SELECT id::text AS id, payload, evidence -> 'census' ->> 'run_id' AS run, evidence ->> 'number_key' AS key FROM parcel_decisions WHERE order_id = $1`, [o]);
       expect(d.id).toBe(lines[0].decision_id);
       expect(d.run).toBe(lines[0].census_run_id);
-      expect(d.payload).toMatchObject({ method: lines[0].method, amphoraReturnId: lines[0].amphora_return_id || null, labelId: lines[0].label_id ? Number(lines[0].label_id) : null });
+      expect(d.payload).toEqual({
+        returns: lines.filter((r) => r.subject_kind === "shopify_return").map((r) => r.subject_id),
+        method: lines[0].method, amphoraReturnId: lines[0].amphora_return_id || null, labelId: lines[0].label_id ? Number(lines[0].label_id) : null,
+      });
+      // The fixtures' records carry no number; 200's parcel is its Correos label's.
+      expect(d.key).toBe(o === "200" ? "PQ200" : null);
     }
+  });
+
+  it.each(["300-1", "X-9"])("Codex code review P2-1: a partly recorded order (parcel %s) prints its other subject ungrouped — taking every suggestion never joins it to the recorded parcel", async (name) => {
+    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64) VALUES ('300', 'PQ300', 'x')`);
+    await cutover(true);
+    await publishCensus([]);
+    const printed = subjects(await parsed(), "300");
+    const labelId = printed.find((r) => r.subject_kind === "label")!.subject_id;
+    const [d] = await q(
+      `INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
+       VALUES (gen_random_uuid(), '300', $1::jsonb, 'santi', jsonb_build_object('sheetParcel', $2::text, 'subjects', $3::jsonb, 'census', jsonb_build_object('run_id', $4::text)))
+       RETURNING id::text AS id`,
+      [JSON.stringify({ returns: [gid("300")], method: "AMPHORA", amphoraReturnId: "RET 300", labelId: null }), name,
+       JSON.stringify([`shopify_return:${gid("300")}`, "amphora_record:RET 300"]), printed[0].census_run_id]
+    );
+    const rows = await parsed();
+    const of300 = subjects(rows, "300");
+    const label = of300.find((r) => r.subject_kind === "label")!;
+    expect([label.suggested_parcel, label.parcel, label.method]).toEqual(["", "", ""]);
+    expect(label.decision_id).not.toBe(d.id);
+    expect(of300.filter((r) => r.subject_kind !== "label").every((r) => r.parcel === name && r.decision_id === d.id)).toBe(true);
+    // Every suggestion taken: the recorded parcel replays; only the label is left to place.
+    const taken = rows.filter((r) => r.order_id === "300").map((r) => (r.subject_kind !== "row" && !r.parcel && r.suggested_parcel ? { ...r, parcel: r.suggested_parcel } : r));
+    expect((await decide(taken, false, "300")).map((o) => o.refused)).toEqual([[`subject-unplaced:label:${labelId}`]]);
+  });
+
+  it("Codex code review P2-2: a recorded parcel with a linked legacy submission replays unchanged after the census is republished", async () => {
+    await decideAndImport();
+    const before = await q(`SELECT id::text AS id, evidence -> 'census' ->> 'run_id' AS run FROM parcel_decisions WHERE order_id = '300'`);
+    await publishCensus([]);
+    const of300 = (await parsed()).filter((r) => r.order_id === "300" && r.subject_kind !== "row");
+    expect(of300.some((r) => r.subject_kind === "submission")).toBe(true);
+    expect(new Set(of300.map((r) => [r.decision_id, r.census_run_id].join("|")))).toEqual(new Set([`${before[0].id}|${before[0].run}`]));
+    for (const write of [false, true]) expect((await decide(of300, write, "300")).map((o) => [o.decisionId, o.refused])).toEqual([[before[0].id, []]]);
+    expect(await q(`SELECT id::text AS id, evidence -> 'census' ->> 'run_id' AS run FROM parcel_decisions WHERE order_id = '300'`)).toEqual(before);
   });
 });
 

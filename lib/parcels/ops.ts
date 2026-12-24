@@ -401,6 +401,22 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
     const count = (k: string) => items.filter((i) => i.subject_kind === k).length;
     return count("shopify_return") === 1 && count("amphora_record") <= 1 && count("label") <= 1;
   };
+  const recordedCount = (orderId: string, items: any[]) => items.filter((i) => decisions.has(`${orderId}|${i.subject_kind}:${i.subject_id}`)).length;
+  /**
+   * F-R5-3 (Codex code review P2-1): ONE per-order grouping state for every
+   * rendering. On a decide sheet an order is printed as one parcel only when it
+   * is wholly recorded (its record is printed) or it is a candidate — the single
+   * shape with nothing recorded — that decide's planning did not refuse. A
+   * partly recorded order prints its recorded subjects from their record and
+   * every other subject ungrouped. The bind sheet keeps the count rule (it
+   * suggests no grouping decide reads).
+   */
+  const grouped = (orderId: string, items: any[], refusal: string) => {
+    if (!shapeSingle(items) || refusal) return false;
+    if (stage !== "decide") return true;
+    const n = recordedCount(orderId, items);
+    return n === 0 || n === items.length;
+  };
   /**
    * The sheet's lines. `refusals`: the orders whose grouping decide refuses
    * (printed ungrouped, the refusal shown). `taking`: every suggestion copied
@@ -412,7 +428,7 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
     const take = (v: Values): Values => (taking && !v.parcel && v.suggested_parcel ? { ...v, parcel: v.suggested_parcel } : v);
     for (const [orderId, items] of Array.from(byOrder)) {
       const refusal = refusals.get(orderId) ?? "";
-      const single = shapeSingle(items) && !refusal;
+      const single = grouped(orderId, items, refusal);
       for (const values of subjectLines(orderId, items, single, refusal)) lines.push(cellsOf(take(values)));
       const subs = legacySubs.get(orderId) ?? [];
       for (const sub of subs) {
@@ -431,7 +447,8 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
             payment: sub.payment,
             decision_id: recorded ? recorded.id : "",
             suggested_payment: suggested,
-            census_run_id: runCell,
+            // Codex code review P2-2: a recorded parcel's member keeps the run its decision was made on.
+            census_run_id: census && recorded ? recorded.censusRunId : runCell,
           }))
         );
       }
@@ -453,13 +470,17 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
   // builds the candidate; decide's own planning (planSheet: the global grouping,
   // the file rules, planOrder with the physical verdict) and its dry order
   // verdict (orderDecisionProblem) judge the whole sheet with every candidate
-  // taken. One pass is exact: the file rules only refuse more as candidates are
-  // added, and an order's own rules read no other order. Read at printing time.
+  // taken. One pass is SOUND at unchanged database state (not maximal): a
+  // candidate is one whole order with nothing recorded and its own issued id,
+  // so dropping a refused one removes all its parcel memberships (its lines
+  // print with no parcel) and recorded parcels replay unchanged — the emitted
+  // sheet's fresh claimants are a subset of those judged, each keeping its own
+  // plan and verdict. A refused candidate is not re-tried in another grouping.
   const refusals = new Map<string, string>();
   if (stage === "decide") {
     const candidates = new Set(
       Array.from(byOrder)
-        .filter(([orderId, items]) => shapeSingle(items) && !items.some((i) => decisions.has(`${orderId}|${i.subject_kind}:${i.subject_id}`)))
+        .filter(([orderId, items]) => shapeSingle(items) && recordedCount(orderId, items) === 0)
         .map(([orderId]) => orderId)
     );
     if (candidates.size > 0) {

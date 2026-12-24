@@ -149,7 +149,7 @@ describe("the F4 cutover runbook (D1-A)", () => {
     expect(pause.checks).toMatch(/no person, agent \(the shameless-agent session included\) or automation acts in the Shopify admin or the Admin API/);
     expect(pause.checks).toMatch(/acknowledg/);
     expect(pause.checks).toMatch(/rehearsals too/);
-    expect(pause.aborts).toMatch(/abort and restart from a fresh capture/);
+    expect(pause.aborts).toMatch(/stops the cutover at evidence-drift, where Santi decides it by hand \(R5-D2 = A\)/);
     const resume = step("resume");
     expect(resume.runs).toMatch(/release the Shopify freeze/);
     expect(resume.checks).toMatch(/who released the freeze/);

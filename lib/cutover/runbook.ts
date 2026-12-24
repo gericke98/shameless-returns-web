@@ -100,7 +100,7 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     runs: "PAUSE the Vercel project (the write barrier). Note who paused it and when (UTC).",
     needs: [],
     checks: "drain: the maximum function duration has passed since the pause; per the Vercel logs the crons are idle (the pickup cron included); the Stripe webhook is held by Stripe; the Amphora webhook is unregistered; the pickup Mac reader is stopped on the Mac (its signed /api/pickup requests are refused while paused, and none is in flight); no script runs (scripts/pickup-admin.ts included: no policy, standing-approval, approve or review verb in progress); no preview points at prod; F-R4-3 Shopify freeze: no person, agent (the shameless-agent session included) or automation acts in the Shopify admin or the Admin API (no return, refund, order edit, cancellation or gift card) until resume, each one's acknowledgment and the freeze's UTC start recorded in the cutover record, nothing of theirs in flight; this applies to rehearsals too",
-    aborts: "any writer still active; a Shopify change made during the freeze invalidates the write-once captures: abort and restart from a fresh capture",
+    aborts: "any writer still active; a Shopify change made during the freeze is drift: it stops the cutover at evidence-drift, where Santi decides it by hand (R5-D2 = A) — captures are write-once, so a fresh capture means restarting from a fresh pause",
   },
   {
     kind: "step",

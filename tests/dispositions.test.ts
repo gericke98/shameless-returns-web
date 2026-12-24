@@ -243,6 +243,11 @@ describe("the one disposition contract on PGlite", () => {
       JSON.stringify({ id: "RET 9", order_id: "SHP 100", carrier_number: "PQ7", items: [{ sku: "SKU-1", quantity: 1, quantity_received: "?" }] }),
     ]);
     expect((await one(neverShipped())).result).toBe("refused: physical-evidence-contradicts:label:7:received");
+    // Codex code review 2: the same parcel written another way (case, separators) is the same number.
+    await q(`UPDATE cutover_evidence SET payload = $1::jsonb WHERE subject_kind = 'amphora_record' AND subject_id = 'RET 9'`, [
+      JSON.stringify({ id: "RET 9", order_id: "SHP 100", carrier_number: "pq-7 ", items: [{ sku: "SKU-1", quantity: 1, quantity_received: 1 }] }),
+    ]);
+    expect((await one(neverShipped())).result).toBe("refused: physical-evidence-contradicts:label:7:received");
     await q(`UPDATE cutover_evidence SET payload = $1::jsonb WHERE subject_kind = 'amphora_record' AND subject_id = 'RET 9'`, [
       JSON.stringify({ id: "RET 9", order_id: "SHP 100", carrier_number: "PQ7", items: [{ sku: "SKU-1", quantity: 1, quantity_received: 0 }] }),
     ]);
@@ -734,6 +739,17 @@ describe("F-R4-1 (M2): physical dispositions cite a stored carrier observation; 
              VALUES (30, '300', 'li-30', 'p', 't', 'M', 'v', '50.00', 1, false, 'DEVOLUCIÓN', true, false, false)`);
     expect((await one(await decision("300", "SHP 300"))).result).toBe("refused: order-has-confirmed-row:300");
     await q(`UPDATE productsorder SET confirmed = false WHERE id = 30`);
+    // Codex code review 1: a submission that holds its lines (here processing, awaiting its Shopify return) is live.
+    await q(`INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, email_locale, email_locale_basis,
+               return_leg_cents, outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
+               stripe_charge_cents, waived_cents, owed_cents, residual_cents, processing_at)
+             VALUES ('33333333-3333-4333-8333-000000000300', '300', 'processing', 'agreed', 'refund', 'CORREOS', 'es', 'request', 0,0,0,0,0,0,0,0,0,0, now())`);
+    expect((await one(await decision("300", "SHP 300"))).result).toBe("refused: order-has-live-submission:300");
+    await q(`UPDATE return_submissions SET state = 'cancelled' WHERE id = '33333333-3333-4333-8333-000000000300'`);
+    // A marker that does not state its returns as an array states nothing.
+    await q(`UPDATE cutover_evidence SET payload = '{}' WHERE subject_kind = 'order_returns' AND order_id = '300'`);
+    expect((await one(await decision("300", "SHP 300"))).result).toBe("refused: order-has-shopify-return:300");
+    await q(`UPDATE cutover_evidence SET payload = '{"returns":[]}' WHERE subject_kind = 'order_returns' AND order_id = '300'`);
     expect((await one(await decision("300", "SHP 300"))).result).toBe("disposed amphora_record SHP 300 as no-shopify-return");
   });
 });

@@ -36,7 +36,7 @@ import { isReconciled } from "@/lib/submissionStates";
 import { censusReadLock, MEMBERSHIP_CHANGED, orderLock, rowHolders, rowLocks, withFrozenMembers } from "./locks";
 import { settledRow } from "@/lib/settlement/settled";
 import { assertVerdict, isMappedTrackingKey, subjectRegistrations, verdictNow } from "./cutover";
-import { settlementEligible } from "@/lib/submissionStates";
+import { holdsItsLines } from "@/lib/submissionStates";
 import { canonicalSql } from "./carrierObservations";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
@@ -562,11 +562,12 @@ export function subjectDispositionVerdict(decision: DispositionDecision): SQL {
           `carried-return-not-disposed:${kind}:${id}`]
       );
     }
-    // The subject's own carrier number: a label's tracking number, an Amphora record's carrier number.
+    // The subject's own carrier number, canonical (drizzle/0021: letters and
+    // digits, upper case): a label's tracking number, an Amphora record's carrier number.
     const numberOf = (k: string, subject: SQL) =>
       k === "label"
-        ? sql`(SELECT nullif(btrim(l.tracking_number), '') FROM return_labels l WHERE l.id::text = ${subject} AND l.order_id = ${t.order_id})`
-        : sql`(SELECT nullif(btrim(e.payload ->> 'carrier_number'), '') FROM cutover_evidence e
+        ? sql`(SELECT ${canonicalSql(sql`l.tracking_number`)} FROM return_labels l WHERE l.id::text = ${subject} AND l.order_id = ${t.order_id})`
+        : sql`(SELECT ${canonicalSql(sql`e.payload ->> 'carrier_number'`)} FROM cutover_evidence e
                 WHERE e.subject_kind = 'amphora_record' AND e.subject_id = ${subject} AND e.order_id = ${t.order_id})`;
     const ownNumber = numberOf(kind, sql`${id}`);
     const needed = PHYSICAL_OUTCOMES[decision.disposition];
@@ -580,7 +581,7 @@ export function subjectDispositionVerdict(decision: DispositionDecision): SQL {
               SELECT 1 FROM carrier_observations o
                WHERE o.id = ${facts.carrier_observation_id}::uuid AND o.source = 'operator'
                  AND o.order_id = ${t.order_id} AND o.subject_kind = ${kind} AND o.subject_id = ${id}
-                 AND o.locator = ${canonicalSql(ownNumber)}
+                 AND o.locator = ${ownNumber}
                  AND o.outcome IN (${sql.join(needed.map((x) => sql`${x}`), sql`, `)}))`,
           `carrier-observation-does-not-support:${kind}:${id}`],
         [sql`${replay} OR NOT ${carrierContradiction(sql`${t.order_id}`, sql`${kind}`, sql`${id}`, ownNumber, needed)}`,
@@ -595,12 +596,16 @@ export function subjectDispositionVerdict(decision: DispositionDecision): SQL {
       checks.push(
         [sql`${replay} OR EXISTS (SELECT 1 FROM cutover_evidence m
                                     WHERE m.subject_kind = 'order_returns' AND m.subject_id = ${t.order_id} AND m.order_id = ${t.order_id}
-                                      AND jsonb_array_length(coalesce(m.payload -> 'returns', '[]'::jsonb)) = 0)
+                                      AND jsonb_typeof(m.payload -> 'returns') = 'array'
+                                      AND jsonb_array_length(m.payload -> 'returns') = 0)
                           AND NOT EXISTS (SELECT 1 FROM cutover_evidence e WHERE e.subject_kind = 'shopify_return' AND e.order_id = ${t.order_id})`,
           `order-has-shopify-return:${t.order_id}`],
         [sql`${replay} OR NOT EXISTS (SELECT 1 FROM productsorder p WHERE p.order_id = ${t.order_id} AND p.confirmed = true)`,
           `order-has-confirmed-row:${t.order_id}`],
-        [sql`${replay} OR NOT EXISTS (SELECT 1 FROM return_submissions s WHERE s.order_id = ${t.order_id} AND ${settlementEligible(sql`s`)})`,
+        // Live = holds its lines (HOLDS_LINES, the one-holder index's own predicate):
+        // a proposal that may still be paid, or one that owns them — processing,
+        // accepted, or failed with money owed by hand.
+        [sql`${replay} OR NOT EXISTS (SELECT 1 FROM return_submissions s WHERE s.order_id = ${t.order_id} AND ${holdsItsLines(sql`s`)})`,
           `order-has-live-submission:${t.order_id}`]
       );
     }
@@ -613,7 +618,7 @@ export function subjectDispositionVerdict(decision: DispositionDecision): SQL {
               SELECT 1 FROM cutover_evidence e, jsonb_array_elements(coalesce(e.payload -> 'items', '[]'::jsonb)) AS i
                WHERE e.subject_kind = 'amphora_record' AND e.order_id = ${t.order_id}
                  AND (${kind === "amphora_record" ? sql`e.subject_id = ${id} OR ` : sql``}
-                      nullif(btrim(e.payload ->> 'carrier_number'), '') = ${ownNumber})
+                      ${canonicalSql(sql`e.payload ->> 'carrier_number'`)} = ${ownNumber})
                  AND i ->> 'quantity_received' IS NOT NULL
                  AND NOT (i ->> 'quantity_received' ~ '^\s*0+(\.0+)?\s*$'))`,
         `physical-evidence-contradicts:${kind}:${id}:received`,

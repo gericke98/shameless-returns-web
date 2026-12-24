@@ -565,6 +565,21 @@ const attemptDestination = (os: SQL) => sql`(
             OR (x.subject_kind = 'label' AND ${canonicalSql(sql`x.payload ->> 'trackingNumber'`)} = ${canonicalSql(snap(os, "locator"))}
                 AND NOT EXISTS (SELECT 1 FROM return_labels l WHERE l.id::text = x.subject_id AND l.registration_id = reg.id)))))`;
 
+/**
+ * Addendum A2: the order's legacy tracking attempt as the frozen snapshot
+ * holds it, for the decide sheet (a fact, never a decision): `attempt <id>
+ * [submitted <ts>] [verified <ts> by <who>]`, or `amphora-override [submitted
+ * <ts>] verified <ts> by amphora`; empty without attempt evidence. Read here
+ * because only this module reads the frozen order columns (§9).
+ */
+export const orderTrackingFact = (orderId: SQL) => sql`(
+  SELECT CASE WHEN ${attemptEvidence(sql`os`)} THEN
+           CASE WHEN ${snap(sql`os`, "tracking_submission_id")} IS NOT NULL THEN 'attempt ' || ${snap(sql`os`, "tracking_submission_id")} ELSE 'amphora-override' END
+           || COALESCE(' submitted ' || ${snap(sql`os`, "tracking_submitted_at")}, '')
+           || COALESCE(' verified ' || ${snap(sql`os`, "tracking_verified_at")} || ' by ' || COALESCE(${snap(sql`os`, "tracking_verified_by")}, ''), '')
+         ELSE '' END
+    FROM order_return_snapshots os WHERE os.order_id = ${orderId})`;
+
 /** The attempt the importer writes, field by field (what (g) requires one stored attempt to equal). */
 const attemptExpected = (os: SQL) => ({
   source: sql`(CASE WHEN ${snap(os, "tracking_submission_id")} IS NULL THEN 'amphora_override' ELSE 'legacy_order' END)`,

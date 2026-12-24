@@ -50,6 +50,7 @@ import {
   bindLegacyPayment,
   bindNotificationHistory,
   capturedReturnRows,
+  orderTrackingFact,
   decisionTerminal,
   verdictNow,
   isMappedTrackingKey,
@@ -158,16 +159,6 @@ const ROW_LINE_COLUMNS: ReadonlySet<string> = new Set([
   "return_gid", "return_line_item_id", "quantity", "owner_submission", "owner_method",
 ]);
 
-/** Addendum A2: the order's legacy tracking attempt, from its frozen snapshot columns. */
-const orderTracking = (c: Record<string, unknown> | null | undefined): string => {
-  if (!c || !c.locator) return "";
-  const submitted = c.tracking_submitted_at ? ` submitted ${c.tracking_submitted_at}` : "";
-  const verified = c.tracking_verified_at ? ` verified ${c.tracking_verified_at} by ${c.tracking_verified_by ?? ""}` : "";
-  if (c.tracking_submission_id) return `attempt ${c.tracking_submission_id}${submitted}${verified}`;
-  if (c.tracking_verified_by === "amphora" && c.tracking_verified_at) return `amphora-override${submitted}${verified}`;
-  return "";
-};
-
 /** The lanes a submission's own return_method can name (main's writer: SELF / AMPHORA / CORREOS). */
 const LANE_METHODS: ReadonlySet<string> = new Set(["SELF", "AMPHORA", "CORREOS"]);
 
@@ -232,7 +223,7 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
     await readQuery(sql`
       SELECT e.order_id, e.subject_kind, e.subject_id, e.payload,
              (SELECT s.order_columns ->> 'locator' FROM order_return_snapshots s WHERE s.order_id = e.order_id) AS order_locator,
-             (SELECT s.order_columns FROM order_return_snapshots s WHERE s.order_id = e.order_id) AS order_columns,
+             ${orderTrackingFact(sql`e.order_id`)} AS order_tracking,
              (SELECT 'disposition:' || x.decision_id || ':' || x.disposition FROM parcel_dispositions x
                WHERE x.subject_kind = e.subject_kind AND x.subject_id = e.subject_id) AS disposed,
              CASE e.subject_kind
@@ -391,7 +382,7 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
                     .map((i) => `${i.sku ?? ""}:${i.quantity ?? ""}/${i.quantity_received ?? ""}`).join(" ")
                 : "",
           order_locator: item.order_locator ?? "",
-          order_tracking: orderTracking(typeof item.order_columns === "string" ? JSON.parse(item.order_columns) : item.order_columns),
+          order_tracking: item.order_tracking ?? "",
           recorded: item.disposed ?? item.registered ?? "",
         })
       );

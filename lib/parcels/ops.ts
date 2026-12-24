@@ -43,7 +43,7 @@ import {
   ownsItsLines,
 } from "@/lib/submissionStates";
 import { rowNotHeldBySettlement } from "@/lib/server/submissionScope";
-import { numberKey, parcelPhysicalProblem, physicalFacts, type ParcelDecisionPayload } from "./legacyParcel";
+import { parcelPhysicalVerdict, type ParcelDecisionPayload } from "./legacyParcel";
 import { orderDecisionProblem, ordersWithUnplacedSubjects, pendingDecisionIds, recordOrderDecisions, type OrderParcelDecision } from "./orderDecision";
 import {
   assertVerdict,
@@ -147,6 +147,11 @@ export const SHEET_COLUMNS = [
   // An `amphora_record` line's `skus` are its items, `sku:quantity/received`.
   "owner_method",
   "order_tracking",
+  // F-R5-3: a fact, never read by decide or bind. On the subject lines of an
+  // order the count rule would group but decide refuses as one parcel (its
+  // planning and order verdict, read when the sheet is printed): the refusal.
+  // Those lines are printed ungrouped; the person groups them.
+  "suggestion_refused",
 ] as const;
 
 /**
@@ -170,8 +175,10 @@ const csvCell = (v: unknown) => {
 /**
  * One row per discovered subject. The SUGGESTION groups an order's subjects
  * into one parcel when the order has exactly one Shopify return and at most
- * one Amphora record and one label; otherwise every subject gets its own
- * suggestion and the operator groups them. `parcel` is left for the operator
+ * one Amphora record and one label AND decide would accept that parcel as
+ * printed (F-R5-3: decide's own planning and order verdict, read when the
+ * sheet is printed); otherwise every subject gets its own line and decision
+ * id, `suggestion_refused` says why, and the operator groups them. `parcel` is left for the operator
  * until a decision exists.
  *
  * The flow (D1-A): `decide` records one decision per sheet parcel and nothing
@@ -314,38 +321,40 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
   // R6-6: the rows each captured return holds, with what is persisted about them.
   const rowLines = census ? await capturedReturnRows(census.id, order) : new Map<string, CapturedReturnRow[]>();
   const cellsOf = (values: Partial<Record<(typeof SHEET_COLUMNS)[number], unknown>>) => SHEET_COLUMNS.map((c) => csvCell(values[c])).join(",");
-  const lines = [SHEET_COLUMNS.join(",")];
-  for (const [orderId, items] of Array.from(byOrder)) {
-    const count = (k: string) => items.filter((i) => i.subject_kind === k).length;
-    const single = count("shopify_return") === 1 && count("amphora_record") <= 1 && count("label") <= 1;
+  type Values = Partial<Record<(typeof SHEET_COLUMNS)[number], unknown>>;
+  /** Rev 7 B5: one fresh stable id per key not decided yet (decide sheet), kept per order across the evaluation and the print. */
+  const issuedByOrder = new Map<string, Map<string, string>>();
+  const issuedId = (orderId: string, key: string) => {
+    if (stage !== "decide") return "";
+    const issued = issuedByOrder.get(orderId) ?? new Map<string, string>();
+    issuedByOrder.set(orderId, issued);
+    if (!issued.has(key)) issued.set(key, randomUUID());
+    return issued.get(key)!;
+  };
+  /** The subject lines of an order, grouped as ONE suggested parcel (`single`) or each on its own (M5). */
+  const subjectLines = (orderId: string, items: any[], single: boolean, refusal: string): Values[] => {
     const amphora = items.find((i) => i.subject_kind === "amphora_record");
     const label = items.find((i) => i.subject_kind === "label");
     const h = history.get(orderId);
-    // Rev 7 B5: one fresh stable id per suggested parcel not decided yet (decide sheet).
-    // F-R4-2 (M5): an order of several subjects gets NO grouping suggestion —
-    // every subject line its own fresh id; the person groups them (one id on
-    // every line of a parcel). Never by position.
-    const issued = new Map<string, string>();
-    const issuedId = (key: string) => {
-      if (stage !== "decide") return "";
-      if (!issued.has(key)) issued.set(key, randomUUID());
-      return issued.get(key)!;
-    };
-    // A suggestion only while nothing is recorded about the history row.
-    const historySuggestion = single && h && !h.registrationId && !h.disposed ? h.key : "";
     // Addendum A2 (A4): a single return whose rows have ONE owner, recorded in a
     // lane, is suggested in that submission's OWN lane (a SELF return with an
     // Amphora ticket stays SELF); otherwise the physical rule below.
-    const owners = new Set((rowLines.get(orderId) ?? []).map((r) => r.ownerMethod));
-    const [onlyOwner] = Array.from(owners);
-    const ownerLane = single && owners.size === 1 && onlyOwner && !onlyOwner.includes(" ") ? onlyOwner.split(":")[1] : "";
-    items.forEach((item) => {
+    // F-R5-3 (Codex B1): read from the owners as explicit data — every row of the
+    // return held by exactly one submission, the same one, whose own method is a lane.
+    const rows = rowLines.get(orderId) ?? [];
+    const owner = rows.length > 0 && rows.every((r) => r.owners.length === 1) ? rows[0].owners[0] : null;
+    const oneOwner = owner && rows.every((r) => r.owners[0].submissionId === owner.submissionId) ? owner : null;
+    const ownerLane = single && oneOwner?.method && LANE_METHODS.has(oneOwner.method) ? oneOwner.method : "";
+    return items.map((item) => {
       const recorded = decisions.get(`${orderId}|${item.subject_kind}:${item.subject_id}`) ?? null;
       const suggestion = recorded ? recorded.sheetParcel : single ? `${orderId}-1` : "";
       const ret = single ? amphora?.payload : item.subject_kind === "amphora_record" ? item.payload : null;
-      // Suggested lane: an Amphora record → AMPHORA; a Correos label alone → CORREOS.
+      // Suggested lane (one suggested parcel): the owner's own lane; else an Amphora
+      // record → AMPHORA, a Correos label → CORREOS. F-R5-3 (Codex B1): ungrouped, the
+      // method — a decision input — stays empty (a record can travel in a SELF parcel,
+      // a label in an AMPHORA one); a line carries only its own subject's id.
       const suggestedFacts = {
-        method: LANE_METHODS.has(ownerLane) ? ownerLane : ret ? "AMPHORA" : label || item.subject_kind === "label" ? "CORREOS" : "",
+        method: !single ? "" : ownerLane ? ownerLane : ret ? "AMPHORA" : label ? "CORREOS" : "",
         amphora: ret?.id ?? "",
         label: single ? label?.subject_id ?? "" : item.subject_kind === "label" ? item.subject_id : "",
       };
@@ -355,69 +364,130 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
         : suggestedFacts;
       // P1-1: the notification decision only where the history row is recorded as bound.
       const boundHere = !!(recorded && h?.registrationId && recorded.registrationId === h.registrationId);
-      lines.push(
-        cellsOf({
-          order_id: orderId,
-          subject_kind: item.subject_kind,
-          subject_id: item.subject_id,
-          suggested_parcel: suggestion,
-          parcel: recorded ? recorded.sheetParcel : "",
-          method: facts.method,
-          amphora_return_id: facts.amphora,
-          label_id: facts.label,
-          locator: item.subject_kind === "label" ? item.payload?.trackingNumber : item.subject_kind === "amphora_record" ? item.payload?.carrier_number : "",
-          carrier: item.subject_kind === "label" ? "CORREOS" : ret?.carrier,
-          status: ret?.internal_status,
-          notification: boundHere ? h!.key : "",
-          decision_id: recorded ? recorded.id : issuedId(single ? suggestion : `${item.subject_kind}:${item.subject_id}`),
-          suggested_notification: historySuggestion,
-          // A recorded decision keeps the run it was made on.
-          census_run_id: census && recorded ? recorded.censusRunId : runCell,
-          shopify_status: item.subject_kind === "shopify_return" ? item.payload?.status : "",
-          skus:
-            item.subject_kind === "shopify_return"
-              ? ((item.payload?.lines ?? []) as Array<{ sku?: string }>).map((l) => l.sku ?? "").join(" ")
-              : item.subject_kind === "amphora_record"
-                ? ((item.payload?.items ?? []) as Array<{ sku?: string; quantity?: unknown; quantity_received?: unknown }>)
-                    .map((i) => `${i.sku ?? ""}:${i.quantity ?? ""}/${i.quantity_received ?? ""}`).join(" ")
-                : "",
-          order_locator: item.order_locator ?? "",
-          order_tracking: item.order_tracking ?? "",
-          recorded: item.disposed ?? item.registered ?? "",
-        })
-      );
+      return {
+        order_id: orderId,
+        subject_kind: item.subject_kind,
+        subject_id: item.subject_id,
+        suggested_parcel: suggestion,
+        parcel: recorded ? recorded.sheetParcel : "",
+        method: facts.method,
+        amphora_return_id: facts.amphora,
+        label_id: facts.label,
+        locator: item.subject_kind === "label" ? item.payload?.trackingNumber : item.subject_kind === "amphora_record" ? item.payload?.carrier_number : "",
+        carrier: item.subject_kind === "label" ? "CORREOS" : ret?.carrier,
+        status: ret?.internal_status,
+        notification: boundHere ? h!.key : "",
+        decision_id: recorded ? recorded.id : issuedId(orderId, single ? suggestion : `${item.subject_kind}:${item.subject_id}`),
+        // A suggestion only while nothing is recorded about the history row.
+        suggested_notification: single && h && !h.registrationId && !h.disposed ? h.key : "",
+        // A recorded decision keeps the run it was made on.
+        census_run_id: census && recorded ? recorded.censusRunId : runCell,
+        shopify_status: item.subject_kind === "shopify_return" ? item.payload?.status : "",
+        skus:
+          item.subject_kind === "shopify_return"
+            ? ((item.payload?.lines ?? []) as Array<{ sku?: string }>).map((l) => l.sku ?? "").join(" ")
+            : item.subject_kind === "amphora_record"
+              ? ((item.payload?.items ?? []) as Array<{ sku?: string; quantity?: unknown; quantity_received?: unknown }>)
+                  .map((i) => `${i.sku ?? ""}:${i.quantity ?? ""}/${i.quantity_received ?? ""}`).join(" ")
+              : "",
+        order_locator: item.order_locator ?? "",
+        order_tracking: item.order_tracking ?? "",
+        recorded: item.disposed ?? item.registered ?? "",
+        suggestion_refused: refusal,
+      };
     });
-    const subs = legacySubs.get(orderId) ?? [];
-    for (const sub of subs) {
-      // R1-A7: a submission row names the decision of the parcel it is linked to.
-      const recorded = sub.decisionId ? decisionById.get(sub.decisionId) ?? null : null;
-      const suggestion = recorded ? recorded.sheetParcel : single ? `${orderId}-1` : "";
-      // P1-1: the recorded payment decision; a suggestion only while it is unbound.
-      const suggested = stage === "bind" && !sub.payment && subs.length === 1 && payments.get(orderId)?.length === 1 ? payments.get(orderId)![0] : "";
-      lines.push(
-        cellsOf({
-          order_id: orderId,
-          subject_kind: "submission",
-          subject_id: sub.id,
-          suggested_parcel: suggestion,
-          parcel: recorded ? recorded.sheetParcel : "",
-          payment: sub.payment,
-          decision_id: recorded ? recorded.id : "",
-          suggested_payment: suggested,
-          census_run_id: runCell,
-        })
-      );
+  };
+  const shapeSingle = (items: any[]) => {
+    const count = (k: string) => items.filter((i) => i.subject_kind === k).length;
+    return count("shopify_return") === 1 && count("amphora_record") <= 1 && count("label") <= 1;
+  };
+  /**
+   * The sheet's lines. `refusals`: the orders whose grouping decide refuses
+   * (printed ungrouped, the refusal shown). `taking`: every suggestion copied
+   * into `parcel`, as a person accepting them all would (the text decide's
+   * planning judges below).
+   */
+  const render = (refusals: ReadonlyMap<string, string>, taking: boolean): string[] => {
+    const lines = [SHEET_COLUMNS.join(",")];
+    const take = (v: Values): Values => (taking && !v.parcel && v.suggested_parcel ? { ...v, parcel: v.suggested_parcel } : v);
+    for (const [orderId, items] of Array.from(byOrder)) {
+      const refusal = refusals.get(orderId) ?? "";
+      const single = shapeSingle(items) && !refusal;
+      for (const values of subjectLines(orderId, items, single, refusal)) lines.push(cellsOf(take(values)));
+      const subs = legacySubs.get(orderId) ?? [];
+      for (const sub of subs) {
+        // R1-A7: a submission row names the decision of the parcel it is linked to.
+        const recorded = sub.decisionId ? decisionById.get(sub.decisionId) ?? null : null;
+        const suggestion = recorded ? recorded.sheetParcel : single ? `${orderId}-1` : "";
+        // P1-1: the recorded payment decision; a suggestion only while it is unbound.
+        const suggested = stage === "bind" && !sub.payment && subs.length === 1 && payments.get(orderId)?.length === 1 ? payments.get(orderId)![0] : "";
+        lines.push(
+          cellsOf(take({
+            order_id: orderId,
+            subject_kind: "submission",
+            subject_id: sub.id,
+            suggested_parcel: suggestion,
+            parcel: recorded ? recorded.sheetParcel : "",
+            payment: sub.payment,
+            decision_id: recorded ? recorded.id : "",
+            suggested_payment: suggested,
+            census_run_id: runCell,
+          }))
+        );
+      }
+      for (const r of rowLines.get(orderId) ?? []) {
+        lines.push(
+          cellsOf({
+            order_id: orderId, subject_kind: "row", subject_id: r.id, census_run_id: runCell, row_state: r.state, residual: r.residual,
+            return_gid: r.returnGid, return_line_item_id: r.returnLineItemId, quantity: r.quantity, owner_submission: r.ownerSubmission,
+            owner_method: r.ownerMethod,
+          })
+        );
+      }
     }
-    for (const r of rowLines.get(orderId) ?? []) {
-      lines.push(
-        cellsOf({
-          order_id: orderId, subject_kind: "row", subject_id: r.id, census_run_id: runCell, row_state: r.state, residual: r.residual,
-          return_gid: r.returnGid, return_line_item_id: r.returnLineItemId, quantity: r.quantity, owner_submission: r.ownerSubmission,
-          owner_method: r.ownerMethod,
-        })
-      );
+    return lines;
+  };
+  // F-R5-3: an order's subjects are suggested as ONE parcel only when decide
+  // would accept the sheet as a person takes it. The count rule (one Shopify
+  // return, at most one Amphora record and one label, nothing recorded) only
+  // builds the candidate; decide's own planning (planSheet: the global grouping,
+  // the file rules, planOrder with the physical verdict) and its dry order
+  // verdict (orderDecisionProblem) judge the whole sheet with every candidate
+  // taken. One pass is exact: the file rules only refuse more as candidates are
+  // added, and an order's own rules read no other order. Read at printing time.
+  const refusals = new Map<string, string>();
+  if (stage === "decide") {
+    const candidates = new Set(
+      Array.from(byOrder)
+        .filter(([orderId, items]) => shapeSingle(items) && !items.some((i) => decisions.has(`${orderId}|${i.subject_kind}:${i.subject_id}`)))
+        .map(([orderId]) => orderId)
+    );
+    if (candidates.size > 0) {
+      const entries = await planSheet(render(new Map(), true).join("\n") + "\n", { order });
+      // A candidate is its order AND the decision id issued for it (explicit
+      // identity: never the parcel text or a group's first member). Find the
+      // planned parcel carrying that id, wherever decide's grouping put it.
+      const carrying = new Map<string, { entry: Extract<SheetPlanEntry, { kind: "plan" }>; index: number }>();
+      for (const e of entries) {
+        if (e.kind !== "plan") continue;
+        const planned = e.plan.planned;
+        planned.forEach((pl, index) => {
+          for (const id of distinct(pl.members, "decision_id")) if (!carrying.has(id)) carrying.set(id, { entry: e, index });
+        });
+      }
+      await mapBounded(Array.from(candidates), PLAN_CONCURRENCY, async (orderId) => {
+        const id = issuedId(orderId, `${orderId}-1`);
+        const found = carrying.get(id);
+        let refusal: string | null;
+        if (!found) refusal = `suggested-parcel-not-planned:${id}`;
+        else if (found.entry.plan.kind === "done") refusal = found.entry.plan.outcomes[found.index]?.refused[0] ?? `order-not-fresh:${orderId}`;
+        else if (found.entry.orderId !== orderId) refusal = `suggested-parcel-planned-under:${found.entry.orderId}`;
+        else refusal = found.entry.claimed ?? (await orderDecisionProblem(orderId, found.entry.plan.decisions));
+        if (refusal) refusals.set(orderId, refusal);
+      });
     }
   }
+  const lines = render(refusals, false);
   return lines.join("\n") + "\n";
 }
 
@@ -581,15 +651,54 @@ async function recordedDecisionOf(
  */
 export async function decide(job: SystemTarget, text: string, by: string, opts: { write: boolean; order?: string }): Promise<DecideOutcome[]> {
   need(by, "--by");
+  const out: DecideOutcome[] = [];
+  for (const entry of await planSheet(text, opts)) {
+    if (entry.kind === "outcome") out.push(entry.outcome);
+    else if (entry.kind === "named") {
+      // Named, but no parcel: its subjects must already be placed (disposed or registered).
+      const { orderId } = entry;
+      const problem = await orderDecisionProblem(orderId, []);
+      out.push(
+        problem
+          ? { parcel: "", orderId, decisionId: null, result: `refused: ${problem}`, refused: [problem] }
+          : { parcel: "", orderId, decisionId: null, result: "nothing to decide", refused: [] }
+      );
+    } else if (entry.plan.kind === "done") out.push(...entry.plan.outcomes);
+    else if (entry.claimed) out.push(...entry.plan.refuseAll(() => entry.claimed!));
+    else out.push(...(await commitOrder(job, entry.orderId, entry.plan, by, opts)));
+  }
+  return out;
+}
+
+/** One step of a planned sheet, in decide's output order. */
+type SheetPlanEntry =
+  | { kind: "outcome"; outcome: DecideOutcome }
+  | { kind: "named"; orderId: string }
+  | { kind: "plan"; orderId: string; plan: OrderPlan; claimed: string | null };
+
+/**
+ * F-R5-3: decide's planning of a whole sheet — everything decide checks before
+ * an order verdict, read-only, ONE function for decide and for the sheet's
+ * suggestions: the parse and the global grouping by `parcel`; the scope
+ * (outside it, or a captured order the sheet omits); orders named with no
+ * parcel; a decision id on two parcels; a refused informational line; each
+ * order's `planOrder`; then one carrier number in the fresh plans of two orders
+ * (`numbersClaimedInFile`). The caller reads each fresh plan's order verdict
+ * (`orderDecisionProblem`, dry) or records it (`commitOrder`).
+ */
+async function planSheet(text: string, opts: { order?: string }): Promise<SheetPlanEntry[]> {
   const { parcels, informational, orders: sheetOrders } = sheetParcels(text);
-  const out: DecideOutcome[] = [...informational];
+  const out: SheetPlanEntry[] = informational.map((outcome) => ({ kind: "outcome", outcome }));
+  const refusedOutcome = (orderId: string, problem: string): SheetPlanEntry => ({
+    kind: "outcome",
+    outcome: { parcel: "", orderId, decisionId: null, result: `refused: ${problem}`, refused: [problem] },
+  });
   // M3: the scope is explicit — every captured order, or the one --order — never the sheet's membership.
   const inScope = (orderId: string) => !opts.order || orderId === opts.order;
   for (const orderId of Array.from(sheetOrders)) {
     if (inScope(orderId)) continue;
     sheetOrders.delete(orderId);
-    const problem = `order-outside-scope:${orderId}`;
-    out.push({ parcel: "", orderId, decisionId: null, result: `refused: ${problem}`, refused: [problem] });
+    out.push(refusedOutcome(orderId, `order-outside-scope:${orderId}`));
   }
   const byOrder = new Map<string, Array<[string, Array<Record<(typeof SHEET_COLUMNS)[number], string>>]>>();
   for (const [parcel, members] of Array.from(parcels)) {
@@ -598,21 +707,9 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
     byOrder.set(orderId, [...(byOrder.get(orderId) ?? []), [parcel, members]]);
   }
   for (const orderId of await ordersWithUnplacedSubjects(opts.order)) {
-    if (!sheetOrders.has(orderId)) {
-      const problem = `order-omitted:${orderId}`;
-      out.push({ parcel: "", orderId, decisionId: null, result: `refused: ${problem}`, refused: [problem] });
-    }
+    if (!sheetOrders.has(orderId)) out.push(refusedOutcome(orderId, `order-omitted:${orderId}`));
   }
-  for (const orderId of Array.from(sheetOrders).sort()) {
-    if (byOrder.has(orderId)) continue;
-    // Named, but no parcel: its subjects must already be placed (disposed or registered).
-    const problem = await orderDecisionProblem(orderId, []);
-    out.push(
-      problem
-        ? { parcel: "", orderId, decisionId: null, result: `refused: ${problem}`, refused: [problem] }
-        : { parcel: "", orderId, decisionId: null, result: "nothing to decide", refused: [] }
-    );
-  }
+  for (const orderId of Array.from(sheetOrders).sort()) if (!byOrder.has(orderId)) out.push({ kind: "named", orderId });
   // Codex code review 6: the whole file is planned before anything is written, so
   // claims that collide across parcels or orders refuse every claimant — never
   // the later one by position. A decision id on two parcels, or one carrier
@@ -625,25 +722,50 @@ export async function decide(job: SystemTarget, text: string, by: string, opts: 
   for (const [id, where] of Array.from(idParcels)) if (where.length > 1) for (const w of where) fileProblem.set(w.orderId, `decision-id-shared:${id}`);
   // Codex code review 8: a refused informational row of an order refuses the order.
   for (const i of informational) if (byOrder.has(i.orderId) && !fileProblem.has(i.orderId)) fileProblem.set(i.orderId, `order-not-decided:${i.orderId}:${i.refused[0]}`);
-  const plans: Array<{ orderId: string; plan: OrderPlan }> = [];
-  for (const [orderId, group] of Array.from(byOrder)) plans.push({ orderId, plan: await planOrder(orderId, group, fileProblem.get(orderId) ?? null) });
-  const keyOrders = new Map<string, Set<string>>();
-  for (const { orderId, plan } of plans)
-    if (plan.kind === "fresh") for (const d of plan.decisions) if (d.numberKey) keyOrders.set(d.numberKey, new Set([...(keyOrders.get(d.numberKey) ?? []), orderId]));
-  const claimedTwice = new Map<string, string>();
-  for (const [key, os] of Array.from(keyOrders)) if (os.size > 1) for (const o of Array.from(os)) claimedTwice.set(o, `number-claimed-in-file:${key}`);
-  for (const { orderId, plan } of plans) {
-    if (plan.kind === "done") out.push(...plan.outcomes);
-    else if (claimedTwice.has(orderId)) out.push(...plan.refuseAll(() => claimedTwice.get(orderId)!));
-    else out.push(...(await commitOrder(job, orderId, plan, by, opts)));
-  }
+  // Planning only reads: orders are planned in bounded parallel, kept in the sheet's order.
+  const groups = Array.from(byOrder);
+  const plans = await mapBounded(groups, PLAN_CONCURRENCY, async ([orderId, group]) => ({ orderId, plan: await planOrder(orderId, group, fileProblem.get(orderId) ?? null) }));
+  const claimedTwice = numbersClaimedInFile(
+    plans.flatMap(({ orderId, plan }) => (plan.kind === "fresh" ? plan.decisions.map((d) => ({ orderId, numberKey: d.numberKey })) : []))
+  );
+  for (const { orderId, plan } of plans) out.push({ kind: "plan", orderId, plan, claimed: claimedTwice.get(orderId) ?? null });
   return out;
+}
+
+/** Orders planned at once (reads only; the database's connection limits, not correctness, bound it). */
+const PLAN_CONCURRENCY = 8;
+
+/** `fn` over `items`, at most `n` at a time; results in `items`' order. */
+async function mapBounded<T, R>(items: readonly T[], n: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
+  return results;
+}
+
+/**
+ * Codex code review 6: one canonical carrier number in the fresh decisions of
+ * two orders refuses every claimant (`number-claimed-in-file:<key>`) — never
+ * the later one by position. Order id → refusal.
+ */
+export function numbersClaimedInFile(claims: ReadonlyArray<{ orderId: string; numberKey: string | null }>): Map<string, string> {
+  const keyOrders = new Map<string, Set<string>>();
+  for (const c of claims) if (c.numberKey) keyOrders.set(c.numberKey, new Set([...Array.from(keyOrders.get(c.numberKey) ?? []), c.orderId]));
+  const refused = new Map<string, string>();
+  for (const [key, os] of Array.from(keyOrders)) if (os.size > 1) for (const o of Array.from(os)) refused.set(o, `number-claimed-in-file:${key}`);
+  return refused;
 }
 
 type SheetMembers = Array<Record<(typeof SHEET_COLUMNS)[number], string>>;
 type Planned = { parcel: string; members: SheetMembers; decision: OrderParcelDecision | null; problems: string[]; recorded: boolean };
 type OrderPlan =
-  | { kind: "done"; outcomes: DecideOutcome[] }
+  | { kind: "done"; outcomes: DecideOutcome[]; planned: Planned[] }
   | { kind: "fresh"; planned: Planned[]; decisions: OrderParcelDecision[]; refuseAll: (problemOf: (p: Planned) => string) => DecideOutcome[] };
 
 /** An order's parcels checked as a whole: refused or replayed (`done`), or fresh decisions to record. */
@@ -688,21 +810,16 @@ async function planOrder(orderId: string, group: Array<[string, SheetMembers]>, 
       p.decision = { decisionId: decisionId ?? ids[0], payload, censusRunId: runs[0], numberKey: null, evidence: {} };
       continue;
     }
-    const physical = await physicalFacts(orderId, payload);
+    const physical = await parcelPhysicalVerdict(orderId, payload);
     if (!physical.ok) {
       p.problems.push(physical.held);
-      continue;
-    }
-    const physicalProblem = parcelPhysicalProblem(payload, physical.numbers, physical.facts);
-    if (physicalProblem) {
-      p.problems.push(physicalProblem);
       continue;
     }
     p.decision = {
       decisionId: ids[0],
       payload,
       censusRunId: runs[0],
-      numberKey: numberKey(physical.facts.locator),
+      numberKey: physical.numberKey,
       evidence: { sheetParcel: parcel, subjects: members.map((m) => `${m.subject_kind}:${m.subject_id}`), note: distinct(members, "evidence_note") },
     };
   }
@@ -712,7 +829,8 @@ async function planOrder(orderId: string, group: Array<[string, SheetMembers]>, 
       const problems = problemOf(p).split("; ");
       return { parcel: p.parcel, orderId, decisionId: null, result: `refused: ${problems.join("; ")}`, refused: problems };
     });
-  const done = (outcomes: DecideOutcome[]): OrderPlan => ({ kind: "done", outcomes });
+  // `planned[i]` is the parcel of `outcomes[i]` (refuseAll and the replay map planned in order).
+  const done = (outcomes: DecideOutcome[]): OrderPlan => ({ kind: "done", outcomes, planned });
   if (fileProblem) return done(refuseAll(() => fileProblem));
   const first = planned.find((p) => p.problems.length > 0);
   // The order is decided whole or not at all.

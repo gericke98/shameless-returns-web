@@ -845,8 +845,10 @@ export type CapturedReturnRow = {
   returnLineItemId: string;
   quantity: string;
   ownerSubmission: string;
-  /** Addendum A2 (S2): each owner paired with its OWN return_method, `<submission id>:<method>`. */
+  /** Addendum A2 (S2): each owner paired with its OWN return_method, `<submission id>:<method>` (display). */
   ownerMethod: string;
+  /** F-R5-3 (Codex B1): the owners as explicit data — each holding submission's id and its own return_method. */
+  owners: Array<{ submissionId: string; method: string | null }>;
 };
 
 /**
@@ -860,12 +862,9 @@ export async function capturedReturnRows(runId: string, only?: string): Promise<
     await readQuery(sql`
       SELECT p.order_id, p.id, p.refunded IS TRUE AS refunded, c.admits, c.basis, c.cap_cents, c.class,
              p.return_id, p.return_line_item_id, p.quantity,
-             (SELECT string_agg(DISTINCT sl.submission_id::text, ' ') FROM submission_lines sl
-                JOIN return_submissions s ON s.id = sl.submission_id
-               WHERE sl.productsorder_id = p.id AND ${holdsRow(sql`s`, sql`sl`, sql`p`)}) AS owner,
-             (SELECT string_agg(DISTINCT sl.submission_id::text || ':' || s.return_method, ' ') FROM submission_lines sl
-                JOIN return_submissions s ON s.id = sl.submission_id
-               WHERE sl.productsorder_id = p.id AND ${holdsRow(sql`s`, sql`sl`, sql`p`)}) AS owner_method,
+             (SELECT coalesce(jsonb_agg(DISTINCT jsonb_build_object('submissionId', sl.submission_id::text, 'method', s.return_method)), '[]'::jsonb)
+                FROM submission_lines sl JOIN return_submissions s ON s.id = sl.submission_id
+               WHERE sl.productsorder_id = p.id AND ${holdsRow(sql`s`, sql`sl`, sql`p`)}) AS owners,
              EXISTS (SELECT 1 FROM settlement_operations o WHERE o.state = 'done' AND p.id = ANY (o.members)) AS done
         FROM productsorder p
         JOIN cutover_evidence e ON e.subject_kind = 'shopify_return' AND e.subject_id = p.return_id AND e.order_id = p.order_id
@@ -874,6 +873,9 @@ export async function capturedReturnRows(runId: string, only?: string): Promise<
        ORDER BY p.order_id, p.id`)
   )) {
     const orderId = String(r.order_id);
+    const owners = ((typeof r.owners === "string" ? JSON.parse(r.owners) : r.owners ?? []) as Array<{ submissionId: string; method: string | null }>)
+      .map((o) => ({ submissionId: String(o.submissionId), method: o.method === null || o.method === undefined ? null : String(o.method) }))
+      .sort((a, b) => (a.submissionId < b.submissionId ? -1 : a.submissionId > b.submissionId ? 1 : 0));
     byOrder.set(orderId, [
       ...(byOrder.get(orderId) ?? []),
       {
@@ -883,8 +885,9 @@ export async function capturedReturnRows(runId: string, only?: string): Promise<
         returnGid: String(r.return_id ?? ""),
         returnLineItemId: String(r.return_line_item_id ?? ""),
         quantity: String(r.quantity ?? ""),
-        ownerSubmission: r.owner ? String(r.owner) : "",
-        ownerMethod: r.owner_method ? String(r.owner_method) : "",
+        ownerSubmission: owners.map((o) => o.submissionId).join(" "),
+        ownerMethod: owners.map((o) => `${o.submissionId}:${o.method ?? ""}`).join(" "),
+        owners,
       },
     ]);
   }

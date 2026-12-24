@@ -347,8 +347,12 @@ async function operatorSheet(): Promise<string> {
       r.amphora_return_id = parcel.amphora;
       r.decision_id = rows.find((x) => x.order_id === r.order_id && x.subject_kind === "shopify_return" && x.subject_id === parcel.lead)!.decision_id;
     }
-    // No record and no label: the operator names the lane (no suggestion exists).
-    if (r.order_id === "700") r.method = "CORREOS";
+    // No record and no label: the operator names the parcel and its lane (F-R5-3: the sheet
+    // suggests nothing decide would refuse — here `method (none)`).
+    if (r.order_id === "700" && r.subject_kind !== "submission") {
+      r.parcel = "700-1";
+      r.method = "CORREOS";
+    }
     // R1 round 2 (P1-1): the operator ACCEPTS the suggestions by copying them
     // into the decision columns (bind never reads a suggestion).
     if (!r.notification && r.suggested_notification) r.notification = r.suggested_notification;
@@ -576,7 +580,19 @@ describe("Rev 7 B5 / R6-6: the decide sheet's facts, stable decision ids, status
     world.returns["300"][0].status = "DECLINED";
     await cutover(true);
     await publishCensus([]);
-    const rows = await parsed(await operatorSheet());
+    // F-R5-3: the sheet suggests neither (it shows why); the person groups each order's subjects as one parcel anyway.
+    const raw = await parsed(await operatorSheet());
+    const label200 = raw.find((r) => r.order_id === "200" && r.subject_kind === "label")!.subject_id;
+    const grouping: Record<string, { id: string; method: string; amphora: string; label: string; why: string }> = {
+      "200": { id: randomUUID(), method: "CORREOS", amphora: "", label: label200, why: "return-not-open:CANCELED" },
+      "300": { id: randomUUID(), method: "AMPHORA", amphora: "RET 300", label: "", why: "return-not-open:DECLINED" },
+    };
+    const rows = raw.map((r) => {
+      const g = grouping[r.order_id];
+      if (!g || r.subject_kind === "row" || r.subject_kind === "submission") return r;
+      expect([r.suggested_parcel, r.suggestion_refused]).toEqual(["", g.why]);
+      return { ...r, parcel: `${r.order_id}-1`, decision_id: g.id, method: g.method, amphora_return_id: g.amphora, label_id: g.label };
+    });
     for (const write of [false, true]) {
       const out = await decide(rows, write);
       expect(out.find((d) => d.orderId === "200")!.refused).toEqual(["return-not-open:CANCELED"]);
@@ -767,6 +783,155 @@ describe("F-R4-2 (M3/M4/M5): an order is decided whole — every subject placed 
     const [reg] = await q(`INSERT INTO parcel_registrations (order_id, origin, state, decision_id) VALUES ('600', 'legacy', 'live', $1) RETURNING id`, [d.id]);
     const line = (await parsed()).find((r) => r.order_id === "600" && r.subject_kind === "shopify_return" && r.subject_id === gid("600a"))!;
     expect(line.recorded).toBe(`registration:${reg.id}`);
+  });
+});
+
+describe("F-R5-3: the sheet suggests only a parcel decide accepts — the same planOrder and order verdict", { timeout: 30_000 }, () => {
+  const parsed = async (text?: string) => (await ops()).parseSheet(text ?? (await printSheet()));
+  const decide = async (rows: any[], write = true, order?: string) => (await ops()).decide(sys as any, await csvOf(rows), "santi", { write, order });
+  const subjects = (rows: any[], order: string) => rows.filter((r) => r.order_id === order && r.subject_kind !== "row" && r.subject_kind !== "submission");
+  /** 300 as #311477 / #311800 / #314471: a Correos label, and the Amphora record carried by GLS under another number. */
+  const glsAndLabel = async (lane: string | null) => {
+    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64) VALUES ('300', 'PQ300', 'x')`);
+    if (lane) await q(`UPDATE return_submissions SET return_method = $1 WHERE order_id = '300'`, [lane]);
+    world.amphora = world.amphora.map((r) => (r.id === "RET 300" ? { ...r, carrier: "GLS", carrier_number: "GLS-300" } : r));
+    await cutover(true);
+    await publishCensus([]);
+  };
+
+  it.each([
+    ["AMPHORA", "parcel-method-mismatch:label-with-record-carried-by-GLS"],
+    ["CORREOS", "parcel-method-mismatch:CORREOS-record-carried-by-GLS"],
+    ["SELF", "parcel-method-mismatch:SELF-with-label"],
+    [null, "parcel-method-mismatch:label-with-record-carried-by-GLS"],
+  ])("a label beside a GLS-carried record, owner lane %s: no suggestion, one fresh id per subject, the refusal shown", async (lane, refusal) => {
+    await glsAndLabel(lane);
+    const of300 = subjects(await parsed(), "300");
+    expect(of300.map((r) => r.subject_kind).sort()).toEqual(["amphora_record", "label", "shopify_return"]);
+    expect(of300.map((r) => r.suggested_parcel)).toEqual(["", "", ""]);
+    expect(new Set(of300.map((r) => r.decision_id)).size).toBe(3);
+    expect(of300.map((r) => r.suggestion_refused)).toEqual([refusal, refusal, refusal]);
+    // Each line carries only its own subject's facts.
+    for (const r of of300) {
+      expect(r.amphora_return_id).toBe(r.subject_kind === "amphora_record" ? "RET 300" : "");
+      expect(r.label_id).toBe(r.subject_kind === "label" ? r.subject_id : "");
+      // The method is a decision input: ungrouped, the person chooses it.
+      expect(r.method).toBe("");
+    }
+    // No payment or notification suggestion rides on a refused grouping.
+    expect((await parsed()).filter((r) => r.order_id === "300").every((r) => !r.suggested_notification && !r.suggested_payment)).toBe(true);
+    // The grouping the count rule used to suggest is still refused by decide.
+    const id = randomUUID();
+    const old = of300.map((r) => ({ ...r, parcel: "300-1", decision_id: id, method: lane ?? "AMPHORA", amphora_return_id: "RET 300", label_id: of300.find((x) => x.subject_kind === "label")!.subject_id }));
+    expect((await decide(old, false, "300"))[0].refused).toEqual([refusal]);
+  });
+
+  it("a Correos record and a label with different numbers: no suggestion (parcel-numbers-disagree)", async () => {
+    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64) VALUES ('300', 'PQ300', 'x')`);
+    world.amphora = world.amphora.map((r) => (r.id === "RET 300" ? { ...r, carrier: "CORREOS", carrier_number: "PQ-OTHER" } : r));
+    await cutover(true);
+    await publishCensus([]);
+    const of300 = subjects(await parsed(), "300");
+    expect(of300.map((r) => r.suggested_parcel)).toEqual(["", "", ""]);
+    expect(new Set(of300.map((r) => r.suggestion_refused))).toEqual(new Set(["parcel-numbers-disagree:PQ300/PQOTHER"]));
+  });
+
+  it("a Correos record and a label with equal canonical numbers: suggested, and decides as printed", async () => {
+    await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64) VALUES ('300', 'PQ300', 'x')`);
+    world.amphora = world.amphora.map((r) => (r.id === "RET 300" ? { ...r, carrier: "CORREOS", carrier_number: "pq-300" } : r));
+    await cutover(true);
+    await publishCensus([]);
+    const of300 = subjects(await parsed(), "300");
+    expect(new Set(of300.map((r) => [r.suggested_parcel, r.method, r.suggestion_refused].join("|")))).toEqual(new Set(["300-1|AMPHORA|"]));
+    expect((await decide(of300.map((r) => ({ ...r, parcel: r.suggested_parcel })), true, "300")).map((d) => d.result)).toEqual(["decided"]);
+    expect(await q(`SELECT evidence ->> 'number_key' AS key FROM parcel_decisions WHERE order_id = '300'`)).toEqual([{ key: "PQ300" }]);
+  });
+
+  it("a CORREOS lane whose record is carried by Correos but the order's frozen locator is another number: no suggestion", async () => {
+    await q(`UPDATE orders SET locator = 'PQ999' WHERE id = '300'`);
+    await q(`UPDATE return_submissions SET return_method = 'CORREOS' WHERE order_id = '300'`);
+    world.amphora = world.amphora.map((r) => (r.id === "RET 300" ? { ...r, carrier: "CORREOS", carrier_number: "PQ300" } : r));
+    await cutover(true);
+    await publishCensus([]);
+    expect(new Set(subjects(await parsed(), "300").map((r) => r.suggestion_refused))).toEqual(new Set(["parcel-numbers-disagree:PQ300/PQ999"]));
+  });
+
+  it("decide's order verdict, read by the sheet: a CANCELED return, a manifest mismatch, a disposed or registered subject, a number a live registration holds", async () => {
+    world.returns["200"][0].status = "CANCELED";
+    world.returns["410"][0].lines = manifestOf([411, 419]);
+    world.amphora = world.amphora.map((r) => (r.id === "RET 420" ? { ...r, carrier: "UPS", carrier_number: "1Z-420" } : r));
+    await cutover(true);
+    await publishCensus([]);
+    // Live registrations (each a legacy registration of its own decision): one holds RET 400, one the number 1Z420.
+    for (const [o, record, locator] of [["400", "RET 400", null], ["500", null, "1Z420"]] as const) {
+      const [d] = await q(`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence) VALUES (gen_random_uuid(), $1, '{"returns": [], "method": "AMPHORA"}'::jsonb, 'santi', '{}') RETURNING id`, [o]);
+      await q(`INSERT INTO parcel_registrations (order_id, origin, state, decision_id, amphora_return_id, locator, carrier) VALUES ($1, 'legacy', 'live', $2, $3, $4, $5)`,
+        [o, d.id, record, locator, locator ? "UPS" : null]);
+    }
+    expect((await disposeSubject("300", "shopify_return", gid("300"), "historical-settled")).refused).toEqual([]);
+    const rows = await parsed();
+    const why = (o: string) => Array.from(new Set(subjects(rows, o).map((r) => [r.suggested_parcel, r.suggestion_refused].join("|"))));
+    expect(why("200")).toEqual(["|return-not-open:CANCELED"]);
+    expect(why("300")).toEqual([`|decision-subject-disposed:shopify_return:${gid("300")}`]);
+    expect(why("400")).toEqual(["|subject-registered:amphora_record:RET 400"]);
+    expect(why("410")).toEqual([`|manifest-mismatch:${gid("410")}:${rli(419)}`]);
+    expect(why("420")).toEqual(["|number-claimed:1Z420"]);
+    // 700 has no lane to print (no record, no label, no owner lane): decide refuses a parcel without a method.
+    expect(why("700")).toEqual(["|method (none)"]);
+  });
+
+  it("two candidates claiming one carrier number are both refused (number-claimed-in-file) — also when one of them has a manifest mismatch", async () => {
+    world.amphora = world.amphora.map((r) =>
+      r.id === "RET 300" ? { ...r, carrier: "UPS", carrier_number: "1Z-SAME" } : r.id === "RET 400" ? { ...r, carrier: "UPS", carrier_number: "1ZSAME" } : r
+    );
+    world.returns["400"][0].lines = manifestOf([41, 49]);
+    await cutover(true);
+    await publishCensus([]);
+    const rows = await parsed();
+    for (const o of ["300", "400"]) {
+      expect(new Set(subjects(rows, o).map((r) => [r.suggested_parcel, r.suggestion_refused].join("|")))).toEqual(new Set(["|number-claimed-in-file:1ZSAME"]));
+    }
+  });
+
+  it.each([["200", "before"], ["420", "after"]])("a recorded decision of order %s named 300-1 (its lines %s 300's) keeps its name; 300 is not suggested", async (other) => {
+    await cutover(true);
+    await publishCensus([]);
+    const printed = subjects(await parsed(), other);
+    const payload = other === "200"
+      ? { returns: [gid("200")], method: "CORREOS", amphoraReturnId: null, labelId: Number(printed.find((r) => r.subject_kind === "label")!.subject_id) }
+      : { returns: [gid("420")], method: "SELF", amphoraReturnId: "RET 420", labelId: null };
+    const [d] = await q(
+      `INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
+       VALUES (gen_random_uuid(), $1, $2::jsonb, 'santi', jsonb_build_object('sheetParcel', '300-1', 'subjects', $3::jsonb, 'census', jsonb_build_object('run_id', $4::text)))
+       RETURNING id::text AS id`,
+      [other, JSON.stringify(payload), JSON.stringify(printed.map((r) => `${r.subject_kind}:${r.subject_id}`)), printed[0].census_run_id]
+    );
+    const rows = await parsed();
+    expect(subjects(rows, other).every((r) => r.parcel === "300-1" && r.decision_id === d.id)).toBe(true);
+    const of300 = subjects(rows, "300");
+    expect(of300.map((r) => r.suggested_parcel)).toEqual(["", ""]);
+    expect(of300.every((r) => r.suggestion_refused !== "")).toBe(true);
+  });
+
+  it("the whole printed sheet, every suggestion taken (only suggested_parcel copied), decides every suggested order — dry and written, unscoped", async () => {
+    await cutover(true);
+    await publishCensus([]);
+    const rows = await parsed();
+    const suggested = Array.from(new Set(rows.filter((r) => r.subject_kind !== "row" && r.suggested_parcel).map((r) => r.order_id))).sort();
+    expect(suggested).toEqual(["200", "300", "400", "410", "420"]);
+    const taken = rows.map((r) => (r.subject_kind !== "row" && !r.parcel && r.suggested_parcel ? { ...r, parcel: r.suggested_parcel } : r));
+    for (const write of [false, true]) {
+      const out = await decide(taken, write);
+      for (const o of suggested) expect(out.filter((d) => d.orderId === o).map((d) => d.refused)).toEqual([[]]);
+    }
+    // Stored as printed: the issued id, the payload and the census run.
+    for (const o of suggested) {
+      const lines = subjects(rows, o);
+      const [d] = await q(`SELECT id::text AS id, payload, evidence -> 'census' ->> 'run_id' AS run FROM parcel_decisions WHERE order_id = $1`, [o]);
+      expect(d.id).toBe(lines[0].decision_id);
+      expect(d.run).toBe(lines[0].census_run_id);
+      expect(d.payload).toMatchObject({ method: lines[0].method, amphoraReturnId: lines[0].amphora_return_id || null, labelId: lines[0].label_id ? Number(lines[0].label_id) : null });
+    }
   });
 });
 
@@ -1900,9 +2065,9 @@ describe("D1-A: the cutover sequence, step by step", () => {
         ? r
         : {
             ...r,
-            parcel: r.order_id === "600" ? "600-1" : r.suggested_parcel,
+            parcel: r.order_id === "600" ? "600-1" : r.order_id === "700" ? "700-1" : r.suggested_parcel,
             decision_id: r.order_id === "600" ? merged : r.decision_id,
-            method: ["400", "410", "420"].includes(r.order_id) ? "SELF" : r.order_id === "700" ? "CORREOS" : r.method,
+            method: ["400", "410", "420"].includes(r.order_id) ? "SELF" : r.order_id === "700" ? "CORREOS" : r.order_id === "600" ? "AMPHORA" : r.method,
             amphora_return_id: r.order_id === "600" ? "RET 600" : r.amphora_return_id,
           }
     );

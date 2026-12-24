@@ -155,6 +155,24 @@ export function parcelPhysicalProblem(payload: ParcelDecisionPayload, numbers: P
   return null;
 }
 
+/**
+ * F-R5-3: THE physical verdict of a parcel — the facts the writer would
+ * register (`physicalFacts`, the same reads) judged by `parcelPhysicalProblem`,
+ * with the canonical number the decision claims. One function for every
+ * reader: decide (`ops.ts` planOrder), the sheet's suggestion (through
+ * planOrder), `recordParcelDecision` and the registration writer.
+ */
+export async function parcelPhysicalVerdict(
+  orderId: string,
+  payload: ParcelDecisionPayload
+): Promise<{ ok: true; facts: PhysicalFacts; numbers: ParcelNumbers; numberKey: string | null } | { ok: false; held: string }> {
+  const physical = await physicalFacts(orderId, payload);
+  if (!physical.ok) return physical;
+  const held = parcelPhysicalProblem(payload, physical.numbers, physical.facts);
+  if (held) return { ok: false, held };
+  return { ok: true, facts: physical.facts, numbers: physical.numbers, numberKey: numberKey(physical.facts.locator) };
+}
+
 /** The manifest of one Shopify return as the cutover read it by id (`cutover_evidence`). */
 export type ManifestLine = { returnLineItemId: string; quantity: number; sku: string };
 export type ReturnEvidence = { orderGid: string; status: string; lines: ManifestLine[] };
@@ -242,11 +260,9 @@ export async function recordParcelDecision(
   const named = sql`(VALUES ${sql.join(subjects.map((x) => sql`(${x.kind}, ${x.id})`), sql`, `)}) AS v(kind, id)`;
   // Codex code review 9: like decide, the decision keeps the carrier number it
   // was reviewed with (evidence.number_key), which the registration writer requires.
-  const physical = await physicalFacts(input.orderId, input.payload);
+  const physical = await parcelPhysicalVerdict(input.orderId, input.payload);
   if (!physical.ok) throw new Error(`a parcel decision's physical facts: ${physical.held}`);
-  const physicalProblem = parcelPhysicalProblem(input.payload, physical.numbers, physical.facts);
-  if (physicalProblem) throw new Error(`a parcel decision's physical facts: ${physicalProblem}`);
-  const evidence = { ...((input.evidence ?? {}) as Record<string, unknown>), number_key: numberKey(physical.facts.locator) };
+  const evidence = { ...((input.evidence ?? {}) as Record<string, unknown>), number_key: physical.numberKey };
   await writeDb(cap).transact([
     // Rev 7.1 change 4: the order row lock first — the one every subject
     // decision writer (dispositions.ts, link, the record writers) takes — so
@@ -346,13 +362,11 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
   }
   const ids = Array.from(manifest.keys()).sort((a, b) => a - b);
   if (ids.length === 0) return { ok: false, held: "decision-names-no-rows" };
-  const physical = await physicalFacts(orderId, payload);
+  // F-R4-2 (M4) / F-R5-3: the method and the subjects' numbers agree — the one verdict decide reads.
+  const physical = await parcelPhysicalVerdict(orderId, payload);
   if (!physical.ok) return physical;
   const facts = physical.facts;
-  // F-R4-2 (M4): the method and the subjects' numbers agree (as at decide).
-  const physicalProblem = parcelPhysicalProblem(payload, physical.numbers, facts);
-  if (physicalProblem) return { ok: false, held: physicalProblem };
-  const key = numberKey(facts.locator);
+  const key = physical.numberKey;
   const settled = await settledRows(ids);
 
   // The registration (one per decision): found again on a rerun.

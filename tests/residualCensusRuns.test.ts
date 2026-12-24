@@ -220,9 +220,11 @@ describe("census runs (B4) on PGlite", () => {
     // The return, and a fact line per row it holds: every line names the run.
     expect(all.map((r) => [r.subject_kind, r.census_run_id])).toEqual([["shopify_return", first], ["row", first], ["row", first]]);
     const printed = all.filter((r) => r.subject_kind !== "row");
+    // F-R5-3: no lane to print (no record, label or owner), so no suggestion; the person names the parcel and its lane.
+    expect(printed.map((r) => [r.suggested_parcel, r.suggestion_refused])).toEqual([["", "method (none)"]]);
     // A sheet naming no run, or a run that is not published, decides nothing.
     const withRun = (run: string) =>
-      [ops.SHEET_COLUMNS.join(","), ...printed.map((r) => ops.SHEET_COLUMNS.map((c) => (c === "census_run_id" ? run : c === "parcel" ? r.suggested_parcel : c === "method" ? "CORREOS" : r[c])).join(","))].join("\n") + "\n";
+      [ops.SHEET_COLUMNS.join(","), ...printed.map((r) => ops.SHEET_COLUMNS.map((c) => (c === "census_run_id" ? run : c === "parcel" ? "100-1" : c === "method" ? "CORREOS" : c === "suggestion_refused" ? "" : r[c])).join(","))].join("\n") + "\n";
     expect((await ops.decide(sys as any, withRun(""), "santi", { write: true }))[0].refused).toEqual([
       "census_run_id: one published census run on every row of the parcel (found none)",
     ]);

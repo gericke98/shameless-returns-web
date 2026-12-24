@@ -777,6 +777,16 @@ export type ResidualCensusRow = {
 };
 
 /**
+ * F4-4a R3-3 / F-R5-2: a person disposed the row — a `line_dispositions` row of
+ * ANY value (not-a-return, paid-outside, no-payment-decided: dispositions.ts
+ * LINE_DISPOSITIONS). Each is terminal: nothing pays for the row from then on
+ * (writeRow; the approval writer's `row-disposed`, legacyTerms.ts
+ * noLineDisposition). One definition for the residual population and
+ * postcondition i.
+ */
+export const rowDisposed = (row: SQL) => sql`EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = ${row})`;
+
+/**
  * Rev 7 B4 + Rev 7.1 change 7: the residual population — every confirmed row
  * no submission OWNS (R2 OWN, `holdsRow`) and no person disposed. One
  * definition: the census script's population (scripts/reconcile-legacy.ts
@@ -786,7 +796,7 @@ export const residualPopulation = (p: SQL) => sql`(
   ${p}.confirmed = true
   AND NOT EXISTS (SELECT 1 FROM submission_lines sl JOIN return_submissions s ON s.id = sl.submission_id
                    WHERE sl.productsorder_id = ${p}.id AND ${holdsRow(sql`s`, sql`sl`, p)})
-  AND NOT EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = ${p}.id))`;
+  AND NOT ${rowDisposed(sql`${p}.id`)})`;
 
 /**
  * Q11 A (Santi, 20 Dec): a row decision made on a census run that a later
@@ -1508,7 +1518,7 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
          AND NOT EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = m)`,
   },
   i: {
-    what: "residual census (Rev 7 B4): no published full census run; a row of the residual population the published run does not classify; one it admits with neither an approval nor a no-payment-decided disposition; or a row decided on a superseded run whose facts no longer equal that run's (Q11 A)",
+    what: "residual census (Rev 7 B4): no published full census run; a row of the residual population the published run does not classify; one it admits with neither an approval nor a row disposition (any value: F-R5-2); or a row decided on a superseded run whose facts no longer equal that run's (Q11 A)",
     query: () => sql`
       SELECT 'no published census run' AS problem, NULL::integer AS id
        WHERE NOT EXISTS (SELECT 1 FROM residual_census_runs WHERE state = 'published')
@@ -1524,8 +1534,7 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
          AND NOT EXISTS (SELECT 1 FROM settlement_approvals a
                           JOIN return_submissions s ON s.id = a.submission_id AND ${live(sql`s`)}
                          WHERE a.productsorder_id = c.productsorder_id)
-         AND NOT EXISTS (SELECT 1 FROM line_dispositions d
-                          WHERE d.productsorder_id = c.productsorder_id AND d.disposition = 'no-payment-decided')
+         AND NOT ${rowDisposed(sql`c.productsorder_id`)}
       UNION ALL
       SELECT 'decided on a superseded run, facts changed', f.po FROM (${decidedRowsWithChangedFacts(
         (run) => sql`NOT EXISTS (SELECT 1 FROM residual_census_runs r WHERE r.id = ${run} AND r.state = 'published')`

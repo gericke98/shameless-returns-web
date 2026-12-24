@@ -143,6 +143,23 @@ describe("census runs (B4) on PGlite", () => {
     expect(await i()).toEqual([{ problem: "admitted residual undecided", id: 3 }]);
   });
 
+  // F-R5-2 (rehearsal 5, #312201 row 1189): every row disposition is terminal —
+  // nothing pays for the row from then on (dispositions.ts writeRow; the approval
+  // writer refuses it, `row-disposed`) — so each one decides an admitted row.
+  it.each(["paid-outside", "not-a-return", "no-payment-decided"])("F-R5-2: an admitted row disposed %s is decided (postcondition i clears)", async (disposition) => {
+    const { checkPostconditions } = await cutover();
+    const i = async () => (await checkPostconditions("final")).i;
+    const run = await record([row(1), row(2), row(3, { cls: "unpaid", admits: true, basis: "unpaid", capCents: 5000 })]);
+    expect(await publish(run)).toEqual({ ok: true });
+    expect(await i()).toEqual([{ problem: "admitted residual undecided", id: 3 }]);
+    const { dispose } = await import("@/lib/parcels/dispositions");
+    const d = await rowDecision(active.pg, 3, disposition);
+    expect((await dispose(sys as any, fileOf(d), { write: true }))[0].result).toBe(`disposed row 3 as ${disposition}`);
+    expect(await i()).toEqual([]);
+    // The published run is the reviewed snapshot: it still admits the row, with its cap.
+    expect(await q(`SELECT admits, cap_cents FROM residual_census WHERE run_id = $1 AND productsorder_id = 3`, [run])).toEqual([{ admits: true, cap_cents: 5000 }]);
+  });
+
   it("a row disposition is decided on the published run's row as reviewed: a re-published census that changed it refuses (census-changed)", async () => {
     const first = await record([row(1), row(2), row(3, { cls: "unpaid", admits: true, basis: "unpaid", capCents: 5000 })]);
     expect(await publish(first)).toEqual({ ok: true });

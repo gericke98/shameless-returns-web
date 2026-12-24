@@ -421,7 +421,8 @@ async function main() {
     // F4-4a R3-3 / S2 (Codex F3): every unowned, undisposed confirmed row,
     // classified; --write persists the census the cutover's postcondition (i)
     // validates. It writes nothing else: each admitting row is then decided by
-    // --approve-file or `registration-ops dispose --decision` (a row target, no-payment-decided).
+    // --approve-file or `registration-ops dispose --decision` (a row target and its disposition —
+    // no-payment-decided, paid-outside or not-a-return, each terminal: F-R5-2).
     const records = out.map(({ line, c }) => rec.residualCensusRecord(line, c));
     const admitting = records.filter((r) => r.admits);
     console.error(`residual census: ${records.length} rows classified, ${admitting.length} admit a payment`);

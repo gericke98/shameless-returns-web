@@ -3,11 +3,13 @@
 // the providers injected; the script passes the real Shopify / Amphora /
 // Stripe reads). Usage: the script's header. Exit 1 when any postcondition
 // of the phase returns a row.
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import type { SystemTarget } from "@/lib/server/identity";
 import * as cutover from "./cutover";
 import { parseObservations, runCarrierEvidence, type CarrierProviders } from "./carrierObservations";
+import { parseDeclinedList, verifyDeclined, type DeclinedProviders } from "./declinedReturns";
 
 export type CutoverCliRun = { report: cutover.PhaseReport; lines: string[]; errors: string[]; exitCode: 0 | 1 };
 
@@ -127,13 +129,60 @@ export async function runCarrierEvidenceCli(
   return { lines, errors: [], exitCode: 0 };
 }
 
-/** The script's dispatch: the carriers phase, or the registration phases. */
+/**
+ * S3 / Q10 (plan 2026-12-24 Addendum A4): `--phase declined|declined-cutoff --list <tsv> --sha256 <hex> [--json <file>]`
+ * (lib/parcels/declinedReturns.ts). `declined` runs after import-evidence;
+ * `declined-cutoff` inside evidence-drift (after import-record) also requires
+ * each captured listed return disposed `declined-request`. Read-only: `--write` and `--order` are
+ * refused (the reviewed population is checked whole). The file's bytes must
+ * equal the sha256 the runbook pins; then every listed return is read live by
+ * id and reconciled with the census. Exit 1 on any refusal.
+ */
+export async function runDeclinedCli(
+  argv: readonly string[],
+  providers: DeclinedProviders
+): Promise<{ lines: string[]; errors: string[]; exitCode: 0 | 1 }> {
+  const { values } = parseArgs({
+    args: [...argv],
+    options: {
+      phase: { type: "string" },
+      list: { type: "string" },
+      sha256: { type: "string" },
+      json: { type: "string" },
+      write: { type: "boolean", default: false },
+      order: { type: "string" },
+    },
+  });
+  if (values.phase !== "declined" && values.phase !== "declined-cutoff") throw new Error("--phase declined or declined-cutoff is required");
+  const stage = values.phase === "declined" ? "evidence" : "cutoff";
+  const refuse = (why: string) => ({ lines: [], errors: [`DECLINED REFUSED — ${why}; nothing read`], exitCode: 1 as const });
+  if (values.write || values.order) return refuse(`--phase ${values.phase} is read-only and checks the whole list (no --write, no --order)`);
+  if (!values.list || !values.sha256) return refuse("--list <tsv> and --sha256 <hex> (the reviewed list as the runbook pins it) are required");
+  const bytes = readFileSync(values.list);
+  const actual = createHash("sha256").update(bytes).digest("hex");
+  if (actual !== values.sha256.trim().toLowerCase()) return refuse(`${values.list} has sha256 ${actual}, not the pinned ${values.sha256}`);
+  const parsed = parseDeclinedList(bytes.toString("utf8"));
+  if (!parsed.ok) return { lines: [], errors: ["--list refused, nothing read:", ...parsed.problems.map((p) => `  ${p}`)], exitCode: 1 };
+  const report = await verifyDeclined(providers, parsed.entries, stage);
+  if (values.json) writeFileSync(values.json, JSON.stringify({ phase: values.phase, file: values.list, sha256: actual, ...report }, null, 2));
+  const lines = [`DECLINED (${stage}): ${report.outcomes.length} listed returns read live by id at ${report.checkedAt}`];
+  for (const o of report.outcomes) {
+    lines.push(`  ${o.returnGid} (${o.orderGid}): live ${o.live ? `${o.live.status} on ${o.live.orderGid}` : "none"}; ${o.census}` +
+      `${o.capturedStatus ? ` ${o.capturedStatus}` : ""}${o.disposition ? `, disposed ${o.disposition}` : ""}` +
+      `${o.refused.length ? ` — REFUSED ${o.refused.join(", ")}` : ""}`);
+  }
+  if (!report.ok) return { lines, errors: ["DECLINED FAILS — a listed return is not DECLINED on its order, unreadable, or contradicts the capture"], exitCode: 1 };
+  return { lines, errors: [], exitCode: 0 };
+}
+
+/** The script's dispatch: the carriers phase, the declined check, or the registration phases. */
 export async function runCutoverScript(
   argv: readonly string[],
   job: SystemTarget,
-  providers: cutover.ImportProviders & cutover.PaymentProviders & CarrierProviders
+  providers: cutover.ImportProviders & cutover.PaymentProviders & CarrierProviders & DeclinedProviders
 ): Promise<{ lines: string[]; errors: string[]; exitCode: 0 | 1 }> {
   const at = argv.indexOf("--phase");
   if (at >= 0 && argv[at + 1] === "carriers") return runCarrierEvidenceCli(argv, job, providers);
+  if (at >= 0 && (argv[at + 1] === "declined" || argv[at + 1] === "declined-cutoff")) return runDeclinedCli(argv, providers);
   return runCutoverRegistrations(argv, job, providers);
 }

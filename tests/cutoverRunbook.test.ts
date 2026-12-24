@@ -1,6 +1,7 @@
-import { readdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { CUTOVER_RUNBOOK, runbookMigrations, runbookProblems, type RunbookStep } from "@/lib/cutover/runbook";
+import { CUTOVER_RUNBOOK, DECLINED_LIST, runbookMigrations, runbookProblems, type RunbookStep } from "@/lib/cutover/runbook";
 
 // F4 cutover B6 (D1-A): the runbook is one complete dependency graph, checked
 // against itself and against the migrations that ship (drizzle/).
@@ -141,6 +142,18 @@ describe("the F4 cutover runbook (D1-A)", () => {
     expect(step("carrier-evidence").runs).toMatch(/--phase carriers .*--observations <observations\.json> --write/);
     expect(step("evidence-drift").runs).toMatch(/--phase carriers --write .*then --phase verify/);
     expect(step("evidence-drift").checks).toMatch(/postcondition n empty/);
+  });
+
+  it("S3 = A: the declined list is input data pinned by its digest, checked live after the capture and again at the cutoff", () => {
+    const step = (id: string) => CUTOVER_RUNBOOK[stepAt(id)] as Extract<RunbookStep, { kind: "step" }>;
+    expect(stepAt("import-evidence")).toBeLessThan(stepAt("declined-returns"));
+    expect(stepAt("declined-returns")).toBeLessThan(stepAt("decide"));
+    expect(stepAt("import-record")).toBeLessThan(stepAt("evidence-drift"));
+    const digest = createHash("sha256").update(readFileSync(DECLINED_LIST.file)).digest("hex");
+    expect(DECLINED_LIST.sha256).toBe(digest);
+    expect(step("declined-returns").runs).toContain(`--phase declined --list ${DECLINED_LIST.file} --sha256 ${digest}`);
+    expect(step("evidence-drift").runs).toContain(`--phase declined-cutoff --list ${DECLINED_LIST.file} --sha256 ${digest}`);
+    expect(step("evidence-drift").checks).toMatch(/not-disposed/);
   });
 
   it("F-R4-3: the pause freezes the Shopify admin for people and agents too, and resume records who released it", () => {

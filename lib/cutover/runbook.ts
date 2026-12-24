@@ -92,6 +92,16 @@ const migration = (file: MigrationFile, checks = "exit 0, then its own informati
 
 const TSX = "npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json";
 
+/**
+ * S3 = A (plan 2026-12-24 Addendum A4): the reviewed list of returns declined
+ * on 19 Dec — input DATA, pinned by the sha256 of its bytes (the CLI refuses a
+ * file that differs). A new reviewed list is a new file and a new digest here.
+ */
+export const DECLINED_LIST = {
+  file: "docs/superpowers/plans/2026-12-19-declined17.tsv",
+  sha256: "7a61b7e9439fb78a53dd836121547effddde304951a964ebd43d9d7621f26258",
+} as const;
+
 export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
   {
     kind: "step",
@@ -161,6 +171,20 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     aborts: "a listing failure (typed, e.g. http 429: nothing stored, re-run), or an order whose capture failed (fix its cause, re-run: captured orders are not rewritten)",
   },
   {
+    // S3 = A / F-R4-5 (plan 2026-12-24 Addendum A4): the returns a reviewed
+    // decision DECLINED, as explicit input data pinned by its digest
+    // (DECLINED_LIST), each read live by Return GID and reconciled with the
+    // census and capture. Read-only; the JSON report is the evidence.
+    kind: "step",
+    id: "declined-returns",
+    sha: "f4@cutover",
+    runs: `${TSX} scripts/cutover-registrations.ts --phase declined --list ${DECLINED_LIST.file} --sha256 ${DECLINED_LIST.sha256} --json <declined.json>`,
+    needs: [M.m0018],
+    before: M.m0019,
+    checks: "exit 0: the list's bytes are the pinned digest and parse whole; every listed return read live by id is DECLINED on its listed order; outside the census and captured nowhere, or captured under its order as DECLINED (disposed, if at all, declined-request); no capture marker without it",
+    aborts: "exit 1 — a listed return not DECLINED live (unreadable, not-found, other-return, other-order, not-declined) or contradicting the capture: Santi decides it by hand before decide",
+  },
+  {
     // F-R4-1 (plan 2026-12-24 M1): what each carrier says about each captured
     // parcel, stored with stable ids; a physical disposition cites one.
     kind: "step",
@@ -212,10 +236,10 @@ export const CUTOVER_RUNBOOK: readonly RunbookStep[] = [
     kind: "step",
     id: "evidence-drift",
     sha: "f4@cutover",
-    runs: `${TSX} scripts/cutover-registrations.ts --phase carriers --write --json <carriers-recheck.json> (a fresh Correos read of every parcel, stored as read); then --phase verify --json <verify.json> (read-only: the captured population against the census now, both ways, every captured order re-read and compared with its capture, and every physical disposition's carrier evidence against every observation since — postcondition n)`,
+    runs: `${TSX} scripts/cutover-registrations.ts --phase carriers --write --json <carriers-recheck.json> (a fresh Correos read of every parcel, stored as read); then --phase verify --json <verify.json> (read-only: the captured population against the census now, both ways, every captured order re-read and compared with its capture, and every physical disposition's carrier evidence against every observation since — postcondition n); then --phase declined-cutoff --list ${DECLINED_LIST.file} --sha256 ${DECLINED_LIST.sha256} --json <declined-cutoff.json> (S3: the same pinned list read live again, every captured listed return disposed declined-request under its order)`,
     needs: [M.m0018],
     before: M.m0019,
-    checks: "exit 0: every census order captured, no captured order left the census, no drift (refresh-owned Amphora fields excluded, lib/parcels/cutover.ts DRIFT_FACTS; a registered or disposed Shopify return still has the status it was decided on; postcondition n empty: no carrier observation contradicts a physical disposition and no newer matched Correos read shows other events)",
+    checks: "exit 0: every census order captured, no captured order left the census, no drift (refresh-owned Amphora fields excluded, lib/parcels/cutover.ts DRIFT_FACTS; a registered or disposed Shopify return still has the status it was decided on; postcondition n empty: no carrier observation contradicts a physical disposition and no newer matched Correos read shows other events; declined-cutoff: every listed return still DECLINED live and each captured one disposed declined-request — not-disposed otherwise)",
     aborts: "any drifted order: Santi decides it by hand (R5-D2 = A) before 0019",
   },
   migration(M.m0019, "exit 0 (every open shortfall bound)", "an open shortfall is unbound: back to import-record"),

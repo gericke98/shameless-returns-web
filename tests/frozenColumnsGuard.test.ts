@@ -280,8 +280,8 @@ export const MIRROR_ALLOWED: Record<string, Allowed> = {
   },
   // ── F4 merge Rev 7.1 change 3 ──
   [join("lib", "parcels", "dispositions.ts")]: {
-    read: ["return_id"],
-    why: "a row decision's target must equal the row as persisted (its Shopify return), and the evidence copies it",
+    read: ["confirmed", "return_id"],
+    why: "a row decision's target must equal the row as persisted (its Shopify return), and the evidence copies it; F-R4-1 no-shopify-return (plan 2026-12-24 M2) refuses an order with any row the confirmation transaction projected (confirmed)",
   },
 };
 

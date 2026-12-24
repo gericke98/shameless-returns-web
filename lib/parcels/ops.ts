@@ -161,9 +161,10 @@ const ROW_LINE_COLUMNS: ReadonlySet<string> = new Set([
 /** Addendum A2: the order's legacy tracking attempt, from its frozen snapshot columns. */
 const orderTracking = (c: Record<string, unknown> | null | undefined): string => {
   if (!c || !c.locator) return "";
+  const submitted = c.tracking_submitted_at ? ` submitted ${c.tracking_submitted_at}` : "";
   const verified = c.tracking_verified_at ? ` verified ${c.tracking_verified_at} by ${c.tracking_verified_by ?? ""}` : "";
-  if (c.tracking_submission_id) return `attempt ${c.tracking_submission_id}${c.tracking_submitted_at ? ` submitted ${c.tracking_submitted_at}` : ""}${verified}`;
-  if (c.tracking_verified_by === "amphora" && c.tracking_verified_at) return `amphora-override${verified}`;
+  if (c.tracking_submission_id) return `attempt ${c.tracking_submission_id}${submitted}${verified}`;
+  if (c.tracking_verified_by === "amphora" && c.tracking_verified_at) return `amphora-override${submitted}${verified}`;
   return "";
 };
 

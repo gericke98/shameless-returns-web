@@ -1313,6 +1313,10 @@ describe("cutover-registrations — the decided cutover", () => {
       expect.objectContaining({ order_id: "420", submission_id: sub.id, nudge_stage: "0" }),
     ]);
     expect(await q(`SELECT count(*)::int AS n FROM shipment_effects WHERE kind = 'notify'`)).toEqual([{ n: 1 }]); // 200's historical only
+    // Codex P2-3: 400's attempt keeps its id and verification; with no submitted stamp, submitted_at falls back to the verification.
+    expect(await q(`SELECT id, state, decided_by, source, submitted_at = '2026-10-02T10:00:00Z'::timestamptz AS fallback,
+                           decided_at = '2026-10-02T10:00:00Z'::timestamptz AS decided FROM tracking_attempts WHERE id = $1`, [ATTEMPT_400]))
+      .toEqual([{ id: ATTEMPT_400, state: "verified", decided_by: "ops", source: "legacy_order", fallback: true, decided: true }]);
   });
 
   it("--write twice is identical (the import phase, at its boundary)", async () => {
@@ -1332,6 +1336,7 @@ describe("Addendum S2 = A: one parcel carries lines of several submissions; the 
   const ATTEMPT_930 = "93093093-0930-4930-8930-000000000930";
   const ATTEMPT_940 = "94094094-0940-4940-8940-000000000940";
   const ATTEMPT_950 = "95095095-0950-4950-8950-000000000950";
+  const ATTEMPT_960 = "96096096-0960-4960-8960-000000000960";
   afterEach(() => {
     for (const k of Object.keys(S2_DECIDED)) delete S2_DECIDED[k];
   });
@@ -1467,18 +1472,58 @@ describe("Addendum S2 = A: one parcel carries lines of several submissions; the 
 
   it("A4: a parcel whose carrier number contradicts the order's tracking is no destination — nothing imported, g lists it", async () => {
     await selfWithTicket("940", ATTEMPT_940, "OTHER940");
+    S2_DECIDED["940"] = () => ({ parcel: "940-1", method: "SELF", amphora: "RET 940", lead: gid("940a") });
     const { gate } = await cutOver();
     expect(await q(`SELECT locator FROM parcel_registrations WHERE order_id = '940'`)).toEqual([{ locator: "OTHER940" }]);
     expect(await q(`SELECT t.id FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id WHERE sh.order_id = '940'`)).toEqual([]);
     expect(gate.postconditions.g).toContainEqual(expect.objectContaining({ problem: "legacy attempt not imported", id: "940" }));
   });
 
-  it("A4: reconciled history — no submission recorded SELF takes tracking — carries no obligation (drizzle/0013's cohort)", async () => {
-    await selfWithTicket("950", ATTEMPT_950, "TRK950", "AMPHORA");
+  it("A4: reconciled history — the only submission recorded SELF is a reconciliation record, which takes no tracking — carries no obligation", async () => {
+    const sub = await selfWithTicket("950", ATTEMPT_950, "TRK950");
+    await q(`UPDATE return_submissions SET state = 'reconciled' WHERE id = $1`, [sub]);
+    await q(`UPDATE submission_lines SET submission_state = 'reconciled' WHERE submission_id = $1`, [sub]);
     S2_DECIDED["950"] = () => ({ parcel: "950-1", method: "AMPHORA", amphora: "RET 950", lead: gid("950a") });
     const { report } = await cutOver();
     expect(await q(`SELECT t.id FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id WHERE sh.order_id = '950'`)).toEqual([]);
-    expect(report.postconditions.g).toEqual([]);
+    expect(report.postconditions.g.filter((r: any) => r.id === "950")).toEqual([]);
+  });
+
+  it("A4 provenance (Codex P1-1): an Amphora number that replaced the customer's locator is not the customer's tracking — nothing imported, g lists it", async () => {
+    // The customer's verified attempt A survives an AMPHORA submission; Amphora's webhook then wrote ITS number (JJD960) into the order's locator.
+    await order("960", { method: "AMPHORA", locator: "JJD960", carrier: "DHP", attempt: ATTEMPT_960, verifiedBy: "ops" });
+    await row(961, "960", gid("960a"));
+    await row(962, "960", gid("960b"));
+    world.returns["960"] = [
+      { id: gid("960a"), status: "OPEN", lines: manifestOf([961]) },
+      { id: gid("960b"), status: "OPEN", lines: manifestOf([962]) },
+    ];
+    // The SELF return's Amphora ticket has no number; the AMPHORA return's record holds JJD960.
+    world.amphora.push({ ...record("RET 961", "960"), carrier: null, carrier_number: null, items: items("SKU-961") });
+    world.amphora.push({ ...record("RET 960", "960"), carrier: "DHP", carrier_number: "JJD960", items: items("SKU-962") });
+    await legacySubmission("960", [961], "refund", "SELF");
+    await legacySubmission("960", [962], "refund", "AMPHORA");
+    S2_DECIDED["960"] = (r) =>
+      r.subject_id === gid("960a") || r.subject_id === "RET 961"
+        ? { parcel: "960-S", method: "SELF", amphora: "RET 961", lead: gid("960a") }
+        : { parcel: "960-A", method: "AMPHORA", amphora: "RET 960", lead: gid("960b") };
+    const { gate } = await cutOver();
+    expect(await q(`SELECT t.id FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id WHERE sh.order_id = '960'`)).toEqual([]);
+    expect(gate.postconditions.g).toContainEqual(expect.objectContaining({ problem: "legacy attempt not imported", id: "960" }));
+  });
+
+  it("A4 (Codex P2-1): an attempt id already stored on another shipment is not inserted again — the record phase completes and g lists it", async () => {
+    // 970's snapshot names 400's attempt id: whichever order imports it first, the other is listed, nothing throws.
+    await order("970", { method: "SELF", locator: "TRK970", carrier: "NACEX", attempt: ATTEMPT_400 });
+    await row(971, "970", gid("970a"));
+    world.returns["970"] = [{ id: gid("970a"), status: "OPEN", lines: manifestOf([971]) }];
+    world.amphora.push({ ...record("RET 970", "970"), carrier: "NACEX", carrier_number: "TRK970", items: items("SKU-971") });
+    await legacySubmission("970", [971], "refund", "SELF");
+    const { gate } = await cutOver();
+    expect(await q(`SELECT count(*)::int AS n FROM tracking_attempts WHERE id = $1`, [ATTEMPT_400])).toEqual([{ n: 1 }]);
+    expect(gate.postconditions.g.filter((r: any) => r.problem === "legacy attempt not imported").map((r: any) => r.id)).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^(400|970)$/)])
+    );
   });
 
   it("A4: the imported attempt must keep what the order recorded — a verified attempt stored as under review does not satisfy g", async () => {

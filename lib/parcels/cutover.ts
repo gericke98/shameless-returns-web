@@ -73,7 +73,7 @@ import type { TrackingKey } from "@/lib/trackingUpdate";
 import { importLegacyParcel, recordLegacyParcel, type ManifestLine } from "./legacyParcel";
 import { settledRow } from "@/lib/settlement/settled";
 import { amphoraOrderIdFromShopifyId } from "@/lib/server/amphora";
-import { carrierDriftQuery } from "./carrierObservations";
+import { canonicalSql, carrierDriftQuery } from "./carrierObservations";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -509,8 +509,6 @@ export async function snapshotOrders(job: SystemTarget, orderIds: readonly strin
 /** A snapshot column (order_return_snapshots.order_columns) as text, over alias `os`. */
 const snap = (os: SQL, key: string) => sql`(${os}.order_columns ->> ${sql.raw(`'${key}'`)})`;
 
-const canonicalNumber = (x: SQL) => sql`nullif(upper(regexp_replace(coalesce(${x}, ''), '[^A-Za-z0-9]', '', 'g')), '')`;
-
 /**
  * Addendum A4 (plan 2026-12-24, S2 = A): the legacy attempt, ONE definition
  * for the importer (recordSelfAttempts) and postcondition (g), over a frozen
@@ -534,25 +532,38 @@ const attemptEvidence = (os: SQL) => sql`(${snap(os, "locator")} IS NOT NULL
  * None: nothing in the lifecycle can carry the attempt (reconciled, settled
  * outside the portal, or cancelled), so there is no obligation.
  */
-const attemptCandidates = (orderId: SQL) =>
-  sql`(SELECT count(*) FROM return_submissions s WHERE s.order_id = ${orderId} AND s.return_method = 'SELF' AND ${takesTracking(sql`s`)})`;
-const attemptOwner = (orderId: SQL) => sql`(
-  SELECT CASE WHEN count(*) = 1 THEN (array_agg(s.id))[1] END FROM return_submissions s
-   WHERE s.order_id = ${orderId} AND s.return_method = 'SELF' AND ${takesTracking(sql`s`)})`;
+const candidateWhere = (orderId: SQL) => sql`s.order_id = ${orderId} AND s.return_method = 'SELF' AND ${takesTracking(sql`s`)}`;
+const attemptCandidates = (orderId: SQL) => sql`(SELECT count(*) FROM return_submissions s WHERE ${candidateWhere(orderId)})`;
+const attemptOwner = (orderId: SQL) =>
+  sql`(SELECT CASE WHEN count(*) = 1 THEN (array_agg(s.id))[1] END FROM return_submissions s WHERE ${candidateWhere(orderId)})`;
 
 /**
  * The DESTINATION: the single candidate's OWN live shipment, in a SELF lane
  * (lib/lifecycle/selfNotices.ts `selfLaneHolds`, over `sh`), whose
- * registration holds no other carrier number than the evidence's (a later
- * provider number in the order's slot contradicts it: never imported). Two
- * candidates, or no such shipment: none.
+ * registration holds no other carrier number than the evidence's. PROVENANCE
+ * (Codex code review P1-1): main's Amphora webhook replaces the order's
+ * locator with an Amphora number while keeping the attempt id when the order's
+ * method was overwritten away from SELF, so the snapshot's (id, locator) pair
+ * can join a customer's attempt to a provider's number. Every provider number
+ * of the order is captured (postcondition c places every Amphora record and
+ * label): an evidence locator that is the number of a captured Amphora record
+ * or label NOT in the destination's own registration is a provider's number,
+ * and the attempt has no destination. Two candidates, no such shipment, or a
+ * contradiction: none (g lists it).
  */
 const attemptDestination = (os: SQL) => sql`(
   SELECT sh.id FROM return_shipments sh
     LEFT JOIN parcel_registrations reg ON reg.id = sh.registration_id
    WHERE sh.order_id = ${os}.order_id AND sh.submission_id = ${attemptOwner(sql`${os}.order_id`)}
      AND sh.cancelled_at IS NULL AND ${selfLaneHolds}
-     AND (${canonicalNumber(sql`reg.locator`)} IS NULL OR ${canonicalNumber(sql`reg.locator`)} = ${canonicalNumber(snap(os, "locator"))}))`;
+     AND (${canonicalSql(sql`reg.locator`)} IS NULL OR ${canonicalSql(sql`reg.locator`)} = ${canonicalSql(snap(os, "locator"))})
+     AND NOT EXISTS (
+       SELECT 1 FROM cutover_evidence x
+        WHERE x.order_id = ${os}.order_id
+          AND ((x.subject_kind = 'amphora_record' AND ${canonicalSql(sql`x.payload ->> 'carrier_number'`)} = ${canonicalSql(snap(os, "locator"))}
+                AND x.subject_id IS DISTINCT FROM reg.amphora_return_id)
+            OR (x.subject_kind = 'label' AND ${canonicalSql(sql`x.payload ->> 'trackingNumber'`)} = ${canonicalSql(snap(os, "locator"))}
+                AND NOT EXISTS (SELECT 1 FROM return_labels l WHERE l.id::text = x.subject_id AND l.registration_id = reg.id)))))`;
 
 /** The attempt the importer writes, field by field (what (g) requires one stored attempt to equal). */
 const attemptExpected = (os: SQL) => ({
@@ -568,7 +579,7 @@ const attemptMatches = (t: SQL, os: SQL) => {
   return sql`((CASE WHEN ${snap(os, "tracking_submission_id")} IS NULL THEN true ELSE ${t}.id = ${snap(os, "tracking_submission_id")}::uuid END)
     AND ${t}.source = ${e.source} AND ${t}.state = ${e.state} AND ${t}.decided_by IS NOT DISTINCT FROM ${e.decidedBy}
     AND ${t}.submitted_at = ${e.submittedAt} AND ${t}.decided_at IS NOT DISTINCT FROM ${e.decidedAt}
-    AND ${canonicalNumber(sql`${t}.locator`)} = ${canonicalNumber(snap(os, "locator"))})`;
+    AND ${canonicalSql(sql`${t}.locator`)} = ${canonicalSql(snap(os, "locator"))})`;
 };
 
 /**
@@ -613,7 +624,10 @@ export async function recordSelfAttempts(job: SystemTarget, orderIds: readonly s
         JOIN LATERAL (SELECT ${attemptDestination(os)} AS id) d ON d.id IS NOT NULL
        WHERE os.order_id = ${orderId} AND ${attemptEvidence(os)} AND ${snap(os, "locator")} = ${raw}
          AND ${snap(os, "carrier")} IS NOT NULL AND ${e.submittedAt} IS NOT NULL
-         AND NOT EXISTS (SELECT 1 FROM tracking_attempts t WHERE t.shipment_id = d.id)`);
+         AND NOT EXISTS (SELECT 1 FROM tracking_attempts t WHERE t.shipment_id = d.id)
+         -- Codex code review P2-1: the attempt's own id already stored (on any
+         -- shipment) is never inserted again; (g) lists it unless it IS the match.
+         AND NOT EXISTS (SELECT 1 FROM tracking_attempts t WHERE t.id = ${snap(os, "tracking_submission_id")}::uuid)`);
   }
 }
 

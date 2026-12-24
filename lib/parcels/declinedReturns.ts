@@ -118,7 +118,8 @@ export async function verifyDeclined(
                ${CAPTURED(sql`${orderId}::text`)} AS order_captured,
                (SELECT e.order_id FROM cutover_evidence e WHERE e.subject_kind = 'shopify_return' AND e.subject_id = ${entry.returnGid}) AS captured_under,
                (SELECT e.payload ->> 'status' FROM cutover_evidence e WHERE e.subject_kind = 'shopify_return' AND e.subject_id = ${entry.returnGid}) AS captured_status,
-               (SELECT d.disposition FROM parcel_dispositions d WHERE d.subject_kind = 'shopify_return' AND d.subject_id = ${entry.returnGid}) AS disposition`)
+               (SELECT d.disposition FROM parcel_dispositions d WHERE d.subject_kind = 'shopify_return' AND d.subject_id = ${entry.returnGid}) AS disposition,
+               (SELECT d.order_id FROM parcel_dispositions d WHERE d.subject_kind = 'shopify_return' AND d.subject_id = ${entry.returnGid}) AS disposed_under`)
     );
     const capturedUnder = local?.captured_under == null ? null : String(local.captured_under);
     const capturedStatus = local?.captured_status == null ? null : String(local.captured_status);
@@ -128,7 +129,10 @@ export async function verifyDeclined(
       census = "captured";
       if (capturedUnder !== orderId) refused.push(`captured-under-other-order:${capturedUnder}`);
       else {
+        // Codex code review P2-2: each local fact checked on its own, all under the listed order.
+        if (local?.order_captured !== true) refused.push(local?.in_census === true ? "in-census-not-captured" : "captured-without-marker");
         if (capturedStatus !== "DECLINED") refused.push(`captured-not-declined:${capturedStatus ?? "(none)"}`);
+        if (disposition !== null && String(local.disposed_under) !== orderId) refused.push(`disposed-under-other-order:${local.disposed_under}`);
         if (disposition !== null && disposition !== "declined-request") refused.push(`disposed-as:${disposition}`);
         if (disposition === null && stage === "cutoff") refused.push("not-disposed");
       }

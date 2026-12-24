@@ -156,7 +156,7 @@ export async function runDeclinedCli(
   if (values.phase !== "declined" && values.phase !== "declined-cutoff") throw new Error("--phase declined or declined-cutoff is required");
   const stage = values.phase === "declined" ? "evidence" : "cutoff";
   const refuse = (why: string) => ({ lines: [], errors: [`DECLINED REFUSED — ${why}; nothing read`], exitCode: 1 as const });
-  if (values.write || values.order) return refuse(`--phase ${values.phase} is read-only and checks the whole list (no --write, no --order)`);
+  if (values.write || values.order !== undefined) return refuse(`--phase ${values.phase} is read-only and checks the whole list (no --write, no --order)`);
   if (!values.list || !values.sha256) return refuse("--list <tsv> and --sha256 <hex> (the reviewed list as the runbook pins it) are required");
   const bytes = readFileSync(values.list);
   const actual = createHash("sha256").update(bytes).digest("hex");

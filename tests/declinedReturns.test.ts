@@ -198,6 +198,34 @@ describe("verifyDeclined", () => {
     expect(cutoff.outcomes.map((o) => o.refused)).toEqual([["not-disposed"], [], ["captured-return-missing"]]);
   });
 
+  it("Codex P2-2: a capture without its order's marker, and a disposition recorded under another order, are refused", async () => {
+    const { parseDeclinedList, verifyDeclined } = await mod();
+    const parsed = parseDeclinedList(tsv(line(1, 11), line(2, 22)));
+    if (!parsed.ok) throw new Error("fixture");
+    live = { [R(11)]: { status: "DECLINED", orderGid: O(1) }, [R(22)]: { status: "DECLINED", orderGid: O(2) } };
+    for (const o of ["1", "2"]) {
+      await q(`INSERT INTO orders (id, order_number) VALUES ($1, $2)`, [o, `#${o}`]);
+      await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64) VALUES ($1, $2, 'x')`, [o, `PQ${o}`]);
+      await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ($1, 'shopify_return', $2, '{"status":"DECLINED"}')`, [o, R(Number(o) * 11)]);
+    }
+    // 1: its return captured, the order's capture marker absent. 2: marked, disposed declined-request under order 9.
+    await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ('2', 'order_returns', '2', '{}')`);
+    await q(`ALTER TABLE parcel_dispositions DISABLE TRIGGER ALL`);
+    await q(`INSERT INTO parcel_dispositions (decision_id, decision, order_id, subject_kind, subject_id, disposition, decided_by, evidence)
+             VALUES (gen_random_uuid(), '{}', '9', 'shopify_return', $1, 'declined-request', 'santi', '{}')`, [R(22)]);
+    await q(`ALTER TABLE parcel_dispositions ENABLE TRIGGER ALL`);
+    const report = await verifyDeclined(providers, parsed.entries, "cutoff");
+    expect(report.outcomes.map((o) => o.refused)).toEqual([["in-census-not-captured", "not-disposed"], ["disposed-under-other-order:9"]]);
+  });
+
+  it("an answer for another return is refused (other-return)", async () => {
+    const { parseDeclinedList, verifyDeclined } = await mod();
+    const parsed = parseDeclinedList(tsv(line(1, 11)));
+    if (!parsed.ok) throw new Error("fixture");
+    const wrongId = { returnById: async () => ({ ok: true as const, value: { returnGid: R(12), status: "DECLINED", orderGid: O(1) } }) };
+    expect((await verifyDeclined(wrongId, parsed.entries)).outcomes[0].refused).toEqual([`other-return:${R(12)}`]);
+  });
+
   it("a listed return captured under ANOTHER order is refused", async () => {
     const { parseDeclinedList, verifyDeclined } = await mod();
     const parsed = parseDeclinedList(tsv(line(1, 11)));
@@ -230,6 +258,7 @@ describe("cutover-registrations --phase declined (the runbook's CLI)", () => {
     expect(wrong.errors.join(" ")).toMatch(/sha256/);
     expect((await runWith(["--phase", "declined", "--list", path, "--sha256", sha(text), "--write"])).exitCode).toBe(1);
     expect((await runWith(["--phase", "declined", "--list", path, "--sha256", sha(text), "--order", "1"])).exitCode).toBe(1);
+    expect((await runWith(["--phase", "declined", "--list", path, "--sha256", sha(text), "--order", ""])).exitCode).toBe(1);
     expect(reads).toBe(0);
   });
 

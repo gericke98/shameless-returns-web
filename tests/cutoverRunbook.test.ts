@@ -134,6 +134,18 @@ describe("the F4 cutover runbook (D1-A)", () => {
     }
   });
 
+  it("F-R4-3: the pause freezes the Shopify admin for people and agents too, and resume records who released it", () => {
+    const step = (id: string) => CUTOVER_RUNBOOK[stepAt(id)] as Extract<RunbookStep, { kind: "step" }>;
+    const pause = step("pause");
+    expect(pause.checks).toMatch(/no person, agent \(the shameless-agent session included\) or automation acts in the Shopify admin or the Admin API/);
+    expect(pause.checks).toMatch(/acknowledg/);
+    expect(pause.checks).toMatch(/rehearsals too/);
+    expect(pause.aborts).toMatch(/abort and restart from a fresh capture/);
+    const resume = step("resume");
+    expect(resume.runs).toMatch(/release the Shopify freeze/);
+    expect(resume.checks).toMatch(/who released the freeze/);
+  });
+
   it("plan 2026-12-23 §5.7 (D2): the activation inventory states what revoking the standing approval does and does not do", () => {
     const step = CUTOVER_RUNBOOK[stepAt("activation-inventory")] as Extract<RunbookStep, { kind: "step" }>;
     expect(step.checks).toMatch(/sign an approved pickup version \(pickup-notice-proposals\) ONLY if it is meant to remain eligible/);

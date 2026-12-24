@@ -146,6 +146,16 @@ export function rowLocks(
 export const orderLock = (orderId: string): SQL => sql`SELECT id FROM orders WHERE id = ${orderId} FOR UPDATE`;
 
 /**
+ * F-R4-2 (plan 2026-12-24 M4): one carrier number, one live registration,
+ * across orders. Every writer that claims a number during the cutover (the
+ * order's decide write, the registration writer) takes this transaction-level
+ * advisory lock right after its order row lock, so two orders' claims of one
+ * number serialize; each re-checks the claim under it.
+ */
+export const CUTOVER_NUMBER_LOCK_KEY = 4242024122401;
+export const cutoverNumberLock = (): SQL => sql`SELECT pg_advisory_xact_lock(${CUTOVER_NUMBER_LOCK_KEY}::bigint)`;
+
+/**
  * Rev 7 B4: what a writer that decides on the published census holds until it
  * commits. SHARE conflicts with the publication's SHARE ROW EXCLUSIVE, so a
  * run is never published (nor the published one superseded) between a

@@ -731,7 +731,16 @@ export const parcelCensusRows = (run: SQL, orderId: string, returns: readonly st
      AND p.return_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(returns)}::jsonb))`;
 
 /** One informational `row` line of the decide sheet (R6-6), as printed. */
-export type CapturedReturnRow = { id: string; state: "refunded" | "done" | "open"; residual: string };
+export type CapturedReturnRow = {
+  id: string;
+  state: "refunded" | "done" | "open";
+  residual: string;
+  /** F-R4-2 (M5): the row's own identities, for the person placing it. */
+  returnGid: string;
+  returnLineItemId: string;
+  quantity: string;
+  ownerSubmission: string;
+};
 
 /**
  * R6-6: every local row claiming a captured return of its order, by order —
@@ -743,6 +752,10 @@ export async function capturedReturnRows(runId: string, only?: string): Promise<
   for (const r of rowsOf(
     await readQuery(sql`
       SELECT p.order_id, p.id, p.refunded IS TRUE AS refunded, c.admits, c.basis, c.cap_cents, c.class,
+             p.return_id, p.return_line_item_id, p.quantity,
+             (SELECT string_agg(DISTINCT sl.submission_id::text, ' ') FROM submission_lines sl
+                JOIN return_submissions s ON s.id = sl.submission_id
+               WHERE sl.productsorder_id = p.id AND ${holdsRow(sql`s`, sql`sl`, sql`p`)}) AS owner,
              EXISTS (SELECT 1 FROM settlement_operations o WHERE o.state = 'done' AND p.id = ANY (o.members)) AS done
         FROM productsorder p
         JOIN cutover_evidence e ON e.subject_kind = 'shopify_return' AND e.subject_id = p.return_id AND e.order_id = p.order_id
@@ -757,6 +770,10 @@ export async function capturedReturnRows(runId: string, only?: string): Promise<
         id: String(r.id),
         state: r.refunded === true ? "refunded" : r.done === true ? "done" : "open",
         residual: r.class === null ? "" : r.admits === true ? `admits:${r.basis}:${r.cap_cents}` : `none:${r.class}`,
+        returnGid: String(r.return_id ?? ""),
+        returnLineItemId: String(r.return_line_item_id ?? ""),
+        quantity: String(r.quantity ?? ""),
+        ownerSubmission: r.owner ? String(r.owner) : "",
       },
     ]);
   }
@@ -1231,7 +1248,7 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
                           WHERE k.submission_id = s.id AND k.decided_by <> 'lifecycle' AND k.decision_id IS NULL))`,
   },
   c: {
-    what: "census (R3-2, Codex F7): every discovered return / Amphora record / label in EXACTLY one registration XOR one disposition; manifest ↔ the linked registration's parcel_lines both ways (incl. manifest lines with no local row)",
+    what: "census (R3-2, Codex F7): every discovered return / Amphora record / label in EXACTLY one registration XOR one disposition; manifest ↔ the linked registration's parcel_lines both ways (incl. manifest lines with no local row); no two live registrations share a carrier number (F-R4-2)",
     query: () => sql`
       WITH regs AS (
         -- the registration a return travels in: its links, and the decision
@@ -1301,6 +1318,13 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
                           WHERE regs.registration_id = l.registration_id
                             AND m.rli = l.shopify_return_line_item_id AND m.quantity = l.quantity)
       UNION ALL
+      -- F-R4-2 (M4): one carrier number, one live registration (any orders).
+      SELECT 'live registrations share a carrier number', a.locator, a.id::text || ' ' || b.id::text
+        FROM parcel_registrations a JOIN parcel_registrations b
+          ON a.id < b.id AND a.state = 'live' AND b.state = 'live'
+         AND nullif(upper(regexp_replace(coalesce(a.locator, ''), '[^A-Za-z0-9]', '', 'g')), '')
+           = nullif(upper(regexp_replace(coalesce(b.locator, ''), '[^A-Za-z0-9]', '', 'g')), '')
+      UNION ALL
       SELECT 'confirmed row claims a read return but is not in its manifest', p.return_id, p.id::text
         FROM productsorder p
        WHERE p.confirmed = true
@@ -1333,7 +1357,7 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
     query: () => sql`SELECT id FROM receipt_shortfalls WHERE resolved_at IS NULL AND registration_id IS NULL`,
   },
   g: {
-    what: "order with return state (RETURN_STATE) and no snapshot or no capture; SELF order with a locator and no attempt; notified order with no notification history",
+    what: "order with return state (RETURN_STATE) and no snapshot or no capture; SELF order with a locator and no attempt carrying it on a live SELF shipment; notified order with no notification history",
     query: () => sql`
       SELECT 'no snapshot' AS problem, o.id FROM orders o
        WHERE ${RETURN_STATE(sql`o`)}
@@ -1344,11 +1368,15 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
       SELECT 'census order not captured', o.id FROM orders o
        WHERE ${RETURN_STATE(sql`o`)} AND NOT ${CAPTURED(sql`o.id`)}
       UNION ALL
+      -- F-R4-2 (plan 2026-12-24, SELF): the attempt is the order's OWN tracking
+      -- (its canonical number) on one of its live SELF shipments — an unrelated
+      -- attempt of the order does not stand for it.
       SELECT 'SELF locator with no attempt', o.id FROM orders o
        WHERE o.return_method = 'SELF' AND o.locator IS NOT NULL
          AND EXISTS (SELECT 1 FROM return_shipments sh WHERE sh.order_id = o.id AND sh.method = 'SELF' AND sh.cancelled_at IS NULL)
          AND NOT EXISTS (SELECT 1 FROM tracking_attempts t JOIN return_shipments sh ON sh.id = t.shipment_id
-                          WHERE sh.order_id = o.id)
+                          WHERE sh.order_id = o.id AND sh.method = 'SELF' AND sh.cancelled_at IS NULL
+                            AND upper(regexp_replace(t.locator, '[^A-Za-z0-9]', '', 'g')) = upper(regexp_replace(o.locator, '[^A-Za-z0-9]', '', 'g')))
       UNION ALL
       SELECT 'notified order with no notification history', o.id FROM orders o
        WHERE ${NOTIFIED(sql`o`)}

@@ -33,7 +33,7 @@ import { eq, sql, type SQL } from "drizzle-orm";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import { orders, productsOrder } from "@/db/schema";
 import type { WriteCapability } from "@/lib/server/identity";
-import { censusReadLock, orderLock, rowHolders, rowLocks, withFrozenMembers } from "./locks";
+import { censusReadLock, cutoverNumberLock, orderLock, rowHolders, rowLocks, withFrozenMembers } from "./locks";
 import { decisionTouched, parcelCensusRows } from "./cutover";
 import { withFrozenReturnMethod } from "./frozenReturnMethod";
 import { ownerOfRow, standingReconciliations } from "@/lib/settlement/ledger";
@@ -59,7 +59,7 @@ export type ParcelDecisionPayload = {
   // a sheet cell says — see physicalFacts.
 };
 
-type PhysicalFacts = { locator: string | null; carrier: string | null; carrierUrl: string | null; status: string | null };
+export type PhysicalFacts = { locator: string | null; carrier: string | null; carrierUrl: string | null; status: string | null };
 
 /**
  * The registration's physical facts, by field authority (R3-4):
@@ -72,7 +72,13 @@ type PhysicalFacts = { locator: string | null; carrier: string | null; carrierUr
  *            the legacy SELF attempt keeps).
  * A named label or Amphora record with no evidence refuses the decision.
  */
-async function physicalFacts(orderId: string, payload: ParcelDecisionPayload): Promise<{ ok: true; facts: PhysicalFacts } | { ok: false; held: string }> {
+/** F-R4-2 (M4): the carrier numbers a parcel's subjects hold, beside the facts the writer resolves. */
+export type ParcelNumbers = { label: string | null; amphora: string | null; amphoraCarrier: string | null };
+
+export async function physicalFacts(
+  orderId: string,
+  payload: ParcelDecisionPayload
+): Promise<{ ok: true; facts: PhysicalFacts; numbers: ParcelNumbers } | { ok: false; held: string }> {
   let amphora: any = null;
   if (payload.amphoraReturnId) {
     const [row] = rowsOf(
@@ -94,19 +100,59 @@ async function physicalFacts(orderId: string, payload: ParcelDecisionPayload): P
   const order = (snap?.order_columns ?? {}) as Record<string, string | null>;
   const text = (v: unknown) => (v === null || v === undefined || String(v).trim() === "" ? null : String(v));
   const status = amphora ? text(amphora.internal_status) : null;
+  const numbers: ParcelNumbers = {
+    label: label ? text(label.tracking_number) : null,
+    amphora: amphora ? text(amphora.carrier_number) : null,
+    amphoraCarrier: amphora ? text(amphora.carrier) : null,
+  };
   if (payload.method === "CORREOS") {
     const locator = label ? label.tracking_number : text(order.locator);
-    return { ok: true, facts: { locator, carrier: "CORREOS", carrierUrl: null, status } };
+    return { ok: true, numbers, facts: { locator, carrier: "CORREOS", carrierUrl: null, status } };
   }
   if (payload.method === "AMPHORA" || amphora) {
     return {
       ok: true,
+      numbers,
       facts: amphora
         ? { locator: text(amphora.carrier_number), carrier: text(amphora.carrier), carrierUrl: text(amphora.carrier_url), status }
         : { locator: null, carrier: null, carrierUrl: null, status: null },
     };
   }
-  return { ok: true, facts: { locator: text(order.locator), carrier: text(order.carrier), carrierUrl: text(order.carrier_url), status: null } };
+  return { ok: true, numbers, facts: { locator: text(order.locator), carrier: text(order.carrier), carrierUrl: text(order.carrier_url), status: null } };
+}
+
+/** drizzle/0021's canonical carrier number (letters and digits, upper case), or null. */
+export const numberKey = (x: string | null | undefined): string | null => {
+  const s = (x ?? "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+  return s === "" ? null : s;
+};
+
+/**
+ * F-R4-2 (M4): what a parcel's reviewed method and its subjects' physical
+ * facts must agree on before anything immutable is written — or null.
+ *   parcel-method-mismatch:…   AMPHORA names its Amphora record; a label is a
+ *                              Correos label (its parcel is CORREOS, or AMPHORA
+ *                              through a record Correos carries); a CORREOS
+ *                              parcel's Amphora record is carried by Correos;
+ *                              a SELF parcel names no label.
+ *   parcel-numbers-disagree:…  the label's and the record's numbers differ, or
+ *                              the number the writer would register is neither.
+ */
+export function parcelPhysicalProblem(payload: ParcelDecisionPayload, numbers: ParcelNumbers, facts: PhysicalFacts): string | null {
+  const recordCarrier = numberKey(numbers.amphoraCarrier);
+  if (payload.method === "AMPHORA" && !payload.amphoraReturnId) return "parcel-method-mismatch:AMPHORA-without-amphora-record";
+  if (payload.method === "SELF" && payload.labelId !== null) return "parcel-method-mismatch:SELF-with-label";
+  if (payload.method === "CORREOS" && payload.amphoraReturnId && recordCarrier !== "CORREOS") {
+    return `parcel-method-mismatch:CORREOS-record-carried-by-${numbers.amphoraCarrier ?? "nobody"}`;
+  }
+  if (payload.method === "AMPHORA" && payload.labelId !== null && recordCarrier !== "CORREOS") {
+    return `parcel-method-mismatch:label-with-record-carried-by-${numbers.amphoraCarrier ?? "nobody"}`;
+  }
+  const held = Array.from(new Set([numberKey(numbers.label), numberKey(numbers.amphora)].filter((x): x is string => x !== null)));
+  if (held.length > 1) return `parcel-numbers-disagree:${held.join("/")}`;
+  const resolved = numberKey(facts.locator);
+  if (held.length === 1 && resolved !== held[0]) return `parcel-numbers-disagree:${held[0]}/${resolved ?? "none"}`;
+  return null;
 }
 
 /** The manifest of one Shopify return as the cutover read it by id (`cutover_evidence`). */
@@ -296,6 +342,10 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
   const physical = await physicalFacts(orderId, payload);
   if (!physical.ok) return physical;
   const facts = physical.facts;
+  // F-R4-2 (M4): the method and the subjects' numbers agree (as at decide).
+  const physicalProblem = parcelPhysicalProblem(payload, physical.numbers, facts);
+  if (physicalProblem) return { ok: false, held: physicalProblem };
+  const key = numberKey(facts.locator);
   const settled = await settledRows(ids);
 
   // The registration (one per decision): found again on a rerun.
@@ -380,6 +430,17 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
       // their shipments, the parcels (the rows' live ones and this
       // decision's), then the rows themselves.
       orderLock(orderId),
+      // F-R4-2 (M4): one carrier number, one live registration — claims of a
+      // number serialize across orders; checked again under the lock.
+      cutoverNumberLock(),
+      sql`SELECT assert_true(NOT (d.evidence ? 'number_key') OR d.evidence ->> 'number_key' IS NOT DISTINCT FROM ${key},
+                             ${`physical-facts-changed:decision:${decisionId}`})
+            FROM parcel_decisions d WHERE d.id = ${decisionId}`,
+      sql`SELECT assert_true(${key}::text IS NULL OR NOT EXISTS (
+            SELECT 1 FROM parcel_registrations r
+             WHERE r.state = 'live' AND r.id <> ${registrationId}::uuid
+               AND nullif(upper(regexp_replace(coalesce(r.locator, ''), '[^A-Za-z0-9]', '', 'g')), '') = ${key}),
+            ${`locator-registered:${key}`})`,
       ...rowLocks(ids, holders, [registrationId]),
       // Rev 7.1 change 4: under the order lock, no subject this decision names
       // is disposed (a disposition and a registration exclude each other —
@@ -462,6 +523,12 @@ async function legacyParcel(cap: WriteCapability, decisionId: string, schema: Wr
       payload.labelId !== null
         ? sql`UPDATE return_labels SET registration_id = ${registrationId}
                WHERE id = ${payload.labelId} AND order_id = ${orderId} AND registration_id IS NULL`
+        : sql`SELECT 1`,
+      // F-R4-2 (M4): the decided label ends bound to THIS registration.
+      payload.labelId !== null
+        ? sql`SELECT assert_true(EXISTS (SELECT 1 FROM return_labels WHERE id = ${payload.labelId} AND order_id = ${orderId}
+                                                                    AND registration_id = ${registrationId}::uuid),
+                                 ${`label-registered-elsewhere:${payload.labelId}`})`
         : sql`SELECT 1`,
     ]));
     // A submission came to hold one of the rows after the freeze: nothing

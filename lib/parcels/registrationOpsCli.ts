@@ -71,7 +71,7 @@ export async function runRegistrationOps(argv: readonly string[], mint: EntryMin
       result = `sheet written to ${v.out}`;
       break;
     case "decide":
-      result = await ops.decide(job, readFileSync(need(v.file, "file"), "utf8"), by, write);
+      result = await ops.decide(job, readFileSync(need(v.file, "file"), "utf8"), by, { ...write, order: v.order });
       break;
     case "record":
       // After the cutover only (final schema): inside the pause the import phase records.

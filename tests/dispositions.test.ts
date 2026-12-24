@@ -286,6 +286,30 @@ describe("the one disposition contract on PGlite", () => {
     expect(await q(`SELECT count(*)::int AS n FROM parcel_decisions WHERE payload ->> 'kind' = 'link'`)).toEqual([{ n: 1 }]);
   });
 
+  it("F-R4-2 (M3): link places a return once — refused when another registration carries it or a pending decision names it; the dry run says the same", async () => {
+    const [regA, regB] = ["11111111-1111-4111-8111-00000000000a", "11111111-1111-4111-8111-00000000000b"];
+    const sub = "22222222-2222-4222-8222-000000000003";
+    for (const reg of [regA, regB]) {
+      await q(`INSERT INTO parcel_registrations (id, order_id, origin, status, email_locale, email_locale_basis) VALUES ($1, '100', 'lifecycle', 'PENDING', 'es', 'order-record')`, [reg]);
+    }
+    await q(`INSERT INTO return_submissions (id, order_id, state, provenance, tender, return_method, email_locale, email_locale_basis,
+               return_leg_cents, outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
+               stripe_charge_cents, waived_cents, owed_cents, residual_cents)
+             VALUES ($1, '100', 'cancelled', 'agreed', 'refund', 'CORREOS', 'es', 'request', 0,0,0,0,0,0,0,0,0,0)`, [sub]);
+    const { link } = await import("@/lib/parcels/ops");
+    const go = (reg: string, write: boolean) => link(sys as any, { registrationId: reg, submissionId: sub, shopifyReturnId: R2, by: "santi", evidence: "x" }, { write });
+    expect(await go(regA, true)).toMatch(/^linked/);
+    expect(await go(regB, false)).toBe(`refused: return-registered-elsewhere:${R2}`);
+    expect(await go(regB, true)).toBe(`refused: return-registered-elsewhere:${R2}`);
+    // A pending (recorded, unregistered) decision naming R1 holds it too.
+    await q(`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence) VALUES (gen_random_uuid(), '100', $1::jsonb, 'santi', '{}')`, [
+      JSON.stringify({ returns: [R1], method: "CORREOS", amphoraReturnId: null, labelId: null }),
+    ]);
+    const viaR1 = (write: boolean) => link(sys as any, { registrationId: regB, submissionId: sub, shopifyReturnId: R1, by: "santi", evidence: "x" }, { write });
+    expect(await viaR1(false)).toBe(`refused: return-in-pending-decision:${R1}`);
+    expect(await viaR1(true)).toBe(`refused: return-in-pending-decision:${R1}`);
+  });
+
   it("Q7: a notification decision names the mapped key it reviewed; bound XOR disposed; replay by id", async () => {
     await q(`INSERT INTO notification_history (order_id, key, nudge_stage, source) VALUES ('100', 'received', 0, 'orders')`);
     const d = decisionOf({ kind: "notification", order_id: "100", key: "received" }, "unbindable");
@@ -768,6 +792,44 @@ describe.skipIf(!pg16Available)("change 4 on PostgreSQL 16: the order lock seria
       orderId: "100", payload: { returns: [R2], method: "CORREOS", amphoraReturnId: null, labelId: null }, decidedBy: "santi", censusRunId: run, evidence: {},
     });
   const rejection = (r: PromiseSettledResult<unknown>) => (r.status === "rejected" ? String((r.reason as any)?.cause?.message ?? (r.reason as any)?.message) : null);
+
+  it("F-R4-2 (M4): a carrier number claimed by another order while a decide waits on the number lock refuses that decide", async () => {
+    // Order 200: one captured return and one captured label carrying PQ-7.
+    const R3 = "gid://shopify/Return/3";
+    await pg16.pool.query(
+      `INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price, quantity, changed,
+         action, confirmed, return_id, return_line_item_id, refunded, credit)
+       VALUES (3, '200', 'li-3', 'p', 't', 'M', 'v', '50.00', 1, false, 'DEVOLUCIÓN', true, $1, $2, false, false)`,
+      [R3, rli(3)]
+    );
+    await pg16.pool.query(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ('200', 'shopify_return', $1, $2::jsonb)`, [
+      R3, JSON.stringify({ orderGid: "gid://shopify/Order/200", status: "OPEN", lines: [{ returnLineItemId: rli(3), quantity: 1, sku: "SKU-3" }] }),
+    ]);
+    await pg16.pool.query(`INSERT INTO return_labels (id, order_id, tracking_number, pdf_base64) VALUES (8, '200', 'PQ-7', 'x')`);
+    await pg16.pool.query(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ('200', 'label', '8', '{"trackingNumber":"PQ-7"}')`);
+    const { recordOrderDecisions } = await import("@/lib/parcels/orderDecision");
+    const { CUTOVER_NUMBER_LOCK_KEY } = await import("@/lib/parcels/locks");
+    const decision = { decisionId: randomUUID(), payload: { returns: [R3], method: "CORREOS" as const, amphoraReturnId: null, labelId: 8 }, censusRunId: run, numberKey: "PQ7", evidence: {} };
+    const holder = await pg16.pool.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query(`SELECT pg_advisory_xact_lock($1::bigint)`, [CUTOVER_NUMBER_LOCK_KEY]);
+      const write = recordOrderDecisions(sys as any, "200", "santi", [decision]).then(() => "decided", (e) => String(e?.cause?.message ?? e?.message));
+      await lockWaiters(1);
+      // Meanwhile order 100's decision claiming the same number commits.
+      await holder.query(
+        `INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
+         VALUES (gen_random_uuid(), '100', $1::jsonb, 'santi', '{"number_key":"PQ7"}'::jsonb)`,
+        [JSON.stringify({ returns: [R1], method: "CORREOS", amphoraReturnId: null, labelId: null })]
+      );
+      await holder.query("COMMIT");
+      expect(await write).toBe("number-claimed:PQ7");
+    } finally {
+      await holder.query("ROLLBACK").catch(() => undefined);
+      holder.release();
+    }
+    expect((await pg16.pool.query(`SELECT count(*)::int AS n FROM parcel_decisions WHERE order_id = '200'`)).rows).toEqual([{ n: 0 }]);
+  }, 30_000);
 
   it("dispose then decide: the decision is refused (the disposition committed first)", async () => {
     const [d, c] = await inOrder(() => one(returnDecision(R2, "never-shipped")), decideR2);

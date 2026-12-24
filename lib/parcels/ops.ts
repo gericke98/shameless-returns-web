@@ -43,11 +43,15 @@ import {
   ownsItsLines,
 } from "@/lib/submissionStates";
 import { rowNotHeldBySettlement } from "@/lib/server/submissionScope";
-import { parcelCaptureProblem, recordParcelDecision, type ParcelDecisionPayload } from "./legacyParcel";
+import { numberKey, parcelPhysicalProblem, physicalFacts, type ParcelDecisionPayload } from "./legacyParcel";
+import { orderDecisionProblem, ordersWithUnplacedSubjects, pendingDecisionIds, recordOrderDecisions, type OrderParcelDecision } from "./orderDecision";
 import {
+  assertVerdict,
   bindLegacyPayment,
   bindNotificationHistory,
   capturedReturnRows,
+  decisionTerminal,
+  verdictNow,
   isMappedTrackingKey,
   notificationBindingRefusal,
   publishedCensusRun,
@@ -122,6 +126,18 @@ export const SHEET_COLUMNS = [
   "shopify_status",
   "row_state",
   "residual",
+  // F-R4-2 (plan 2026-12-24 M5): more facts, never read as a decision.
+  // `skus` (a Shopify return line: its manifest's SKUs), `order_locator` (the
+  // order's own tracking as the snapshot holds it), `recorded` (what already
+  // places the subject: `registration:<id>` or `disposition:<decision>:<value>`);
+  // on a `row` line its return, return line, quantity and owning submission.
+  "skus",
+  "order_locator",
+  "recorded",
+  "return_gid",
+  "return_line_item_id",
+  "quantity",
+  "owner_submission",
 ] as const;
 
 /**
@@ -129,7 +145,10 @@ export const SHEET_COLUMNS = [
  * row claiming a captured return) states facts. It is no subject: it carries
  * only these columns, and any other value on it is refused before grouping.
  */
-const ROW_LINE_COLUMNS: ReadonlySet<string> = new Set(["order_id", "subject_kind", "subject_id", "census_run_id", "row_state", "residual"]);
+const ROW_LINE_COLUMNS: ReadonlySet<string> = new Set([
+  "order_id", "subject_kind", "subject_id", "census_run_id", "row_state", "residual",
+  "return_gid", "return_line_item_id", "quantity", "owner_submission",
+]);
 
 const csvCell = (v: unknown) => {
   const s = v === null || v === undefined ? "" : String(v);
@@ -190,10 +209,23 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
   const runCell = census ? census.id : "";
   const evidence = rowsOf(
     await readQuery(sql`
-      SELECT order_id, subject_kind, subject_id, payload FROM cutover_evidence
-       WHERE subject_kind IN ('shopify_return', 'amphora_record', 'label')
-         ${order ? sql`AND order_id = ${order}` : sql``}
-       ORDER BY order_id, subject_kind, subject_id`)
+      SELECT e.order_id, e.subject_kind, e.subject_id, e.payload,
+             (SELECT s.order_columns ->> 'locator' FROM order_return_snapshots s WHERE s.order_id = e.order_id) AS order_locator,
+             (SELECT 'disposition:' || x.decision_id || ':' || x.disposition FROM parcel_dispositions x
+               WHERE x.subject_kind = e.subject_kind AND x.subject_id = e.subject_id) AS disposed,
+             CASE e.subject_kind
+               WHEN 'amphora_record' THEN (SELECT string_agg('registration:' || r.id, ' ') FROM parcel_registrations r
+                                            WHERE r.amphora_return_id = e.subject_id AND r.order_id = e.order_id AND r.superseded_at IS NULL)
+               WHEN 'label' THEN (SELECT 'registration:' || l.registration_id FROM return_labels l
+                                   JOIN parcel_registrations r ON r.id = l.registration_id AND r.superseded_at IS NULL
+                                  WHERE l.id::text = e.subject_id AND l.order_id = e.order_id)
+               ELSE (SELECT string_agg(DISTINCT 'registration:' || k.registration_id, ' ') FROM registration_links k
+                       JOIN parcel_registrations r ON r.id = k.registration_id AND r.superseded_at IS NULL
+                      WHERE k.shopify_return_id = e.subject_id AND r.order_id = e.order_id) END AS registered
+        FROM cutover_evidence e
+       WHERE e.subject_kind IN ('shopify_return', 'amphora_record', 'label')
+         ${order ? sql`AND e.order_id = ${order}` : sql``}
+       ORDER BY e.order_id, e.subject_kind, e.subject_id`)
   );
   const byOrder = new Map<string, any[]>();
   for (const e of evidence) byOrder.set(String(e.order_id), [...(byOrder.get(String(e.order_id)) ?? []), e]);
@@ -270,17 +302,20 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
     const label = items.find((i) => i.subject_kind === "label");
     const h = history.get(orderId);
     // Rev 7 B5: one fresh stable id per suggested parcel not decided yet (decide sheet).
+    // F-R4-2 (M5): an order of several subjects gets NO grouping suggestion —
+    // every subject line its own fresh id; the person groups them (one id on
+    // every line of a parcel). Never by position.
     const issued = new Map<string, string>();
-    const issuedId = (suggestion: string) => {
+    const issuedId = (key: string) => {
       if (stage !== "decide") return "";
-      if (!issued.has(suggestion)) issued.set(suggestion, randomUUID());
-      return issued.get(suggestion)!;
+      if (!issued.has(key)) issued.set(key, randomUUID());
+      return issued.get(key)!;
     };
     // A suggestion only while nothing is recorded about the history row.
     const historySuggestion = single && h && !h.registrationId && !h.disposed ? h.key : "";
-    items.forEach((item, n) => {
+    items.forEach((item) => {
       const recorded = decisions.get(`${orderId}|${item.subject_kind}:${item.subject_id}`) ?? null;
-      const suggestion = recorded ? recorded.sheetParcel : single ? `${orderId}-1` : `${orderId}-${n + 1}`;
+      const suggestion = recorded ? recorded.sheetParcel : single ? `${orderId}-1` : "";
       const ret = single ? amphora?.payload : item.subject_kind === "amphora_record" ? item.payload : null;
       // Suggested lane: an Amphora record → AMPHORA; a Correos label alone → CORREOS.
       const suggestedFacts = {
@@ -304,15 +339,18 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
           method: facts.method,
           amphora_return_id: facts.amphora,
           label_id: facts.label,
-          locator: item.subject_kind === "label" ? item.payload?.trackingNumber : "",
+          locator: item.subject_kind === "label" ? item.payload?.trackingNumber : item.subject_kind === "amphora_record" ? item.payload?.carrier_number : "",
           carrier: item.subject_kind === "label" ? "CORREOS" : ret?.carrier,
           status: ret?.internal_status,
           notification: boundHere ? h!.key : "",
-          decision_id: recorded ? recorded.id : issuedId(suggestion),
+          decision_id: recorded ? recorded.id : issuedId(single ? suggestion : `${item.subject_kind}:${item.subject_id}`),
           suggested_notification: historySuggestion,
           // A recorded decision keeps the run it was made on.
           census_run_id: census && recorded ? recorded.censusRunId : runCell,
           shopify_status: item.subject_kind === "shopify_return" ? item.payload?.status : "",
+          skus: item.subject_kind === "shopify_return" ? ((item.payload?.lines ?? []) as Array<{ sku?: string }>).map((l) => l.sku ?? "").join(" ") : "",
+          order_locator: item.order_locator ?? "",
+          recorded: item.disposed ?? item.registered ?? "",
         })
       );
     });
@@ -320,8 +358,7 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
     for (const sub of subs) {
       // R1-A7: a submission row names the decision of the parcel it is linked to.
       const recorded = sub.decisionId ? decisionById.get(sub.decisionId) ?? null : null;
-      const n = items.findIndex((i) => i.subject_kind === "shopify_return" && String(i.subject_id) === sub.returnId);
-      const suggestion = recorded ? recorded.sheetParcel : single ? `${orderId}-1` : n >= 0 ? `${orderId}-${n + 1}` : "";
+      const suggestion = recorded ? recorded.sheetParcel : single ? `${orderId}-1` : "";
       // P1-1: the recorded payment decision; a suggestion only while it is unbound.
       const suggested = stage === "bind" && !sub.payment && subs.length === 1 && payments.get(orderId)?.length === 1 ? payments.get(orderId)![0] : "";
       lines.push(
@@ -339,7 +376,12 @@ export async function sheet(opts: { stage: SheetStage; order?: string }): Promis
       );
     }
     for (const r of rowLines.get(orderId) ?? []) {
-      lines.push(cellsOf({ order_id: orderId, subject_kind: "row", subject_id: r.id, census_run_id: runCell, row_state: r.state, residual: r.residual }));
+      lines.push(
+        cellsOf({
+          order_id: orderId, subject_kind: "row", subject_id: r.id, census_run_id: runCell, row_state: r.state, residual: r.residual,
+          return_gid: r.returnGid, return_line_item_id: r.returnLineItemId, quantity: r.quantity, owner_submission: r.ownerSubmission,
+        })
+      );
     }
   }
   return lines.join("\n") + "\n";
@@ -396,10 +438,17 @@ export type DecideOutcome = OpOutcome & { parcel: string; orderId: string; decis
  * carries anything but its facts is refused here, before grouping, whether or
  * not it names a parcel — `decide` and `bind` alike.
  */
-function sheetParcels(text: string): { parcels: Map<string, Array<Record<(typeof SHEET_COLUMNS)[number], string>>>; informational: DecideOutcome[] } {
+function sheetParcels(text: string): {
+  parcels: Map<string, Array<Record<(typeof SHEET_COLUMNS)[number], string>>>;
+  informational: DecideOutcome[];
+  /** F-R4-2 (M3): every order with a subject line in the sheet, placed in a parcel or not. */
+  orders: Set<string>;
+} {
   const parcels = new Map<string, ReturnType<typeof parseSheet>>();
   const informational: DecideOutcome[] = [];
+  const orders = new Set<string>();
   for (const r of parseSheet(text)) {
+    if (r.subject_kind !== "row" && r.subject_kind !== "submission") orders.add(r.order_id);
     if (r.subject_kind === "row") {
       const carried = SHEET_COLUMNS.filter((c) => !ROW_LINE_COLUMNS.has(c) && r[c]);
       if (carried.length) {
@@ -408,7 +457,7 @@ function sheetParcels(text: string): { parcels: Map<string, Array<Record<(typeof
       }
     } else if (r.parcel) parcels.set(r.parcel, [...(parcels.get(r.parcel) ?? []), r]);
   }
-  return { parcels, informational };
+  return { parcels, informational, orders };
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -483,75 +532,159 @@ async function recordedDecisionOf(
  * The operator's sheet → decisions (F4 cutover B6, D1-A: deciding is
  * separated from recording and from binding). Rows sharing a `parcel` value
  * are ONE parcel: its Shopify returns, and at most one Amphora record, label,
- * method. One decision per parcel; a parcel whose rows disagree refuses.
- * Nothing is recorded here: inside the cutover pause the record phase
- * records every pending decision through the historical import writer
- * (`cutover-registrations --phase record --write`); after the cutover,
- * `record` does it through the live writer. drizzle/0018 schema only.
+ * method. Nothing is recorded here beyond the decisions: inside the cutover
+ * pause the record phase records every pending decision through the
+ * historical import writer (`cutover-registrations --phase record --write`);
+ * after the cutover, `record` does it through the live writer.
+ *
+ * F-R4-2 (plan 2026-12-24 M3/M4): per ORDER, atomically. An order's parcels
+ * are decided together or not at all (lib/parcels/orderDecision.ts: one
+ * verdict, one transaction): every captured subject of the order placed
+ * exactly once — in one of its parcels, disposed beforehand, or registered —
+ * each parcel's method and carrier numbers agreeing, and no carrier number
+ * claimed twice. A captured order with an unplaced subject that the sheet does
+ * not name at all is refused `order-omitted`. drizzle/0018 schema only.
  */
-export async function decide(job: SystemTarget, text: string, by: string, opts: { write: boolean }): Promise<DecideOutcome[]> {
+export async function decide(job: SystemTarget, text: string, by: string, opts: { write: boolean; order?: string }): Promise<DecideOutcome[]> {
   need(by, "--by");
-  const { parcels, informational } = sheetParcels(text);
+  const { parcels, informational, orders: sheetOrders } = sheetParcels(text);
   const out: DecideOutcome[] = [...informational];
+  // M3: the scope is explicit — every captured order, or the one --order — never the sheet's membership.
+  const inScope = (orderId: string) => !opts.order || orderId === opts.order;
+  for (const orderId of Array.from(sheetOrders)) {
+    if (inScope(orderId)) continue;
+    sheetOrders.delete(orderId);
+    const problem = `order-outside-scope:${orderId}`;
+    out.push({ parcel: "", orderId, decisionId: null, result: `refused: ${problem}`, refused: [problem] });
+  }
+  const byOrder = new Map<string, Array<[string, Array<Record<(typeof SHEET_COLUMNS)[number], string>>]>>();
   for (const [parcel, members] of Array.from(parcels)) {
+    const orderId = members[0].order_id;
+    if (!inScope(orderId)) continue;
+    byOrder.set(orderId, [...(byOrder.get(orderId) ?? []), [parcel, members]]);
+  }
+  for (const orderId of await ordersWithUnplacedSubjects(opts.order)) {
+    if (!sheetOrders.has(orderId)) {
+      const problem = `order-omitted:${orderId}`;
+      out.push({ parcel: "", orderId, decisionId: null, result: `refused: ${problem}`, refused: [problem] });
+    }
+  }
+  for (const orderId of Array.from(sheetOrders).sort()) {
+    if (byOrder.has(orderId)) continue;
+    // Named, but no parcel: its subjects must already be placed (disposed or registered).
+    const problem = await orderDecisionProblem(orderId, []);
+    out.push(
+      problem
+        ? { parcel: "", orderId, decisionId: null, result: `refused: ${problem}`, refused: [problem] }
+        : { parcel: "", orderId, decisionId: null, result: "nothing to decide", refused: [] }
+    );
+  }
+  for (const [orderId, group] of Array.from(byOrder)) out.push(...(await decideOrder(job, orderId, group, by, opts)));
+  return out;
+}
+
+async function decideOrder(
+  job: SystemTarget,
+  orderId: string,
+  group: Array<[string, Array<Record<(typeof SHEET_COLUMNS)[number], string>>]>,
+  by: string,
+  opts: { write: boolean }
+): Promise<DecideOutcome[]> {
+  type Planned = { parcel: string; members: Array<Record<(typeof SHEET_COLUMNS)[number], string>>; decision: OrderParcelDecision | null; problems: string[]; recorded: boolean };
+  const planned: Planned[] = [];
+  for (const [parcel, members] of group) {
+    const p: Planned = { parcel, members, decision: null, problems: [], recorded: false };
+    planned.push(p);
     const decided = payloadOf(members);
     if (!decided.ok) {
-      out.push({ parcel, orderId: decided.orderId, decisionId: null, result: `refused: ${decided.problems.join("; ")}`, refused: decided.problems });
+      p.problems.push(...decided.problems);
       continue;
     }
-    const { orderId, payload } = decided;
-    // Rev 7 B4: the census run the person reviewed — carried from the sheet,
-    // one per parcel; the writer refuses it unless it is the published run.
+    const { payload } = decided;
+    // Rev 7 B4: the census run the person reviewed — carried from the sheet, one per parcel.
     const runs = distinct(members, "census_run_id");
     if (runs.length !== 1 || members.some((m) => !m.census_run_id)) {
-      const problem = `census_run_id: one published census run on every row of the parcel (found ${runs.join(", ") || "none"})`;
-      out.push({ parcel, orderId, decisionId: null, result: `refused: ${problem}`, refused: [problem] });
+      p.problems.push(`census_run_id: one published census run on every row of the parcel (found ${runs.join(", ") || "none"})`);
       continue;
     }
-    const refuse = (problems: string[]) =>
-      out.push({ parcel, orderId, decisionId: null, result: `refused: ${problems.join("; ")}`, refused: problems });
     // Rev 7 B5 (rule 4): the decision's identity is the id its rows carry.
     const ids = distinct(members, "decision_id");
     if (ids.length !== 1 || members.some((m) => !m.decision_id) || !UUID.test(ids[0])) {
-      refuse([`decision_id: one stable id (a uuid) on every row of the parcel (found ${ids.join(", ") || "none"})`]);
+      p.problems.push(`decision_id: one stable id (a uuid) on every row of the parcel (found ${ids.join(", ") || "none"})`);
+      continue;
+    }
+    // M4: the parcel's subject lines ARE its record and label (no subject joins a parcel it does not name).
+    const named = (kind: string) => members.filter((m) => m.subject_kind === kind).map((m) => m.subject_id).sort();
+    const expectRecord = payload.amphoraReturnId ? [payload.amphoraReturnId] : [];
+    const expectLabel = payload.labelId !== null ? [String(payload.labelId)] : [];
+    if (JSON.stringify(named("amphora_record")) !== JSON.stringify(expectRecord) || JSON.stringify(named("label")) !== JSON.stringify(expectLabel)) {
+      p.problems.push(`parcel-subject-mismatch:${parcel}`);
       continue;
     }
     const [recorded] = rowsOf(await readQuery(sql`SELECT evidence -> 'census' ->> 'run_id' AS run_id FROM parcel_decisions WHERE id = ${ids[0]}::uuid`));
     if (recorded) {
       // A replay: the id names the decision; everything else must equal it.
+      p.recorded = true;
       const { decisionId, problems } = await recordedDecisionOf(parcel, members, orderId, payload);
       if (String(recorded.run_id) !== runs[0]) problems.push(`decision ${ids[0]} was recorded on census run ${recorded.run_id}, not ${runs[0]}`);
-      if (problems.length) refuse(problems);
-      else out.push({ parcel, orderId, decisionId, result: "decided", refused: [] });
+      p.problems.push(...problems);
+      p.decision = { decisionId: decisionId ?? ids[0], payload, censusRunId: runs[0], numberKey: null, evidence: {} };
       continue;
     }
-    if (!opts.write) {
-      const [{ problem }] = rowsOf(await readQuery(sql`SELECT ${parcelCaptureProblem(orderId, payload.returns)} AS problem`));
-      if (problem) refuse([String(problem)]);
-      else out.push({ parcel, orderId, decisionId: null, result: `would decide ${JSON.stringify(payload)} on census run ${runs[0]}`, refused: [] });
+    const physical = await physicalFacts(orderId, payload);
+    if (!physical.ok) {
+      p.problems.push(physical.held);
       continue;
     }
-    try {
-      const decisionId = await recordParcelDecision(job as any, {
-        decisionId: ids[0],
-        orderId,
-        payload,
-        decidedBy: by,
-        censusRunId: runs[0],
-        evidence: { sheetParcel: parcel, subjects: members.map((m) => `${m.subject_kind}:${m.subject_id}`), note: distinct(members, "evidence_note") },
-      });
-      out.push({ parcel, orderId, decisionId, result: "decided", refused: [] });
-    } catch (error: any) {
-      // A named refusal of the writer (a subject not of this order or
-      // disposed, a return not open, a manifest mismatch, the census), or the
-      // id taken meanwhile by another order's decision.
-      const pg = error?.cause?.code ? error.cause : error;
-      if (pg?.code === "RG001") refuse([String(pg.message)]);
-      else if (pg?.code === "23505" && pg?.constraint === "parcel_decisions_pkey") refuse([`decision-id-reused:${ids[0]}`]);
-      else throw error;
+    const physicalProblem = parcelPhysicalProblem(payload, physical.numbers, physical.facts);
+    if (physicalProblem) {
+      p.problems.push(physicalProblem);
+      continue;
     }
+    p.decision = {
+      decisionId: ids[0],
+      payload,
+      censusRunId: runs[0],
+      numberKey: numberKey(physical.facts.locator),
+      evidence: { sheetParcel: parcel, subjects: members.map((m) => `${m.subject_kind}:${m.subject_id}`), note: distinct(members, "evidence_note") },
+    };
   }
-  return out;
+  /** Every parcel of the order refused: its own problems, or why the order as a whole was not decided. */
+  const refuseAll = (problemOf: (p: Planned) => string): DecideOutcome[] =>
+    planned.map((p) => {
+      const problems = problemOf(p).split("; ");
+      return { parcel: p.parcel, orderId, decisionId: null, result: `refused: ${problems.join("; ")}`, refused: problems };
+    });
+  const first = planned.find((p) => p.problems.length > 0);
+  // The order is decided whole or not at all.
+  if (first) return refuseAll((p) => (p.problems.length ? p.problems.join("; ") : `order-not-decided:${orderId}:${first.parcel}`));
+  if (planned.every((p) => p.recorded)) {
+    // The whole order replays (every id names its decision, exactly as recorded).
+    return planned.map((p) => ({ parcel: p.parcel, orderId, decisionId: p.decision!.decisionId, result: "decided", refused: [] }));
+  }
+  if (planned.some((p) => p.recorded)) return refuseAll(() => `order-partly-decided:${orderId}`);
+  if ((await pendingDecisionIds(orderId)).length > 0) return refuseAll(() => `order-already-decided:${orderId}`);
+  const keys = planned.map((p) => p.decision!.numberKey).filter((k): k is string => k !== null);
+  const shared = keys.find((k, i) => keys.indexOf(k) !== i);
+  if (shared) return refuseAll(() => `parcel-number-shared:${shared}`);
+  const decisions = planned.map((p) => p.decision!);
+  if (!opts.write) {
+    const problem = await orderDecisionProblem(orderId, decisions);
+    if (problem) return refuseAll(() => problem);
+    return planned.map((p) => ({
+      parcel: p.parcel, orderId, decisionId: null, result: `would decide ${JSON.stringify(p.decision!.payload)} on census run ${p.decision!.censusRunId}`, refused: [],
+    }));
+  }
+  try {
+    await recordOrderDecisions(job as any, orderId, by, decisions);
+    return planned.map((p) => ({ parcel: p.parcel, orderId, decisionId: p.decision!.decisionId, result: "decided", refused: [] }));
+  } catch (error: any) {
+    // A named refusal of the order verdict under the locks, or an id taken meanwhile by another order's decision.
+    const pg = error?.cause?.code ? error.cause : error;
+    if (pg?.code === "RG001") return refuseAll(() => String(pg.message));
+    if (pg?.code === "23505" && pg?.constraint === "parcel_decisions_pkey") return refuseAll(() => `decision-id-reused:${orderId}`);
+    throw error;
+  }
 }
 
 /** After the cutover (final schema): every pending decision recorded through the LIVE writer. */
@@ -681,6 +814,39 @@ export async function bind(job: SystemTarget, text: string, by: string, opts: { 
 
 // ── link / dispose / allocate / awaiting ─────────────────────────────────────
 
+/**
+ * The refusal predicate of `link` as ONE expression (null: it would link): the
+ * registration still live; the submission this order's; the return captured
+ * under this order, not disposed, travelling in no OTHER registration and named
+ * by no pending decision (F-R4-2: a return is placed exactly once); not
+ * already linked to this parcel.
+ */
+function linkVerdict(input: { registrationId: string; submissionId: string; shopifyReturnId: string }, orderId: string): SQL {
+  const gid = input.shopifyReturnId;
+  const rules: Array<[SQL, string]> = [
+    [sql`EXISTS (SELECT 1 FROM parcel_registrations r WHERE r.id = ${input.registrationId} AND r.order_id = ${orderId} AND r.state = 'live')`,
+      `registration-not-live:${input.registrationId}`],
+    [sql`EXISTS (SELECT 1 FROM return_submissions s WHERE s.id = ${input.submissionId} AND s.order_id = ${orderId})`, `submission-not-of-order:${input.submissionId}`],
+    [sql`EXISTS (SELECT 1 FROM cutover_evidence e WHERE e.subject_kind = 'shopify_return' AND e.subject_id = ${gid} AND e.order_id = ${orderId})`,
+      `subject-not-of-order:shopify_return:${gid}`],
+    [sql`NOT EXISTS (SELECT 1 FROM parcel_dispositions x WHERE x.subject_kind = 'shopify_return' AND x.subject_id = ${gid})`, `subject-disposed:shopify_return:${gid}`],
+    [sql`NOT EXISTS (SELECT 1 FROM registration_links k JOIN parcel_registrations r ON r.id = k.registration_id
+                      WHERE k.shopify_return_id = ${gid} AND r.order_id = ${orderId} AND r.superseded_at IS NULL AND r.id <> ${input.registrationId}::uuid)
+         AND NOT EXISTS (SELECT 1 FROM parcel_registrations r JOIN parcel_decisions d ON d.id = r.decision_id
+                          WHERE r.order_id = ${orderId} AND r.superseded_at IS NULL AND r.id <> ${input.registrationId}::uuid
+                            AND jsonb_typeof(d.payload -> 'returns') = 'array' AND (d.payload -> 'returns') ? ${gid})`,
+      `return-registered-elsewhere:${gid}`],
+    [sql`NOT EXISTS (SELECT 1 FROM parcel_decisions pd
+                      WHERE pd.order_id = ${orderId} AND pd.payload ? 'method' AND (pd.payload -> 'returns') ? ${gid}
+                        AND NOT EXISTS (SELECT 1 FROM parcel_registrations r WHERE r.decision_id = pd.id)
+                        AND NOT ${decisionTerminal(sql`pd`)})`,
+      `return-in-pending-decision:${gid}`],
+    [sql`NOT EXISTS (SELECT 1 FROM registration_links k WHERE k.registration_id = ${input.registrationId} AND k.submission_id = ${input.submissionId})`,
+      `already-linked:${input.registrationId}:${input.submissionId}`],
+  ];
+  return sql`(SELECT CASE ${sql.join(rules.map(([ok, why]) => sql`WHEN (${ok}) IS NOT TRUE THEN ${why}`), sql` `)} END)`;
+}
+
 /** Join a submission to an existing live parcel (an operator decision, with its Shopify return). */
 export async function link(
   job: SystemTarget,
@@ -691,7 +857,12 @@ export async function link(
   need(input.evidence, "--evidence");
   const [reg] = rowsOf(await readQuery(sql`SELECT id, order_id, state FROM parcel_registrations WHERE id = ${input.registrationId}`));
   if (!reg || reg.state !== "live") return `refused: registration ${input.registrationId} is not live`;
-  if (!opts.write) return `would link submission ${input.submissionId} to ${input.registrationId}`;
+  // F-R4-2 (M3): ONE verdict — the dry run reads it, the write asserts it under the locks.
+  const verdict = linkVerdict(input, String(reg.order_id));
+  if (!opts.write) {
+    const problem = await verdictNow(verdict);
+    return problem ? `refused: ${problem}` : `would link submission ${input.submissionId} to ${input.registrationId}`;
+  }
   const decisionId = randomUUID();
   let linked: Awaited<ReturnType<typeof withFrozenMembers<unknown>>>;
   try {
@@ -702,25 +873,9 @@ export async function link(
     // counts this link as membership — subjectRegistrations).
     orderLock(String(reg.order_id)),
     ...registrationLocks(input.registrationId, members),
-    // Review P1-6: the facts read before the locks, re-checked under them — the
-    // registration is still live (a cancellation may have won meanwhile), the
-    // submission is this order's, and it is not already linked to this parcel
-    // (an existing link is refused, never answered with a new decision).
-    sql`SELECT assert_true(EXISTS (SELECT 1 FROM parcel_registrations r
-                                    WHERE r.id = ${input.registrationId} AND r.order_id = ${reg.order_id} AND r.state = 'live'),
-                           ${`registration-not-live:${input.registrationId}`})`,
-    sql`SELECT assert_true(EXISTS (SELECT 1 FROM return_submissions s WHERE s.id = ${input.submissionId} AND s.order_id = ${reg.order_id}),
-                           ${`submission-not-of-order:${input.submissionId}`})`,
-    sql`SELECT assert_true(EXISTS (SELECT 1 FROM cutover_evidence e
-                                    WHERE e.subject_kind = 'shopify_return' AND e.subject_id = ${input.shopifyReturnId}
-                                      AND e.order_id = ${reg.order_id}),
-                           ${`subject-not-of-order:shopify_return:${input.shopifyReturnId}`})`,
-    sql`SELECT assert_true(NOT EXISTS (SELECT 1 FROM parcel_dispositions x
-                                        WHERE x.subject_kind = 'shopify_return' AND x.subject_id = ${input.shopifyReturnId}),
-                           ${`subject-disposed:shopify_return:${input.shopifyReturnId}`})`,
-    sql`SELECT assert_true(NOT EXISTS (SELECT 1 FROM registration_links k
-                                        WHERE k.registration_id = ${input.registrationId} AND k.submission_id = ${input.submissionId}),
-                           ${`already-linked:${input.registrationId}:${input.submissionId}`})`,
+    // Review P1-6: the facts read before the locks, re-checked under them
+    // (linkVerdict) — the same verdict the dry run read.
+    assertVerdict(verdict),
     sql`INSERT INTO parcel_decisions (id, order_id, payload, decided_by, evidence)
         VALUES (${decisionId}, ${reg.order_id},
                 ${JSON.stringify({ kind: "link", registrationId: input.registrationId, submissionId: input.submissionId, returns: [input.shopifyReturnId] })}::jsonb,

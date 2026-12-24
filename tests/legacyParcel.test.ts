@@ -35,6 +35,7 @@ vi.mock("@/lib/lifecycle/variantSkus", () => ({ variantSkus: reads.skus, readVar
 
 const q = async (text: string, params: any[] = []) => (await env.pg.query<any>(text, params)).rows;
 const R1 = "gid://shopify/Return/1";
+const R2 = "gid://shopify/Return/2";
 const rli = (id: number) => `gid://shopify/ReturnLineItem/${id}`;
 
 async function row(
@@ -103,26 +104,51 @@ beforeEach(async () => {
 });
 
 describe("recordLegacyParcel", () => {
-  it("Codex F16: a CORREOS parcel keeps Correos' locator and carrier — Amphora's UPS carrier is ignored", async () => {
+  it("Codex F16 / F-R4-2 (M4): a CORREOS parcel keeps Correos' facts; one whose Amphora record another carrier holds is refused, never registered", async () => {
     await row(1);
     await manifest(R1, [1]);
-    await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload)
-             VALUES ('100', 'amphora_record', 'RET 7', $1::jsonb)`,
-      [JSON.stringify({ id: "RET 7", internal_status: "RECEIVED", carrier: "UPS", carrier_number: "1Z7", carrier_url: "https://ups/1Z7" })]);
+    const recordOf = (carrier: string, number: string) =>
+      q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ('100', 'amphora_record', $1, $2::jsonb)`, [
+        `RET ${number}`,
+        JSON.stringify({ id: `RET ${number}`, internal_status: "RECEIVED", carrier, carrier_number: number, carrier_url: `https://x/${number}` }),
+      ]);
+    await recordOf("UPS", "1Z7");
+    await recordOf("CORREOS", "PQ123ES");
     const [label] = await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64) VALUES ('100', 'PQ123ES', 'x') RETURNING id`);
     const { recordParcelDecision } = await import("@/lib/parcels/legacyParcel");
-    const decision = await recordParcelDecision(sys as any, {
-      decisionId: randomUUID(),
-      orderId: "100",
-      payload: { returns: [R1], method: "CORREOS", amphoraReturnId: "RET 7", labelId: label.id, carrier: "UPS", locator: "1Z7" } as any,
-      decidedBy: "santi",
-      censusRunId: await publishedRun(env.pg as any),
-      evidence: { sheetRow: 4 },
-    });
-    expect(await record(decision)).toMatchObject({ ok: true });
+    const decided = async (amphoraReturnId: string) =>
+      recordParcelDecision(sys as any, {
+        decisionId: randomUUID(),
+        orderId: "100",
+        payload: { returns: [R1], method: "CORREOS", amphoraReturnId, labelId: label.id },
+        decidedBy: "santi",
+        censusRunId: await publishedRun(env.pg as any),
+        evidence: { sheetRow: 4 },
+      });
+    expect(await record(await decided("RET 1Z7"))).toEqual({ ok: false, held: "parcel-method-mismatch:CORREOS-record-carried-by-UPS" });
+    expect(await q(`SELECT 1 FROM parcel_registrations`)).toEqual([]);
+    expect(await record(await decided("RET PQ123ES"))).toMatchObject({ ok: true });
     expect(await q(`SELECT locator, carrier, carrier_url, status FROM parcel_registrations`)).toEqual([
       { locator: "PQ123ES", carrier: "CORREOS", carrier_url: null, status: "RECEIVED" },
     ]);
+  });
+
+  it("F-R4-2 (M4): a second parcel on a carrier number a live registration already holds is held, never registered", async () => {
+    await row(1);
+    await row(2, { returnId: R2 });
+    await manifest(R1, [1]);
+    await manifest(R2, [2]);
+    const [a] = await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64) VALUES ('100', 'PQ123ES', 'x') RETURNING id`);
+    const [b] = await q(`INSERT INTO return_labels (order_id, tracking_number, pdf_base64) VALUES ('100', 'pq-123-es', 'x') RETURNING id`);
+    const { recordParcelDecision } = await import("@/lib/parcels/legacyParcel");
+    const decided = async (ret: string, labelId: number) =>
+      recordParcelDecision(sys as any, {
+        decisionId: randomUUID(), orderId: "100", payload: { returns: [ret], method: "CORREOS", amphoraReturnId: null, labelId },
+        decidedBy: "santi", censusRunId: await publishedRun(env.pg as any), evidence: {},
+      });
+    expect(await record(await decided(R1, a.id))).toMatchObject({ ok: true });
+    expect(await record(await decided(R2, b.id))).toEqual({ ok: false, held: "locator-registered:PQ123ES" });
+    expect(await q(`SELECT count(*)::int AS n FROM parcel_registrations`)).toEqual([{ n: 1 }]);
   });
 
   it("Codex F13: a replay after an unowned row got its owner attaches it to the EXISTING manifest line", async () => {

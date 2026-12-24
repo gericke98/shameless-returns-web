@@ -476,7 +476,11 @@ describe("Rev 5: the capture (import-evidence), ownership, drift and the record 
 describe("Rev 7 B5 / R6-6: the decide sheet's facts, stable decision ids, status evidence and drift", { timeout: 30_000 }, () => {
   const cut = async () => import("@/lib/parcels/cutover");
   const parsed = async (text?: string) => (await ops()).parseSheet(text ?? (await printSheet()));
-  const decide = async (rows: any[], write = true) => (await ops()).decide(sys as any, await csvOf(rows), "santi", { write });
+  // F-R4-2 (M3): a sheet of one order is decided in that order's scope (--order); others are not omitted by it.
+  const decide = async (rows: any[], write = true) => {
+    const orders = Array.from(new Set(rows.map((r) => r.order_id)));
+    return (await ops()).decide(sys as any, await csvOf(rows), "santi", { write, order: orders.length === 1 ? orders[0] : undefined });
+  };
 
   it("prints each return's captured status and one fact line per row: its state and its published census class", async () => {
     await q(`UPDATE productsorder SET refunded = true WHERE id = 41`);
@@ -570,6 +574,104 @@ describe("Rev 7 B5 / R6-6: the decide sheet's facts, stable decision ids, status
       { orderId: "200", drift: [`status shopify_return:${gid("200")}: decided on OPEN, now CANCELED`] },
       { orderId: "700", drift: [`status shopify_return:${gid("700")}: decided on CLOSED, now OPEN`] },
     ]);
+  });
+});
+
+describe("F-R4-2 (M3/M4/M5): an order is decided whole — every subject placed once, method and numbers agreeing, one number one parcel", { timeout: 30_000 }, () => {
+  const parsed = async (text?: string) => (await ops()).parseSheet(text ?? (await printSheet()));
+  const decide = async (rows: any[], write = true, order?: string) => (await ops()).decide(sys as any, await csvOf(rows), "santi", { write, order });
+  /** 600's subject lines (two returns and RET 600), each placed by `place`. */
+  const lines600 = async (place: (r: any) => Partial<Record<string, string>> | null) =>
+    (await parsed()).filter((r) => r.order_id === "600" && r.subject_kind !== "row" && r.subject_kind !== "submission").map((r) => ({ ...r, parcel: "", ...(place(r) ?? {}) }));
+  const dryEqualsWrite = async (rows: any[]) => {
+    const dry = await decide(rows, false, "600");
+    const written = await decide(rows, true, "600");
+    expect(dry.map((o) => o.refused)).toEqual(written.map((o) => o.refused));
+    return written;
+  };
+
+  it("M5: an order of several subjects gets no grouping suggestion — every subject line its own fresh decision id — and the sheet shows each subject's facts", async () => {
+    await cutover(true);
+    await publishCensus([]);
+    const rows = await parsed();
+    const of600 = rows.filter((r) => r.order_id === "600" && r.subject_kind !== "row");
+    expect(of600.map((r) => r.suggested_parcel)).toEqual(["", "", ""]);
+    expect(new Set(of600.map((r) => r.decision_id)).size).toBe(3);
+    // A single-return order keeps its one suggestion.
+    expect(new Set(rows.filter((r) => r.order_id === "300" && r.subject_kind !== "row").map((r) => r.suggested_parcel))).toEqual(new Set(["300-1"]));
+    expect(rows.find((r) => r.order_id === "600" && r.subject_kind === "shopify_return")!.skus).not.toBe("");
+    const line = rows.find((r) => r.order_id === "600" && r.subject_kind === "row")!;
+    expect([line.return_gid, line.return_line_item_id, line.quantity]).toEqual([gid("600a"), rli(61), "1"]);
+  });
+
+  it("M3 (#313322's shape): two parcels of one return each, the Amphora record placed nowhere — the order is refused whole, dry as written", async () => {
+    await cutover(true);
+    await publishCensus([]);
+    const ids = [randomUUID(), randomUUID()];
+    const rows = await lines600((r) =>
+      r.subject_kind === "shopify_return" ? { parcel: r.subject_id === gid("600a") ? "600-A" : "600-B", decision_id: r.subject_id === gid("600a") ? ids[0] : ids[1], method: "CORREOS", amphora_return_id: "" } : null
+    );
+    const out = await dryEqualsWrite(rows);
+    expect(out.map((o) => o.refused)).toEqual([["subject-unplaced:amphora_record:RET 600"], ["subject-unplaced:amphora_record:RET 600"]]);
+    expect(await q(`SELECT 1 FROM parcel_decisions`)).toEqual([]);
+    // A parcel naming the record in its column without the record's own line: the lines ARE the parcel.
+    const named = rows.map((r) => (r.subject_id === gid("600a") ? { ...r, method: "AMPHORA", amphora_return_id: "RET 600" } : r));
+    expect((await decide(named, false, "600")).map((o) => o.refused[0])).toEqual(["parcel-subject-mismatch:600-A", "order-not-decided:600:600-A"]);
+  });
+
+  it("M3: the scope is every captured order — one the sheet leaves out entirely is refused order-omitted", async () => {
+    await cutover(true);
+    await publishCensus([]);
+    const rows = (await parsed()).filter((r) => r.order_id === "300").map((r) => (r.subject_kind === "row" ? r : { ...r, parcel: r.suggested_parcel }));
+    const out = await decide(rows, false);
+    expect(out.filter((o) => o.refused[0]?.startsWith("order-omitted:")).map((o) => o.orderId)).toEqual(
+      expect.arrayContaining(["200", "400", "410", "420", "600"])
+    );
+    expect(out.find((o) => o.orderId === "300")!.refused).toEqual([]);
+  });
+
+  it("M4 (#314165's shape): two parcels resolving to one carrier number are refused parcel-number-shared; one parcel decides", async () => {
+    await q(`UPDATE orders SET locator = 'PQ-600', return_method = 'SELF' WHERE id = '600'`);
+    world.amphora = world.amphora.map((r) => (r.id === "RET 600" ? { ...r, carrier: "DHP", carrier_number: "PQ600" } : r));
+    await cutover(true);
+    await publishCensus([]);
+    const [a, b] = [randomUUID(), randomUUID()];
+    const split = await lines600((r) =>
+      r.subject_id === gid("600b")
+        ? { parcel: "600-B", decision_id: b, method: "SELF", amphora_return_id: "" }
+        : { parcel: "600-A", decision_id: a, method: "AMPHORA", amphora_return_id: "RET 600" }
+    );
+    expect((await dryEqualsWrite(split)).map((o) => o.refused)).toEqual([["parcel-number-shared:PQ600"], ["parcel-number-shared:PQ600"]]);
+    const one = await lines600(() => ({ parcel: "600-1", decision_id: a, method: "AMPHORA", amphora_return_id: "RET 600" }));
+    expect((await decide(one, true, "600")).map((o) => o.result)).toEqual(["decided"]);
+    const [d] = await q(`SELECT evidence ->> 'number_key' AS key FROM parcel_decisions`);
+    expect(d.key).toBe("PQ600");
+    // The same order again under new ids: already decided.
+    const again = await lines600(() => ({ parcel: "600-1", decision_id: b, method: "AMPHORA", amphora_return_id: "RET 600" }));
+    expect((await decide(again, false, "600"))[0].refused).toEqual(["order-already-decided:600"]);
+  });
+
+  it("M4: a method the subjects contradict, and a number another order's decision claims, are refused; one bad parcel refuses its order", async () => {
+    world.amphora = world.amphora.map((r) =>
+      r.id === "RET 600" ? { ...r, carrier: "UPS", carrier_number: "1Z-SAME" } : r.id === "RET 300" ? { ...r, carrier: "UPS", carrier_number: "1ZSAME" } : r
+    );
+    await cutover(true);
+    await publishCensus([]);
+    const [a, b] = [randomUUID(), randomUUID()];
+    const mismatched = await lines600((r) =>
+      r.subject_id === gid("600b")
+        ? { parcel: "600-B", decision_id: b, method: "CORREOS", amphora_return_id: "" }
+        : { parcel: "600-A", decision_id: a, method: "CORREOS", amphora_return_id: "RET 600" }
+    );
+    expect((await decide(mismatched, false, "600")).map((o) => o.refused[0])).toEqual([
+      "parcel-method-mismatch:CORREOS-record-carried-by-UPS",
+      "order-not-decided:600:600-A",
+    ]);
+    // 300 claims 1ZSAME first; 600's record holds the same number.
+    const of300 = (await parsed()).filter((r) => r.order_id === "300" && r.subject_kind !== "row").map((r) => ({ ...r, parcel: r.suggested_parcel }));
+    expect((await decide(of300, true, "300")).map((o) => o.result)).toEqual(["decided"]);
+    const one = await lines600(() => ({ parcel: "600-1", decision_id: a, method: "AMPHORA", amphora_return_id: "RET 600" }));
+    expect((await dryEqualsWrite(one)).map((o) => o.refused)).toEqual([["number-claimed:1ZSAME"]]);
   });
 });
 
@@ -1162,6 +1264,26 @@ describe("cutover-registrations — each postcondition fails on its seeded viola
     await failsOn("b");
   });
 
+  it("(c) F-R4-2: two live registrations share a carrier number (any orders, canonical)", async () => {
+    const regs = await q(`SELECT id FROM parcel_registrations WHERE state = 'live' ORDER BY id LIMIT 2`);
+    await q(`ALTER TABLE parcel_registrations DISABLE TRIGGER USER`);
+    await q(`UPDATE parcel_registrations SET locator = 'pq-1', carrier = coalesce(carrier, 'CORREOS') WHERE id = $1`, [regs[0].id]);
+    await q(`UPDATE parcel_registrations SET locator = 'PQ1', carrier = coalesce(carrier, 'CORREOS') WHERE id = $1`, [regs[1].id]);
+    await q(`ALTER TABLE parcel_registrations ENABLE TRIGGER USER`);
+    const report = await final();
+    expect(report.postconditions.c.map((r: any) => Object.values(r)[0])).toContain("live registrations share a carrier number");
+  });
+
+  it("(g) F-R4-2: a SELF order whose only attempt carries another number has no attempt for its tracking", async () => {
+    await q(`UPDATE tracking_attempts SET locator = 'OTHER' WHERE shipment_id IN (SELECT id FROM return_shipments WHERE order_id = '400')`).catch(async () => {
+      await q(`ALTER TABLE tracking_attempts DISABLE TRIGGER USER`);
+      await q(`UPDATE tracking_attempts SET locator = 'OTHER' WHERE shipment_id IN (SELECT id FROM return_shipments WHERE order_id = '400')`);
+      await q(`ALTER TABLE tracking_attempts ENABLE TRIGGER USER`);
+    });
+    const report = await final();
+    expect(report.postconditions.g).toContainEqual(expect.objectContaining({ problem: "SELF locator with no attempt", id: "400" }));
+  });
+
   it("(c) a manifest line missing from its parcel", async () => {
     await q(`DELETE FROM parcel_lines WHERE productsorder_id = 31`);
     await failsOn("c");
@@ -1470,10 +1592,12 @@ describe("D1-A: the cutover sequence, step by step", () => {
     const undecided = await regOps("decide", "--file", file("decide.csv"), "--by", "santi", "--write");
     expect(undecided.exitCode).toBe(1);
     expect(undecided.errors.join("\n")).toContain(`manifest-mismatch:${gid("700")}:${rli(79)}`);
-    // The person leaves 700 out (disposed below); the same sheet again replays each decision by its id.
+    // The person leaves 700 out of every parcel: F-R4-2 (M3) — its return is unplaced, so 700 is refused
+    // until it is disposed (dispositions are fixed placements, recorded before the parcels).
     await edit("decide.csv", (r) => (r.order_id === "700" ? { ...r, parcel: "" } : r));
-    expect((await regOps("decide", "--file", file("decide.csv"), "--by", "santi", "--write")).exitCode).toBe(0);
-    expect(await q(`SELECT count(*)::int AS n FROM parcel_decisions`)).toEqual([{ n: 6 }]);
+    const unplaced = await regOps("decide", "--file", file("decide.csv"), "--by", "santi", "--write");
+    expect(unplaced.exitCode).toBe(1);
+    expect(unplaced.errors.join("\n")).toContain(`subject-unplaced:shopify_return:${gid("700")}`);
     writeFileSync(
       file("decisions.json"),
       fileOf(
@@ -1484,6 +1608,9 @@ describe("D1-A: the cutover sequence, step by step", () => {
     );
     expect((await regOps("dispose", "--decision", file("decisions.json"), "--by", "santi")).exitCode).toBe(0);
     expect((await regOps("dispose", "--decision", file("decisions.json"), "--by", "santi", "--write")).exitCode).toBe(0);
+    // The same sheet again replays each decision by its id; 700 has nothing left to decide.
+    expect((await regOps("decide", "--file", file("decide.csv"), "--by", "santi", "--write")).exitCode).toBe(0);
+    expect(await q(`SELECT count(*)::int AS n FROM parcel_decisions`)).toEqual([{ n: 6 }]);
     const recorded = await cutoverCli("--phase", "record", "--write", "--json", file("record.json"));
     expect(recorded.exitCode).toBe(0);
     // R5-5: the whole report, every row, as JSON.

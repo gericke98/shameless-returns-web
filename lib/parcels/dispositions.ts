@@ -36,6 +36,8 @@ import { isReconciled } from "@/lib/submissionStates";
 import { censusReadLock, MEMBERSHIP_CHANGED, orderLock, rowHolders, rowLocks, withFrozenMembers } from "./locks";
 import { settledRow } from "@/lib/settlement/settled";
 import { assertVerdict, isMappedTrackingKey, subjectRegistrations, verdictNow } from "./cutover";
+import { settlementEligible } from "@/lib/submissionStates";
+import { canonicalSql } from "./carrierObservations";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -43,8 +45,8 @@ export const LINE_DISPOSITIONS = ["not-a-return", "paid-outside", "no-payment-de
 /** The per-kind vocabulary (drizzle/0018 and 0037's `parcel_dispositions_disposition_check`, Rev 7.1 change 1). */
 export const PARCEL_DISPOSITIONS = {
   shopify_return: ["never-shipped", "historical-settled", "duplicate-record", "closed-without-refund", "declined-request"],
-  amphora_record: ["never-shipped", "historical-settled", "duplicate-record", "closed-return-parcel"],
-  label: ["never-shipped", "historical-settled", "duplicate-record", "closed-return-parcel"],
+  amphora_record: ["never-shipped", "historical-settled", "duplicate-record", "closed-return-parcel", "no-shopify-return"],
+  label: ["never-shipped", "historical-settled", "duplicate-record", "closed-return-parcel", "no-shopify-return"],
 } as const;
 export type ParcelSubjectKind = keyof typeof PARCEL_DISPOSITIONS;
 export const NOTIFICATION_DISPOSITION = "unbindable" as const;
@@ -67,22 +69,11 @@ const PHYSICAL_OUTCOMES: Readonly<Record<string, readonly CarrierOutcome[] | nul
   "closed-return-parcel": ["shipped", "delivered", "aged-out"],
   "historical-settled": null,
   "duplicate-record": null,
+  "no-shopify-return": null,
 };
 
 export const CARRIER_OUTCOMES = ["not-shipped", "shipped", "delivered", "aged-out", "unknown"] as const;
 export type CarrierOutcome = (typeof CARRIER_OUTCOMES)[number];
-/** Who can say whether a parcel moved: a carrier's own tracking, never a warehouse receipt count (Q8). */
-export const CARRIER_SOURCES = ["correos", "ups", "dhl", "nacex", "bpost", "carrier"] as const;
-
-export type CarrierEvidence = {
-  source: (typeof CARRIER_SOURCES)[number];
-  /** The carrier number the read was for: it must be the subject's own (association, Q8). */
-  locator: string;
-  read_at: string;
-  outcome: CarrierOutcome;
-  events: string[];
-};
-
 export type DispositionTarget =
   | {
       kind: "row";
@@ -181,7 +172,11 @@ export function parseDispositionDecision(raw: unknown): { ok: true; decision: Di
       case "amphora_record":
         fields(["kind", "order_id", "subject_id", "carried_returns"]);
         if (!text(t.subject_id)) problems.push("target.subject_id is required");
-        if (!Array.isArray(t.carried_returns) || t.carried_returns.length === 0 || !t.carried_returns.every(text)) {
+        // F-R4-1: a parcel of an order with NO Shopify return carried none — the
+        // one disposition whose carried_returns is empty, and it must be.
+        if (raw.disposition === "no-shopify-return") {
+          if (!Array.isArray(t.carried_returns) || t.carried_returns.length !== 0) problems.push("target.carried_returns must be [] for no-shopify-return");
+        } else if (!Array.isArray(t.carried_returns) || t.carried_returns.length === 0 || !t.carried_returns.every(text)) {
           problems.push("target.carried_returns must name the Shopify return gid(s) this parcel carried");
         } else if (new Set(t.carried_returns).size !== t.carried_returns.length) problems.push("target.carried_returns repeats a gid");
         target = t as DispositionTarget;
@@ -218,24 +213,17 @@ function physicalFactProblems(disposition: string, facts: Record<string, unknown
   const problems: string[] = [];
   if (!isObject(facts.reviewed)) problems.push("facts.reviewed must hold the captured subject as reviewed");
   const needed = PHYSICAL_OUTCOMES[disposition];
+  // F-R4-1 (plan 2026-12-24 M2): the carrier's word is a STORED observation
+  // (carrier_observations, lib/parcels/carrierObservations.ts), cited by id —
+  // its outcome, events, carrier and number are checked at the write.
+  if (facts.carrier_evidence !== undefined) problems.push("facts.carrier_evidence is replaced by facts.carrier_observation_id (a stored carrier observation)");
   if (needed) {
-    const c = facts.carrier_evidence;
-    if (!isObject(c)) problems.push(`facts.carrier_evidence is required for ${disposition}`);
-    else {
-      if (!(CARRIER_SOURCES as readonly string[]).includes(String(c.source))) {
-        problems.push(`facts.carrier_evidence.source must be a carrier's own tracking (${CARRIER_SOURCES.join(", ")}), not ${String(c.source)}`);
-      }
-      if (!text(c.locator)) problems.push("facts.carrier_evidence.locator is required");
-      if (!text(c.read_at)) problems.push("facts.carrier_evidence.read_at is required");
-      // Q8: affirmative evidence is the carrier's own events — at least one.
-      if (!Array.isArray(c.events) || c.events.length === 0 || !c.events.every(text)) {
-        problems.push("facts.carrier_evidence.events must name the carrier's events (at least one)");
-      }
-      if (!(CARRIER_OUTCOMES as readonly string[]).includes(String(c.outcome))) problems.push(`facts.carrier_evidence.outcome must be one of ${CARRIER_OUTCOMES.join(", ")}`);
-      else if (!needed.includes(c.outcome as CarrierOutcome)) {
-        problems.push(`carrier outcome ${String(c.outcome)} does not support ${disposition} (needs ${needed.join(" / ")})`);
-      }
+    if (!text(facts.carrier_observation_id) || !UUID_ANY.test(String(facts.carrier_observation_id))) {
+      problems.push(`facts.carrier_observation_id (a stored carrier observation supporting ${needed.join(" / ")}) is required for ${disposition}`);
     }
+  } else if (facts.carrier_observation_id !== undefined) problems.push(`facts.carrier_observation_id is for never-shipped / closed-return-parcel only`);
+  if (disposition === "no-shopify-return" && !text(facts.resolution)) {
+    problems.push("facts.resolution (who resolved the record's stock and customer, and how) is required for no-shopify-return");
   }
   if (disposition === "duplicate-record") {
     // The twin is a record of the SAME kind and the same physical parcel (its
@@ -544,7 +532,7 @@ export function subjectDispositionVerdict(decision: DispositionDecision): SQL {
   }
   if (t.kind === "label" || t.kind === "amphora_record") {
     const carried = t.carried_returns;
-    const facts = decision.facts as { reviewed: unknown; carrier_evidence?: CarrierEvidence; duplicate_of?: { subject_kind: string; subject_id: string } };
+    const facts = decision.facts as { reviewed: unknown; carrier_observation_id?: string; duplicate_of?: { subject_kind: string; subject_id: string } };
     const list = sql`(SELECT jsonb_array_elements_text(${JSON.stringify(carried)}::jsonb) AS gid)`;
     checks.push(
       // The capture the person reviewed is the capture now (Q8: preserved, re-validated).
@@ -581,9 +569,40 @@ export function subjectDispositionVerdict(decision: DispositionDecision): SQL {
         : sql`(SELECT nullif(btrim(e.payload ->> 'carrier_number'), '') FROM cutover_evidence e
                 WHERE e.subject_kind = 'amphora_record' AND e.subject_id = ${subject} AND e.order_id = ${t.order_id})`;
     const ownNumber = numberOf(kind, sql`${id}`);
-    if (facts.carrier_evidence) {
-      // The carrier read is for THIS subject's own number (association).
-      checks.push([sql`${replay} OR ${ownNumber} = ${facts.carrier_evidence.locator}`, `carrier-evidence-not-for-subject:${kind}:${id}`]);
+    const needed = PHYSICAL_OUTCOMES[decision.disposition];
+    if (needed && facts.carrier_observation_id) {
+      // F-R4-1 (M2): the cited observation is a person's, of THIS subject under
+      // THIS order, for the subject's own number, with an outcome the
+      // disposition needs; and no observation of the order for this subject or
+      // its number says otherwise (carrierContradiction, postcondition n).
+      checks.push(
+        [sql`${replay} OR EXISTS (
+              SELECT 1 FROM carrier_observations o
+               WHERE o.id = ${facts.carrier_observation_id}::uuid AND o.source = 'operator'
+                 AND o.order_id = ${t.order_id} AND o.subject_kind = ${kind} AND o.subject_id = ${id}
+                 AND o.locator = ${canonicalSql(ownNumber)}
+                 AND o.outcome IN (${sql.join(needed.map((x) => sql`${x}`), sql`, `)}))`,
+          `carrier-observation-does-not-support:${kind}:${id}`],
+        [sql`${replay} OR NOT ${carrierContradiction(sql`${t.order_id}`, sql`${kind}`, sql`${id}`, ownNumber, needed)}`,
+          `carrier-evidence-contradicted:${kind}:${id}`]
+      );
+    }
+    if (decision.disposition === "no-shopify-return") {
+      // F-R4-1: a record or label on an order Shopify holds NO return for — the
+      // reviewed capture lists none and stores none, no row of the order was
+      // confirmed, and no submission on it is live. facts.resolution says who
+      // resolved its stock and customer (parse).
+      checks.push(
+        [sql`${replay} OR EXISTS (SELECT 1 FROM cutover_evidence m
+                                    WHERE m.subject_kind = 'order_returns' AND m.subject_id = ${t.order_id} AND m.order_id = ${t.order_id}
+                                      AND jsonb_array_length(coalesce(m.payload -> 'returns', '[]'::jsonb)) = 0)
+                          AND NOT EXISTS (SELECT 1 FROM cutover_evidence e WHERE e.subject_kind = 'shopify_return' AND e.order_id = ${t.order_id})`,
+          `order-has-shopify-return:${t.order_id}`],
+        [sql`${replay} OR NOT EXISTS (SELECT 1 FROM productsorder p WHERE p.order_id = ${t.order_id} AND p.confirmed = true)`,
+          `order-has-confirmed-row:${t.order_id}`],
+        [sql`${replay} OR NOT EXISTS (SELECT 1 FROM return_submissions s WHERE s.order_id = ${t.order_id} AND ${settlementEligible(sql`s`)})`,
+          `order-has-live-submission:${t.order_id}`]
+      );
     }
     if (decision.disposition === "never-shipped") {
       // Q8: no physical evidence contradicts "never shipped" — no Amphora record
@@ -633,6 +652,23 @@ export function subjectDispositionVerdict(decision: DispositionDecision): SQL {
   return verdictOf(checks);
 }
 
+/**
+ * F-R4-1 (M2, carrier drift): carrier evidence of the order that says other
+ * than a physical disposition — a person's observation of this subject, or of
+ * a subject of the order with the same number, whose outcome is known and not
+ * one the disposition needs. Read at the write and again by postcondition n.
+ */
+export function carrierContradiction(orderId: SQL, kind: SQL, subjectId: SQL, ownNumber: SQL, needed: readonly string[]): SQL {
+  return sql`EXISTS (
+    SELECT 1 FROM carrier_observations o
+     WHERE o.order_id = ${orderId} AND o.source = 'operator' AND o.outcome <> 'unknown'
+       AND o.outcome NOT IN (${sql.join(needed.map((x) => sql`${x}`), sql`, `)})
+       AND ((o.subject_kind = ${kind} AND o.subject_id = ${subjectId}) OR o.locator = ${canonicalSql(ownNumber)}))`;
+}
+
+/** The outcomes each physical disposition needs (Q8), for postcondition n. */
+export const physicalOutcomes = (disposition: string): readonly string[] | null => PHYSICAL_OUTCOMES[disposition] ?? null;
+
 /** A discovered subject's disposition: under the order lock, the verdict asserted, then the row written. */
 async function writeSubject(
   job: SystemTarget,
@@ -646,7 +682,10 @@ async function writeSubject(
     sql`
       INSERT INTO parcel_dispositions (order_id, subject_kind, subject_id, disposition, evidence, decided_by, decision_id, decision)
       SELECT e.order_id, e.subject_kind, e.subject_id, ${decision.disposition},
-             jsonb_build_object('source', 'cutover_evidence', 'captured', e.payload, 'status', e.payload ->> 'status', 'read_at', e.read_at),
+             jsonb_build_object('source', 'cutover_evidence', 'captured', e.payload, 'status', e.payload ->> 'status', 'read_at', e.read_at)
+               || CASE WHEN ${decision.facts?.carrier_observation_id ?? null}::uuid IS NULL THEN '{}'::jsonb
+                       ELSE jsonb_build_object('carrier_observation',
+                              (SELECT to_jsonb(o) - 'payload' FROM carrier_observations o WHERE o.id = ${decision.facts?.carrier_observation_id ?? null}::uuid)) END,
              ${decision.decided_by}, ${decision.decision_id}::uuid, ${json}::jsonb
         FROM cutover_evidence e WHERE e.subject_kind = ${t.kind} AND e.subject_id = ${t.subject_id} AND e.order_id = ${t.order_id}
       ON CONFLICT (subject_kind, subject_id) DO NOTHING

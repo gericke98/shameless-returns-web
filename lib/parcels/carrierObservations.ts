@@ -20,7 +20,7 @@ import { sql, type SQL } from "drizzle-orm";
 import { readQuery, writeDb } from "@/db/drizzle";
 import type { SystemTarget } from "@/lib/server/identity";
 import { correosVerdict } from "@/lib/trackingVerification";
-import { CARRIER_OUTCOMES, type CarrierOutcome } from "./dispositions";
+import { CARRIER_OUTCOMES, carrierContradiction, type CarrierOutcome } from "./dispositions";
 import { orderLock } from "./locks";
 import { assertVerdict, subjectRegistrations } from "./cutover";
 
@@ -265,4 +265,35 @@ export async function runCarrierEvidence(
     withoutOutcome,
     ok: reads.every((r) => r.error === null) && observations.every((o) => o.refused === null),
   };
+}
+
+/**
+ * Postcondition n (F-R4-1 M2, carrier drift): every physical disposition whose
+ * carrier evidence no longer holds — an observation of its order contradicts it
+ * (`carrierContradiction`, the same check its write made), or its subject has a
+ * newest MATCHED Correos read whose events differ from those of the read the cited
+ * observation interpreted (an independent observation interpreted none: any
+ * matched read of the subject is new evidence). Change detection, no wording.
+ */
+export function carrierDriftQuery(): SQL {
+  const own = sql`(CASE WHEN d.subject_kind = 'label'
+                        THEN (SELECT l.tracking_number FROM return_labels l WHERE l.id::text = d.subject_id AND l.order_id = d.order_id)
+                        ELSE (SELECT e.payload ->> 'carrier_number' FROM cutover_evidence e
+                               WHERE e.subject_kind = d.subject_kind AND e.subject_id = d.subject_id AND e.order_id = d.order_id) END)`;
+  const basedOn = sql`(SELECT o.based_on FROM carrier_observations o WHERE o.id = (d.decision -> 'facts' ->> 'carrier_observation_id')::uuid)`;
+  return sql`
+    SELECT d.order_id, d.subject_kind, d.subject_id, d.disposition, d.decision_id,
+           CASE WHEN (d.disposition = 'never-shipped' AND ${carrierContradiction(sql`d.order_id`, sql`d.subject_kind`, sql`d.subject_id`, own, ["not-shipped"])})
+                  OR (d.disposition = 'closed-return-parcel' AND ${carrierContradiction(sql`d.order_id`, sql`d.subject_kind`, sql`d.subject_id`, own, ["shipped", "delivered", "aged-out"])})
+                THEN 'carrier-evidence-contradicted' ELSE 'carrier-evidence-changed' END AS problem
+      FROM parcel_dispositions d
+     WHERE d.subject_kind IN ('label', 'amphora_record') AND d.disposition IN ('never-shipped', 'closed-return-parcel')
+       AND ((d.disposition = 'never-shipped' AND ${carrierContradiction(sql`d.order_id`, sql`d.subject_kind`, sql`d.subject_id`, own, ["not-shipped"])})
+         OR (d.disposition = 'closed-return-parcel' AND ${carrierContradiction(sql`d.order_id`, sql`d.subject_kind`, sql`d.subject_id`, own, ["shipped", "delivered", "aged-out"])})
+         OR EXISTS (
+              SELECT 1 FROM (SELECT r.events FROM carrier_observations r
+                              WHERE r.order_id = d.order_id AND r.subject_kind = d.subject_kind AND r.subject_id = d.subject_id AND r.interpretable
+                              ORDER BY r.read_at DESC, r.recorded_at DESC LIMIT 1) newest
+               WHERE newest.events IS DISTINCT FROM (SELECT b.events FROM carrier_observations b WHERE b.id = ${basedOn})))
+     ORDER BY d.order_id, d.subject_kind, d.subject_id`;
 }

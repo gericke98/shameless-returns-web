@@ -713,7 +713,7 @@ describe("cutover-registrations — the decided cutover", () => {
     expect(gate.postconditions).toEqual({ b: [], c: [], d: [], e: [], f: [], g: [], h: [] });
     expect(gate.ok).toBe(true);
     expect(paid.postconditions).toEqual({ j: [], k: [] });
-    expect(report.postconditions).toEqual({ a: [], b: [], c: [], d: [], e: [], f: [], g: [], h: [], i: [], j: [], k: [], l: [], m: [] });
+    expect(report.postconditions).toEqual({ a: [], b: [], c: [], d: [], e: [], f: [], g: [], h: [], i: [], j: [], k: [], l: [], m: [], n: [] });
     expect(report.ok).toBe(true);
 
     const s = await state();

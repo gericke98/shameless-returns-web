@@ -61,7 +61,7 @@ ALTER TABLE "parcel_dispositions" ADD CONSTRAINT "parcel_dispositions_dispositio
       OR ("subject_kind" = 'shopify_return'
           AND "disposition" IN ('never-shipped', 'historical-settled', 'duplicate-record', 'closed-without-refund', 'declined-request'))
       OR ("subject_kind" IN ('amphora_record', 'label')
-          AND "disposition" IN ('never-shipped', 'historical-settled', 'duplicate-record', 'closed-return-parcel')));
+          AND "disposition" IN ('never-shipped', 'historical-settled', 'duplicate-record', 'closed-return-parcel', 'no-shopify-return')));
 
 -- Exactly one target per kind: a notification disposition names its history
 -- row (and only it); any other kind names a discovered subject and no row.

@@ -26,7 +26,7 @@ import { randomUUID } from "node:crypto";
 //             `notification` columns are bound by `registration-ops bind`
 //             (needs 0020's binding columns and 0023's relation). Gate: j, k.
 //   final     AFTER every migration, the residual decisions and the stock
-//             backfill: EVERY postcondition a–m, read-only, before activation
+//             backfill: EVERY postcondition a–n, read-only, before activation
 //             (l, Rev 4 A7: mapped notification history bound or disposed —
 //             the `notification` kind exists from drizzle/0037).
 //
@@ -51,7 +51,7 @@ import { randomUUID } from "node:crypto";
 //   history      (Q4) the census sheet's `notification` column binds an
 //                order's notification history to a registration; a mapped
 //                key becomes ONE `historical` effect (LEGACY_TRACKING_KEYS).
-//   postconditions a–m: SQL, every one must return zero rows; (i) reads the
+//   postconditions a–n: SQL, every one must return zero rows; (i) reads the
 //                persisted residual census (residual_census), never a file.
 //   ops items    unbound Stripe payments, unmapped / unbound (undisposed)
 //                notification history, legacy SELF returns awaiting tracking
@@ -72,6 +72,7 @@ import type { TrackingKey } from "@/lib/trackingUpdate";
 import { importLegacyParcel, recordLegacyParcel, type ManifestLine } from "./legacyParcel";
 import { settledRow } from "@/lib/settlement/settled";
 import { amphoraOrderIdFromShopifyId } from "@/lib/server/amphora";
+import { carrierDriftQuery } from "./carrierObservations";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -1428,6 +1429,10 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
     what: "Rev 7.1 Q5 = A: a W4 approval (legacy_terms_approvals) exists — none is carried through the cutover",
     query: w4Approvals,
   },
+  n: {
+    what: "carrier drift (F-R4-1, plan 2026-12-24 M2): a physical disposition (never-shipped / closed-return-parcel) that an observation of its order now contradicts, or whose subject has a matched Correos read with other events than the read its observation interpreted",
+    query: () => carrierDriftQuery(),
+  },
 };
 
 /**
@@ -1438,6 +1443,7 @@ export const POSTCONDITIONS: Record<string, { what: string; query: () => SQL }> 
  *             drizzle/0018 schema. (a) and (i) wait for the residual
  *             decisions, which write admissions and holds (0029/0031).
  *   payments  j, k: payment ownership (0020) and its relation (0023).
+ *   verify    n: carrier drift, after a fresh carrier read (F-R4-1).
  *   final     every one, before activation; (m) W4's freeze (Q5); (l) only here — an unbindable
  *             notification's disposition needs drizzle/0037.
  */
@@ -1447,10 +1453,11 @@ export const PHASE_POSTCONDITIONS = {
   import: [],
   // Rev 5 code review (P1-3): the cutoff check — its gate is the captured
   // population against the census now, both ways, and no drift.
-  verify: [],
+  // F-R4-1: and carrier drift (n), after a fresh carrier read.
+  verify: ["n"],
   record: ["b", "c", "d", "e", "f", "g", "h"],
   payments: ["j", "k"],
-  final: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m"],
+  final: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n"],
 } as const satisfies Record<string, ReadonlyArray<keyof typeof POSTCONDITIONS>>;
 export type CutoverPhase = keyof typeof PHASE_POSTCONDITIONS;
 
@@ -1640,10 +1647,11 @@ export async function runEvidenceVerify(providers: ImportProviders, opts: { orde
     const d = await evidenceDrift(order.id, read.items);
     if (d.length) drift.push({ orderId: order.id, drift: d });
   }
+  const postconditions = await checkPostconditions("verify");
   return {
     phase: "verify", orders: orders.length, evidenceRead, evidenceWritten: 0,
-    capture: { captured: 0, alreadyCaptured: toRead.length, failed, drift }, decisions: [], shortfalls: null, postconditions: {},
-    opsItems: {}, ok: failed.length === 0 && drift.length === 0,
+    capture: { captured: 0, alreadyCaptured: toRead.length, failed, drift }, decisions: [], shortfalls: null, postconditions,
+    opsItems: {}, ok: failed.length === 0 && drift.length === 0 && verdict(postconditions),
   };
 }
 

@@ -594,7 +594,7 @@ CREATE TABLE IF NOT EXISTS "parcel_dispositions" (
        ("subject_kind" = 'shopify_return'
         AND "disposition" IN ('never-shipped', 'historical-settled', 'duplicate-record', 'closed-without-refund', 'declined-request'))
     OR ("subject_kind" IN ('amphora_record', 'label')
-        AND "disposition" IN ('never-shipped', 'historical-settled', 'duplicate-record', 'closed-return-parcel')))
+        AND "disposition" IN ('never-shipped', 'historical-settled', 'duplicate-record', 'closed-return-parcel', 'no-shopify-return')))
 );
 DROP TRIGGER IF EXISTS "parcel_dispositions_claim" ON "parcel_dispositions";
 CREATE TRIGGER "parcel_dispositions_claim" BEFORE INSERT ON "parcel_dispositions"

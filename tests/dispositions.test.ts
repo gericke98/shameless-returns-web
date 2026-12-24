@@ -64,6 +64,16 @@ const captured = async (pg: Pg, kind: string, id: string) =>
 const returnDecision = (gid: string, disposition: string, order = "100") =>
   decisionOf({ kind: "shopify_return", order_id: order, subject_id: gid }, disposition);
 const carrier = (locator: string, outcome: string, source = "correos") => ({ source, locator, read_at: "2026-12-19T10:00:00Z", outcome, events: ["x"] });
+/** F-R4-1: a person's independent observation of a subject of order 100, stored; its id. */
+const observed = async (locator: string, outcome: string, subject: [string, string] = ["label", "7"]) => {
+  const id = randomUUID();
+  await active.pg.query(
+    `INSERT INTO carrier_observations (id, order_id, subject_kind, subject_id, locator, carrier, source, basis, ref, outcome, events, observed_by, payload, read_at)
+     VALUES ($1, '100', $2, $3, $4, 'CORREOS', 'operator', 'independent', 'test: the carrier page', $5, '["x"]', 'test', '{}', now())`,
+    [id, subject[0], subject[1], locator, outcome]
+  );
+  return id;
+};
 
 describe("the decision file is typed (Q7)", () => {
   it("refuses unknown fields, a non-uuid id, a value of another kind, and a physical outcome without affirmative carrier evidence", async () => {
@@ -81,18 +91,19 @@ describe("the decision file is typed (Q7)", () => {
     ]);
     const label = (disposition: string, facts: Record<string, unknown>) =>
       decisionOf({ kind: "label", order_id: "100", subject_id: "7", carried_returns: [R1] }, disposition, { facts });
-    // Q8: Amphora's received count is no carrier evidence; the outcome must support the disposition.
-    expect(problems(label("never-shipped", { reviewed: {}, carrier_evidence: carrier("PQ7", "not-shipped", "amphora") })).join()).toMatch(
-      /carrier's own tracking/
+    // Q8 / F-R4-1: the carrier's word is a stored observation, cited by id; typed evidence in the file is refused.
+    expect(problems(label("never-shipped", { reviewed: {}, carrier_evidence: carrier("PQ7", "not-shipped") })).join()).toMatch(
+      /carrier_evidence is replaced by facts\.carrier_observation_id/
     );
-    expect(problems(label("never-shipped", { reviewed: {}, carrier_evidence: carrier("PQ7", "delivered") })).join()).toMatch(
-      /carrier outcome delivered does not support never-shipped/
-    );
-    expect(problems(label("closed-return-parcel", { reviewed: {} })).join()).toMatch(/carrier_evidence is required/);
-    // Review P1-5: affirmative evidence names the carrier's events — none is no evidence.
-    expect(problems(label("closed-return-parcel", { reviewed: {}, carrier_evidence: { ...carrier("PQ7", "delivered"), events: [] } })).join()).toMatch(
-      /events must name the carrier's events/
-    );
+    expect(problems(label("closed-return-parcel", { reviewed: {} })).join()).toMatch(/carrier_observation_id .* is required for closed-return-parcel/);
+    expect(problems(label("closed-return-parcel", { reviewed: {}, carrier_observation_id: "x" })).join()).toMatch(/carrier_observation_id .* is required/);
+    expect(problems(label("historical-settled", { reviewed: {}, carrier_observation_id: randomUUID() })).join()).toMatch(/for never-shipped \/ closed-return-parcel only/);
+    // no-shopify-return: carries no return, and says who resolved the record.
+    expect(problems(label("no-shopify-return", { reviewed: {}, resolution: "x" })).join()).toMatch(/carried_returns must be \[\] for no-shopify-return/);
+    const noReturn = (facts: Record<string, unknown>) =>
+      decisionOf({ kind: "amphora_record", order_id: "100", subject_id: "RET 9", carried_returns: [] }, "no-shopify-return", { facts });
+    expect(problems(noReturn({ reviewed: {} })).join()).toMatch(/facts\.resolution .* is required for no-shopify-return/);
+    expect(problems(noReturn({ reviewed: {}, resolution: "Amphora request; stock never left; customer told 2026-12-20" }))).toEqual([]);
     expect(problems(label("duplicate-record", { reviewed: {} })).join()).toMatch(/duplicate_of/);
     expect(problems({ ...label("never-shipped", { reviewed: {} }), target: { kind: "label", order_id: "100", subject_id: "7", carried_returns: [] } }).join()).toMatch(
       /carried_returns must name/
@@ -159,20 +170,20 @@ describe("the one disposition contract on PGlite", () => {
     const reviewed = await captured(active.pg, "label", "7");
     const label = (disposition: string, carried: string[], facts: Record<string, unknown>) =>
       decisionOf({ kind: "label", order_id: "100", subject_id: "7", carried_returns: carried }, disposition, { facts });
-    const closed = label("closed-return-parcel", [R1], { reviewed, carrier_evidence: carrier("PQ7", "delivered") });
+    const closed = label("closed-return-parcel", [R1], { reviewed, carrier_observation_id: await observed("PQ7", "delivered") });
     expect((await one(closed)).result).toBe("refused: carried-return-not-disposed:label:7");
     await one(returnDecision(R1, "closed-without-refund"));
-    expect((await one(label("closed-return-parcel", [R1], { reviewed, carrier_evidence: carrier("PQ8", "delivered") }))).result).toBe(
-      "refused: carrier-evidence-not-for-subject:label:7"
+    expect((await one(label("closed-return-parcel", [R1], { reviewed, carrier_observation_id: await observed("PQ8", "delivered") }))).result).toBe(
+      "refused: carrier-observation-does-not-support:label:7"
     );
-    expect((await one(label("closed-return-parcel", [R1], { reviewed: { ...reviewed, trackingNumber: "X" }, carrier_evidence: carrier("PQ7", "delivered") }))).result).toBe(
+    expect((await one(label("closed-return-parcel", [R1], { reviewed: { ...reviewed, trackingNumber: "X" }, carrier_observation_id: await observed("PQ7", "delivered") }))).result).toBe(
       "refused: physical-facts-changed:label:7"
     );
     // A return that is not this order's, or not disposed closed-without-refund, refuses it.
-    expect((await one(label("closed-return-parcel", [R1, "gid://shopify/Return/99"], { reviewed, carrier_evidence: carrier("PQ7", "delivered") }))).result).toBe(
+    expect((await one(label("closed-return-parcel", [R1, "gid://shopify/Return/99"], { reviewed, carrier_observation_id: await observed("PQ7", "delivered") }))).result).toBe(
       "refused: carried-return-not-of-order:label:7"
     );
-    expect((await one(label("closed-return-parcel", [R1, R2], { reviewed, carrier_evidence: carrier("PQ7", "delivered") }))).result).toBe(
+    expect((await one(label("closed-return-parcel", [R1, R2], { reviewed, carrier_observation_id: await observed("PQ7", "delivered") }))).result).toBe(
       "refused: carried-return-not-disposed:label:7"
     );
     expect((await one(closed)).result).toBe("disposed label 7 as closed-return-parcel");
@@ -218,9 +229,10 @@ describe("the one disposition contract on PGlite", () => {
   it("P1-5: a never-shipped parcel is refused when Amphora received it; any received count that is not a number contradicts too", async () => {
     await one(returnDecision(R1, "closed-without-refund"));
     const reviewed = await captured(active.pg, "label", "7");
+    const observation = await observed("PQ7", "not-shipped");
     const neverShipped = () =>
       decisionOf({ kind: "label", order_id: "100", subject_id: "7", carried_returns: [R1] }, "never-shipped", {
-        facts: { reviewed, carrier_evidence: carrier("PQ7", "not-shipped") },
+        facts: { reviewed, carrier_observation_id: observation },
       });
     // The Amphora record of this order for the same parcel (its carrier number) received one unit.
     await q(`UPDATE cutover_evidence SET payload = $1::jsonb WHERE subject_kind = 'amphora_record' AND subject_id = 'RET 9'`, [
@@ -373,26 +385,26 @@ describe("the one disposition contract on PGlite", () => {
       [`return-not-closed:${R2}`, async () => returnDecision(R2, "closed-without-refund")],
       [`return-not-declined:${R1}`, async () => returnDecision(R1, "declined-request")],
       ["physical-facts-changed:label:7", async () => {
-        const d = await label("closed-return-parcel", [R1], { carrier_evidence: carrier("PQ7", "delivered") });
+        const d = await label("closed-return-parcel", [R1], { carrier_observation_id: await observed("PQ7", "delivered") });
         return { ...d, facts: { ...d.facts, reviewed: { ...(d.facts as any).reviewed, trackingNumber: "X" } } };
       }],
       ["carried-return-not-of-order:label:7", async () =>
-        label("closed-return-parcel", [R1, "gid://shopify/Return/99"], { carrier_evidence: carrier("PQ7", "delivered") })],
+        label("closed-return-parcel", [R1, "gid://shopify/Return/99"], { carrier_observation_id: await observed("PQ7", "delivered") })],
       ["carried-return-registered:label:7", async () => {
         await linkR2();
-        return label("never-shipped", [R2], { carrier_evidence: carrier("PQ7", "not-shipped") });
+        return label("never-shipped", [R2], { carrier_observation_id: await observed("PQ7", "not-shipped") });
       }],
-      ["carried-return-not-disposed:label:7", async () => label("closed-return-parcel", [R1], { carrier_evidence: carrier("PQ7", "delivered") })],
-      ["carrier-evidence-not-for-subject:label:7", async () => {
+      ["carried-return-not-disposed:label:7", async () => label("closed-return-parcel", [R1], { carrier_observation_id: await observed("PQ7", "delivered") })],
+      ["carrier-observation-does-not-support:label:7", async () => {
         await written(returnDecision(R1, "closed-without-refund"));
-        return label("closed-return-parcel", [R1], { carrier_evidence: carrier("PQ8", "delivered") });
+        return label("closed-return-parcel", [R1], { carrier_observation_id: await observed("PQ8", "delivered") });
       }],
       ["physical-evidence-contradicts:label:7:received", async () => {
         await written(returnDecision(R1, "closed-without-refund"));
         await q(`UPDATE cutover_evidence SET payload = $1::jsonb WHERE subject_kind = 'amphora_record' AND subject_id = 'RET 9'`, [
           JSON.stringify({ id: "RET 9", order_id: "SHP 100", carrier_number: "PQ7", items: [{ sku: "SKU-1", quantity: 1, quantity_received: 1 }] }),
         ]);
-        return label("never-shipped", [R1], { carrier_evidence: carrier("PQ7", "not-shipped") });
+        return label("never-shipped", [R1], { carrier_observation_id: await observed("PQ7", "not-shipped") });
       }],
       ["historical-settled-unproven:label:7", async () => label("historical-settled", [R1])],
       ["duplicate-unproven:amphora_record:RET 9", async () =>
@@ -507,7 +519,7 @@ describe("the one disposition contract on PGlite", () => {
         return { text: fileOf(notification(), notification()), codes: ["decision-file-same-target:notification:100"] };
       }],
       ["a label carrying a return disposed in the same file (review case 2)", async () => ({
-        text: fileOf(returnDecision(R1, "closed-without-refund"), await label("closed-return-parcel", [R1], { carrier_evidence: carrier("PQ7", "delivered") })),
+        text: fileOf(returnDecision(R1, "closed-without-refund"), await label("closed-return-parcel", [R1], { carrier_observation_id: await observed("PQ7", "delivered") })),
         codes: [`decision-file-depends:label:7:carried:${R1}`],
       })],
       ["a duplicate whose twin is disposed in the same file", async () => {
@@ -578,10 +590,127 @@ describe("the one disposition contract on PGlite", () => {
 
     it("review case 2 in two files, in order: both succeed, each file's dry run equals its write", async () => {
       const ret = returnDecision(R1, "closed-without-refund");
-      const parcel = await label("closed-return-parcel", [R1], { carrier_evidence: carrier("PQ7", "delivered") });
+      const parcel = await label("closed-return-parcel", [R1], { carrier_observation_id: await observed("PQ7", "delivered") });
       expect((await dryEqualsWrite(fileOf(ret)))[0].result).toBe(`disposed shopify_return ${R1} as closed-without-refund`);
       expect((await dryEqualsWrite(fileOf(parcel)))[0].result).toBe("disposed label 7 as closed-return-parcel");
     });
+  });
+});
+
+describe("F-R4-1 (M2): physical dispositions cite a stored carrier observation; no-shopify-return; carrier drift (n)", () => {
+  beforeAll(async () => {
+    await active.ready;
+  });
+  beforeEach(async () => {
+    await active.reset();
+    await seed(active.pg);
+  });
+  const q = async (text: string, params: any[] = []) => (await active.pg.query(text, params)).rows;
+  const labelDecision = async (disposition: string, carried: string[], facts: Record<string, unknown>) =>
+    decisionOf({ kind: "label", order_id: "100", subject_id: "7", carried_returns: carried }, disposition, {
+      facts: { reviewed: await captured(active.pg, "label", "7"), ...facts },
+    });
+  const correosRead = async (events: unknown[], status = "matched") => {
+    const id = randomUUID();
+    await q(
+      `INSERT INTO carrier_observations (id, order_id, subject_kind, subject_id, locator, carrier, source, read_status, outcome, events, observed_by, payload, read_at)
+       VALUES ($1, '100', 'label', '7', 'PQ7', 'CORREOS', 'correos', $2, 'unknown', $3::jsonb, 'correos-localizador', '{}', now())`,
+      [id, status, JSON.stringify(events)]
+    );
+    return id;
+  };
+  const interpreting = async (readId: string, outcome: string) => {
+    const id = randomUUID();
+    await q(
+      `INSERT INTO carrier_observations (id, order_id, subject_kind, subject_id, locator, carrier, source, basis, based_on, outcome, events, observed_by, payload, read_at)
+       VALUES ($1, '100', 'label', '7', 'PQ7', 'CORREOS', 'operator', 'interprets-read', $2, $3, '["Admitido"]', 'santi', '{}', now())`,
+      [id, readId, outcome]
+    );
+    return id;
+  };
+  const drift = async () => {
+    const { POSTCONDITIONS } = await import("@/lib/parcels/cutover");
+    return (await active.readQuery(POSTCONDITIONS.n.query())).rows.map((r: any) => `${r.subject_kind}:${r.subject_id}:${r.problem}`);
+  };
+
+  it("the cited observation must be a person's, of this subject and number, with an outcome the disposition needs; the writer keeps it", async () => {
+    await one(returnDecision(R1, "closed-without-refund"));
+    const read = await correosRead([{ codEvento: "I010000V" }]);
+    // A Correos read carries no outcome: citing it is no support.
+    expect((await one(await labelDecision("closed-return-parcel", [R1], { carrier_observation_id: read }))).result).toBe(
+      "refused: carrier-observation-does-not-support:label:7"
+    );
+    // Another subject's observation is no support either.
+    const other = await observed("1Z9", "delivered", ["amphora_record", "RET 9"]);
+    expect((await one(await labelDecision("closed-return-parcel", [R1], { carrier_observation_id: other }))).result).toBe(
+      "refused: carrier-observation-does-not-support:label:7"
+    );
+    const ok = await interpreting(read, "delivered");
+    expect((await one(await labelDecision("closed-return-parcel", [R1], { carrier_observation_id: ok }))).result).toBe(
+      "disposed label 7 as closed-return-parcel"
+    );
+    const [e] = await q(`SELECT evidence FROM parcel_dispositions WHERE subject_kind = 'label' AND subject_id = '7'`);
+    expect(e.evidence.carrier_observation).toMatchObject({ id: ok, outcome: "delivered", based_on: read, locator: "PQ7", source: "operator" });
+    expect(await drift()).toEqual([]);
+  });
+
+  it("an observation that says otherwise refuses the disposition (at the write), and fails n when it arrives later", async () => {
+    await one(returnDecision(R1, "closed-without-refund"));
+    const notShipped = await observed("PQ7", "not-shipped");
+    const shipped = await observed("PQ7", "shipped");
+    expect((await one(await labelDecision("never-shipped", [R1], { carrier_observation_id: notShipped }))).result).toBe(
+      "refused: carrier-evidence-contradicted:label:7"
+    );
+    await active.reset();
+    await seed(active.pg);
+    await one(returnDecision(R1, "closed-without-refund"));
+    const alone = await observed("PQ7", "not-shipped");
+    expect((await one(await labelDecision("never-shipped", [R1], { carrier_observation_id: alone }))).result).toBe("disposed label 7 as never-shipped");
+    expect(await drift()).toEqual([]);
+    // Later, the carrier scans it — on another subject of the order with the same number.
+    await q(`UPDATE cutover_evidence SET payload = $1::jsonb WHERE subject_kind = 'amphora_record' AND subject_id = 'RET 9'`, [
+      JSON.stringify({ id: "RET 9", order_id: "SHP 100", carrier_number: "pq-7", items: [] }),
+    ]);
+    await observed("PQ7", "delivered", ["amphora_record", "RET 9"]);
+    expect(await drift()).toEqual(["label:7:carrier-evidence-contradicted"]);
+    expect(shipped).toBeTruthy();
+  });
+
+  it("n: a newer matched Correos read with other events than the one interpreted is carrier drift", async () => {
+    await one(returnDecision(R1, "closed-without-refund"));
+    const read = await correosRead([{ codEvento: "A090000V" }]);
+    const obs = await interpreting(read, "not-shipped");
+    expect((await one(await labelDecision("never-shipped", [R1], { carrier_observation_id: obs }))).result).toBe("disposed label 7 as never-shipped");
+    // The re-read before verify: same events — no drift; an unmatched answer is no evidence.
+    await correosRead([{ codEvento: "A090000V" }]);
+    await correosRead([], "no-trace-or-other-number");
+    expect(await drift()).toEqual([]);
+    // Correos admitted it since.
+    await correosRead([{ codEvento: "A090000V" }, { codEvento: "A010000V" }]);
+    expect(await drift()).toEqual(["label:7:carrier-evidence-changed"]);
+  });
+
+  it("no-shopify-return: only on an order whose capture lists no Shopify return, with no confirmed row and no live submission", async () => {
+    // Order 300: an Amphora record and nothing in Shopify.
+    await q(`INSERT INTO orders (id, order_number) VALUES ('300', '#300')`);
+    await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ('300', 'order_returns', '300', '{"returns":[]}')`);
+    await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ('300', 'amphora_record', 'SHP 300', $1::jsonb)`, [
+      JSON.stringify({ id: "SHP 300", internal_status: "PENDING", items: [] }),
+    ]);
+    const decision = async (order: string, id: string) =>
+      decisionOf({ kind: "amphora_record", order_id: order, subject_id: id, carried_returns: [] }, "no-shopify-return", {
+        facts: { reviewed: await captured(active.pg, "amphora_record", id), resolution: "Amphora request; nothing left the warehouse; customer answered by mail" },
+      });
+    // Order 100 has Shopify returns.
+    await q(`INSERT INTO cutover_evidence (order_id, subject_kind, subject_id, payload) VALUES ('100', 'order_returns', '100', $1::jsonb)`, [
+      JSON.stringify({ returns: [R1, R2] }),
+    ]);
+    expect((await one(await decision("100", "RET 9"))).result).toBe("refused: order-has-shopify-return:100");
+    await q(`INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id, price, quantity, changed, action, confirmed, refunded, credit)
+             VALUES (30, '300', 'li-30', 'p', 't', 'M', 'v', '50.00', 1, false, 'DEVOLUCIÓN', true, false, false)`);
+    expect((await one(await decision("300", "SHP 300"))).result).toBe("refused: order-has-confirmed-row:300");
+    await q(`UPDATE productsorder SET confirmed = false WHERE id = 30`);
+    expect((await one(await decision("300", "SHP 300"))).result).toBe("disposed amphora_record SHP 300 as no-shopify-return");
   });
 });
 

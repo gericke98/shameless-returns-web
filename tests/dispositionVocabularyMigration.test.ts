@@ -44,6 +44,9 @@ const ADMITTED: Array<[kind: string, id: string, disposition: string]> = [
   ["label", "12", "closed-return-parcel"],
   ["amphora_record", "RET 1", "historical-settled"],
   ["amphora_record", "RET 2", "closed-return-parcel"],
+  // F-R4-1: a record or label on an order with no Shopify return.
+  ["label", "13", "no-shopify-return"],
+  ["amphora_record", "SHP 3", "no-shopify-return"],
 ];
 
 async function insert(q: Q, kind: string, id: string, disposition: string, n: number) {

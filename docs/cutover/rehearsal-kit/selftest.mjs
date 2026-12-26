@@ -11,7 +11,7 @@ const dotenv = require("dotenv");
 const env = { ...dotenv.parse(fs.readFileSync(process.env.DOTENV_CONFIG_PATH)), ...process.env };
 const { neon } = require("@neondatabase/serverless");
 const axios = require("axios");
-const S = "/private/tmp/claude-501/s/342033753647/scratchpad";
+const S = "/private/tmp/claude-501/s/099764932132/scratchpad";
 const shop = env.SHOPIFY_SHOP_URL.replace(/\/$/, "");
 const results = [];
 async function tcase(name, expect, fn) {
@@ -32,7 +32,7 @@ const amphoraBase = `${env.AMPHORA_COMPANY_API_URL || "https://api.amphoralogist
 const amph = { headers: { "x-api-key": env.AMPHORA_API_KEY } };
 
 // ---- allowed ----
-await tcase("neon branch query", "reached", async () => (await neon(fs.readFileSync(`${S}/r6/branch.url`, "utf8").trim())`select 1 as one`)[0].one);
+await tcase("neon branch query", "reached", async () => (await neon(fs.readFileSync(`${S}/r7/branch.url`, "utf8").trim())`select 1 as one`)[0].one);
 await tcase("shopify graphql query (fetch)", "reached", async () => {
   const r = await fetch(`${shop}/admin/api/2025-01/graphql.json`, { method: "POST", headers: { "Content-Type": "application/json", "X-Shopify-Access-Token": env.SHOPIFY_ADMIN_TOKEN }, body: JSON.stringify({ query: "{ shop { name } }" }) });
   return `${r.status} ${(await r.text()).slice(0, 40)}`;

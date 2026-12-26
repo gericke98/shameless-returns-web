@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-const K = "/private/tmp/claude-501/s/342033753647/scratchpad/r6/kit";
+const K = "/private/tmp/claude-501/s/099764932132/scratchpad/r7/kit";
 const [specFile, outFile] = process.argv.slice(2);
 const spec = JSON.parse(fs.readFileSync(specFile, "utf8"));
 const ids = spec.map((s) => Number(s.po)).filter(Number.isInteger);
@@ -26,10 +26,10 @@ for (const s of spec) {
     target: { kind: "row", productsorder_id: r.po, order_id: r.order_id, shopify_return_gid: r.ret, return_line_item_gid: r.rli, quantity: r.qty },
     census_run_id: r.run,
     disposition: s.disposition,
-    decided_by: s.basis === "rr-d1b" ? "rehearsal-6 rule (not a real decision)" : "rehearsal-6 (applying Santi's recorded decision)",
+    decided_by: s.status === "decision" ? "rehearsal-7 (applying docs/cutover/decisions/rows.csv)" : "rehearsal-7 rule (not a real decision: " + s.status + ")",
     decided_on: today,
     facts: { census: { class: r.class, admits: r.admits, basis: r.basis, cap_cents: r.cap, facts: r.facts, persisted: r.persisted }, basis: s.basis, ...(s.extra || {}) },
-    note: `REHEARSAL 6 — ${s.rule}`,
+    note: `REHEARSAL 7 — ${s.rule}`,
   });
 }
 fs.writeFileSync(outFile, JSON.stringify(out, null, 2));

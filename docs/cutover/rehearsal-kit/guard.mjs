@@ -1,4 +1,4 @@
-// Rehearsal-6 network guard. Loaded into every Node process via NODE_OPTIONS=--import.
+// Rehearsal-7 network guard. Loaded into every Node process via NODE_OPTIONS=--import.
 // Layers: globalThis.fetch, http/https.request/get (CJS objects + ESM named exports via
 // syncBuiltinESMExports), and a net/tls connect backstop (host allowlist). Logs every request.
 import http from "node:http";
@@ -8,8 +8,8 @@ import tls from "node:tls";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 
-const LOG = process.env.GUARD_LOG || "/private/tmp/claude-501/s/342033753647/scratchpad/r6/netlog.txt";
-const BRANCH = process.env.GUARD_BRANCH_HOST; // ep-gentle-frog-a2y8uevk
+const LOG = process.env.GUARD_LOG || "/private/tmp/claude-501/s/099764932132/scratchpad/r7/netlog.txt";
+const BRANCH = process.env.GUARD_BRANCH_HOST; // ep-young-cell-a2jvlw0m
 const PROD = "ep-tight-tooth-a2f2s899";
 const SHOP = (process.env.GUARD_SHOP_HOST || "").toLowerCase();
 const AMPHORA = (process.env.GUARD_AMPHORA_HOSTS || "api.amphoralogistics.com").toLowerCase().split(",").filter(Boolean);

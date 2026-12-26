@@ -1,6 +1,6 @@
 #!/bin/bash
 # Usage: step.sh <label> <command...>   — times one runbook command; output to out/<label>.txt; row in out/steps.tsv
-S=/private/tmp/claude-501/s/342033753647/scratchpad/r6
+S=/private/tmp/claude-501/s/099764932132/scratchpad/r7
 L=$1; shift
 t0=$(date -u +%s); start=$(date -u +%FT%TZ)
 GUARD_STEP="$L" "$@" > $S/out/$L.txt 2>&1

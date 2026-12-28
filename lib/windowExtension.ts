@@ -3,9 +3,10 @@
 // records it with scripts/extend-window.ts.
 //
 // The row is the decision: the order, the last Madrid day a return may start,
-// why, and who approved it. A second decision for the same order is refused
-// unless the operator says it replaces the first (`replace`), so a date is
-// never rewritten by accident.
+// why, who approved it, and its revision. A second decision for the same order
+// is refused unless the operator names the revision it replaces, and the
+// update applies only while that revision is still the one stored, so two
+// people never silently overwrite each other.
 //
 // NOT "use server". Moves no money, sends nothing.
 import { sql } from "drizzle-orm";
@@ -21,6 +22,7 @@ export type WindowExtension = {
   reason: string;
   approvedBy: string;
   approvedAt: Date;
+  revision: number;
 };
 
 const YMD = /^\d{4}-\d{2}-\d{2}$/;
@@ -36,7 +38,7 @@ export function isCalendarDate(ymd: string): boolean {
 export async function readWindowExtension(orderId: string): Promise<WindowExtension | null> {
   const [row] = rowsOf(
     await readQuery(sql`
-      SELECT order_id, order_name, to_char(returns_until, 'YYYY-MM-DD') AS returns_until, reason, approved_by, approved_at
+      SELECT order_id, order_name, to_char(returns_until, 'YYYY-MM-DD') AS returns_until, reason, approved_by, approved_at, revision
         FROM return_window_extensions WHERE order_id = ${orderId}`)
   );
   if (!row) return null;
@@ -47,6 +49,7 @@ export async function readWindowExtension(orderId: string): Promise<WindowExtens
     reason: row.reason,
     approvedBy: row.approved_by,
     approvedAt: new Date(row.approved_at),
+    revision: Number(row.revision),
   };
 }
 
@@ -63,8 +66,8 @@ export function validateExtension(d: ExtensionDecision): string | null {
   if (!/^\d+$/.test(d.orderId)) return `order id "${d.orderId}" is not a Shopify order id`;
   if (!d.orderName.trim()) return "the order number is missing";
   if (!isCalendarDate(d.returnsUntil)) return `--until "${d.returnsUntil}" is not a date (YYYY-MM-DD)`;
-  if (!d.reason.trim()) return "--reason is required";
-  if (!d.approvedBy.trim()) return "--by is required";
+  if (!/\S/.test(d.reason)) return "--reason is required";
+  if (!/\S/.test(d.approvedBy)) return "--by is required";
   return null;
 }
 
@@ -73,35 +76,48 @@ export type RecordOutcome =
   | { ok: false; reason: string; previous: WindowExtension | null };
 
 /**
- * Record the decision. Dry run unless `write`. With a row already there it is
- * refused unless `replace`, which overwrites it (the previous decision is
- * returned so the caller can print what it replaced).
+ * Record the decision. Dry run unless `write`.
+ *   replaces: undefined  a FIRST decision; refused if the order already has one.
+ *   replaces: n          replaces revision n, and only while n is still stored
+ *                        (the new row is revision n + 1).
+ * Invalid input is refused before anything is read.
  */
 export async function recordWindowExtension(
   cap: WriteCapability,
   d: ExtensionDecision,
-  opts: { write: boolean; replace: boolean }
+  opts: { write: boolean; replaces?: number }
 ): Promise<RecordOutcome> {
   const invalid = validateExtension(d);
+  if (invalid) return { ok: false, reason: invalid, previous: null };
+  if (opts.replaces !== undefined && !(Number.isInteger(opts.replaces) && opts.replaces > 0)) {
+    return { ok: false, reason: `--replaces ${opts.replaces} is not a revision number`, previous: null };
+  }
   const previous = await readWindowExtension(d.orderId);
-  if (invalid) return { ok: false, reason: invalid, previous };
-  if (previous && !opts.replace) {
-    return { ok: false, reason: `order ${d.orderName} already extended to ${previous.returnsUntil} by ${previous.approvedBy}; pass --replace to change it`, previous };
+  const stale = (now: WindowExtension | null) =>
+    now
+      ? `order ${d.orderName} is extended to ${now.returnsUntil} by ${now.approvedBy} (revision ${now.revision}); to change it pass --replaces ${now.revision}`
+      : `order ${d.orderName} has no extension to replace; drop --replaces`;
+  if (opts.replaces === undefined ? previous !== null : previous?.revision !== opts.replaces) {
+    return { ok: false, reason: stale(previous), previous };
   }
   if (!opts.write) return { ok: true, written: false, previous };
-  // The insert refuses a row that appeared since the read above unless
-  // replacing, so two operators never silently overwrite each other.
-  const conflict = opts.replace
-    ? sql`ON CONFLICT (order_id) DO UPDATE SET order_name = EXCLUDED.order_name, returns_until = EXCLUDED.returns_until,
-           reason = EXCLUDED.reason, approved_by = EXCLUDED.approved_by, approved_at = now()`
-    : sql`ON CONFLICT (order_id) DO NOTHING`;
-  const rows = rowsOf(
-    await writeDb(cap).execute(sql`
-      INSERT INTO return_window_extensions (order_id, order_name, returns_until, reason, approved_by)
-      VALUES (${d.orderId}, ${d.orderName}, ${d.returnsUntil}::date, ${d.reason}, ${d.approvedBy})
-      ${conflict}
-      RETURNING order_id`)
-  );
-  if (rows.length === 0) return { ok: false, reason: `order ${d.orderName} was extended by someone else meanwhile; re-run to see it`, previous };
+  // ONE statement decides: a first decision inserts only if no row exists; a
+  // replacement updates only the revision it names. A row that changed since
+  // the read above makes it write nothing, and the caller is told so.
+  const statement =
+    opts.replaces === undefined
+      ? sql`INSERT INTO return_window_extensions (order_id, order_name, returns_until, reason, approved_by)
+            VALUES (${d.orderId}, ${d.orderName}, ${d.returnsUntil}::date, ${d.reason}, ${d.approvedBy})
+            ON CONFLICT (order_id) DO NOTHING RETURNING order_id`
+      : sql`UPDATE return_window_extensions
+               SET order_name = ${d.orderName}, returns_until = ${d.returnsUntil}::date, reason = ${d.reason},
+                   approved_by = ${d.approvedBy}, approved_at = now(), revision = revision + 1
+             WHERE order_id = ${d.orderId} AND revision = ${opts.replaces}
+            RETURNING order_id`;
+  const rows = rowsOf(await writeDb(cap).execute(statement));
+  if (rows.length === 0) {
+    const now = await readWindowExtension(d.orderId);
+    return { ok: false, reason: `changed meanwhile — ${stale(now)}`, previous: now };
+  }
   return { ok: true, written: true, previous };
 }

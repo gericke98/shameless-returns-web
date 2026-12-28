@@ -11,6 +11,9 @@
 --   reason         why (free text, required)
 --   approved_by    who decided (required)
 --   approved_at    when it was recorded
+--   revision       1 for the first decision, +1 each time a person replaces it;
+--                  a replacement names the revision it read, so two people
+--                  never silently overwrite each other
 --
 -- One row per order. The later of the standard, campaign and extension
 -- deadlines wins, so a row can only extend a window, never shorten one. Fees,
@@ -23,7 +26,8 @@ CREATE TABLE IF NOT EXISTS return_window_extensions (
   order_id      text PRIMARY KEY CONSTRAINT return_window_extensions_order_id_digits CHECK (order_id ~ '^[0-9]+$'),
   order_name    text NOT NULL,
   returns_until date NOT NULL,
-  reason        text NOT NULL CONSTRAINT return_window_extensions_reason_present CHECK (length(btrim(reason)) > 0),
-  approved_by   text NOT NULL CONSTRAINT return_window_extensions_approved_by_present CHECK (length(btrim(approved_by)) > 0),
-  approved_at   timestamptz NOT NULL DEFAULT now()
+  reason        text NOT NULL CONSTRAINT return_window_extensions_reason_present CHECK (reason ~ '[^[:space:]]'),
+  approved_by   text NOT NULL CONSTRAINT return_window_extensions_approved_by_present CHECK (approved_by ~ '[^[:space:]]'),
+  approved_at   timestamptz NOT NULL DEFAULT now(),
+  revision      integer NOT NULL DEFAULT 1 CONSTRAINT return_window_extensions_revision_positive CHECK (revision > 0)
 );

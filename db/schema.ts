@@ -933,4 +933,5 @@ export const returnWindowExtensions = pgTable("return_window_extensions", {
   reason: text("reason").notNull(),
   approvedBy: text("approved_by").notNull(),
   approvedAt: timestamp("approved_at", { withTimezone: true }).notNull().defaultNow(),
+  revision: integer("revision").notNull().default(1),
 });

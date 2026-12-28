@@ -8,8 +8,22 @@
 // NOT "use server": nothing here may be callable from a browser.
 import { randomUUID } from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
+import { admissionLocks } from "@/lib/parcels/locks";
+import { coverageSql, factDisputeCausesSql } from "@/lib/parcels/receipt";
+import { collectionAskInFlight } from "@/lib/collection/predicates";
+import { lineHeldAtAmphora } from "@/lib/stockHolds/predicates";
+import { holdReleaseCtes } from "@/lib/stockHolds/release";
 import db, { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
+import {
+  cancelledState,
+  failedSubmission,
+  cancellationUnfinished,
+  holdsRow,
+  isReconciled,
+  isReconciliationRecord,
+  settlementEligible,
+} from "@/lib/submissionStates";
 import {
   LEASE_MINUTES,
   ROOT_REFUND_REPLAY_HOURS,
@@ -60,7 +74,7 @@ const lease = sql.raw(`interval '${LEASE_MINUTES} minutes'`);
  * `o` is the settlement_operations alias of every statement that uses it.
  */
 const notReconciliation = sql`NOT EXISTS (SELECT 1 FROM return_submissions rs
-                                           WHERE rs.id = o.submission_id AND rs.state IN ('reconciled', 'voided'))`;
+                                           WHERE rs.id = o.submission_id AND ${isReconciliationRecord(sql`rs`)})`;
 const replayWindow = sql.raw(`interval '${ROOT_REFUND_REPLAY_HOURS} hours'`);
 
 /**
@@ -100,7 +114,7 @@ const orderNumberOf = (submissionId: SQL) => sql`COALESCE(
   (SELECT ho.order_number FROM return_submissions hs JOIN orders ho ON ho.id = hs.order_id
     WHERE hs.id = ${submissionId}), '(unknown order)')`;
 
-export type HoldCause = "stock-short" | "exchange-rejected" | "legacy-plan" | "operator";
+export type HoldCause = "stock-short" | "exchange-rejected" | "legacy-plan" | "operator" | "stock-hold-release-refused";
 
 /**
  * The durable alert a hold writes in its own statement (outbox key
@@ -149,59 +163,108 @@ export async function operationsOf(submissionId: string): Promise<Operation[]> {
 }
 
 /**
- * Every operation that touches these rows, whatever submission holds it and
- * whatever that submission's state (review F6): by the operation's own
- * members, and by membership of its submission's lines. Unlike
- * `submissionsOfRows` it does not depend on the row's CURRENT accepted
- * binding, so a historical reconciliation record, a cancelled submission's
- * operations and an ambiguous binding's operations all show. Read-only.
+ * `claim`'s authorization, as NAMED predicates (F4 cutover D9-A: "reuse the
+ * ledger's authorization predicates"): `claim` evaluates them in its UPDATE,
+ * and `outstandingOperations` reads each of them as data for the pre-arm
+ * report — one definition, so the report can never disagree with the claim.
+ * `o` is the settlement_operations alias.
  */
+const claimableState = (o: SQL) => sql`(${o}.state IN ('pending', 'rejected')
+  OR (${o}.state = 'claimed' AND ${o}.lease_until < now() AND ${o}.dispatched_at IS NULL))`;
+/** Its predecessor (`after`) is done, or it has none. */
+const dependencyDone = (o: SQL) => sql`(${o}.after IS NULL
+  OR EXISTS (SELECT 1 FROM settlement_operations d WHERE d.id = ${o}.after AND d.state = 'done'))`;
 /**
- * What `claim` checks beyond the op's own state and its predecessor (Codex
- * P1), read with the SAME SQL predicates, as data: the submission's blocking
- * holds (open, or resolved by hand), its holder, and whether the op's frozen
- * request is a shape `claim` refuses (A3, `legacyShape`). Read-only: the
- * preview combines it with the shared readiness (lib/settlement/execution.ts).
+ * Exchange reservation plan R2-5/R3-2: the replacement order is claimed only
+ * once every Amphora stock hold of its submission is released (its cancel
+ * read back CANCELLED): the unit is back in available before orderCreate
+ * takes it.
+ */
+const unreleasedStockHold = (o: SQL) => sql`(${o}.kind = 'exchange_order'
+  AND EXISTS (SELECT 1 FROM amphora_stock_holds sh_h WHERE sh_h.submission_id = ${o}.submission_id AND sh_h.state <> 'released'))`;
+
+/**
+ * What `claim` decides about an operation, each predicate as data (D9-A,
+ * R2-9): its execution eligibility — separate from settlement's dependency
+ * READINESS (lib/settlement/readiness.ts), which the report shows apart.
+ * `claimable` is exactly `claim`'s conjunction; a dispatched op is never
+ * claimed (recovery re-enters it through evidence, `takeOver`).
  */
 export type ExecutionEligibility = {
+  claimableState: boolean;
+  /** S3: a record of a payment made before the ledger: never claimed. */
+  reconciliationRecord: boolean;
+  dependencyDone: boolean;
   blockingHolds: Array<{ id: string; cause: string; resolution: string | null }>;
-  holder: string | null;
+  takenByHand: boolean;
+  /** An exchange_order's submission's stock holds not yet released (ids). */
+  unreleasedStockHolds: string[];
+  /** A3: frozen in a shape `claim` refuses (and holds the submission for). */
   legacyShape: boolean;
+  claimable: boolean;
 };
 
-export async function operationsTouchingRows(
-  productsorderIds: readonly number[]
-): Promise<Array<Operation & { submissionState: string; submissionProvenance: string | null; eligibility: ExecutionEligibility }>> {
-  if (productsorderIds.length === 0) return [];
-  const ids = JSON.stringify(productsorderIds);
+export type OutstandingOperation = Operation & { submissionState: string; submissionHolder: string | null; eligibility: ExecutionEligibility };
+
+/** Every operation not finished (not done, not void), with `claim`'s own predicates as data. Read-only. */
+export async function outstandingOperations(): Promise<OutstandingOperation[]> {
   const rows = rowsOf(
     await readQuery(sql`
-      SELECT o.*, s.state AS submission_state, s.provenance AS submission_provenance, s.holder AS submission_holder,
+      SELECT o.*, s.state AS submission_state, s.holder AS submission_holder,
+             ${claimableState(sql`o`)} AS claimable_state,
+             NOT ${notReconciliation} AS reconciliation_record,
+             ${dependencyDone(sql`o`)} AS dependency_done,
+             ${takenByHand(sql`o.submission_id`)} AS taken_by_hand,
              ${legacyShape(sql`o`)} AS legacy_shape,
              (SELECT COALESCE(jsonb_agg(jsonb_build_object('id', bh.id, 'cause', bh.cause, 'resolution', bh.resolution)
                                         ORDER BY bh.created_at, bh.id), '[]'::jsonb)
-                FROM settlement_holds bh WHERE ${blockingHoldOf(sql`bh`, sql`o.submission_id`)}) AS blocking_holds
+                FROM settlement_holds bh WHERE ${blockingHoldOf(sql`bh`, sql`o.submission_id`)}) AS blocking_holds,
+             (CASE WHEN o.kind = 'exchange_order'
+                   THEN (SELECT COALESCE(jsonb_agg(sh_h.id ORDER BY sh_h.id), '[]'::jsonb) FROM amphora_stock_holds sh_h
+                          WHERE sh_h.submission_id = o.submission_id AND sh_h.state <> 'released')
+                   ELSE '[]'::jsonb END) AS unreleased_stock_holds
         FROM settlement_operations o
         JOIN return_submissions s ON s.id = o.submission_id
-       WHERE o.members && ARRAY(SELECT (jsonb_array_elements_text(${ids}::jsonb))::int)
-          OR o.submission_id IN (
-               SELECT sl.submission_id FROM submission_lines sl
-                WHERE sl.productsorder_id IN (SELECT (jsonb_array_elements_text(${ids}::jsonb))::int))
-       ORDER BY o.submission_id, o.created_at, o.scope_key
+       WHERE o.state NOT IN ('done', 'void')
+       ORDER BY o.created_at, o.scope_key
     `)
   );
-  return rows.map((r) => ({
-    ...toOperation(r),
-    submissionState: String(r.submission_state),
-    submissionProvenance: r.submission_provenance == null ? null : String(r.submission_provenance),
-    eligibility: {
-      blockingHolds: (typeof r.blocking_holds === "string" ? JSON.parse(r.blocking_holds) : r.blocking_holds ?? []).map(
-        (h: any) => ({ id: String(h.id), cause: String(h.cause), resolution: h.resolution == null ? null : String(h.resolution) })
-      ),
-      holder: r.submission_holder == null ? null : String(r.submission_holder),
-      legacyShape: r.legacy_shape === true,
-    },
-  }));
+  const json = (v: unknown) => (typeof v === "string" ? JSON.parse(v) : v ?? []);
+  const yes = (v: unknown) => v === true || v === "t";
+  return rows.map((r) => {
+    const eligibility: Omit<ExecutionEligibility, "claimable"> = {
+      claimableState: yes(r.claimable_state),
+      reconciliationRecord: yes(r.reconciliation_record),
+      dependencyDone: yes(r.dependency_done),
+      blockingHolds: (json(r.blocking_holds) as any[]).map((h) => ({
+        id: String(h.id),
+        cause: String(h.cause),
+        resolution: h.resolution == null ? null : String(h.resolution),
+      })),
+      takenByHand: yes(r.taken_by_hand),
+      unreleasedStockHolds: (json(r.unreleased_stock_holds) as any[]).map(String),
+      legacyShape: yes(r.legacy_shape),
+    };
+    return {
+      ...toOperation(r),
+      submissionState: String(r.submission_state),
+      submissionHolder: r.submission_holder == null ? null : String(r.submission_holder),
+      eligibility: { ...eligibility, claimable: claimable(eligibility) },
+    };
+  });
+}
+
+/** `claim`'s conjunction over the predicates read as data. */
+export function claimable(e: Omit<ExecutionEligibility, "claimable">): boolean {
+  return (
+    e.claimableState &&
+    !e.reconciliationRecord &&
+    e.dependencyDone &&
+    e.blockingHolds.length === 0 &&
+    !e.takenByHand &&
+    e.unreleasedStockHolds.length === 0 &&
+    !e.legacyShape
+  );
 }
 
 export type SubmissionForAdmission = {
@@ -289,7 +352,7 @@ export async function submissionOfRow(productsorderId: number): Promise<string |
         JOIN return_submissions s ON s.id = sl.submission_id
         JOIN productsorder p ON p.id = sl.productsorder_id
        WHERE sl.productsorder_id = ${productsorderId}
-         AND s.state = 'accepted'
+         AND ${settlementEligible(sql`s`)}
          AND sl.return_line_item_id IS NOT NULL
          AND sl.return_line_item_id = p.return_line_item_id
     `)
@@ -300,22 +363,39 @@ export async function submissionOfRow(productsorderId: number): Promise<string |
   return rows[0] ? String(rows[0].submission_id) : null;
 }
 
-/** `submissionOfRow` for many rows at once (the dashboard's grouping). */
-export async function submissionsOfRows(productsorderIds: readonly number[]): Promise<Map<number, string>> {
-  if (productsorderIds.length === 0) return new Map();
+/**
+ * Rev 7.1 change 7: the submission that OWNS a productsorder row (R2 OWN,
+ * lib/submissionStates.ts `holdsRow`: an accepted one by the Shopify return
+ * line item both carry, a processing or failed one by the row id) — the
+ * ownership question. "May settlement run on it?" is `submissionOfRow`
+ * (accepted only). The one-holder index (drizzle/0017) allows one owner.
+ */
+export async function ownerOfRow(productsorderId: number): Promise<string | null> {
   const rows = rowsOf(
     await readQuery(sql`
-      SELECT sl.productsorder_id, sl.submission_id
+      SELECT DISTINCT sl.submission_id
         FROM submission_lines sl
         JOIN return_submissions s ON s.id = sl.submission_id
         JOIN productsorder p ON p.id = sl.productsorder_id
-       WHERE sl.productsorder_id IN (SELECT (jsonb_array_elements_text(${JSON.stringify(productsorderIds)}::jsonb))::int)
-         AND s.state = 'accepted'
-         AND sl.return_line_item_id IS NOT NULL
-         AND sl.return_line_item_id = p.return_line_item_id
+       WHERE sl.productsorder_id = ${productsorderId}
+         AND ${holdsRow(sql`s`, sql`sl`, sql`p`)}
     `)
   );
-  return new Map(rows.map((r) => [Number(r.productsorder_id), String(r.submission_id)]));
+  if (rows.length > 1) {
+    throw new Error(`row ${productsorderId} is owned by ${rows.length} submissions`);
+  }
+  return rows[0] ? String(rows[0].submission_id) : null;
+}
+
+/** The first of `ids` a human disposed (line_dispositions), or null. */
+export async function firstDisposition(ids: readonly number[]): Promise<{ productsorderId: number; disposition: string } | null> {
+  if (ids.length === 0) return null;
+  const [row] = rowsOf(
+    await readQuery(sql`SELECT productsorder_id, disposition FROM line_dispositions
+                         WHERE productsorder_id = ANY (${`{${ids.map(Number).join(",")}}`}::int[])
+                         ORDER BY productsorder_id LIMIT 1`)
+  );
+  return row ? { productsorderId: Number(row.productsorder_id), disposition: String(row.disposition) } : null;
 }
 
 /**
@@ -340,7 +420,7 @@ export async function standingReconciliations(
     await readQuery(sql`
       SELECT m.po, o.id, o.state, o.kind
         FROM settlement_operations o
-        JOIN return_submissions s ON s.id = o.submission_id AND s.state = 'reconciled'
+        JOIN return_submissions s ON s.id = o.submission_id AND ${isReconciled(sql`s`)}
         CROSS JOIN LATERAL unnest(o.members) AS m(po)
        WHERE o.state <> 'rejected'
          AND m.po IN (SELECT (jsonb_array_elements_text(${JSON.stringify(productsorderIds)}::jsonb))::int)
@@ -387,29 +467,198 @@ export type NewOperation = {
 };
 
 /**
+ * F1 (Codex F4-2/3 review): the observation an AUTOMATIC admission decided
+ * from — per parcel its gate approved, the `fact_version` it read. Manual
+ * paths (admin settle, recovery, reconcile-legacy) carry none.
+ */
+export type ObservationAuthority = ReadonlyArray<{ registrationId: string; factVersion: number }>;
+export const OBSERVATION_CHANGED = "observation-changed";
+
+/**
+ * F1: under the registration lock, may this automatic admission still decide
+ * from the facts its gate read? For every live parcel of the expanded unit:
+ * no exception or out-of-rank status stored, no open dispute investigation
+ * (terminal_conflict, provider_status, status_exception), and the authority
+ * names it at its current `fact_version`. F1b (Codex verify of 1651cc3):
+ * EVERY parcel of the unit, reserved or not — an earlier reservation does
+ * not vouch for facts that moved since (an ordinary transition to
+ * FINISHED_REJECTED opens no dispute; only the version shows it).
+ */
+function observationStillHolds(rows: readonly number[], authority: ObservationAuthority | undefined): SQL {
+  if (!authority) return sql`true`;
+  const ids = sql`${`{${rows.map(Number).join(",")}}`}::int[]`;
+  return sql`NOT EXISTS (
+      SELECT 1
+        FROM parcel_lines l
+        JOIN parcel_registrations r ON r.id = l.registration_id
+        LEFT JOIN jsonb_to_recordset(${JSON.stringify(authority)}::jsonb) AS a("registrationId" uuid, "factVersion" integer)
+               ON a."registrationId" = r.id
+       WHERE l.productsorder_id = ANY (${ids}) AND l.registration_state = 'live'
+         AND (r.status_exception IS NOT NULL
+              OR r.provider_status IS NOT NULL
+              OR EXISTS (SELECT 1 FROM parcel_investigations i
+                          WHERE i.registration_id = r.id AND i.resolved_at IS NULL
+                            AND i.cause = ANY (${factDisputeCausesSql()}))
+              OR a."factVersion" IS DISTINCT FROM r.fact_version))`;
+}
+
+/**
+ * Why a guarded admission commit wrote nothing — each predicate of its CAS,
+ * read in the SAME statement (after the locks, one snapshot), so the caller
+ * gets the refusal as data, never by re-reading or retrying (plan R2-3,
+ * P1-3). `contention`: every ownership predicate held, only the submission's
+ * `admission_seq` moved since the caller prepared — someone else admitted or
+ * held it in between; the next scheduled run reads again.
+ */
+export type AdmissionGuard =
+  | { kind: "not-accepted"; state: string }
+  | { kind: "holder"; holder: string }
+  | { kind: "settlement-hold"; holdId: string; cause: HoldCause; resolution: "manual" | null }
+  | { kind: "disposed"; productsorderId: number; disposition: string }
+  | { kind: "observation-changed" }
+  | { kind: "collection-ask" }
+  | { kind: "receipt"; productsorderId: number; registrationId: string | null; sku: string | null; outcome: string }
+  | { kind: "reservation-missing"; productsorderId: number }
+  | { kind: "cap-reached"; runAdmissions: number }
+  | { kind: "contention" };
+
+/** R1-A2: a capped run's slot (drizzle/0035): `index` in 1..`cap`, spent by at most one admission of the run. */
+export type RunSlot = { index: number; cap: number };
+
+/**
+ * R1-A2: the database's own definitive refusal of a slot — the server
+ * answered and rolled the whole admission back: the slot is another
+ * admission's (its unique index, after waiting for an in-flight holder), or
+ * it lies past the run's cap (its CHECK). Read from the error's SQLSTATE and
+ * constraint name, never its text.
+ */
+export function slotRefused(error: any): boolean {
+  const code = error?.code ?? error?.cause?.code;
+  const constraint = error?.constraint ?? error?.cause?.constraint;
+  return (
+    (code === "23505" && constraint === "settlement_admissions_run_slot_uq") ||
+    (code === "23514" && constraint === "settlement_admissions_run_slot_check")
+  );
+}
+
+export type InsertAdmissionResult =
+  | {
+      admitted: true;
+      admissionId: string;
+      admissionSeq: number;
+      /** The operations THIS commit inserted (settlement_admissions.operation_ids). */
+      operationIds: string[];
+      /** Exchange reservation plan R3-2: the Amphora stock-hold releases this admission inserted (start after commit). */
+      releases: string[];
+      /** Admissions committed under this run, this one included (the cap's authority). */
+      runAdmissions: number;
+    }
+  | { admitted: false; guard: AdmissionGuard; runAdmissions: number };
+
+/**
  * Take the submission for settlement and write every operation in ONE
- * statement. Zero rows from `s` means a concurrent admission (or hold) bumped
- * the sequence, a cancellation or an operator holds the submission, or a hold
- * blocks it (FX §#7): nothing is written.
+ * statement — and, in that statement, the admission's own record
+ * (settlement_admissions, drizzle/0031): its id (chosen by the caller before
+ * the commit), its run, the rows it admitted and the operations it inserted.
+ * Zero rows from `s` means a concurrent admission (or hold) bumped the
+ * sequence, a cancellation or an operator holds the submission, a hold
+ * blocks it (FX §#7), the run's cap is reached (D2-A: counted HERE, from the
+ * admission records, before anything is dispatched), or — F4-4a R3-1 — the
+ * receipt does not cover every row of the expanded unit: nothing is written,
+ * and `guard` says which predicate refused.
+ *
+ * F4-4a: the statement runs after the R3-5 locks (submission, its shipments,
+ * the live parcels of `rows` ORDER BY id — lib/parcels/locks.ts), so its
+ * coverage read (lib/parcels/receipt.ts `coverageSql`, a fresh READ COMMITTED
+ * snapshot taken after the locks) sees every reservation committed before it,
+ * and the reservations it inserts for `rows` (once per line, never released;
+ * a line already reserved reuses its reservation) are capacity-checked again
+ * by the table's trigger. Two admissions of one parcel cannot both spend a unit.
  */
 export async function insertAdmission(cap: WriteCapability, input: {
+  /** D2-A: the admission's identity, chosen before the commit. */
+  admissionId: string;
+  /** D2-A: the run this admission belongs to (what the cap counts). */
+  runId: string;
+  /**
+   * R1-A2 (drizzle/0035): the run's slot this admission spends, 1..cap, chosen
+   * by the caller before the commit — unique per run, so an in-flight
+   * admission holding a slot makes Postgres wait and refuse a second holder.
+   * The commit also refuses once `runId` committed `cap`. Absent: no cap
+   * (manual paths).
+   */
+  slot?: RunSlot;
   submissionId: string;
   seenSeq: number;
+  /** The EXPANDED admission unit (admission.ts expandAdmission): every row whose goods it admits. */
+  rows: number[];
+  /** Money-only rows (an approved payment on a closed/processed return): never reserve; must already hold one. */
+  reservedOnly?: number[];
   ops: NewOperation[];
   reverseFulfillment: Array<{ productsorder_id: number; rfo: string }>;
-}): Promise<{ admitted: boolean; inserted: number }> {
-  const result = await writeDb(cap).execute(sql`
-    WITH s AS (
+  /** F1: an automatic admission's observation authority; absent for manual paths. */
+  authority?: ObservationAuthority;
+}): Promise<InsertAdmissionResult> {
+  const intArray = (xs: readonly number[]) => sql`${`{${xs.map((p) => Number(p)).join(",")}}`}::int[]`;
+  const ids = intArray(input.rows);
+  const all = [...input.rows, ...(input.reservedOnly ?? [])];
+  const allIds = intArray(all);
+  const reservedOnly = intArray(input.reservedOnly ?? []);
+  const runCap = input.slot?.cap ?? null;
+  const results = await writeDb(cap).transact([
+    ...admissionLocks(input.submissionId, all),
+    sql`
+    WITH guard AS (
+      SELECT
+        rs.admission_seq = ${input.seenSeq} AS seq_ok,
+        ${settlementEligible(sql`rs`)} AS eligible,
+        rs.state,
+        rs.holder,
+        ${observationStillHolds(all, input.authority)} AS observed,
+        -- cm-plan N1 R2-3: a parcel of this submission has its collection ask in
+        -- flight (dispatched, or unknown until resolve-effect). Read here, under
+        -- the submission → shipments → parcels prefix the ask's claim also takes,
+        -- so no claim can land between this check and the write.
+        EXISTS (SELECT 1 FROM return_shipments ash
+                 WHERE ash.submission_id = rs.id AND ash.registration_id IS NOT NULL
+                   AND ${collectionAskInFlight(sql`ash.registration_id`)}) AS asking,
+        (SELECT json_build_object('id', bh.id, 'cause', bh.cause, 'resolution', bh.resolution)
+           FROM settlement_holds bh WHERE ${blockingHoldOf(sql`bh`, sql`rs.id`)}
+          ORDER BY (bh.resolved_at IS NULL) DESC, bh.created_at DESC LIMIT 1) AS hold,
+        (SELECT json_build_object('po', c.productsorder_id, 'registration', c.registration_id, 'sku', c.sku, 'outcome', c.outcome)
+           FROM (${coverageSql(input.rows)}) c WHERE c.outcome <> 'covered'
+          ORDER BY c.productsorder_id LIMIT 1) AS uncovered,
+        -- Codex F2: a disposed row is terminal — never admitted (the row disposition, lib/parcels/dispositions.ts, takes the same locks)
+        (SELECT json_build_object('po', d.productsorder_id, 'disposition', d.disposition)
+           FROM line_dispositions d WHERE d.productsorder_id = ANY (${allIds})
+          ORDER BY d.productsorder_id LIMIT 1) AS disposed,
+        (SELECT min(m.po) FROM unnest(${reservedOnly}) AS m(po)
+          WHERE NOT EXISTS (SELECT 1 FROM receipt_reservations x WHERE x.productsorder_id = m.po)) AS reservation_missing,
+        (SELECT count(*) FROM settlement_admissions sa WHERE sa.run_id = ${input.runId}::uuid)::int AS run_admissions
+        FROM return_submissions rs WHERE rs.id = ${input.submissionId}
+    ),
+    s AS (
       UPDATE return_submissions
          SET admission_seq = admission_seq + 1,
              holder_since = CASE WHEN holder = 'settlement' THEN holder_since ELSE now() END,
              holder = 'settlement'
        WHERE id = ${input.submissionId}
          AND admission_seq = ${input.seenSeq}
-         AND state = 'accepted'
+         AND ${settlementEligible(sql`return_submissions`)}
          AND (holder IS NULL OR holder = 'settlement')
-         AND NOT ${blockingHold(sql`return_submissions.id`)}
-      RETURNING id
+         AND (SELECT observed AND NOT asking AND hold IS NULL AND uncovered IS NULL AND disposed IS NULL
+                     AND reservation_missing IS NULL
+                     AND (${runCap}::int IS NULL OR run_admissions < ${runCap}::int)
+                FROM guard)
+      RETURNING id, admission_seq
+    ),
+    resv AS (
+      INSERT INTO receipt_reservations (productsorder_id, registration_id, order_id, sku, units, source)
+      SELECT l.productsorder_id, l.registration_id, l.order_id, l.sku, l.quantity, 'admission'
+        FROM s, parcel_lines l
+       WHERE l.productsorder_id = ANY (${ids}) AND l.registration_state = 'live'
+         AND NOT EXISTS (SELECT 1 FROM receipt_reservations x WHERE x.productsorder_id = l.productsorder_id)
+      RETURNING 1
     ),
     rfo AS (
       UPDATE submission_lines sl
@@ -429,15 +678,139 @@ export async function insertAdmission(cap: WriteCapability, input: {
           id uuid, kind text, scope_key text, members integer[], after uuid,
           request jsonb, amount_cents integer, currency text)
       ON CONFLICT (scope_key) DO NOTHING
-      RETURNING 1
-    )
-    SELECT (SELECT count(*) FROM s)::int AS admitted,
-           (SELECT count(*) FROM ins)::int AS inserted,
-           (SELECT count(*) FROM rfo)::int AS frozen
-  `);
-  const row = rowsOf(result)[0] ?? {};
-  return { admitted: Number(row.admitted) === 1, inserted: Number(row.inserted ?? 0) };
+      RETURNING id
+    ),
+    -- D2-A: the admission's own record, in its own statement: it commits with
+    -- the CAS, the reservations and the operations, or not at all.
+    adm AS (
+      INSERT INTO settlement_admissions (id, run_id, submission_id, admission_seq, members, operation_ids, run_slot, run_cap)
+      SELECT ${input.admissionId}::uuid, ${input.runId}::uuid, s.id, s.admission_seq, ${allIds},
+             COALESCE((SELECT array_agg(ins.id ORDER BY ins.id) FROM ins), '{}'::uuid[]),
+             ${input.slot?.index ?? null}::int, ${runCap}::int
+        FROM s
+      RETURNING id, admission_seq, operation_ids
+    ),
+    -- Exchange reservation plan R3-2: settlement ends the submission's Amphora
+    -- stock holds, in the admission's own statement and locks (submission →
+    -- shipments → parcels): every live hold's release (reason settled), or
+    -- its release here when nothing was ever sent. The replacement order's
+    -- claim waits until every hold is released (claim, below).
+    --
+    -- It releases ALL of the submission's live holds, not only the rows this
+    -- call admits: the replacement order's claim precondition is "every hold
+    -- of the submission released", so a hold left live here would block that
+    -- order forever. P2-6: each release names that replacement order
+    -- (settled_for_op) — the existing one, else the one planned here — so the
+    -- send-time re-check knows the returned unit is its own.
+    ${holdReleaseCtes(
+      "rel",
+      sql`h.submission_id = ${input.submissionId}`,
+      sql`'settled'`,
+      sql`EXISTS (SELECT 1 FROM s)`,
+      sql`COALESCE((SELECT xo.id FROM settlement_operations xo
+                     WHERE xo.submission_id = ${input.submissionId} AND xo.kind = 'exchange_order'),
+                   ${input.ops.find((o) => o.kind === "exchange_order")?.id ?? null}::uuid)`
+    )}
+    SELECT (SELECT count(*) FROM adm)::int AS admitted,
+           (SELECT admission_seq FROM adm) AS admission_seq,
+           (SELECT COALESCE(array_to_json(operation_ids), '[]'::json) FROM adm) AS operation_ids,
+           (SELECT count(*) FROM resv)::int AS reserved,
+           (SELECT count(*) FROM rfo)::int AS frozen,
+           (SELECT row_to_json(guard) FROM guard) AS guard,
+           (SELECT COALESCE(json_agg(id), '[]'::json) FROM rel_e) AS releases
+  `,
+  ]);
+  const row = (results[results.length - 1] ?? [])[0] ?? {};
+  const json = (v: any) => (typeof v === "string" ? JSON.parse(v) : v);
+  const guard = json(row.guard) as any;
+  if (!guard) throw new Error(`insertAdmission: submission ${input.submissionId} does not exist`);
+  const runAdmissions = Number(guard.run_admissions ?? 0);
+  if (Number(row.admitted) === 1) {
+    return {
+      admitted: true,
+      admissionId: input.admissionId,
+      admissionSeq: Number(row.admission_seq),
+      operationIds: (json(row.operation_ids) ?? []).map(String),
+      releases: (json(row.releases) ?? []).map(String),
+      runAdmissions: runAdmissions + 1,
+    };
+  }
+  return { admitted: false, guard: guardOf(guard, runCap), runAdmissions };
 }
+
+/**
+ * The refused predicate, in the order the CAS is read: the observation and
+ * the collection ask first (they are the facts the automatic gate decided
+ * from), then ownership (state, holder, hold, dispositions), the goods, the
+ * run's cap, and last the fence alone.
+ */
+function guardOf(g: any, runCap: number | null): AdmissionGuard {
+  if (g.observed === false) return { kind: "observation-changed" };
+  if (g.asking === true) return { kind: "collection-ask" };
+  if (g.eligible !== true) return { kind: "not-accepted", state: String(g.state) };
+  if (g.holder !== null && g.holder !== undefined && g.holder !== "settlement") return { kind: "holder", holder: String(g.holder) };
+  if (g.hold) {
+    const hold = typeof g.hold === "string" ? JSON.parse(g.hold) : g.hold;
+    return { kind: "settlement-hold", holdId: String(hold.id), cause: hold.cause, resolution: hold.resolution ?? null };
+  }
+  if (g.disposed) {
+    const d = typeof g.disposed === "string" ? JSON.parse(g.disposed) : g.disposed;
+    return { kind: "disposed", productsorderId: Number(d.po), disposition: String(d.disposition) };
+  }
+  if (g.uncovered) {
+    const c = typeof g.uncovered === "string" ? JSON.parse(g.uncovered) : g.uncovered;
+    return {
+      kind: "receipt",
+      productsorderId: Number(c.po),
+      registrationId: c.registration ? String(c.registration) : null,
+      sku: c.sku ?? null,
+      outcome: String(c.outcome),
+    };
+  }
+  if (g.reservation_missing !== null && g.reservation_missing !== undefined) {
+    return { kind: "reservation-missing", productsorderId: Number(g.reservation_missing) };
+  }
+  if (runCap !== null && Number(g.run_admissions) >= runCap) return { kind: "cap-reached", runAdmissions: Number(g.run_admissions) };
+  return { kind: "contention" };
+}
+
+/**
+ * D2-A: an admission whose commit answer was lost, read back by its own id —
+ * the only authority on whether THIS commit happened (never "some operation
+ * exists for the submission": an earlier or a competing admission would
+ * look the same). Null: no such admission committed.
+ */
+export async function admissionRecord(admissionId: string): Promise<{
+  admissionId: string;
+  runId: string;
+  submissionId: string;
+  admissionSeq: number;
+  members: number[];
+  operationIds: string[];
+} | null> {
+  const [row] = rowsOf(
+    await readQuery(sql`SELECT id, run_id, submission_id, admission_seq, members, operation_ids
+                          FROM settlement_admissions WHERE id = ${admissionId}::uuid`)
+  );
+  if (!row) return null;
+  return {
+    admissionId: String(row.id),
+    runId: String(row.run_id),
+    submissionId: String(row.submission_id),
+    admissionSeq: Number(row.admission_seq),
+    members: (row.members ?? []).map(Number),
+    operationIds: (row.operation_ids ?? []).map(String),
+  };
+}
+
+/** D2-A: how many admissions a run has committed — the cap's authority. */
+export async function runAdmissionCount(runId: string): Promise<number> {
+  const [row] = rowsOf(
+    await readQuery(sql`SELECT count(*)::int AS n FROM settlement_admissions WHERE run_id = ${runId}::uuid`)
+  );
+  return Number(row?.n ?? 0);
+}
+
 
 // ── FX §#7: holds, on the admission fence ─────────────────────────────────
 
@@ -468,7 +841,7 @@ export async function insertHold(cap: WriteCapability, input: {
          SET admission_seq = admission_seq + 1
        WHERE id = ${input.submissionId}
          AND admission_seq = ${input.seenSeq}
-         AND state = 'accepted'
+         AND ${settlementEligible(sql`return_submissions`)}
          AND (holder IS NULL OR holder = 'settlement')
       RETURNING id
     ),
@@ -555,31 +928,124 @@ export async function takenHoldsNotDone(): Promise<Array<{ id: string; submissio
 }
 
 /** One open replacement promise (FX §#2, D2). */
-export type OpenDemand = { submissionId: string; acceptedAt: Date; variantGid: string; quantity: number };
+export type OpenDemand = { submissionId: string; productsorderId: number; acceptedAt: Date; variantGid: string; quantity: number };
+
+/** Why an exchange line's replacement is no longer owed (drizzle/0029 `release_reason`). */
+export type LineEndReason =
+  | "cancelled"
+  | "failed"
+  | "not-accepted"
+  | "settled"
+  | "refunded"
+  | "approved"
+  | "voided"
+  | "manual"
+  | "disposition";
 
 /**
- * Every replacement still promised to a customer: CAMBIO lines of accepted
- * submissions not being cancelled, not settled (in the ledger, or outside it:
- * `refunded`), not covered by an approval (money only, D1), whose
- * submission's exchange order is not done (or voided), and not settled by
- * hand. An open hold's demand still counts (decision 3). `s` is the demand's
- * return_submissions alias.
+ * Exchange reservation plan rev 3 R3-1: the TERMINAL states that end an
+ * exchange line's promise, in order — the first that holds is the reason.
+ * `sl` submission_lines, `s` its return_submissions, `p` its productsorder.
+ * Deliberately NOT `holder`: a cancellation's holder is a lock, handed back
+ * when the cancel fails (cancellation/commands.ts), never an end.
+ */
+function lineEndClauses(sl: SQL, s: SQL, p: SQL): Array<[LineEndReason, SQL]> {
+  return [
+    // Not accepted any more: the cancellation finished it (submissionScope.ts
+    // finishCancellation), or it failed; any other state is named as such.
+    ["cancelled", cancelledState(s)],
+    ["failed", failedSubmission(s)],
+    ["not-accepted", sql`NOT ${settlementEligible(s)}`],
+    ["settled", sql`${sl}.settled_at IS NOT NULL`],
+    // Settled outside the ledger.
+    ["refunded", sql`${p}.refunded IS TRUE`],
+    // Money only (D1): an approval pays the line; no replacement is sent.
+    ["approved", sql`EXISTS (SELECT 1 FROM settlement_approvals ea
+                             WHERE ea.productsorder_id = ${sl}.productsorder_id AND ea.submission_id = ${sl}.submission_id)`],
+    // The replacement order exists.
+    ["settled", sql`EXISTS (SELECT 1 FROM settlement_operations eo
+                            WHERE eo.submission_id = ${s}.id AND eo.kind = 'exchange_order' AND eo.state = 'done')`],
+    // An operator voided it (a hold --take voids the op: the operator handles it by hand).
+    ["voided", sql`EXISTS (SELECT 1 FROM settlement_operations eo
+                           WHERE eo.submission_id = ${s}.id AND eo.kind = 'exchange_order' AND eo.state = 'void')`],
+    ["manual", sql`EXISTS (SELECT 1 FROM settlement_holds eh
+                           WHERE eh.submission_id = ${s}.id AND eh.resolution = 'manual')`],
+    // P2-2: an operator TOOK a hold to settle it by hand (resolve-hold --take,
+    // holdResolution.ts) — explicit data on the hold, before or after admission.
+    ["manual", sql`EXISTS (SELECT 1 FROM settlement_holds et
+                           WHERE et.submission_id = ${s}.id AND et.taken_at IS NOT NULL AND et.resolved_at IS NULL)`],
+    // A human's terminal decision on the row (a transfer is one too).
+    ["disposition", sql`EXISTS (SELECT 1 FROM line_dispositions ed WHERE ed.productsorder_id = ${sl}.productsorder_id)`],
+  ];
+}
+
+/** R3-1: the exchange line no longer owes a replacement (any terminal clause holds). */
+export const exchangeLineEnded = (sl: SQL, s: SQL, p: SQL) =>
+  sql`(${sql.join(lineEndClauses(sl, s, p).map(([, c]) => sql`(${c})`), sql` OR `)})`;
+
+/** R3-1: the first terminal clause that holds, as text (NULL while the line is open). */
+export const exchangeLineEndReason = (sl: SQL, s: SQL, p: SQL) =>
+  sql`(CASE ${sql.join(lineEndClauses(sl, s, p).map(([reason, c]) => sql`WHEN ${c} THEN ${sql.raw(`'${reason}'`)}`), sql` `)} END)`;
+
+/**
+ * Every replacement still promised to a customer (R3-1): CAMBIO lines of
+ * accepted submissions whose line has not ended, and that no cancellation is
+ * holding right now. An open hold's demand still counts (decision 3). `s` is
+ * the demand's return_submissions alias.
  */
 const openDemandWhere = sql`
          sl.action = 'CAMBIO'
-     AND s.state = 'accepted'
-     AND s.holder IS DISTINCT FROM 'cancellation'
-     AND sl.settled_at IS NULL
-     AND p.refunded IS NOT TRUE
-     AND NOT EXISTS (SELECT 1 FROM settlement_approvals a
-                      WHERE a.productsorder_id = sl.productsorder_id AND a.submission_id = sl.submission_id)
-     AND NOT EXISTS (SELECT 1 FROM settlement_operations o
-                      WHERE o.submission_id = s.id AND o.kind = 'exchange_order' AND o.state IN ('done', 'void'))
-     AND NOT EXISTS (SELECT 1 FROM settlement_holds h
-                      WHERE h.submission_id = s.id AND h.resolution = 'manual')`;
+     AND ${settlementEligible(sql`s`)}
+     AND NOT ${exchangeLineEnded(sql`sl`, sql`s`, sql`p`)}
+     AND s.holder IS DISTINCT FROM 'cancellation'`;
+
+/**
+ * R2-4: demand that still takes a unit from Amphora's `available` — open
+ * demand whose line is NOT held at Amphora by its own reserved hold (that
+ * unit already left `available`; counting it again would refuse a covered
+ * customer). A hold never subtracts on its own.
+ */
+const unheldDemandWhere = sql`${openDemandWhere} AND NOT ${lineHeldAtAmphora(sql`sl`)}`;
+
+/**
+ * P2-6 (Santi, 2026-12-07): the lines of `submissionId` whose OWN hold was
+ * reserved at Amphora and released by the admission of replacement order
+ * `opId` (release_reason settled, settled_for_op = opId): the unit Amphora got
+ * back is that order's — no earlier unheld promise takes precedence over it.
+ * Explicit data on the hold row, never inferred from counts.
+ */
+export async function linesReturnedForOp(submissionId: string, productsorderIds: readonly number[], opId: string): Promise<Set<number>> {
+  if (productsorderIds.length === 0) return new Set();
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT h.productsorder_id FROM amphora_stock_holds h
+       WHERE h.submission_id = ${submissionId}
+         AND h.productsorder_id = ANY (${`{${productsorderIds.map(Number).join(",")}}`}::int[])
+         AND h.state = 'released' AND h.release_reason = 'settled' AND h.reserved_at IS NOT NULL
+         AND h.settled_for_op = ${opId}::uuid`)
+  );
+  return new Set(rows.map((r) => Number(r.productsorder_id)));
+}
+
+/**
+ * R2-4: the lines of `submissionId` among `productsorderIds` that are held at
+ * Amphora by their own reserved hold — covered by definition.
+ */
+export async function linesHeldAtAmphora(submissionId: string, productsorderIds: readonly number[]): Promise<Set<number>> {
+  if (productsorderIds.length === 0) return new Set();
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT sl.productsorder_id FROM submission_lines sl
+       WHERE sl.submission_id = ${submissionId}
+         AND sl.productsorder_id = ANY (${`{${productsorderIds.map(Number).join(",")}}`}::int[])
+         AND ${lineHeldAtAmphora(sql`sl`)}`)
+  );
+  return new Set(rows.map((r) => Number(r.productsorder_id)));
+}
 
 const toDemand = (r: any): OpenDemand => ({
   submissionId: String(r.submission_id),
+  productsorderId: Number(r.productsorder_id),
   acceptedAt: new Date(r.accepted_at),
   variantGid: String(r.new_variant_id),
   quantity: Number(r.quantity),
@@ -589,11 +1055,11 @@ const toDemand = (r: any): OpenDemand => ({
 export async function openExchangeDemand(): Promise<OpenDemand[]> {
   const rows = rowsOf(
     await readQuery(sql`
-      SELECT sl.submission_id::text AS submission_id, s.accepted_at, sl.new_variant_id, sl.quantity
+      SELECT sl.submission_id::text AS submission_id, sl.productsorder_id, s.accepted_at, sl.new_variant_id, sl.quantity
         FROM submission_lines sl
         JOIN return_submissions s ON s.id = sl.submission_id
         JOIN productsorder p ON p.id = sl.productsorder_id
-       WHERE ${openDemandWhere}
+       WHERE ${unheldDemandWhere}
        ORDER BY s.accepted_at, sl.submission_id, sl.productsorder_id
     `)
   );
@@ -613,7 +1079,7 @@ export async function earlierExchangeDemand(submissionId: string): Promise<OpenD
   const rows = rowsOf(
     await readQuery(sql`
       SELECT m.accepted_at IS NOT NULL AS known,
-             d.submission_id, d.accepted_at, d.new_variant_id, d.quantity
+             d.submission_id, d.productsorder_id, d.accepted_at, d.new_variant_id, d.quantity
         FROM (SELECT accepted_at FROM return_submissions WHERE id = ${submissionId}) m
         LEFT JOIN LATERAL (
           SELECT sl.submission_id::text AS submission_id, s.accepted_at, sl.new_variant_id, sl.quantity,
@@ -621,7 +1087,7 @@ export async function earlierExchangeDemand(submissionId: string): Promise<OpenD
             FROM submission_lines sl
             JOIN return_submissions s ON s.id = sl.submission_id
             JOIN productsorder p ON p.id = sl.productsorder_id
-           WHERE ${openDemandWhere}
+           WHERE ${unheldDemandWhere}
              AND s.accepted_at <= m.accepted_at
              AND s.id <> ${submissionId}
         ) d ON true
@@ -703,8 +1169,7 @@ export async function claim(cap: WriteCapability, opId: string, me: string): Pro
       WITH legacy AS (
         SELECT o.id, o.submission_id FROM settlement_operations o
          WHERE o.id = ${opId}
-           AND (o.state IN ('pending', 'rejected')
-                OR (o.state = 'claimed' AND o.lease_until < now() AND o.dispatched_at IS NULL))
+           AND ${claimableState(sql`o`)}
            AND ${notReconciliation}
            AND ${legacyShape(sql`o`)}
       ),
@@ -715,14 +1180,13 @@ export async function claim(cap: WriteCapability, opId: string, me: string): Pro
                dispatched_at = CASE WHEN o.state IN ('pending', 'rejected') THEN NULL ELSE o.dispatched_at END,
                lease_until = now() + ${lease}, updated_at = now()
          WHERE o.id = ${opId}
-           AND (o.state IN ('pending', 'rejected')
-                OR (o.state = 'claimed' AND o.lease_until < now() AND o.dispatched_at IS NULL))
+           AND ${claimableState(sql`o`)}
            AND ${notReconciliation}
-           AND (o.after IS NULL
-                OR EXISTS (SELECT 1 FROM settlement_operations d
-                            WHERE d.id = o.after AND d.state = 'done'))
+           AND ${dependencyDone(sql`o`)}
            AND NOT ${blockingHold(sql`o.submission_id`)}
            AND NOT ${takenByHand(sql`o.submission_id`)}
+           -- Settlement resumes on its next pass once the holds are released.
+           AND NOT ${unreleasedStockHold(sql`o`)}
            AND NOT EXISTS (SELECT 1 FROM legacy)
         RETURNING o.*
       ),
@@ -1249,7 +1713,7 @@ export async function approvalsAwaitingAdmission(): Promise<Array<{ submissionId
       SELECT a.submission_id::text AS submission_id, to_jsonb(array_agg(a.productsorder_id ORDER BY a.productsorder_id)) AS lines
         FROM settlement_approvals a
         JOIN return_submissions s ON s.id = a.submission_id
-       WHERE s.state = 'accepted'
+       WHERE ${settlementEligible(sql`s`)}
          AND s.holder IS DISTINCT FROM 'cancellation'
          AND NOT EXISTS (SELECT 1 FROM settlement_operations o
                           WHERE o.submission_id = a.submission_id
@@ -1261,6 +1725,76 @@ export async function approvalsAwaitingAdmission(): Promise<Array<{ submissionId
   return rows.map((r) => ({
     submissionId: String(r.submission_id),
     lines: ((typeof r.lines === "string" ? JSON.parse(r.lines) : r.lines) as unknown[]).map(Number),
+  }));
+}
+
+/** One line of a settlement candidate, with what the gate needs about it. */
+export type CandidateLine = {
+  productsorderId: number;
+  /** The live parcel the line travels in (null: none). */
+  registrationId: string | null;
+  /** The Shopify return of THIS submission in THAT parcel (registration_links), never the row's own pointer. */
+  shopifyReturnId: string | null;
+  /** R10: an approved money-only obligation whose goods already hold a receipt reservation. */
+  approvedReserved: boolean;
+};
+export type SettlementCandidate = { submissionId: string; orderId: string; orderNumber: string | null; lines: CandidateLine[] };
+
+/**
+ * F4-3 §8 / R2-2: auto-approve's units — every accepted submission with an
+ * UNCOVERED admissible obligation: a line not settled, in no operation of its
+ * own submission (an existing operation is recovery's), not disposed by a
+ * human, and not held by a standing reconciliation record (paid before the
+ * ledger, or a human's to decide; a `swap` approval over a done exchange
+ * record is the one exception, as `standingReconciliations`). A partially
+ * admitted submission is a candidate for its remaining lines.
+ *
+ * Fair rotation: least recently checked first (`last_settle_check_at`, never
+ * checked first), so a held submission never starves later ones.
+ */
+export async function settlementCandidates(): Promise<SettlementCandidate[]> {
+  const rows = rowsOf(
+    await readQuery(sql`
+      SELECT s.id, s.order_id, o.order_number,
+             json_agg(json_build_object(
+               'po', sl.productsorder_id,
+               'reg', pl.registration_id,
+               'ret', k.shopify_return_id,
+               'ar', (EXISTS (SELECT 1 FROM settlement_approvals a
+                               WHERE a.submission_id = s.id AND a.productsorder_id = sl.productsorder_id)
+                      AND EXISTS (SELECT 1 FROM receipt_reservations rv WHERE rv.productsorder_id = sl.productsorder_id))
+             ) ORDER BY sl.productsorder_id) AS lines
+        FROM return_submissions s
+        LEFT JOIN orders o ON o.id = s.order_id
+        JOIN submission_lines sl ON sl.submission_id = s.id
+        LEFT JOIN parcel_lines pl ON pl.productsorder_id = sl.productsorder_id AND pl.registration_state = 'live'
+        LEFT JOIN registration_links k ON k.registration_id = pl.registration_id AND k.submission_id = s.id
+       WHERE ${settlementEligible(sql`s`)}
+         AND s.holder IS DISTINCT FROM 'cancellation'
+         AND sl.settled_at IS NULL
+         AND NOT EXISTS (SELECT 1 FROM settlement_operations o
+                          WHERE o.submission_id = s.id AND sl.productsorder_id = ANY (o.members))
+         AND NOT EXISTS (SELECT 1 FROM line_dispositions d WHERE d.productsorder_id = sl.productsorder_id)
+         AND NOT EXISTS (SELECT 1 FROM settlement_operations ro
+                           JOIN return_submissions rs ON rs.id = ro.submission_id AND ${isReconciled(sql`rs`)}
+                          WHERE ro.state <> 'rejected' AND sl.productsorder_id = ANY (ro.members)
+                            AND NOT (ro.state = 'done' AND ro.kind = 'exchange_order'
+                                     AND EXISTS (SELECT 1 FROM settlement_approvals sa
+                                                  WHERE sa.submission_id = s.id AND sa.productsorder_id = sl.productsorder_id
+                                                    AND sa.basis = 'swap')))
+       GROUP BY s.id, s.order_id, o.order_number, s.last_settle_check_at
+       ORDER BY s.last_settle_check_at ASC NULLS FIRST, s.id`)
+  );
+  return rows.map((r) => ({
+    submissionId: String(r.id),
+    orderId: String(r.order_id),
+    orderNumber: r.order_number ?? null,
+    lines: ((typeof r.lines === "string" ? JSON.parse(r.lines) : r.lines) as any[]).map((l) => ({
+      productsorderId: Number(l.po),
+      registrationId: l.reg ? String(l.reg) : null,
+      shopifyReturnId: l.ret ? String(l.ret) : null,
+      approvedReserved: l.ar === true,
+    })),
   }));
 }
 
@@ -1283,7 +1817,7 @@ export async function stuckCancellations(): Promise<Array<{ id: string; orderId:
   const rows = rowsOf(
     await readQuery(sql`
       SELECT id, order_id FROM return_submissions
-       WHERE holder = 'cancellation' AND state <> 'cancelled'
+       WHERE holder = 'cancellation' AND ${cancellationUnfinished(sql`return_submissions`)}
          AND holder_since < now() - interval '1 hour'
     `)
   );
@@ -1304,7 +1838,7 @@ export async function recordReconciliationRejected(cap: WriteCapability, opId: s
              evidence = ${JSON.stringify({ operator: evidence })}::jsonb, updated_at = now()
        WHERE o.id = ${opId}
          AND o.state = 'unresolved'
-         AND EXISTS (SELECT 1 FROM return_submissions s WHERE s.id = o.submission_id AND s.state = 'reconciled')
+         AND EXISTS (SELECT 1 FROM return_submissions s WHERE s.id = o.submission_id AND ${isReconciled(sql`s`)})
       RETURNING o.id
     `)
   );

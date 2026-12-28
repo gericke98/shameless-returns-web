@@ -1,53 +1,69 @@
 import "server-only";
-// Amphora outbound orders, every page (plan 2026-12-20-pickup-point-mac-
-// reader.md §1, discovery). The same contract as the returns listing
-// (lib/server/amphoraListing.ts, plan 2026-12-14): either EVERY page was read
-// and every record validated, or `ok: false` with why — never some records
-// alongside a failure. Next links are checked by `nextAmphoraPage` (same
-// origin, exactly `/<tenant>/orders`, no credentials, no fragment), a page is
-// never read twice, and two copies of one id must be identical.
+// Amphora outbound orders for pickup notices (plan 2026-12-20-pickup-point-
+// mac-reader.md §1; plan 2026-12-23-f4-pickup-integration.md §5.1): an
+// ADAPTER over the one paged reader (lib/server/amphoraListing.ts
+// `readAmphoraListing`, resource `AMPHORA_ORDERS`). Every page, every record
+// validated by the resource's read schema, raw copies of one id compared
+// before anything is projected — or a typed failure, never some orders
+// alongside one.
 //
-// Only the fields discovery needs are read from each record; the customer's
-// contact and address fields are never copied anywhere.
-import { isDeepStrictEqual } from "node:util";
-import { z } from "zod";
-import { amphoraCall } from "./amphora";
-import { amphoraStamp, nextAmphoraPage } from "./amphoraListing";
-import { amphoraEnv, type AmphoraEnv } from "./serviceEnv";
-import { describeError } from "@/lib/describeError";
+// By id, the Company API takes at most 50 ids per request, so the request is
+// split into batches of 50, each read completely by the core. The request as a
+// whole names each id once (a programming error otherwise, nothing sent); each
+// batch may return ONLY ids it asked for (an id it did not ask for — another
+// batch's included — fails the whole read: the reread never writes an order it
+// did not ask about). What did not come back (`missing`) is computed only once
+// every batch has answered.
+//
+// Only the fields discovery needs are projected from each record; the
+// customer's contact and address fields are never copied anywhere. Amphora's
+// stamps are projected as ISO instants (a bare stamp is UTC, as
+// `parseAmphoraStamp` reads it), so Postgres never reads one in its own zone.
+import { parseAmphoraStamp } from "@/lib/autoApproveGate";
+import type { Budget } from "@/lib/budget";
+import { AMPHORA_ORDERS, readAmphoraListing, type ListedOrder, type ListingFailure } from "./amphoraListing";
+import type { AmphoraEnv } from "./serviceEnv";
 import type { DiscoveredOrder } from "./pickupStore";
-
-const OrderSchema = z.looseObject({
-  // Amphora's id is the order's identity, whatever its kind: SHP (Shopify),
-  // API (our replacement orders, "#<n>-REP"), CHN (Amphora exchanges) and
-  // test orders all appear in /orders (1,083 live orders read 21 Dec: 17 not SHP).
-  id: z.string().min(1),
-  name: z.string().nullish(),
-  time: z.string().nullish(),
-  time_shipping: z.string().nullish(),
-  internal_status: z.string().nullish(),
-  carrier: z.string().nullish(),
-  carrier_number: z.string().nullish(),
-  carrier_url: z.string().nullish(),
-});
-
-const SHOPIFY_ORDER = /^SHP (\d+)$/;
-
-const PageSchema = z.looseObject({
-  orders: z.array(z.unknown()),
-  next_url: z.string().nullable().optional(),
-});
 
 export type OrdersQuery = { kind: "since"; at: Date } | { kind: "ids"; ids: readonly string[] };
 
+export type PickupListingCaller = "pickup-discovery" | "pickup-reread";
+
+/** A batch returned an id it did not ask for: not a complete answer to THIS request. */
+export type ForeignIdFailure = {
+  kind: "foreign-id";
+  resource: "orders";
+  caller: PickupListingCaller;
+  tenant: string | null;
+  /** The 0-based batch of 50 that returned it. */
+  batch: number;
+  page: number;
+  recordId: string;
+  detail: string;
+};
+
+export type OrdersFailure = ListingFailure | ForeignIdFailure;
+
+/** A projected order, its creation time included (the discovery cursor's source). */
+export type ListedPickupOrder = DiscoveredOrder & { createdAt: string | null };
+
 export type OrdersRead =
   // `missing`: ids asked for by id that Amphora did not return (always [] for `since`).
-  | { ok: true; orders: (DiscoveredOrder & { createdAt: string | null })[]; missing: string[] }
-  | { ok: false; detail: string };
+  | { ok: true; orders: ListedPickupOrder[]; missing: string[] }
+  | { ok: false; failure: OrdersFailure };
 
-const MIN_REQUEST_MS = 1_000;
+export type OrdersReadOptions = { caller: PickupListingCaller; budget: Budget; config?: AmphoraEnv };
 
-function toDiscovered(o: z.infer<typeof OrderSchema>): DiscoveredOrder & { createdAt: string | null } {
+/** The Company API's limit for `ids` (company-api.yaml). */
+const BATCH = 50;
+const SHOPIFY_ORDER = /^SHP (\d+)$/;
+
+const instant = (stamp: string | null | undefined): string | null => {
+  const ms = parseAmphoraStamp(stamp);
+  return ms === null ? null : new Date(ms).toISOString();
+};
+
+function project(o: ListedOrder): ListedPickupOrder {
   return {
     amphoraOrderId: o.id,
     // Only Amphora's Shopify integration names a Shopify order: its id is
@@ -55,77 +71,49 @@ function toDiscovered(o: z.infer<typeof OrderSchema>): DiscoveredOrder & { creat
     // amphoraOrderIdFromShopifyId). Any other kind carries no Shopify reference,
     // so it has no recipient source and never gets an email.
     shopifyOrderId: SHOPIFY_ORDER.exec(o.id)?.[1] ?? null,
-    name: o.name ?? null,
+    name: o.name,
     carrier: o.carrier ?? null,
     carrierNumber: o.carrier_number || null,
     carrierUrl: o.carrier_url || null,
-    shippedAt: o.time_shipping ?? null,
-    status: o.internal_status ?? null,
-    createdAt: o.time ?? null,
+    shippedAt: instant(o.time_shipping),
+    status: o.internal_status,
+    createdAt: instant(o.time),
   };
 }
 
-/** Every order the query names. `ids` is sent in chunks of 50 (the API's limit), each fully paged. */
-export async function readAmphoraOrders(query: OrdersQuery, deadline: number, config?: AmphoraEnv): Promise<OrdersRead> {
-  if (query.kind === "ids") {
-    const all: (DiscoveredOrder & { createdAt: string | null })[] = [];
-    for (let i = 0; i < query.ids.length; i += 50) {
-      const part = await readPaged({ ids: query.ids.slice(i, i + 50).join(",") }, deadline, config);
-      if (!part.ok) return part;
-      all.push(...part.orders);
-    }
-    const got = new Set(all.map((o) => o.amphoraOrderId));
-    return { ok: true, orders: all, missing: query.ids.filter((id) => !got.has(id)) };
+/** Every order the query names, or why not. Throws only on a malformed query (a programming error). */
+export async function readAmphoraOrders(query: OrdersQuery, opts: OrdersReadOptions): Promise<OrdersRead> {
+  const read = { caller: opts.caller, budget: opts.budget, config: opts.config };
+  if (query.kind === "since") {
+    const r = await readAmphoraListing(AMPHORA_ORDERS, { kind: "since", at: query.at }, read);
+    return r.ok ? { ok: true, orders: r.records.map(project), missing: [] } : { ok: false, failure: r.failure };
   }
-  return readPaged({ created_after: amphoraStamp(query.at) }, deadline, config);
-}
-
-async function readPaged(params: Record<string, string>, deadline: number, config?: AmphoraEnv): Promise<OrdersRead> {
-  let cfg: AmphoraEnv;
-  try {
-    cfg = config ?? amphoraEnv();
-  } catch (error) {
-    return { ok: false, detail: `config: ${describeError(error)}` };
-  }
-  const base = new URL(cfg.base);
-  let url: string | null = `${base.origin}${base.pathname.replace(/\/+$/, "")}/${encodeURIComponent(cfg.tenant)}/orders`;
-  let first: Record<string, string> | undefined = params;
-  const visited = new Set<string>();
-  const kept = new Map<string, z.infer<typeof OrderSchema>>();
-  let page = 0;
-  while (url) {
-    page += 1;
-    const remaining = deadline - Date.now();
-    if (remaining < MIN_REQUEST_MS) return { ok: false, detail: `deadline before page ${page}` };
-    let body: unknown;
-    try {
-      body = await amphoraCall<unknown>(cfg, "GET", url, {
-        ...(first ? { query: first } : {}),
-        timeout: remaining,
-        signal: AbortSignal.timeout(remaining),
-        maxRedirects: 0,
-      });
-    } catch (error: any) {
-      return { ok: false, detail: `page ${page}: http ${error?.response?.status ?? "no status"}` };
+  const ids = query.ids;
+  if (new Set(ids).size !== ids.length) throw new Error("readAmphoraOrders: a duplicate id in the request");
+  const records: ListedOrder[] = [];
+  for (let start = 0, batch = 0; start < ids.length; start += BATCH, batch += 1) {
+    const asked = ids.slice(start, start + BATCH);
+    const r = await readAmphoraListing(AMPHORA_ORDERS, { kind: "ids", ids: asked }, read);
+    if (!r.ok) return { ok: false, failure: r.failure };
+    const askedSet = new Set(asked);
+    const foreign = r.records.find((o) => !askedSet.has(o.id));
+    if (foreign) {
+      return {
+        ok: false,
+        failure: {
+          kind: "foreign-id",
+          resource: "orders",
+          caller: opts.caller,
+          tenant: opts.config?.tenant ?? null,
+          batch,
+          page: r.pageOf.get(foreign.id) ?? 0,
+          recordId: foreign.id,
+          detail: `batch ${batch} returned ${foreign.id}, which it did not ask for`,
+        },
+      };
     }
-    const parsed = PageSchema.safeParse(body);
-    if (!parsed.success) return { ok: false, detail: `page ${page}: shape` };
-    for (const raw of parsed.data.orders) {
-      const rec = OrderSchema.safeParse(raw);
-      if (!rec.success) return { ok: false, detail: `page ${page}: order shape ${rec.error.issues.map((i) => i.path.join(".")).join(", ")}` };
-      const prior = kept.get(rec.data.id);
-      if (!prior) kept.set(rec.data.id, raw as any);
-      else if (!isDeepStrictEqual(prior, raw)) return { ok: false, detail: `two different records share id ${rec.data.id}` };
-    }
-    if (Date.now() > deadline) return { ok: false, detail: `page ${page} arrived after the deadline` };
-    const next = parsed.data.next_url ?? null;
-    if (next === null) break;
-    const resolved = nextAmphoraPage(cfg, next, "orders");
-    if (!resolved.ok) return { ok: false, detail: `cursor: ${resolved.detail}` };
-    if (visited.has(resolved.url)) return { ok: false, detail: "next_url repeats a page" };
-    visited.add(resolved.url);
-    url = resolved.url;
-    first = undefined;
+    records.push(...r.records);
   }
-  return { ok: true, orders: Array.from(kept.values(), (o) => toDiscovered(OrderSchema.parse(o))), missing: [] };
+  const got = new Set(records.map((o) => o.id));
+  return { ok: true, orders: records.map(project), missing: ids.filter((id) => !got.has(id)) };
 }

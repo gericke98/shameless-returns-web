@@ -1,0 +1,11 @@
+import { readFileSync } from "node:fs";
+import { readCsv } from "./csv.mjs";
+const { rows } = readCsv(process.argv[2]);
+const subs = rows.filter(r => r.subject_kind === "submission");
+const c = (f) => subs.filter(f).length;
+console.log("submission rows", subs.length);
+console.log("payment set", c(r => r.payment), "free", c(r => r.payment === "free"));
+console.log("unbound", c(r => !r.payment), "with suggested_payment", c(r => !r.payment && r.suggested_payment));
+const notif = rows.filter(r => r.suggested_notification);
+console.log("rows with suggested_notification", notif.length, "orders", new Set(notif.map(r=>r.order_id)).size);
+console.log("rows with notification", rows.filter(r=>r.notification).length);

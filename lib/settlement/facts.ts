@@ -6,6 +6,7 @@ import { pickRefundTransaction } from "@/lib/refundTransaction";
 import type { MoneySet } from "@/lib/returnPayload";
 import { ADMISSION_PAYING_ORDER_QUERY, ADMISSION_RETURN_QUERY, read, type ReadResult } from "./reads";
 import type { PayingOrder, ReturnFacts } from "./plan";
+import type { Budget } from "@/lib/budget";
 
 const moneySetOf = (set: any): MoneySet | null =>
   set
@@ -32,8 +33,8 @@ const countOf = (v: unknown): number | null => (typeof v === "number" && Number.
  * missing or malformed quantity/processedQuantity, a return line id answered
  * twice, or an absent exchange-line list.
  */
-export async function readReturnFacts(returnGid: string): Promise<ReadResult<ReturnRead | null>> {
-  const result = await read(ADMISSION_RETURN_QUERY, { id: returnGid }, (data) => data?.return ?? null);
+export async function readReturnFacts(returnGid: string, budget?: Budget): Promise<ReadResult<ReturnRead | null>> {
+  const result = await read(ADMISSION_RETURN_QUERY, { id: returnGid }, (data) => data?.return ?? null, budget);
   if (!result.ok) return result;
   const ret = result.value;
   if (!ret) return { ok: true, value: null };
@@ -98,10 +99,11 @@ export async function readReturnFacts(returnGid: string): Promise<ReadResult<Ret
  */
 export async function readPayingOrder(
   orderId: string,
-  transactionId: string | null
+  transactionId: string | null,
+  budget?: Budget
 ): Promise<ReadResult<PayingOrder | null>> {
   const gid = `gid://shopify/Order/${orderId}`;
-  const result = await read(ADMISSION_PAYING_ORDER_QUERY, { id: gid }, (data) => data?.order ?? null);
+  const result = await read(ADMISSION_PAYING_ORDER_QUERY, { id: gid }, (data) => data?.order ?? null, budget);
   if (!result.ok) return result;
   const order = result.value;
   if (!order) return { ok: true, value: null };

@@ -1,0 +1,19 @@
+{
+ "request": {
+  "number": "DD123456785PT",
+  "carrier": 16101
+ },
+ "response": {
+  "code": 0,
+  "data": {
+   "accepted": [
+    {
+     "number": "DD123456785PT",
+     "carrier": 16101,
+     "origin": 1
+    }
+   ],
+   "rejected": []
+  }
+ }
+}

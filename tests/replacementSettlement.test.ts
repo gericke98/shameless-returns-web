@@ -35,7 +35,7 @@ const replacement = (tender: "refund" | "credit" = "refund", payCents = 4703) =>
 describe("refund lane on a replacement order", () => {
   it("moves the money on the ROOT order, for exactly the agreed pay_cents", () => {
     const plan = replacement();
-    if (!plan.ok) throw new Error(plan.held);
+    if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
     const money = plan.ops.find((o) => o.kind === "root_refund") as any;
     expect(money.request.variables.input.orderId).toBe(ROOT);
     expect(money.amount_cents).toBe(4703);
@@ -43,7 +43,7 @@ describe("refund lane on a replacement order", () => {
 
   it("books the goods on the replacement's own return, with no money in it", () => {
     const plan = replacement();
-    if (!plan.ok) throw new Error(plan.held);
+    if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
     const goods = plan.ops.find((o) => o.kind === "process_goods") as any;
     expect(goods.request.variables.input.returnId).toBe("gid://shopify/Return/1");
     expect(goods.request.variables.input.financialTransfer).toBeUndefined();
@@ -51,13 +51,13 @@ describe("refund lane on a replacement order", () => {
 
   it("never refunds through the replacement's own placeholder transaction", () => {
     const plan = replacement();
-    if (!plan.ok) throw new Error(plan.held);
+    if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
     expect(plan.ops.some((o) => o.kind === "process_refund")).toBe(false);
   });
 
   it("books the goods and moves no money for a line that owes nothing", () => {
     const plan = replacement("refund", 0);
-    if (!plan.ok) throw new Error(plan.held);
+    if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
     expect(plan.ops.map((o) => o.kind)).toEqual(["process_goods"]);
   });
 
@@ -68,19 +68,19 @@ describe("refund lane on a replacement order", () => {
         paying: { orderGid: ROOT, presentment: null, gateways: new Map(), transactionId: null },
       })
     );
-    expect(plan).toEqual({ ok: false, held: "no-refund-transaction" });
+    expect(plan).toEqual({ ok: false, refusal: { kind: "no-refund-transaction", productsorderId: null } });
   });
 
   it("holds when the row has no return line item to settle", () => {
     const plan = planAdmission(planInput([line(1, { returnLineItemId: null })], { isReplacement: true }));
-    expect(plan).toEqual({ ok: false, held: "no-return-line:1" });
+    expect(plan).toEqual({ ok: false, refusal: { kind: "no-return-line", productsorderId: 1 } });
   });
 });
 
 describe("credit lane on a replacement order", () => {
   it("mints the gift card for the agreed pay_cents and refunds nothing", () => {
     const plan = replacement("credit", 5408);
-    if (!plan.ok) throw new Error(plan.held);
+    if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
     expect(plan.ops.map((o) => [o.kind, o.amount_cents]).sort()).toEqual([
       ["gift_card", 5408],
       ["process_goods", 0],

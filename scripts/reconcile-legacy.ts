@@ -62,7 +62,9 @@
  * would be wrong.
  *
  *   npx tsx --conditions=react-server --tsconfig tsconfig.scripts.json scripts/reconcile-legacy.ts \
- *     --out <file.csv> [--write] [--approve-file <approvals.csv>] [--census] [--by <name>] [--order <orders.id>]
+ *     --out <file.csv> [--population settled|unrefunded-unowned|residual-census] [--write]
+ *     [--approve-file <approvals.csv>] [--census] [--by <name>] [--order <orders.id>]
+ *   (the argument contract: lib/settlement/reconcileArgs.ts)
  *
  * `--conditions=react-server`: it reaches lib/server/ modules, which start with
  * `import "server-only"`; that package throws outside the react-server condition.
@@ -70,7 +72,6 @@
 import "dotenv/config";
 import { readFileSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
-import { parseArgs } from "node:util";
 import React from "react";
 import { describeError, describeErrorWithStack } from "@/lib/describeError";
 
@@ -109,22 +110,21 @@ const COLUMNS = [
 ] as const;
 
 async function main() {
-  const { values } = parseArgs({
-    options: {
-      out: { type: "string" },
-      write: { type: "boolean", default: false },
-      "approve-file": { type: "string" },
-      census: { type: "boolean", default: false },
-      by: { type: "string" },
-      order: { type: "string" },
-    },
-  });
-  if (!values.out) {
-    throw new Error("usage: --out <file.csv> [--write] [--approve-file <csv>] [--by <name>] [--order <id>]");
-  }
+  // R1-A6a: one argument contract, shared with the runbook's tests.
+  const { parseReconcileLegacyArgs } = await import("@/lib/settlement/reconcileArgs");
+  const args = parseReconcileLegacyArgs(process.argv.slice(2));
+  const values = {
+    out: args.out,
+    write: args.write,
+    "approve-file": args.approveFile ?? undefined,
+    census: args.replacementCensus,
+    by: args.by ?? undefined,
+    order: args.order ?? undefined,
+    population: args.population,
+  };
   const by = values.by ?? userInfo().username;
   const { parseApprovalFile } = await import("@/lib/settlement/reconcile");
-  let approvalRows: { productsorderId: number; amountCents: number; approvedBy: string }[] = [];
+  let approvalRows: import("@/lib/settlement/reconcile").ApprovalFileRow[] = [];
   if (values["approve-file"]) {
     const parsed = parseApprovalFile(readFileSync(values["approve-file"], "utf8"));
     if (!parsed.ok) throw new Error(`--approve-file: ${parsed.error}. Nothing approved.`);
@@ -176,8 +176,11 @@ async function main() {
   // Every confirmed line is read (shared identities span them all); the
   // population is chosen below. gift_card_id is read by name — the
   // schema no longer models it (R4).
+  // F-B8R3-4: each row's settled fact in the same read, by the one definition
+  // the approval writer uses (lib/settlement/settled.ts).
+  const { settledRow } = await import("@/lib/settlement/settled");
   const result: any = await readQuery(sql`
-    SELECT p.*, p.gift_card_id AS gift_card_id_raw, o.order_number, o.exchange_of
+    SELECT p.*, p.gift_card_id AS gift_card_id_raw, o.order_number, o.exchange_of, ${settledRow(sql`p`)} AS settled
       FROM productsorder p JOIN orders o ON o.id = p.order_id
      WHERE p.confirmed = true
        ${values.order ? sql`AND p.order_id = ${values.order}` : sql``}
@@ -195,6 +198,7 @@ async function main() {
       newVariantId: r.new_variant_id ?? null,
       credit: r.credit === true,
       refunded: r.refunded === true,
+      settled: r.settled === true,
       price: String(r.price),
       quantity: Number(r.quantity),
       giftCardId: r.gift_card_id_raw ?? null,
@@ -205,16 +209,19 @@ async function main() {
   const shared = rec.sharedIdentity(facts, { recordedEffects: await recordedEffects(), decisions });
   const coverage = await reconciliationCoverage();
   const { rejected, swapCandidates } = coverage;
-  const population = rec.reconcilePopulation(facts, coverage);
+  const unowned = values.population === "unrefunded-unowned";
+  const census = values.population === "residual-census";
+  const population = census
+    ? rec.residualCensusPopulation(facts, await terminalStates())
+    : unowned
+      ? rec.unrefundedUnownedPopulation(facts, await terminalStates())
+      : rec.reconcilePopulation(facts, coverage);
   console.error(
     `${facts.length} confirmed lines; ${population.length} settled lines to reconcile ` +
       `(${swapCandidates.size} already-recorded exchanges among them, for R2).`
   );
 
-  // Reads, each fetched once.
-  const returnReads = new Map<string, Awaited<ReturnType<typeof reads.readReturnEvidence>>>();
-  const rootReads = new Map<string, Awaited<ReturnType<typeof reads.readRootRefunds>>>();
-  const exchangeReads = new Map<string, Awaited<ReturnType<typeof reads.readExchangeOrders>>>();
+  // Reads, each fetched once (lib/settlement/lineClassifier.ts).
   const exchangeOf = new Map(rows.map((r) => [String(r.order_id), r.exchange_of ? String(r.exchange_of) : null]));
   const exchangeOfOf = async (id: string) => {
     if (exchangeOf.has(id)) return exchangeOf.get(id) ?? null;
@@ -223,67 +230,43 @@ async function main() {
     exchangeOf.set(id, next);
     return next;
   };
-
-  type Out = {
-    line: (typeof population)[number];
-    c: import("@/lib/settlement/reconcile").Classification;
-    customerGid: string | null;
-    detail: string[];
-  };
-  const out: Out[] = [];
-  for (const line of population) {
-    const r: import("@/lib/settlement/reconcile").LineReads = {
-      ret: { ok: false, error: "no return on the line" },
-    };
-    if (line.returnId) {
-      if (!returnReads.has(line.returnId)) returnReads.set(line.returnId, await reads.readReturnEvidence(line.returnId));
-      r.ret = returnReads.get(line.returnId)!;
-    }
-    const need = rec.readsNeeded(line);
-    const detail: string[] = [];
-    if (need.rootRefunds) {
-      try {
-        const root = await resolveRootOrderId(line.orderId, exchangeOfOf);
-        if (!rootReads.has(root)) rootReads.set(root, await reads.readRootRefunds(root));
-        r.rootRefunds = rootReads.get(root)!;
-      } catch (e: any) {
-        r.rootRefunds = { ok: false, error: `root unresolvable: ${describeError(e)}` };
-      }
-    }
-    if (need.giftCard && line.giftCardId) r.giftCard = await reads.readGiftCard(line.giftCardId);
-    if (need.exchangeOrders) {
-      if (!exchangeReads.has(line.orderNumber)) {
-        exchangeReads.set(line.orderNumber, await reads.readExchangeOrders(line.orderNumber));
-      }
-      r.exchangeOrders = exchangeReads.get(line.orderNumber)!;
-    }
-    let c = rec.classifyLine(line, r, shared);
-    if (rejected.has(line.productsorderId)) c = rec.afterOperatorRejection(c);
-    // R5: a settled null-action line is listed with what Shopify shows for it.
-    if (c.cls === "null-action") {
-      if (!r.exchangeOrders) {
-        if (!exchangeReads.has(line.orderNumber)) exchangeReads.set(line.orderNumber, await reads.readExchangeOrders(line.orderNumber));
-        r.exchangeOrders = exchangeReads.get(line.orderNumber)!;
-      }
-      const d = rec.nullActionDiagnostics(line, r.ret, r.exchangeOrders);
-      detail.push(`refunds naming the line: ${d.refunds}`, `exchange orders: ${d.exchangeOrders}`, `native exchange lines: ${d.nativeExchangeLines}`);
-    }
-    if (swapCandidates.has(line.productsorderId)) detail.push("already recorded paid (exchange order); listed for R2");
-    const ret = r.ret.ok ? r.ret.value : null;
-    out.push({ line, c, customerGid: ret?.order?.customer?.id ?? null, detail });
-  }
+  const { lineClassifier } = await import("@/lib/settlement/lineClassifier");
+  const classifier = lineClassifier<(typeof population)[number]>({
+    readReturnEvidence: reads.readReturnEvidence,
+    readRootRefunds: reads.readRootRefunds,
+    readGiftCard: reads.readGiftCard,
+    readExchangeOrders: reads.readExchangeOrders,
+    rootOf: (orderId) => resolveRootOrderId(orderId, exchangeOfOf),
+    shared,
+    rejected,
+    swapCandidates,
+    describeError,
+  });
+  type Out = import("@/lib/settlement/lineClassifier").ClassifiedLine<(typeof population)[number]>;
+  // F-R4-6 (plan 2026-12-24 M6): the residual census's approval invocation
+  // classifies ONLY the rows its file decides fresh (inside runResidualApprovals'
+  // `fresh`); a persisted group resumes with no read. Every other run classifies
+  // its whole population, as before.
+  const approvalOnly = census && approvalRows.length > 0;
+  if (!approvalOnly) for (const line of population) await classifier.classify(line);
+  const populationById = new Map(population.map((l) => [l.productsorderId, l]));
 
   // The legacy terms an approval would record, per return and tender.
-  const groups = new Map<string, Out[]>();
-  for (const o of out) {
-    const k = rec.groupKey(o.line);
-    (groups.get(k) ?? groups.set(k, []).get(k)!).push(o);
-  }
+  const groupsOf = (out: Out[]) => {
+    const groups = new Map<string, Out[]>();
+    for (const o of out) {
+      const k = rec.groupKey(o.line);
+      (groups.get(k) ?? groups.set(k, []).get(k)!).push(o);
+    }
+    return groups;
+  };
   const orderCache = new Map<string, any>();
   const loadOrder = async (id: string) => {
     if (!orderCache.has(id)) {
       const [o] = await db.select().from(ordersTable).where(eq(ordersTable.id, id));
-      orderCache.set(id, o ?? null);
+      // The legacy lane is a frozen order column (§9): its one reader.
+      const { withFrozenReturnMethod } = await import("@/lib/parcels/frozenReturnMethod");
+      orderCache.set(id, o ? await withFrozenReturnMethod(o) : null);
     }
     return orderCache.get(id);
   };
@@ -309,54 +292,157 @@ async function main() {
     return legacyTerms(order, all.filter((r) => ids.has(r.id)), deps);
   };
 
-  // Today's fee for the return, a REFERENCE only: the fee in force on the
-  // confirmation date is not recoverable, and nothing derives an amount from it.
-  const feeReference = new Map<number, { fee: number } | { held: string }>();
-  for (const members of Array.from(groups.values())) {
-    const t = await feeTermsFor(members);
-    for (const m of members) {
-      feeReference.set(m.line.productsorderId, t.ok ? { fee: t.terms.agreement.chargedFeeCents } : { held: t.held });
+  // The listing: every row classified by this run (with --approve-file on the
+  // residual census, only the rows it decided fresh).
+  const writeListing = async () => {
+    const out = classifier.classified();
+    const groups = groupsOf(out);
+    // Today's fee for the return, a REFERENCE only: the fee in force on the
+    // confirmation date is not recoverable, and nothing derives an amount from it.
+    const feeReference = new Map<number, { fee: number } | { held: string }>();
+    for (const members of Array.from(groups.values())) {
+      const t = await feeTermsFor(members);
+      for (const m of members) {
+        feeReference.set(m.line.productsorderId, t.ok ? { fee: t.terms.agreement.chargedFeeCents } : { held: t.held });
+      }
     }
-  }
 
-  const csv = [COLUMNS.join(",")];
-  for (const { line, c, detail } of out) {
-    const ev: any = c.evidence;
-    const f = feeReference.get(line.productsorderId);
-    const { returnedCents, replacementCents } = rec.lineValues(line, c);
-    const basis = rec.approvalBasisOf(line, c);
-    if (f && "held" in f) detail.push(`fee reference unavailable: ${f.held}`);
-    csv.push(
-      [
-        line.productsorderId,
-        line.orderId,
-        line.orderNumber,
-        line.returnId,
-        c.returnStatus,
-        ev?.lane === "native_exchange" ? "native_exchange" : c.lane,
-        line.refunded,
-        c.cls,
-        c.reason,
-        ev?.refundId ?? ev?.giftCardId ?? ev?.orderGid ?? ev?.exchangeLineItemId ?? "",
-        ev?.amountCents ?? "",
-        ev?.currency ?? "",
-        returnedCents,
-        replacementCents ?? "",
-        basis.ok ? basis.basis : "",
-        basis.ok ? basis.capCents : "",
-        f && "fee" in f ? f.fee : "",
-        (c.moneyEffects ?? []).join(" "),
-        (c.unattributed ?? []).join(" "),
-        line.credit ? "credit" : "refund",
-        detail.join("; "),
-      ]
-        .map(csvCell)
-        .join(",")
-    );
+    const csv = [COLUMNS.join(",")];
+    for (const { line, c, detail } of out) {
+      const ev: any = c.evidence;
+      const f = feeReference.get(line.productsorderId);
+      const { returnedCents, replacementCents } = rec.lineValues(line, c);
+      const basis = rec.approvalBasisOf(line, c);
+      if (f && "held" in f) detail.push(`fee reference unavailable: ${f.held}`);
+      csv.push(
+        [
+          line.productsorderId,
+          line.orderId,
+          line.orderNumber,
+          line.returnId,
+          c.returnStatus,
+          ev?.lane === "native_exchange" ? "native_exchange" : c.lane,
+          line.refunded,
+          c.cls,
+          c.reason,
+          ev?.refundId ?? ev?.giftCardId ?? ev?.orderGid ?? ev?.exchangeLineItemId ?? "",
+          ev?.amountCents ?? "",
+          ev?.currency ?? "",
+          returnedCents,
+          replacementCents ?? "",
+          basis.ok ? basis.basis : "",
+          basis.ok ? basis.capCents : "",
+          f && "fee" in f ? f.fee : "",
+          (c.moneyEffects ?? []).join(" "),
+          (c.unattributed ?? []).join(" "),
+          line.credit ? "credit" : "refund",
+          detail.join("; "),
+        ]
+          .map(csvCell)
+          .join(",")
+      );
+    }
+    writeFileSync(values.out, csv.join("\n") + "\n");
+    if (unowned) {
+      // The residual listing: what each unowned row still needs (postcondition a).
+      const residual = [["productsorder_id", "order_id", "order_number", "class", "needs"].join(",")];
+      for (const { line, c } of out) {
+        residual.push([line.productsorderId, line.orderId, line.orderNumber, c.cls, rec.residualNeed(line, c)].map(csvCell).join(","));
+      }
+      writeFileSync(`${values.out}.residual.csv`, residual.join("\n") + "\n");
+      console.error(`residual (unrefunded-unowned): ${values.out}.residual.csv — ${out.length}`);
+    }
+    const counts = out.reduce<Record<string, number>>((m, o) => ((m[o.c.cls] = (m[o.c.cls] ?? 0) + 1), m), {});
+    console.error(`CSV: ${values.out} — ${JSON.stringify(counts)}`);
+
+    return { out, groups };
+  };
+
+  // The approval file's rows, decided on THIS run's population and fresh
+  // reads. Run by the R1 populations at the end, and by the residual census's
+  // approval invocation (R1-A6a), never after its census branch has returned.
+  // Rev 7.1 change 6 / Q9: persisted approval GROUPS resume first, by their
+  // submission (lib/settlement/residualApprovals.ts); only rows with no
+  // persisted approval are decided on THIS run's population and fresh reads.
+  const runApprovals = async () => {
+    if (approvalRows.length > 0) {
+      const { runResidualApprovals } = await import("@/lib/settlement/residualApprovals");
+      const { admit, renderRefusal } = await import("@/lib/settlement/admission");
+      const { publishedCensusRun } = await import("@/lib/parcels/cutover");
+      const { censusRowOf } = await import("@/lib/settlement/residualApprovals");
+      const published = census ? await publishedCensusRun() : null;
+      if (census && !published) throw new Error("--approve-file: no published residual census run; nothing approved");
+      const run = await runResidualApprovals(
+        job,
+        approvalRows,
+        {
+          fresh: async (a) => {
+            const line = populationById.get(a.productsorderId);
+            if (!line) return { ok: false, reason: "not in this run's population" };
+            const o = await classifier.classify(line);
+            const basis = rec.approvalBasisOf(o.line, o.c);
+            if (!basis.ok) return { ok: false, reason: basis.reason };
+            if (published) {
+              // Rev 7 B4: the approval names the published run it was reviewed on,
+              // and that run's row is what this run's fresh read finds now.
+              if (a.censusRunId !== published.id) return { ok: false, reason: `census-run ${a.censusRunId ?? "(none)"} is not the published run ${published.id}` };
+              const changed = await censusRowOf(published.id, rec.residualCensusRecord(o.line, o.c));
+              if (changed) return { ok: false, reason: changed };
+            }
+            return { ok: true, basis: basis.basis, capCents: basis.capCents, group: rec.groupKey(o.line), censusRunId: published?.id ?? null };
+          },
+          admit: async (submissionId, ids) => {
+            const admitted = await admit(job, submissionId, ids);
+            return admitted.ok ? { ok: true, admitted: admitted.admitted } : { ok: false, held: renderRefusal(admitted.refusal) };
+          },
+        },
+        { write: values.write }
+      );
+      if (!run.ok) throw new Error(`--approve-file refused, nothing approved:\n  ${run.refused.join("\n  ")}`);
+      for (const g of run.groups) {
+        console.error(values.write ? g.result : `DRY: ${g.result}`);
+        // R1 round 2 (P2-3): a refused approval is a refusal of this command — exit 1.
+        if (g.refused.length > 0) process.exitCode = 1;
+      }
+    }
+  };
+
+  if (approvalOnly) {
+    // The approval invocation (runbook residual-decisions, second command): the
+    // census was recorded and published by the first; this one decides the
+    // file's rows against that run (censusRowOf) and lists what it classified.
+    await runApprovals();
+    await writeListing();
+    return;
   }
-  writeFileSync(values.out, csv.join("\n") + "\n");
-  const counts = out.reduce<Record<string, number>>((m, o) => ((m[o.c.cls] = (m[o.c.cls] ?? 0) + 1), m), {});
-  console.error(`CSV: ${values.out} — ${JSON.stringify(counts)}`);
+  const { out, groups } = await writeListing();
+
+  if (census) {
+    // F4-4a R3-3 / S2 (Codex F3): every unowned, undisposed confirmed row,
+    // classified; --write persists the census the cutover's postcondition (i)
+    // validates. It writes nothing else: each admitting row is then decided by
+    // --approve-file or `registration-ops dispose --decision` (a row target and its disposition —
+    // no-payment-decided, paid-outside or not-a-return, each terminal: F-R5-2).
+    const records = out.map(({ line, c }) => rec.residualCensusRecord(line, c));
+    const admitting = records.filter((r) => r.admits);
+    console.error(`residual census: ${records.length} rows classified, ${admitting.length} admit a payment`);
+    for (const r of admitting) console.error(`  row ${r.productsorderId} (order ${r.orderId}): ${r.basis}, up to ${r.capCents} cents`);
+    if (values.write) {
+      // Rev 7 B4: one immutable run; a FULL run is published only on exact two-way
+      // coverage of the residual population (a scoped --order run is diagnostic).
+      const { publishResidualCensus, recordResidualCensusRun } = await import("@/lib/parcels/cutover");
+      const runId = await recordResidualCensusRun(job, { operator: by, orderId: values.order ?? null }, records);
+      console.error(`residual census run ${runId}: ${records.length} rows recorded (${values.order ? "scoped, diagnostic" : "full"})`);
+      if (!values.order) {
+        const published = await publishResidualCensus(job, runId);
+        if (!published.ok) {
+          console.error(`residual census run ${runId} NOT published: ${published.refusal}`);
+          process.exitCode = 1;
+        } else console.error(`residual census run ${runId} published`);
+      }
+    }
+    return;
+  }
 
   // #8: the PENDING null-action lines (outside R1: never classified, never
   // written) listed read-only with what Shopify shows, for D3.
@@ -398,7 +484,7 @@ async function main() {
         (m) =>
           (m.c.cls === "paid" || m.c.cls === "ambiguous") &&
           !swapCandidates.has(m.line.productsorderId) &&
-          rec.returnOwnedRead(m.line, returnReads.get(m.line.returnId ?? "") ?? { ok: false, error: "not read" })
+          rec.returnOwnedRead(m.line, classifier.returnReadOf(m.line.returnId ?? "") ?? { ok: false, error: "not read" })
       );
       if (recorded.length === 0) continue;
       const t = await termsFor(recorded);
@@ -432,55 +518,7 @@ async function main() {
     }
   }
 
-  if (approvalRows.length > 0) {
-    const { approvalProblem, recordApprovedLegacySubmission } = await import("@/lib/settlement/legacy");
-    const byId = new Map(out.map((o) => [o.line.productsorderId, o]));
-    type Approval = import("@/lib/settlement/legacy").ApprovalInput;
-    const approvals: Approval[] = [];
-    const refused: string[] = [];
-    for (const a of approvalRows) {
-      const o = byId.get(a.productsorderId);
-      if (!o) {
-        refused.push(`${a.productsorderId}: not in this run's population`);
-        continue;
-      }
-      const basis = rec.approvalBasisOf(o.line, o.c);
-      if (!basis.ok) {
-        refused.push(`${a.productsorderId}: ${basis.reason}`);
-        continue;
-      }
-      const approval: Approval = { ...a, basis: basis.basis, capCents: basis.capCents };
-      const problem = approvalProblem(approval);
-      if (problem) refused.push(`${a.productsorderId}: ${problem}`);
-      else approvals.push(approval);
-    }
-    if (refused.length > 0) throw new Error(`--approve-file refused, nothing approved:\n  ${refused.join("\n  ")}`);
-
-    const byGroup = new Map<string, Approval[]>();
-    for (const a of approvals) {
-      const k = rec.groupKey(byId.get(a.productsorderId)!.line);
-      (byGroup.get(k) ?? byGroup.set(k, []).get(k)!).push(a);
-    }
-    const { admit } = await import("@/lib/settlement/admission");
-    for (const group of Array.from(byGroup.values())) {
-      const ids = group.map((a) => a.productsorderId);
-      const label = group.map((a) => `${a.productsorderId}=${a.amountCents} (${a.basis}, by ${a.approvedBy})`).join(", ");
-      if (!values.write) {
-        console.error(`DRY: would record and admit ${label}`);
-        continue;
-      }
-      const sub = await recordApprovedLegacySubmission(job, group);
-      if (!sub.ok) {
-        console.error(`approved ${label} NOT recorded: ${sub.held}`);
-        continue;
-      }
-      const admitted = await admit(job, sub.submissionId, ids);
-      console.error(
-        `approved ${label}: submission ${sub.submissionId}, ` +
-          (admitted.ok ? `admitted ${admitted.admitted.join(",")} — recovery sends it` : `held: ${admitted.held}`)
-      );
-    }
-  }
+  await runApprovals();
 }
 
 main()
@@ -489,3 +527,26 @@ main()
     console.error(describeErrorWithStack(e));
     process.exit(1);
   });
+
+/** F4-4a §6.3: the rows that already hold a terminal state (read-only). */
+async function terminalStates(): Promise<{ owned: Set<number>; done: Set<number>; disposed: Set<number> }> {
+  const { readQuery } = await import("@/db/drizzle");
+  const { sql } = await import("drizzle-orm");
+  const { holdsRow } = await import("@/lib/submissionStates");
+  const ids = async (q: ReturnType<typeof sql>) => {
+    const r: any = await readQuery(q);
+    return new Set<number>((r?.rows ?? r ?? []).map((x: any) => Number(x.id)));
+  };
+  return {
+    // Rev 7.1 change 7: OWNED (R2 OWN, ledger.ts ownerOfRow) — a processing or
+    // failed owner keeps its row out of the residual population too.
+    owned: await ids(sql`
+      SELECT sl.productsorder_id AS id FROM submission_lines sl
+        JOIN return_submissions s ON s.id = sl.submission_id
+        JOIN productsorder p ON p.id = sl.productsorder_id
+       WHERE ${holdsRow(sql`s`, sql`sl`, sql`p`)}`),
+    done: await ids(sql`
+      SELECT DISTINCT m AS id FROM settlement_operations o, unnest(o.members) AS m WHERE o.state = 'done'`),
+    disposed: await ids(sql`SELECT productsorder_id AS id FROM line_dispositions`),
+  };
+}

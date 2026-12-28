@@ -80,3 +80,17 @@ describe("productGid", () => {
     for (const bad of [null, undefined, "", "0x1", "gid://shopify/ProductVariant/1"]) expect(productGid(bad)).toBeNull();
   });
 });
+
+describe("orderIdOfGid", () => {
+  it("reads the bare order id our rows store out of exactly gid://shopify/Order/<digits>", async () => {
+    const { orderIdOfGid } = await import("@/lib/shopifyIds");
+    expect(orderIdOfGid("gid://shopify/Order/6123456789")).toBe("6123456789");
+  });
+
+  it("refuses everything else: a bare id, an order name, another resource, a double prefix, junk", async () => {
+    const { orderIdOfGid } = await import("@/lib/shopifyIds");
+    for (const bad of [null, undefined, "", "6123456789", "#310741", "gid://shopify/Product/1", "gid://shopify/Order/", "gid://shopify/Order/12a", " gid://shopify/Order/1", "gid://shopify/Order/gid://shopify/Order/1"]) {
+      expect(orderIdOfGid(bad)).toBeNull();
+    }
+  });
+});

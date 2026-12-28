@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { vid } from "./support/verified";
 
 // Where a domestic return parcel is actually sent. The destination block in the
 // Correos pre-registration was still the old warehouse (CORISA TEXTIL,
@@ -32,41 +31,30 @@ const ORDER = {
 
 let soapBody = "";
 
-vi.mock("@/db/queries", () => ({ getOrderById: async () => ORDER }));
+// shipping.ts imports the database modules; the envelope builder touches none.
+vi.mock("@/db/queries", () => ({}));
+vi.mock("@/db/drizzle", () => ({ default: {}, writeDb: () => ({}) }));
 
-vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).drizzleModule(await (() => {
-  const chain: any = { update: () => chain, set: () => chain, where: () => Promise.resolve() };
-  return { default: chain };
-})()));
-
-vi.mock("axios", () => ({
-  default: {
-    post: async (url: string, body: any) => {
-      if (String(url).includes("postmarkapp.com")) return { status: 200 };
-      soapBody = String(body);
-      return {
-        status: 200,
-        data: "<Resultado>0</Resultado><CodEnvio>PQ1ES</CodEnvio><Fichero>JVBERi0=</Fichero>",
-      };
-    },
-  },
-}));
-
+// The envelope the lifecycle's correos_label effect freezes and sends
+// (lib/lifecycle/providers/correosLabel.ts builds it with this same function).
 async function registerLabel() {
-  const { createShippingLabel } = await import("@/lib/server/shipping");
-  return createShippingLabel(vid(ORDER.id));
+  const { generateSoapBody, parseShippingName } = await import("@/lib/server/shipping");
+  const { name, firstSurname } = parseShippingName(ORDER.shippingName);
+  const sender = {
+    name,
+    firstSurname,
+    address1: ORDER.shippingAddress1,
+    city: ORDER.shippingCity,
+    province: ORDER.shippingProvince,
+    zip: ORDER.shippingZip,
+    phone: ORDER.shippingPhone,
+    email: ORDER.email,
+  };
+  soapBody = generateSoapBody(sender, [{ productsorderId: 1, quantity: 1, title: "TEE", unitPrice: 30 }], "AZXT");
 }
 
 beforeEach(() => {
   soapBody = "";
-  ORDER.locator = null;
-  process.env.POSTMARK_SERVER_TOKEN = "test-token";
-  process.env.USERNAME_CORREOS = "user";
-  process.env.PASSWORD_CORREOS = "pass";
-  process.env.CODIGO_ETIQUETADOR_CORREOS = "AZXT";
-  // Not under test here, and it would reach for Amphora. Its own behaviour is
-  // pinned in tests/domesticPreregistration.test.ts.
-  process.env.AMPHORA_DOMESTIC_PREREGISTER = "off";
 });
 
 describe("the Correos label destination", () => {

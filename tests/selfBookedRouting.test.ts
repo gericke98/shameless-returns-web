@@ -1,10 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { customerCtx } from "./support/verified";
 
-// The chosen lane must survive the Stripe round trip. returnFunction redirects
-// to Stripe for a paid return and comes back through the webhook, which has no
-// session and no client state — so the method has to be ON THE ORDER ROW before
-// the redirect, exactly as persistOrderLocale already does for the language.
+// The submit's lane decision and what the free path does with it (F4-1 T6,
+// #64, plan 2026-12-16 Rev 6 R6-3).
+//
+// The lane of a new return is the address's (`defaultMethodFor`, never the
+// client's claim; SELF was withdrawn on 17 Dec 2026 and is refused) and is
+// handed to createStripeUrl, which saves it ON THE SUBMISSION
+// (`return_method`). The webhook and the lifecycle read it from there, so the
+// submit writes no `orders.return_method` at all.
+//
+// With nothing to pay, the submit records intent (acceptFreeSubmission) and
+// starts the lifecycle run for the generation the accept returned. Booking is
+// the run's effects, never the handler's.
 
 vi.mock("react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react")>();
@@ -25,16 +33,13 @@ const order: Record<string, any> = {
   products: [{ variant_id: "1", quantity: 1, action: "DEVOLUCIÓN" }],
 };
 
-const calls = { self: 0, correos: 0, amphora: 0 };
 const written: any[] = [];
 const alerts: any[] = [];
-// One shared, ordered log. `written` and a separate "createStripeUrl was
-// called" flag are two independent facts with no sequence between them — only
-// an interleaved log can prove the row was written BEFORE the customer left
-// for Stripe, which is the whole claim.
-const events: string[] = [];
+const calls: string[] = [];
 let stripeUrl: string | null = null;
 let stripeMethodSeen: string | null = null;
+let accepted: { generation: number } | null = { generation: 0 };
+let startThrows = false;
 // Return leg 6.50 by default; a test sets a free one to show SELF is refused
 // there too (it used to be the one place SELF was refused).
 let bands = [{ maxGrams: 2147483647, returnFeeCents: 650, exchangeFeeCents: 1100 }];
@@ -46,16 +51,29 @@ vi.mock("next/navigation", () => ({
     throw Object.assign(new Error(REDIRECTED), { to });
   },
 }));
+vi.mock("next/cache", () => ({ revalidatePath: () => {} }));
 vi.mock("next/headers", () => ({
   headers: async () => new Headers(),
-  cookies: () => ({ get: () => ({ name: "locale", value: "es" }) }),
+  cookies: async () => ({ get: () => ({ name: "locale", value: "es" }) }), // async, as in Next 16
 }));
 vi.mock("@/lib/orderAccess", () => ({ hasOrderAccess: async () => true }));
-vi.mock("@/lib/submissionConfirmation", () => ({
-  confirmSubmission: async () => {},
-  revertFinalOrder: async () => {},
+vi.mock("@/lib/server/submissionScope", () => ({
+  // Every submit here is a new command (R5 replay: tests/submitCommand.test.ts).
+  commandSubmission: async () => null,
+  // Read when the acceptance CAS lost: still awaiting here, so it is not a won race.
+  loadSubmission: async () => ({ submission: { state: "awaiting_payment" }, lines: [] }),
+  acceptFreeSubmission: async (sub: { id: string }) => {
+    calls.push(`accept:${sub.id}`);
+    return accepted;
+  },
 }));
-vi.mock("@/lib/server/submissionScope", () => ({ acceptFreeSubmission: async () => true }));
+vi.mock("@/lib/lifecycle/run", () => ({
+  startLifecycle: async (orderId: string, submissionId: string, generation: number) => {
+    calls.push(`start:${orderId}:${submissionId}:g${generation}`);
+    if (startThrows) throw new Error("workflow world unreachable");
+    return { runId: "wrun_1", recorded: true };
+  },
+}));
 vi.mock("@/lib/server/opsAlert", () => ({
   alertOps: async (subject: string, body: string) => {
     alerts.push({ subject, body });
@@ -76,30 +94,10 @@ const reads = { deliveries: 0, order: 0 };
 
 vi.mock("@/lib/server/payments", () => ({
   createStripeUrl: async (_id: string, _loaded: unknown, _c: boolean, method: string) => {
-    events.push(`stripe:${method}`);
+    calls.push(`stripe:${method}`);
     stripeMethodSeen = method;
     return { ok: true, url: stripeUrl, submission: { id: "sub-1", orderId: _id } };
   },
-}));
-
-vi.mock("@/lib/server/selfBookedReturn", () => ({
-  createSelfBookedReturn: async () => {
-    calls.self += 1;
-    return 200;
-  },
-}));
-vi.mock("@/lib/server/shipping", () => ({
-  createShippingLabel: async () => {
-    calls.correos += 1;
-    return 200;
-  },
-}));
-vi.mock("@/lib/server/amphoraReturn", () => ({
-  createInternationalReturn: async () => {
-    calls.amphora += 1;
-    return 200;
-  },
-  isInternationalOrder: (c: string) => String(c).toLowerCase() !== "spain",
 }));
 
 vi.mock("@/db/queries", () => ({
@@ -112,22 +110,17 @@ vi.mock("@/db/queries", () => ({
 vi.mock("@/lib/loadBasket", async () => {
   const { pricedBasket, valued } = await import("./support/proposal");
   const { sameZone } = await import("@/lib/fees");
-  return { loadBasket: async () => pricedBasket([valued(1, 5250)], { order, legs: sameZone(bands) }) };
+  return { loadBasket: async () => (reads.order++, pricedBasket([valued(1, 5250)], { order, legs: sameZone(bands) })) };
 });
 
 vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).drizzleModule(await (() => {
   const chain: any = {
     update: () => chain,
     set: (values: Record<string, any>) => {
-      chain._pending = values;
+      written.push(values);
       return chain;
     },
-    where: async () => {
-      const values = chain._pending;
-      if ("returnMethod" in values) events.push(`persist:${values.returnMethod}`);
-      written.push(values);
-      Object.assign(order, values);
-    },
+    where: async () => {},
   };
   return { default: chain };
 })()));
@@ -137,30 +130,30 @@ async function submit(method: unknown) {
   // `customerAction` builds. `null`: the current portal, which sends no claim.
   const { submitReturnHandler } = await import("@/lib/server/handlers/customer/submitReturn");
   const shownTerms = (await import("./support/proposal")).SOME_SHOWN_TERMS;
+  const commandId = crypto.randomUUID();
   const result = await submitReturnHandler(
     await customerCtx(order.id),
-    method === null ? { payout: "refund", shownTerms } : { payout: "refund", method: method as any, shownTerms }
+    method === null
+      ? { payout: "refund", shownTerms, commandId }
+      : { payout: "refund", method: method as any, shownTerms, commandId }
   );
   return result;
 }
 
 beforeEach(() => {
-  calls.self = 0;
-  calls.correos = 0;
-  calls.amphora = 0;
   written.length = 0;
   alerts.length = 0;
   outbox.length = 0;
   outboxFails = false;
   reads.deliveries = 0;
   reads.order = 0;
-  events.length = 0;
+  calls.length = 0;
   stripeUrl = null;
   stripeMethodSeen = null;
+  accepted = { generation: 0 };
+  startThrows = false;
   deliveredAt = new Date().toISOString();
   bands = [{ maxGrams: 2147483647, returnFeeCents: 650, exchangeFeeCents: 1100 }];
-  order.returnMethod = null;
-  order.locator = null;
   process.env.AMPHORA_INTL_RETURNS_ENABLED = "true";
 });
 
@@ -176,10 +169,9 @@ describe("SELF is no longer offered for a new return (Santi, 17 Dec 2026)", () =
     expect(await submit("SELF")).toEqual({ ok: false, reason: "self-booking-withdrawn" });
 
     expect(reads).toEqual({ deliveries: 0, order: 0 });
-    expect(events).toEqual([]);
     expect(written).toEqual([]);
     expect(stripeMethodSeen).toBeNull();
-    expect(calls).toEqual({ self: 0, correos: 0, amphora: 0 });
+    expect(calls).toEqual([]);
     expect(outbox).toHaveLength(1);
     expect(outbox[0].body).toContain("self-booking-withdrawn");
   });
@@ -188,7 +180,7 @@ describe("SELF is no longer offered for a new return (Santi, 17 Dec 2026)", () =
     outboxFails = true;
     expect(await submit("SELF")).toEqual({ ok: false, reason: "self-booking-withdrawn" });
     expect(written).toEqual([]);
-    expect(calls).toEqual({ self: 0, correos: 0, amphora: 0 });
+    expect(calls).toEqual([]);
   });
 
   it("refuses SELF on a free return leg too", async () => {
@@ -196,7 +188,7 @@ describe("SELF is no longer offered for a new return (Santi, 17 Dec 2026)", () =
 
     expect(await submit("SELF")).toEqual({ ok: false, reason: "self-booking-withdrawn" });
     expect(written).toEqual([]);
-    expect(calls).toEqual({ self: 0, correos: 0, amphora: 0 });
+    expect(calls).toEqual([]);
   });
 
   it("refuses SELF before the return window is even read", async () => {
@@ -209,14 +201,17 @@ describe("SELF is no longer offered for a new return (Santi, 17 Dec 2026)", () =
 });
 
 describe("the submit's wire schema (what customerAction validates)", () => {
-  // A tab opened before the deploy sends `method`; the current portal does
-  // not. Both must reach the handler, so the stale SELF claim gets the clear
-  // refusal rather than `invalid-input`.
+  // A tab opened before the method choice was removed sends `method`; the
+  // current portal does not. Both reach the handler, so the stale SELF claim
+  // gets the clear refusal rather than `invalid-input`. The command id is
+  // required (F4-2 R5): a tab from before the F4 deploy, which has none, gets
+  // `invalid-input` and nothing is written (plan Rev 6.1 #8).
   const parse = async (input: unknown) =>
     (await import("@/lib/server/handlers/customer/submitReturn")).submitReturnInput.safeParse(input);
   const base = async () => ({
     expectedOrderId: "13221047697734",
     payout: "refund",
+    commandId: crypto.randomUUID(),
     shownTerms: (await import("./support/proposal")).SOME_SHOWN_TERMS,
   });
 
@@ -227,38 +222,70 @@ describe("the submit's wire schema (what customerAction validates)", () => {
     }
   });
 
-  it("rejects an unknown method or an extra field", async () => {
+  it("rejects an unknown method, an extra field, or a missing command id", async () => {
     expect((await parse({ ...(await base()), method: "FREE_PLEASE" })).success).toBe(false);
     expect((await parse({ ...(await base()), lane: "SELF" })).success).toBe(false);
+    const { commandId: _drop, ...withoutCommand } = await base();
+    expect((await parse(withoutCommand)).success).toBe(false);
   });
 });
 
 describe("routing a new return", () => {
-  it("books the address lane when no method is claimed (the current portal)", async () => {
-    await submit(null);
+  it("prices (and saves on the submission) the address lane when no method is claimed (the current portal)", async () => {
+    stripeUrl = "https://stripe.test/session";
 
-    expect(calls.amphora).toBe(1);
-    expect(calls.self).toBe(0);
+    expect(await submit(null)).toMatchObject({ ok: true, value: { navigate: "https://stripe.test/session" } });
+
+    expect(stripeMethodSeen).toBe("AMPHORA");
   });
 
   it("ignores a stale tab's claim of one of our lanes: the address decides", async () => {
     await submit("CORREOS");
 
-    expect(calls.amphora).toBe(1);
-    expect(calls.correos).toBe(0);
-    expect(written.some((w) => w.returnMethod === "AMPHORA")).toBe(true);
+    expect(stripeMethodSeen).toBe("AMPHORA");
   });
 
-  it("persists the method before leaving for Stripe", async () => {
-    // The webhook has no session and no client state; the row is the only
-    // channel that survives the round trip — so "a write happened" is not the
-    // claim. The write has to land BEFORE the redirect, and one shared ordered
-    // log is what proves it.
+  it("writes no lane onto the order row: the submission carries it", async () => {
     stripeUrl = "https://stripe.test/session";
 
     await submit(null);
 
-    expect(events).toEqual(["persist:AMPHORA", "stripe:AMPHORA"]);
+    expect(written.some((w) => "returnMethod" in w)).toBe(false);
+  });
+
+  it("a paid return leaves for Stripe and neither accepts nor starts anything here", async () => {
+    stripeUrl = "https://stripe.test/session";
+
+    await submit(null);
+
+    expect(calls).toEqual(["stripe:AMPHORA"]);
+  });
+});
+
+describe("the free path records intent and starts the lifecycle", () => {
+  it("accepts, then starts the run for the submission and the generation the accept returned", async () => {
+    accepted = { generation: 2 };
+
+    expect(await submit(null)).toMatchObject({ ok: true, value: { navigate: expect.stringMatching(/^\/success\?submission=/) } });
+
+    expect(calls).toEqual(["stripe:AMPHORA", "accept:sub-1", `start:${order.id}:sub-1:g2`]);
+    expect(alerts).toHaveLength(0);
+  });
+
+  it("a run that cannot be started still sends the customer to /success, with no alert (recovery owns it)", async () => {
+    startThrows = true;
+
+    expect(await submit(null)).toMatchObject({ ok: true, value: { navigate: expect.stringMatching(/^\/success\?submission=/) } });
+
+    expect(alerts).toHaveLength(0);
+  });
+
+  it("starts nothing when the submission could not be accepted", async () => {
+    accepted = null;
+
+    await expect(submit(null)).rejects.toThrow(/could not be accepted/);
+
+    expect(calls.some((c) => c.startsWith("start:"))).toBe(false);
   });
 });
 
@@ -266,6 +293,8 @@ describe("the return window at submit", () => {
   // A customer with an earlier return keeps portal access after the window
   // closes (lookup), so submit must refuse a NEW return on its own — before
   // anything is written, booked or charged.
+  afterEach(() => vi.useRealTimers());
+
   it("refuses a return received more than 15 days ago, touching nothing", async () => {
     // A fixed clock: the fixture orders 30 days before "now", and a real
     // clock lands that inside a return campaign (from 18 Dec 2026 it is
@@ -273,11 +302,10 @@ describe("the return window at submit", () => {
     vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-03-25T12:00:00Z") });
     deliveredAt = "2026-03-05T09:00:00Z";
     expect(await submit("CORREOS")).toEqual({ ok: false, reason: "outside-window" });
-    vi.useRealTimers();
-    expect(events).toEqual([]);
     expect(written).toEqual([]);
     expect(stripeMethodSeen).toBeNull();
-    expect(calls).toEqual({ self: 0, correos: 0, amphora: 0 });
+    expect(calls).toEqual([]);
+    expect(alerts).toEqual([]);
   });
 
   it("refuses when Shopify has no delivery date, touching nothing", async () => {
@@ -290,8 +318,6 @@ describe("the return window at submit", () => {
   // Delivered Thu 5 Mar 2026 (CET): the 15th day is Fri 20 Mar, which ends at
   // 00:00 Madrid on 21 Mar = 23:00Z on 20 Mar. Only Date is faked.
   describe("at the edge of the 15th day", () => {
-    afterEach(() => vi.useRealTimers());
-
     it("goes ahead in the last second of the 15th day", async () => {
       vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-03-20T22:59:59Z") });
       deliveredAt = "2026-03-05T09:00:00Z";

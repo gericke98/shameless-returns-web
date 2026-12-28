@@ -7,10 +7,11 @@
 // a fee or a credit multiplier: `pay_cents` is already the agreed amount in
 // tender units (credit already ×1.15, S1).
 import { refundTransactionAmount, type MoneySet } from "@/lib/returnPayload";
-import { returnOwnerProblem } from "./returnOwnership";
-import { buildExchangeOrderVariables, type ExchangeOrderSource } from "./exchangeOrderInput";
+import { returnOwnedBy } from "./returnOwnership";
+import { buildExchangeOrderVariables, type ExchangeInputRefusal, type ExchangeOrderSource } from "./exchangeOrderInput";
 import type { NewOperation, SubmissionForAdmission, SubmissionLineRow } from "./ledger";
 import type { FrozenMoney, OpKind, OpRequest } from "./types";
+import { isSettlementEligible } from "@/lib/submissionStates";
 
 export type ReturnFacts = {
   returnGid: string;
@@ -57,11 +58,86 @@ export type PlanInput = {
   newGiftCardCode: () => string;
 };
 
+/**
+ * What a Shopify return the plan needed is, when its facts were not in the
+ * caller's read (the return of a row, or the one the exchange or the residual
+ * is planned against). Explicit data: nobody parses a string to learn it.
+ */
+export type ReturnSubject = { kind: "return"; returnId: string } | { kind: "exchange" } | { kind: "residual" };
+
+/**
+ * Why the plan refuses — typed at its producer (F4 cutover D9-A; B3 left
+ * this). `renderPlanRefusal` is presentation only: it gives the strings the
+ * dashboard and the ledger's line status have always shown.
+ */
+export type PlanRefusal =
+  | { kind: "not-accepted"; state: string }
+  | { kind: "cancelling" }
+  | { kind: "taken-by-hand" }
+  | { kind: "not-in-submission"; productsorderId: number }
+  | { kind: "no-return-line"; productsorderId: number }
+  | { kind: "no-return"; productsorderId: number }
+  /** The return's facts are not in the caller's read: the caller could not read it (F4 cutover R2-3, P1-3). */
+  | { kind: "return-facts-missing"; subject: ReturnSubject }
+  | { kind: "return-of-other-order"; returnOrderGid: string | null }
+  | { kind: "native-exchange" }
+  | { kind: "return-line-missing"; productsorderId: number }
+  | { kind: "return-quantity"; productsorderId: number }
+  | { kind: "approval-amount"; productsorderId: number }
+  | { kind: "approval-partly-processed"; productsorderId: number }
+  | { kind: "no-reverse-fulfillment-line"; productsorderId: number }
+  /** A line's own refund parent is missing (`productsorderId`), or the paying order's (null). */
+  | { kind: "no-refund-transaction"; productsorderId: number | null }
+  | { kind: "return-not-open"; status: string }
+  | { kind: "exchange-input"; reason: ExchangeInputRefusal }
+  | { kind: "residual-without-paying-line" }
+  | { kind: "no-customer-for-gift-card" }
+  | { kind: "refund-transaction-not-on-paying-order" };
+
 export type Plan =
   | { ok: true; ops: NewOperation[]; reverseFulfillment: Array<{ productsorder_id: number; rfo: string }> }
-  | { ok: false; held: string };
+  | { ok: false; refusal: PlanRefusal };
 
-const held = (reason: string): Plan => ({ ok: false, held: reason });
+/** The refusal as the dashboard and the ledger's line status have always shown it. Presentation only. */
+export function renderPlanRefusal(r: PlanRefusal): string {
+  switch (r.kind) {
+    case "cancelling":
+    case "taken-by-hand":
+    case "native-exchange":
+    case "residual-without-paying-line":
+    case "no-customer-for-gift-card":
+    case "refund-transaction-not-on-paying-order":
+      return r.kind;
+    case "not-accepted":
+      return `not-accepted:${r.state}`;
+    case "not-in-submission":
+    case "no-return-line":
+    case "no-return":
+    case "return-line-missing":
+    case "return-quantity":
+    case "approval-amount":
+    case "approval-partly-processed":
+    case "no-reverse-fulfillment-line":
+      return `${r.kind}:${r.productsorderId}`;
+    case "no-refund-transaction":
+      return r.productsorderId === null ? r.kind : `${r.kind}:${r.productsorderId}`;
+    case "return-facts-missing":
+      return `shopify-unreadable:${r.subject.kind === "return" ? r.subject.returnId : r.subject.kind}`;
+    case "return-of-other-order":
+      return `return-of-other-order:${r.returnOrderGid || "(none)"}`;
+    case "return-not-open":
+      return `return-not-open:${r.status}`;
+    case "exchange-input":
+      return r.reason.kind === "bad-replacement-variant" ? `bad-replacement-variant:${r.reason.productsorderId}` : r.reason.kind;
+    default: {
+      const never: never = r;
+      throw new Error(`renderPlanRefusal: unhandled ${JSON.stringify(never)}`);
+    }
+  }
+}
+
+const held = (refusal: PlanRefusal): Plan => ({ ok: false, refusal });
+const unreadable = (subject: ReturnSubject): Plan => held({ kind: "return-facts-missing", subject });
 
 export const scopeKeys = {
   money: (s: string, po: number) => `money:${s}:${po}`,
@@ -120,11 +196,11 @@ export function planAdmission(input: PlanInput): Plan {
   // money against it could pay twice. Operations admitted while it was OPEN
   // are untouched by this — recovery executes them after closure.
   const notOpen = (ret: ReturnFacts, scopeKey: string): Plan | null =>
-    !scopes.has(scopeKey) && ret.status !== "OPEN" ? held(`return-not-open:${ret.status}`) : null;
+    !scopes.has(scopeKey) && ret.status !== "OPEN" ? held({ kind: "return-not-open", status: ret.status }) : null;
 
-  if (s.state !== "accepted") return held(`not-accepted:${s.state}`);
-  if (s.holder === "cancellation") return held("cancelling");
-  if (s.holder === "manual") return held("taken-by-hand");
+  if (!isSettlementEligible(s.state)) return held({ kind: "not-accepted", state: s.state });
+  if (s.holder === "cancellation") return held({ kind: "cancelling" });
+  if (s.holder === "manual") return held({ kind: "taken-by-hand" });
 
   // FX §#4 — exchange first. A submission with an exchange gets ONE
   // replacement order, and it is the gate of everything else planned for the
@@ -141,23 +217,22 @@ export function planAdmission(input: PlanInput): Plan {
 
   for (const po of input.admit) {
     const line = byId.get(po);
-    if (!line) return held(`not-in-submission:${po}`);
-    if (!line.returnLineItemId) return held(`no-return-line:${po}`);
+    if (!line) return held({ kind: "not-in-submission", productsorderId: po });
+    if (!line.returnLineItemId) return held({ kind: "no-return-line", productsorderId: po });
     const row = input.rows.get(po);
-    if (!row?.returnId) return held(`no-return:${po}`);
+    if (!row?.returnId) return held({ kind: "no-return", productsorderId: po });
     const ret = input.returns.get(row.returnId);
-    if (!ret) return held(`shopify-unreadable:${row.returnId}`);
+    if (!ret) return unreadable({ kind: "return", returnId: row.returnId });
     // A row's return is identity only when it is this order's (returnOwnership).
-    const foreign = returnOwnerProblem(input.order.id, ret.orderGid);
-    if (foreign) return held(foreign);
+    if (!returnOwnedBy(input.order.id, ret.orderGid)) return held({ kind: "return-of-other-order", returnOrderGid: ret.orderGid || null });
     const approval = input.approved?.get(po);
     // Historical native exchanges are not ours to settle (L6): S3 lists them.
     // An approved payment on one is money only, paid on Santi's authority.
-    if (ret.hasExchangeLineItems && !approval) return held("native-exchange");
+    if (ret.hasExchangeLineItems && !approval) return held({ kind: "native-exchange" });
 
     const rli = ret.returnLines.get(line.returnLineItemId);
-    if (!rli) return held(`return-line-missing:${po}`);
-    if (rli.quantity < line.quantity) return held(`return-quantity:${po}`);
+    if (!rli) return held({ kind: "return-line-missing", productsorderId: po });
+    if (rli.quantity < line.quantity) return held({ kind: "return-quantity", productsorderId: po });
 
     const resolveRfo = (): string | null => {
       if (line.reverseFulfillmentLineItemId) return line.reverseFulfillmentLineItemId;
@@ -180,12 +255,12 @@ export function planAdmission(input: PlanInput): Plan {
       // is not processed at all. A processed line, or a closed return, gets no
       // goods operation: it would be refused forever. A partly processed line
       // is neither, and waits for a human.
-      if (approval.amountCents !== line.payCents || line.payCents <= 0) return held(`approval-amount:${po}`);
+      if (approval.amountCents !== line.payCents || line.payCents <= 0) return held({ kind: "approval-amount", productsorderId: po });
       const processed = rli.processedQuantity;
-      if (processed > 0 && processed < line.quantity) return held(`approval-partly-processed:${po}`);
+      if (processed > 0 && processed < line.quantity) return held({ kind: "approval-partly-processed", productsorderId: po });
       if (ret.status === "OPEN" && processed === 0) {
         const rfo = resolveRfo();
-        if (!rfo) return held(`no-reverse-fulfillment-line:${po}`);
+        if (!rfo) return held({ kind: "no-reverse-fulfillment-line", productsorderId: po });
         add({
           id: input.newId(),
           kind: "process_goods",
@@ -225,13 +300,13 @@ export function planAdmission(input: PlanInput): Plan {
         continue;
       }
       const money = moneyOperation(input, ret, line.payCents, scopeKeys.money(s.id, po), [po], gate);
-      if ("held" in money) return held(money.held);
+      if ("refusal" in money) return held(money.refusal);
       add(money);
       continue;
     }
 
     const rfo = resolveRfo();
-    if (!rfo) return held(`no-reverse-fulfillment-line:${po}`);
+    if (!rfo) return held({ kind: "no-reverse-fulfillment-line", productsorderId: po });
 
     const goodsInput = (financialTransfer?: Record<string, unknown>, notify = false) => ({
       input: {
@@ -265,7 +340,7 @@ export function planAdmission(input: PlanInput): Plan {
       // Goods and money in ONE returnProcess: the money is bounded by the
       // line's unprocessed quantity, so it cannot apply twice.
       const parentId = row.transactionId;
-      if (!parentId) return held(`no-refund-transaction:${po}`);
+      if (!parentId) return held({ kind: "no-refund-transaction", productsorderId: po });
       const money = refundTransactionAmount(euros(line.payCents), ret.presentment);
       const closed = notOpen(ret, scopeKeys.money(s.id, po));
       if (closed) return closed;
@@ -312,14 +387,14 @@ export function planAdmission(input: PlanInput): Plan {
 
     if (line.payCents > 0 && isCredit) {
       if (!ownsMoney(po)) {
-        if (ret.status !== "OPEN") return held(`return-not-open:${ret.status}`);
+        if (ret.status !== "OPEN") return held({ kind: "return-not-open", status: ret.status });
         creditShares.push({ po, ret });
       }
     } else if (line.payCents > 0) {
       const moneyClosed = notOpen(ret, scopeKeys.money(s.id, po));
       if (moneyClosed) return moneyClosed;
       const money = moneyOperation(input, ret, line.payCents, scopeKeys.money(s.id, po), [po], gate);
-      if ("held" in money) return held(money.held);
+      if ("refusal" in money) return held(money.refusal);
       add(money);
     }
   }
@@ -331,7 +406,7 @@ export function planAdmission(input: PlanInput): Plan {
     const members = cambio.map((l) => l.productsorderId);
     // The customer the order is created for: the one on the return's order.
     const anyReturn = input.returns.get(input.rows.get(members[0])?.returnId ?? "");
-    if (!anyReturn) return held("shopify-unreadable:exchange");
+    if (!anyReturn) return unreadable({ kind: "exchange" });
     const exchangeClosed = notOpen(anyReturn, scopeKeys.exchange(s.id));
     if (exchangeClosed) return exchangeClosed;
     const built = buildExchangeOrderVariables({
@@ -344,7 +419,7 @@ export function planAdmission(input: PlanInput): Plan {
         quantity: l.quantity,
       })),
     });
-    if (!built.ok) return held(built.reason);
+    if (!built.ok) return held({ kind: "exchange-input", reason: built.refusal });
     const lineItems = built.variables.order.lineItems as Array<{ variantId: string; quantity: number }>;
     add({
       id: gate,
@@ -377,7 +452,7 @@ export function planAdmission(input: PlanInput): Plan {
   // reads as settled or refunded while the residual is still owed.
   const payLines = lines.filter((l) => l.payCents > 0);
   const residualDue = s.residualCents > 0 && !scopes.has(scopeKeys.residual(s.id));
-  if (residualDue && payLines.length === 0) return held("residual-without-paying-line");
+  if (residualDue && payLines.length === 0) return held({ kind: "residual-without-paying-line" });
   const completes = residualDue && payLines.every((l) => ownsMoney(l.productsorderId));
   const residualReturn = (): ReturnFacts | undefined => {
     const anyLine = lines.find((l) => input.rows.get(l.productsorderId)?.returnId);
@@ -391,7 +466,7 @@ export function planAdmission(input: PlanInput): Plan {
     // twice; otherwise its key names exactly the lines it pays.
     if (creditShares.length > 0 || completes) {
       const ret = creditShares[0]?.ret ?? residualReturn();
-      if (!ret) return held("shopify-unreadable:residual");
+      if (!ret) return unreadable({ kind: "residual" });
       if (completes) {
         const residualClosed = notOpen(ret, scopeKeys.residual(s.id));
         if (residualClosed) return residualClosed;
@@ -410,12 +485,12 @@ export function planAdmission(input: PlanInput): Plan {
         members,
         gate
       );
-      if ("held" in money) return held(money.held);
+      if ("refusal" in money) return held(money.refusal);
       add(money);
     }
   } else if (completes) {
     const ret = residualReturn();
-    if (!ret) return held("shopify-unreadable:residual");
+    if (!ret) return unreadable({ kind: "residual" });
     const residualClosed = notOpen(ret, scopeKeys.residual(s.id));
     if (residualClosed) return residualClosed;
     const money = moneyOperation(
@@ -426,7 +501,7 @@ export function planAdmission(input: PlanInput): Plan {
       payLines.map((l) => l.productsorderId),
       gate
     );
-    if ("held" in money) return held(money.held);
+    if ("refusal" in money) return held(money.refusal);
     add(money);
   }
 
@@ -446,11 +521,11 @@ function moneyOperation(
   members: number[],
   /** The submission's exchange op when it has one (FX §#4): money waits for it. */
   after: string | null
-): NewOperation | { held: string } {
+): NewOperation | { refusal: PlanRefusal } {
   const id = input.newId();
   const marker = `[${id}]`;
   if (input.submission.tender === "credit") {
-    if (!ret.customerGid) return { held: "no-customer-for-gift-card" };
+    if (!ret.customerGid) return { refusal: { kind: "no-customer-for-gift-card" } };
     const code = input.newGiftCardCode();
     const money = shopMoney(cents, input.submission.currency);
     return {
@@ -477,9 +552,9 @@ function moneyOperation(
   }
 
   const paying = input.paying;
-  if (!paying?.transactionId) return { held: "no-refund-transaction" };
+  if (!paying?.transactionId) return { refusal: { kind: "no-refund-transaction", productsorderId: null } };
   const gateway = paying.gateways.get(paying.transactionId);
-  if (!gateway) return { held: "refund-transaction-not-on-paying-order" };
+  if (!gateway) return { refusal: { kind: "refund-transaction-not-on-paying-order" } };
   const money = refundTransactionAmount(euros(cents), paying.presentment);
   return {
     id,

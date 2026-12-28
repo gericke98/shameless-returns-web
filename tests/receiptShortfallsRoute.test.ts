@@ -3,25 +3,23 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // Public route (middleware covers only /dashboard and /login): CRON_SECRET is
 // the only thing in front of it, so unset must mean closed. A sweep that keeps
 // failing detects nothing, so it must say so durably, once a day.
+//
+// The 502 below is the sweep THROWING — only a database read every parcel
+// depends on does (lib/server/receiptShortfallSweep.ts). A provider read that
+// fails is not an exception any more (main's AmphoraListingUnreadable branch
+// is gone): it is the sweep's typed evidence report, total or partial, with a
+// 200 — tests/receiptShortfallSweep.test.ts "R2-8: registration-read failures"
+// (codex_plan_r1 §P1-7).
 
-const state = { throws: false as false | "db" | "listing", calls: 0, enqueueFails: 0 };
+const state = { throws: false as false | "db", calls: 0, enqueueFails: 0 };
 const queued: any[] = [];
-vi.mock("@/lib/server/receiptShortfallSweep", async () => {
-  const { AmphoraListingUnreadable } = await import("@/lib/server/amphoraListing");
-  return {
-    sweepReceiptShortfalls: async () => {
-      state.calls += 1;
-      if (state.throws === "db") throw new Error('relation "receipt_shortfalls" does not exist');
-      if (state.throws === "listing") {
-        throw new AmphoraListingUnreadable({
-          kind: "http", page: 2, status: 503, code: null, path: "/p/Shameless/returns",
-          detail: "http 503 on /p/Shameless/returns", tenant: "Shameless", caller: "receipt-shortfalls",
-        });
-      }
-      return { scanned: 3, short: 1 };
-    },
-  };
-});
+vi.mock("@/lib/server/receiptShortfallSweep", () => ({
+  sweepReceiptShortfalls: async () => {
+    state.calls += 1;
+    if (state.throws === "db") throw new Error('relation "receipt_shortfalls" does not exist');
+    return { scanned: 3, short: 1 };
+  },
+}));
 vi.mock("@/lib/server/opsAlertOutbox", () => ({
   enqueueOpsAlerts: async (list: any[]) => {
     queued.push(...list);
@@ -69,20 +67,8 @@ describe("receipt-shortfalls cron", () => {
     expect((await res.json()).alertsNotQueued).toBe(0);
   });
 
-  it("an unreadable listing: 502 with the failure kind and exactly one alert keyed amphora-listing:receipt-shortfalls:<kind>:<day>", async () => {
-    state.throws = "listing";
-
-    const res = await call({ authorization: "Bearer s3cret" });
-
-    expect(res.status).toBe(502);
-    expect(await res.json()).toEqual({ error: "amphora listing unreadable", failure: "http", alertsNotQueued: 0 });
-    expect(queued).toHaveLength(1);
-    expect(queued[0].dedupeKey).toBe(`amphora-listing:receipt-shortfalls:http:${new Date().toISOString().slice(0, 10)}`);
-    expect(queued[0].body).toContain("page 2");
-  });
-
   it("a failed enqueue is visible in the response", async () => {
-    state.throws = "listing";
+    state.throws = "db";
     state.enqueueFails = 1;
 
     const res = await call({ authorization: "Bearer s3cret" });

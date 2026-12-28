@@ -5,16 +5,18 @@
 // the current step, the terms and the actions it needs, instead of position,
 // credito and method being threaded through four layers of props (which is
 // how five different components each came to move the step on their own).
-import { createContext, useCallback, useContext, useMemo, useReducer, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useState } from "react";
 import type { Tender } from "@/lib/agreement";
 import { valueBasket, type BasketValuation, type LineValuation } from "@/lib/basket";
 import { offerFacts, withDirectFacts, type VariantFacts } from "@/lib/variantFacts";
 import { offerProducts } from "@/lib/exchangeSelection";
 import { confirmedAmountOf, type ConfirmedAmount } from "@/lib/confirmedAmounts";
 import { shownTermsOf, type ShownTerms } from "@/lib/shownTerms";
+import { storedTabCommand, submitRequest, type TabCommand } from "@/lib/submitCommand";
 import {
   canContinue,
   canSubmit,
+  currentCommand,
   currentStep,
   initialWizard,
   wizardReducer,
@@ -54,26 +56,44 @@ export type PortalWizard = {
   readonly shownTerms: ShownTerms | null;
   readonly canContinue: boolean;
   readonly canSubmit: boolean;
+  /** F4-2 R5: the submit command for exactly what is on screen, with its request (null until the summary step mints it). */
+  readonly command: TabCommand | null;
   next(): void;
   back(): void;
   itemChanged(): void;
   addressSaved(): void;
   choosePayout(payout: Tender): void;
   payoutRefused(): void;
+  /** The server answered `command-spent` / `command-reused`: a new command is minted. */
+  commandSpent(): void;
+  /** The submit was answered with a page to go to: this tab's command is done. */
+  commandAnswered(): void;
   /**
    * The server's terms differ from the ones on screen (`terms-changed`): adopt
    * its method, drop the in-progress delivery draft so the fee legs come from
-   * the stored (revalidated) order, void the payout, and confirm again. The
-   * selection itself arrives as refreshed props from the same revalidation.
+   * the stored (revalidated) order, void the payout (and the command: other
+   * terms are another command), and confirm again. The selection itself
+   * arrives as refreshed props from the same revalidation.
    */
   termsChanged(terms: ShownTerms): void;
   /** True after a `terms-changed` refusal, until the selection is edited: say why the customer must confirm again. */
   readonly termsNotice: boolean;
 };
 
+/** R5: per order, per tab — a reload keeps the command, so a submit that got no answer is sent again as itself. */
+const commandKey = (orderId: string) => `return-command:${orderId}`;
+const storedCommand = (orderId: string): TabCommand | null => {
+  try {
+    return typeof window === "undefined" ? null : storedTabCommand(window.sessionStorage.getItem(commandKey(orderId)));
+  } catch {
+    return null;
+  }
+};
+
 const WizardCtx = createContext<PortalWizard | null>(null);
 
 export function PortalWizardProvider({
+  orderId,
   items,
   allProducts,
   facts: directFacts,
@@ -81,6 +101,7 @@ export function PortalWizardProvider({
   defaultMethod,
   children,
 }: {
+  orderId: string;
   items: OrderItem[];
   allProducts: Product[];
   /** Our lane for this order (CORREOS or AMPHORA), resolved by the server at page load. */
@@ -91,8 +112,10 @@ export function PortalWizardProvider({
   children: React.ReactNode;
 }) {
   // Our lane comes from the server (page.tsx `defaultMethodFor`), so the terms
-  // on screen bind the method it will actually book (rev 3 R5).
-  const [state, dispatch] = useReducer(wizardReducer, defaultMethod, initialWizard);
+  // on screen bind the method it will actually book (rev 3 R5). The command
+  // this tab stored for the order, if any, is restored with the request it was
+  // minted for (F4-2 R5, Codex r2 B6).
+  const [state, dispatch] = useReducer(wizardReducer, defaultMethod, (lane) => initialWizard(lane, storedCommand(orderId)));
   // A page reload with a new address can resolve another lane: follow it.
   const [laneFrom, setLaneFrom] = useState(defaultMethod);
   if (laneFrom !== defaultMethod) {
@@ -122,6 +145,12 @@ export function PortalWizardProvider({
     const replacementOf = new Map(items.map((item) => [Number(item.id), item.new_variant_id]));
     return shownTermsOf(terms.agreement, state.method, (id) => replacementOf.get(id));
   }, [terms, items, state.method]);
+  /** The canonical request a submit would send now; null while there are no terms. */
+  const request = useMemo(
+    () => (shownTerms ? submitRequest({ payout: state.payout, shownTerms }) : null),
+    [shownTerms, state.payout]
+  );
+  const command = currentCommand(state, request);
   const resultsById = useMemo(
     () => new Map(valuation.results.map((r) => [r.id, r])),
     [valuation]
@@ -162,6 +191,32 @@ export function PortalWizardProvider({
     []
   );
   const payoutRefused = useCallback(() => dispatch({ type: "payoutRefused" }), []);
+  const commandSpent = useCallback(() => dispatch({ type: "commandSpent" }), []);
+  const commandAnswered = useCallback(() => {
+    try {
+      window.sessionStorage.removeItem(commandKey(orderId));
+    } catch {
+      // Storage unavailable: nothing was kept.
+    }
+  }, [orderId]);
+
+  const step = currentStep(state, ctx);
+  // R5: the summary step mints the command for the request on screen, unless
+  // the tab holds one for exactly that request; the tab keeps both
+  // (sessionStorage) until another is minted or the server answers.
+  useEffect(() => {
+    if (step === "summary" && request !== null && command === null) {
+      dispatch({ type: "commandMinted", command: { id: crypto.randomUUID(), request } });
+    }
+  }, [step, request, command]);
+  useEffect(() => {
+    try {
+      if (state.command) window.sessionStorage.setItem(commandKey(orderId), JSON.stringify(state.command));
+      else window.sessionStorage.removeItem(commandKey(orderId));
+    } catch {
+      // Storage unavailable (private mode): the command lives as long as this page.
+    }
+  }, [orderId, state.command]);
   const termsChanged = useCallback(
     (serverTerms: ShownTerms) => {
       dispatch({ type: "termsChanged", terms: serverTerms });
@@ -174,7 +229,7 @@ export function PortalWizardProvider({
 
   const value = useMemo<PortalWizard>(
     () => ({
-      step: currentStep(state, ctx),
+      step,
       payout: state.payout,
       method: state.method,
       facts,
@@ -185,16 +240,19 @@ export function PortalWizardProvider({
       shownTerms,
       canContinue: canContinue(state, ctx),
       canSubmit: canSubmit(state, ctx),
+      command,
       next,
       back,
       itemChanged,
       addressSaved,
       choosePayout,
       payoutRefused,
+      commandSpent,
+      commandAnswered,
       termsChanged,
       termsNotice,
     }),
-    [termsNotice, state, ctx, facts, valuation, lineValuation, confirmedAmount, terms, shownTerms, next, back, itemChanged, addressSaved, choosePayout, payoutRefused, termsChanged]
+    [termsNotice, state, command, step, ctx, facts, valuation, lineValuation, confirmedAmount, terms, shownTerms, next, back, itemChanged, addressSaved, choosePayout, payoutRefused, commandSpent, commandAnswered, termsChanged]
   );
 
   return <WizardCtx.Provider value={value}>{children}</WizardCtx.Provider>;

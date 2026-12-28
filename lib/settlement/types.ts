@@ -1,5 +1,6 @@
 // Shapes shared by the settlement ledger (drizzle/0007, S2 plan L1–L8).
 // Pure types and constants: no db, no network.
+import type { AdmissionRefusal } from "./admission";
 
 export type OpKind =
   | "process_refund"
@@ -131,13 +132,22 @@ export const LEASE_MINUTES = 10;
 /** root_refund idempotency keys are kept 24 h by Shopify; we only replay within 23. */
 export const ROOT_REFUND_REPLAY_HOURS = 23;
 
-/** One status per line, reported by settleSubmission (L8). */
+/**
+ * One status per line, reported by settleSubmission (L8) — typed (F4 cutover
+ * D9-A; B3 left this). `renderLineStatus` (settle.ts) gives the strings the
+ * dashboard has always shown, at the presentation edge only.
+ */
 export type LineStatus =
-  | "paid"
-  | "goods-pending"
-  | "in-flight"
-  | "unresolved"
-  | `held:${string}`;
+  | { kind: "paid" }
+  | { kind: "goods-pending" }
+  | { kind: "in-flight" }
+  | { kind: "unresolved" }
+  /** No operation of the line's submission covers it. */
+  | { kind: "not-admitted" }
+  /** An operation it belongs to was rejected by Shopify. */
+  | { kind: "rejected"; opKind: OpKind }
+  /** Admission refused (lib/settlement/admission.ts). */
+  | { kind: "refused"; refusal: AdmissionRefusal };
 
 /** The reconciliation request an operation carries, or null for every op the runner may send. */
 export function reconciliationRequestOf(request: unknown): ReconciliationRequest | null {

@@ -1,109 +1,113 @@
 import "server-only";
-// The complete Amphora returns listing (plan 2026-12-14, R1–R9).
+// The ONE paged reader of the Amphora Company API (plan 2026-12-14 R1–R9; plan
+// 2026-12-16-f4-merge-main M1, R2-7, D7-A).
 //
-// `GET /{tenant}/returns` is paginated (company-api.yaml, tag "Pagination":
-// the response carries `next_url` while results remain and `null` at the end).
-// A reader that stops after page 1 silently loses every record past it — on
-// 2026-12-14 that was 178 of 557 records, and every return created since
-// 25 Nov. So the only answers here are:
-//   · `ok: true` — EVERY page was read, every record validated, the cursor
-//     ended on an explicit `next_url: null`; or
-//   · `ok: false` — why not. Never some records alongside a failure.
+// A Company API listing is paginated (company-api.yaml, tag "Pagination": the
+// response carries `next_url` while results remain and `null` at the end). A
+// reader that stops early, or treats a missing link as the end, silently loses
+// records — on 2026-12-14 that was 178 of 557 returns. So the only answers are:
+//   · `ok: true` — EVERY page was read, every record validated against the
+//     resource's read schema, the cursor ended on an explicit `next_url: null`;
+//   · `ok: false` — why not, as ONE of two distinct typed failures:
+//       budget-exhausted  the caller's TOTAL deadline ran out (before a
+//                         request, during one, or before a page was trusted);
+//       unreadable        the provider or the environment answered something
+//                         that is not a complete listing (config, http, shape,
+//                         cursor, inconsistent).
+//     Never some records alongside a failure.
 //
-// Identity is the record's own `id` (stable, Amphora's). Two copies of one id
-// (the cursor's inclusive boundary repeats a record) are collapsed only when
-// they are identical on every field; copies that differ make the read
-// unreadable. No copy is ever chosen over another.
+// Each resource is a contract (`ListingResource`): its path, the page's array
+// key, its validated READ schema (separate from the write-response types in
+// amphora.ts), its identity field and that field's cardinality, and the
+// filters the provider takes on it. `/returns` and `/orders` are its two
+// instances; the readers in amphora.ts are adapters over this core.
+//
+// Identity is the record's own identity field (stable, Amphora's). Two copies
+// of one identity (the cursor's inclusive boundary repeats a record) are
+// collapsed only when they are identical on every field; copies that differ
+// make the read unreadable. No copy is ever chosen over another.
+//
+// Time: the caller passes its TOTAL deadline as a `Budget` (lib/budget.ts, the
+// one time budget per handler). Each request's timeout is derived from what
+// remains of it — `min(remaining, CALL_TIMEOUT_MS)`, the Budget's own per-call
+// rule — so one slow page cannot spend the caller's whole life.
 //
 // Primitive: the Company API pagination contract, axios (timeout, signal, no
-// redirects) through the existing `amphoraCall`, zod, `URL` and
+// redirects) through `amphoraCall` (amphoraTransport.ts), zod, `URL` and
 // `node:util.isDeepStrictEqual`. Server-only: uses the Amphora key.
 import { isDeepStrictEqual } from "node:util";
 import axios from "axios";
 import { z } from "zod";
-import { amphoraCall, amphoraOrderIdFromShopifyId } from "./amphora";
-import { amphoraEnv, type AmphoraEnv } from "./serviceEnv";
+import { deadlineCut, timedOut, type Budget } from "@/lib/budget";
 import { describeError } from "@/lib/describeError";
+import { amphoraCall } from "./amphoraTransport";
+import { amphoraEnv, type AmphoraEnv } from "./serviceEnv";
 
-// ── Query (R1) ───────────────────────────────────────────────────────────────
+// ── Callers ──────────────────────────────────────────────────────────────────
 
-export type ReturnsQuery =
-  | { kind: "all" }
-  | { kind: "since"; at: Date }
-  | { kind: "ids"; ids: readonly string[] }
-  | { kind: "orderNames"; names: readonly string[] };
-
-/** Who is reading. Carried on every failure so an alert names its source. */
+/** Who is reading. Carried on every failure so an alert names its source. One value per consumer. */
 export type ListingCaller =
-  | "auto-approve"
-  | "receipt-shortfalls"
-  | "cancel-stray"
-  | "watch-amphora-carriers"
+  /** lib/parcels/refresh.ts — every registration refresh (sync, sweep, auto-approve, webhook). */
+  | "parcel-refresh"
+  /** app/api/webhooks/amphora/route.ts — an id no registration stores. */
+  | "amphora-webhook"
+  /** lib/lifecycle/providers/amphoraCreate.ts — reconcile and adopt. */
+  | "lifecycle-amphora-create"
+  /** lib/lifecycle/providers/amphoraApprove.ts — the approval read-backs. */
+  | "lifecycle-amphora-approve"
+  /** lib/lifecycle/providers/amphoraReserve.ts — the `#RSV-` reservation read-back. */
+  | "lifecycle-amphora-reserve"
+  /** lib/lifecycle/providers/amphoraReserveRelease.ts — the release read-back. */
+  | "lifecycle-amphora-reserve-release"
+  /** lib/stockHolds/observe.ts — the stock-hold observer. */
+  | "stock-hold-observe"
+  /** lib/stockHolds/resolve.ts — an operator's attach, checked by the same identity rule (B4, D6-A). */
+  | "stock-hold-attach"
+  /** lib/methodChange/request.ts — the method-change target read. */
+  | "method-change"
+  /** lib/parcels/providers.ts — the registration cutover census. */
+  | "parcel-cutover-census"
+  /** lib/server/backfillAmphoraReturnIds.ts — the historical id backfill (dry). */
+  | "backfill-amphora-ids"
+  /** scripts/collection.ts — the collection cutover census. */
+  | "collection-census"
+  /** scripts/amphora-request-pickup.ts — the read-only pickup report. */
   | "amphora-request-pickup"
-  | "reconcile-amphora-listing";
+  /** app/api/cron/pickup/route.ts — pickup discovery: every order created since the cursor (lib/server/amphoraOrdersListing.ts). */
+  | "pickup-discovery"
+  /** app/api/cron/pickup/route.ts — pickup reread: every live outbound order by id (lib/server/amphoraOrdersListing.ts). */
+  | "pickup-reread";
 
-/** The budget crons, CLI and the reconciliation give one full listing (Rev 4 R4). */
+/** The budget a CLI read or a census gives one listing (plan 2026-12-14 R4). */
 export const LISTING_BUDGET_MS = 25_000;
 /** Below this much time left, a request is not started (R4). */
 const MIN_REQUEST_MS = 1_000;
 /** The Company API's limit for `ids` and `order_names` (company-api.yaml). */
 const MAX_FILTER_VALUES = 50;
 
-const ALLOWED_KEYS: Record<ReturnsQuery["kind"], readonly string[]> = {
+// ── Query (R1) ───────────────────────────────────────────────────────────────
+
+export type ListingQuery =
+  | { kind: "all" }
+  | { kind: "since"; at: Date }
+  | { kind: "ids"; ids: readonly string[] }
+  | { kind: "names"; names: readonly string[] };
+
+type QueryKind = ListingQuery["kind"];
+
+const ALLOWED_KEYS: Record<QueryKind, readonly string[]> = {
   all: ["kind"],
   since: ["kind", "at"],
   ids: ["kind", "ids"],
-  orderNames: ["kind", "names"],
+  names: ["kind", "names"],
 };
 
 /** `created_after` in the spec's format (YYYY-MM-DDTHH:mm:ss), UTC. */
 export const amphoraStamp = (at: Date) => at.toISOString().slice(0, 19);
 
-/** A list filter's values: 1–50, each non-blank, unpadded, comma-free, unique. A programming error otherwise. */
-function checkedValues(name: string, values: unknown): readonly string[] {
-  if (!Array.isArray(values)) throw new Error(`readAmphoraReturns: ${name} must be an array`);
-  if (values.length > MAX_FILTER_VALUES) {
-    throw new Error(`readAmphoraReturns: ${values.length} ${name} (the API takes at most ${MAX_FILTER_VALUES})`);
-  }
-  const seen = new Set<string>();
-  for (const v of values) {
-    if (typeof v !== "string" || v.trim() === "") throw new Error(`readAmphoraReturns: a blank value in ${name}`);
-    if (v !== v.trim()) throw new Error(`readAmphoraReturns: a whitespace-padded value in ${name}`);
-    if (v.includes(",")) throw new Error(`readAmphoraReturns: a value containing a comma in ${name}`);
-    if (seen.has(v)) throw new Error(`readAmphoraReturns: a duplicate value in ${name}`);
-    seen.add(v);
-  }
-  return values as readonly string[];
-}
+// ── Record schemas (R6) ──────────────────────────────────────────────────────
 
-/** The first request's query parameters, or null for an empty list (no HTTP call). Throws on a malformed query. */
-function queryParams(query: ReturnsQuery): Record<string, string> | null {
-  const kind = (query as { kind?: unknown })?.kind;
-  if (typeof kind !== "string" || !(kind in ALLOWED_KEYS)) throw new Error(`readAmphoraReturns: unknown query kind`);
-  const extra = Object.keys(query).filter((k) => !ALLOWED_KEYS[kind as ReturnsQuery["kind"]].includes(k));
-  if (extra.length) throw new Error(`readAmphoraReturns: a mixed filter (${extra.join(", ")} on a ${kind} query)`);
-  switch (query.kind) {
-    case "all":
-      return {};
-    case "since":
-      if (!(query.at instanceof Date) || !Number.isFinite(query.at.getTime())) {
-        throw new Error("readAmphoraReturns: since needs a valid Date");
-      }
-      return { created_after: amphoraStamp(query.at) };
-    case "ids": {
-      const ids = checkedValues("ids", query.ids);
-      return ids.length ? { ids: ids.join(",") } : null;
-    }
-    case "orderNames": {
-      const names = checkedValues("names", query.names);
-      return names.length ? { order_names: names.join(",") } : null;
-    }
-  }
-}
-
-// ── Record schema (R6) ───────────────────────────────────────────────────────
-
-/** The approved grammar (R6): non-blank, no surrounding whitespace, no line break anywhere. A record whose id needs trimming is refused, not trimmed. */
+/** The approved grammar (R6): non-blank, no surrounding whitespace, no line break anywhere. A value that needs trimming is refused, not trimmed. */
 const ID_SHAPE = /^\S(.*\S)?$/;
 const StableId = z.string().regex(ID_SHAPE);
 
@@ -159,7 +163,7 @@ export const ListedReturnSchema = z.looseObject({
   id: StableId,
   /** Amphora's order reference, "SHP <shopify order id>" for a Shopify order. */
   order_id: StableId,
-  /** Ours: the Shopify order id, set by every return this app creates. Null on Amphora's own. */
+  /** Ours: set by every return this app creates (the Shopify order id before F4, the submission id under it). Null on Amphora's own. */
   external_id: StableId.nullable(),
   internal_status: z.string().regex(/\S/),
   name: z.string().nullable(),
@@ -174,51 +178,169 @@ export const ListedReturnSchema = z.looseObject({
   items: z.array(ListedItem),
 });
 
-/** A validated listing record. The write-response type `AmphoraReturn` (create, approve, cancel) is separate. */
+/** A validated `/returns` record. The write-response type `AmphoraReturn` (create, approve, cancel) is separate. */
 export type ListedReturn = z.infer<typeof ListedReturnSchema>;
 
-/** `next_url` is REQUIRED; only an explicit `null` ends the listing. */
-const PageSchema = z.looseObject({
-  return_orders: z.array(z.unknown()),
-  next_url: z.union([z.string().min(1), z.null()]),
+/**
+ * One record of `GET /orders` (company-api.yaml `Order`): the fields the
+ * stock-hold read-back decides on — Amphora's id, our name (`#RSV-<hold id>`,
+ * drizzle/0029) and the status — strict (live reads, 23 Dec 2026: the name may
+ * be null, the status is never blank); everything else passes through raw.
+ *
+ * The outbound facts pickup discovery decides on (plan 2026-12-23-f4-pickup-
+ * integration.md §5.1) are validated whenever they are sent: the creation
+ * time (the discovery cursor) and the shipping stamp must be Amphora
+ * instants, the carrier fields strings. Their PRESENCE is not proven by any
+ * live read or fixture (no company-api.yaml is tracked), so an absent key
+ * reads as null — never tightened past what the evidence shows.
+ */
+export const ListedOrderSchema = z.looseObject({
+  id: StableId,
+  name: z.string().nullable(),
+  internal_status: z.string().regex(/\S/),
+  time: NullableStamp.optional(),
+  time_shipping: NullableStamp.optional(),
+  carrier: z.string().nullable().optional(),
+  carrier_number: z.string().nullable().optional(),
+  carrier_url: z.string().nullable().optional(),
 });
 
-// ── Result (R5) ──────────────────────────────────────────────────────────────
+/** A validated `/orders` record. Separate from what `POST /orders` answers (201 `{}`). */
+export type ListedOrder = z.infer<typeof ListedOrderSchema>;
 
-type FailureBase = { page: number; detail: string; tenant: string | null; caller: ListingCaller };
-export type ListingFailure =
+// ── Resources ────────────────────────────────────────────────────────────────
+
+/**
+ * One listable resource of the Company API: everything the core needs to read
+ * it completely and nothing it may guess.
+ */
+export type ListingResource<R extends Record<string, unknown>> = {
+  /** The collection under `<base>/<tenant>/`; also the only path a `next_url` may name. */
+  path: "returns" | "orders";
+  /** The page's array of records. */
+  itemsKey: "return_orders" | "orders";
+  /** The validated read model. A record that fails it fails the whole read (`shape`). */
+  schema: z.ZodType<R, unknown>;
+  /**
+   * The record's identity and its cardinality across one complete listing:
+   * `unique` — at most one record per identity value. Identical copies are the
+   * cursor's inclusive boundary (collapsed); differing copies are `inconsistent`.
+   */
+  identity: { field: keyof R & string; cardinality: "unique" };
+  /** The filters the provider takes on this resource, each with its query parameter. A query of any other kind is a programming error. */
+  filters: { all?: true; since?: "created_after"; ids?: "ids"; names?: "order_names" };
+};
+
+export const AMPHORA_RETURNS: Readonly<ListingResource<ListedReturn>> = Object.freeze<ListingResource<ListedReturn>>({
+  path: "returns",
+  itemsKey: "return_orders",
+  schema: ListedReturnSchema,
+  identity: { field: "id", cardinality: "unique" },
+  filters: { all: true, since: "created_after", ids: "ids", names: "order_names" },
+});
+
+export const AMPHORA_ORDERS: Readonly<ListingResource<ListedOrder>> = Object.freeze<ListingResource<ListedOrder>>({
+  path: "orders",
+  itemsKey: "orders",
+  schema: ListedOrderSchema,
+  identity: { field: "id", cardinality: "unique" },
+  // Names: the stock-hold read-back. Since and ids: pickup discovery and its
+  // reread (plan 2026-12-23-f4-pickup-integration.md §5.1).
+  filters: { since: "created_after", ids: "ids", names: "order_names" },
+});
+
+/** A list filter's values: 1–50, each non-blank, unpadded, comma-free, unique. A programming error otherwise. */
+function checkedValues(name: string, values: unknown): readonly string[] {
+  if (!Array.isArray(values)) throw new Error(`readAmphoraListing: ${name} must be an array`);
+  if (values.length > MAX_FILTER_VALUES) {
+    throw new Error(`readAmphoraListing: ${values.length} ${name} (the API takes at most ${MAX_FILTER_VALUES})`);
+  }
+  const seen = new Set<string>();
+  for (const v of values) {
+    if (typeof v !== "string" || v.trim() === "") throw new Error(`readAmphoraListing: a blank value in ${name}`);
+    if (v !== v.trim()) throw new Error(`readAmphoraListing: a whitespace-padded value in ${name}`);
+    if (v.includes(",")) throw new Error(`readAmphoraListing: a value containing a comma in ${name}`);
+    if (seen.has(v)) throw new Error(`readAmphoraListing: a duplicate value in ${name}`);
+    seen.add(v);
+  }
+  return values as readonly string[];
+}
+
+/** The first request's query parameters, or null for an empty list (no HTTP call). Throws on a malformed query. */
+function queryParams(resource: ListingResource<any>, query: ListingQuery): Record<string, string> | null {
+  const kind = (query as { kind?: unknown })?.kind;
+  if (typeof kind !== "string" || !(kind in ALLOWED_KEYS)) throw new Error(`readAmphoraListing: unknown query kind`);
+  if (!resource.filters[kind as QueryKind]) {
+    throw new Error(`readAmphoraListing: /${resource.path} takes no ${kind} filter`);
+  }
+  const extra = Object.keys(query).filter((k) => !ALLOWED_KEYS[kind as QueryKind].includes(k));
+  if (extra.length) throw new Error(`readAmphoraListing: a mixed filter (${extra.join(", ")} on a ${kind} query)`);
+  switch (query.kind) {
+    case "all":
+      return {};
+    case "since":
+      if (!(query.at instanceof Date) || !Number.isFinite(query.at.getTime())) {
+        throw new Error("readAmphoraListing: since needs a valid Date");
+      }
+      return { [resource.filters.since!]: amphoraStamp(query.at) };
+    case "ids": {
+      const ids = checkedValues("ids", query.ids);
+      return ids.length ? { [resource.filters.ids!]: ids.join(",") } : null;
+    }
+    case "names": {
+      const names = checkedValues("names", query.names);
+      return names.length ? { [resource.filters.names!]: names.join(",") } : null;
+    }
+  }
+}
+
+// ── Result (R5, R2-7) ────────────────────────────────────────────────────────
+
+type FailureBase = {
+  resource: ListingResource<any>["path"];
+  page: number;
+  detail: string;
+  tenant: string | null;
+  caller: ListingCaller;
+};
+
+/** The provider or the environment answered something that is not a complete listing. */
+export type UnreadableFailure =
   | (FailureBase & { kind: "config" })
   | (FailureBase & { kind: "http"; status: number | null; code: string | null; path: string })
   | (FailureBase & { kind: "shape"; paths: string[] })
   | (FailureBase & { kind: "cursor" })
-  | (FailureBase & { kind: "deadline" })
-  | (FailureBase & { kind: "inconsistent"; returnId: string; pages: [number, number]; paths: string[] });
+  | (FailureBase & { kind: "inconsistent"; recordId: string; pages: [number, number]; paths: string[] });
 
+/** The caller's total deadline ran out before the listing was complete. Not a provider fault. */
+export type BudgetExhaustedFailure = FailureBase & { kind: "budget-exhausted" };
+
+export type ListingFailure = UnreadableFailure | BudgetExhaustedFailure;
 export type ListingFailureKind = ListingFailure["kind"];
 
-export type ListingRead =
+export type ListingRead<R> =
   | {
       ok: true;
-      records: ListedReturn[];
+      records: R[];
       pages: number;
       /** Records received, duplicates included. */
       rawCount: number;
       /** Identical copies collapsed (the cursor's inclusive boundary). */
       duplicates: number;
-      /** The page each record was first seen on: lets one traversal yield the page-1-only view too. */
+      /** The page each record was first seen on, by identity. */
       pageOf: ReadonlyMap<string, number>;
     }
   | { ok: false; failure: ListingFailure };
 
 export type ReadOptions = {
   caller: ListingCaller;
-  /** Absolute deadline, ms since the epoch. */
-  deadline: number;
+  /** The caller's TOTAL deadline for this read. Each request's timeout is derived from what remains. */
+  budget: Budget;
   /** The configuration to use; resolved from the environment when absent. Frozen for the traversal. */
   config?: AmphoraEnv;
 };
 
-/** One line for logs, alerts and the cancel-stray reason. Never a record body. */
+/** One line for logs, alerts and reports. Never a record body. */
 export function describeListingFailure(f: ListingFailure): string {
   const who = `[${f.caller}, tenant ${f.tenant ?? "?"}]`;
   const what = (() => {
@@ -228,12 +350,44 @@ export function describeListingFailure(f: ListingFailure): string {
       case "shape":
         return `unknown shape at ${f.paths.join(", ")}`;
       case "inconsistent":
-        return `return ${f.returnId} differs between pages ${f.pages[0]} and ${f.pages[1]} at ${f.paths.join(", ")}`;
+        return `record ${f.recordId} differs between pages ${f.pages[0]} and ${f.pages[1]} at ${f.paths.join(", ")}`;
       default:
         return `${f.kind}: ${f.detail}`;
     }
   })();
-  return `GET /returns page ${f.page}: ${what} ${who}`;
+  return `GET /${f.resource} page ${f.page}: ${what} ${who}`;
+}
+
+/** A failed read, thrown by the resource readers (amphora.ts). Its two subclasses are the two failure classes. */
+export abstract class AmphoraReadFailed extends Error {
+  abstract readonly failure: ListingFailure;
+}
+
+/** The provider or the environment did not give a complete listing. */
+export class AmphoraListingUnreadable extends AmphoraReadFailed {
+  readonly failure: UnreadableFailure;
+  constructor(failure: UnreadableFailure) {
+    super(`Amphora listing unreadable: ${describeListingFailure(failure)}`);
+    this.name = "AmphoraListingUnreadable";
+    this.failure = failure;
+  }
+}
+
+/** The caller's total deadline ran out before the listing was complete. */
+export class AmphoraBudgetExhausted extends AmphoraReadFailed {
+  readonly failure: BudgetExhaustedFailure;
+  constructor(failure: BudgetExhaustedFailure) {
+    super(`Amphora listing budget exhausted: ${describeListingFailure(failure)}`);
+    this.name = "AmphoraBudgetExhausted";
+    this.failure = failure;
+  }
+}
+
+/** The records of a complete read, or the read's typed failure thrown. */
+export function recordsOrThrow<R>(read: ListingRead<R>): R[] {
+  if (read.ok) return read.records;
+  const f = read.failure;
+  throw f.kind === "budget-exhausted" ? new AmphoraBudgetExhausted(f) : new AmphoraListingUnreadable(f);
 }
 
 /** The JSON paths at which two values differ (no values). */
@@ -263,23 +417,23 @@ function pageKey(href: string): string {
 }
 
 const SAFE_CODE = /^[A-Z][A-Z0-9_]{1,40}$/;
-const TIMEOUT_CODES = new Set(["ECONNABORTED", "ETIMEDOUT", "ERR_CANCELED"]);
 
 /**
  * Where the next page is (R2): an absolute `https:` URL, or a `/`-path
  * resolved under the base (its path prefix kept). The result must be on the
- * base's origin, at exactly `<base path>/<tenant>/returns`, with no
+ * base's origin, at exactly `<base path>/<tenant>/<resource path>`, with no
  * credentials and no fragment. Anything else is refused, never guessed at: an
- * absolute URL elsewhere would carry our API key there.
+ * absolute URL elsewhere would carry our API key there, and a link to another
+ * resource is not this listing's next page.
  */
 export function nextAmphoraPage(
   cfg: Pick<AmphoraEnv, "base" | "tenant">,
-  next: string,
-  resource: "returns" | "orders" = "returns"
+  resource: Pick<ListingResource<any>, "path">,
+  next: string
 ): { ok: true; url: string } | { ok: false; detail: string } {
   const base = new URL(cfg.base);
   const basePath = base.pathname.replace(/\/+$/, "");
-  const expected = new URL(`${base.origin}${basePath}/${encodeURIComponent(cfg.tenant)}/${resource}`);
+  const expected = new URL(`${base.origin}${basePath}/${encodeURIComponent(cfg.tenant)}/${resource.path}`);
   let url: URL;
   try {
     if (/^https:\/\//i.test(next)) url = new URL(next);
@@ -297,44 +451,51 @@ export function nextAmphoraPage(
 }
 
 /**
- * EVERY return the query names, every page, each record validated (R1–R7).
- * Throws only on a malformed query (a programming error); everything the
- * provider or the environment can do wrong is `ok: false`.
+ * EVERY record of `resource` the query names, every page, each record
+ * validated (R1–R7), within the caller's total budget (R2-7). Throws only on a
+ * malformed query (a programming error); everything the provider, the
+ * environment or the clock can do wrong is `ok: false` with a typed failure.
  */
-export async function readAmphoraReturns(query: ReturnsQuery, opts: ReadOptions): Promise<ListingRead> {
-  const params = queryParams(query);
+export async function readAmphoraListing<R extends Record<string, unknown>>(
+  resource: ListingResource<R>,
+  query: ListingQuery,
+  opts: ReadOptions
+): Promise<ListingRead<R>> {
+  const params = queryParams(resource, query);
   if (params === null) {
     return { ok: true, records: [], pages: 0, rawCount: 0, duplicates: 0, pageOf: new Map() };
   }
-  const caller = opts.caller;
+  const { caller, budget } = opts;
+  const where = { resource: resource.path, caller };
 
   let resolved: AmphoraEnv;
   try {
     resolved = opts.config ?? amphoraEnv();
   } catch (error) {
-    return { ok: false, failure: { kind: "config", page: 0, detail: describeError(error), tenant: null, caller } };
+    return { ok: false, failure: { kind: "config", page: 0, detail: describeError(error), tenant: null, ...where } };
   }
   // One immutable configuration for the whole traversal.
   const cfg: Readonly<AmphoraEnv> = Object.freeze({ ...resolved });
   const tenant = cfg.tenant;
-  const fail = (failure: ListingFailure): ListingRead => ({ ok: false, failure });
+  const fail = (failure: ListingFailure): ListingRead<R> => ({ ok: false, failure });
   let base: URL;
   try {
     base = new URL(cfg.base);
   } catch {
-    return fail({ kind: "config", page: 0, detail: "the Amphora base URL does not parse", tenant, caller });
+    return fail({ kind: "config", page: 0, detail: "the Amphora base URL does not parse", tenant, ...where });
   }
   if (base.protocol !== "https:") {
-    return fail({ kind: "config", page: 0, detail: "the Amphora base URL is not https", tenant, caller });
+    return fail({ kind: "config", page: 0, detail: "the Amphora base URL is not https", tenant, ...where });
   }
 
-  const first = `${base.origin}${base.pathname.replace(/\/+$/, "")}/${encodeURIComponent(tenant)}/returns`;
+  const first = `${base.origin}${base.pathname.replace(/\/+$/, "")}/${encodeURIComponent(tenant)}/${resource.path}`;
   // The first request's effective URL, its params serialized exactly as the
   // transport sends them, is the first page visited (R3).
   const firstEffective = pageKey(axios.getUri({ url: first, params }));
 
-  const kept = new Map<string, { record: ListedReturn; page: number }>();
-  const records: ListedReturn[] = [];
+  const idField = resource.identity.field;
+  const kept = new Map<string, { record: R; page: number }>();
+  const records: R[] = [];
   const visited = new Set<string>([firstEffective]);
   let url: string | null = first;
   // Filters go on the first request only; every later page is the provider's link, verbatim.
@@ -345,24 +506,30 @@ export async function readAmphoraReturns(query: ReturnsQuery, opts: ReadOptions)
 
   while (url) {
     page += 1;
-    const remaining = opts.deadline - Date.now();
+    const remaining = budget.remaining();
     if (remaining < MIN_REQUEST_MS) {
-      return fail({ kind: "deadline", page, detail: `${Math.max(0, remaining)} ms left before the request`, tenant, caller });
+      return fail({ kind: "budget-exhausted", page, detail: `${remaining} ms left before the request`, tenant, ...where });
     }
+    // This request's timeout: what remains of the total, at most one call's
+    // share — and which limit set it (Budget.timeoutFor, D8-A).
+    const timeout = budget.timeoutFor("an Amphora listing page");
     const path = new URL(url).pathname;
     let body: unknown;
     try {
       body = await amphoraCall<unknown>(cfg, "GET", url, {
         ...(firstParams && Object.keys(firstParams).length ? { query: firstParams } : {}),
-        timeout: remaining,
-        signal: AbortSignal.timeout(remaining),
+        timeout: timeout.ms,
+        signal: AbortSignal.timeout(timeout.ms),
         maxRedirects: 0,
       });
     } catch (error: any) {
       const status = typeof error?.response?.status === "number" ? error.response.status : null;
       const code = typeof error?.code === "string" && SAFE_CODE.test(error.code) ? error.code : null;
-      if (status === null && (TIMEOUT_CODES.has(code ?? "") || error?.name === "CanceledError" || error?.name === "AbortError" || error?.name === "TimeoutError")) {
-        return fail({ kind: "deadline", page, detail: `the request ran past the deadline (${code ?? error?.name})`, tenant, caller });
+      // The one classifier (lib/budget.ts): a request cut off by the caller's
+      // own deadline is the budget's; one the provider was too slow to answer
+      // within the per-call cap is the provider's.
+      if (deadlineCut(timeout, error, "an Amphora listing page")) {
+        return fail({ kind: "budget-exhausted", page, detail: `the request ran into the deadline (${code ?? "timeout"})`, tenant, ...where });
       }
       return fail({
         kind: "http",
@@ -370,32 +537,36 @@ export async function readAmphoraReturns(query: ReturnsQuery, opts: ReadOptions)
         status,
         code: status === null ? (code ?? "UNKNOWN") : code,
         path,
-        detail: `http ${status ?? "no status"} on ${path}`,
+        detail: timedOut(error) ? `no answer within ${timeout.ms} ms on ${path}` : `http ${status ?? "no status"} on ${path}`,
         tenant,
-        caller,
+        ...where,
       });
     }
 
-    const parsed = PageSchema.safeParse(body);
+    const parsed = z
+      .looseObject({ [resource.itemsKey]: z.array(z.unknown()), next_url: z.union([z.string().min(1), z.null()]) })
+      .safeParse(body);
     if (!parsed.success) {
       const paths = parsed.error.issues.map((i) => i.path.join(".") || "(body)");
-      return fail({ kind: "shape", page, paths, detail: `page shape: ${paths.join(", ")}`, tenant, caller });
+      return fail({ kind: "shape", page, paths, detail: `page shape: ${paths.join(", ")}`, tenant, ...where });
     }
-    for (let i = 0; i < parsed.data.return_orders.length; i += 1) {
+    const items = parsed.data[resource.itemsKey] as unknown[];
+    for (let i = 0; i < items.length; i += 1) {
       // The record as Amphora sent it. The schema only VALIDATES it: zod's
       // parsed copy drops an own `__proto__` key, so the copy kept, compared
       // and returned is the raw one, every field included (R7).
-      const raw = parsed.data.return_orders[i];
-      const rec = ListedReturnSchema.safeParse(raw);
+      const raw = items[i];
+      const rec = resource.schema.safeParse(raw);
       if (!rec.success) {
-        const paths = rec.error.issues.map((issue) => ["return_orders", i, ...issue.path].join("."));
-        return fail({ kind: "shape", page, paths, detail: `record shape: ${paths.join(", ")}`, tenant, caller });
+        const paths = rec.error.issues.map((issue) => [resource.itemsKey, i, ...issue.path].join("."));
+        return fail({ kind: "shape", page, paths, detail: `record shape: ${paths.join(", ")}`, tenant, ...where });
       }
-      const record = raw as ListedReturn;
+      const record = raw as R;
+      const identity = String(record[idField]);
       rawCount += 1;
-      const prior = kept.get(record.id);
+      const prior = kept.get(identity);
       if (!prior) {
-        kept.set(record.id, { record, page });
+        kept.set(identity, { record, page });
         records.push(record);
       } else if (isDeepStrictEqual(prior.record, record)) {
         duplicates += 1;
@@ -403,27 +574,27 @@ export async function readAmphoraReturns(query: ReturnsQuery, opts: ReadOptions)
         return fail({
           kind: "inconsistent",
           page,
-          returnId: record.id,
+          recordId: identity,
           pages: [prior.page, page],
           paths: differingPaths(prior.record, record),
-          detail: `two different records share an id`,
+          detail: `two different records share an ${idField}`,
           tenant,
-          caller,
+          ...where,
         });
       }
     }
 
     // A page that arrives after the deadline is not trusted to be current.
-    if (Date.now() > opts.deadline) {
-      return fail({ kind: "deadline", page, detail: "the page arrived after the deadline", tenant, caller });
+    if (budget.remaining() <= 0) {
+      return fail({ kind: "budget-exhausted", page, detail: "the page arrived after the deadline", tenant, ...where });
     }
 
-    const next = parsed.data.next_url;
+    const next = parsed.data.next_url as string | null;
     if (next === null) break;
-    const resolvedNext = nextAmphoraPage(cfg, next);
-    if (!resolvedNext.ok) return fail({ kind: "cursor", page, detail: resolvedNext.detail, tenant, caller });
+    const resolvedNext = nextAmphoraPage(cfg, resource, next);
+    if (!resolvedNext.ok) return fail({ kind: "cursor", page, detail: resolvedNext.detail, tenant, ...where });
     if (visited.has(pageKey(resolvedNext.url))) {
-      return fail({ kind: "cursor", page, detail: "next_url repeats a page already read", tenant, caller });
+      return fail({ kind: "cursor", page, detail: "next_url repeats a page already read", tenant, ...where });
     }
     visited.add(pageKey(resolvedNext.url));
     url = resolvedNext.url;
@@ -432,49 +603,4 @@ export async function readAmphoraReturns(query: ReturnsQuery, opts: ReadOptions)
 
   const pageOf = new Map(Array.from(kept, ([id, k]) => [id, k.page] as const));
   return { ok: true, records, pages: page, rawCount, duplicates, pageOf };
-}
-
-/** The listing as a list of records, or a thrown `AmphoraListingUnreadable`, for callers that refuse the run on failure. */
-export class AmphoraListingUnreadable extends Error {
-  readonly failure: ListingFailure;
-  constructor(failure: ListingFailure) {
-    super(`Amphora listing unreadable: ${describeListingFailure(failure)}`);
-    this.name = "AmphoraListingUnreadable";
-    this.failure = failure;
-  }
-}
-
-// ── cancel-stray (C2): the adapter, its contract unchanged ───────────────────
-
-export type ListedAmphoraReturn = ListedReturn;
-
-export type AmphoraReturnsListing =
-  | { ok: true; records: ListedReturn[]; pages: number; createdAfter: string }
-  | { ok: false; reason: string };
-
-/**
- * EVERY return Amphora lists as created at or after `since`. The only answer
- * that can prove a return is absent: the caller looks for records bound to an
- * order (`amphoraReturnsBoundTo`) in a complete read. A record that fails the
- * schema makes the read unreadable, which refuses the cancellation.
- */
-export async function readAmphoraReturnsSince(since: Date, config?: AmphoraEnv): Promise<AmphoraReturnsListing> {
-  const createdAfter = amphoraStamp(since);
-  const read = await readAmphoraReturns(
-    { kind: "since", at: since },
-    { caller: "cancel-stray", deadline: Date.now() + LISTING_BUDGET_MS, config }
-  );
-  if (!read.ok) return { ok: false, reason: describeListingFailure(read.failure) };
-  return { ok: true, records: read.records, pages: read.pages, createdAfter };
-}
-
-/**
- * The records of a complete listing that are bound to one Shopify order, by
- * stable ids only: Amphora's `order_id` ("SHP <id>"), our own `external_id`
- * (the order id, written by every return this app creates), or a record
- * whose own id is "SHP <id>". Never the name.
- */
-export function amphoraReturnsBoundTo(records: readonly ListedReturn[], shopifyOrderId: string): ListedReturn[] {
-  const shp = amphoraOrderIdFromShopifyId(shopifyOrderId);
-  return records.filter((r) => r.order_id === shp || r.external_id === shopifyOrderId || r.id === shp);
 }

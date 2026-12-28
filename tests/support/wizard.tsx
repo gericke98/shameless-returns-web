@@ -17,6 +17,7 @@ export function wizardWrapper(opts: {
   return function Wizard({ children }: { children: ReactNode }) {
     return (
       <PortalWizardProvider
+        orderId="o-test"
         items={opts.items ?? []}
         allProducts={opts.allProducts ?? []}
         facts={opts.facts ?? new Map()}

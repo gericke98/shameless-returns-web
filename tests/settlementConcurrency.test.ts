@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { vid, vsub, sys } from "./support/verified";
 import { pg16Available, startPg16 } from "./support/pg16";
-import { planFor, seedSubmission } from "./support/settlementSeed";
+import { planFor, seedSubmission, admissionIdentity } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import { giftCardObject, orderObject, returnObject } from "./support/shopifyEvidence";
 import { configureShopify } from "./support/serviceEnv";
@@ -76,8 +76,8 @@ describe.skipIf(!pg16Available)("settlement races on PostgreSQL 16", () => {
       const a = planFor(seeded);
       const b = planFor(seeded);
       const results = await Promise.all([
-        insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: a.ops, reverseFulfillment: a.reverseFulfillment }),
-        insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: b.ops, reverseFulfillment: b.reverseFulfillment }),
+        insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: a.ops, reverseFulfillment: a.reverseFulfillment }),
+        insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: b.ops, reverseFulfillment: b.reverseFulfillment }),
       ]);
       expect(results.filter((r) => r.admitted)).toHaveLength(1);
       expect(await q("SELECT scope_key FROM settlement_operations ORDER BY scope_key")).toHaveLength(2);
@@ -89,10 +89,10 @@ describe.skipIf(!pg16Available)("settlement races on PostgreSQL 16", () => {
     const { claimForCancellation } = await import("@/lib/server/submissionScope");
     for (let i = 0; i < ROUNDS; i += 1) {
       await env.reset();
-      const seeded = await seedSubmission(env.pool as any);
+      const seeded = await seedSubmission(env.pool as any, { parcel: { received: "none" } }); // not collected: the customer may cancel (R4)
       const plan = planFor(seeded);
       const [admitted, cancelled] = await Promise.all([
-        insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: [] }),
+        insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] }),
         claimForCancellation(vsub(seeded.orderId, seeded.id)),
       ]);
       expect(admitted.admitted !== (cancelled === "claimed")).toBe(true);
@@ -108,7 +108,7 @@ describe.skipIf(!pg16Available)("settlement races on PostgreSQL 16", () => {
     const { insertAdmission, claim, dispatch, recordDone } = await ledger();
     const seeded = await seedSubmission(env.pool as any);
     const plan = planFor(seeded);
-    await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
     const id = plan.ops[0].id;
     const claims = await Promise.all(Array.from({ length: 8 }, () => claim(sys, id, randomUUID())));
     const winners = claims.filter(Boolean);
@@ -129,7 +129,7 @@ describe.skipIf(!pg16Available)("settlement races on PostgreSQL 16", () => {
       await env.reset();
       const seeded = await seedSubmission(env.pool as any, { tender: "credit" });
       const plan = planFor(seeded);
-      await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
+      await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
       const tokens = [];
       for (const op of plan.ops) {
         const me = randomUUID();
@@ -152,7 +152,7 @@ describe.skipIf(!pg16Available)("settlement races on PostgreSQL 16", () => {
       lines: [line(1, { action: "CAMBIO", newVariantId: "gid://shopify/ProductVariant/11", payCents: 0 })],
     });
     const plan = planFor(seeded);
-    await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
     const op = plan.ops.find((o) => o.kind === "exchange_order")! as any;
     answers.SettlementOrderCreate = () => ({ data: { orderCreate: { order: orderObject(op.request.check), userErrors: [] } } });
     const results = await Promise.all(Array.from({ length: 6 }, () => run(sys, op.id)));
@@ -165,7 +165,7 @@ describe.skipIf(!pg16Available)("settlement races on PostgreSQL 16", () => {
     const { run } = await import("@/lib/settlement/run");
     const seeded = await seedSubmission(env.pool as any, { tender: "credit" });
     const plan = planFor(seeded);
-    await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
     const goods = plan.ops.find((o) => o.kind === "process_goods")! as any;
     const card = plan.ops.find((o) => o.kind === "gift_card")! as any;
     answers.SettlementReturnProcess = () => ({ data: { returnProcess: { return: returnObject(goods.request.check), userErrors: [] } } });

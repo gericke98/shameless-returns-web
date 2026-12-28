@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { sys } from "./support/verified";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { settlementDatabase } from "./support/settlementDb";
-import { insertFrozenReleaseHold, planFor, seedSubmission } from "./support/settlementSeed";
+import { insertFrozenReleaseHold, planFor, seedSubmission, admissionIdentity } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import { giftCardObject, orderObject, refundObject, returnObject } from "./support/shopifyEvidence";
 import { configureShopify } from "./support/serviceEnv";
@@ -52,8 +52,9 @@ async function admitted(seedOpts: Parameters<typeof seedSubmission>[1] = {}, pla
   const seeded = await seedSubmission(env.pg, seedOpts);
   const plan = planFor(seeded, planOver);
   const { insertAdmission } = await ledger();
-  const result = await insertAdmission(sys, {
+  const result = await insertAdmission(sys, { ...admissionIdentity(),
     submissionId: seeded.id,
+    rows: seeded.lines.map((l: any) => l.productsorderId),
     seenSeq: 0,
     ops: plan.ops,
     reverseFulfillment: plan.reverseFulfillment,

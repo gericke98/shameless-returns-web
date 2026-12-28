@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { sql } from "drizzle-orm";
 import { sys, vid } from "./support/verified";
+import { aCommand } from "./support/submitCommand";
 
 // db/drizzle.ts against the REAL @neondatabase/serverless (>= 1.0), with only
 // the network replaced: `neonConfig.fetchFunction` answers the HTTP request
@@ -69,22 +70,27 @@ describe("db/drizzle on the real Neon driver (network stubbed)", () => {
     expect(result.rows).toEqual([{ echo: "z" }]);
   });
 
-  // drizzle-orm >= 0.44 wraps every driver error in DrizzleQueryError, with the
-  // driver's error (and its Postgres code) on `.cause`.
+  // proposeSubmission runs through `transact` (F4-1 T9.1: two statements, one
+  // transaction), which is the driver's own transaction call: the driver's
+  // error arrives as itself, with its Postgres code (drizzle's `execute` path
+  // would wrap it in DrizzleQueryError with the code on `.cause`;
+  // isUniqueViolation reads both).
   it("a unique violation still reads as proposeSubmission's conflict", async () => {
     const { proposeSubmission } = await import("@/lib/server/submissionScope");
     const { agreed } = await import("./support/agreed");
-    const lines = [{ id: 1, action: "DEVOLUCIÓN" as const, quantity: 1, returnedCents: 5000, replacementCents: 0, degraded: false }];
+    const lines = [{ id: 1, action: "DEVOLUCIÓN" as const, quantity: 1, returnedCents: 5000, replacementCents: 0 }];
     const input = {
       returnMethod: "CORREOS",
       agreement: agreed({ lines, returnLegCents: 500, outboundLegCents: 0, feeCents: 500, selfBooked: false, tender: "refund" }),
-      lines: [{ productsorderId: 1, shopifyLineItemId: "li-1", fulfillmentLineItemId: "fli-1", newVariantId: null, reason: "size", notes: null }],
+      lines: [{ productsorderId: 1, shopifyLineItemId: "li-1", fulfillmentLineItemId: "fli-1", newVariantId: null, newVariantTitle: null, reason: "size", notes: null }],
+      prior: null,
+      command: aCommand(),
     };
 
     failNext.error = { message: "duplicate key value violates unique constraint", code: "23505" };
     expect(await proposeSubmission(vid("o1"), input)).toEqual({ ok: false, conflict: true });
 
     failNext.error = { message: "deadlock detected", code: "40P01" };
-    await expect(proposeSubmission(vid("o1"), input)).rejects.toMatchObject({ cause: { code: "40P01" } });
+    await expect(proposeSubmission(vid("o1"), input)).rejects.toMatchObject({ code: "40P01" });
   });
 });

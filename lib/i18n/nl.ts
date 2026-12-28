@@ -167,12 +167,32 @@ export const nl: Dictionary = {
       "De vervoerder herkent dit nummer niet. Controleer of je het precies hebt overgenomen van het verzendbewijs of uit hun e-mail. Heb je het pakket net verstuurd? Probeer het dan over een paar uur opnieuw.",
     tooLong:
       "Dat is te lang voor een trackingnummer. Controleer of je alleen het nummer hebt gekopieerd.",
+    invalidTracking: "Een trackingnummer bestaat alleen uit letters en cijfers (spaties, - . / mogen). Controleer of je alleen het nummer hebt gekopieerd.",
   },
   success: {
     title: "We hebben je aanvraag ontvangen!",
     body: "We hebben je aanvraag ontvangen en je een e-mail gestuurd met de volgende stappen.",
     carrierLabel: "Vervoerder",
     trackingLabel: "Trackingnummer",
+    processing: "We verwerken je retour. Over een paar seconden zie je hier je label of ophaling; duurt het langer, dan sturen we het je per e-mail.",
+    processingTimeout: "Het duurt iets langer. We sturen je label of ophaling per e-mail zodra het klaar is.",
+    paymentPending: "We wachten op de bevestiging van je betaling. Zodra die binnen is, verwerken we je retour.",
+    takingLonger: "Je retour duurt langer dan normaal. We mailen je zodra het klaar is.",
+    labelPending: "We maken je label klaar. We sturen het je per e-mail zodra het klaar is.",
+    needsAttention: "We moeten je retour even nakijken. We mailen je met de volgende stappen.",
+    labelByEmail: "We hebben je het label per e-mail gestuurd.",
+    collectionRequested: "We regelen de ophaling van je pakket met het magazijn. We mailen je de datum zodra die bevestigd is.",
+    collectionArranging: "We hebben je retour omgezet naar ophaling aan huis en regelen die voor {date}. We mailen je zodra het magazijn de dag bevestigt. Stuur het pakket niet zelf op.",
+    collectionBookedFor: "Je ophaling is bevestigd voor {date}. De koerier komt langs op je adres; je hoeft niets te printen.",
+  },
+  // Self-ship steps: shown on /success and in the SELF emails (plan 2026-12-16 M9).
+  self: {
+    stepsTitle: "Stappen om je retour af te ronden:",
+    step1: "Verpak de artikelen in hun originele verpakking.",
+    step2: "Schrijf je bestelnummer op de buitenkant van het pakket.",
+    step3: "Stuur het naar het adres hieronder met de vervoerder die je kiest.",
+    step4: "Kom terug naar het portaal en geef ons de vervoerder en het trackingnummer door.",
+    addressTitle: "Verzendadres:",
   },
   error: {
     title: "Er is iets misgegaan",
@@ -180,6 +200,7 @@ export const nl: Dictionary = {
     retry: "Opnieuw proberen",
   },
   action: {
+    previousReturnPaid: "Je eerdere aanvraag was al betaald, dus die hebben we geregistreerd. Laad de pagina opnieuw om hem te zien.",
     notSaved: "Niet opgeslagen. Controleer je verbinding en probeer het opnieuw.",
     failed:
       "We konden dit niet afronden. Probeer het opnieuw. Blijft het probleem bestaan? Mail ons op hello@shamelesscollective.com met je bestelnummer.",

@@ -89,3 +89,40 @@ describe("getReturnStatusesByIds", () => {
     await expect(get(["gid://shopify/Return/1"])).rejects.toThrow();
   });
 });
+
+describe("D8-A: mid-pagination, the route's deadline is the budget's, not Shopify's", () => {
+  const timeout = () => Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+
+  it("a page the deadline aborts throws BudgetExhausted — after the pages before it answered", async () => {
+    const { Budget, BudgetExhausted } = await import("@/lib/budget");
+    let t = 0;
+    const budget = Budget.of(20_000, () => t);
+    let page = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      page += 1;
+      if (page === 1) {
+        t = 12_000; // 8 s left: the second page's timeout is the route's deadline, not the 10 s call cap
+        return { ok: true, json: async () => ({ data: { nodes: [] } }) } as any;
+      }
+      t = 20_000; // ...and it ran into it
+      throw timeout();
+    }));
+    const ids = Array.from({ length: 41 }, (_, i) => `gid://shopify/Return/${i}`);
+    await expect((await subject())(ids, budget)).rejects.toBeInstanceOf(BudgetExhausted);
+    expect(page).toBe(2);
+  });
+
+  it("an abort under the 10 s call cap, with time left, is the provider's (rethrown as it was), and a spent budget asks nothing", async () => {
+    const { Budget, BudgetExhausted } = await import("@/lib/budget");
+    const fetch = vi.fn(async () => {
+      throw timeout();
+    });
+    vi.stubGlobal("fetch", fetch);
+    const failed = (await subject())(["gid://shopify/Return/1"], Budget.of(60_000));
+    await expect(failed).rejects.toThrow(/aborted/);
+    await expect((await subject())(["gid://shopify/Return/1"], Budget.of(60_000))).rejects.not.toBeInstanceOf(BudgetExhausted);
+    fetch.mockClear();
+    await expect((await subject())(["gid://shopify/Return/1"], Budget.of(0))).rejects.toBeInstanceOf(BudgetExhausted);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});

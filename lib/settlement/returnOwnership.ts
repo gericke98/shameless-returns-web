@@ -15,6 +15,11 @@ export const orderGidOf = (orderId: string): string =>
  * Null when the return Shopify read belongs to `rowOrderId`; otherwise the
  * hold naming the order it does belong to.
  */
+/** Whether the return's order is this row's order — the typed answer (F4 cutover D9-A). */
+export function returnOwnedBy(rowOrderId: string, returnOrderGid: string | null | undefined): boolean {
+  return !!returnOrderGid && returnOrderGid === orderGidOf(String(rowOrderId));
+}
+
 export function returnOwnerProblem(rowOrderId: string, returnOrderGid: string | null | undefined): string | null {
   return returnOrderGid && returnOrderGid === orderGidOf(String(rowOrderId))
     ? null

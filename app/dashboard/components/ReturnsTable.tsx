@@ -40,19 +40,18 @@ export default function ReturnsTable({ returns }: ReturnTableProps) {
   >({});
 
   /** Only Correos parcels can be looked up in the Correos localizador. An
-   *  Amphora collection already carries its status from the webhook. */
+   *  Amphora collection already carries its status on its registration. The
+   *  lookup names the REGISTRATION; the server reads its locator. */
   const isLookupable = (order: DashboardOrder) =>
-    tracksWithCorreos(order.carrier) && !!order.locator;
+    tracksWithCorreos(order.carrier) && !!order.locator && !!order.registrationId;
 
   const resolveStatus = (group: Group): TrackingStatus => {
     if (!isLookupable(group.order)) return group.status;
-    return statusOverrides[group.order.locator!] ?? group.status;
+    return statusOverrides[group.order.registrationId!] ?? group.status;
   };
 
-  // One group per ORDER. The table used to render a row per garment, repeating
-  // the order number, customer and status once each, so a two-garment return
-  // read as two unrelated returns. Rows stay per-garment inside the group —
-  // refunding is a per-garment action and must remain one.
+  // One group per SUBMISSION (F4-2 §4): its own parcel and status. Rows stay
+  // per-garment inside the group — refunding is a per-garment action.
   const groups = useMemo(() => groupReturns(returns), [returns]);
 
   const filteredGroups = useMemo(
@@ -84,13 +83,13 @@ export default function ReturnsTable({ returns }: ReturnTableProps) {
   );
 
   const locatorsToFetch = useMemo(() => {
-    const locators = new Set<string>();
+    const registrations = new Set<string>();
     paginatedGroups.forEach((group) => {
-      if (isLookupable(group.order) && !statusOverrides[group.order.locator!]) {
-        locators.add(group.order.locator!);
+      if (isLookupable(group.order) && !statusOverrides[group.order.registrationId!]) {
+        registrations.add(group.order.registrationId!);
       }
     });
-    return Array.from(locators);
+    return Array.from(registrations);
   }, [paginatedGroups, statusOverrides]);
 
   useEffect(() => {
@@ -103,7 +102,7 @@ export default function ReturnsTable({ returns }: ReturnTableProps) {
         locatorsToFetch.map(async (locator) => {
           try {
             const response = await fetch(
-              `/api/shipping-status?locator=${encodeURIComponent(locator)}`
+              `/api/shipping-status?registration=${encodeURIComponent(locator)}`
             );
             if (!response.ok) throw new Error("Failed to fetch shipping status");
             const data = await response.json();
@@ -203,7 +202,7 @@ export default function ReturnsTable({ returns }: ReturnTableProps) {
           <tbody className="divide-y divide-gray-200">
             {paginatedGroups.map((group) => (
               <OrderGroup
-                key={group.order.id}
+                key={group.order.submissionId}
                 group={group}
                 status={resolveStatus(group)}
               />
@@ -266,17 +265,19 @@ const COLUMNS = [
 ];
 
 /**
- * Settle the submission a row belongs to (`settleRow`). Only the row id is
- * sent; on a refusal or no answer, a message and no local status change.
+ * Settle a row of the submission the dashboard showed it in (`settleRow`):
+ * the submission id and the row id are sent (D3); on a refusal or no answer, a message and no local status change.
  */
 function SettleButton({
+  submissionId,
   rowId,
   className,
   title,
   ariaLabel,
   children,
 }: {
-  rowId: number | string;
+  submissionId: string;
+  rowId: number;
   className: string;
   title?: string;
   ariaLabel: string;
@@ -295,7 +296,7 @@ function SettleButton({
         onClick={() =>
           startTransition(async () => {
             setMessage(null);
-            const outcome = await callAction(settleRow, { rowId: Number(rowId) });
+            const outcome = await callAction(settleRow, { submissionId, rowId });
             if (outcome.kind === "unknown") return setMessage("No answer from the server. Refresh before retrying.");
             const { result } = outcome;
             if (result.ok) return;
@@ -358,6 +359,12 @@ function OrderGroup({ group, status }: { group: Group; status: TrackingStatus })
             <span className={`text-sm ${PHASE_STYLES[status.phase]}`}>
               {status.label}
             </span>
+            {/* F3b: an incident Amphora reported, stored apart from the status — shown beside it. */}
+            {order.registrationException && (
+              <span className="text-xs font-medium text-red-700 bg-red-50 rounded px-1.5 py-0.5">
+                Incidencia: {order.registrationException}
+              </span>
+            )}
             {products.length > 1 && (
               <span className="text-xs text-gray-500">
                 {products.length} garments · one parcel
@@ -365,11 +372,12 @@ function OrderGroup({ group, status }: { group: Group; status: TrackingStatus })
             )}
             {batches.map((batch) => (
               <SettleButton
-                key={batch.settlementKey}
+                key={batch.submissionId}
+                submissionId={batch.submissionId}
                 rowId={batch.lines[0].id}
                 className="ml-auto bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-1.5 rounded-md text-sm transition-colors"
-                title={batch.settlementKey}
-                ariaLabel={`Process the exchange ${batch.settlementKey} for ${order.orderNumber} — ${batch.lines.length} garments in one order`}
+                title={batch.submissionId}
+                ariaLabel={`Process the exchange ${batch.submissionId} for ${order.orderNumber} — ${batch.lines.length} garments in one order`}
               >
                 Process exchange · {batch.lines.length} garments
               </SettleButton>
@@ -457,6 +465,7 @@ function ProductRow({
           </span>
         ) : (
           <SettleButton
+            submissionId={product.submissionId}
             rowId={product.id}
             className="bg-blue-500 hover:bg-blue-600 text-white px-4 py-2 rounded-md text-sm transition-colors"
             ariaLabel={`Refund ${product.title}`}

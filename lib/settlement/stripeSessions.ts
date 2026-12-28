@@ -1,6 +1,6 @@
 // A COMPLETE listing of Stripe Checkout Sessions — every page, or no verdict
 // (plan 2026-12-15 rev 4.2 W4 #6). Extracted from scripts/reconcile-legacy.ts
-// so the reconciliation and scripts/approve-legacy-terms.ts read Stripe the
+// so every reader of Stripe sessions (the reconciliation) reads them the
 // same way: lib/settlement/legacyFunding.ts can only prove the ABSENCE of a
 // payment from a listing that is complete.
 //

@@ -170,14 +170,12 @@ describe("buildReturnInput", () => {
     expect(input.exchangeLineItems).toBeUndefined();
   });
 
-  it("skips lines with no fulfillment line item rather than sending null", () => {
-    const input = buildReturnInput(
-      "12345",
-      [returnLine, { ...exchangeLine, fulfillmentLineItemId: null }],
-      5,
-      { includeExchangeItems: false }
-    );
-    expect(input.returnLineItems).toHaveLength(1);
+  it("is total: every checked line it is given is sent, none dropped (T9.5 — refusals live in checkAgreement)", () => {
+    const input = buildReturnInput("12345", [returnLine, exchangeLine], 5, { includeExchangeItems: false });
+    expect(input.returnLineItems.map((i) => i.fulfillmentLineItemId)).toEqual([
+      returnLine.fulfillmentLineItemId,
+      exchangeLine.fulfillmentLineItemId,
+    ]);
   });
 });
 

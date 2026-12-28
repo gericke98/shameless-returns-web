@@ -19,16 +19,16 @@ describe("admission holds a refund line with no refundable transaction", () => {
   });
 
   it("names the missing transaction and the line", () => {
-    expect(withTx(null)).toEqual({ ok: false, held: "no-refund-transaction:1" });
+    expect(withTx(null)).toEqual({ ok: false, refusal: { kind: "no-refund-transaction", productsorderId: 1 } });
   });
 
   it("treats an empty-string transaction id the same as a missing one", () => {
-    expect(withTx("")).toEqual({ ok: false, held: "no-refund-transaction:1" });
+    expect(withTx("")).toEqual({ ok: false, refusal: { kind: "no-refund-transaction", productsorderId: 1 } });
   });
 
   it("still admits normally when a real transaction is stored", () => {
     const plan = withTx(TX);
-    if (!plan.ok) throw new Error(plan.held);
+    if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
     const op = plan.ops[0] as any;
     expect(op.kind).toBe("process_refund");
     expect(op.request.variables.input.financialTransfer.issueRefund.orderTransactions[0].parentId).toBe(TX);
@@ -43,6 +43,6 @@ describe("admission holds a refund line with no refundable transaction", () => {
         ]),
       })
     );
-    expect(plan).toEqual({ ok: false, held: "no-refund-transaction:2" });
+    expect(plan).toEqual({ ok: false, refusal: { kind: "no-refund-transaction", productsorderId: 2 } });
   });
 });

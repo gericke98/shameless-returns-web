@@ -77,12 +77,12 @@ describe("root_refund — the request frozen at admission", () => {
   it("holds, moving nothing, when the parent transaction is absent from the paying order", () => {
     expect(rootRefund({ gateways: new Map() })).toEqual({
       ok: false,
-      held: "refund-transaction-not-on-paying-order",
+      refusal: { kind: "refund-transaction-not-on-paying-order" },
     });
   });
 
   it("holds, moving nothing, when the paying order has no refundable transaction", () => {
-    expect(rootRefund({ transactionId: null })).toEqual({ ok: false, held: "no-refund-transaction" });
+    expect(rootRefund({ transactionId: null })).toEqual({ ok: false, refusal: { kind: "no-refund-transaction", productsorderId: null } });
   });
 });
 

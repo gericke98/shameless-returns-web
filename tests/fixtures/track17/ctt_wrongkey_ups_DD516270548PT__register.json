@@ -1,0 +1,19 @@
+{
+ "request": {
+  "number": "DD516270548PT",
+  "carrier": 100002
+ },
+ "response": {
+  "code": 0,
+  "data": {
+   "accepted": [
+    {
+     "number": "DD516270548PT",
+     "carrier": 100002,
+     "origin": 2
+    }
+   ],
+   "rejected": []
+  }
+ }
+}

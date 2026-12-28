@@ -94,7 +94,7 @@ export function idempotencyKeyOf(op: Pick<Operation, "id" | "attempt">): string 
   return `${op.id}:${op.attempt}`;
 }
 
-export async function send(op: Operation, token: DispatchToken): Promise<ShopifyAnswer> {
+export async function send(op: Operation, token: DispatchToken, timeoutMs?: number): Promise<ShopifyAnswer> {
   if (
     token.state !== "dispatched" ||
     token.id !== op.id ||
@@ -109,17 +109,21 @@ export async function send(op: Operation, token: DispatchToken): Promise<Shopify
   switch (request.kind) {
     case "process_goods":
     case "process_refund":
-      return shopifyGraphQL(RETURN_PROCESS, request.variables);
+      return shopifyGraphQL(RETURN_PROCESS, request.variables, timeoutMs);
     case "root_refund":
-      return shopifyGraphQL(REFUND_CREATE, {
-        ...request.variables,
-        idempotencyKey: idempotencyKeyOf(token),
-      });
+      return shopifyGraphQL(
+        REFUND_CREATE,
+        {
+          ...request.variables,
+          idempotencyKey: idempotencyKeyOf(token),
+        },
+        timeoutMs
+      );
     case "gift_card":
-      return shopifyGraphQL(GIFT_CARD_CREATE, request.variables);
+      return shopifyGraphQL(GIFT_CARD_CREATE, request.variables, timeoutMs);
     case "exchange_order":
-      return shopifyGraphQL(ORDER_CREATE, request.variables);
+      return shopifyGraphQL(ORDER_CREATE, request.variables, timeoutMs);
     case "release_hold":
-      return shopifyGraphQL(DRAFT_ORDER_DELETE, request.variables);
+      return shopifyGraphQL(DRAFT_ORDER_DELETE, request.variables, timeoutMs);
   }
 }

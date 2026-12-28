@@ -32,6 +32,7 @@ const line = (over: Partial<LineFacts> = {}): LineFacts => ({
   newVariantId: null,
   credit: false,
   refunded: true,
+  settled: true,
   price: "50.00",
   quantity: 1,
   giftCardId: null,
@@ -322,6 +323,47 @@ describe("R2: the approval a line admits — never an amount", () => {
     expect(lineValues(line(), exchangePaid(3000))).toEqual({ returnedCents: 5000, replacementCents: 3000 });
     expect(approvalBasisOf(line(), exchangePaid(3000))).toEqual({ ok: true, basis: "swap", capCents: 2000 });
   });
+  it("Codex F3: the residual census records a cheaper done exchange as admitting, a dearer one as not", async () => {
+    const { residualCensusRecord } = await import("@/lib/settlement/reconcile");
+    const l = { ...line(), productsorderId: 1, orderId: "100" };
+    expect(residualCensusRecord(l, exchangePaid(3000))).toMatchObject({ admits: true, basis: "swap", capCents: 2000, cls: "paid" });
+    expect(residualCensusRecord(l, exchangePaid(6200))).toMatchObject({ admits: false, basis: null, capCents: null });
+  });
+
+  // F-B8R3-4: the census offers for payment exactly what the approval writer
+  // accepts (lib/settlement/legacy.ts `unsettled-row`): an unsettled row admits
+  // no approval, whatever its class (D1 = B: it is disposed, never paid).
+  describe("F-B8R3-4: an unsettled row admits no approval", () => {
+    const unpaidC = { productsorderId: 1, lane: "refund" as const, cls: "unpaid" as const, reason: "none", returnStatus: "CLOSED" };
+    const unsettled = { ...line({ refunded: false, settled: false }), productsorderId: 1, orderId: "100" };
+    it("an unsettled unpaid row → admits=false, told to dispose it", async () => {
+      const { residualCensusRecord } = await import("@/lib/settlement/reconcile");
+      expect(approvalBasisOf(unsettled, unpaidC)).toEqual({ ok: false, reason: "unsettled: dispose it (D1 = B)" });
+      expect(residualCensusRecord(unsettled, unpaidC)).toMatchObject({
+        admits: false, basis: null, capCents: null, cls: "unpaid", reason: "unsettled: dispose it (D1 = B)",
+      });
+    });
+    it("a settled unpaid row → admits=true, basis unpaid (as before)", async () => {
+      const { residualCensusRecord } = await import("@/lib/settlement/reconcile");
+      const settled = { ...line({ refunded: true, settled: true }), productsorderId: 1, orderId: "100" };
+      expect(residualCensusRecord(settled, unpaidC)).toMatchObject({ admits: true, basis: "unpaid", capCents: 5000, reason: null });
+      // Settled by a done operation alone (refunded not set) is settled too.
+      const byOp = { ...line({ refunded: false, settled: true }), productsorderId: 1, orderId: "100" };
+      expect(residualCensusRecord(byOp, unpaidC)).toMatchObject({ admits: true, basis: "unpaid", capCents: 5000 });
+    });
+    it("an unsettled cheaper exchange (swap) → admits=false", async () => {
+      const { residualCensusRecord } = await import("@/lib/settlement/reconcile");
+      expect(residualCensusRecord(unsettled, exchangePaid(3000))).toMatchObject({
+        admits: false, basis: null, reason: "unsettled: dispose it (D1 = B)",
+      });
+    });
+    it("the settled fact is one of the census's material facts", async () => {
+      const { residualCensusFacts } = await import("@/lib/settlement/reconcile");
+      expect(residualCensusFacts(unsettled, unpaidC)).toMatchObject({ refunded: false, settled: false });
+      expect(residualCensusFacts(line(), unpaidC)).toMatchObject({ settled: true });
+    });
+  });
+
   it("the invalid-input guard refuses only an invalid line; valid amounts keep exactly their values", () => {
     const unpaid = { productsorderId: 1, lane: "refund" as const, cls: "unpaid" as const, reason: "none", returnStatus: "CLOSED" };
     for (const bad of [{ price: "abc" }, { price: "" }, { quantity: 0 }, { quantity: 1.5 }]) {
@@ -360,9 +402,16 @@ describe("--approve-file", () => {
     expect(parseApprovalFile("productsorder_id,amount_cents,approved_by\n101,2000,santi\n102, 350 ,santi\n")).toEqual({
       ok: true,
       rows: [
-        { productsorderId: 101, amountCents: 2000, approvedBy: "santi" },
-        { productsorderId: 102, amountCents: 350, approvedBy: "santi" },
+        { productsorderId: 101, amountCents: 2000, approvedBy: "santi", censusRunId: null },
+        { productsorderId: 102, amountCents: 350, approvedBy: "santi", censusRunId: null },
       ],
+    });
+  });
+  it("a residual file names the census run each row was reviewed under (B4)", () => {
+    const run = "7f6f2c1e-3c0b-4b51-9d0e-1a2b3c4d5e6f";
+    expect(parseApprovalFile(`productsorder_id,amount_cents,approved_by,census_run_id\n101,2000,santi,${run}\n`)).toEqual({
+      ok: true,
+      rows: [{ productsorderId: 101, amountCents: 2000, approvedBy: "santi", censusRunId: run }],
     });
   });
   it.each([
@@ -374,6 +423,8 @@ describe("--approve-file", () => {
     ["no approver", "productsorder_id,amount_cents,approved_by\n101,2000,"],
     ["twice", "productsorder_id,amount_cents,approved_by\n101,2000,santi\n101,100,santi"],
     ["extra column", "productsorder_id,amount_cents,approved_by\n101,2000,santi,x"],
+    ["census run missing", "productsorder_id,amount_cents,approved_by,census_run_id\n101,2000,santi,"],
+    ["census run not an id", "productsorder_id,amount_cents,approved_by,census_run_id\n101,2000,santi,latest"],
     ["empty", ""],
   ])("refuses the whole file: %s", (_why, text) => {
     expect(parseApprovalFile(text).ok).toBe(false);

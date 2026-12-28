@@ -55,19 +55,19 @@ const B = "13217168851271";
 
 /** A valid input for each customer action, for order `id`. */
 const customer = async (id: string) => [
-  ["submitReturn", (await import("@/actions/return")).submitReturn, { expectedOrderId: id, payout: "refund", method: "CORREOS", shownTerms: SOME_SHOWN_TERMS }],
+  ["submitReturn", (await import("@/actions/return")).submitReturn, { expectedOrderId: id, payout: "refund", method: "CORREOS", commandId: "11111111-1111-4111-8111-111111111111", shownTerms: SOME_SHOWN_TERMS }],
   ["setLineSelection", (await import("@/actions/lines")).setLineSelection, { expectedOrderId: id, rowId: 1, action: "DEVOLUCIÓN", reason: "TOO_BIG", notes: "" }],
   ["clearLineSelection", (await import("@/actions/lines")).clearLineSelection, { expectedOrderId: id, rowId: 1 }],
   ["saveAddress", (await import("@/actions/address")).saveAddress, { expectedOrderId: id, name: "a", address1: "b", zip: "c", city: "d", delivery: null, deliveryBlockOffered: false }],
-  ["submitTracking", (await import("@/actions/tracking")).submitTracking, { expectedOrderId: id, carrierCode: "DHL", trackingNumber: "JD1" }],
-  ["cancelReturn", (await import("@/actions/cancelReturn")).cancelReturn, { expectedOrderId: id }],
+  ["submitTracking", (await import("@/actions/tracking")).submitTracking, { expectedOrderId: id, submissionId: "s", carrierOption: "DHL", trackingNumber: "JD1" }],
+  ["cancelReturn", (await import("@/actions/cancelReturn")).cancelReturn, { expectedOrderId: id, submissionId: "11111111-1111-4111-8111-111111111111" }],
 ] as Array<[string, (input: any) => Promise<any>, any]>;
 
 const admin = async () => [
-  ["settleRow", (await import("@/actions/refund")).settleRow, { rowId: 1 }],
+  ["settleRow", (await import("@/actions/refund")).settleRow, { submissionId: "11111111-1111-4111-8111-111111111111", rowId: 1 }],
   ["saveShippingFee", (await import("@/actions/shippingFees")).saveShippingFee, { country: "ES", band: 1000, returnFee: "5.00", exchangeFee: "5.00" }],
-  ["confirmSelfTracking", (await import("@/actions/selfTrackingReview")).confirmSelfTracking, { orderId: A, submissionId: "s" }],
-  ["rejectSelfTracking", (await import("@/actions/selfTrackingReview")).rejectSelfTracking, { orderId: A, submissionId: "s" }],
+  ["confirmSelfTracking", (await import("@/actions/selfTrackingReview")).confirmSelfTracking, { orderId: A, attemptId: "s" }],
+  ["rejectSelfTracking", (await import("@/actions/selfTrackingReview")).rejectSelfTracking, { orderId: A, attemptId: "s" }],
 ] as Array<[string, (input: any) => Promise<any>, any]>;
 
 beforeEach(() => {
@@ -168,7 +168,7 @@ describe("an unexpected throw", () => {
     handlerBehaviour.throws = true;
     const { cancelReturn } = await import("@/actions/cancelReturn");
 
-    expect(await cancelReturn({ expectedOrderId: A })).toEqual({ ok: false, reason: "failed" });
+    expect(await cancelReturn({ expectedOrderId: A, submissionId: "11111111-1111-4111-8111-111111111111" })).toEqual({ ok: false, reason: "failed" });
     expect(alerts.queued).toHaveLength(1);
     expect(alerts.queued[0].dedupeKey).toMatch(new RegExp(`^action-error:cancelReturn:${A}:\\d{4}-\\d{2}-\\d{2}T\\d{2}$`));
     expect(alerts.queued[0].body).toContain("cancelReturnHandler exploded");
@@ -181,7 +181,7 @@ describe("an unexpected throw", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const { cancelReturn } = await import("@/actions/cancelReturn");
 
-    expect(await cancelReturn({ expectedOrderId: A })).toEqual({ ok: false, reason: "failed" });
+    expect(await cancelReturn({ expectedOrderId: A, submissionId: "11111111-1111-4111-8111-111111111111" })).toEqual({ ok: false, reason: "failed" });
   });
 
   it("rethrows Next's redirect, which is control flow, not a failure", async () => {

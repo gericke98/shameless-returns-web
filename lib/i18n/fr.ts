@@ -167,12 +167,32 @@ export const fr: Dictionary = {
       "Le transporteur ne reconnaît pas ce numéro. Vérifiez qu'il est bien copié depuis le reçu ou son e-mail. Si vous venez d'envoyer le colis, réessayez dans quelques heures.",
     tooLong:
       "C'est trop long pour un numéro de suivi. Vérifiez que vous avez copié uniquement le numéro.",
+    invalidTracking: "Un numéro de suivi ne contient que des lettres et des chiffres (espaces, - . / acceptés). Vérifiez que vous n'avez copié que le numéro.",
   },
   success: {
     title: "Nous avons bien reçu votre demande !",
     body: "Nous avons bien reçu votre demande et vous avons envoyé un e-mail avec les prochaines étapes.",
     carrierLabel: "Transporteur",
     trackingLabel: "Numéro de suivi",
+    processing: "Nous traitons votre retour. Dans quelques secondes, vous verrez ici votre étiquette ou votre enlèvement ; si cela prend plus de temps, nous vous l'enverrons par e-mail.",
+    processingTimeout: "Cela prend un peu plus de temps. Nous vous enverrons votre étiquette ou votre enlèvement par e-mail dès qu'il sera prêt.",
+    paymentPending: "Nous attendons la confirmation de votre paiement. Dès qu'elle arrive, nous traiterons votre retour.",
+    takingLonger: "Votre retour prend plus de temps que d'habitude. Nous vous écrirons par e-mail dès qu'il sera prêt.",
+    labelPending: "Nous préparons votre étiquette. Nous vous l'enverrons par e-mail dès qu'elle sera prête.",
+    needsAttention: "Nous devons vérifier votre retour. Nous vous écrirons par e-mail avec les prochaines étapes.",
+    labelByEmail: "Nous vous avons envoyé l'étiquette par e-mail.",
+    collectionRequested: "Nous organisons l'enlèvement de votre colis avec l'entrepôt. Nous vous écrirons la date dès qu'elle nous sera confirmée.",
+    collectionArranging: "Nous avons transformé votre retour en enlèvement à domicile et l'organisons pour le {date}. Nous vous écrirons dès que l'entrepôt aura confirmé le jour. N'envoyez pas le colis vous-même.",
+    collectionBookedFor: "Votre enlèvement est confirmé pour le {date}. Le coursier passera à votre adresse ; vous n'avez rien à imprimer.",
+  },
+  // Self-ship steps: shown on /success and in the SELF emails (plan 2026-12-16 M9).
+  self: {
+    stepsTitle: "Étapes pour finaliser votre retour :",
+    step1: "Emballez les articles dans leur emballage d'origine.",
+    step2: "Inscrivez votre numéro de commande à l'extérieur du colis.",
+    step3: "Envoyez-le à l'adresse ci-dessous avec le transporteur de votre choix.",
+    step4: "Revenez sur le portail et indiquez-nous le transporteur et le numéro de suivi.",
+    addressTitle: "Adresse d'expédition :",
   },
   error: {
     title: "Un problème est survenu",
@@ -180,6 +200,7 @@ export const fr: Dictionary = {
     retry: "Réessayer",
   },
   action: {
+    previousReturnPaid: "Votre demande précédente était déjà payée, nous avons donc enregistré celle-ci. Rechargez la page pour la voir.",
     notSaved: "Non enregistré. Vérifiez votre connexion et réessayez.",
     failed:
       "Nous n'avons pas pu finaliser l'opération. Veuillez réessayer. Si le problème persiste, écrivez-nous à hello@shamelesscollective.com avec votre numéro de commande.",

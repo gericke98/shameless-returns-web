@@ -20,18 +20,17 @@ export type PendingOpsAlert = {
  *  5 s Postmark timeout, far below the 15-minute cron interval. */
 export const OPS_ALERT_LEASE_SECONDS = 300;
 
-/** Insert unless a row with this dedupe key already exists. True if inserted. */
+/**
+ * Insert unless a row with this dedupe key already exists. True if inserted.
+ * The statement is db/opsAlertInsert.ts's, the same one a producer embeds in
+ * its own transaction.
+ */
 export async function insertOpsAlert(alert: {
   dedupeKey: string;
   subject: string;
   body: string;
 }): Promise<boolean> {
-  const rows = await alerts
-    .insert()
-    .values(alert)
-    .onConflictDoNothing({ target: opsAlerts.dedupeKey })
-    .returning({ id: opsAlerts.id });
-  return rows.length > 0;
+  return (await alerts.insertAlert(alert)).length > 0;
 }
 
 /**

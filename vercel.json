@@ -17,12 +17,20 @@
       "schedule": "*/15 * * * *"
     },
     {
+      "path": "/api/cron/lifecycle-recovery",
+      "schedule": "*/15 * * * *"
+    },
+    {
       "path": "/api/cron/auto-approve",
       "schedule": "0 * * * *"
     },
     {
       "path": "/api/cron/tracking-sync",
       "schedule": "0 8 * * *"
+    },
+    {
+      "path": "/api/cron/tracking-verify",
+      "schedule": "0 */2 * * *"
     },
     {
       "path": "/api/cron/pickup",

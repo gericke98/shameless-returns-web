@@ -86,6 +86,7 @@ async function proposeAndApprove(today = TODAY) {
 
 const ME = "00000000-0000-0000-0000-000000000001";
 const CUSTOMER = { recipient: "customer@example.com", locale: "es" as const };
+const LOCK_MS = 5_000;
 
 beforeAll(async () => {
   await env.ready;
@@ -111,7 +112,7 @@ describe("discovery", () => {
     ]);
     expect((await store.liveOrderIds()).sort()).toEqual(["SHP 1", "SHP 3"]);
     // An older order that ships today is found when re-read by id.
-    await store.recordDiscovered(cap, [order(3, { shippedAt: "2026-12-20T08:00:00Z" })], OPEN_FROM);
+    await store.refreshOrders(cap, [order(3, { shippedAt: "2026-12-20T08:00:00Z" })], OPEN_FROM);
     expect(await q(`SELECT stage FROM outbound_orders WHERE amphora_order_id = 'SHP 3'`)).toEqual([{ stage: "open" }]);
   });
 
@@ -200,6 +201,64 @@ describe("discovery", () => {
     expect(await q(`SELECT carrier_url FROM reader_run_items ri JOIN reader_runs r ON r.id = ri.run_id WHERE r.madrid_date = '${TOMORROW}'`))
       .toEqual([{ carrier_url: newLink }]);
     expect(await proposeAll(TOMORROW)).toHaveLength(1);
+  });
+});
+
+describe("cursor ownership: only a complete discovery moves the cursor (plan 2026-12-23 §5.1, appendix A)", () => {
+  const cursor = () => store.discoveryCursor(OPEN_FROM);
+  const at = (iso: string) => ({ createdAt: iso });
+
+  it("a reread with a later creation time for a live order does not move the cursor; its mutable facts still refresh", async () => {
+    await store.recordDiscovered(cap, [order(1, { ...at("2026-12-20T12:00:00Z"), shippedAt: null, status: "PROCESSING" })], OPEN_FROM);
+    const before = await cursor();
+    // Discovery fails (nothing recorded); the reread answers a changed creation time.
+    await store.refreshOrders(cap, [order(1, { ...at("2026-12-23T12:00:00Z"), status: "SHIPPED" })], OPEN_FROM);
+    expect(await cursor()).toEqual(before);
+    expect(await q(`SELECT amphora_status, stage, amphora_created_at FROM outbound_orders`)).toEqual([
+      { amphora_status: "SHIPPED", stage: "open", amphora_created_at: new Date("2026-12-20T12:00:00Z") },
+    ]);
+  });
+
+  it("a reread never fills a creation time discovery did not record", async () => {
+    await store.recordDiscovered(cap, [order(1, { ...at("2026-12-20T12:00:00Z") }), order(2, { createdAt: null, shippedAt: null })], OPEN_FROM);
+    const before = await cursor();
+    await store.refreshOrders(cap, [order(2, { ...at("2026-12-23T12:00:00Z") })], OPEN_FROM);
+    expect(await cursor()).toEqual(before);
+    expect(await q(`SELECT amphora_created_at, stage FROM outbound_orders WHERE amphora_order_id = 'SHP 2'`)).toEqual([
+      { amphora_created_at: null, stage: "open" },
+    ]);
+  });
+
+  it("a reread never inserts an order: an id it was not asked about writes nothing", async () => {
+    await store.recordDiscovered(cap, [order(1, { ...at("2026-12-20T12:00:00Z") })], OPEN_FROM);
+    const before = await cursor();
+    await store.refreshOrders(cap, [order(9, { ...at("2026-12-23T12:00:00Z"), carrierNumber: null })], OPEN_FROM);
+    expect(await q(`SELECT amphora_order_id FROM outbound_orders ORDER BY 1`)).toEqual([{ amphora_order_id: "SHP 1" }]);
+    expect(await cursor()).toEqual(before);
+  });
+
+  it("an unchanged creation time: the cursor stays and the facts refresh", async () => {
+    await store.recordDiscovered(cap, [order(1, { ...at("2026-12-20T12:00:00Z"), shippedAt: null, status: "PROCESSING" })], OPEN_FROM);
+    const before = await cursor();
+    await store.refreshOrders(cap, [order(1, { ...at("2026-12-20T12:00:00Z"), status: "CANCELLED", shippedAt: null })], OPEN_FROM);
+    expect(await cursor()).toEqual(before);
+    expect(await q(`SELECT stage, amphora_status FROM outbound_orders`)).toEqual([{ stage: "closed", amphora_status: "CANCELLED" }]);
+  });
+
+  it("a complete discovery is the cursor's writer: a newer creation time moves it", async () => {
+    await store.recordDiscovered(cap, [order(1, { ...at("2026-12-20T12:00:00Z") })], OPEN_FROM);
+    await store.recordDiscovered(cap, [order(2, { ...at("2026-12-22T12:00:00Z") })], OPEN_FROM);
+    expect(await cursor()).toEqual(new Date("2026-12-21T12:00:00Z"));
+  });
+
+  it("the reread keeps the shared consequences: a new link voids an approval, a second number sends the order to review", async () => {
+    await store.recordDiscovered(cap, [order(1), order(2)], OPEN_FROM);
+    await observe(1, "waiting-at-shop");
+    const [id] = await proposeAndApprove();
+    await store.refreshOrders(cap, [order(1, { carrierUrl: `https://mygls.gls-spain.es/e/${ref(1)}/28001` })], OPEN_FROM);
+    expect(await q(`SELECT state FROM pickup_proposals WHERE id = '${id}'`)).toEqual([{ state: "superseded" }]);
+    await store.refreshOrders(cap, [order(2, { carrierNumber: "610000099999" })], OPEN_FROM);
+    expect(await q(`SELECT stage FROM outbound_orders WHERE amphora_order_id = 'SHP 2'`)).toEqual([{ stage: "review" }]);
   });
 });
 
@@ -326,7 +385,7 @@ describe("evidence versions and freshness", () => {
   it("a claim made before today's read went stale cannot dispatch after the day turns (B1)", async () => {
     await proposeAndApprove();
     const c = (await store.claimProposal(cap, ME, TODAY))!;
-    expect(await store.dispatchProposal(cap, c, ME, "2026-12-21", CUSTOMER)).toBe(false);
+    expect(await store.dispatchProposal(cap, c, ME, "2026-12-21", CUSTOMER, LOCK_MS)).toBe("invalid");
   });
 });
 
@@ -417,13 +476,13 @@ describe("dispatch", () => {
     const OTHER = "00000000-0000-0000-0000-000000000002";
     const second = await store.claimProposal(cap, OTHER, TODAY);
     expect(second?.attemptId).not.toBe(first?.attemptId);
-    expect(await store.dispatchProposal(cap, first!, ME, TODAY, CUSTOMER)).toBe(false);
+    expect(await store.dispatchProposal(cap, first!, ME, TODAY, CUSTOMER, LOCK_MS)).toBe("fence-lost");
   });
 
   it("claim, dispatch, accept: the entitlement is spent, the attempt kept, nothing proposed again", async () => {
     await proposeAndApprove();
     const c = (await store.claimProposal(cap, ME, TODAY))!;
-    expect(await store.dispatchProposal(cap, c, ME, TODAY, CUSTOMER)).toBe(true);
+    expect(await store.dispatchProposal(cap, c, ME, TODAY, CUSTOMER, LOCK_MS)).toBe("dispatched");
     expect(await store.recordOutcome(cap, c, ME, { kind: "accepted", messageId: "m1" })).toBe(true);
     expect(await q(`SELECT state FROM pickup_entitlements`)).toEqual([{ state: "spent" }]);
     expect(await q(`SELECT outcome, message_id, dispatched_at IS NOT NULL AS sent FROM pickup_attempts`)).toEqual([
@@ -436,14 +495,16 @@ describe("dispatch", () => {
     await proposeAndApprove();
     const c = (await store.claimProposal(cap, ME, TODAY))!;
     await observe(1, "collected-from-shop", undefined, "2026-12-21");
-    expect(await store.dispatchProposal(cap, c, ME, TODAY, CUSTOMER)).toBe(false);
+    // The reader's answer already superseded the claimed version under the order lock.
+    expect(await store.dispatchProposal(cap, c, ME, TODAY, CUSTOMER, LOCK_MS)).toBe("fence-lost");
+    expect(await q(`SELECT state FROM pickup_proposals`)).toEqual([{ state: "superseded" }]);
   });
 
   it("a changed recipient or language: no send under the old version (B5)", async () => {
     await proposeAndApprove();
     const c = (await store.claimProposal(cap, ME, TODAY))!;
-    expect(await store.dispatchProposal(cap, c, ME, TODAY, { recipient: "new@example.com", locale: "es" })).toBe(false);
-    expect(await store.dispatchProposal(cap, c, ME, TODAY, { recipient: "customer@example.com", locale: "en" })).toBe(false);
+    expect(await store.dispatchProposal(cap, c, ME, TODAY, { recipient: "new@example.com", locale: "es" }, LOCK_MS)).toBe("invalid");
+    expect(await store.dispatchProposal(cap, c, ME, TODAY, { recipient: "customer@example.com", locale: "en" }, LOCK_MS)).toBe("invalid");
     await store.supersedeClaimed(cap, c, ME);
     expect(await q(`SELECT state FROM pickup_proposals`)).toEqual([{ state: "superseded" }]);
     expect(await q(`SELECT outcome FROM pickup_attempts`)).toEqual([{ outcome: "superseded" }]);
@@ -458,8 +519,8 @@ describe("dispatch", () => {
     const cb = (await store.claimProposal(cap, b, TODAY))!;
     expect(cb.leaseGen).toBe(ca.leaseGen + 1);
     expect(cb.attemptId).not.toBe(ca.attemptId);
-    expect(await store.dispatchProposal(cap, ca, a, TODAY, CUSTOMER)).toBe(false);
-    expect(await store.dispatchProposal(cap, cb, b, TODAY, CUSTOMER)).toBe(true);
+    expect(await store.dispatchProposal(cap, ca, a, TODAY, CUSTOMER, LOCK_MS)).toBe("fence-lost");
+    expect(await store.dispatchProposal(cap, cb, b, TODAY, CUSTOMER, LOCK_MS)).toBe("dispatched");
     expect(await store.recordOutcome(cap, ca, a, { kind: "accepted", messageId: "x" })).toBe(false);
     expect(await store.recordOutcome(cap, cb, b, { kind: "accepted", messageId: "m" })).toBe(true);
     expect(await q(`SELECT lease_gen, outcome FROM pickup_attempts ORDER BY lease_gen`)).toEqual([
@@ -471,7 +532,7 @@ describe("dispatch", () => {
   it("dispatched with no outcome becomes uncertain, goes to a person, and is never resent", async () => {
     await proposeAndApprove();
     const c = (await store.claimProposal(cap, ME, TODAY))!;
-    await store.dispatchProposal(cap, c, ME, TODAY, CUSTOMER);
+    await store.dispatchProposal(cap, c, ME, TODAY, CUSTOMER, LOCK_MS);
     await env.pg.exec(`UPDATE pickup_proposals SET lease_until = now() - interval '1 hour'`);
     expect(await store.settleAbandonedDispatches(cap)).toBe(1);
     expect(await q(`SELECT state FROM pickup_entitlements`)).toEqual([{ state: "uncertain" }]);
@@ -484,7 +545,7 @@ describe("dispatch", () => {
   it("a Postmark refusal refuses the entitlement and opens a review", async () => {
     await proposeAndApprove();
     const c = (await store.claimProposal(cap, ME, TODAY))!;
-    await store.dispatchProposal(cap, c, ME, TODAY, CUSTOMER);
+    await store.dispatchProposal(cap, c, ME, TODAY, CUSTOMER, LOCK_MS);
     await store.recordOutcome(cap, c, ME, { kind: "rejected", errorCode: 406, error: "inactive recipient" });
     expect(await q(`SELECT state FROM pickup_entitlements`)).toEqual([{ state: "refused" }]);
     expect(await q(`SELECT reason FROM parcel_reviews`)).toEqual([{ reason: "notice_rejected" }]);
@@ -531,7 +592,7 @@ describe("the reminder", () => {
     if (today !== TODAY) await observe(1, "waiting-at-shop", undefined, today);
     await proposeAndApprove(today);
     const c = (await store.claimProposal(cap, ME, today))!;
-    await store.dispatchProposal(cap, c, ME, today, CUSTOMER);
+    await store.dispatchProposal(cap, c, ME, today, CUSTOMER, LOCK_MS);
     await store.recordOutcome(cap, c, ME, { kind: "accepted", messageId: "m" });
     await env.pg.exec(`UPDATE pickup_proposals SET dispatched_at = '${sentAt}'`);
   }

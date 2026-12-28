@@ -5,6 +5,7 @@
 // NOT "use server". All on SHOPIFY_API_VERSION, each document validated
 // against the 2026-04 schema.
 import { shopifyGraphQL, graphQLErrors } from "./shopify";
+import type { Budget } from "@/lib/budget";
 
 /** The Return fields both the returnProcess answer and its evidence read select. */
 export const RETURN_EVIDENCE_FIELDS = `
@@ -206,9 +207,11 @@ export type ReadResult<T> = { ok: true; value: T } | { ok: false; error: string 
 export async function read<T>(
   query: string,
   variables: Record<string, unknown>,
-  pick: (data: any) => T
+  pick: (data: any) => T,
+  /** F4-3 R2-9: asked first (throws BudgetExhausted when spent); its share is the call's timeout. */
+  budget?: Budget
 ): Promise<ReadResult<T>> {
-  const answer = await shopifyGraphQL(query, variables);
+  const answer = await shopifyGraphQL(query, variables, budget ? budget.call("a Shopify read") : undefined);
   if (answer.kind === "no-answer") return { ok: false, error: answer.error };
   const errors = graphQLErrors(answer.body);
   if (errors) return { ok: false, error: errors };

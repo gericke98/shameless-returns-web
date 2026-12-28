@@ -20,7 +20,7 @@ import "server-only";
 //
 // DATABASE_URL is not a service key here: db/drizzle.ts owns it.
 
-export type ServiceName = "app" | "shopify" | "amphora" | "correos" | "postmark" | "stripe";
+export type ServiceName = "app" | "shopify" | "amphora" | "correos" | "postmark" | "stripe" | "track17";
 
 const LABEL: Record<ServiceName, string> = {
   app: "The app's public URL",
@@ -29,6 +29,7 @@ const LABEL: Record<ServiceName, string> = {
   correos: "Correos",
   postmark: "Postmark",
   stripe: "Stripe",
+  track17: "17track",
 };
 
 /** A service's keys are absent from this environment. Not a failure of the
@@ -167,4 +168,25 @@ export function stripeApiEnv(): { apiKey: string } {
 /** Stripe webhook signature verification. */
 export function stripeWebhookEnv(): { webhookSecret: string } {
   return { webhookSecret: required("stripe", ["STRIPE_WEBHOOK_SECRET"]).STRIPE_WEBHOOK_SECRET };
+}
+
+/**
+ * 17track's tracking API (v2.4), for verifying self-booked tracking (17track
+ * plan R4-1). Production only, entered by Santi; Preview keeps no key (F2a).
+ * A missing token means the automatic check is DISABLED (R4-5, R4-8): submits
+ * go to ops as today, and the cron hands any attempt it owned to ops.
+ */
+export function track17Env(): { token: string } {
+  return { token: required("track17", ["TRACK17_TOKEN"]).TRACK17_TOKEN };
+}
+
+/** Whether 17track can be asked in this environment (the token is set). */
+export function track17Configured(): boolean {
+  try {
+    track17Env();
+    return true;
+  } catch (error) {
+    if (error instanceof ServiceNotConfigured) return false;
+    throw error;
+  }
 }

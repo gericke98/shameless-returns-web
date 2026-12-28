@@ -1,6 +1,6 @@
-// Build what `getSubmission` returns for an ACCEPTED submission covering the
-// given productsorder rows — for tests of `confirmSubmission` that mock
-// db/submissions. Rows without an action are not part of a submission.
+// Build what `loadSubmission` returns for an ACCEPTED submission covering the
+// given productsorder rows — for tests that mock the submission scope
+// (settlement seeds). Rows without an action are not part of a submission.
 //
 // A row's fulfillment line item is what the proposal resolved before checkout:
 // taken from `fulfillment` (a FulfillmentShow response, matched by line item

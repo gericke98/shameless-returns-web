@@ -25,6 +25,8 @@
 //     portal agreement and a reconciliation record). No amount is shown and
 //     none is chosen: never by rank, never by the order rows were read in.
 
+import { isReconciledState, isSettlementEligible } from "@/lib/submissionStates";
+
 export type ConfirmedAmount =
   | { readonly kind: "agreed"; readonly returnedCents: number; readonly replacementCents: number }
   | { readonly kind: "operator-settled" }
@@ -54,8 +56,8 @@ function resolve(rows: readonly ConfirmedSubmissionRow[]): ConfirmedAmount {
   const accepted = new Map<string, ConfirmedSubmissionRow>();
   let reconciled = false;
   for (const r of rows) {
-    if (r.state === "accepted") accepted.set(r.submissionId, r);
-    else if (r.state === "reconciled") reconciled = true;
+    if (isSettlementEligible(r.state)) accepted.set(r.submissionId, r);
+    else if (isReconciledState(r.state)) reconciled = true;
   }
   if (accepted.size > 1) return { kind: "ambiguous" };
 

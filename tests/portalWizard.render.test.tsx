@@ -16,6 +16,7 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 const returnFunction = vi.fn();
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: () => {}, refresh: () => {} }) }));
 vi.mock("@/actions/return", () => ({
   submitReturn: (...args: unknown[]) => returnFunction(...args),
@@ -43,6 +44,7 @@ import { FeesProvider, useDeliveryDraft } from "@/app/[id]/feesContext";
 import { DEFAULT_FEE_KEY, type FeeTable } from "@/lib/fees";
 import type { OrderItem } from "@/types";
 import { fact, factsOf } from "./support/facts";
+import { SOME_SHOWN_TERMS } from "./support/proposal";
 import { sameTerms, type ShownTerms } from "@/lib/shownTerms";
 
 const ORDER_ID = "13577291399494";
@@ -150,6 +152,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  // The tab's stored submit command (F4-2 R5) is per order: each test is a fresh tab.
+  window.sessionStorage.clear();
   returnFunction.mockReset();
   // An answer that navigates nowhere, so the button returns to idle.
   returnFunction.mockResolvedValue({ ok: false, reason: "submission-in-progress" });
@@ -218,6 +222,7 @@ describe("the portal wizard", () => {
     await user.click(submitButton()!);
     expect(returnFunction).toHaveBeenCalledWith({
       expectedOrderId: ORDER_ID,
+      commandId: expect.stringMatching(UUID),
       payout: "refund",
       // No method: the address decides the lane. What the customer was shown
       // binds it; the server refuses anything else (R5).
@@ -247,6 +252,7 @@ describe("the portal wizard", () => {
     await user.click(submitButton()!);
     expect(returnFunction).toHaveBeenCalledWith({
       expectedOrderId: ORDER_ID,
+      commandId: expect.stringMatching(UUID),
       payout: null,
       shownTerms: {
         method: "CORREOS", tender: "refund", returnLegCents: 500, outboundLegCents: 0, feeCents: 500,
@@ -274,6 +280,7 @@ describe("the portal wizard", () => {
     await user.click(submitButton()!);
     expect(returnFunction).toHaveBeenCalledWith({
       expectedOrderId: ORDER_ID,
+      commandId: expect.stringMatching(UUID),
       payout: "refund",
       shownTerms: expect.objectContaining({ method: "CORREOS", feeCents: 500, payoutCents: 4500, netCents: 4500 }),
     });
@@ -399,6 +406,7 @@ describe("the portal wizard", () => {
     expect(continueButton()).toBeTruthy();
     expect(submitButton()).toBeNull();
   });
+
 });
 
 // Codex code review #1 (rev 3 R5, rev 3.1 §3): a terms-changed refusal carries
@@ -482,7 +490,7 @@ describe("terms-changed: the wizard adopts the server's terms", () => {
     expect(methodLine()).not.toContain(en.second.dropoff);
     await user.click(submitButton()!);
     expect(returnFunction).toHaveBeenCalledTimes(2);
-    expect(lastShown()).toEqual({ expectedOrderId: ORDER_ID, payout: null, shownTerms: amphoraTerms });
+    expect(lastShown()).toEqual({ expectedOrderId: ORDER_ID, commandId: expect.stringMatching(UUID), payout: null, shownTerms: amphoraTerms });
     // The server's own comparison accepts it: no second terms-changed.
     expect(await returnFunction.mock.results[1].value).toEqual({ ok: false, reason: "submission-in-progress" });
   });
@@ -507,7 +515,7 @@ describe("terms-changed: the wizard adopts the server's terms", () => {
     expect(page()).not.toContain("€17.96");
     expect(page()).toContain("€8.50");
     await user.click(submitButton()!);
-    expect(lastShown()).toEqual({ expectedOrderId: ORDER_ID, payout: null, shownTerms: serverTerms(2) });
+    expect(lastShown()).toEqual({ expectedOrderId: ORDER_ID, commandId: expect.stringMatching(UUID), payout: null, shownTerms: serverTerms(2) });
   });
 
   it("an equal-price size swapped in another tab: the stored selection arrives, is shown, and is what is confirmed", async () => {
@@ -527,7 +535,7 @@ describe("terms-changed: the wizard adopts the server's terms", () => {
     // The refusal revalidated the page: the stored selection (size L) arrives as props.
     view.rerender(exchangePortal([exchange(3)]));
     await user.click(submitButton()!);
-    expect(lastShown()).toEqual({ expectedOrderId: ORDER_ID, payout: null, shownTerms: serverTerms(3) });
+    expect(lastShown()).toEqual({ expectedOrderId: ORDER_ID, commandId: expect.stringMatching(UUID), payout: null, shownTerms: serverTerms(3) });
   });
 
   it("our lane comes from the server: an AMPHORA order's terms bind AMPHORA, and no method is claimed", async () => {
@@ -567,5 +575,86 @@ describe("terms-changed: the wizard adopts the server's terms", () => {
     expect(screen.getByTestId("return-method").textContent).toContain(en.second.dropoff);
     await user.click(submitButton()!);
     expect(lastShown()).toMatchObject({ shownTerms: { method: "CORREOS" } });
+  });
+});
+
+// F4-2 R5: a second tap re-sends the SAME command; a spent one is replaced.
+describe("the submit command", () => {
+  it("a repeated submit sends the same command; after command-spent the next submit sends a new one", async () => {
+    const user = userEvent.setup();
+    returnFunction.mockResolvedValueOnce({ ok: false, reason: "submission-in-progress" });
+    returnFunction.mockResolvedValueOnce({ ok: false, reason: "command-spent" });
+    returnFunction.mockResolvedValueOnce({ ok: false, reason: "submission-in-progress" });
+    renderPortal("4.00");
+    await toAddress(user);
+    await user.click(continueButton());
+    await waitFor(() => expect(heading(en.last.title)).not.toBeNull());
+
+    await user.click(submitButton()!);
+    await waitFor(() => expect(returnFunction).toHaveBeenCalledTimes(1));
+    await user.click(submitButton()!);
+    await waitFor(() => expect(returnFunction).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe(en.action.failed));
+    await waitFor(() => expect(submitButton()!.hasAttribute("disabled")).toBe(false));
+    await user.click(submitButton()!);
+    await waitFor(() => expect(returnFunction).toHaveBeenCalledTimes(3));
+
+    const sent = returnFunction.mock.calls.map((c) => (c[0] as { commandId: string }).commandId);
+    expect(sent[0]).toMatch(UUID);
+    expect(sent[1]).toBe(sent[0]);
+    expect(sent[2]).toMatch(UUID);
+    expect(sent[2]).not.toBe(sent[0]);
+  });
+
+  it("terms that change void the command: the confirmation of the server's terms is a new command", async () => {
+    const user = userEvent.setup();
+    returnFunction.mockResolvedValueOnce({ ok: false, reason: "terms-changed", detail: { terms: { ...SOME_SHOWN_TERMS } } });
+    returnFunction.mockResolvedValueOnce({ ok: false, reason: "submission-in-progress" });
+    renderPortal("4.00");
+    await toAddress(user);
+    await user.click(continueButton());
+    await waitFor(() => expect(heading(en.last.title)).not.toBeNull());
+
+    await user.click(submitButton()!);
+    await waitFor(() => expect(returnFunction).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(submitButton()!.hasAttribute("disabled")).toBe(false));
+    await user.click(submitButton()!);
+    await waitFor(() => expect(returnFunction).toHaveBeenCalledTimes(2));
+
+    const sent = returnFunction.mock.calls.map((c) => (c[0] as { commandId: string }).commandId);
+    expect(sent[1]).toMatch(UUID);
+    expect(sent[1]).not.toBe(sent[0]);
+  });
+
+  // Codex r2 B6 + Rev 6.1 item 8: the tab keeps the command WITH its request,
+  // and every payload change voids it — the walk back after a reload saves the
+  // address again, so even the same terms go under a new command (a duplicate
+  // of an earlier submit is answered by the server's stored winner).
+  it.each([
+    ["the same terms", "4.00", true],
+    ["repriced terms", "3.00", false],
+  ])("a reload — %s: a new command", async (_l, price, sameShown) => {
+    const walk = async (user: ReturnType<typeof userEvent.setup>) => {
+      await toAddress(user);
+      await user.click(continueButton());
+      await waitFor(() => expect(heading(en.last.title)).not.toBeNull());
+      const calls = returnFunction.mock.calls.length;
+      await user.click(submitButton()!);
+      await waitFor(() => expect(returnFunction).toHaveBeenCalledTimes(calls + 1));
+    };
+    const user = userEvent.setup();
+    returnFunction.mockResolvedValue({ ok: false, reason: "submission-in-progress" });
+    renderPortal("4.00");
+    await walk(user);
+    cleanup(); // the page is gone; the tab's storage is not
+    renderPortal(price);
+    await walk(user);
+    const [first, second] = returnFunction.mock.calls.map((c) => c[0] as { commandId: string; shownTerms: ShownTerms });
+    expect(second.commandId).toMatch(UUID);
+    expect(second.commandId).not.toBe(first.commandId);
+    expect(sameTerms(second.shownTerms, first.shownTerms)).toBe(sameShown);
+    expect(JSON.parse(window.sessionStorage.getItem(`return-command:${ORDER_ID}`)!)).toMatchObject({
+      id: second.commandId, request: { payout: null, shownTerms: second.shownTerms },
+    });
   });
 });

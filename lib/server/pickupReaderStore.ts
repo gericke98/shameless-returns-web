@@ -18,6 +18,8 @@ import type { ReaderGrant } from "./identity";
 import { evidenceHash, newestEventAt, readGls, type GlsObservation } from "@/lib/pickup/glsObservation";
 import type { ReadFailure } from "@/lib/pickup/readerProtocol";
 import { supersedeUnlessOpen } from "./pickupSql";
+import { supersedable } from "@/lib/pickup/proposalStates";
+import { latestRunOnOrBefore, pendingItem } from "@/lib/pickup/selections";
 
 export type WorkItem = { orderId: string; carrier: string; url: string };
 export type Work = { runId: string; madridDate: string; items: WorkItem[] } | null;
@@ -31,7 +33,7 @@ export type Work = { runId: string; madridDate: string; items: WorkItem[] } | nu
 export async function readerWork(grant: ReaderGrant, madridDate: string): Promise<Work> {
   const [started] = await pickupReaderWriter.transact([
     sql`UPDATE reader_runs SET started_at = COALESCE(started_at, now()), reader_id = COALESCE(reader_id, ${grant.reader})
-         WHERE madrid_date = (SELECT max(madrid_date) FROM reader_runs WHERE madrid_date <= ${madridDate}::date)
+         WHERE madrid_date = ${latestRunOnOrBefore(sql`${madridDate}::date`)}
            AND (reader_id IS NULL OR reader_id = ${grant.reader})
         RETURNING id, to_char(madrid_date, 'YYYY-MM-DD') AS madrid_date`,
   ]);
@@ -39,7 +41,7 @@ export async function readerWork(grant: ReaderGrant, madridDate: string): Promis
   if (!run) return null;
   const { rows } = await readQuery(sql`
     SELECT amphora_order_id, carrier, carrier_url FROM reader_run_items
-     WHERE run_id = ${run.id} AND outcome = 'pending' ORDER BY amphora_order_id`);
+     WHERE run_id = ${run.id} AND ${pendingItem()} ORDER BY amphora_order_id`);
   return {
     runId: run.id,
     madridDate: run.madrid_date,
@@ -124,7 +126,7 @@ export async function recordGlsObservation(
           FROM pickup_entitlements e, parcel_state ps
          WHERE p.entitlement_id = e.id AND e.amphora_order_id = ${s.orderId}
            AND ps.amphora_order_id = ${s.orderId}
-           AND p.state IN ('proposed', 'approved', 'claimed') AND p.dispatched_at IS NULL
+           AND ${supersedable(sql`p`)} AND p.dispatched_at IS NULL
            AND p.evidence_version <> ps.evidence_version
            AND ${bound}`,
     // A second GLS expedition for one order: a person decides, no email (decision A).

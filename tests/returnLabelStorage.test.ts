@@ -36,27 +36,31 @@ const TRACKING = "PQAZXT9800005460128110J";
 const PDF = "JVBERi0xLjQK";
 
 const CORREOS_OK = `<Resultado>0</Resultado><CodEnvio>${TRACKING}</CodEnvio><Fichero>${PDF}</Fichero>`;
-// Registered, tracking issued, no label. `sendShippingLabel` reports success.
-const CORREOS_NO_PDF = `<Resultado>0</Resultado><CodEnvio>${TRACKING}</CodEnvio>`;
-const CORREOS_REJECTED = `<Resultado>1</Resultado><DescError>Invalid postcode</DescError>`;
 
 const behaviour = { correos: CORREOS_OK, emailFails: false };
-const saved: { orderId: string; trackingNumber: string; pdfBase64: string }[] = [];
 const posted: any[] = [];
 let storedLabel: any = null;
+const REG = "7a7a7a7a-7a7a-47a7-87a7-7a7a7a7a7a7a";
+const labelReads: string[][] = [];
 
 vi.mock("@/db/queries", () => ({
   getOrderById: async () => ORDER,
   getOrderByIdFresh: async () => ORDER,
-  saveReturnLabel: async (orderId: string, trackingNumber: string, pdfBase64: string) => {
-    saved.push({ orderId, trackingNumber, pdfBase64 });
+  // F4-2 §4: the label is the newest one stored for that registration of the order.
+  latestRegistrationLabel: async (orderId: string, registrationId: string) => {
+    labelReads.push([orderId, registrationId]);
+    return storedLabel;
   },
-  getLatestReturnLabel: async () => storedLabel,
 }));
 
+// D11-A: the parcel's own stored language (parcel_registrations.email_locale).
+const parcel = vi.hoisted(() => ({ locale: "es" as string | null }));
 vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).drizzleModule(await (() => {
   const chain: any = { update: () => chain, set: () => chain, where: () => Promise.resolve() };
-  return { default: chain };
+  return {
+    default: chain,
+    readQuery: async () => ({ rows: parcel.locale ? [{ email_locale: parcel.locale }] : [] }),
+  };
 })()));
 
 vi.mock("@/lib/server/opsAlert", () => ({ alertOps: async () => {} }));
@@ -79,83 +83,52 @@ const load = () => import("@/lib/server/shipping");
 beforeEach(() => {
   behaviour.correos = CORREOS_OK;
   behaviour.emailFails = false;
-  saved.length = 0;
+  labelReads.length = 0;
   posted.length = 0;
   storedLabel = null;
+  parcel.locale = "es";
   process.env.POSTMARK_SERVER_TOKEN = "test-token";
   process.env.USERNAME_CORREOS = "user";
   process.env.PASSWORD_CORREOS = "pass";
   process.env.CODIGO_ETIQUETADOR_CORREOS = "AZXT";
-  process.env.AMPHORA_DOMESTIC_PREREGISTER = "off";
 });
 
-describe("storing the label PDF", () => {
-  it("keeps the PDF against the tracking number it belongs to", async () => {
-    const { createShippingLabel } = await load();
-
-    await createShippingLabel(vid(ORDER.id));
-
-    expect(saved).toEqual([
-      { orderId: ORDER.id, trackingNumber: TRACKING, pdfBase64: PDF },
-    ]);
-  });
-
-  it("attaches the same PDF it stored", async () => {
-    const { createShippingLabel } = await load();
-
-    await createShippingLabel(vid(ORDER.id));
-
-    const attachment = posted[0]?.Attachments?.find(
-      (a: any) => a.Name === "Return_label.pdf"
-    );
-    expect(attachment?.Content).toBe(PDF);
-  });
-
-  it("stores the PDF even when the email then fails", async () => {
-    // The whole point: the send failing is exactly when we will need it again.
-    behaviour.emailFails = true;
-    const { createShippingLabel } = await load();
-
-    await createShippingLabel(vid(ORDER.id));
-
-    expect(saved).toHaveLength(1);
-  });
-
-  it("stores nothing when Correos returned no label", async () => {
-    behaviour.correos = CORREOS_NO_PDF;
-    const { createShippingLabel } = await load();
-
-    await createShippingLabel(vid(ORDER.id));
-
-    expect(saved).toHaveLength(0);
-    // And it must not send an email claiming a label is attached.
-    expect(posted).toHaveLength(0);
-  });
-
-  it("stores nothing when Correos rejected the shipment", async () => {
-    behaviour.correos = CORREOS_REJECTED;
-    const { createShippingLabel } = await load();
-
-    await createShippingLabel(vid(ORDER.id));
-
-    expect(saved).toHaveLength(0);
-  });
-});
+// Storing the PDF at registration is the lifecycle's correos_label effect now
+// (tests/lifecycleProviders.test.ts, "the label is filed under the shipment").
 
 describe("re-sending a stored label", () => {
   it("emails the stored PDF without touching Correos", async () => {
     storedLabel = { trackingNumber: TRACKING, pdfBase64: PDF };
     const { resendReturnLabel } = await load();
 
-    await expect(resendReturnLabel(vid(ORDER.id))).resolves.toBe(200);
+    await expect(resendReturnLabel(vid(ORDER.id), REG)).resolves.toBe(200);
 
+    expect(labelReads).toEqual([[ORDER.id, REG]]);
     expect(posted).toHaveLength(1);
     const attachment = posted[0].Attachments.find(
       (a: any) => a.Name === "Return_label.pdf"
     );
     expect(attachment.Content).toBe(PDF);
-    // No second parcel: nothing was registered.
-    expect(saved).toHaveLength(0);
+  });
+
+  it("D11-A: is written in the PARCEL's stored language, not the order's", async () => {
+    const { buildCorreosEmail } = await import("@/lib/emails");
+    storedLabel = { trackingNumber: TRACKING, pdfBase64: PDF };
+    parcel.locale = "en"; // the order says "es" (ORDER.locale): the parcel's decision wins
+    const { resendReturnLabel } = await load();
+
+    await expect(resendReturnLabel(vid(ORDER.id), REG)).resolves.toBe(200);
+    expect(posted[0].Subject).toBe(buildCorreosEmail("Adria", "en", null).Subject);
+    expect(posted[0].Subject).not.toBe(buildCorreosEmail("Adria", "es", null).Subject);
+  });
+
+  it("D11-A: a parcel that is not the order's sends nothing", async () => {
+    storedLabel = { trackingNumber: TRACKING, pdfBase64: PDF };
+    parcel.locale = null;
+    const { resendReturnLabel } = await load();
+
+    await expect(resendReturnLabel(vid(ORDER.id), REG)).resolves.toBe(404);
+    expect(posted).toHaveLength(0);
   });
 
   it("refuses rather than silently registering a new parcel when we hold no PDF", async () => {
@@ -164,7 +137,7 @@ describe("re-sending a stored label", () => {
 
     // 409, not 200 and not a fresh registration — re-registering costs a real
     // uncancellable shipment and must be a deliberate choice.
-    await expect(resendReturnLabel(vid(ORDER.id))).resolves.toBe(409);
+    await expect(resendReturnLabel(vid(ORDER.id), REG)).resolves.toBe(409);
     expect(posted).toHaveLength(0);
   });
 
@@ -173,7 +146,7 @@ describe("re-sending a stored label", () => {
     behaviour.emailFails = true;
     const { resendReturnLabel } = await load();
 
-    await expect(resendReturnLabel(vid(ORDER.id))).resolves.not.toBe(200);
+    await expect(resendReturnLabel(vid(ORDER.id), REG)).resolves.not.toBe(200);
   });
 });
 
@@ -188,6 +161,6 @@ describe("extractLabelPdf", () => {
 
   it("returns null when the response carries no label", async () => {
     const { extractLabelPdf } = await import("@/lib/correosLabel");
-    expect(extractLabelPdf(CORREOS_NO_PDF)).toBeNull();
+    expect(extractLabelPdf(`<Resultado>0</Resultado><CodEnvio>${TRACKING}</CodEnvio>`)).toBeNull();
   });
 });

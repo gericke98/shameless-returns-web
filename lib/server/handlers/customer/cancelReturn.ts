@@ -3,219 +3,151 @@ import "server-only";
 // `customerAction` in actions/cancelReturn.ts: `ctx.orderId` is the session's
 // order, so the old in-function `hasOrderAccess` check (and its `forbidden`
 // refusal) is the factory's `no-session` / `order-mismatch` now.
-import axios from "axios";
 import { z } from "zod";
-import { cancelShopifyReturn, claimOrderForCancellation } from "@/lib/submissionCancellation";
+import { cancelShopifyReturn, claimSubmissionForCancellation } from "@/lib/submissionCancellation";
 import { cancelEligibility, type CancelBlockedReason } from "@/lib/cancelEligibility";
 import { ok, refuse, type HandlerResult } from "@/lib/actionResult";
 import type { CustomerContext } from "@/lib/server/actions";
 import { readCarrierMovement } from "@/lib/server/shipping";
-import { amphoraOrderIdFromShopifyId, cancelAmphoraReturn } from "@/lib/server/amphora";
-import { refundOrderPayment } from "@/lib/server/refundPayment";
+import { storedAmphoraReturns } from "@/lib/server/amphoraReturnOf";
+import type { RefundReport } from "@/lib/payments/refundLedger";
 import { alertOps } from "@/lib/server/opsAlert";
-import { postmarkEnv } from "@/lib/server/serviceEnv";
-import { finishCancellation, releaseCancellation } from "@/lib/server/submissionScope";
-import { dictionaries, readEmailLocale } from "@/lib/i18n";
+import { submissionOf } from "@/lib/server/submissionScope";
+import { dispatchCustomerCancel, followUpCustomerCancel, loadCommand, refuseCustomerCancel } from "@/lib/cancellation/customer";
+import { startEffectDispatch } from "@/lib/lifecycle/run";
+import { liveReturnOf } from "@/lib/server/liveReturns";
 import { describeError } from "@/lib/describeError";
 
-export const cancelReturnInput = z.strictObject({ expectedOrderId: z.string() });
+/** R3: the customer names the submission they cancel; it is bound to the session's order. */
+export const cancelReturnInput = z.strictObject({ expectedOrderId: z.string(), submissionId: z.string().uuid() });
 
 export type CancelRefusal = CancelBlockedReason | "carrier-cancel-failed" | "needs-support";
 
-const POSTMARK_API_URL = "https://api.postmarkapp.com/email";
+/**
+ * What the CUSTOMER is told of each refund the cancellation owes (cm R3-2):
+ * a coarse public state, nothing else — no payment id, no ledger detail
+ * (Stripe and database text stay in the logs and the ops alerts).
+ *  - `refunded`: Stripe holds the refund (or an operator recorded that it does);
+ *  - `pending`: owed and recorded; the ledger or settlement-recovery sends it;
+ *  - `needs-support`: a human has it (Stripe refused, or the outcome is unknown).
+ */
+export type PublicRefundState = "refunded" | "pending" | "needs-support";
+export type CancelResult = { refunds: Array<{ state: PublicRefundState }> };
+
+function publicState(report: RefundReport): PublicRefundState {
+  if (report.refunded) return "refunded";
+  switch (report.state) {
+    case "undispatched":
+    case "dispatched":
+    case "not-run":
+      return "pending";
+    default:
+      return "needs-support";
+  }
+}
+
 
 /**
- * Cancel a customer's return or exchange and give them their money back.
+ * Cancel ONE of a customer's returns (a submission, R3) and give them their
+ * money back — on ONE durable command (K1, lib/cancellation/commands.ts):
  *
- * The order of reversals is the whole design, and it changes meaning halfway
- * through:
+ *   0. Claim (one statement) — the named submission taken from settlement
+ *      under its lock, the `customer-cancel` command that holds it, its
+ *      frozen payment set and one refund obligation per payment,
+ *      `conditional` on the command. A parcel or payment it shares with
+ *      another live submission refuses for a human.
+ *   1. Dispatch — `undispatched → dispatched`, then Amphora cancels the
+ *      submission's STORED return. Its answer is recorded by ONE statement:
+ *        confirmed → the obligations become owed in that statement;
+ *        rejected  → they are void and the hold is released;
+ *        unknown   → nothing moves; ops are alerted and decide.
+ *      A missing stored id (other than a SELF create that never happened)
+ *      refuses the command before any send, and alerts.
+ *   2. Follow-up (followUpCustomerCancel) — its own Shopify return (an open
+ *      one is alerted, never a reason to strand the customer), the submission
+ *      finished with the command, the refunds sent by the ledger, the notice.
+ *      Whatever does not finish here, settlement-recovery resumes from the
+ *      command. There is no moment at which Amphora has cancelled and the
+ *      refunds are not recorded.
  *
- *   0. Claim        — establish EVERY submission behind the return, each with
- *                      its own Shopify return and payment, and take them all
- *                      from settlement (S2 plan L2). Refused, before anything
- *                      external, when any of that cannot be established.
- *   1. Amphora cancel  — FATAL. The only booking either lane lets us release.
- *   2. Shopify cancel  — each submission's OWN return; continue on failure,
- *                        alert a human.
- *   3. Stripe refund   — each submission's OWN payment, key
- *                        `cancel:<submission id>`; continue on failure, alert.
- *   4. One transaction: submissions `cancelled`, then our rows reset.
- *   5. Email the customer.
- *
- * No stock hold is released: none is placed any more (FX); the drafts placed
- * before it are released by scripts/release-hold-drafts.ts.
- *
- * Past step 1 the customer's return no longer exists and, for Spain, their
- * Correos label cannot be voided (probed 2026-08-12: BajaOp rejects our
- * shipments, AnularOp needs Oid/Eid we cannot obtain). So they are owed their
- * refund whatever else breaks, and a partial failure becomes an ops problem
- * rather than a reason to strand them.
+ * This handler never calls Stripe directly.
  */
 export async function cancelReturnHandler(
   ctx: CustomerContext,
-  _input: Record<string, never>
-): Promise<HandlerResult<{}, CancelRefusal>> {
+  input: { submissionId: string }
+): Promise<HandlerResult<CancelResult, CancelRefusal>> {
   const orderId = ctx.orderId;
+  // Bound to the session's order: another order's id reads as no return.
+  const sub = await submissionOf(orderId, input.submissionId);
+  if (!sub) return refuse("no-return");
 
-  // `getOrderById` is memoized by React `cache()` for the lifetime of one
-  // render pass — right for a page reading an order from several components,
-  // wrong here: this ACTS on what it reads (refund, settle, reset), and a
-  // warm serverless instance replaying a stale snapshot is exactly the
-  // incident `getOrderByIdFresh` exists to prevent (see db/queries.ts). A
-  // stale `refunded: false` would walk through the already-settled gate into
-  // a second refund; a stale `returnStatus` would walk through in-transit
-  // into refunding a garment already on its way to us.
-  const order = await ctx.order.read();
-  // `carrier` decides WHICH carrier may be asked. `locator` holds a Correos
-  // CodEnvio for a Spanish return but Amphora's carrier_number for an
-  // international one, and asking Correos about a UPS reference reads back as
-  // "unreadable" — which used to block every non-Spain cancellation forever.
-  const movement = await readCarrierMovement(order?.locator, (order as any)?.carrier);
-  const decision = cancelEligibility(order as any, movement);
+  // Fresh reads, never a render's snapshot: this ACTS on what it reads. The
+  // return comes from the submission's own data (R4): its registration's
+  // status and locator/carrier, and its tracking attempts.
+  const live = await liveReturnOf(sub);
+  const movement = await readCarrierMovement(live?.locator ?? null, live?.carrier ?? null);
+  const decision = cancelEligibility(live, movement);
   if (!decision.cancellable) return refuse(decision.reason);
+  const order = await ctx.order.read();
 
-  // 0. Ownership and membership, BEFORE the first external effect.
-  //    Settlement that has admitted anything owns the submission; then this
-  //    return is settling. A row or payment nobody can attribute is a human's.
-  const claim = await claimOrderForCancellation(orderId, ((order as any)?.products ?? []) as any[]);
+  // 0. Ownership, membership, the command and its conditional refunds.
+  const claim = await claimSubmissionForCancellation(sub);
   if (!claim.ok) {
     if (claim.reason === "needs-support") {
       await alertOps(
-        `Cancellation REFUSED — cannot attribute the return (${(order as any)?.orderNumber})`,
-        `A customer asked to cancel the return on order ${orderId}. Nothing was cancelled or refunded:\n` +
+        `Cancellation REFUSED — needs a human (${(order as any)?.orderNumber})`,
+        `A customer asked to cancel submission ${sub.id} on order ${orderId}. Nothing was cancelled or refunded:\n` +
           `${claim.detail}\n\nThe customer was asked to email us. Cancel it by hand.`
       );
     }
     return refuse(claim.reason);
   }
-  const members = claim.members;
-  const submissions = members.map((m) => m.submission);
-  const giveBack = async () => {
-    for (const sub of submissions) await releaseCancellation(sub);
-  };
+  const { member, commandId } = claim;
+  const command = await loadCommand(commandId);
+  if (!command) throw new Error(`cancel command ${commandId} vanished after its claim`);
 
-  // 1. FATAL. Nothing below runs if the warehouse still expects the parcel.
-  try {
-    await cancelAmphoraReturn(amphoraOrderIdFromShopifyId(orderId));
-  } catch (error: any) {
-    // A self-booked return whose ticket was never opened has nothing for
-    // Amphora to cancel — createSelfBookedReturn alerts and continues when the
-    // create fails. Treating that 404 as fatal would trap the customer in a
-    // return that exists only on our side. Any other failure stays fatal: the
-    // warehouse still expecting a parcel is exactly what step 1 guards.
-    const missing = error?.response?.status === 404;
-    if (!((order as any)?.returnMethod === "SELF" && missing)) {
-      console.error(
-        `Cancel aborted for ${orderId}: Amphora would not cancel the return:`,
-        describeError(error)
-      );
-      // Nothing moved: settlement may have it back.
-      await giveBack();
-      return refuse("carrier-cancel-failed");
-    }
-    console.warn(
-      `Order ${orderId}: no Amphora ticket to cancel for a self-booked return — continuing.`
-    );
-  }
-
-  // 2. Each submission's OWN Shopify return. Continue on failure — an open
-  //    Shopify return is an ops problem, and stopping here would leave the
-  //    customer with no return and no money.
-  for (const member of members) {
-    const cancelled = await cancelShopifyReturn(member.returnId);
-    if (!cancelled.success) {
-      await alertOps(
-        `Shopify return ${member.returnId} still open after cancellation (${(order as any).orderNumber})`,
-        `Order ${orderId} (submission ${member.submission.id}) was cancelled by the customer and refunded, ` +
-          `but returnCancel failed:\n${JSON.stringify(cancelled.errors)}\n\n` +
-          `Close it by hand, or an admin validating it later will refund the garment too.`
-      );
-    }
-  }
-
-  // 3. Each submission's OWN payment, keyed by its own id: a retry of the same
-  //    cancellation reuses each key, and no payment is refunded on another's
-  //    behalf. `not-found` is not a failure: a free return had nothing to refund.
-  for (const member of members) {
-    if (member.payment.kind === "none") continue;
-    const paymentIntent =
-      member.payment.kind === "intent" ? member.payment.paymentIntent : (order as any).stripePaymentIntent;
-    const refund = await refundOrderPayment(
-      { id: orderId, email: (order as any).email, stripePaymentIntent: paymentIntent },
-      member.submission.id
-    );
-    if (!refund.refunded && refund.reason === "error") {
-      await alertOps(
-        `Refund FAILED after cancelling ${(order as any).orderNumber}`,
-        `Order ${orderId} (submission ${member.submission.id}) was cancelled at the customer's request and ` +
-          `their return is gone, but the refund did not go through. Refund them by hand in Stripe.\n\n` +
-          // Step 4 clears `stripe_payment_intent` from the order row; the
-          // submission keeps its own.
-          `Payment intent: ${paymentIntent || "not stored — find the Checkout Session by " +
-            `customer_email ${(order as any).email} and metadata.id ${orderId}`}`
-      );
-    }
-  }
-
-  // 4. Clean slate — they can start a fresh return immediately.
-  //
-  // Guarded because it is two separate updates and the customer's money has
-  // already moved. A throw escaping here would skip step 5 as well: no email,
-  // no alert, and a row still `confirmed` with a `return_id` for a Shopify
-  // return that no longer exists — a phantom live return on the dashboard that
-  // an admin would settle, refunding the garment on top of the fee.
-  try {
-    await finishCancellation(orderId, submissions);
-  } catch (error: any) {
+  // 1. The submission's OWN Amphora return, by the id Amphora gave us and we
+  //    stored — never derived from the order (#313313) — in the parcel the
+  //    command froze at its claim (cm-plan Q2), never a later one.
+  const found = (await storedAmphoraReturns(orderId, [sub.id], { registrationId: command.registration_id })).get(sub.id);
+  if (found?.kind !== "stored" && found?.kind !== "none") {
+    const why = `the Amphora return to cancel is not known from our data (${found?.kind === "missing" ? found.why : "not read"})`;
+    await refuseCustomerCancel(orderId, command, why);
     await alertOps(
-      `Order rows NOT reset after cancelling ${(order as any).orderNumber}`,
-      `Order ${orderId} was cancelled at the customer's request and refunded, but ` +
-        `finishCancellation threw:\n${describeError(error)}\n\n` +
-        `The order and/or its lines may still carry confirmed = true and a return_id for a ` +
-        `Shopify return that is already cancelled, so the dashboard may show a PHANTOM live ` +
-        `return. Its submission stays held by cancellation, so settlement will not pay it; ` +
-        `the recovery cron alerts on it after an hour. Clear the rows by hand.`
+      `Cancellation REFUSED — no stored Amphora return (${(order as any)?.orderNumber})`,
+      `A customer asked to cancel submission ${sub.id} on order ${orderId}. Nothing was cancelled or refunded: ${why}.\n\n` +
+        `Find the return in Amphora by this order, then cancel by hand.`
     );
+    return refuse("carrier-cancel-failed");
+  }
+  const sent = await dispatchCustomerCancel(orderId, command, { shopifyReturnId: member.returnId }, {
+    returnId: found.kind === "stored" ? found.returnId : null,
+  });
+  if (sent.kind !== "confirmed") {
+    console.error(`Cancel of ${orderId}/${sub.id} (command ${command.id}): ${sent.kind}: ${sent.detail}`);
+    // rejected / refused: nothing moved and the hold is released. unknown /
+    // lost: the command holds it and ops decide (the transition alerted).
+    return refuse(sent.kind === "rejected" || sent.kind === "refused" ? "carrier-cancel-failed" : "needs-support");
   }
 
-  // 5. Tell them, in the language they used.
-  await sendCancellationEmail(order as any);
-
-  return ok({});
-}
-
-/**
- * Best effort. The cancellation is already done and correct; failing to
- * announce it must not report failure to a customer whose return is gone.
- */
-async function sendCancellationEmail(order: {
-  email: string;
-  locale?: string | null;
-  orderNumber: string;
-}): Promise<void> {
-  const t = dictionaries[readEmailLocale(order.locale)];
+  // 2. The follow-up. The refunds are owed since the confirmation; a failure
+  //    here is settlement-recovery's to resume, never the customer's.
+  let reports: RefundReport[];
   try {
-    // Inside the try: an environment with no Postmark is logged below like
-    // any other failed send, never skipped in silence.
-    const token = postmarkEnv().serverToken;
-    await axios.post(
-      POSTMARK_API_URL,
-      {
-        From: "hello@shamelesscollective.com",
-        To: order.email,
-        Subject: `${t.cancel.emailSubject} ${order.orderNumber}`,
-        TextBody: `${t.cancel.emailBody}\n\n${t.cancel.emailLabelWarning}`,
-        MessageStream: "outbound",
+    const done = await followUpCustomerCancel(orderId, command.id, {
+      shopifyCancel: async (gid) => {
+        const r = await cancelShopifyReturn(gid);
+        return { ok: r.success, detail: r.success ? undefined : JSON.stringify(r.errors) };
       },
-      {
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-          "X-Postmark-Server-Token": token,
-        },
-      }
-    );
-  } catch (error: any) {
-    console.error(`Cancellation email failed for ${order.orderNumber}:`, describeError(error));
+      startNotice: (order, effectId) => startEffectDispatch(order, effectId),
+    });
+    reports = done.refunds;
+  } catch (error) {
+    console.error(`Cancel of ${orderId}/${sub.id} (command ${command.id}) confirmed; follow-up left to recovery:`, describeError(error));
+    return ok({ refunds: member.payments.map(() => ({ state: "pending" as const })) });
   }
+  reports.forEach((r) =>
+    console.log(`[cancel ${orderId}/${sub.id}] refund of payment ${r.paymentId}: ${r.state}${r.detail ? ` (${r.detail})` : ""}`)
+  );
+  return ok({ refunds: reports.map((r) => ({ state: publicState(r) })) });
 }

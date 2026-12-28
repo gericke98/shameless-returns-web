@@ -1,51 +1,163 @@
-// L3 — admission: read the agreement and the Shopify facts, plan every effect
-// the admitted lines require, and write them in ONE statement
-// (lib/settlement/ledger.ts `insertAdmission`).
+// L3 — admission, in two halves (F4 cutover M3-A, R2-2, R2-3, D2-A, D3-A):
+//
+//   prepareAdmission  a pure READ: the agreement, the ledger, the Shopify facts,
+//                     the receipt coverage (from the caller's evidence view:
+//                     stored facts, or a dry run's projection of this run's
+//                     observation) and Amphora's stock — then the plan. It
+//                     writes nothing and dispatches nothing, so a manual dry
+//                     run calls exactly this and reports the real decision.
+//   commitAdmission   the guarded, non-interactive commit (ledger.ts
+//                     insertAdmission / insertHold): it re-decides every
+//                     ownership predicate, the observation's fact versions,
+//                     the receipt and the run's cap under the locks, and
+//                     records the admission under an id chosen BEFORE the
+//                     commit. A lost fence is a typed `contention`, never a
+//                     second attempt; an answer lost after COMMIT is resolved
+//                     from that id's record.
+//
+// `admit` = prepare (stored view) + commit, then the stock-hold releases the
+// commit inserted are started (dispatch only after the commit is known).
 //
 // Admission is the only step the auto-approve gate, its cap and
 // AUTO_APPROVE_ENABLED govern; running admitted operations (lib/settlement/
 // run.ts) is not gated.
 //
-// FX: a blocking hold, or an operator holding the submission, stops it first.
-// When the exchange op will be NEWLY planned, Amphora must cover it (§#4 (d)):
-// short → a hold and its alert on the admission fence, no operation planned;
-// unreadable → held for this run only (transient; the cron reports it).
-//
 // NOT "use server".
 import { randomBytes, randomUUID } from "node:crypto";
-import { eq, inArray } from "drizzle-orm";
-import db from "@/db/drizzle";
+import { eq, inArray, sql } from "drizzle-orm";
+import db, { readQuery } from "@/db/drizzle";
 import { orders, productsOrder } from "@/db/schema";
-import { readPaymentRoot } from "@/lib/server/replacementOrder";
+import { readPaymentRoot, type PaymentRoot } from "@/lib/server/replacementOrder";
 import { readPayingOrder, readReturnFacts } from "./facts";
 import {
+  type AdmissionGuard,
+  admissionRecord,
   approvalsOf,
+  firstDisposition,
   holdOf,
+  type HoldCause,
   insertAdmission,
   insertHold,
   loadSubmission,
-  operationsOf,
-  standingReconciliations,
-  type Approval,
   type NewOperation,
+  type ObservationAuthority,
+  operationsOf,
+  type RunSlot,
+  runAdmissionCount,
   type ShortfallDetail,
-  type SubmissionForAdmission,
-  type SubmissionLineRow,
+  slotRefused,
+  standingReconciliations,
 } from "./ledger";
 import { exchangeCoverage } from "./stockGate";
-import { planAdmission, type PayingOrder, type ReturnFacts } from "./plan";
-import { legacyRefusalOf } from "./legacy";
-import { observed, returnEvidence, type EvidenceGap, type EvidenceRead } from "./legacyTerms";
-import type { Operation } from "./types";
-import { stockFailureReason, type Assessment, type DemandLine } from "@/lib/stockCoverage";
-import type { WriteCapability } from "@/lib/server/identity";
+import { stockFailureReason, type StockFailure } from "@/lib/stockCoverage";
+import { receiptCoverage, reservationOf, type LineCoverage, type ReceiptOutcome } from "@/lib/parcels/receipt";
+import { planAdmission, renderPlanRefusal, type PayingOrder, type PlanRefusal, type ReturnFacts, type ReturnSubject } from "./plan";
+import type { VerifiedOrderId, WriteCapability } from "@/lib/server/identity";
+import { BudgetExhausted, type Budget } from "@/lib/budget";
+import { isSettlementEligible } from "@/lib/submissionStates";
+import { collectionAskInFlight } from "@/lib/collection/predicates";
+import { describeError } from "@/lib/describeError";
 
-export type AdmitOutcome =
-  | { ok: true; admitted: number[] }
-  /** `holdId`: the settlement hold that refused (an existing one, or the
-   *  stock-short hold this call wrote). That hold raised its own durable alert
-   *  (`settlement-held:<id>`), so a caller must not re-announce the refusal. */
-  | { ok: false; held: string; holdId: string | null };
+/**
+ * Why admission did not admit — typed at its producer (R2-3, P1-3). Strings
+ * exist only at presentation (`renderRefusal`); nothing parses them back.
+ */
+export type AdmissionRefusal =
+  | { kind: "no-submission" }
+  | { kind: "not-accepted"; state: string }
+  | { kind: "cancelling" }
+  /** Change-method R3-7: a method change's sends are in flight. */
+  | { kind: "method-change" }
+  /** cm-plan N1 R2-3: the submission's parcel's collection ask is in flight. */
+  | { kind: "collection-ask" }
+  /** FX §#7 / A2: a hold blocks the submission (open, or resolved by hand: `resolution` manual). */
+  | { kind: "settlement-hold"; holdId: string; cause: HoldCause; resolution: "manual" | null }
+  | { kind: "taken-by-hand" }
+  | { kind: "reconciliation"; state: string; productsorderId: number }
+  | { kind: "disposed"; disposition: string; productsorderId: number }
+  | { kind: "no-order" }
+  /** A Shopify read that failed: a return, the paying order, or the return the plan needed for the exchange or the residual. */
+  | { kind: "shopify-unreadable"; read: ShopifyRead }
+  /** R3-1: an approved money-only line on a closed/processed return whose goods hold no reservation. */
+  | { kind: "closed-without-reservation"; registrationId: string | null; sku: string | null; productsorderId: number }
+  | { kind: "receipt"; outcome: ReceiptOutcome; registrationId: string | null; sku: string | null; productsorderId: number }
+  /**
+   * R2-8: the payment root could not be established — PROVEN invalid (the
+   * stored `exchange_of` links form a cycle: complete evidence, a decision)
+   * or unreadable (a database read failed: evidence not obtained). The
+   * refusal is the same; the evidence differs.
+   */
+  | { kind: "root-unresolvable"; root: Exclude<PaymentRoot, { kind: "resolved" }> }
+  | { kind: "refund-parents"; count: number }
+  /** planAdmission's own refusal, typed (lib/settlement/plan.ts). */
+  | { kind: "plan"; refusal: Exclude<PlanRefusal, { kind: "return-facts-missing" }> }
+  /** F4-3 R2-9: the run's budget is spent; nothing was written. */
+  | { kind: "budget-exhausted" }
+  | { kind: "stock-unreadable"; failure: StockFailure }
+  /** FX §#4 (d): Amphora short — the hold this commit recorded. */
+  | { kind: "stock-short"; holdId: string }
+  /** F1: the facts the gate decided from are not the facts under the lock. */
+  | { kind: "observation-changed" }
+  | { kind: "reservation-missing"; productsorderId: number }
+  /** D2-A: the run already committed its cap of admissions. */
+  | { kind: "cap-reached" }
+  /** The submission's fence moved between prepare and commit (another admission or hold). No retry. */
+  | { kind: "contention" };
+
+/** The refusal as the dashboard and the ledger's line status have always shown it. */
+export function renderRefusal(r: AdmissionRefusal): string {
+  switch (r.kind) {
+    case "no-submission":
+    case "cancelling":
+    case "method-change":
+    case "collection-ask":
+    case "taken-by-hand":
+    case "no-order":
+    case "root-unresolvable":
+    case "budget-exhausted":
+    case "observation-changed":
+    case "cap-reached":
+      return r.kind;
+    case "not-accepted":
+      return `not-accepted:${r.state}`;
+    case "settlement-hold":
+      return r.resolution === "manual" ? `resolved-by-hand:${r.holdId}` : `${r.cause}:${r.holdId}`;
+    case "reconciliation":
+      return `reconciliation-${r.state}:${r.productsorderId}`;
+    case "disposed":
+      return `disposed:${r.disposition}:${r.productsorderId}`;
+    case "shopify-unreadable":
+      return `shopify-unreadable:${shopifySubject(r.read)}`;
+    case "closed-without-reservation":
+      return `receipt:closed_in_shopify_with_payable_lines:${r.registrationId ?? "-"}:${r.sku ?? "-"}:${r.productsorderId}`;
+    case "receipt":
+      return `receipt:${r.outcome}:${r.registrationId ?? "-"}:${r.sku ?? "-"}:${r.productsorderId}`;
+    case "refund-parents":
+      return `refund-parents:${r.count}`;
+    case "plan":
+      return renderPlanRefusal(r.refusal);
+    case "stock-unreadable":
+      return `stock-unreadable:${stockFailureReason(r.failure)}`;
+    case "stock-short":
+      return `stock-short:${r.holdId}`;
+    case "reservation-missing":
+      return `reservation-missing:${r.productsorderId}`;
+    case "contention":
+      return "admission-contended";
+    default:
+      return unreachable(r);
+  }
+}
+
+function unreachable(x: never): never {
+  throw new Error(`admission: unhandled value ${JSON.stringify(x)}`);
+}
+
+/** Which Shopify read failed: explicit data (D9-A), never a parsed string. */
+export type ShopifyRead = ReturnSubject | { kind: "paying-order"; orderId: string };
+
+const shopifySubject = (r: ShopifyRead): string =>
+  r.kind === "return" ? r.returnId : r.kind === "paying-order" ? `order-${r.orderId}` : r.kind;
 
 /** 16 characters from an unambiguous alphabet: the gift card's code, frozen at admission. */
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -78,327 +190,165 @@ export function expandAdmission(
 }
 
 /**
- * Where the agreement being admitted comes from (plan 2026-12-14, D3):
- *   · `persisted` — an accepted submission in the ledger, the only source
- *     `admit` writes from;
- *   · `prospective-legacy` — rows confirmed before submissions existed, that
- *     no accepted submission owns. Since D4 = A (plan 2026-12-15 rev 4, W1)
- *     nothing records one: they get `submissionForRow`'s own DB-only
- *     classification (lib/settlement/legacy.ts `legacyRefusalOf`) — a basket
- *     hold, or `legacy-unapproved` — never valued, with no evidence read and
- *     no demand. Read-only previews only.
+ * Where prepare reads the goods' coverage from (R2-3): the stored facts
+ * (armed, and every manual path), or a dry run's projection of this run's
+ * observation (lib/parcels/receipt.ts projectedCoverage) — the same SQL
+ * definition over the facts the observation would write.
  */
-export type AgreementSource =
-  | { kind: "persisted"; submissionId: string }
-  | { kind: "prospective-legacy"; orderId: string; rowIds: readonly number[] };
+export type AdmissionView = { coverage(pos: readonly number[]): Promise<LineCoverage[]> };
+export const STORED_VIEW: AdmissionView = { coverage: receiptCoverage };
 
-/** What admission would do, decided on the evidence read now, before any write. */
-export type PreparedAdmission =
+/** What prepare decided: nothing written. */
+export type Prepared =
+  | { kind: "refused"; submissionId: string; refusal: AdmissionRefusal }
+  /** FX §#4 (d): Amphora cannot cover the replacement — the commit records a hold. */
+  | { kind: "short"; submissionId: string; orderId: string; seenSeq: number; short: ShortfallDetail }
   | {
-      kind: "held";
-      reason: string;
-      /** The submission, when one exists. */
-      submissionId: string | null;
-      /**
-       * Exactly the rows this refusal is about (review F7): the rows asked OF
-       * THIS agreement. For a prospective source that is the asked rows inside
-       * the basket, or only the row the basket was looked up from when the
-       * refusal came before any basket was known — never rows of another
-       * Shopify return.
-       */
-      requested: number[];
-      /** The lines admission had expanded to before refusing; null when it refused before expanding. */
-      expanded: number[] | null;
-      /** Prospective: the rows the would-be legacy submission holds (its basket). */
-      basket: number[];
-      /** Every required read that came back without its evidence (review F1, Codex P0-1). */
-      gaps: EvidenceGap[];
-      /** Every evidence read admission made for this outcome, with its real window (Codex P2). */
-      reads: EvidenceRead[];
-      /** See `plan`. */
-      acceptedDemand: DemandLine[];
-      /**
-       * True when the refusal came from a stock check that simulated
-       * acceptance now (a prospective legacy submission whose stock read
-       * failed); false for every other refusal.
-       */
-      stockSimulated: boolean;
-      /** The hold that refuses it (blocking, or resolved by hand), by id (review F2); null for any other refusal. */
-      holdId: string | null;
-    }
-  | {
-      kind: "stock-short";
-      submissionId: string | null;
+      kind: "ready";
+      submissionId: string;
+      orderId: string;
+      /** The `admission_seq` this decision was prepared on: the commit's fence. */
       seenSeq: number;
-      /** The hold that would be proposed: Amphora cannot cover the replacement. */
-      short: ShortfallDetail;
-      requested: number[];
-      expanded: number[];
-      basket: number[];
-      /** True for a prospective source: the stock check simulates acceptance now. */
-      stockSimulated: boolean;
-      gaps: EvidenceGap[];
-      reads: EvidenceRead[];
-      acceptedDemand: DemandLine[];
-    }
-  | {
-      kind: "plan";
-      submissionId: string | null;
-      /** The admission fence the writes would be conditioned on. */
-      seenSeq: number;
+      /** Every row the admission covers (the expanded unit), as reported. */
+      admitted: number[];
+      /** Rows whose goods it reserves. */
+      rows: number[];
+      /** Money-only rows that must already hold a reservation. */
+      reservedOnly: number[];
       ops: NewOperation[];
       reverseFulfillment: Array<{ productsorder_id: number; rfo: string }>;
-      requested: number[];
-      /** The lines admitted: requested plus the exchange siblings `expandAdmission` adds. */
-      expanded: number[];
-      basket: number[];
-      /** The operations the ledger already holds for the submission. */
-      existing: Operation[];
-      stockSimulated: boolean;
-      /** Required reads that answered without their evidence even though a plan was made. */
-      gaps: EvidenceGap[];
-      reads: EvidenceRead[];
-      /**
-       * Prospective only: the open replacement demand the legacy submission
-       * adds once `submissionForRow` records it — whatever admission then
-       * decides (an accepted submission's demand stays open while it is held).
-       * Empty for a persisted source (already in the ledger) and for a basket
-       * that would not be recorded.
-       */
-      acceptedDemand: DemandLine[];
     };
 
-type OrderRow = typeof orders.$inferSelect;
+async function collectionAskHolds(submissionId: string): Promise<boolean> {
+  const result: any = await readQuery(sql`
+    SELECT 1 FROM return_shipments sh
+     WHERE sh.submission_id = ${submissionId} AND sh.registration_id IS NOT NULL
+       AND ${collectionAskInFlight(sql`sh.registration_id`)}`);
+  return (result?.rows ?? result ?? []).length > 0;
+}
 
 /**
- * The read part of admission: every check, every Shopify and Amphora read and
- * the plan `admit` would write, stopping before the writes. `admit` is this
- * plus `insertHold`/`insertAdmission`, so a preview and an armed run decide
- * the same thing on the same evidence.
+ * Prepare an admission: READ ONLY. One Budget from the caller's first line
+ * runs through every Shopify read and the stock read; spent →
+ * `budget-exhausted`, nothing decided (a wait).
  */
-export type PrepareOptions = {
-  /**
-   * Told of every evidence call as it ends (Codex P2), independently of how
-   * the preparation ends: a preparation that throws after a read still
-   * reports that read here. The outcome's own `reads` lists the same calls.
-   */
-  observe?: (read: EvidenceRead) => void;
-};
-
 export async function prepareAdmission(
-  source: AgreementSource,
+  submissionId: string,
   requested: readonly number[],
-  options: PrepareOptions = {}
-): Promise<PreparedAdmission> {
-  const asked = Array.from(new Set(requested)).sort((a, b) => a - b);
-  if (source.kind === "prospective-legacy") return prepareProspective(source, asked);
+  view: AdmissionView = STORED_VIEW,
+  budget?: Budget
+): Promise<Prepared> {
+  try {
+    return await prepareWithin(submissionId, requested, view, budget);
+  } catch (error) {
+    if (error instanceof BudgetExhausted) return { kind: "refused", submissionId, refusal: { kind: "budget-exhausted" } };
+    throw error;
+  }
+}
 
-  const submissionId = source.submissionId;
-  const held = (
-    reason: string,
-    basket: number[] = [],
-    expanded: number[] | null = null,
-    holdId: string | null = null
-  ): PreparedAdmission => ({
-    kind: "held",
-    reason,
-    submissionId,
-    requested: asked,
-    expanded,
-    basket,
-    gaps: [],
-    reads: [],
-    acceptedDemand: [],
-    stockSimulated: false,
-    holdId,
-  });
+async function prepareWithin(
+  submissionId: string,
+  requested: readonly number[],
+  view: AdmissionView,
+  budget: Budget | undefined
+): Promise<Prepared> {
+  const refused = (refusal: AdmissionRefusal): Prepared => ({ kind: "refused", submissionId, refusal });
   const loaded = await loadSubmission(submissionId);
-  if (!loaded) return held("no-submission");
+  if (!loaded) return refused({ kind: "no-submission" });
   const { submission, lines } = loaded;
-  const basket = lines.map((l) => l.productsorderId);
-  const heldIn = (reason: string, expanded: number[] | null = null, holdId: string | null = null) =>
-    held(reason, basket, expanded, holdId);
-  if (submission.state !== "accepted") return heldIn(`not-accepted:${submission.state}`);
-  if (submission.holder === "cancellation") return heldIn("cancelling");
-  // FX §#7 / A2: a hold blocks everything of the submission; one settled by
-  // hand blocks it forever.
+  if (!isSettlementEligible(submission.state)) return refused({ kind: "not-accepted", state: submission.state });
+  if (submission.holder === "cancellation") return refused({ kind: "cancelling" });
+  if (submission.holder === "method_change") return refused({ kind: "method-change" });
+  // An early read only; the commit's CAS decides under the locks.
+  if (await collectionAskHolds(submissionId)) return refused({ kind: "collection-ask" });
+  // FX §#7 / A2: a hold blocks everything of the submission; one settled by hand blocks it forever.
   const hold = await holdOf(submissionId);
   if (hold) {
-    return heldIn(hold.resolution === "manual" ? `resolved-by-hand:${hold.id}` : `${hold.cause}:${hold.id}`, null, hold.id);
+    return refused({ kind: "settlement-hold", holdId: hold.id, cause: hold.cause, resolution: hold.resolution === "manual" ? "manual" : null });
   }
-  if (submission.holder === "manual") return heldIn("taken-by-hand");
+  if (submission.holder === "manual") return refused({ kind: "taken-by-hand" });
 
   // Santi's approvals recorded with this submission (drizzle/0010).
   const approved = await approvalsOf(submissionId);
-  const admitIds = expandAdmission(lines, asked, new Set(approved.keys()));
+  const admitIds = expandAdmission(lines, requested, new Set(approved.keys()));
   // S3: the reconciliation found this line paid before the ledger, or left
   // it for a human. Either way no new obligation may be planned for it.
-  const reconciled = await standingReconciliations(
-    admitIds,
-    new Map(Array.from(approved, ([po, a]) => [po, a.basis]))
-  );
+  const reconciled = await standingReconciliations(admitIds, new Map(Array.from(approved, ([po, a]) => [po, a.basis])));
   if (reconciled.size > 0) {
     const [po, rec] = Array.from(reconciled)[0];
-    return heldIn(`reconciliation-${rec.state}:${po}`, admitIds);
+    return refused({ kind: "reconciliation", state: rec.state, productsorderId: po });
   }
+  // Codex F2: a row a human disposed is terminal; the CAS re-checks it under the locks.
+  const disposed = await firstDisposition(admitIds);
+  if (disposed) return refused({ kind: "disposed", disposition: disposed.disposition, productsorderId: disposed.productsorderId });
   const existing = await operationsOf(submissionId);
 
   const [order] = await db.select().from(orders).where(eq(orders.id, submission.orderId));
-  if (!order) return heldIn("no-order", admitIds);
+  if (!order) return refused({ kind: "no-order" });
   const rowList = admitIds.length
     ? await db.select().from(productsOrder).where(inArray(productsOrder.id, lines.map((l) => l.productsorderId)))
     : [];
-  return planFromAgreement({
-    submissionId,
-    submission,
-    lines,
-    asked,
-    admitIds,
-    approved,
-    existing,
-    order,
-    rowList,
-    basket,
-    coverage: (check) => exchangeCoverage(submission.id, check),
-    stockSimulated: false,
-    reads: [],
-    observe: options.observe,
-    acceptedDemand: [],
-  });
-}
-
-/**
- * Rows no accepted submission owns (D4 = A, plan rev 4.3 #8): the armed run's
- * own classification (`submissionForRow` → `legacyRefusalOf`), from the
- * database alone. A basket hold names only the row it was looked up from (no
- * basket is known); `legacy-unapproved` names the asked rows of that basket.
- * Never valued: no evidence read, no gap, no simulated or accepted demand.
- */
-async function prepareProspective(
-  source: { orderId: string; rowIds: readonly number[] },
-  asked: number[]
-): Promise<PreparedAdmission> {
-  const held = (reason: string, requested: number[], basket: number[]): PreparedAdmission => ({
-    kind: "held",
-    reason,
-    submissionId: null,
-    requested,
-    expanded: null,
-    basket,
-    gaps: [],
-    reads: [],
-    acceptedDemand: [],
-    stockSimulated: false,
-    holdId: null,
-  });
-  const first = source.rowIds[0];
-  if (first === undefined) return held("nothing-requested", [], []);
-  const refusal = await legacyRefusalOf(source.orderId, first);
-  if (!refusal.basket) return held(refusal.held, [first], []);
-  const basket = refusal.basket;
-  return held(refusal.held, asked.filter((id) => basket.includes(id)), basket);
-}
-
-async function planFromAgreement(input: {
-  /** The persisted submission's id; null for a prospective one (nothing to name). */
-  submissionId: string | null;
-  submission: SubmissionForAdmission;
-  lines: SubmissionLineRow[];
-  asked: number[];
-  admitIds: number[];
-  approved: ReadonlyMap<number, Approval>;
-  existing: Operation[];
-  order: OrderRow;
-  rowList: Array<typeof productsOrder.$inferSelect>;
-  basket: number[];
-  coverage: (lines: Array<{ variantGid: string; quantity: number }>) => Promise<Assessment>;
-  stockSimulated: boolean;
-  /** Evidence reads already made for this agreement (a prospective one's legacy terms). */
-  reads: EvidenceRead[];
-  /** The caller's sink for every evidence call this makes (PrepareOptions.observe). */
-  observe: ((read: EvidenceRead) => void) | undefined;
-  acceptedDemand: DemandLine[];
-}): Promise<PreparedAdmission> {
-  const { submission, lines, admitIds, approved, existing, order } = input;
-  const submissionId = input.submissionId;
-  // Every required read's missing evidence, whatever admission then decides,
-  // and every read's real window.
-  const gaps: EvidenceGap[] = [];
-  const reads: EvidenceRead[] = [...input.reads];
-  const observe = (r: EvidenceRead) => {
-    reads.push(r);
-    input.observe?.(r);
-  };
-  const held = (reason: string, gap: EvidenceGap | null = null, stockSimulated = false): PreparedAdmission => ({
-    kind: "held",
-    reason,
-    submissionId,
-    requested: input.asked,
-    expanded: admitIds,
-    basket: input.basket,
-    gaps: gap ? [...gaps, gap] : [...gaps],
-    reads: [...reads],
-    acceptedDemand: input.acceptedDemand,
-    stockSimulated,
-    holdId: null,
-  });
-  const rows = new Map(
-    input.rowList.map((r) => [r.id, { returnId: r.return_id ?? null, transactionId: r.transaction_id ?? null }])
-  );
+  const rows = new Map(rowList.map((r) => [r.id, { returnId: r.return_id ?? null, transactionId: r.transaction_id ?? null }]));
 
   const returns = new Map<string, ReturnFacts>();
   for (const returnId of Array.from(new Set(admitIds.map((id) => rows.get(id)?.returnId).filter(Boolean))) as string[]) {
-    const facts = await observed(observe, "shopify-return", [returnId], () => readReturnFacts(returnId), returnEvidence);
-    if (!facts.ok) return held(`shopify-unreadable:${returnId}`, { source: "shopify-return", id: returnId, gap: "unreadable" });
-    // Shopify answered without the return: the plan refuses it (as before);
-    // the evidence is missing, and says so.
+    const facts = await readReturnFacts(returnId, budget);
+    if (!facts.ok) return refused({ kind: "shopify-unreadable", read: { kind: "return", returnId } });
     if (facts.value) returns.set(returnId, facts.value);
-    else gaps.push({ source: "shopify-return", id: returnId, gap: "missing" });
+  }
+
+  // F4-4a §4 / R3-1: the goods. Every row of the expanded unit must be
+  // covered by its parcel's count (the view's), or already hold a
+  // reservation; the commit re-decides it under the parcel lock. A
+  // money-only approved payment (a closed or processed return, plan.ts) never
+  // reserves: it needs the reservation its goods already took.
+  const moneyOnly = admitIds.filter((po) => {
+    if (!approved.has(po)) return false;
+    const ret = returns.get(rows.get(po)?.returnId ?? "");
+    const rli = ret?.returnLines.get(String(lines.find((l) => l.productsorderId === po)?.returnLineItemId ?? ""));
+    return !ret || ret.status !== "OPEN" || (rli?.processedQuantity ?? 0) > 0;
+  });
+  const coverage = await view.coverage(admitIds);
+  for (const po of moneyOnly) {
+    const c = coverage.find((x) => x.productsorderId === po);
+    if (!(await reservationOf(po))) {
+      return refused({ kind: "closed-without-reservation", registrationId: c?.registrationId ?? null, sku: c?.sku ?? null, productsorderId: po });
+    }
+  }
+  const blocked = coverage.find((c) => !moneyOnly.includes(c.productsorderId) && c.outcome !== "covered");
+  if (blocked) {
+    return refused({
+      kind: "receipt",
+      outcome: blocked.outcome,
+      registrationId: blocked.registrationId,
+      sku: blocked.sku,
+      productsorderId: blocked.productsorderId,
+    });
   }
 
   // The payment a refund outside a returnProcess goes against: the root's
-  // largest settled payment for a replacement order (as refundSourceFor
-  // resolves it), the rows' stored parent for an ordinary one. An approved
-  // legacy payment is always outside a returnProcess (lib/settlement/plan.ts).
+  // largest settled payment for a replacement order, the rows' stored parent
+  // for an ordinary one. An approved legacy payment is always outside a
+  // returnProcess (lib/settlement/plan.ts).
   let paying: PayingOrder | null = null;
   const isReplacement = !!order.exchangeOf;
   const needsPaying =
-    submission.tender === "refund" &&
-    (isReplacement || submission.residualCents > 0 || admitIds.some((id) => approved.has(id)));
+    submission.tender === "refund" && (isReplacement || submission.residualCents > 0 || admitIds.some((id) => approved.has(id)));
   if (needsPaying) {
     let payingOrderId = order.id;
     let parent: string | null = null;
     if (isReplacement) {
-      // A cycle is a proven invalid relationship: complete evidence, a
-      // decision, no gap. A failed database read of a link is evidence not
-      // read. The armed refusal is the same hold either way.
-      const root = await observed(observe, "db-payment-root", [String(order.id)], () => readPaymentRoot(order.id), (r) =>
-        r.kind === "unreadable" ? "incomplete" : "complete"
-      );
-      if (root.kind === "proven-invalid") return held("root-unresolvable");
-      if (root.kind === "unreadable") {
-        return held("root-unresolvable", { source: "db-payment-root", id: String(order.id), gap: "unreadable" });
-      }
+      const root = await readPaymentRoot(order.id);
+      if (root.kind !== "resolved") return refused({ kind: "root-unresolvable", root });
       payingOrderId = root.orderId;
     } else {
-      const parents = new Set(
-        lines.map((l) => rows.get(l.productsorderId)?.transactionId).filter(Boolean) as string[]
-      );
-      if (parents.size !== 1) return held(`refund-parents:${parents.size}`);
+      const parents = new Set(lines.map((l) => rows.get(l.productsorderId)?.transactionId).filter(Boolean) as string[]);
+      if (parents.size !== 1) return refused({ kind: "refund-parents", count: parents.size });
       parent = Array.from(parents)[0];
     }
-    const read = await observed(observe, "shopify-paying-order", [String(payingOrderId)], () => readPayingOrder(payingOrderId, parent), (r) =>
-      r.ok && r.value ? "complete" : "incomplete"
-    );
-    if (!read.ok) {
-      return held(`shopify-unreadable:order-${payingOrderId}`, {
-        source: "shopify-paying-order",
-        id: String(payingOrderId),
-        gap: "unreadable",
-      });
-    }
+    const read = await readPayingOrder(payingOrderId, parent, budget);
+    if (!read.ok) return refused({ kind: "shopify-unreadable", read: { kind: "paying-order", orderId: payingOrderId } });
     paying = read.value;
-    if (!paying) gaps.push({ source: "shopify-paying-order", id: String(payingOrderId), gap: "missing" });
   }
 
   const plan = planAdmission({
@@ -415,84 +365,254 @@ async function planFromAgreement(input: {
     newId: randomUUID,
     newGiftCardCode,
   });
-  if (!plan.ok) return held(plan.held);
+  if (!plan.ok) {
+    const r = plan.refusal;
+    return refused(r.kind === "return-facts-missing" ? { kind: "shopify-unreadable", read: r.subject } : { kind: "plan", refusal: r });
+  }
 
   // FX §#4 (d): the replacement order is about to be planned — Amphora must
   // cover exactly the lines it freezes, net of earlier-accepted promises.
   const exchange = plan.ops.find((o) => o.kind === "exchange_order");
   if (exchange && exchange.request.kind === "exchange_order") {
-    const lines = exchange.request.check.lines;
-    const asked = Array.from(new Set(lines.map((l) => l.variantGid))).sort();
-    const coverage = await observed(observe, "amphora-stock", asked, () => input.coverage(lines), (c) =>
-      c.kind === "unreadable" ? "incomplete" : "complete"
+    const stock = await exchangeCoverage(
+      submission.id,
+      exchange.request.check.lines.map((l) => ({ variantGid: l.variantGid, quantity: l.quantity, productsorderId: l.sourceProductsorderId })),
+      budget
     );
-    if (coverage.kind === "unreadable") {
-      return held(
-        `stock-unreadable:${stockFailureReason(coverage.failure)}`,
-        { source: "amphora-stock", variants: asked, gap: "unreadable", failure: coverage.failure },
-        // The check that failed was the simulated one (Codex P1 provenance).
-        input.stockSimulated
-      );
-    }
-    if (coverage.kind === "short") {
-      return {
-        kind: "stock-short",
-        submissionId,
-        seenSeq: submission.admissionSeq,
-        short: coverage.short,
-        requested: input.asked,
-        expanded: admitIds,
-        basket: input.basket,
-        stockSimulated: input.stockSimulated,
-        gaps,
-        reads,
-        acceptedDemand: input.acceptedDemand,
-      };
+    if (stock.kind === "unreadable" && stock.failure.kind === "budget-exhausted") return refused({ kind: "budget-exhausted" });
+    if (stock.kind === "unreadable") return refused({ kind: "stock-unreadable", failure: stock.failure });
+    if (stock.kind === "short") {
+      return { kind: "short", submissionId, orderId: submission.orderId, seenSeq: submission.admissionSeq, short: stock.short };
     }
   }
 
   return {
-    kind: "plan",
+    kind: "ready",
     submissionId,
+    orderId: submission.orderId,
     seenSeq: submission.admissionSeq,
+    admitted: admitIds,
+    rows: admitIds.filter((po) => !moneyOnly.includes(po)),
+    reservedOnly: moneyOnly,
     ops: plan.ops,
     reverseFulfillment: plan.reverseFulfillment,
-    requested: input.asked,
-    expanded: admitIds,
-    basket: input.basket,
-    existing,
-    stockSimulated: input.stockSimulated,
-    gaps,
-    reads,
-    acceptedDemand: input.acceptedDemand,
   };
 }
 
-export async function admit(cap: WriteCapability, submissionId: string, requested: readonly number[]): Promise<AdmitOutcome> {
-  // One retry on a lost admission_seq race; a cancellation is final.
-  for (let round = 0; round < 2; round += 1) {
-    const prepared = await prepareAdmission({ kind: "persisted", submissionId }, requested);
-    if (prepared.kind === "held") return { ok: false, held: prepared.reason, holdId: prepared.holdId };
-    if (prepared.kind === "stock-short") {
-      // FX §#4 (d): short → a hold and its alert on the admission fence.
-      const recorded = await insertHold(cap, {
-        submissionId,
-        seenSeq: prepared.seenSeq,
-        short: prepared.short,
-      });
-      if (recorded.held) return { ok: false, held: `stock-short:${recorded.holdId}`, holdId: recorded.holdId };
-      continue; // the fence moved: read again
-    }
+/** D2-A: the identity a commit is made under, chosen before it. */
+export type CommitIdentity = {
+  admissionId: string;
+  runId: string;
+  /** R1-A2: the run's slot this commit spends (auto-approve); none on manual paths. */
+  slot?: RunSlot;
+  /** F1: an automatic admission's observation authority (none for manual paths). */
+  authority?: ObservationAuthority;
+};
 
-    const written = await insertAdmission(cap, {
+export type Committed =
+  | {
+      kind: "admitted";
+      admissionId: string;
+      runId: string;
+      submissionId: string;
+      orderId: string;
+      /** The rows this admission covers. */
+      admitted: number[];
+      operationIds: string[];
+      /** Stock-hold releases to start AFTER the commit. Empty when read back: lifecycle recovery starts them. */
+      releases: string[];
+      /** Admissions committed under this run, this one included. */
+      runAdmissions: number;
+      /** D2-A: the commit's answer was lost; this was read back from the admission's record. */
+      readBack: boolean;
+    }
+  | { kind: "refused"; submissionId: string; refusal: AdmissionRefusal; runAdmissions: number | null }
+  /**
+   * R1-A2: the commit threw and its record is not visible. That proves
+   * nothing: a transaction still in flight is invisible too, and may yet
+   * commit. Its slot stays SPENT (the caller never gives it to another
+   * admission); if it committed, settlement recovery runs its operations.
+   */
+  | { kind: "commit-unknown"; submissionId: string; admissionId: string; error: string };
+
+/** A commit whose answer was lost AND whose record could not be read: the caller must stop (D2-A). */
+export class AdmissionCommitUnknown extends Error {
+  constructor(readonly admissionId: string, readonly readError: unknown) {
+    super(`admission ${admissionId}: commit outcome unknown and its record unreadable (${describeError(readError)})`);
+  }
+}
+
+/**
+ * The guarded commit of a prepared admission (D3-A: F4's existing
+ * non-interactive transaction). `short` records the stock hold on the same
+ * fence; `ready` writes the admission, its record and its operations. Nothing
+ * is dispatched here.
+ */
+export async function commitAdmission(
+  cap: WriteCapability,
+  prepared: Extract<Prepared, { kind: "ready" | "short" }>,
+  identity: CommitIdentity
+): Promise<Committed> {
+  const submissionId = prepared.submissionId;
+  if (prepared.kind === "short") {
+    const recorded = await insertHold(cap, { submissionId, seenSeq: prepared.seenSeq, short: prepared.short });
+    // A lost fence: the submission moved since prepare — contention, read again next run.
+    return {
+      kind: "refused",
+      submissionId,
+      refusal: recorded.held ? { kind: "stock-short", holdId: recorded.holdId } : { kind: "contention" },
+      runAdmissions: null,
+    };
+  }
+  let written;
+  try {
+    written = await insertAdmission(cap, {
+      admissionId: identity.admissionId,
+      runId: identity.runId,
+      slot: identity.slot,
       submissionId,
       seenSeq: prepared.seenSeq,
+      rows: prepared.rows,
+      reservedOnly: prepared.reservedOnly,
       ops: prepared.ops,
       reverseFulfillment: prepared.reverseFulfillment,
+      authority: identity.authority,
     });
-    if (written.admitted) return { ok: true, admitted: prepared.expanded };
+  } catch (error) {
+    // R1-A2: the server's definitive answer that this run's slot is not
+    // ours to spend — nothing of this admission committed.
+    if (slotRefused(error)) return { kind: "refused", submissionId, refusal: { kind: "cap-reached" }, runAdmissions: null };
+    return resolveUncertainCommit(prepared, identity, error);
   }
-  const after = await loadSubmission(submissionId);
-  if (after?.submission.holder === "cancellation") return { ok: false, held: "cancelling", holdId: null };
-  return { ok: false, held: "admission-contended", holdId: null };
+  if (written.admitted) {
+    return {
+      kind: "admitted",
+      admissionId: identity.admissionId,
+      runId: identity.runId,
+      submissionId,
+      orderId: prepared.orderId,
+      admitted: prepared.admitted,
+      operationIds: written.operationIds,
+      releases: written.releases,
+      runAdmissions: written.runAdmissions,
+      readBack: false,
+    };
+  }
+  return { kind: "refused", submissionId, refusal: refusalOfGuard(written.guard), runAdmissions: written.runAdmissions };
+}
+
+function refusalOfGuard(g: AdmissionGuard): AdmissionRefusal {
+  switch (g.kind) {
+    case "holder":
+      if (g.holder === "cancellation") return { kind: "cancelling" };
+      if (g.holder === "method_change") return { kind: "method-change" };
+      if (g.holder === "manual") return { kind: "taken-by-hand" };
+      throw new Error(`admission: unknown holder ${g.holder}`);
+    case "receipt":
+      return {
+        kind: "receipt",
+        outcome: g.outcome as ReceiptOutcome,
+        registrationId: g.registrationId,
+        sku: g.sku,
+        productsorderId: g.productsorderId,
+      };
+    case "cap-reached":
+      return { kind: "cap-reached" };
+    case "not-accepted":
+    case "settlement-hold":
+    case "disposed":
+    case "observation-changed":
+    case "collection-ask":
+    case "reservation-missing":
+    case "contention":
+      return g;
+    default:
+      return unreachable(g);
+  }
+}
+
+/**
+ * D2-A: the commit threw — before sending, mid-flight, or after COMMIT with
+ * its answer lost. The admission's own record decides only what it can:
+ * present → this admission committed (its operations from the record);
+ * absent → UNKNOWN (R1-A2: an in-flight transaction is invisible to this
+ * read, and may still commit). An unreadable record stops the caller.
+ */
+async function resolveUncertainCommit(
+  prepared: Extract<Prepared, { kind: "ready" }>,
+  identity: CommitIdentity,
+  error: unknown
+): Promise<Committed> {
+  let record;
+  let runAdmissions: number;
+  try {
+    record = await admissionRecord(identity.admissionId);
+    runAdmissions = await runAdmissionCount(identity.runId);
+  } catch (readError) {
+    throw new AdmissionCommitUnknown(identity.admissionId, readError);
+  }
+  if (!record) return { kind: "commit-unknown", submissionId: prepared.submissionId, admissionId: identity.admissionId, error: describeError(error) };
+  return {
+    kind: "admitted",
+    admissionId: record.admissionId,
+    runId: record.runId,
+    submissionId: record.submissionId,
+    orderId: prepared.orderId,
+    admitted: prepared.admitted,
+    operationIds: record.operationIds,
+    releases: [],
+    runAdmissions,
+    readBack: true,
+  };
+}
+
+/**
+ * Exchange reservation plan R3-2: start the stock-hold releases an admission
+ * inserted — only after its commit is known. A caller without a credential
+ * (or a release whose start fails) leaves them to lifecycle recovery.
+ */
+export async function startReleases(
+  mintOrder: (orderId: string) => VerifiedOrderId,
+  committed: Extract<Committed, { kind: "admitted" }>
+): Promise<void> {
+  if (committed.releases.length === 0) return;
+  const { startEffectDispatch } = await import("@/lib/lifecycle/run");
+  for (const effectId of committed.releases) {
+    try {
+      await startEffectDispatch(mintOrder(committed.orderId), effectId);
+    } catch (error) {
+      console.error(`[settlement] could not start stock-hold release ${effectId}; lifecycle recovery will:`, error);
+    }
+  }
+}
+
+export type AdmitOutcome =
+  | { ok: true; admitted: number[]; admissionId: string; operationIds: string[] }
+  /** Typed; a caller that shows it renders it (`renderRefusal`) at its own edge. */
+  | { ok: false; refusal: AdmissionRefusal };
+
+/**
+ * Manual paths (dashboard, recovery, reconcile-legacy): prepare from the
+ * stored facts, commit under a fresh identity, then start releases.
+ */
+export async function admit(
+  cap: WriteCapability,
+  submissionId: string,
+  requested: readonly number[],
+  budget?: Budget,
+  /** F1: an automatic admission's observation authority (none for manual paths). */
+  authority?: ObservationAuthority,
+  mintOrder?: (orderId: string) => VerifiedOrderId,
+  runId: string = randomUUID()
+): Promise<AdmitOutcome> {
+  const refused = (refusal: AdmissionRefusal): AdmitOutcome => ({ ok: false, refusal });
+  const prepared = await prepareAdmission(submissionId, requested, STORED_VIEW, budget);
+  if (prepared.kind === "refused") return refused(prepared.refusal);
+  const committed = await commitAdmission(cap, prepared, { admissionId: randomUUID(), runId, authority });
+  if (committed.kind === "refused") return refused(committed.refusal);
+  if (committed.kind === "commit-unknown") {
+    throw new Error(`admission ${committed.admissionId} of ${submissionId}: outcome unknown (no record visible yet; recovery runs it if it committed): ${committed.error}`);
+  }
+  if (mintOrder) await startReleases(mintOrder, committed);
+  return { ok: true, admitted: committed.admitted, admissionId: committed.admissionId, operationIds: committed.operationIds };
 }

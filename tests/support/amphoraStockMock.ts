@@ -14,10 +14,24 @@ export type StockWorld = { available: Record<string, number>; failure: StockFail
 
 export const PLENTY = 1000;
 
+const WORLD_FIELDS: ReadonlySet<string> = new Set(["available", "failure", "reads"]);
+
+/**
+ * The world may carry ONLY the fields above (plan 2026-12-16 M5): a test that
+ * sets a field this mock does not read (the pre-F9 `reason`, say) would
+ * otherwise be answered "plenty" and pass for the wrong reason.
+ */
+function refuseUnknownFields(world: StockWorld): void {
+  const unknown = Object.keys(world).filter((k) => !WORLD_FIELDS.has(k));
+  if (unknown.length) throw new Error(`amphoraStockMock: unknown stock field(s) ${unknown.join(", ")}`);
+}
+
 export function amphoraStockModule(world: StockWorld) {
+  refuseUnknownFields(world);
   return {
     SHOPIFY_WAREHOUSE_ID: "10",
     readAvailable: async (need: readonly string[], demand: readonly string[] = []): Promise<StockRead> => {
+      refuseUnknownFields(world);
       world.reads++;
       if (world.failure) return { ok: false, failure: world.failure };
       const skuOf = new Map<string, string>();

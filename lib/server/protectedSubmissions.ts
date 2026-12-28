@@ -6,9 +6,11 @@ import "server-only";
 // submission's rows refunded and so drops the order from that query.
 //
 // The list is explicit input (`--protected <path>`), never derived from names,
-// reasons or the outstanding set. This module is pure: the reader is
-// lib/server/protectedSubmissionsRead.ts. Missing or unexpected evidence makes the
-// report INCOMPLETE; nothing here decides anything on a reason's text.
+// reasons or the outstanding set. This module is pure; its F4 reader is
+// lib/cutover/prearm.ts (plan 2026-12-16 M4/R2-4), which calls the REAL
+// admission prepare. Missing or unexpected evidence makes the report
+// INCOMPLETE; nothing here decides anything on a reason's text: admission's
+// answer is its typed refusal (lib/settlement/admission.ts).
 //
 // Coverage (Codex P0-2): the file is checked against an AUTHORITATIVE roster
 // read from the database independently of it — every operator hold
@@ -19,6 +21,7 @@ import "server-only";
 // prefixes.
 
 import { z } from "zod";
+import { renderRefusal, type AdmissionRefusal } from "@/lib/settlement/admission";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -117,8 +120,8 @@ export type ProtectedEvidence = {
     takenAt: string | null;
   } | null;
   lines: Array<{ productsorderId: number; refunded: boolean | null }>;
-  /** What admission would do with the submission's lines now: it must refuse on exactly the expected hold. */
-  admission: { kind: string; holdId: string | null; reason: string | null } | null;
+  /** What admission's prepare decides for the submission's lines now (typed): it must refuse on exactly the expected hold. */
+  admission: { kind: "refused"; refusal: AdmissionRefusal } | { kind: "ready" | "short" } | null;
 };
 
 export type ProtectedVerdict = {
@@ -133,7 +136,9 @@ export type ProtectedVerdict = {
  * Protected means: the submission exists; the expected hold exists, is the
  * submission's, and was resolved by hand (resolution 'manual', resolved_at
  * set); the submission has lines, every one marked refunded (the hand
- * settlement's own write); and admission refuses exactly on that hold.
+ * settlement's own write); and admission refuses BY THAT HOLD, resolved by
+ * hand (R2-4). A refusal for any other, earlier reason is reported as such
+ * and is a problem: it does not prove the hold would have stopped admission.
  */
 export function judgeProtection(entry: ProtectedEntry, evidence: ProtectedEvidence): ProtectedVerdict {
   const problems: string[] = [];
@@ -151,9 +156,13 @@ export function judgeProtection(entry: ProtectedEntry, evidence: ProtectedEviden
   const notRefunded = lines.filter((l) => l.refunded !== true).map((l) => l.productsorderId);
   if (notRefunded.length) problems.push(`lines not marked refunded: ${notRefunded.join(", ")}`);
   if (submission) {
-    if (!admission || admission.kind !== "held") problems.push(`admission would not refuse (${admission?.kind ?? "no outcome"})`);
-    else if (admission.holdId === null || admission.holdId !== entry.expectedHoldId) {
-      problems.push(`admission refuses on hold ${admission.holdId ?? "none"}, not the expected one`);
+    if (!admission || admission.kind !== "refused") problems.push(`admission would not refuse (${admission?.kind ?? "no outcome"})`);
+    else if (admission.refusal.kind !== "settlement-hold") {
+      problems.push(`admission refuses for another reason (${renderRefusal(admission.refusal)}), not by the expected hold`);
+    } else if (admission.refusal.holdId !== entry.expectedHoldId) {
+      problems.push(`admission refuses on hold ${admission.refusal.holdId}, not the expected one`);
+    } else if (admission.refusal.resolution !== "manual") {
+      problems.push(`admission refuses on the expected hold, but it is not resolved by hand`);
     }
   }
   return { submissionId: entry.submissionId, expectedHoldId: entry.expectedHoldId, evidence, problems };

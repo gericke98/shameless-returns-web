@@ -3,11 +3,12 @@
 // the markup. Kept out of the `"use server"` action files on purpose: those may
 // only export async functions, so nothing in them can be unit-tested directly.
 //
-// Every email is SINGLE-language. The locale comes from `orders.locale`
-// (written when the return is created) via `readEmailLocale`, so the fallback is
-// always "es".
-import type { EmailLocale } from "@/lib/i18n";
+// Every email is SINGLE-language. The locale is its owner's stored decision
+// (lib/emailLanguage.ts, drizzle/0030): the submission's, or the parcel's for a
+// parcel's emails — frozen into each effect's request, never a fallback.
+import { dictionaries, INTL_TAG, type EmailLocale, type PortalLocale } from "@/lib/i18n";
 import type { TrackingKey } from "@/lib/trackingUpdate";
+import { WAREHOUSE_POSTCODE } from "@/lib/warehouse";
 
 const FROM = "hello@shamelesscollective.com";
 const MAILTO = `<a href="mailto:${FROM}">${FROM}</a>`;
@@ -62,17 +63,20 @@ const EXCHANGE_COPY = {
 } as const;
 
 /** The exchange paragraph, or "" for a plain return. */
+/** The exchange sentence alone, or null when the return exchanges nothing. */
+function exchangeSentence(locale: EmailLocale, exchange: ExchangeInfo | null | undefined): string | null {
+  if (!exchange) return null;
+  const x = EXCHANGE_COPY[locale];
+  return exchange.replacements.length ? x.replacements(exchange.replacements) : x.replacementsUnknown;
+}
+
 function exchangeLine(
   locale: EmailLocale,
   exchange: ExchangeInfo | null | undefined,
   style: string
 ): string {
-  if (!exchange) return "";
-  const x = EXCHANGE_COPY[locale];
-  const body = exchange.replacements.length
-    ? x.replacements(exchange.replacements)
-    : x.replacementsUnknown;
-  return `<p ${style}>${body}</p>`;
+  const body = exchangeSentence(locale, exchange);
+  return body === null ? "" : `<p ${style}>${body}</p>`;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -243,71 +247,21 @@ export function buildAmphoraEmail(
 /* has; these describe what changed since.                                     */
 /* -------------------------------------------------------------------------- */
 
-const SCHEDULED_COPY = {
+/** The tracking sentence of a collection email (approved copy, from the former "collection scheduled" email). */
+const COLLECTION_TRACKING_COPY = {
   es: {
-    subject: "Tu recogida está programada",
-    text: "Tu recogida está programada.",
-    greeting: (name: string) => `Hola <strong>${name}</strong>,`,
-    intro:
-      "Ya hemos programado la recogida de tu devolución. El mensajero pasará por tu dirección — no necesitas imprimir nada.",
     tracking: (number: string, url: string) =>
       `Puedes seguir la recogida aquí: <a href="${url}">${number}</a>.`,
     trackingPlain: (number: string) =>
       `Número de seguimiento: <strong>${number}</strong>.`,
-    contact: `Si tienes alguna pregunta, escríbenos a ${MAILTO}.`,
-    signoff: "Saludos,<br/><strong>El equipo de Shameless Collective</strong>",
   },
   en: {
-    subject: "Your collection is scheduled",
-    text: "Your collection is scheduled.",
-    greeting: (name: string) => `Hello <strong>${name}</strong>,`,
-    intro:
-      "Your return collection is now scheduled. The courier will come to your address — you don't need to print anything.",
     tracking: (number: string, url: string) =>
       `You can track the collection here: <a href="${url}">${number}</a>.`,
     trackingPlain: (number: string) =>
       `Tracking number: <strong>${number}</strong>.`,
-    contact: `If you have any questions, contact us at ${MAILTO}.`,
-    signoff: "Best regards,<br/><strong>The Shameless Collective Team</strong>",
   },
 } as const;
-
-export function buildCollectionScheduledEmail(
-  name: string,
-  locale: EmailLocale,
-  tracking: { number?: string | null; url?: string | null },
-  exchange?: ExchangeInfo | null
-): EmailPayload {
-  const c = SCHEDULED_COPY[locale];
-  const p = 'style="font-size:16px;color:#555;"';
-  // Amphora can assign a number without a customer-facing URL; show what we
-  // have rather than dropping the tracking entirely.
-  const trackingLine = tracking.number
-    ? `<p ${p}>${
-        tracking.url
-          ? c.tracking(tracking.number, tracking.url)
-          : c.trackingPlain(tracking.number)
-      }</p>`
-    : "";
-
-  return {
-    From: FROM,
-    To: "",
-    Subject: c.subject,
-    TextBody: c.text,
-    HtmlBody: `
-      <div style="font-family: Arial, sans-serif; line-height:1.6; color:#333; background:#f9f9f9; padding:20px; border:1px solid #ddd; border-radius:8px; max-width:600px; margin:20px auto;">
-        <div>
-          <p ${p}>${c.greeting(name)}</p>
-          <p ${p}>${c.intro}</p>
-          ${trackingLine}
-          ${exchangeLine(locale, exchange, p)}
-          <p ${p}>${c.contact}</p>
-          <p ${p}>${c.signoff}</p>
-        </div>
-      </div>`,
-  };
-}
 
 /**
  * Where the customer's return has got to.
@@ -407,12 +361,23 @@ export function buildTrackingUpdateEmail(
 
 /** Where the customer posts the parcel. Same warehouse the Correos label is
  *  addressed to — see generateSoapBody in actions/shipping.ts. */
-const WAREHOUSE_ADDRESS = [
+const WAREHOUSE_LINES = [
   "Shameless Collective (Amphora Logistics)",
   "Calle Pelaya 25, Poligono Industrial Rio de Janeiro",
-  "28110 Algete, Madrid",
+  `${WAREHOUSE_POSTCODE} Algete, Madrid`,
   "España",
-].join("<br/>");
+];
+const WAREHOUSE_ADDRESS = WAREHOUSE_LINES.join("<br/>");
+
+/**
+ * The self-ship steps and the address heading, from the portal dictionaries
+ * (`self`, plan 2026-12-16 M9): ONE copy, read by the SELF emails (es/en) and
+ * by the success page (every portal language).
+ */
+function selfSteps(locale: PortalLocale): { stepsTitle: string; steps: readonly string[]; addressTitle: string } {
+  const c = dictionaries[locale].self;
+  return { stepsTitle: c.stepsTitle, steps: [c.step1, c.step2, c.step3, c.step4], addressTitle: c.addressTitle };
+}
 
 const SELF_COPY = {
   es: {
@@ -422,14 +387,7 @@ const SELF_COPY = {
     greeting: (name: string) => `Hola <strong>${name}</strong>,`,
     intro:
       "Has elegido enviar tu devolución por tu cuenta, así que <strong>no adjuntamos ninguna etiqueta</strong> — el envío lo organizas tú, con el transportista que prefieras.",
-    stepsTitle: "Pasos para completar tu devolución:",
-    steps: [
-      "Empaqueta los artículos en su envoltorio original.",
-      "Escribe tu número de pedido en el exterior del paquete.",
-      "Envíalo a la dirección de abajo con el transportista que elijas.",
-      "Vuelve al portal y dinos el transportista y el número de seguimiento.",
-    ],
-    addressTitle: "Dirección de envío:",
+    ...selfSteps("es"),
     trackingCta: "Enviar mi número de seguimiento",
     // The link lands on `/[id]`, which redirects to the lookup form without a
     // live portal session — and ORDER_SESSION_TTL_MS is 2 hours. This email is
@@ -446,6 +404,9 @@ const SELF_COPY = {
     reminderIntro:
       "Hace unos días creaste una devolución para enviarla por tu cuenta y todavía no nos has dicho el número de seguimiento.",
     rejectedSubject: "Necesitamos el número de seguimiento correcto de tu devolución",
+    confirmedSubject: "Hemos confirmado el seguimiento de tu devolución",
+    confirmedBody: (number: string, carrier: string) =>
+      `Hemos confirmado tu número de seguimiento ${number} (${carrier}). Ya no tienes que hacer nada más: te avisaremos por email cuando tu paquete llegue a nuestro almacén y procesemos tu devolución.`,
     rejectedIntro: (number: string) =>
       `Hemos comprobado el número de seguimiento que nos diste (<strong>${number}</strong>) y el transportista no lo reconoce, así que todavía no hemos podido avisar al almacén. Por favor, revisa el recibo o el email del transportista y vuelve a indicarnos el número desde el enlace de abajo.`,
     contact: "Si tienes alguna pregunta, no dudes en contactarnos en",
@@ -459,14 +420,7 @@ const SELF_COPY = {
     greeting: (name: string) => `Hello <strong>${name}</strong>,`,
     intro:
       "You chose to ship your return yourself, so <strong>there is no label attached</strong> — you arrange the shipment, with whichever carrier you prefer.",
-    stepsTitle: "Steps to complete your return:",
-    steps: [
-      "Pack the items in their original wrapping.",
-      "Write your order number on the outside of the parcel.",
-      "Send it to the address below with the carrier of your choice.",
-      "Come back to the portal and tell us the carrier and tracking number.",
-    ],
-    addressTitle: "Shipping address:",
+    ...selfSteps("en"),
     trackingCta: "Send us my tracking number",
     // See the Spanish note above.
     linkNote:
@@ -478,6 +432,9 @@ const SELF_COPY = {
     reminderIntro:
       "A few days ago you created a return to ship yourself, and we still do not have a tracking number for it.",
     rejectedSubject: "We need the correct tracking number for your return",
+    confirmedSubject: "We've confirmed your return tracking",
+    confirmedBody: (number: string, carrier: string) =>
+      `We've confirmed your tracking number ${number} (${carrier}). There's nothing else you need to do: we'll email you when your parcel reaches our warehouse and your return is processed.`,
     rejectedIntro: (number: string) =>
       `We checked the tracking number you gave us (<strong>${number}</strong>) and the carrier does not recognise it, so we have not been able to tell the warehouse yet. Please check the carrier's receipt or email and enter the number again using the link below.`,
     contact: "If you have any questions, contact us at",
@@ -578,6 +535,222 @@ export function buildSelfTrackingRejectedEmail(
     Subject: c.rejectedSubject,
     TextBody: intro.replace(/<[^>]+>/g, ""),
     HtmlBody: selfReturnShell(c, name, orderId, portalUrl, intro),
+  };
+}
+
+/**
+ * F4-2 A2: the warehouse now holds the customer's tracking number (Amphora's
+ * approve confirmed it). Copy approved verbatim 2026-12-03; greeting, contact
+ * line and signoff as the other SELF emails. The number and carrier are
+ * HTML-escaped (the customer typed the number).
+ */
+export function buildSelfTrackingConfirmedEmail(
+  name: string,
+  locale: EmailLocale,
+  number: string,
+  carrier: string
+): EmailPayload {
+  const c = SELF_COPY[locale];
+  const p = 'style="font-size: 16px; color: #555;"';
+  const html = `
+    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; background-color: #f9f9f9; padding: 20px; border: 1px solid #ddd; border-radius: 8px; max-width: 600px; margin: 20px auto;">
+      <div style="text-align: center; margin-bottom: 20px;">
+        <img src="cid:embedded-image" alt="Shameless Collective Logo" style="max-width: 400px; height: auto;"/>
+      </div>
+      <div>
+        <p ${p}>${c.greeting(name)}</p>
+        <p ${p}>${c.confirmedBody(escapeHtml(number), escapeHtml(carrier))}</p>
+        <p ${p}>${c.contact}
+          <a href="mailto:${FROM}" style="color: #0073e6; text-decoration: none;">${FROM}</a>.
+        </p>
+        <p ${p}>${c.signoff}</p>
+      </div>
+    </div>
+  `;
+  return {
+    From: FROM,
+    To: "",
+    Subject: c.confirmedSubject,
+    TextBody: c.confirmedBody(number, carrier),
+    HtmlBody: html,
+  };
+}
+
+/**
+ * The self-booked instructions as plain text, for the success page (F4-2 Q5:
+ * a booked SELF return shows them) — the same steps and address the email
+ * sends, from the one copy.
+ */
+export function selfInstructions(locale: PortalLocale): { stepsTitle: string; steps: readonly string[]; addressTitle: string; address: readonly string[] } {
+  return { ...selfSteps(locale), address: WAREHOUSE_LINES };
+}
+
+/**
+ * F7: the customer's cancellation notice — the words the direct send used
+ * (lib/i18n `cancel.emailSubject/emailBody/emailLabelWarning`), now sent by
+ * the effect engine. The HTML part (Postmark's HtmlBody) carries the same
+ * text, escaped; no logo, as before.
+ */
+export function buildCancellationEmail(locale: EmailLocale, orderNumber: string): EmailPayload {
+  const t = dictionaries[locale].cancel;
+  const text = `${t.emailBody}\n\n${t.emailLabelWarning}`;
+  const html = [t.emailBody, t.emailLabelWarning].map((para) => `<p>${escapeHtml(para)}</p>`).join("\n");
+  return {
+    From: FROM,
+    To: "",
+    Subject: `${t.emailSubject} ${orderNumber}`,
+    TextBody: text,
+    HtmlBody: html,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Change of method: self-ship → Amphora collection (change-method B2 §5)      */
+/*                                                                            */
+/* Three emails a method change sends (lib/methodChange): the pay link when    */
+/* the collection costs more than what we owe, "we're arranging your          */
+/* collection" once Amphora has approved it, and "your collection is booked    */
+/* for <date>" — only once someone confirmed that date from Amphora's ticket   */
+/* reply (R3-3). Same shell as the other logo emails; dates are the Madrid     */
+/* calendar dates the change stores (YYYY-MM-DD), written out in the locale.   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A stored calendar date (YYYY-MM-DD), written out in any portal language
+ * (plan 2026-12-16 M9): "jueves, 10 de diciembre" / "Thursday 10 December" /
+ * "Donnerstag, 10. Dezember". One formatter per language, on the same BCP 47
+ * tags as the portal's money (lib/i18n INTL_TAG). Emails pass their es/en
+ * locale, a subset of the portal languages.
+ */
+export function longDate(locale: PortalLocale, date: string): string {
+  return new Intl.DateTimeFormat(INTL_TAG[locale], { timeZone: "UTC", weekday: "long", day: "numeric", month: "long" }).format(
+    new Date(`${date.slice(0, 10)}T00:00:00Z`)
+  );
+}
+
+const euros = (cents: number, locale: EmailLocale) =>
+  new Intl.NumberFormat(locale === "es" ? "es-ES" : "en-GB", { style: "currency", currency: "EUR" }).format(cents / 100);
+
+// Copy approved by Santi 2026-12-05.
+const METHOD_CHANGE_COPY = {
+  es: {
+    greeting: (name: string) => `Hola <strong>${name}</strong>,`,
+    payLinkSubject: "Completa el pago para que recojamos tu devolución",
+    payLinkIntro: (amount: string, date: string) =>
+      `Como nos pediste, vamos a cambiar tu devolución para que un mensajero la recoja en tu dirección el <strong>${date}</strong> en lugar de enviarla tú. La recogida tiene un coste adicional de <strong>${amount}</strong>.`,
+    payLinkCta: "Pagar y confirmar la recogida",
+    payLinkNote:
+      "El enlace caduca en 24 horas. Hasta que no completes el pago no cambiamos nada: si no lo haces, tu devolución sigue igual y puedes enviarla tú como hasta ahora.",
+    arrangingSubject: "Estamos organizando la recogida de tu devolución",
+    arrangingIntro: (date: string) =>
+      `Hemos cambiado tu devolución a <strong>recogida a domicilio</strong>: ya no tienes que enviarla tú. Hemos pedido al almacén que la recojan el <strong>${date}</strong>.`,
+    arrangingNext:
+      "Te escribiremos de nuevo en cuanto el almacén nos confirme el día. Mientras tanto, no envíes el paquete por tu cuenta.",
+    bookedSubject: "Tu recogida está confirmada",
+    bookedIntro: (date: string) =>
+      `El almacén nos ha confirmado la recogida de tu devolución para el <strong>${date}</strong>. El mensajero pasará por tu dirección — no necesitas imprimir nada.`,
+    ready: "Ten el/los artículo(s) empaquetado(s) y listo(s) para la recogida.",
+    contact: "Si tienes alguna pregunta, no dudes en contactarnos en",
+    signoff: "Saludos cordiales,<br/><strong>El equipo de Shameless Collective</strong>",
+  },
+  en: {
+    greeting: (name: string) => `Hello <strong>${name}</strong>,`,
+    payLinkSubject: "Complete the payment so we can collect your return",
+    payLinkIntro: (amount: string, date: string) =>
+      `As you asked, we're changing your return so that a courier collects it from your address on <strong>${date}</strong> instead of you sending it. The collection costs an extra <strong>${amount}</strong>.`,
+    payLinkCta: "Pay and confirm the collection",
+    payLinkNote:
+      "The link expires in 24 hours. Nothing changes until you pay: if you don't, your return stays as it is and you can still send it yourself.",
+    arrangingSubject: "We're arranging the collection of your return",
+    arrangingIntro: (date: string) =>
+      `We've changed your return to a <strong>collection from your address</strong>: you no longer need to send it yourself. We've asked the warehouse to collect it on <strong>${date}</strong>.`,
+    arrangingNext:
+      "We'll email you again as soon as the warehouse confirms the day. In the meantime, please don't send the parcel yourself.",
+    bookedSubject: "Your collection is confirmed",
+    bookedIntro: (date: string) =>
+      `The warehouse has confirmed the collection of your return on <strong>${date}</strong>. The courier will come to your address — you don't need to print anything.`,
+    ready: "Please have the item(s) packaged and ready for collection.",
+    contact: "If you have any questions, contact us at",
+    signoff: "Best regards,<br/><strong>The Shameless Collective team</strong>",
+  },
+} as const;
+
+function methodChangeShell(locale: EmailLocale, name: string, paragraphs: string[]): string {
+  const c = METHOD_CHANGE_COPY[locale];
+  const p = 'style="font-size: 16px; color: #555;"';
+  return `
+    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; background-color: #f9f9f9; padding: 20px; border: 1px solid #ddd; border-radius: 8px; max-width: 600px; margin: 20px auto;">
+      <div style="text-align: center; margin-bottom: 20px;">
+        <img src="cid:embedded-image" alt="Shameless Collective Logo" style="max-width: 400px; height: auto;"/>
+      </div>
+      <div>
+        <p ${p}>${c.greeting(escapeHtml(name))}</p>
+        ${paragraphs.map((para) => `<p ${p}>${para}</p>`).join("\n        ")}
+        <p ${p}>${c.contact}
+          <a href="mailto:${FROM}" style="color: #0073e6; text-decoration: none;">${FROM}</a>.
+        </p>
+        <p ${p}>${c.signoff}</p>
+      </div>
+    </div>
+  `;
+}
+
+const plain = (html: string) => html.replace(/<[^>]+>/g, "");
+
+/** The pay link of a method change whose collection costs more than we owe (R3-8 item 5). Copy approved by Santi 2026-12-05. */
+export function buildMethodChangePayLinkEmail(name: string, locale: EmailLocale, amountCents: number, payUrl: string, pickupDate: string): EmailPayload {
+  const c = METHOD_CHANGE_COPY[locale];
+  const intro = c.payLinkIntro(euros(amountCents, locale), longDate(locale, pickupDate));
+  const cta = `<a href="${escapeHtml(payUrl)}" style="color: #0073e6;">${c.payLinkCta}</a>`;
+  return {
+    From: FROM,
+    To: "",
+    Subject: c.payLinkSubject,
+    TextBody: `${plain(intro)}\n\n${c.payLinkCta}: ${payUrl}\n\n${c.payLinkNote}`,
+    HtmlBody: methodChangeShell(locale, name, [intro, cta, c.payLinkNote]),
+  };
+}
+
+/** "We're arranging your collection": Amphora approved it, no date confirmed yet (R2-5). Copy approved by Santi 2026-12-05. */
+export function buildCollectionArrangingEmail(name: string, locale: EmailLocale, requestedDate: string): EmailPayload {
+  const c = METHOD_CHANGE_COPY[locale];
+  const intro = c.arrangingIntro(longDate(locale, requestedDate));
+  return {
+    From: FROM,
+    To: "",
+    Subject: c.arrangingSubject,
+    TextBody: `${plain(intro)}\n\n${c.arrangingNext}`,
+    HtmlBody: methodChangeShell(locale, name, [intro, c.arrangingNext]),
+  };
+}
+
+/**
+ * "Your collection is booked for <date>" — the parcel's ONE collection notice
+ * on the AMPHORA lane, normal or changed (cm-plan N1 R2-7, R3-b): only from a
+ * date confirmed on its collection request. Renders without a tracking number
+ * (the date is confirmed before Amphora assigns one) and adds the number when
+ * the parcel has it; names the exchange the parcel carries, as the scheduled
+ * email did. Copy approved by Santi 2026-12-05.
+ */
+export function buildCollectionBookedEmail(
+  name: string,
+  locale: EmailLocale,
+  confirmedDate: string,
+  tracking: { number: string; url: string | null } | null = null,
+  exchange: ExchangeInfo | null = null
+): EmailPayload {
+  const c = METHOD_CHANGE_COPY[locale];
+  const t = COLLECTION_TRACKING_COPY[locale];
+  const intro = c.bookedIntro(longDate(locale, confirmedDate));
+  const trackingLine = tracking ? (tracking.url ? t.tracking(tracking.number, tracking.url) : t.trackingPlain(tracking.number)) : null;
+  const exchangeLine = exchangeSentence(locale, exchange);
+  const paragraphs = [intro, ...(trackingLine ? [trackingLine] : []), ...(exchangeLine ? [exchangeLine] : []), c.ready];
+  return {
+    From: FROM,
+    To: "",
+    Subject: c.bookedSubject,
+    TextBody: paragraphs.map(plain).join("\n\n"),
+    HtmlBody: methodChangeShell(locale, name, paragraphs),
   };
 }
 

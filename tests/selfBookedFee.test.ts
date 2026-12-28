@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { vid, vsub } from "./support/verified";
+import { aCommand } from "./support/submitCommand";
 import { fact, factsOf, orderLine } from "./support/facts";
 import { shownFor } from "./support/proposal";
 import type { PricedBasket } from "@/lib/loadBasket";
@@ -71,9 +72,16 @@ vi.mock("@/db/queries", () => ({
   getOrderById: async () => ({ ...order, products: rows.value }),
   readVariantFacts: async () => FACTS,
 }));
+const proposal = vi.hoisted(() => ({ row: null as Record<string, unknown> | null }));
+vi.mock("@/lib/server/checkoutSettlement", () => ({
+  proposeAgreement: async (orderId: string, input: any) => {
+    proposal.row = (await import("./support/storedProposal")).storedRowOf("sub-1", orderId, input);
+    return { ok: true, submission: { id: "sub-1", orderId } };
+  },
+}));
 vi.mock("@/lib/server/submissionScope", () => ({
-  proposeSubmission: async (orderId: string) => ({ ok: true, submission: { id: "sub-1", orderId } }),
-  attachStripeSession: async () => true,
+  attachStripeSession: async () => ({ attached: true }),
+  loadSubmission: async () => ({ submission: proposal.row, lines: [] }),
 }));
 vi.mock("@/lib/orderAccess", () => ({ hasOrderAccess: async () => true }));
 vi.mock("@/db/fees", () => ({
@@ -96,7 +104,7 @@ async function priceIt(method: "AMPHORA" | "CORREOS") {
   const { createStripeUrl } = await import("@/lib/server/payments");
   const { loadBasket } = await import("@/lib/loadBasket");
   const loaded = (await loadBasket(order.id)) as PricedBasket;
-  return createStripeUrl(vid(order.id), loaded, false, method, shownFor(loaded, false, method));
+  return createStripeUrl(vid(order.id), loaded, false, method, shownFor(loaded, false, method), aCommand());
 }
 
 /** What Stripe was actually asked to charge, in cents. */

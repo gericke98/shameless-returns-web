@@ -53,6 +53,7 @@ export function capabilitiesDoWrite() {
   writeDb(job).execute(sql`SELECT 1`);
   opsAlertsWriter.insert();
   opsAlertsWriter.update().set({ lastError: null });
+  void opsAlertsWriter.insertAlert({ dedupeKey: "k", subject: "s", body: "b" });
   lookupAttemptsWriter.insert();
   lookupAttemptsWriter.delete();
   db.select().from(orders);
@@ -72,6 +73,8 @@ export function tableBoundWritersCannotReachOrders() {
   opsAlertsWriter.execute(sql`DELETE FROM orders`);
   // @ts-expect-error no transaction or session
   opsAlertsWriter.transaction(async () => undefined);
+  // @ts-expect-error insertAlert takes an alert, never SQL (no condition, no statement)
+  void opsAlertsWriter.insertAlert({ dedupeKey: "k", subject: "s", body: "b" }, sql`true`);
   // @ts-expect-error lookup_attempts' writer cannot insert into orders
   lookupAttemptsWriter.insert(orders);
   // @ts-expect-error lookup_attempts' writer cannot update orders

@@ -2,6 +2,7 @@
 // anyone can call with arguments of their choosing, and these are internal
 // reads (customer emails, orders, tracking). Only server code imports them.
 import "@shopify/shopify-api/adapters/node";
+import { deadlineCut, type Budget } from "@/lib/budget";
 import { cache } from "react";
 import db, { writeDb } from "./drizzle";
 import { and, desc, eq, isNotNull, isNull, lt, ne, or } from "drizzle-orm";
@@ -96,128 +97,6 @@ export async function getOrderByNumberFresh(orderNumber: string) {
   });
 }
 
-/**
- * Self-booked returns still waiting for the customer's tracking number.
- *
- * Deliberately NOT cached — the nudge sweep must see stage changes made by its
- * own previous pass.
- */
-/**
- * Self-booked tracking saved but not verified: ops confirms or rejects it in
- * the dashboard before it reaches Amphora (write-once). Not cached: the
- * dashboard acts on it.
- */
-export async function getSelfTrackingToConfirm() {
-  return db.query.orders.findMany({
-    where: and(
-      eq(orders.returnMethod, "SELF"),
-      isNotNull(orders.locator),
-      isNull(orders.trackingVerifiedAt)
-    ),
-    columns: {
-      id: true,
-      orderNumber: true,
-      email: true,
-      carrier: true,
-      locator: true,
-      carrierUrl: true,
-      trackingSubmittedAt: true,
-      trackingSubmissionId: true,
-    },
-    orderBy: (o, { asc }) => [asc(o.trackingSubmittedAt)],
-  });
-}
-
-export async function getSelfReturnsAwaitingTracking() {
-  return db.query.orders.findMany({
-    where: and(
-      eq(orders.returnMethod, "SELF"),
-      isNull(orders.trackingSubmittedAt),
-      isNotNull(orders.returnSubmittedAt),
-      lt(orders.trackingNudgeStage, 2)
-    ),
-  });
-}
-
-/**
- * Orders with at least one confirmed line still awaiting settlement.
- *
- * Deliberately NOT cached, for the same reason as `getOrderByIdFresh`: the
- * auto-approve cron acts on what it reads and settles in a loop, so a cached
- * read would let it decide twice from one snapshot.
- */
-export async function getOrdersWithUnsettledReturns() {
-  const rows = await db.query.orders.findMany({
-    // Oldest first, so a capped run pays the customers who have waited longest
-    // rather than whatever order Postgres happened to hand back.
-    //
-    // By `id`, NOT by `return_submitted_at`. That column is written in exactly
-    // one place — `actions/selfBookedReturn.ts` — so a null stamp does not mean
-    // "a row that predates the column", it means "not a self-booked return",
-    // which is every Correos and Amphora one. Sorting on it put every customer
-    // who paid their own postage permanently last. `orders.id` is the raw
-    // Shopify order id, sequential across all lanes, and uniform.
-    orderBy: (o, { sql }) => [sql`${o.id} asc`],
-    // Lines by productsorder id, ascending (review F5): a capped run admits
-    // the first lines that fit, so which lines those are must be decided here,
-    // not by whatever order Postgres hands the join back in.
-    with: { products: { where: eq(productsOrder.confirmed, true), orderBy: (p, { asc }) => [asc(p.id)] } },
-  });
-  return rows.filter((order) => order.products.some((p) => !p.refunded));
-}
-
-/**
- * Parcels whose journey is still worth watching.
- *
- * A locator to look up, and at least one confirmed line not yet settled — once
- * a return is paid there is nothing left to tell the customer about it.
- *
- * Deliberately NOT cached, for the same reason as `getOrderByIdFresh`: the
- * tracking sweep acts on what it reads and writes back in the same pass.
- *
- * Ordered by `orders.id` — the raw Shopify order id, sequential across every
- * lane — so a capped run reaches the customers who have waited longest and
- * behaves the same on every run. That ordering is oldest-first, so a run
- * truncated by `maxDuration` or by the per-run cap drops the SAME newest
- * parcels every hour. Two things keep that from becoming permanent: the
- * `received` exclusion below bounds the list to parcels that can still produce
- * news, and the route alerts ops when a run truncates.
- */
-export async function getParcelsAwaitingTracking() {
-  const rows = await db.query.orders.findMany({
-    where: and(
-      isNotNull(orders.locator),
-      // `isNotNull` is not enough: an empty locator is a row with no parcel to
-      // ask about, and asking Correos about "" spends a lookup to learn nothing.
-      ne(orders.locator, ""),
-      // Parcels already at their FINAL milestone can never produce news again,
-      // and they are the largest cohort by far — the delivered ones accumulate
-      // forever while the live ones are a handful. Leaving them in means the
-      // sweep spends its 300-second budget re-reading history.
-      or(
-        isNull(orders.lastTrackingKey),
-        ne(orders.lastTrackingKey, "received")
-      )
-    ),
-    orderBy: (o, { sql }) => [sql`${o.id} asc`],
-    with: { products: { where: eq(productsOrder.confirmed, true) } },
-  });
-  return rows.filter(
-    (order) => order.products.length > 0 && order.products.some((p) => !p.refunded)
-  );
-}
-
-export const getReturns = cache(async () => {
-  const returns = await db.query.orders.findMany({
-    with: {
-      products: {
-        where: eq(productsOrder.confirmed, true),
-      },
-    },
-  });
-  return returns;
-});
-
 export const getOrderProductsById = cache(async (id: string) => {
   const data = await db.query.productsOrder.findMany({
     where: eq(productsOrder.orderId, id),
@@ -243,18 +122,33 @@ export async function getOrderQuery(orderNumber: string) {
   }
 }
 
+/**
+ * The order, read BY ITS ID (REST `orders/{id}.json`), or null when Shopify
+ * answers that it has no such order (404).
+ *
+ * Null is an authoritative answer — the lifecycle refuses a return for it
+ * permanently (4d85c70) — so only Shopify's own "not found" produces it: any
+ * other failure, or a 200 without an order, THROWS (retryable). It used to be
+ * a search (`orders.json?query=id:…`), whose empty result also meant "not
+ * open", "not indexed yet" or "the filter was ignored" — never proof of
+ * absence (F4-1 T7 review, Codex #4).
+ */
 export async function getOrderTotal(orderId: string) {
+  if (!/^\d+$/.test(orderId)) throw new Error(`getOrderTotal: "${orderId}" is not a Shopify order id`);
   const session = createSession();
-  // El %23 es lo mismo que poner #
-  const url = `${session.shopUrl}/admin/api/2024-04/orders.json?query=id:${orderId}`;
+  const url = `${session.shopUrl}/admin/api/2024-04/orders/${orderId}.json`;
 
   try {
     const response = await fetch(url, { headers: session.headers });
+    if (response.status === 404) return null;
     if (!response.ok) {
       throw new Error(`HTTP error! status: ${response.status}`);
     }
     const data = await response.json();
-    return data.orders[0];
+    if (!data?.order || String(data.order.id) !== orderId) {
+      throw new Error(`getOrderTotal: Shopify answered 200 without order ${orderId}`);
+    }
+    return data.order;
   } catch (error) {
     console.error("Error fetching orders:", describeErrorWithStack(error));
     throw error;
@@ -336,30 +230,23 @@ export async function getOrderDeliveries(
 }
 
 /**
- * Create ONE Shopify return for a whole submission.
- *
- * Was called once per line, which gave order #310756 two returns for one
- * parcel and charged the return shipping fee twice. The payload is built by
- * `buildReturnInput` (pure, tested); this function only talks to Shopify.
- *
- * Sent as GraphQL VARIABLES rather than an interpolated document. The previous
- * version pasted the customer's free-text note into the mutation string and
- * relied on JSON.stringify to quote it — correct, but one edit away from an
- * injection into a document that creates returns and moves money.
+ * The `returnCreate` document: today's confirm path (`createReturn`) and the
+ * lifecycle's `shopify_return` effect send the same one.
  */
-export async function createReturn(input: ReturnCreateInput) {
-  const session = createSession();
-  const shopifyGraphQLUrl = `${session.shopUrl}/admin/api/2025-01/graphql.json`;
-
-  const query = `
+export const RETURN_CREATE_MUTATION = `
       mutation CreateReturn($input: ReturnInput!) {
         returnCreate(returnInput: $input) {
           return {
             id
             name
-            returnLineItems(first: 25) {
+            # Every line, with how many of it Shopify is returning (2026-01
+            # ReturnLineItemType.quantity: Int!), read to the last page: the
+            # lifecycle accepts a return only when it is exactly the agreement.
+            returnLineItems(first: 250) {
+              pageInfo { hasNextPage endCursor }
               nodes {
                 id
+                quantity
                 ... on ReturnLineItem {
                   fulfillmentLineItem { id }
                 }
@@ -385,6 +272,100 @@ export async function createReturn(input: ReturnCreateInput) {
         }
       }
     `;
+
+/**
+ * The Admin API version the return lifecycle speaks (F4-1 T9.5, R2-1): an
+ * explicit SUPPORTED version. `2025-01` was retired and Shopify already served
+ * it as `2026-01` (fall-forward), so pinning it changes no behaviour. The
+ * lifecycle's documents rely on 2026-01's `ReturnLineItemType.quantity: Int!`
+ * ("the quantity being returned").
+ */
+export const SHOPIFY_LIFECYCLE_API_VERSION = "2026-01";
+
+/** A Shopify Admin GraphQL answer as received: the HTTP status and the parsed
+ *  body (undefined when the body was not JSON). */
+export type ShopifyGraphQLResponse = { status: number; body: any };
+
+/**
+ * One Admin GraphQL call (SHOPIFY_LIFECYCLE_API_VERSION), returning what came back rather than
+ * deciding what it means — the lifecycle classifies it (sent or not, refused
+ * or ambiguous). A transport failure THROWS: whether the request left is the
+ * caller's question, answered from the error.
+ */
+export async function shopifyGraphQL(
+  query: string,
+  variables: Record<string, unknown>,
+  opts: { timeoutMs?: number } = {}
+): Promise<ShopifyGraphQLResponse> {
+  const session = createSession();
+  const response = await fetch(`${session.shopUrl}/admin/api/${SHOPIFY_LIFECYCLE_API_VERSION}/graphql.json`, {
+    method: "POST",
+    headers: session.headers,
+    body: JSON.stringify({ query, variables }),
+    ...(opts.timeoutMs ? { signal: AbortSignal.timeout(opts.timeoutMs) } : {}),
+  });
+  const text = await response.text();
+  let body: any;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = undefined;
+  }
+  return { status: response.status, body };
+}
+
+/**
+ * Rev 5 code review (P1-5): the same call as a READ with a typed outcome. The
+ * boundary is the transport itself, not an error's wording: the session (the
+ * configuration) and the request body are built OUTSIDE it and throw as
+ * before; anything `fetch` or the body read throws is, by the Fetch spec, a
+ * transport failure (network error, abort, timeout) — `no-answer`, reported
+ * by the error's NAME only (no provider text crosses this boundary).
+ */
+export type ShopifyGraphQLRead = ({ kind: "answer" } & ShopifyGraphQLResponse) | { kind: "no-answer"; error: string };
+
+export async function readShopifyGraphQL(query: string, variables: Record<string, unknown>): Promise<ShopifyGraphQLRead> {
+  const session = createSession();
+  const request = {
+    method: "POST",
+    headers: session.headers,
+    body: JSON.stringify({ query, variables }),
+  };
+  let status: number;
+  let text: string;
+  try {
+    const response = await fetch(`${session.shopUrl}/admin/api/${SHOPIFY_LIFECYCLE_API_VERSION}/graphql.json`, request);
+    status = response.status;
+    text = await response.text();
+  } catch (error: any) {
+    return { kind: "no-answer", error: String(error?.name ?? "Error") };
+  }
+  let body: any;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = undefined;
+  }
+  return { kind: "answer", status, body };
+}
+
+/**
+ * Create ONE Shopify return for a whole submission.
+ *
+ * Was called once per line, which gave order #310756 two returns for one
+ * parcel and charged the return shipping fee twice. The payload is built by
+ * `buildReturnInput` (pure, tested); this function only talks to Shopify.
+ *
+ * Sent as GraphQL VARIABLES rather than an interpolated document. The previous
+ * version pasted the customer's free-text note into the mutation string and
+ * relied on JSON.stringify to quote it — correct, but one edit away from an
+ * injection into a document that creates returns and moves money.
+ */
+export async function createReturn(input: ReturnCreateInput) {
+  const session = createSession();
+  const shopifyGraphQLUrl = `${session.shopUrl}/admin/api/2025-01/graphql.json`;
+
+  const query = RETURN_CREATE_MUTATION;
 
   try {
     const response = await fetch(shopifyGraphQLUrl, {
@@ -689,18 +670,28 @@ export async function getVariantsByIds(variantIds: string[]): Promise<Record<str
 async function shopifyNodes(
   query: string,
   ids: readonly string[],
-  batchSize: number
+  batchSize: number,
+  /** F4-3 R2-9 / D8-A: the caller's Budget — asked before every batch, its share is the batch's timeout. */
+  budget?: { budget: Budget; what: string }
 ): Promise<Array<{ requested: string[]; nodes: any[] }>> {
   const session = createSession();
   const shopifyGraphQLUrl = `${session.shopUrl}/admin/api/2025-01/graphql.json`;
   const batches: Array<{ requested: string[]; nodes: any[] }> = [];
   for (let i = 0; i < ids.length; i += batchSize) {
     const requested = ids.slice(i, i + batchSize);
-    const response = await fetch(shopifyGraphQLUrl, {
-      method: "POST",
-      headers: session.headers,
-      body: JSON.stringify({ query, variables: { ids: requested } }),
-    });
+    const timeout = budget?.budget.timeoutFor(budget.what) ?? null;
+    let response: Response;
+    try {
+      response = await fetch(shopifyGraphQLUrl, {
+        method: "POST",
+        headers: session.headers,
+        body: JSON.stringify({ query, variables: { ids: requested } }),
+        ...(timeout ? { signal: AbortSignal.timeout(timeout.ms) } : {}),
+      });
+    } catch (error) {
+      // D8-A: a batch the caller's own deadline cut is the budget's, not Shopify's.
+      throw deadlineCut(timeout, error, `${budget?.what ?? "a Shopify nodes"} page`) ?? error;
+    }
     if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
     const { data, errors } = await response.json();
     if (errors) {
@@ -816,7 +807,9 @@ export async function readVariantFacts(ids: readonly (string | number | null | u
  * so these are exactly what `createAmphoraReturn` needs.
  */
 export async function getVariantSkusByIds(
-  variantIds: string[]
+  variantIds: string[],
+  /** F4-3 R2-9: asked before every page (throws BudgetExhausted); its share is the page's timeout. */
+  budget?: Budget
 ): Promise<Record<string, string>> {
   const numericIds = Array.from(new Set(variantIds))
     .map((id) => String(id).replace(/^gid:\/\/shopify\/ProductVariant\//, ""))
@@ -837,7 +830,7 @@ export async function getVariantSkusByIds(
     // `nodes` is capped by Shopify's cost limits; 40 keeps us well inside it.
     // The auto-approve cron resolves every pending line of a whole sweep in one
     // call, so this list is a backlog, not a handful.
-    for (const { nodes } of await shopifyNodes(query, gids, 40)) {
+    for (const { nodes } of await shopifyNodes(query, gids, 40, budget ? { budget, what: "a Shopify SKU read" } : undefined)) {
       for (const node of nodes) {
         if (!node?.id || !node?.sku) continue;
         const numeric = String(node.id).replace(/^gid:\/\/shopify\/ProductVariant\//, "");
@@ -897,43 +890,19 @@ export async function getProducts() {
 }
 
 /**
- * Keep the Correos label PDF so it can be sent again.
- *
- * Best-effort by construction: the parcel is already registered by the time
- * this runs, so failing to file the PDF must never fail the return. The cost
- * of losing it is only that a re-send needs a fresh registration — which is
- * exactly the situation this exists to end, but it is not worth a customer's
- * return.
- */
-export async function saveReturnLabel(
-  orderId: VerifiedOrderId,
-  trackingNumber: string,
-  pdfBase64: string
-): Promise<void> {
-  try {
-    await writeDb(orderId).insert(returnLabels).values({ orderId, trackingNumber, pdfBase64 });
-  } catch (error: any) {
-    console.error(
-      `Could not store the label PDF for order ${orderId} (${trackingNumber}) — a re-send will need a new registration:`,
-      describeError(error)
-    );
-  }
-}
-
-/**
- * The most recently registered label for an order, or null if we hold none.
- *
- * Newest wins: a re-registration supersedes the older parcel, and that is the
- * one whose tracking is on `orders.locator` and in the customer's hands.
+ * The newest label PDF stored for one parcel REGISTRATION of the order (F4-2
+ * §4), or null if we hold none. Written by the lifecycle's `correos_label`
+ * effect with its registration; a re-registration is a new registration with
+ * its own labels.
  *
  * Null for anything registered before 2026-08-17 — those PDFs were never kept
  * and cannot be recovered from Correos.
  */
-export async function getLatestReturnLabel(orderId: string) {
+export async function latestRegistrationLabel(orderId: string, registrationId: string) {
   const [label] = await db
     .select()
     .from(returnLabels)
-    .where(eq(returnLabels.orderId, orderId))
+    .where(and(eq(returnLabels.orderId, orderId), eq(returnLabels.registrationId, registrationId)))
     .orderBy(desc(returnLabels.createdAt), desc(returnLabels.id))
     .limit(1);
   return label ?? null;
@@ -952,7 +921,9 @@ export async function getLatestReturnLabel(orderId: string) {
  * `decideAutoApprove` treats absence as ineligible.
  */
 export async function getReturnStatusesByIds(
-  returnIds: string[]
+  returnIds: string[],
+  /** F4-3 R2-9: asked before every page (throws BudgetExhausted); its share is the page's timeout. */
+  budget?: Budget
 ): Promise<Record<string, string>> {
   const ids = Array.from(new Set(returnIds.filter(Boolean)));
   if (ids.length === 0) return {};
@@ -970,11 +941,20 @@ export async function getReturnStatusesByIds(
   const statuses: Record<string, string> = {};
   // `nodes` is capped by Shopify's cost limits; 40 keeps us well inside it.
   for (let i = 0; i < ids.length; i += 40) {
-    const response = await fetch(shopifyGraphQLUrl, {
-      method: "POST",
-      headers: session.headers,
-      body: JSON.stringify({ query, variables: { ids: ids.slice(i, i + 40) } }),
-    });
+    let response: Response;
+    const timeout = budget?.timeoutFor("a Shopify return-status read") ?? null;
+    try {
+      response = await fetch(shopifyGraphQLUrl, {
+        method: "POST",
+        headers: session.headers,
+        body: JSON.stringify({ query, variables: { ids: ids.slice(i, i + 40) } }),
+        ...(timeout ? { signal: AbortSignal.timeout(timeout.ms) } : {}),
+      });
+    } catch (error) {
+      // D8-A: a request whose timeout was the caller's own deadline (mid-
+      // pagination) and that timed out is the budget's, not Shopify's.
+      throw deadlineCut(timeout, error, "a Shopify return-status page") ?? error;
+    }
     if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
     const { data, errors } = await response.json();
     if (errors) {

@@ -167,12 +167,32 @@ export const de: Dictionary = {
       "Der Versanddienstleister kennt diese Nummer nicht. Prüfe, ob du sie genau vom Beleg oder aus der E-Mail kopiert hast. Wenn du das Paket gerade erst verschickt hast, versuch es in ein paar Stunden noch einmal.",
     tooLong:
       "Das ist zu lang für eine Sendungsnummer. Prüfe, ob du nur die Nummer kopiert hast.",
+    invalidTracking: "Eine Sendungsnummer besteht nur aus Buchstaben und Ziffern (Leerzeichen, - . / sind erlaubt). Prüfe, ob du nur die Nummer kopiert hast.",
   },
   success: {
     title: "Wir haben deine Anfrage erhalten!",
     body: "Wir haben deine Anfrage erhalten und dir eine E-Mail mit den nächsten Schritten geschickt.",
     carrierLabel: "Versanddienstleister",
     trackingLabel: "Sendungsnummer",
+    processing: "Wir bearbeiten deine Rücksendung. In ein paar Sekunden siehst du hier dein Etikett oder deine Abholung; dauert es länger, schicken wir es dir per E-Mail.",
+    processingTimeout: "Das dauert etwas länger. Wir schicken dir dein Etikett oder deine Abholung per E-Mail, sobald alles bereit ist.",
+    paymentPending: "Wir warten auf die Bestätigung deiner Zahlung. Sobald sie da ist, bearbeiten wir deine Rücksendung.",
+    takingLonger: "Deine Rücksendung dauert länger als üblich. Wir schreiben dir per E-Mail, sobald sie bereit ist.",
+    labelPending: "Wir bereiten dein Etikett vor. Wir schicken es dir per E-Mail, sobald es fertig ist.",
+    needsAttention: "Wir müssen uns deine Rücksendung genauer ansehen. Wir schreiben dir per E-Mail, wie es weitergeht.",
+    labelByEmail: "Wir haben dir das Etikett per E-Mail geschickt.",
+    collectionRequested: "Wir organisieren die Abholung deines Pakets mit dem Lager. Wir schreiben dir das Datum, sobald es bestätigt ist.",
+    collectionArranging: "Wir haben deine Rücksendung auf Abholung bei dir zu Hause umgestellt und organisieren sie für {date}. Wir schreiben dir, sobald das Lager den Tag bestätigt. Schick das Paket bitte nicht selbst.",
+    collectionBookedFor: "Deine Abholung ist für {date} bestätigt. Der Kurier kommt zu deiner Adresse; du musst nichts ausdrucken.",
+  },
+  // Self-ship steps: shown on /success and in the SELF emails (plan 2026-12-16 M9).
+  self: {
+    stepsTitle: "So schließt du deine Rücksendung ab:",
+    step1: "Verpacke die Artikel in ihrer Originalverpackung.",
+    step2: "Schreib deine Bestellnummer außen auf das Paket.",
+    step3: "Schick es mit dem Versanddienst deiner Wahl an die Adresse unten.",
+    step4: "Komm zurück ins Portal und gib uns den Versanddienst und die Sendungsnummer an.",
+    addressTitle: "Versandadresse:",
   },
   error: {
     title: "Etwas ist schiefgelaufen",
@@ -180,6 +200,7 @@ export const de: Dictionary = {
     retry: "Erneut versuchen",
   },
   action: {
+    previousReturnPaid: "Deine vorherige Anfrage war bereits bezahlt, deshalb haben wir diese registriert. Lade die Seite neu, um sie zu sehen.",
     notSaved: "Nicht gespeichert. Prüfe deine Verbindung und versuch es noch einmal.",
     failed:
       "Wir konnten den Vorgang nicht abschließen. Bitte versuch es noch einmal. Wenn das Problem weiterhin besteht, schreib uns an hello@shamelesscollective.com mit deiner Bestellnummer.",

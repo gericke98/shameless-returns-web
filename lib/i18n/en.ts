@@ -168,12 +168,36 @@ export const en: Dictionary = {
     notAtCarrier:
       "The carrier doesn't recognise this number. Check it is copied exactly from the receipt or their email. If you've only just sent the parcel, try again in a few hours.",
     tooLong: "That is too long for a tracking number. Check you copied only the number.",
+    invalidTracking: "A tracking number has only letters and digits (spaces, - . / are fine). Check you copied only the number.",
   },
   success: {
     title: "We have received your request!",
     body: "We have received your request and sent you an email with the next steps.",
     carrierLabel: "Carrier",
     trackingLabel: "Tracking number",
+    processing:
+      "We're processing your return. In a few seconds you'll see your label or collection here; if it takes longer, we'll email it to you.",
+    processingTimeout: "This is taking a little longer. We'll email you your label or collection as soon as it's ready.",
+    paymentPending: "We're waiting for your payment to be confirmed. As soon as it is, we'll process your return.",
+    takingLonger: "Your return is taking longer than usual. We'll email you as soon as it's ready.",
+    labelPending: "We're preparing your label. We'll email it to you as soon as it's ready.",
+    needsAttention: "We need to look at your return. We'll email you with the next steps.",
+    labelByEmail: "We've emailed you your label.",
+    // cm-plan N1 — Copy approved by Santi 2026-12-05. An Amphora collection asked, its date not confirmed yet.
+    collectionRequested: "We're arranging the collection of your parcel with the warehouse. We'll email you the date as soon as they confirm it.",
+    // Change-method B2 §9 — Copy approved by Santi 2026-12-05. {date} is written out.
+    collectionArranging:
+      "We've changed your return to a collection from your address and are arranging it for {date}. We'll email you as soon as the warehouse confirms the day. Please don't send the parcel yourself.",
+    collectionBookedFor: "Your collection is confirmed for {date}. The courier will come to your address; you don't need to print anything.",
+  },
+  // Self-ship steps: shown on /success and in the SELF emails (plan 2026-12-16 M9).
+  self: {
+    stepsTitle: "Steps to complete your return:",
+    step1: "Pack the items in their original wrapping.",
+    step2: "Write your order number on the outside of the parcel.",
+    step3: "Send it to the address below with the carrier of your choice.",
+    step4: "Come back to the portal and tell us the carrier and tracking number.",
+    addressTitle: "Shipping address:",
   },
   error: {
     title: "Something went wrong",
@@ -190,6 +214,7 @@ export const en: Dictionary = {
     invalidInput: "Please check the details and try again.",
     nothingSelected: "You have not chosen any item. Go back and choose what to return or exchange.",
     submissionInProgress: "We are already processing your request. Wait a few seconds before trying again.",
+    previousReturnPaid: "Your earlier request was already paid, so we have registered that one. Reload the page to see it.",
     notEditable: "This item can no longer be changed. Please reload the page.",
     variantNotOffered: "That size is no longer available. Please choose another.",
     replacementUnavailable: "We have no stock left of that size to send you. Choose another size or item, or return it instead of exchanging it.",

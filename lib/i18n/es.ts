@@ -173,12 +173,38 @@ export const es = {
     notAtCarrier:
       "El transportista no reconoce este número. Revisa que esté bien copiado del recibo o de su email. Si acabas de enviar el paquete, vuelve a intentarlo en unas horas.",
     tooLong: "Es demasiado largo para un número de seguimiento. Revisa que hayas copiado solo el número.",
+    invalidTracking: "Un número de seguimiento solo tiene letras y números (espacios, - . / valen). Revisa que hayas copiado solo el número.",
   },
   success: {
     title: "¡Hemos recibido tu solicitud correctamente!",
     body: "Hemos recibido tu solicitud y te hemos enviado un correo electrónico con los próximos pasos.",
     carrierLabel: "Transportista",
     trackingLabel: "Número de seguimiento",
+    // F4-2 /success per submission (A1 verbatim; the rest is new copy for review).
+    processing:
+      "Estamos procesando tu devolución. En unos segundos verás aquí tu etiqueta o recogida; si tarda más, te la enviaremos por email.",
+    processingTimeout: "Está tardando un poco más. Te enviaremos tu etiqueta o recogida por email en cuanto esté lista.",
+    paymentPending: "Estamos esperando la confirmación de tu pago. En cuanto llegue, procesaremos tu devolución.",
+    takingLonger: "Tu devolución está tardando más de lo normal. Te escribiremos por email en cuanto esté lista.",
+    labelPending: "Estamos preparando tu etiqueta. Te la enviaremos por email en cuanto esté lista.",
+    needsAttention: "Necesitamos revisar tu devolución. Te escribiremos por email con los próximos pasos.",
+    labelByEmail: "Te hemos enviado la etiqueta por email.",
+    // cm-plan N1 — Copy approved by Santi 2026-12-05. An Amphora collection asked, its date not confirmed yet.
+    collectionRequested:
+      "Estamos organizando la recogida de tu paquete con el almacén. Te escribiremos con la fecha en cuanto nos la confirmen.",
+    // Change-method B2 §9 — Copy approved by Santi 2026-12-05. {date} is written out.
+    collectionArranging:
+      "Hemos cambiado tu devolución a recogida a domicilio y estamos organizándola para el {date}. Te escribiremos en cuanto el almacén confirme el día. No envíes el paquete por tu cuenta.",
+    collectionBookedFor: "Tu recogida está confirmada para el {date}. El mensajero pasará por tu dirección; no necesitas imprimir nada.",
+  },
+  // Self-ship steps: shown on /success and in the SELF emails (plan 2026-12-16 M9).
+  self: {
+    stepsTitle: "Pasos para completar tu devolución:",
+    step1: "Empaqueta los artículos en su envoltorio original.",
+    step2: "Escribe tu número de pedido en el exterior del paquete.",
+    step3: "Envíalo a la dirección de abajo con el transportista que elijas.",
+    step4: "Vuelve al portal y dinos el transportista y el número de seguimiento.",
+    addressTitle: "Dirección de envío:",
   },
   error: {
     title: "Algo ha salido mal",
@@ -198,6 +224,7 @@ export const es = {
     invalidInput: "Revisa los datos e inténtalo de nuevo.",
     nothingSelected: "No has elegido ningún artículo. Vuelve atrás y elige qué quieres devolver o cambiar.",
     submissionInProgress: "Ya estamos procesando tu solicitud. Espera unos segundos antes de volver a intentarlo.",
+    previousReturnPaid: "Tu solicitud anterior ya estaba pagada, así que hemos registrado esa. Recarga la página para verla.",
     notEditable: "Este artículo ya no se puede cambiar. Recarga la página.",
     variantNotOffered: "Esa talla ya no está disponible. Elige otra.",
     replacementUnavailable: "No nos queda stock de esa talla para enviarte. Elige otra talla u otro artículo, o devuélvelo en lugar de cambiarlo.",

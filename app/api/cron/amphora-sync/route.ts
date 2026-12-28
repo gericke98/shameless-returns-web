@@ -1,86 +1,36 @@
 import { NextResponse } from "next/server";
-import { getAmphoraReturns } from "@/lib/server/amphora";
-import { applyReturnStatus } from "@/lib/server/amphoraStatusSync";
-import { getOrderByIdFresh } from "@/db/queries";
-import {
-  matchConflictAlert,
-  matchReturnsToOrderIds,
-  unknownOrderAlert,
-} from "@/lib/amphoraReturnMatch";
-import { isInternationalOrder } from "@/lib/countries";
-import { sweepSelfReturns } from "@/lib/server/selfReturnSweep";
-import { alertOps } from "@/lib/server/opsAlert";
+import { routeBudget, shareOf } from "@/lib/routeBudgets";
+import { healthAlert, registrationReadHealth, utcDay } from "@/lib/evidenceHealth";
+import { refreshRegistrations, registrationsToRefresh, type RefreshOutcome } from "@/lib/parcels/refresh";
 import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
-import { abandonExpiredSubmissions } from "@/db/submissions";
+import { settleStaleProposals } from "@/lib/server/checkoutSettlement";
+import { reconcilePayLinks } from "@/lib/methodChange/payment";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { systemTarget } from "@/lib/server/identity";
+import { startParcelEffects } from "@/lib/lifecycle/dispatch";
 import { describeError } from "@/lib/describeError";
 
 /**
- * Poll Amphora for return-status changes and act on them.
+ * Refresh every live parcel registration that stores an Amphora return id
+ * (F4-3 §7): in pages of 50, the least recently refreshed first, each through
+ * the one writer of a registration's facts (lib/parcels/refresh.ts). Nothing
+ * is matched by order: a record no registration stores is not ours to apply.
+ * The webhook is the same trigger; whichever refreshes first writes, the other
+ * finds the version moved (stale-observation) or nothing new.
  *
- * This exists because Amphora has never registered our webhook
- * (`app/api/webhooks/amphora`), so the push channel has never delivered a
- * single event. Without this, a customer who paid for a collection is told
- * nothing when the carrier is finally assigned — which is exactly the promise
- * the confirmation email makes.
- *
- * Both paths funnel through `applyReturnStatus`, whose decision function
- * no-ops on an unchanged status and only sends `collectionScheduled` while we
- * hold no locator. So this is safe to run frequently, safe to run alongside the
- * webhook if Amphora ever enables it, and cannot double-email.
+ * D8-A: ONE budget for the whole run (lib/routeBudgets.ts "cron/amphora-sync";
+ * the literal below must equal it — Next reads it from the AST): the stale
+ * proposals and the pay links each take at most their share of it, the
+ * refresh the rest; the reserve after it is the emails' start and the report.
  */
 export const maxDuration = 60;
+
+const PAGE = 50;
 // Always hit Amphora; a cached response would defeat the point.
 export const dynamic = "force-dynamic";
 
-/**
- * Did this order ever produce a return through OUR portal?
- *
- * A row in `orders` proves nothing: `actions/order.ts` saves the order the
- * moment a customer successfully looks up a number + email, before anything is
- * started, paid for or booked. Plenty of international customers opened the
- * portal, abandoned it, and returned through customer service instead.
- *
- * A confirmed line item is the real signal — it is what `getReturns` uses to
- * decide something is a return at all. `getOrderByIdFresh` already loads
- * `with: { products: true }`, so this costs no extra query.
- *
- * Deliberately NOT `order.locator != null` / `order.carrier != null`: a return
- * we created that Amphora never assigned a carrier to has a null locator, which
- * is exactly the stranded-then-re-created case this whole sync exists to catch.
- * That test would have excluded all seven of the returns that motivated it.
- */
-function hasConfirmedReturn(order: { products?: Array<{ confirmed?: boolean | null }> }): boolean {
-  return (order.products ?? []).some((p) => p.confirmed === true);
-}
-
-/**
- * The conflicts worth a human: any involving a record we created, and one
- * among Amphora's own records only when the order is ours — in our table with
- * a confirmed line. Amphora's own records for orders we never managed conflict
- * too, and are none of our business. If ownership cannot be read, report.
- */
-async function conflictsOnOurOrders(
-  conflicts: ReturnType<typeof matchReturnsToOrderIds>["conflicts"]
-) {
-  const ours = [];
-  for (const conflict of conflicts) {
-    if (conflict.createdByUs || !conflict.orderId) {
-      ours.push(conflict);
-      continue;
-    }
-    try {
-      const order = await getOrderByIdFresh(conflict.orderId);
-      if (order && hasConfirmedReturn(order)) ours.push(conflict);
-    } catch {
-      ours.push(conflict);
-    }
-  }
-  return ours;
-}
-
 export async function GET(req: Request) {
+  const budget = routeBudget("cron/amphora-sync");
   if (!verifyCronRequest(req)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
@@ -88,259 +38,146 @@ export async function GET(req: Request) {
   const job = systemTarget("amphora-sync");
 
   // Bookkeeping, before the Amphora call so an Amphora outage does not skip
-  // it: a submission whose Stripe session has expired (24 h) can no longer be
-  // paid. Nothing depends on it for correctness — a newer checkout supersedes
-  // it either way — so a failure is logged, not alerted.
+  // it: proposals awaiting payment for longer than a Stripe session can stay
+  // open are SETTLED on Stripe's evidence (lib/server/checkoutSettlement.ts,
+  // F4-1 T9.2) — an expired session releases the proposal's lines, a complete
+  // one is accepted exactly as the webhook would. Age only selects them; it
+  // never proves nobody paid. Each order's credential is minted here (F1).
   let abandonedSubmissions = 0;
   try {
-    abandonedSubmissions = (await abandonExpiredSubmissions(job)).length;
-  } catch (error: any) {
-    console.error("[amphora-sync] could not expire submissions:", describeError(error));
-  }
-
-  let returns;
-  try {
-    returns = await getAmphoraReturns();
-  } catch (error: any) {
-    console.error(
-      "[amphora-sync] could not list returns:",
-      describeError(error)
-    );
-    return NextResponse.json({ error: "Amphora unreachable" }, { status: 502 });
-  }
-
-  // Which order does each return refer to? Keyed on Amphora's return id alone;
-  // a record that contradicts itself or shares its id with another is refused
-  // and reported, never guessed at.
-  // The dedupe key is the Amphora return id, so a conflict that persists is
-  // one email, and a failed enqueue is retried by the next run.
-  const { matches, conflicts } = matchReturnsToOrderIds(returns);
-  const alertsToQueue = (await conflictsOnOurOrders(conflicts)).map(matchConflictAlert);
-
-  const changed: Array<Record<string, unknown>> = [];
-  // Carries the order's lane alongside the return, because the stranded check
-  // below has to exclude self-booked tickets — see there.
-  const acted: Array<
-    (typeof matches)[number] & { returnMethod?: string | null }
-  > = [];
-  let scanned = 0;
-  let failed = 0;
-  let firstError = "";
-  let skipped = 0;
-  let skippedUnknownCountry = 0;
-  let skippedNoReturn = 0;
-
-  for (const match of matches) {
-    const ret = match.ret;
-    try {
-      // By id only. The order number is a display name, not identity: there is
-      // no fallback to it, and no order for this id means nothing to apply.
-      const order = await getOrderByIdFresh(match.orderId);
-
-      if (!order) {
-        // No local order at all for this id — expected and common for records
-        // Amphora created (their Shopify-channel returns and arrival records
-        // for orders we don't recognise). One that carries OUR external_id is
-        // different: we booked it, and we have lost the order it belongs to.
-        if (match.viaExternalId) alertsToQueue.push(unknownOrderAlert(match.amphoraReturnId, ret.name));
-        skipped += 1;
-        continue;
-      }
-
-      // An id match is not ownership. A return Amphora created carries no
-      // external_id, and neither does the record Amphora opens when a parcel
-      // simply ARRIVES at their warehouse — which happens for domestic returns
-      // too, since they are the 3PL receiving every box. Measured 2026-08-05:
-      // 47 of the 87 returns we did not create are Spanish, carrying CEX/CAI/
-      // GLS/CTT. Order #310273 is the case that matters: we booked it on
-      // Correos and hold locator PQAZXT9800004100128221Y, while Amphora's
-      // record for the same parcel says carrier CEX. Syncing a domestic orphan
-      // would overwrite the Correos tracking we show the customer with the
-      // carrier that happened to deliver it. Spain is Correos on our side, so
-      // a return against a domestic order is never ours to apply.
-      //
-      // This is checked for EVERY match, `external_id` ones included — and it
-      // is now the only thing keeping domestic rows out, because the SELF lane
-      // creates Amphora tickets for DOMESTIC orders too (`createSelfBookedReturn`
-      // opens one with an `external_id` whatever the country, so the warehouse
-      // is expecting the parcel). It was already applied unconditionally, which
-      // is why that lane needed no change here. The Correos tracking a Spanish
-      // customer is actively watching is what this protects.
-      if (!isInternationalOrder(order.shippingCountry)) {
-        skipped += 1;
-
-        // isInternationalOrder treats an empty/missing shippingCountry as
-        // domestic — the safe direction, since we must never act without
-        // knowing the country. But that makes it indistinguishable from a
-        // genuine Spanish reject unless we say so: a live international
-        // return with no country on file would be silently under-matched,
-        // which is the exact bug this task exists to fix. The column is
-        // NOT NULL and db/repository.ts writes it straight from Shopify, so
-        // this should be rare — log it so rare-and-invisible doesn't happen
-        // again.
-        if (!String(order.shippingCountry ?? "").trim()) {
-          skippedUnknownCountry += 1;
-          console.warn(
-            `[amphora-sync] order ${order.orderNumber ?? match.orderId} (return ${ret.id}) has no shippingCountry on file — skipped as domestic, but this may be a live international return we are failing to sync.`
-          );
-        }
-        continue;
-      }
-
-      // International is not enough for an orphan. Being in `orders` only means
-      // this customer once opened the portal for this order — see
-      // hasConfirmedReturn. Without this, order #310500 (France, looked up in
-      // March, abandoned, returned via customer service) gets Amphora's own
-      // warehouse-arrival record applied to it months later, and the customer
-      // is sent BOTH a "your collection is scheduled" and a "we've received
-      // your return" email for a return we never managed.
-      //
-      // Scoped to orphans: an `external_id` is a direct statement that we
-      // created the return through the API, which is stronger evidence than a
-      // confirmed line item, and the portal is not the only path to one.
-      if (!match.viaExternalId && !hasConfirmedReturn(order)) {
-        skipped += 1;
-        skippedNoReturn += 1;
-        continue;
-      }
-
-      scanned += 1;
-      acted.push({ ...match, returnMethod: (order as any).returnMethod });
-
-      const outcome = await applyReturnStatus(systemTarget(String(order.id), "amphora-sync"), order as any, {
-        id: ret.id,
-        name: ret.name,
-        internal_status: ret.internal_status,
-        carrier: ret.carrier,
-        carrier_number: ret.carrier_number,
-        carrier_url: ret.carrier_url,
-      });
-
-      if (outcome.changed) {
-        changed.push({
-          order: ret.name,
-          status: outcome.status,
-          emailsSent: outcome.emailsSent,
-          emailsFailed: outcome.emailsFailed,
-        });
-        console.log(
-          `[amphora-sync] ${ret.name}: -> ${outcome.status}` +
-            (outcome.emailsSent.length ? ` (emailed ${outcome.emailsSent.join(", ")})` : "")
-        );
-      }
-    } catch (error: any) {
-      // One bad return must not stop the sweep — the others are still owed
-      // their notifications.
-      failed += 1;
-      if (!firstError) firstError = describeError(error);
-      console.error(
-        `[amphora-sync] ${ret.name ?? ret.id} failed:`,
-        describeError(error)
-      );
+    const settled = await settleStaleProposals((orderId) => systemTarget(orderId, "amphora-sync"), {
+      deadline: shareOf(budget, "cron/amphora-sync", "staleProposals").deadlineAt(),
+    });
+    abandonedSubmissions = settled.released.length;
+    for (const f of settled.failed) {
+      console.error(`[amphora-sync] proposal ${f.submission} not settled: ${f.error}`);
     }
-  }
-
-  // Visibility on the live defect: ours reach APROVED and then sit with no
-  // carrier, so no collection is ever scheduled.
-  // SELF is excluded: a self-booked international ticket sits at PENDING with
-  // no carrier for up to 10 days BY DESIGN — there is no collection to book,
-  // and the carrier is not known until the customer has been to the post office
-  // and told us. Without this it matches on every run, so the warning the team
-  // added to catch genuinely stranded collections fires every 15 minutes for a
-  // return that is behaving exactly as intended.
-  const strandedMatches = acted.filter(
-    (m) =>
-      m.returnMethod !== "SELF" &&
-      !m.ret.carrier &&
-      !["CANCELLED", "FINISHED"].includes(String(m.ret.internal_status))
-  );
-  const stranded = strandedMatches.length;
-  if (stranded) {
-    // Name them. A bare count in the Vercel logs tells whoever is on call that
-    // something is wrong but not which customer is waiting, which means going
-    // back to the Amphora UI to find out — the delay this sync exists to end.
-    const names = strandedMatches
-      .map((m) => m.ret.name ?? m.ret.id ?? "(unnamed)")
-      .join(", ");
-    console.warn(
-      `[amphora-sync] ${stranded} return(s) approved with no carrier assigned — collections are not booked: ${names}`
-    );
-  }
-
-  // Every single return erroring is not a bad row, it is a broken sync — and
-  // until 2026-09-03 nothing here said so. PR #38 deployed with its migration
-  // unapplied, every `orders` read threw, and this cron accomplished nothing
-  // for ~15 hours across ~60 runs without sending a thing. It is the only
-  // money-path cron that never called `alertOps`; `auto-approve` and
-  // `tracking-sync` both do. Vercel drops runtime logs after about an hour, so
-  // the outage was on its way to leaving no evidence at all.
-  //
-  // Gated on TOTAL failure — every return the run touched threw — which the
-  // forgiving per-return catch above cannot express on its own. A PARTIAL
-  // failure stays quiet on purpose: one malformed return must not page anyone
-  // every 15 minutes, which is how real alerts get buried.
-  //
-  // Deliberately no volume floor. An earlier version required 3+ failures so a
-  // single bad row could not page, but that also bought silence on a quiet
-  // window where the only two international returns both failed — still a sync
-  // that did nothing, which is precisely the gap that cost 15 hours.
-  if (failed > 0 && failed === matches.length) {
-    await alertOps(
-      `[returns] AMPHORA SYNC FAILING — ${failed}/${matches.length} returns errored`,
-      [
-        `Every one of the ${matches.length} returns this run touched threw, so the sync did nothing.`,
-        `No collection was booked and no customer was notified.`,
-        ``,
-        `First error: ${firstError}`,
-        ``,
-        `This runs every 15 minutes, so it is still failing now. A schema error here`,
-        `usually means a migration was deployed but never applied — check that the`,
-        `columns db/schema.ts declares actually exist on ShamelessReturns.`,
-      ].join("\n")
-    );
-  }
-
-  let selfReturns = { reminded: 0, alerted: 0 };
-  try {
-    selfReturns = await sweepSelfReturns(job);
+    for (const u of settled.unsettled) {
+      console.error(`[amphora-sync] proposal ${u.submission} left awaiting payment: ${u.detail}`);
+    }
   } catch (error: any) {
-    // The Amphora poll above already did its work; a sweep failure must not
-    // discard those results.
-    const detail = describeError(error);
-    console.error("[amphora-sync] self-return sweep failed:", detail);
-    // A healthy poll with a broken sweep is invisible to the total-failure
-    // alert above, and on 2026-09-03 the sweep failed on every run for ~15
-    // hours behind nothing but this console.error. Self-booked customers are
-    // the ones who go quiet here: the sweep is what reminds them to post their
-    // parcel and what flags the ones who never did.
-    await alertOps(
-      `[returns] SELF-RETURN SWEEP FAILED — no reminders sent this run`,
-      [
-        `The Amphora poll finished, but the self-return sweep threw:`,
-        ``,
-        `${detail}`,
-        ``,
-        `No self-booked customer was reminded and no stalled return was flagged`,
-        `on this run. It runs every 15 minutes, so it is still failing now.`,
-      ].join("\n")
-    );
+    console.error("[amphora-sync] could not settle stale proposals:", describeError(error));
   }
+
+  // Change-method R2-3: every method change awaiting its pay link is READ at
+  // Stripe (lib/methodChange/payment.ts) — a payment whose webhook never came
+  // is applied through the one application, an expired link expires the
+  // change, a link never attached is attached. Its own budget.
+  try {
+    const links = await reconcilePayLinks((orderId) => systemTarget(orderId, "amphora-sync"), {
+      deadline: shareOf(budget, "cron/amphora-sync", "payLinks").deadlineAt(),
+    });
+    for (const f of links.failed) console.error(`[amphora-sync] method change ${f.change} not reconciled: ${f.error}`);
+  } catch (error: any) {
+    console.error("[amphora-sync] could not reconcile method-change pay links:", describeError(error));
+  }
+
+  const seen = new Set<string>();
+  const outcomes: RefreshOutcome[] = [];
+  let unattempted: string[] = [];
+  let unattemptedComplete = true;
+  // R1-A10: the refresh pages have their own share, so the effect starts and
+  // the evidence report below always have the rest of the one budget.
+  const refreshBudget = shareOf(budget, "cron/amphora-sync", "refresh");
+  // A listing or a page that throws ends the paging, never the run: what was
+  // committed before it is still started, reported and alerted (the evidence
+  // contract holds on every controlled exit), and the route then answers 500.
+  let pagingFailed: string | null = null;
+  try {
+    while (!refreshBudget.exhausted()) {
+      const page = (await registrationsToRefresh(seen.size + PAGE)).filter((id) => !seen.has(id)).slice(0, PAGE);
+      if (page.length === 0) break;
+      for (const id of page) seen.add(id);
+      outcomes.push(...(await refreshRegistrations(job, page, refreshBudget)));
+    }
+    // D8-A: what the budget did not reach (the next page), reported apart from
+    // what it could not read. One id past that page says whether more remain:
+    // then the listing is a lower bound, and the report says so (P2).
+    if (refreshBudget.exhausted()) {
+      const next = (await registrationsToRefresh(seen.size + PAGE + 1)).filter((id) => !seen.has(id));
+      unattempted = next.slice(0, PAGE);
+      unattemptedComplete = next.length <= PAGE;
+    }
+  } catch (error) {
+    pagingFailed = describeError(error);
+    console.error("[amphora-sync] registration paging failed; reporting what was committed:", pagingFailed);
+  }
+
+  // After every commit: the parcel emails the refreshes recorded go to the
+  // executor, within the budget (a start it does not reach is recovery's).
+  const starts = await startParcelEffects(
+    (orderId) => systemTarget(orderId, "amphora-sync"),
+    outcomes.flatMap((o) => (o.kind === "refreshed" ? [o] : [])),
+    budget
+  );
+
+  const count = (kind: RefreshOutcome["kind"]) => outcomes.filter((o) => o.kind === kind).length;
+  const absent = outcomes.filter((o): o is Extract<RefreshOutcome, { kind: "absent" }> => o.kind === "absent");
+  const changed = outcomes.filter(
+    (o): o is Extract<RefreshOutcome, { kind: "refreshed" }> =>
+      o.kind === "refreshed" &&
+      (o.decision.status !== null || o.decision.tracking !== null || o.decision.exception !== undefined || o.effects.length > 0)
+  );
+  for (const o of changed) {
+    console.log(`[amphora-sync] parcel ${o.registrationId}: ${o.record.internal_status}${o.effects.length ? ` (${o.effects.length} email effect(s))` : ""}`);
+  }
+
+  // A registration that stores an id Amphora does not return is a parcel we
+  // can no longer observe: a human's, said once per parcel.
+  const alertsToQueue = absent.map((o) => ({
+    dedupeKey: `registration-absent:${o.registrationId}`,
+    subject: `[returns] AMPHORA HAS NO RECORD FOR A PARCEL WE STORE — ${o.amphoraReturnId}`,
+    body: [
+      `Parcel ${o.registrationId} (order ${o.orderId}) stores Amphora return ${o.amphoraReturnId},`,
+      `and Amphora returned no record for it. Its status can no longer be observed.`,
+      `Check the return in Amphora; correct the stored id with registration-ops link if it changed.`,
+    ].join("\n"),
+  }));
+
+  // R2-8: the reads' completeness, aggregated with registration ids, failure
+  // kinds and the work committed — complete, partial, unreadable or
+  // budget-exhausted — and alerted DURABLY once per UTC day when incomplete
+  // (2026-09-03: ~15 h of silence was an every-read failure nobody heard).
+  const health = registrationReadHealth(outcomes, unattempted, unattemptedComplete);
+  const healthAlertDue = healthAlert("amphora-sync", health, utcDay(new Date()));
+  if (healthAlertDue) alertsToQueue.push(healthAlertDue);
+  if (pagingFailed !== null) {
+    // R1-A10: the registrations past the failure were not reached; said durably, once per UTC day.
+    alertsToQueue.push({
+      dedupeKey: `amphora-sync-paging-failed:${new Date().toISOString().slice(0, 10)}`,
+      subject: `[returns] AMPHORA SYNC STOPPED PAGING — parcels after ${seen.size} not refreshed`,
+      body: [
+        `Listing or refreshing a page of parcel registrations failed: ${pagingFailed}`,
+        `The ${outcomes.length} refresh outcome(s) before it were committed, started and reported; the rest`,
+        `of the parcels were not read this run. The next run starts again; this alert is sent once per UTC day.`,
+      ].join("\n"),
+    });
+  }
+
+  // F4-2 §9 / A3: no order-level SELF sweep. A lifecycle SELF return is
+  // reminded and alerted by its own run (lib/lifecycle/lanes.ts); a legacy
+  // one awaiting tracking at cutover is on the cutover's ops list, with no
+  // automatic email.
 
   // Durable; /api/cron/ops-alerts delivers them.
   const { failed: alertsNotQueued } = await enqueueOpsAlerts(alertsToQueue);
 
   return NextResponse.json({
-    scanned,
-    changed,
-    stranded,
-    skipped,
-    skippedUnknownCountry,
-    skippedNoReturn,
-    selfReturns,
-    conflicts: conflicts.length,
+    ...(pagingFailed !== null ? { error: "registration paging failed", detail: pagingFailed } : {}),
+    refreshed: count("refreshed"),
+    changed: changed.length,
+    stale: count("stale-observation"),
+    membershipChanged: count("membership-changed"),
+    numberClaimLost: count("number-claim-lost"),
+    contested: count("contested"),
+    unreadable: health.missed.length,
+    absent: absent.length,
+    budgetExhausted: budget.exhausted(),
+    evidence: health,
     alertsQueued: alertsToQueue.length - alertsNotQueued,
     alertsNotQueued,
     abandonedSubmissions,
-  });
+    effectStarts: starts,
+  }, { status: pagingFailed !== null ? 500 : 200 });
 }
 

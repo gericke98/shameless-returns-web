@@ -25,7 +25,7 @@ function twoReturns() {
   const facts = input.returns.get(RETURN)!;
   input.returns.set(OTHER_RETURN, { ...facts, returnGid: OTHER_RETURN });
   const plan = planAdmission(input);
-  if (!plan.ok) throw new Error(plan.held);
+  if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
   return plan.ops as any[];
 }
 
@@ -65,25 +65,25 @@ describe("each operation names exactly the row it pays for", () => {
 
   it("admits only the lines asked for", () => {
     const plan = planAdmission(planInput([line(1), line(2)], { admit: [2] }));
-    if (!plan.ok) throw new Error(plan.held);
+    if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
     expect(plan.ops.map((o) => o.members)).toEqual([[2]]);
   });
 
   it("holds a line asked for that is not in the submission", () => {
     expect(planAdmission(planInput([line(1)], { admit: [9] }))).toEqual({
       ok: false,
-      held: "not-in-submission:9",
+      refusal: { kind: "not-in-submission", productsorderId: 9 },
     });
   });
 
   it("pays the submission's residual cents once, only when every paying line is admitted", () => {
     const s = submission({ residualCents: 1 });
     const partial = planAdmission(planInput([line(1), line(2)], { submission: s, admit: [1] }));
-    if (!partial.ok) throw new Error(partial.held);
+    if (!partial.ok) throw new Error(JSON.stringify(partial.refusal));
     expect(partial.ops.some((o) => o.scope_key === `residual:${s.id}`)).toBe(false);
 
     const whole = planAdmission(planInput([line(1), line(2)], { submission: s }));
-    if (!whole.ok) throw new Error(whole.held);
+    if (!whole.ok) throw new Error(JSON.stringify(whole.refusal));
     expect(whole.ops.filter((o) => o.scope_key === `residual:${s.id}`).map((o) => o.amount_cents)).toEqual([1]);
   });
 
@@ -98,7 +98,7 @@ describe("each operation names exactly the row it pays for", () => {
         ],
       })
     );
-    if (!plan.ok) throw new Error(plan.held);
+    if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
     expect(plan.ops).toEqual([]);
   });
 });

@@ -197,7 +197,7 @@ export type CheckoutLine = {
  * charged, only how it is described.
  */
 export function checkoutLines(
-  basket: Basket,
+  basket: Pick<Basket, "netAmount">,
   fee: { returnLegCents: number; outboundLegCents: number },
   amountCents: number
 ): readonly CheckoutLine[] {

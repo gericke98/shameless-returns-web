@@ -41,19 +41,19 @@ async function submission(
   const replacement = opts.replacement ?? 4000;
   const net = 5000 - replacement - 500;
   const [s] = await q(
-    `INSERT INTO return_submissions (order_id, state, tender, return_method, return_leg_cents, outbound_leg_cents,
+    `INSERT INTO return_submissions (email_locale, email_locale_basis, order_id, state, tender, return_method, return_leg_cents, outbound_leg_cents,
        charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents, stripe_charge_cents, waived_cents,
        owed_cents, residual_cents, provenance, accepted_at)
-     VALUES ($1, $2, 'refund', 'CORREOS', 500, 0, 500, 5000, $3, $4, 0, 0, $4, 0, $5,
+     VALUES ('es', 'request', $1, $2, 'refund', 'CORREOS', 500, 0, 500, 5000, $3, $4, 0, 0, $4, 0, $5,
              CASE WHEN $2 = 'accepted' THEN now() END)
      RETURNING id`,
     [opts.orderId ?? "100", opts.state, replacement, net, opts.provenance ?? "agreed"]
   );
   await q(
-    `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action,
+    `INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action,
        new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, return_line_item_id, carried_cents)
-     VALUES ($1, $2, $3, 1, 'CAMBIO', 'gid://shopify/ProductVariant/42', 5000, $4, $5, 0, $6, 5000)`,
-    [s.id, productsorderId, String(700 + productsorderId), replacement, net, returnLine]
+     VALUES ($1, $7, $2, $3, 1, 'CAMBIO', 'gid://shopify/ProductVariant/42', 5000, $4, $5, 0, $6, 5000)`,
+    [s.id, productsorderId, String(700 + productsorderId), replacement, net, returnLine, opts.state]
   );
   return s.id as string;
 }
@@ -65,9 +65,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  await env.pg.exec(
-    `DELETE FROM settlement_approvals; DELETE FROM submission_lines; DELETE FROM return_submissions; DELETE FROM productsorder`
-  );
+  await env.reset();
 });
 
 async function read(orderId = "100") {
@@ -104,9 +102,9 @@ describe("readConfirmedAmounts", () => {
     await row(2, RL(2));
     const id = await submission(1, RL(1), { state: "accepted", provenance: "legacy" });
     await q(
-      `INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action,
+      `INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action,
          new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, return_line_item_id, carried_cents)
-       VALUES ($1, 2, '702', 1, 'CAMBIO', 'gid://shopify/ProductVariant/42', 5000, 4000, 500, 0, $2, 5000)`,
+       VALUES ($1, 'accepted', 2, '702', 1, 'CAMBIO', 'gid://shopify/ProductVariant/42', 5000, 4000, 500, 0, $2, 5000)`,
       [id, RL(2)]
     );
     await q(
@@ -160,11 +158,16 @@ describe("readConfirmedAmounts", () => {
     expect(await read("200")).toEqual({});
   });
 
-  it("two agreed owners of the same current return line are ambiguous: no amount is chosen", async () => {
+  it("two agreed owners of one row cannot be stored (one holder, drizzle/0017); were they read, no amount is chosen", async () => {
     await row(1, RL(1));
     await submission(1, RL(1), { state: "accepted", replacement: 1000 });
-    await submission(1, RL(1), { state: "accepted", replacement: 3000 });
-    expect(await read()).toEqual({ 1: { kind: "ambiguous" } });
+    await expect(submission(1, RL(1), { state: "accepted", replacement: 3000 })).rejects.toThrow(/submission_lines_one_holder/);
+    const { confirmedAmountsOf } = await import("@/lib/confirmedAmounts");
+    const owner = (submissionId: string, replacementCents: number) => ({
+      productsorderId: 1, submissionId, state: "accepted", provenance: "agreed", returnedCents: 5000, replacementCents,
+      approved: false, termsApproved: false, settled: false,
+    });
+    expect(confirmedAmountsOf([owner("a", 1000), owner("b", 3000)])).toEqual({ 1: { kind: "ambiguous" } });
   });
 
   it("a portal agreement and a reconciliation record disagree: ambiguous, never ranked", async () => {

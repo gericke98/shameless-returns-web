@@ -2,10 +2,12 @@ import { randomUUID } from "node:crypto";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { vid, vsub, sys } from "./support/verified";
 import { settlementDatabase } from "./support/settlementDb";
-import { insertFrozenReleaseHold, planFor, seedSubmission } from "./support/settlementSeed";
+import { insertFrozenReleaseHold, planFor, seedSubmission, admissionIdentity } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import { giftCardObject, orderObject, refundObject, returnObject } from "./support/shopifyEvidence";
 import { configureShopify } from "./support/serviceEnv";
+import { confirmClaimedCancel } from "./support/cancelCommand";
+import { cancelRecoveryForTests } from "./support/cancelRecovery";
 
 // Settlement refuses before the claim without Shopify keys (F2a).
 configureShopify();
@@ -58,8 +60,9 @@ async function admitted(seedOpts: Parameters<typeof seedSubmission>[1] = {}, pla
   const seeded = await seedSubmission(env.pg, seedOpts);
   const plan = planFor(seeded, planOver);
   const { insertAdmission } = await ledger();
-  const result = await insertAdmission(sys, {
+  const result = await insertAdmission(sys, { ...admissionIdentity(),
     submissionId: seeded.id,
+    rows: seeded.lines.map((l: any) => l.productsorderId),
     seenSeq: 0,
     ops: plan.ops,
     reverseFulfillment: plan.reverseFulfillment,
@@ -79,7 +82,12 @@ beforeEach(async () => {
 describe("admission — one statement", () => {
   it("takes the submission for settlement and writes every operation", async () => {
     const { seeded, plan, result } = await admitted();
-    expect(result).toEqual({ admitted: true, inserted: plan.ops.length });
+    expect(result).toMatchObject({ admitted: true, admissionSeq: 1, releases: [], runAdmissions: 1 });
+    expect((result as any).operationIds).toHaveLength(plan.ops.length);
+    // D2-A: the admission's own record, written by the same statement.
+    expect(await q("SELECT submission_id, admission_seq, members, cardinality(operation_ids)::int AS n FROM settlement_admissions")).toEqual([
+      { submission_id: seeded.id, admission_seq: 1, members: [1], n: plan.ops.length },
+    ]);
     const s = (await q("SELECT * FROM return_submissions WHERE id=$1", [seeded.id]))[0];
     expect(s.holder).toBe("settlement");
     expect(s.admission_seq).toBe(1);
@@ -96,37 +104,41 @@ describe("admission — one statement", () => {
   it("writes nothing on a stale admission_seq — a concurrent admission won", async () => {
     const { seeded, plan } = await admitted();
     const { insertAdmission } = await ledger();
-    const again = await insertAdmission(sys, {
+    const again = await insertAdmission(sys, { ...admissionIdentity(),
       submissionId: seeded.id,
+      rows: seeded.lines.map((l: any) => l.productsorderId),
       seenSeq: 0,
       ops: plan.ops.map((o) => ({ ...o, id: randomUUID(), scope_key: `${o.scope_key}:x` })),
       reverseFulfillment: [],
     });
-    expect(again).toEqual({ admitted: false, inserted: 0 });
+    // The fence alone moved: typed contention, no second attempt.
+    expect(again).toEqual({ admitted: false, guard: { kind: "contention" }, runAdmissions: 0 });
     expect(await q("SELECT id FROM settlement_operations")).toHaveLength(1);
+    expect(await q("SELECT id FROM settlement_admissions")).toHaveLength(1);
   });
 
   it("never writes an effect twice: the scope key is unique", async () => {
     const { seeded, plan } = await admitted();
     const { insertAdmission } = await ledger();
-    const again = await insertAdmission(sys, {
+    const again = await insertAdmission(sys, { ...admissionIdentity(),
       submissionId: seeded.id,
+      rows: seeded.lines.map((l: any) => l.productsorderId),
       seenSeq: 1,
       ops: plan.ops.map((o) => ({ ...o, id: randomUUID() })),
       reverseFulfillment: [],
     });
-    expect(again).toEqual({ admitted: true, inserted: 0 });
+    expect(again).toMatchObject({ admitted: true, operationIds: [], releases: [] });
   });
 
   it("is refused while cancellation holds the submission", async () => {
-    const seeded = await seedSubmission(env.pg);
+    const seeded = await seedSubmission(env.pg, { parcel: { received: "none" } }) // not collected: cancellable (R4);
     const { claimForCancellation } = await import("@/lib/server/submissionScope");
     expect(await claimForCancellation(vsub(seeded.orderId, seeded.id))).toBe("claimed");
     const { insertAdmission } = await ledger();
     const plan = planFor(seeded);
     expect(
-      await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: [] })
-    ).toEqual({ admitted: false, inserted: 0 });
+      await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] })
+    ).toEqual({ admitted: false, guard: { kind: "holder", holder: "cancellation" }, runAdmissions: 0 });
   });
 
   it("cancellation never claims a submission that has operations, whatever its holder says", async () => {
@@ -193,7 +205,7 @@ describe("ownership changes never touch the financial attempt (finding 1)", () =
     const seeded = await seedSubmission(env.pg, { residualCents: 1 });
     const plan = planFor(seeded);
     const { insertAdmission, getOperation, takeOver } = await ledger();
-    await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
     const op = plan.ops.find((o) => o.scope_key.startsWith("residual:"))! as any;
     expect(op.kind).toBe("root_refund");
     expect(await (await runner()).run(sys, op.id)).toBe("in-flight");
@@ -218,7 +230,7 @@ describe("ownership changes never touch the financial attempt (finding 1)", () =
     const { op } = await takeoverDiedBeforeResend();
     answers.SettlementOrderRefunds = () => ({ data: { order: { refunds: [refundObject(op.request.check)] } } });
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
+    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() });
     expect(report.ran).toContainEqual({ op: op.id, kind: "root_refund", from: "claimed", result: "done" });
     expect(refundKeys()).toEqual([`${op.id}:1`]);
   });
@@ -227,7 +239,7 @@ describe("ownership changes never touch the financial attempt (finding 1)", () =
     const { op, firstDispatch } = await takeoverDiedBeforeResend();
     answers.SettlementOrderRefunds = () => ({ data: { order: { refunds: [] } } });
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
+    await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() });
     expect(refundKeys()).toEqual([`${op.id}:1`, `${op.id}:1`]);
     const row = await opState(op.id);
     expect(row.attempt).toBe(1);
@@ -238,7 +250,7 @@ describe("ownership changes never touch the financial attempt (finding 1)", () =
     const seeded = await seedSubmission(env.pg, { residualCents: 1 });
     const plan = planFor(seeded);
     const { insertAdmission, claim } = await ledger();
-    await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
     const op = plan.ops.find((o) => o.scope_key.startsWith("residual:"))! as any;
     answers.SettlementRefundCreate = () => ({ data: { refundCreate: { refund: null, userErrors: [{ message: "no" }] } } });
     expect(await (await runner()).run(sys, op.id)).toBe("rejected");
@@ -284,7 +296,7 @@ describe("finalization", () => {
     const seeded = await seedSubmission(env.pg, { lines: [line(1), line(2)], residualCents: 1 });
     const plan = planFor(seeded);
     const { insertAdmission } = await ledger();
-    await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: [] });
     const residual = plan.ops.find((o) => o.scope_key.startsWith("residual:"))! as any;
     expect(residual.members).toEqual([1, 2]);
     for (const op of plan.ops.filter((o) => o.kind === "process_refund") as any[]) {
@@ -298,7 +310,7 @@ describe("finalization", () => {
     expect(await q("SELECT id FROM productsorder WHERE refunded")).toEqual([]);
     const { lineStatus } = await import("@/lib/settlement/settle");
     const ops = await (await ledger()).operationsOf(seeded.id);
-    expect([1, 2].map((id) => lineStatus(id, null, ops))).toEqual(["in-flight", "in-flight"]);
+    expect([1, 2].map((id) => lineStatus(id, null, ops))).toEqual([{ kind: "in-flight" }, { kind: "in-flight" }]);
 
     answers.SettlementRefundCreate = () => ({
       data: { refundCreate: { refund: refundObject(residual.request.check), userErrors: [] } },
@@ -311,15 +323,15 @@ describe("finalization", () => {
     const seeded = await seedSubmission(env.pg, { lines: [line(1), line(2)], residualCents: 1 });
     const { insertAdmission } = await ledger();
     const first = planFor(seeded, { admit: [1] });
-    await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: first.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: first.ops, reverseFulfillment: [] });
     const second = planFor(seeded, {
       existing: first.ops.map((o) => ({ id: o.id, kind: o.kind, scopeKey: o.scope_key, members: o.members })),
     });
-    await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 1, ops: second.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 1, ops: second.ops, reverseFulfillment: [] });
     const third = planFor(seeded, {
       existing: [...first.ops, ...second.ops].map((o) => ({ id: o.id, kind: o.kind, scopeKey: o.scope_key, members: o.members })),
     });
-    await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 2, ops: third.ops, reverseFulfillment: [] });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 2, ops: third.ops, reverseFulfillment: [] });
     expect(await q("SELECT amount_cents FROM settlement_operations WHERE scope_key LIKE 'residual:%'")).toEqual([
       { amount_cents: 1 },
     ]);
@@ -504,7 +516,7 @@ describe("the exchange order", () => {
     await env.pg.query("UPDATE settlement_operations SET updated_at = now() - interval '1 hour'");
     answers.SettlementExchangeOrderEvidence = () => ({ data: { orders: { nodes: [] } } });
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
+    await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() });
     expect(sent.filter((s) => s.name === "SettlementOrderCreate")).toHaveLength(1);
     expect((await opState(op.id)).state).toBe("unresolved");
   });
@@ -519,7 +531,7 @@ describe("recovery", () => {
     await env.pg.query("UPDATE settlement_operations SET updated_at = now() - interval '1 hour'");
     answers.SettlementReturnEvidence = () => ({ data: { return: returnObject(op.request.check) } });
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
+    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() });
     expect(report.ran).toEqual([{ op: op.id, kind: "process_refund", from: "dispatched", result: "done" }]);
     expect((await q("SELECT refunded FROM productsorder WHERE id=1"))[0].refunded).toBe(true);
     // Recovery judged from evidence; it did not send the mutation again.
@@ -542,14 +554,14 @@ describe("recovery", () => {
     expect(await run(sys, goods.id)).toBe("done"); // the return is now CLOSED in Shopify
     expect(await run(sys, card.id)).toBe("rejected");
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    await recoverSettlements(sys, { deadline: Date.now() + 60_000 }); // refused again
+    await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() }); // refused again
     expect((await q("SELECT dedupe_key FROM ops_alerts")).map((a) => a.dedupe_key)).toEqual([
       `settlement-rejected:${card.id}`,
     ]);
     answers.SettlementGiftCardCreate = () => ({
       data: { giftCardCreate: { giftCard: giftCardObject(card.request.check), userErrors: [] } },
     });
-    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
+    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() });
     expect(report.ran).toContainEqual({ op: card.id, kind: "gift_card", from: "rejected", result: "done" });
     expect((await q("SELECT settled_at FROM submission_lines WHERE submission_id=$1", [seeded.id]))[0].settled_at).not.toBeNull();
   });
@@ -558,7 +570,7 @@ describe("recovery", () => {
     const { seeded, plan } = await admitted();
     await env.pg.query("UPDATE settlement_operations SET state='done' WHERE id=$1", [plan.ops[0].id]);
     const { recoverSettlements } = await import("@/lib/settlement/recovery");
-    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000 });
+    const report = await recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() });
     expect(report.finalized).toEqual([{ submission: seeded.id, lines: [1] }]);
   });
 });
@@ -575,10 +587,10 @@ describe("ownership of the rows (S2 plan L2)", () => {
   });
 
   it("a cancellation finishes in one transaction: cancelled, and the rows reset", async () => {
-    const seeded = await seedSubmission(env.pg);
+    const seeded = await seedSubmission(env.pg, { parcel: { received: "none" } }) // not collected: cancellable (R4);
     const c = await import("@/lib/server/submissionScope");
     expect(await c.claimForCancellation(vsub(seeded.orderId, seeded.id))).toBe("claimed");
-    await c.finishCancellation(vid(seeded.orderId), [vsub(seeded.orderId, seeded.id)]);
+    await c.finishCancellation(vid(seeded.orderId), [vsub(seeded.orderId, seeded.id)], await confirmClaimedCancel(env.pg, seeded.id));
     expect((await q("SELECT state FROM return_submissions WHERE id=$1", [seeded.id]))[0].state).toBe("cancelled");
     expect((await q("SELECT confirmed, return_line_item_id FROM productsorder WHERE id=1"))[0]).toEqual({
       confirmed: false,
@@ -586,21 +598,23 @@ describe("ownership of the rows (S2 plan L2)", () => {
     });
   });
 
-  it("releasing a cancellation gives settlement the submission back", async () => {
-    const seeded = await seedSubmission(env.pg);
-    const c = await import("@/lib/server/submissionScope");
-    await c.claimForCancellation(vsub(seeded.orderId, seeded.id));
-    await c.releaseCancellation(vsub(seeded.orderId, seeded.id));
+  it("a cancel that ends without cancelling (K1: its command refused) gives settlement the submission back", async () => {
+    const seeded = await seedSubmission(env.pg, { parcel: { received: "none" } }); // not collected: cancellable (R4)
+    const { claimSubmissionForCancellation } = await import("@/lib/submissionCancellation");
+    const claim = await claimSubmissionForCancellation(vsub(seeded.orderId, seeded.id));
+    if (!claim.ok) throw new Error(`not claimed: ${claim.reason}`);
+    const { loadCommand, refuseCustomerCancel } = await import("@/lib/cancellation/customer");
+    expect(await refuseCustomerCancel(vid(seeded.orderId), (await loadCommand(claim.commandId))!, "test")).toBe(true);
     expect((await q("SELECT holder FROM return_submissions WHERE id=$1", [seeded.id]))[0].holder).toBeNull();
   });
 
   it("a second cancellation of a held or finished submission answers cancelled, not settled", async () => {
-    const seeded = await seedSubmission(env.pg);
+    const seeded = await seedSubmission(env.pg, { parcel: { received: "none" } }) // not collected: cancellable (R4);
     const c = await import("@/lib/server/submissionScope");
     const sub = vsub(seeded.orderId, seeded.id);
     expect(await c.claimForCancellation(sub)).toBe("claimed");
     expect(await c.claimForCancellation(sub)).toBe("cancelled");
-    await c.finishCancellation(vid(seeded.orderId), [sub]);
+    await c.finishCancellation(vid(seeded.orderId), [sub], await confirmClaimedCancel(env.pg, seeded.id));
     expect(await c.claimForCancellation(sub)).toBe("cancelled");
   });
 });
@@ -633,7 +647,7 @@ describe("F2a: an environment without Shopify keys runs nothing", () => {
 
       expect(outcome).toEqual({
         result: "not-configured",
-        reason: expect.stringContaining("Shopify not configured in this environment"),
+        detail: expect.stringContaining("Shopify not configured in this environment"),
       });
       expect(await row(op.id)).toEqual(before);
       expect(before).toMatchObject({ state: "pending", dispatched_at: null });
@@ -655,10 +669,10 @@ describe("F2a: an environment without Shopify keys runs nothing", () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       const { recoverSettlements } = await import("@/lib/settlement/recovery");
-      const report = await withoutShopify(() => recoverSettlements(sys, { deadline: Date.now() + 60_000 }));
+      const report = await withoutShopify(() => recoverSettlements(sys, { deadline: Date.now() + 60_000, cancellation: cancelRecoveryForTests() }));
 
       expect(report.ran).toEqual([
-        expect.objectContaining({ op: op.id, result: "not-configured", reason: expect.stringContaining("Shopify not configured") }),
+        expect.objectContaining({ op: op.id, result: "not-configured", detail: expect.stringContaining("Shopify not configured") }),
       ]);
       expect(await row(op.id)).toEqual(before);
       expect(sent).toEqual([]);

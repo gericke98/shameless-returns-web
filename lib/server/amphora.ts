@@ -1,15 +1,28 @@
 import "server-only";
-import axios from "axios";
+import type { Budget } from "@/lib/budget";
+import { amphoraRequest } from "./amphoraTransport";
+import {
+  AMPHORA_ORDERS,
+  AMPHORA_RETURNS,
+  readAmphoraListing,
+  recordsOrThrow,
+  type ListedOrder,
+  type ListedReturn,
+  type ListingCaller,
+} from "./amphoraListing";
 // Base, tenant, key and shop: refuses with `ServiceNotConfigured` when this
 // environment holds no Amphora keys.
-import { amphoraEnv, type AmphoraEnv } from "./serviceEnv";
+import { amphoraEnv } from "./serviceEnv";
 
 /**
  * Amphora Logistics Company API client (international returns/exchanges).
  *
  * Auth: `x-api-key` header; the tenant id is a path segment
  * (`{base}/{tenant}/...`). The key is Company-API-scoped only — the
- * E-Commerce API host returns 403 for it.
+ * E-Commerce API host returns 403 for it. One request goes through the
+ * transport (lib/server/amphoraTransport.ts); every listing read goes through
+ * the one paged reader (lib/server/amphoraListing.ts) — the readers below are
+ * its adapters, and nothing here follows a next-page link itself.
  *
  * Amphora arranges the carrier + garment COLLECTION, so there is no label to
  * render: a created return exposes `carrier` / `carrier_number` / `carrier_url`
@@ -18,54 +31,15 @@ import { amphoraEnv, type AmphoraEnv } from "./serviceEnv";
  * Server-only: uses secret keys. Do not import from a client component.
  */
 
-async function amphoraRequest<T = any>(
-  method: "GET" | "POST" | "PATCH",
-  path: string,
-  opts: { query?: Record<string, string>; body?: unknown } = {},
-): Promise<T> {
-  const cfg = amphoraEnv();
-  return amphoraCall<T>(cfg, method, `${cfg.base}/${encodeURIComponent(cfg.tenant)}${path}`, opts);
-}
-
-/**
- * One request to an absolute Company API URL (a path above, or a `next_url`).
- * The listing reader (lib/server/amphoraListing.ts) passes a timeout, an
- * abort signal and `maxRedirects: 0`; writes pass none of them, as before.
- */
-export async function amphoraCall<T = any>(
-  cfg: AmphoraEnv,
-  method: "GET" | "POST" | "PATCH",
-  url: string,
-  opts: {
-    query?: Record<string, string>;
-    body?: unknown;
-    timeout?: number;
-    signal?: AbortSignal;
-    maxRedirects?: number;
-  } = {},
-): Promise<T> {
-  const res = await axios.request<T>({
-    method,
-    url,
-    params: opts.query,
-    data: opts.body,
-    ...(opts.timeout !== undefined ? { timeout: opts.timeout } : {}),
-    ...(opts.signal ? { signal: opts.signal } : {}),
-    ...(opts.maxRedirects !== undefined ? { maxRedirects: opts.maxRedirects } : {}),
-    headers: {
-      "x-api-key": cfg.apiKey,
-      Accept: "application/json",
-      ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
-    },
-    // Let callers decide on non-2xx via thrown error (axios throws by default).
-  });
-  return res.data;
-}
-
 // ── Types (subset of the fields we use) ──────────────────────────────────────
 
 export type AmphoraLineItem = { sku: string; quantity: number };
 
+/**
+ * What a WRITE answers (`POST /returns`, `PATCH …/approve`, `PATCH …/cancel`:
+ * `{return_order}`). Unvalidated; never used for a listing read, whose records
+ * are the validated `ListedReturn` (lib/server/amphoraListing.ts).
+ */
 export type AmphoraReturn = {
   id: string;
   /** Amphora's order reference, `SHP <shopify order id>`: the order link. The
@@ -97,7 +71,7 @@ export type AmphoraReturn = {
 };
 
 export type CreateReturnInput = {
-  /** Amphora-internal order id (resolve via resolveAmphoraOrderId). */
+  /** Amphora-internal order id. */
   orderId: string;
   items: AmphoraLineItem[];
   /** Our own reference for idempotency/reconciliation (e.g. our return id). */
@@ -144,61 +118,47 @@ export type CreateOrderInput = {
  * legacyResourceId` (verified against live data: #39613 → "SHP 12952047911238",
  * #310443 → "SHP 13125264638278"). Our `orders.id` IS that Shopify id, so we can
  * derive the Amphora order id with no network call and no dependence on
- * Amphora's `/orders` retention window. Prefer this over `resolveAmphoraOrderId`.
+ * Amphora's `/orders` retention window.
+ *
+ * An ORDER reference only (a return's `order_id` field), never a RETURN id:
+ * Amphora issues return ids as `SHP <id>` or `RET <n>` (#313313, 2026-12-02).
+ * Act on a return by the id Amphora gave us and we stored
+ * (lib/server/amphoraReturnOf.ts).
  */
 export function amphoraOrderIdFromShopifyId(shopifyOrderId: string): string {
   return `SHP ${shopifyOrderId}`;
 }
 
 // ── Reads (safe to run against production) ───────────────────────────────────
+//
+// Adapters over the one paged reader: every page or a thrown typed failure —
+// `AmphoraListingUnreadable` (the provider or the environment) or
+// `AmphoraBudgetExhausted` (the caller's total deadline) — never a partial
+// list. The caller names itself and passes its TOTAL budget for the read.
+// Filter values must be unique, non-blank and at most 50 (a programming error
+// otherwise). Records are the validated READ model (`ListedReturn`,
+// `ListedOrder`), unique by their `id` in a complete read.
 
-/**
- * Map a Shopify order name (e.g. "#310228") to Amphora's internal order id via
- * `/orders`. Fallback for when only the name is known — note `/orders` has a
- * retention window, so orders long past their return window may not be found
- * (use `amphoraOrderIdFromShopifyId` when you have the Shopify order id).
- * Returns null if Amphora has no matching order.
- */
-export async function resolveAmphoraOrderId(orderName: string): Promise<string | null> {
-  // `order_names` is a selective server-side filter, but /orders applies a
-  // narrow default time window when `created_after` is omitted — so an older
-  // order (whose return arrives weeks later) wouldn't be found. Widen the
-  // window generously; the name filter still returns only the match(es).
-  const createdAfter = new Date(Date.now() - 730 * 24 * 60 * 60 * 1000).toISOString();
-  const data = await amphoraRequest<{ orders?: Array<{ id: string; name?: string }> }>(
-    "GET",
-    "/orders",
-    { query: { order_names: orderName, created_after: createdAfter } },
-  );
-  const orders = data.orders ?? [];
-  // Prefer an exact name match; fall back to the first result.
-  const match = orders.find((o) => o.name === orderName) ?? orders[0];
-  return match?.id ?? null;
+export type AmphoraReadContext = { caller: ListingCaller; budget: Budget };
+
+/** The returns with these Amphora ids (max 50 per the spec), across all pages. */
+export async function getAmphoraReturnsByIds(ids: readonly string[], ctx: AmphoraReadContext): Promise<ListedReturn[]> {
+  return recordsOrThrow(await readAmphoraListing(AMPHORA_RETURNS, { kind: "ids", ids }, ctx));
 }
 
-/**
- * Reads ONE page. Only amphora-sync uses it, until F-D (plan 2026-12-14) replaces it with readAmphoraReturns.
- */
-export async function getAmphoraReturns(createdAfter?: string): Promise<AmphoraReturn[]> {
-  const data = await amphoraRequest<{ return_orders?: AmphoraReturn[]; returns?: AmphoraReturn[] }>(
-    "GET",
-    "/returns",
-    { query: createdAfter ? { created_after: createdAfter } : undefined },
-  );
-  return data.return_orders ?? data.returns ?? [];
+/** The returns of these order names (max 50 per the spec), across all pages. */
+export async function getAmphoraReturnsByOrderNames(orderNames: readonly string[], ctx: AmphoraReadContext): Promise<ListedReturn[]> {
+  return recordsOrThrow(await readAmphoraListing(AMPHORA_RETURNS, { kind: "names", names: orderNames }, ctx));
 }
 
-/**
- * Fetch the Amphora return(s) for an order name — used after creation to read
- * back the assigned carrier + tracking for the confirmation email.
- */
-export async function getAmphoraReturnsByOrderName(orderName: string): Promise<AmphoraReturn[]> {
-  const data = await amphoraRequest<{ return_orders?: AmphoraReturn[]; returns?: AmphoraReturn[] }>(
-    "GET",
-    "/returns",
-    { query: { order_names: orderName } },
-  );
-  return data.return_orders ?? data.returns ?? [];
+/** Every return for one order name, across ALL pages (F4 R3: a read-back that stops at page one can miss the record it looks for). */
+export async function getAmphoraReturnsByOrderName(orderName: string, ctx: AmphoraReadContext): Promise<ListedReturn[]> {
+  return getAmphoraReturnsByOrderNames([orderName], ctx);
+}
+
+/** The orders with these names (max 50 per the spec), across all pages: the `#RSV-` reservation read-back. */
+export async function getAmphoraOrdersByNames(names: readonly string[], ctx: AmphoraReadContext): Promise<ListedOrder[]> {
+  return recordsOrThrow(await readAmphoraListing(AMPHORA_ORDERS, { kind: "names", names }, ctx));
 }
 
 // ── Writes (create real returns/collections — never call during discovery) ───
@@ -250,9 +210,15 @@ export function buildCreateReturnBody(
 /** Create a return (Amphora arranges carrier + garment collection). */
 export async function createAmphoraReturn(input: CreateReturnInput): Promise<AmphoraReturn> {
   const cfg = amphoraEnv();
-  const data = await amphoraRequest<{ return_order: AmphoraReturn }>("POST", "/returns", {
-    body: buildCreateReturnBody(input, cfg.shopName),
-  });
+  return postAmphoraReturnBody(buildCreateReturnBody(input, cfg.shopName));
+}
+
+/** `POST /returns` with a body already built (the lifecycle freezes it first). */
+export async function postAmphoraReturnBody(
+  body: ReturnType<typeof buildCreateReturnBody>,
+  opts: { timeout?: number } = {}
+): Promise<AmphoraReturn> {
+  const data = await amphoraRequest<{ return_order: AmphoraReturn }>("POST", "/returns", { body, ...opts });
   return data.return_order;
 }
 
@@ -285,12 +251,13 @@ export type AmphoraCarrierData = {
 
 export async function approveAmphoraReturn(
   returnId: string,
-  carrierData?: AmphoraCarrierData
+  carrierData?: AmphoraCarrierData,
+  opts: { timeout?: number } = {}
 ): Promise<AmphoraReturn> {
   const data = await amphoraRequest<{ return_order: AmphoraReturn }>(
     "PATCH",
     `/returns/${encodeURIComponent(returnId)}/approve`,
-    { body: carrierData ? { carrier_data: carrierData } : {} },
+    { body: carrierData ? { carrier_data: carrierData } : {}, ...opts },
   );
   return data.return_order;
 }
@@ -308,6 +275,136 @@ export async function cancelAmphoraReturn(returnId: string): Promise<AmphoraRetu
     `/returns/${encodeURIComponent(returnId)}/cancel`,
   );
   return data.return_order;
+}
+
+// ── Tickets (company-api.yaml, tag "Tickets") ────────────────────────────────
+//
+// One open ticket per (type, order): `tickets/create` refuses a second with a
+// 422. A ticket is bound to an Amphora ORDER (`order_id` / `entity_id`), never
+// to a return id (#313313: a `RET <n>` return belongs to its `SHP <id>`
+// order). The id `add_message` takes is the row's `gap` as `tickets/get`
+// returns it ("{type} {order id} {source}"; shameless-agent amphora-api.md,
+// verified 2026-09-09). A message carries no id of its own: Amphora's stamp
+// `date` is the only identity it exposes (shameless-agent tools/tickets.py
+// `ack --through` matches on it).
+
+/** The registered company user Amphora accepts for us (a personal address 422s). */
+export const AMPHORA_COMPANY_USER = "hello@shamelesscollective.com";
+
+export type AmphoraTicketMessage = { date?: string; side?: string; user?: string; message?: string };
+export type AmphoraTicket = {
+  gap?: string | null;
+  legacy_gap?: string | null;
+  ticket_uid?: string | null;
+  entity_id?: string | null;
+  scope?: string | null;
+  subcategory?: string | null;
+  is_closed?: boolean;
+  messages?: AmphoraTicketMessage[];
+};
+
+/** Every ticket on one Amphora entity (an order id), open and closed. Read-only. */
+export async function getAmphoraTickets(entityId: string, opts: { timeout?: number } = {}): Promise<AmphoraTicket[]> {
+  const data = await amphoraRequest<{ tickets?: unknown }>("POST", "/tickets/get", { body: { entity_id: entityId }, ...opts });
+  // R1-A8: TicketsGetOutput (company-api.yaml) is `{ tickets: [object] }`. A
+  // 2xx without that list is NOT "no tickets": an empty list is proof of
+  // none, a missing or malformed one is an unreadable answer (a throw), so a
+  // caller never creates a ticket on the strength of a malformed read.
+  const tickets = data && typeof data === "object" ? (data as { tickets?: unknown }).tickets : undefined;
+  if (!Array.isArray(tickets) || tickets.some((t) => !t || typeof t !== "object" || Array.isArray(t))) {
+    throw new Error(`tickets/get ${entityId}: malformed answer (expected { tickets: [object] }, got ${JSON.stringify(data)?.slice(0, 200)})`);
+  }
+  return tickets as AmphoraTicket[];
+}
+
+/** `tickets/create` on an Amphora order, as our company user. One-way: a sent ticket cannot be unsent. */
+export async function createAmphoraTicket(
+  input: { orderId: string; subcategory: string; message: string },
+  opts: { timeout?: number } = {}
+): Promise<{ ticket_id?: string; order_id?: string }> {
+  return amphoraRequest("POST", "/tickets/create", {
+    body: {
+      ticket_type: "order",
+      subcategory: input.subcategory,
+      message: input.message,
+      order_id: input.orderId,
+      company_user: { email: AMPHORA_COMPANY_USER },
+    },
+    ...opts,
+  });
+}
+
+/** `tickets/add_message` on an OPEN ticket, by its id (`gap`). One-way. */
+export async function addAmphoraTicketMessage(ticketId: string, message: string, opts: { timeout?: number } = {}): Promise<void> {
+  await amphoraRequest("POST", "/tickets/add_message", { body: { id: ticketId, message, user: AMPHORA_COMPANY_USER }, ...opts });
+}
+
+// ── Stock holds (exchange reservation plan, company-api.yaml tag "Orders") ──
+//
+// A replacement is held at Amphora by a B2B order with `flags:
+// ["reserve_stock"]` shipped to Amphora's own warehouse: once Amphora
+// allocates it (PROCESSING_RESERVED_STOCK) the unit leaves `available` until
+// the order is cancelled (live test 2026-12-06). Amphora picks the order's id
+// (`API <hex>-<our id>`), so the order is found by its NAME — ours,
+// `#RSV-<hold id>` (drizzle/0029) — and Amphora's id is stored once read.
+
+/** Amphora's own warehouse: a reservation ships nowhere (it is never prepared). */
+export const AMPHORA_RESERVE_WAREHOUSE = {
+  name: "Amphora Logistics",
+  address: "Calle Pelaya 25",
+  city: "Algete",
+  zip: "28110",
+  countryCode: "ES",
+} as const;
+
+/**
+ * The `POST /{company_id}/orders` body that holds `units` of `sku` until
+ * `unblockTime` (OrderInput: B2B + reserve_stock + unblock_time). Pure, so its
+ * shape is unit-testable without a network call. Price 0: nothing is sold.
+ */
+export function buildReserveOrderBody(input: {
+  /** Our id for the order (the hold's id): Amphora prefixes it with its own. */
+  id: string;
+  /** Our name for the order (`#RSV-<hold id>`): how it is read back. */
+  name: string;
+  sku: string;
+  units: number;
+  /** ISO-8601. */
+  time: string;
+  /** ISO-8601: Amphora's backstop; we release first. */
+  unblockTime: string;
+  /** The customer's order number, for the warehouse remark. */
+  orderNumber: string;
+}) {
+  return {
+    order: {
+      id: input.id,
+      name: input.name,
+      time: input.time,
+      price: 0,
+      currency: "EUR",
+      items: [{ sku: input.sku, quantity: input.units, price: "0" }],
+      shipping_address_name: AMPHORA_RESERVE_WAREHOUSE.name,
+      shipping_address: AMPHORA_RESERVE_WAREHOUSE.address,
+      shipping_address_city: AMPHORA_RESERVE_WAREHOUSE.city,
+      shipping_address_zip: AMPHORA_RESERVE_WAREHOUSE.zip,
+      shipping_address_country_code: AMPHORA_RESERVE_WAREHOUSE.countryCode,
+      preparation_type: "B2B",
+      flags: ["reserve_stock"],
+      unblock_time: input.unblockTime,
+      warehouse_remark: `RESERVA de cambio ${input.orderNumber}, NO PREPARAR`,
+    },
+  };
+}
+
+/** `POST /orders` with a body already built (the effect freezes it first). Amphora answers 201 `{}`. */
+export async function postAmphoraOrderBody(body: ReturnType<typeof buildReserveOrderBody>, opts: { timeout?: number } = {}): Promise<void> {
+  await amphoraRequest("POST", "/orders", { body, ...opts });
+}
+
+/** `POST /orders/{id}/cancel`: 200, or a 400 for an order already cancelled or past cancelling. */
+export async function cancelAmphoraOrder(orderId: string, opts: { timeout?: number } = {}): Promise<void> {
+  await amphoraRequest("POST", `/orders/${encodeURIComponent(orderId)}/cancel`, { ...opts });
 }
 
 /** Create an outbound order (the replacement leg of an exchange). */

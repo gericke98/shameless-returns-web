@@ -167,7 +167,10 @@ const MINT_CALLERS: Record<string, string[]> = {
   verifiedByStripeSignature: ["app/api/webhooks/stripe/route.ts"],
   // Handlers never mint (spec §11 threat model): the admin factory mints from the session.
   adminTarget: ["lib/server/actions.ts"],
-  systemTarget: ["app/api/cron/", "scripts/"],
+  // workflows/: a step is invoked only by Workflow's own signed queue (F4).
+  // app/api/returns/: the returns gateway's writing routes, after its Bearer
+  // GATEWAY_SECRET check, as `gateway:<action id>` (change-method C6).
+  systemTarget: ["app/api/cron/", "app/api/returns/", "scripts/", "workflows/"],
   verifiedByAmphoraSecret: ["app/api/webhooks/amphora/route.ts"],
   // The pickup reader: minted only after its signature, skew and nonce were checked.
   verifiedByReaderSignature: ["lib/server/pickupReaderAuth.ts"],

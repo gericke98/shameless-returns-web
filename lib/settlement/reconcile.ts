@@ -49,6 +49,12 @@ export type LineFacts = {
   newVariantId: string | null;
   credit: boolean;
   refunded: boolean;
+  /**
+   * F-B8R3-4: the row is SETTLED — `refunded`, or a `done` settlement
+   * operation names it — read with the one definition
+   * (lib/settlement/settled.ts `settledRow`) the approval writer uses.
+   */
+  settled: boolean;
   price: string;
   quantity: number;
   giftCardId: string | null;
@@ -632,6 +638,115 @@ export function reconcilePopulation<T extends Pick<LineFacts, "productsorderId" 
   );
 }
 
+/**
+ * F4-4a §6.3 [F3]: the `unrefunded-unowned` population — confirmed rows NOT
+ * marked settled that hold no terminal state: no live submission owns them,
+ * no `done` operation covers them, no `line_dispositions` row disposes of
+ * them. Classified by the same explicit-identity rules as R1: `paid` → a
+ * reconciled `done` op (--write); `unpaid` (unsettled, F-B8R3-4 / D1 = B) →
+ * `registration-ops dispose`; `ambiguous` → unresolved op
+ * + alert (not terminal); no identity → `registration-ops dispose`. Age is
+ * never evidence.
+ */
+export function unrefundedUnownedPopulation<T extends Pick<LineFacts, "productsorderId" | "refunded">>(
+  facts: readonly T[],
+  terminal: { owned: ReadonlySet<number>; done: ReadonlySet<number>; disposed: ReadonlySet<number> }
+): T[] {
+  return facts.filter(
+    (l) =>
+      !l.refunded &&
+      !terminal.owned.has(l.productsorderId) &&
+      !terminal.done.has(l.productsorderId) &&
+      !terminal.disposed.has(l.productsorderId)
+  );
+}
+
+/**
+ * F4-4a R3-3 / S2 (Codex F3): the RESIDUAL census population — every
+ * confirmed row no live submission owns and no human disposed, whatever its
+ * settled flag or `done` operation says. A done exchange whose replacement
+ * was cheaper is exactly what this must see; the other populations exclude it.
+ */
+export function residualCensusPopulation<T extends Pick<LineFacts, "productsorderId">>(
+  facts: readonly T[],
+  terminal: { owned: ReadonlySet<number>; disposed: ReadonlySet<number> }
+): T[] {
+  return facts.filter((l) => !terminal.owned.has(l.productsorderId) && !terminal.disposed.has(l.productsorderId));
+}
+
+/**
+ * Rev 7 B4: the MATERIAL facts a residual classification was made on — the
+ * row's return identity, line, tender and replacement, and the
+ * classification's own evidence. A decision compares these with what it was
+ * reviewed on (never class / basis / cap alone).
+ */
+export function residualCensusFacts(
+  line: Pick<LineFacts, "returnId" | "returnLineItemId" | "lineItemId" | "action" | "newVariantId" | "credit" | "refunded" | "settled" | "price" | "quantity" | "isReplacement" | "orderId">,
+  c: Pick<Classification, "lane" | "cls" | "returnStatus" | "moneyEffects" | "unattributed">
+): Record<string, unknown> {
+  return {
+    return_id: line.returnId,
+    return_line_item_id: line.returnLineItemId,
+    line_item_id: line.lineItemId,
+    action: line.action,
+    new_variant_id: line.newVariantId,
+    credit: line.credit,
+    refunded: line.refunded,
+    // F-B8R3-4: whether an approval is admitted at all; the census writer
+    // checks it against the row (lib/parcels/cutover.ts), and its inputs are in
+    // residual_row_facts (refunded, every operation's state).
+    settled: line.settled,
+    price: line.price,
+    quantity: line.quantity,
+    is_replacement: line.isReplacement,
+    group: groupKey(line),
+    lane: c.lane,
+    shopify_return_status: c.returnStatus,
+    money_effects: [...(c.moneyEffects ?? [])].sort(),
+    unattributed: [...(c.unattributed ?? [])].sort(),
+  };
+}
+
+/** One row's residual-census record: whether `approvalBasisOf` admits a payment, and the facts it was decided on. */
+export function residualCensusRecord(
+  line: Pick<LineFacts, "productsorderId" | "orderId" | "price" | "quantity" | "returnId" | "returnLineItemId" | "lineItemId" | "action" | "newVariantId" | "credit" | "refunded" | "settled" | "isReplacement">,
+  c: Classification
+): {
+  productsorderId: number; orderId: string; admits: boolean; basis: "unpaid" | "swap" | null; capCents: number | null; cls: string;
+  reason: string | null; facts: Record<string, unknown>;
+} {
+  const b = approvalBasisOf(line, c);
+  const facts = residualCensusFacts(line, c);
+  return b.ok
+    ? { productsorderId: line.productsorderId, orderId: line.orderId, admits: true, basis: b.basis, capCents: b.capCents, cls: c.cls, reason: null, facts }
+    : { productsorderId: line.productsorderId, orderId: line.orderId, admits: false, basis: null, capCents: null, cls: c.cls, reason: b.reason, facts };
+}
+
+/**
+ * The residual of that population: what each row still needs before cutover
+ * postcondition (a) holds, by its classification. A row whose class has a
+ * writer here (`paid`) is not residual once written; everything else names
+ * the one audited command that ends it (spec §6 table).
+ */
+export function residualNeed(
+  line: Pick<LineFacts, "returnId" | "returnLineItemId" | "settled">,
+  c: Pick<Classification, "cls">
+): string {
+  if (!line.returnId || !line.returnLineItemId) return "registration-ops dispose (missing identity)";
+  switch (c.cls) {
+    case "paid":
+      return "reconcile-legacy --population unrefunded-unowned --write (records it done)";
+    case "unpaid":
+      // F-B8R3-4 / D1 = B: an unsettled row has no approval writer (legacy.ts
+      // `unsettled-row`); it is disposed, never paid.
+      return line.settled ? "registration-ops decide → recordLegacyParcel" : "registration-ops dispose (unsettled: D1 = B)";
+    case "ambiguous":
+      return "resolve-operation on its unresolved operation";
+    default:
+      return `registration-ops dispose (${c.cls})`;
+  }
+}
+
 /** What the reconciliation read for a line, in cents: never what is owed.
  *  `returnedCents` is null when the stored price or quantity is invalid. */
 export function lineValues(line: Pick<LineFacts, "price" | "quantity">, c: Classification) {
@@ -651,11 +766,15 @@ export function lineValues(line: Pick<LineFacts, "price" | "quantity">, c: Class
  *    than what came back, with NO refund or gift card found for the line
  *    (D1, `swap`); cap = returned − replacement.
  * Returned is the line total, rounded once (lib/basket.ts lineTotalCents).
+ * F-B8R3-4: only for a SETTLED row, whatever the basis — exactly what the
+ * approval writer accepts (lib/settlement/legacy.ts `unsettled-row`); under
+ * D1 = B an unsettled row is disposed, never paid.
  */
 export function approvalBasisOf(
-  line: Pick<LineFacts, "price" | "quantity">,
+  line: Pick<LineFacts, "price" | "quantity" | "settled">,
   c: Classification
 ): { ok: true; basis: "unpaid" | "swap"; capCents: number } | { ok: false; reason: string } {
+  if (!line.settled) return { ok: false, reason: "unsettled: dispose it (D1 = B)" };
   const { returnedCents, replacementCents } = lineValues(line, c);
   // A line whose stored price or quantity is not a number has no value to cap.
   if (returnedCents === null) return { ok: false, reason: "line price or quantity is invalid" };
@@ -678,28 +797,38 @@ export function approvalBasisOf(
  * The approval file: `productsorder_id,amount_cents,approved_by`, header
  * first, one line per approval. Strict: any malformed row refuses the file.
  */
-export function parseApprovalFile(
-  text: string
-): { ok: true; rows: { productsorderId: number; amountCents: number; approvedBy: string }[] } | { ok: false; error: string } {
+export type ApprovalFileRow = { productsorderId: number; amountCents: number; approvedBy: string; censusRunId: string | null };
+
+/**
+ * The approval file. Rev 7 B4: a residual-census approval names the published
+ * census run the person reviewed (`census_run_id`, a fourth column); the
+ * three-column form is the R1 populations' (no census).
+ */
+export function parseApprovalFile(text: string): { ok: true; rows: ApprovalFileRow[] } | { ok: false; error: string } {
   const lines = text.split(/\r?\n/).filter((l) => l.trim() !== "");
   if (lines.length === 0) return { ok: false, error: "empty approval file" };
-  const header = lines[0].split(",").map((h) => h.trim());
-  if (header.join(",") !== "productsorder_id,amount_cents,approved_by") {
-    return { ok: false, error: `header must be productsorder_id,amount_cents,approved_by (got ${lines[0]})` };
+  const header = lines[0].split(",").map((h) => h.trim()).join(",");
+  const withCensus = header === "productsorder_id,amount_cents,approved_by,census_run_id";
+  if (!withCensus && header !== "productsorder_id,amount_cents,approved_by") {
+    return { ok: false, error: `header must be productsorder_id,amount_cents,approved_by[,census_run_id] (got ${lines[0]})` };
   }
-  const rows: { productsorderId: number; amountCents: number; approvedBy: string }[] = [];
+  const columns = withCensus ? 4 : 3;
+  const rows: ApprovalFileRow[] = [];
   const seen = new Set<number>();
   for (let i = 1; i < lines.length; i++) {
     const cells = lines[i].split(",").map((c) => c.trim());
-    if (cells.length !== 3) return { ok: false, error: `line ${i + 1}: expected 3 columns` };
-    const [po, amount, by] = cells;
+    if (cells.length !== columns) return { ok: false, error: `line ${i + 1}: expected ${columns} columns` };
+    const [po, amount, by, run] = cells;
     if (!/^[1-9]\d*$/.test(po)) return { ok: false, error: `line ${i + 1}: productsorder_id ${po}` };
     if (!/^[1-9]\d*$/.test(amount)) return { ok: false, error: `line ${i + 1}: amount_cents must be an integer > 0 (${amount})` };
     if (!by) return { ok: false, error: `line ${i + 1}: approved_by is required` };
+    if (withCensus && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(run ?? "")) {
+      return { ok: false, error: `line ${i + 1}: census_run_id must be the published run's id` };
+    }
     const id = Number(po);
     if (seen.has(id)) return { ok: false, error: `line ${i + 1}: productsorder ${id} approved twice` };
     seen.add(id);
-    rows.push({ productsorderId: id, amountCents: Number(amount), approvedBy: by });
+    rows.push({ productsorderId: id, amountCents: Number(amount), approvedBy: by, censusRunId: withCensus ? run : null });
   }
   return { ok: true, rows };
 }

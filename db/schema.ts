@@ -1,4 +1,4 @@
-import { relations } from "drizzle-orm";
+import { relations, sql } from "drizzle-orm";
 import {
   integer,
   text,
@@ -12,7 +12,10 @@ import {
   uuid,
   jsonb,
   unique,
+  uniqueIndex,
 } from "drizzle-orm/pg-core";
+import type { EmailLocale } from "@/lib/i18n";
+import type { RegistrationLanguageBasis, SubmissionLanguageBasis } from "@/lib/emailLanguage";
 
 // Creo una tabla que contenga las orders que han sido editadas
 export const orders = pgTable("orders", {
@@ -48,25 +51,6 @@ export const orders = pgTable("orders", {
   // A display NAME or an ISO-2 code, same as shipping_country — normalizeCountry
   // resolves either.
   deliveryCountry: text("delivery_country"),
-  // Tracking number (Correos CodEnvio for ES, or Amphora carrier_number for intl).
-  locator: text("locator"),
-  // Set for international (Amphora) returns: the carrier code + customer tracking URL.
-  carrier: text("carrier"),
-  carrierUrl: text("carrier_url"),
-  // Latest Amphora lifecycle status seen for this return (PENDING / APROVED —
-  // one P, that is the wire spelling / TRAVELLING / PROCESSING_WAREHOUSE /
-  // RECEIVED / FINISHED / EXCEPTION ...). Written only by the Amphora status
-  // webhook. Null means no webhook has been seen for this order yet.
-  returnStatus: text("return_status"),
-  /** The tracking notification we have already sent for this parcel:
-   *  "accepted" | "in_transit" | "received" | "problem". Null means we have
-   *  told the customer nothing yet. */
-  lastTrackingKey: text("last_tracking_key"),
-  /** WHICH parcel `lastTrackingKey` refers to. A re-registration produces a new
-   *  Correos code whose journey legitimately starts over — without this, the
-   *  new parcel's "accepted" notice would be suppressed because the old one had
-   *  already passed that milestone. */
-  lastTrackingLocator: text("last_tracking_locator"),
   // HISTORICAL (FX): the stock-hold draft order placed before FX for this
   // order's exchange. Nothing sets it any more; scripts/release-hold-drafts.ts
   // releases each pointed draft and clears the pointer, and drizzle/0015 then
@@ -75,38 +59,40 @@ export const orders = pgTable("orders", {
   exchangeReservationId: text("exchange_reservation_id"),
   // Language the customer chose in the portal; drives the transactional email.
   locale: text("locale"),
-  // The PaymentIntent behind the customer's portal charge, so a cancellation
-  // can refund it without a human searching Stripe. Written by the Stripe
-  // webhook. Null for free returns, and for anything booked before 2026-08-12
-  // — those are recovered by listing sessions for the customer's email.
-  stripePaymentIntent: text("stripe_payment_intent"),
   // Set when this order is one of OUR replacement orders (tags `Change` +
   // `Order #NNN`): the id of the order it replaced. Such an order carries only
   // a €0.01 placeholder payment and list prices, so anything that values or
   // refunds its lines must go back through this link. See
   // lib/replacementOrigin.ts.
   exchangeOf: text("exchange_of"),
-  // Which lane shipped this return: 'CORREOS' | 'AMPHORA' | 'SELF'. Null on
-  // rows created before self-booking existed, which are inferred by country
-  // exactly as they were.
-  returnMethod: text("return_method"),
-  // When the return was confirmed. `orders` has no other timestamp column, so
-  // without this there is nothing to measure the abandonment window against.
-  returnSubmittedAt: timestamp("return_submitted_at", { withTimezone: true }),
-  // Null while a SELF return is still waiting for the customer's tracking.
-  trackingSubmittedAt: timestamp("tracking_submitted_at", { withTimezone: true }),
-  // Self-booked tracking reaches Amphora (write-once) only once verified: by
-  // the carrier at submit, or by an admin in the dashboard. Null with a
-  // locator = waiting for ops. drizzle/0013_tracking_verification.sql.
-  trackingVerifiedAt: timestamp("tracking_verified_at", { withTimezone: true }),
-  trackingVerifiedBy: text("tracking_verified_by"),
-  // Identity of THIS tracking submission, new on every submit. Ops review acts
-  // on the submission it showed, never on "whatever the order holds now".
-  trackingSubmissionId: uuid("tracking_submission_id"),
-  // 0 none, 1 reminder sent, 2 ops alerted. A stored fact, so a cron running
-  // every 15 minutes cannot re-send by recomputing from age.
-  trackingNudgeStage: smallint("tracking_nudge_stage").notNull().default(0),
 });
+
+/**
+ * F4-2/F4-3 §9 (R11 guard): the order-level return and tracking columns the
+ * parcel registrations replaced. They still exist in the database, FROZEN at
+ * cutover: nothing writes them, and the one reader is lib/parcels/cutover.ts
+ * (the snapshot, the legacy SELF attempts, the census and the legacy lane),
+ * by raw SQL. They are deliberately NOT in the `orders` model above, so no
+ * typed query can read or write them; tests/frozenColumnsGuard.test.ts holds
+ * raw SQL to the same rule. Name → SQL type, for the test databases that build
+ * `orders` from this file.
+ */
+export const FROZEN_ORDER_COLUMNS = {
+  locator: "text",
+  carrier: "text",
+  carrier_url: "text",
+  return_status: "text",
+  last_tracking_key: "text",
+  last_tracking_locator: "text",
+  stripe_payment_intent: "text",
+  return_method: "text",
+  return_submitted_at: "timestamp with time zone",
+  tracking_submitted_at: "timestamp with time zone",
+  tracking_verified_at: "timestamp with time zone",
+  tracking_verified_by: "text",
+  tracking_submission_id: "uuid",
+  tracking_nudge_stage: "smallint NOT NULL DEFAULT 0",
+} as const;
 
 export const ordersRelations = relations(orders, ({ many }) => ({
   products: many(productsOrder),
@@ -185,6 +171,12 @@ export const returnLabels = pgTable(
     trackingNumber: text("tracking_number").notNull(),
     // Base64 as Correos hands it over, ready to attach to a Postmark message.
     pdfBase64: text("pdf_base64").notNull(),
+    // F4 (drizzle/0017): the shipment this label belongs to. NULL only for
+    // labels made before the lifecycle existed (one per order then).
+    shipmentId: uuid("shipment_id"),
+    // F4-4a (drizzle/0018): the parcel this label is for; legacy labels are
+    // bound by the cutover's census decision.
+    registrationId: uuid("registration_id"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -301,9 +293,17 @@ export const receiptShortfalls = pgTable(
     alertStage: smallint("alert_stage").notNull().default(0),
     firstAlertAcceptedAt: timestamp("first_alert_accepted_at", { withTimezone: true }),
     reopenCount: integer("reopen_count").notNull().default(0),
+    /** F4-4a [F8]: the parcel the case is about; every OPEN case has one (0018/0019). */
+    registrationId: uuid("registration_id"),
+    /** Set by an operator's resolution (registration-ops resolve-shortfall); NULL when an observation resolved it. */
+    resolvedBy: text("resolved_by"),
+    resolutionEvidence: jsonb("resolution_evidence"),
   },
+  // F4-4a (Codex F14): a case is keyed by its PARCEL and SKU; the pre-parcel
+  // (Amphora record, SKU) key now holds only for unbound, resolved history.
   (table) => [
-    unique("receipt_shortfalls_return_sku_key").on(table.amphoraReturnId, table.sku),
+    uniqueIndex("receipt_shortfalls_registration_sku_uq").on(table.registrationId, table.sku).where(sql`registration_id IS NOT NULL`),
+    uniqueIndex("receipt_shortfalls_history_return_sku_uq").on(table.amphoraReturnId, table.sku).where(sql`registration_id IS NULL`),
   ]
 );
 
@@ -336,11 +336,143 @@ export const returnSubmissions = pgTable("return_submissions", {
   // S2 (drizzle/0007): who owns the submission's external effects — the
   // settlement ledger or a customer cancellation. Taken by conditional UPDATE.
   holder: text("holder"),
+  /** F4-4a: the registration command that owns a 'cancellation' hold (null: the customer's own cancel). */
+  holderCommand: uuid("holder_command"),
   holderSince: timestamp("holder_since", { withTimezone: true }),
   // 'legacy': recorded at admission from rows confirmed before S1 (D1).
   provenance: text("provenance").notNull().default("agreed"),
   // Bumped by every admission; the compare-and-set that serialises them.
   admissionSeq: integer("admission_seq").notNull().default(0),
+  // F4 (drizzle/0017). `processing`: intent recorded, Shopify return not yet
+  // created; `failed`: the lifecycle refused, a human decides.
+  processingAt: timestamp("processing_at", { withTimezone: true }),
+  failedAt: timestamp("failed_at", { withTimezone: true }),
+  failedReason: text("failed_reason"),
+  shopifyReturnId: text("shopify_return_id"),
+  commandId: uuid("command_id"),
+  lifecycleGeneration: integer("lifecycle_generation").notNull().default(0),
+  workflowRunId: text("workflow_run_id"),
+  // T7 §5: when lifecycle recovery last checked it (fair rotation).
+  lifecycleCheckedAt: timestamp("lifecycle_checked_at", { withTimezone: true }),
+  // W2 (drizzle/0022): the verified tracking attempt whose wake of this
+  // lifecycle was delivered (lib/lifecycle/run.ts wakeLifecycle).
+  selfWokenAttemptId: uuid("self_woken_attempt_id"),
+  // F4-2 (drizzle/0020). R6/Q1: the payment this submission was paid with
+  // (many submissions may share one); 'paid' | 'free' once accepted.
+  paymentId: uuid("payment_id"),
+  paymentProvenance: text("payment_provenance"),
+  // T10 (Q1): a legacy submission's payment, bound by a human on the census sheet.
+  paymentBoundBy: text("payment_bound_by"),
+  paymentEvidence: jsonb("payment_evidence"),
+  // R5/Q2: the Checkout session's URL (command replay) and its stored expiry.
+  stripeSessionUrl: text("stripe_session_url"),
+  stripeSessionExpiresAt: timestamp("stripe_session_expires_at", { withTimezone: true }),
+  // §6: the audited failed → cancelled release.
+  cancelledBy: text("cancelled_by"),
+  cancelEvidence: text("cancel_evidence"),
+  // F4-3 R2-9: auto-approve's rotation over submissions.
+  lastSettleCheckAt: timestamp("last_settle_check_at", { withTimezone: true }),
+  // F4 cutover D11-A (drizzle/0030): the language of this submission's emails
+  // and Checkout lines, decided once with the agreement, and why (lib/emailLanguage.ts).
+  emailLocale: text("email_locale").$type<EmailLocale>().notNull(),
+  emailLocaleBasis: text("email_locale_basis").$type<SubmissionLanguageBasis>().notNull(),
+  // D12-A (drizzle/0030): the submit command's canonical original request (lib/submitCommand.ts).
+  commandPayload: jsonb("command_payload"),
+});
+
+/** F4-2 R6 (drizzle/0020): one row per Stripe PaymentIntent an order paid us with. */
+export const orderPayments = pgTable("order_payments", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  orderId: text("order_id").notNull(),
+  stripePaymentIntent: text("stripe_payment_intent").notNull().unique(),
+  provenance: text("provenance").notNull(),
+  evidence: jsonb("evidence"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+// F4 (drizzle/0017): the physical return of ONE submission.
+export const returnShipments = pgTable("return_shipments", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  submissionId: uuid("submission_id").notNull().unique(),
+  orderId: text("order_id").notNull(),
+  method: text("method").notNull(),
+  // F4-4a (drizzle/0018): the parcel this submission travels in. The physical
+  // facts (Amphora ids, locator, carrier, status) are the registration's.
+  registrationId: uuid("registration_id").notNull(),
+  lastTrackingKey: text("last_tracking_key"),
+  lastTrackingLocator: text("last_tracking_locator"),
+  cancelledAt: timestamp("cancelled_at", { withTimezone: true }),
+  // T9.5: the sender and parcel the agreement check verified (Correos reads only this).
+  booking: jsonb("booking"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+// F4 (drizzle/0017): one row per external call the lifecycle makes.
+export const shipmentEffects = pgTable(
+  "shipment_effects",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    // Exactly one owner (drizzle/0020): a shipment, or — for a milestone
+    // email (F4-3 R8) — a registration with its order.
+    shipmentId: uuid("shipment_id"),
+    registrationId: uuid("registration_id"),
+    orderId: text("order_id"),
+    kind: text("kind").notNull(),
+    commandKey: text("command_key").notNull().default(""),
+    // The lane's plan order (NULL: created by the run when it decided to).
+    seq: smallint("seq"),
+    state: text("state").notNull().default("undispatched"),
+    generation: integer("generation"),
+    claimToken: uuid("claim_token"),
+    request: jsonb("request"),
+    externalId: text("external_id"),
+    evidence: jsonb("evidence"),
+    lastError: text("last_error"),
+    resolution: text("resolution"),
+    resolvedBy: text("resolved_by"),
+    // T9.3: one id per operator decision; adoption is fenced by it.
+    resolutionId: uuid("resolution_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    dispatchedAt: timestamp("dispatched_at", { withTimezone: true }),
+    outcomeAt: timestamp("outcome_at", { withTimezone: true }),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+    // T7 §1c: the confirmation's domain writes landed.
+    appliedAt: timestamp("applied_at", { withTimezone: true }),
+  },
+  (t) => ({ commandUq: unique("shipment_effects_command_uq").on(t.shipmentId, t.kind, t.commandKey) })
+);
+
+// F4 (drizzle/0017): each tracking number a SELF customer submits.
+export const trackingAttempts = pgTable("tracking_attempts", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  shipmentId: uuid("shipment_id").notNull(),
+  locator: text("locator").notNull(),
+  carrier: text("carrier").notNull(),
+  carrierUrl: text("carrier_url").notNull(),
+  state: text("state").notNull().default("submitted"),
+  // F4-4a: portal | legacy_order | amphora_override (drizzle/0018).
+  source: text("source").notNull().default("portal"),
+  decidedBy: text("decided_by"),
+  submittedAt: timestamp("submitted_at", { withTimezone: true }).notNull().defaultNow(),
+  decidedAt: timestamp("decided_at", { withTimezone: true }),
+  // drizzle/0021 (17track R4-7): the CANONICAL number (lib/trackingNumber —
+  // upper-case, only ASCII letters and digits) whose claim outlives the
+  // attempt until an operator releases it (Q6).
+  numberKey: text("number_key").generatedAlwaysAs(sql`upper(regexp_replace(locator, '[^A-Za-z0-9]', '', 'g'))`),
+  supersededBy: uuid("superseded_by"),
+  supersededAt: timestamp("superseded_at", { withTimezone: true }),
+  numberReleasedAt: timestamp("number_released_at", { withTimezone: true }),
+  numberReleasedBy: text("number_released_by"),
+  numberReleaseEvidence: text("number_release_evidence"),
+  // drizzle/0021 (17track R4-2): the portal option picked, and the automatic
+  // re-check's ownership and what it saw.
+  carrierOption: text("carrier_option"),
+  autoCheck: boolean("auto_check").notNull().default(false),
+  autoUntil: timestamp("auto_until", { withTimezone: true }),
+  registeredAt: timestamp("registered_at", { withTimezone: true }),
+  lastCheckAt: timestamp("last_check_at", { withTimezone: true }),
+  lastVerdict: text("last_verdict"),
+  evidence: jsonb("evidence"),
 });
 
 export const submissionLines = pgTable(
@@ -364,6 +496,13 @@ export const submissionLines = pgTable(
     settledAt: timestamp("settled_at", { withTimezone: true }),
     // S2: read from the Shopify return at admission and frozen.
     reverseFulfillmentLineItemId: text("reverse_fulfillment_line_item_id"),
+    // T9.1: the submission's state, carried by a cascading foreign key; the
+    // partial UNIQUE `submission_lines_one_holder` reads it (drizzle/0017).
+    submissionState: text("submission_state").notNull(),
+    // T9.5: the SKU frozen with the Shopify return.
+    sku: text("sku"),
+    // T9.6: the replacement's title, written at proposal.
+    newVariantTitle: text("new_variant_title"),
   },
   (table) => [
     primaryKey({ columns: [table.submissionId, table.productsorderId] }),
@@ -398,6 +537,23 @@ export const settlementOperations = pgTable("settlement_operations", {
   resolvedBy: text("resolved_by"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/**
+ * One row per committed admission (drizzle/0031, F4 cutover D2-A): written by
+ * the admission's own guarded statement (lib/settlement/ledger.ts
+ * insertAdmission), immutable. `id` is chosen before the commit, so an
+ * uncertain commit is resolved by reading it back; `run_id` is what the
+ * auto-approve cap counts.
+ */
+export const settlementAdmissions = pgTable("settlement_admissions", {
+  id: uuid("id").primaryKey(),
+  runId: uuid("run_id").notNull(),
+  submissionId: uuid("submission_id").notNull(),
+  admissionSeq: integer("admission_seq").notNull(),
+  members: integer("members").array().notNull(),
+  operationIds: uuid("operation_ids").array().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
 /**
@@ -448,6 +604,8 @@ export const settlementApprovals = pgTable("settlement_approvals", {
   capCents: integer("cap_cents").notNull(),
   approvedBy: text("approved_by").notNull(),
   approvedAt: timestamp("approved_at", { withTimezone: true }).notNull().defaultNow(),
+  // F4 merge Rev 7 B4 (drizzle/0018): the published census run the approval was made on.
+  censusRunId: uuid("census_run_id"),
 });
 
 // S3, drizzle/0011 — identity the reconciliation records as data.
@@ -532,6 +690,227 @@ export const legacyReplacementCensus = pgTable("legacy_replacement_census", {
   ordersFound: integer("orders_found").notNull(),
   runBy: text("run_by").notNull(),
   completedAt: timestamp("completed_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+// ── F4-4a (drizzle/0018): parcel registrations ─────────────────────────────
+
+/** An operator's parcel decision (registration-ops decide/link). */
+export const parcelDecisions = pgTable("parcel_decisions", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  orderId: text("order_id").notNull(),
+  payload: jsonb("payload").notNull(),
+  decidedBy: text("decided_by").notNull(),
+  evidence: jsonb("evidence").notNull(),
+  decidedAt: timestamp("decided_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/** The physical parcel: one Amphora record and/or one label. */
+export const parcelRegistrations = pgTable("parcel_registrations", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  orderId: text("order_id").notNull(),
+  origin: text("origin").notNull(),
+  state: text("state").notNull().default("live"),
+  decisionId: uuid("decision_id"),
+  amphoraReturnId: text("amphora_return_id").unique(),
+  amphoraExternalId: text("amphora_external_id").unique(),
+  locator: text("locator"),
+  carrier: text("carrier"),
+  carrierUrl: text("carrier_url"),
+  status: text("status"),
+  receivedItems: jsonb("received_items").$type<Record<string, number>>(),
+  // R1-A1 (drizzle/0034): whether the LATEST authoritative read still carries a count; only `counted` authorizes.
+  countState: text("count_state").$type<"counted" | "not_counted" | "not_in_warehouse" | "unreadable_count">(),
+  countDetail: text("count_detail"),
+  receivedObservedAt: timestamp("received_observed_at", { withTimezone: true }),
+  awaitingRegistrationSince: timestamp("awaiting_registration_since", { withTimezone: true }),
+  cancelledAt: timestamp("cancelled_at", { withTimezone: true }),
+  supersededBy: uuid("superseded_by"),
+  supersededAt: timestamp("superseded_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  // F4-3 R1 (drizzle/0020): the version every Amphora-fact write CASes on.
+  factVersion: integer("fact_version").notNull().default(0),
+  refreshedAt: timestamp("refreshed_at", { withTimezone: true }),
+  statusException: text("status_exception"),
+  providerStatus: text("provider_status"),
+  receivedAt: timestamp("received_at", { withTimezone: true }),
+  // F4 cutover D11-A (drizzle/0030): the parcel's own email language, decided at creation (lib/emailLanguage.ts).
+  emailLocale: text("email_locale").$type<EmailLocale>().notNull(),
+  emailLocaleBasis: text("email_locale_basis").$type<RegistrationLanguageBasis>().notNull(),
+});
+
+export const registrationLinks = pgTable(
+  "registration_links",
+  {
+    registrationId: uuid("registration_id").notNull(),
+    submissionId: uuid("submission_id").notNull(),
+    orderId: text("order_id").notNull(),
+    shopifyReturnId: text("shopify_return_id"),
+    decidedBy: text("decided_by").notNull(),
+    decisionId: uuid("decision_id"),
+    evidence: jsonb("evidence"),
+    decidedAt: timestamp("decided_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.registrationId, t.submissionId] })]
+);
+
+export const parcelLines = pgTable(
+  "parcel_lines",
+  {
+    registrationId: uuid("registration_id").notNull(),
+    registrationState: text("registration_state").notNull(),
+    orderId: text("order_id").notNull(),
+    productsorderId: integer("productsorder_id").notNull(),
+    submissionId: uuid("submission_id"),
+    shopifyReturnLineItemId: text("shopify_return_line_item_id").notNull(),
+    sku: text("sku").notNull(),
+    quantity: integer("quantity").notNull(),
+    source: text("source").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.registrationId, t.productsorderId] })]
+);
+
+export const receiptReservations = pgTable("receipt_reservations", {
+  productsorderId: integer("productsorder_id").primaryKey(),
+  registrationId: uuid("registration_id").notNull(),
+  orderId: text("order_id").notNull(),
+  sku: text("sku").notNull(),
+  units: integer("units").notNull(),
+  source: text("source").notNull(),
+  decidedBy: text("decided_by"),
+  evidence: jsonb("evidence"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const orderReturnSnapshots = pgTable("order_return_snapshots", {
+  orderId: text("order_id").primaryKey(),
+  orderColumns: jsonb("order_columns").notNull(),
+  labels: jsonb("labels").notNull(),
+  takenAt: timestamp("taken_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const notificationHistory = pgTable("notification_history", {
+  orderId: text("order_id").primaryKey(),
+  registrationId: uuid("registration_id"),
+  key: text("key"),
+  locator: text("locator"),
+  nudgeStage: smallint("nudge_stage").notNull(),
+  source: text("source").notNull(),
+  copiedAt: timestamp("copied_at", { withTimezone: true }).notNull().defaultNow(),
+  // F4-3 R8 (drizzle/0020): who bound this row to its registration.
+  boundBy: text("bound_by"),
+  boundAt: timestamp("bound_at", { withTimezone: true }),
+});
+
+export const parcelInvestigations = pgTable("parcel_investigations", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  subjectKey: text("subject_key").notNull(),
+  registrationId: uuid("registration_id"),
+  submissionId: uuid("submission_id"),
+  productsorderId: integer("productsorder_id"),
+  orderId: text("order_id").notNull(),
+  cause: text("cause").notNull(),
+  detail: text("detail"),
+  blockedSince: timestamp("blocked_since", { withTimezone: true }).notNull(),
+  alertStage: smallint("alert_stage").notNull().default(0),
+  firstAlertAcceptedAt: timestamp("first_alert_accepted_at", { withTimezone: true }),
+  resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+  resolution: text("resolution"),
+  resolutionRef: text("resolution_ref"),
+  resolvedBy: text("resolved_by"),
+  resolutionEvidence: jsonb("resolution_evidence"),
+});
+
+/** F4 merge Rev 7.1 change 3 (review P1-8, drizzle/0018): the one authority for disposition decision ids. */
+export const dispositionDecisions = pgTable("disposition_decisions", {
+  decisionId: uuid("decision_id").primaryKey(),
+  decisionTable: text("decision_table").notNull(),
+  claimedAt: timestamp("claimed_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const lineDispositions = pgTable("line_dispositions", {
+  productsorderId: integer("productsorder_id").primaryKey(),
+  orderId: text("order_id").notNull(),
+  disposition: text("disposition").notNull(),
+  evidence: jsonb("evidence").notNull(),
+  decidedBy: text("decided_by").notNull(),
+  decidedAt: timestamp("decided_at", { withTimezone: true }).notNull().defaultNow(),
+  // F4 merge Rev 7.1 change 3: the reviewed decision as given, and its stable id.
+  decisionId: uuid("decision_id").notNull().unique(),
+  decision: jsonb("decision").notNull(),
+  decisionTable: text("decision_table").notNull().default("line_dispositions"),
+  // Rev 7 B4: the published census run (and so the classified row) it was decided on.
+  censusRunId: uuid("census_run_id").notNull(),
+});
+
+/** F4 merge Rev 7 B4 (drizzle/0018): one census run; at most one full run is published. */
+export const residualCensusRuns = pgTable("residual_census_runs", {
+  id: uuid("id").primaryKey(),
+  operator: text("operator").notNull(),
+  scope: text("scope").notNull(),
+  scopeOrderId: text("scope_order_id"),
+  state: text("state").notNull(),
+  startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
+  publishedAt: timestamp("published_at", { withTimezone: true }),
+  supersededAt: timestamp("superseded_at", { withTimezone: true }),
+  rowCount: integer("row_count").notNull(),
+});
+
+/** The residual classification of every unowned confirmed row, per census run (drizzle/0018). */
+export const residualCensus = pgTable("residual_census", {
+  runId: uuid("run_id").notNull(),
+  productsorderId: integer("productsorder_id").notNull(),
+  orderId: text("order_id").notNull(),
+  admits: boolean("admits").notNull(),
+  basis: text("basis"),
+  capCents: integer("cap_cents"),
+  class: text("class").notNull(),
+  reason: text("reason"),
+  facts: jsonb("facts").notNull(),
+  /** Review P1-1/P1-2: `residual_row_facts(productsorder_id)` at the census, written by the census insert. */
+  persistedFacts: jsonb("persisted_facts").notNull(),
+  classifiedBy: text("classified_by").notNull(),
+  classifiedAt: timestamp("classified_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.runId, t.productsorderId] })]);
+
+export const parcelDispositions = pgTable("parcel_dispositions", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  orderId: text("order_id").notNull(),
+  subjectKind: text("subject_kind").notNull(),
+  subjectId: text("subject_id").notNull(),
+  disposition: text("disposition").notNull(),
+  evidence: jsonb("evidence").notNull(),
+  decidedBy: text("decided_by").notNull(),
+  decidedAt: timestamp("decided_at", { withTimezone: true }).notNull().defaultNow(),
+  decisionId: uuid("decision_id").notNull().unique(),
+  decision: jsonb("decision").notNull(),
+  decisionTable: text("decision_table").notNull().default("parcel_dispositions"),
+  // Rev 4 A7 (drizzle/0037): the notification_history row a `notification` disposition decides.
+  notificationOrderId: text("notification_order_id"),
+});
+
+export const cutoverEvidence = pgTable("cutover_evidence", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  orderId: text("order_id").notNull(),
+  subjectKind: text("subject_kind").notNull(),
+  subjectId: text("subject_id").notNull(),
+  payload: jsonb("payload").notNull(),
+  readAt: timestamp("read_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const registrationCommands = pgTable("registration_commands", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  registrationId: uuid("registration_id").notNull(),
+  orderId: text("order_id").notNull(),
+  kind: text("kind").notNull(),
+  members: uuid("members").array().notNull(),
+  state: text("state").notNull().default("undispatched"),
+  claimToken: uuid("claim_token"),
+  dispatchedAt: timestamp("dispatched_at", { withTimezone: true }),
+  outcome: jsonb("outcome"),
+  outcomeAt: timestamp("outcome_at", { withTimezone: true }),
+  decidedBy: text("decided_by").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
 // APPLYING SCHEMA CHANGES — do NOT run `npx drizzle-kit push:pg`.

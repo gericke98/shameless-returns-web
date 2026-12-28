@@ -14,7 +14,10 @@ import { adminCtx, sys, vid } from "./support/verified";
 import { fact, factsOf } from "./support/facts";
 import type { VariantFacts } from "@/lib/variantFacts";
 import { sql } from "drizzle-orm";
-import { legacySubmissionCtes, type RecordedLegacyTerms, type ValuedLegacyTerms } from "@/lib/settlement/legacyTerms";
+import type { RecordedLegacyTerms, ValuedLegacyTerms } from "@/lib/settlement/legacyTerms";
+// Type-only (never imported at load: lib/settlement/legacyTerms.ts reaches
+// @/db/drizzle, which this file mocks with a database built below).
+declare const legacySubmissionCtes: typeof import("@/lib/settlement/legacyTerms").legacySubmissionCtes;
 
 vi.mock("react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react")>();
@@ -89,10 +92,10 @@ async function seedRow(id: number, variant = 11, product = 1, over: { action?: s
 /** A standing reconciliation record (done) over `po`. */
 async function reconciled(po: number) {
   const [{ id }] = await q(
-    `INSERT INTO return_submissions (order_id, state, provenance, tender, return_method, return_leg_cents,
+    `INSERT INTO return_submissions (email_locale, email_locale_basis, order_id, state, provenance, tender, return_method, return_leg_cents,
        outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
        stripe_charge_cents, waived_cents, owed_cents, residual_cents)
-     VALUES ('100', 'reconciled', 'legacy', 'refund', 'LEGACY', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) RETURNING id`
+     VALUES ('es', 'order-record', '100', 'reconciled', 'legacy', 'refund', 'LEGACY', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) RETURNING id`
   );
   await q(
     `INSERT INTO settlement_operations (id, submission_id, kind, scope_key, members, request, state)
@@ -124,7 +127,11 @@ beforeEach(async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
 
-describe("submissionForRow: D4 = A, the admission boundary refuses every legacy basket without approved terms", () => {
+// F4 (plan 2026-12-16 Rev 6 R6-4): admission's only source is a persisted
+// submission, so a legacy row without approved terms is no candidate at all.
+// The census reads the hold it would carry through `legacyRefusalOf`, which
+// reads only the database (no Shopify, no fee table).
+describe("legacyRefusalOf: D4 = A, every legacy basket without approved terms is held", () => {
   it.each([
     ["a basket today's facts COULD value", () => factsOf(fact(11, 1, { price: "60.00", grams: 400 }), fact(12, 1, { price: "60.00", grams: 400 }))],
     ["a basket today's facts could NOT value (original gone)", () => factsOf() as VariantFacts],
@@ -133,45 +140,30 @@ describe("submissionForRow: D4 = A, the admission boundary refuses every legacy 
     await seedRow(1);
     await seedRow(2, 12);
     const before = await written();
-    const { submissionForRow } = await import("@/lib/settlement/legacy");
-    expect(await submissionForRow(vid("100"), 1)).toEqual({ ok: false, held: "legacy-unapproved" });
-    expect(await submissionForRow(vid("100"), 2)).toEqual({ ok: false, held: "legacy-unapproved" });
+    const { legacyRefusalOf } = await import("@/lib/settlement/legacy");
+    expect(await legacyRefusalOf("100", 1)).toEqual({ held: "legacy-unapproved", basket: [1, 2] });
+    expect(await legacyRefusalOf("100", 2)).toEqual({ held: "legacy-unapproved", basket: [1, 2] });
     expect(await written()).toEqual(before);
     expect(outsideReads()).toEqual(NONE);
   });
 
-  it("admission's DB holds keep their order and their reasons (rev 4.1 #1)", async () => {
+  it("the DB holds keep their order and their reasons (rev 4.1 #1)", async () => {
     await seedRow(1);
     await seedRow(2, 12, 1, { action: null });
     await seedRow(3, 11, 1, { refunded: true });
     await reconciled(3);
     await seedRow(4);
     await reconciled(4);
-    const { submissionForRow } = await import("@/lib/settlement/legacy");
+    const { legacyRefusalOf } = await import("@/lib/settlement/legacy");
     // A row of another order is not this order's, whatever it is.
-    expect(await submissionForRow(vid("999"), 1)).toEqual({ ok: false, held: "no-such-line" });
+    expect((await legacyRefusalOf("999", 1)).held).toBe("no-such-line");
     // already-refunded comes before reconciliation-*.
-    expect(await submissionForRow(vid("100"), 3)).toEqual({ ok: false, held: "already-refunded" });
-    expect(await submissionForRow(vid("100"), 4)).toEqual({ ok: false, held: "reconciliation-done" });
+    expect((await legacyRefusalOf("100", 3)).held).toBe("already-refunded");
+    expect((await legacyRefusalOf("100", 4)).held).toBe("reconciliation-done");
     // A row with no action is never in a basket.
-    expect(await submissionForRow(vid("100"), 2)).toEqual({ ok: false, held: "not-in-basket" });
+    expect((await legacyRefusalOf("100", 2)).held).toBe("not-in-basket");
     await q(`UPDATE productsorder SET confirmed = false WHERE id = 1`);
-    expect(await submissionForRow(vid("100"), 1)).toEqual({ ok: false, held: "not-confirmed" });
-    expect(outsideReads()).toEqual(NONE);
-  });
-
-  it("an APPROVED legacy submission is still found: approved terms are the way in", async () => {
-    await seedRow(1);
-    const { recordApprovedLegacySubmission, submissionForRow } = await import("@/lib/settlement/legacy");
-    const approved = await recordApprovedLegacySubmission(sys, [
-      { productsorderId: 1, basis: "unpaid", amountCents: 4000, capCents: 5000, approvedBy: "santi" },
-    ]);
-    expect(approved.ok).toBe(true);
-    if (!approved.ok) return;
-    reads.facts = 0;
-    reads.fees = 0;
-    reads.returns = 0;
-    expect(await submissionForRow(vid("100"), 1)).toEqual({ ok: true, submissionId: approved.submissionId });
+    expect((await legacyRefusalOf("100", 1)).held).toBe("not-confirmed");
     expect(outsideReads()).toEqual(NONE);
   });
 
@@ -196,62 +188,8 @@ describe("submissionForRow: D4 = A, the admission boundary refuses every legacy 
     expect(legacy).not.toHaveProperty("appDeps");
     expect(legacy).not.toHaveProperty("insertAccepted");
     expect(legacy).not.toHaveProperty("recordLegacySubmissionFor");
-  });
-});
-
-describe("every caller stops at the same refusal, writing nothing", () => {
-  beforeEach(async () => {
-    await seedRow(1);
-  });
-
-  it("settleRow (an operator's button) refuses not-settleable and settles nothing", async () => {
-    const before = await written();
-    const { settleRowHandler } = await import("@/lib/server/handlers/admin/settleRow");
-    expect(await settleRowHandler(adminCtx("ops@example.com"), { rowId: 1 })).toEqual({
-      ok: false,
-      reason: "not-settleable",
-    });
-    expect(console.error).toHaveBeenCalledWith(expect.stringContaining("held:legacy-unapproved"));
-    expect(await written()).toEqual(before);
-    expect(outsideReads()).toEqual(NONE);
-  });
-
-  it("cancellation refuses needs-support with the existing copy, naming the hold, and takes nothing", async () => {
-    const before = await written();
-    const { claimOrderForCancellation } = await import("@/lib/submissionCancellation");
-    const rows = await q(`SELECT id, confirmed, refunded, return_line_item_id FROM productsorder`);
-    expect(await claimOrderForCancellation(vid("100"), rows as any)).toEqual({
-      ok: false,
-      reason: "needs-support",
-      detail: "row 1 belongs to no submission (legacy-unapproved)",
-    });
-    expect(await written()).toEqual(before);
-    expect(outsideReads()).toEqual(NONE);
-  });
-
-  it("a mixed cancellation — one approved row, one unapproved — takes NO claim on the approved submission", async () => {
-    await seedRow(2, 12);
-    const { recordApprovedLegacySubmission } = await import("@/lib/settlement/legacy");
-    const approved = await recordApprovedLegacySubmission(sys, [
-      { productsorderId: 1, basis: "unpaid", amountCents: 4000, capCents: 5000, approvedBy: "santi" },
-    ]);
-    expect(approved.ok).toBe(true);
-    const { claimOrderForCancellation } = await import("@/lib/submissionCancellation");
-    const rows = await q(`SELECT id, confirmed, refunded, return_line_item_id FROM productsorder ORDER BY id`);
-    expect(await claimOrderForCancellation(vid("100"), rows as any)).toEqual({
-      ok: false,
-      reason: "needs-support",
-      detail: "row 2 belongs to no submission (legacy-unapproved)",
-    });
-    expect(await q(`SELECT holder FROM return_submissions`)).toEqual([{ holder: null }]);
-  });
-
-  it("auto-approve calls the same boundary under its system target and gets the same hold", async () => {
-    const before = await written();
-    const { submissionForRow } = await import("@/lib/settlement/legacy");
-    const { systemTarget } = await import("@/lib/server/identity");
-    expect(await submissionForRow(systemTarget("100", "auto-approve"), 1)).toEqual({ ok: false, held: "legacy-unapproved" });
-    expect(await written()).toEqual(before);
-    expect(outsideReads()).toEqual(NONE);
+    // Rev 7.1 change 7: the acceptance core is module-private; W4's terms factory is gone (Q2 = A).
+    expect(legacy).not.toHaveProperty("recordLegacyAcceptance");
+    expect(await import("@/lib/settlement/legacyTerms")).not.toHaveProperty("statedTerms");
   });
 });

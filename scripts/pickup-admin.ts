@@ -38,6 +38,8 @@ async function main() {
   const store = await import("@/lib/server/pickupStore");
   const { readQuery } = await import("@/db/drizzle");
   const { sql } = await import("drizzle-orm");
+  const { adminVisible } = await import("@/lib/pickup/proposalStates");
+  const { openReview } = await import("@/lib/pickup/selections");
   // Its write capability, minted here (F1 spec §11): the operator running it.
   const { systemTarget } = await import("@/lib/server/identity");
   const job = systemTarget("pickup-admin");
@@ -49,11 +51,11 @@ async function main() {
              p.content->'point'->>'name' AS shop
         FROM pickup_proposals p JOIN pickup_entitlements e ON e.id = p.entitlement_id
         JOIN outbound_orders o ON o.amphora_order_id = e.amphora_order_id
-       WHERE p.state NOT IN ('superseded') ORDER BY p.created_at DESC LIMIT 100`);
+       WHERE ${adminVisible(sql`p`)} ORDER BY p.created_at DESC LIMIT 100`);
     console.table(p.rows);
     const r = await readQuery(sql`
       SELECT r.id, r.reason, o.order_name, o.carrier, r.detail FROM parcel_reviews r
-        JOIN outbound_orders o USING (amphora_order_id) WHERE r.resolved_at IS NULL ORDER BY r.opened_at`);
+        JOIN outbound_orders o USING (amphora_order_id) WHERE ${openReview(sql`r`)} ORDER BY r.opened_at`);
     console.table(r.rows);
     return;
   }

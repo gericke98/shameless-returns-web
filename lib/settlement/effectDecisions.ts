@@ -15,6 +15,7 @@ import { readQuery, writeDb } from "@/db/drizzle";
 import type { WriteCapability } from "@/lib/server/identity";
 import type { EffectDecision } from "./reconcile";
 import { sessionLock } from "./stripeSessionLock";
+import { settlementEligible } from "@/lib/submissionStates";
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
 
@@ -64,7 +65,7 @@ export async function decideEffect(cap: WriteCapability, d: EffectDecisionInput)
            AND (${d.verdict} = 'excludes' OR f.productsorder_id <> ${d.productsorderId}::int)
         UNION ALL
         SELECT 1 FROM legacy_terms_approvals a
-          JOIN return_submissions s ON s.id = a.submission_id AND s.state = 'accepted'
+          JOIN return_submissions s ON s.id = a.submission_id AND ${settlementEligible(sql`s`)}
          WHERE ${d.verdict} = 'binds'
            AND a.productsorder_id = ${d.productsorderId}::int
            AND NOT (${d.effectId} = ANY (a.stripe_sessions))

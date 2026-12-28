@@ -34,7 +34,9 @@ export type StockFailure =
   | { kind: "not-at-amphora" | "ambiguous" | "not-item" | "bad-count"; sku: string }
   /** Settlement's own preconditions for a stock judgement (stockGate, run). */
   | { kind: "no-submission"; submissionId: string }
-  | { kind: "no-accepted-at"; submissionId: string };
+  | { kind: "no-accepted-at"; submissionId: string }
+  /** F4-3 R2-9: the caller's run Budget was spent before the read: nothing was asked, a wait. */
+  | { kind: "budget-exhausted" };
 
 /**
  * The failure as the one-token reason holds and alerts have always named it
@@ -48,6 +50,7 @@ export function stockFailureReason(f: StockFailure): string {
     // The submission is named by the operation or hold the reason sits on.
     case "no-submission":
     case "no-accepted-at":
+    case "budget-exhausted":
       return f.kind;
     case "amphora-http":
       return `amphora-http:${f.status}`;

@@ -128,7 +128,7 @@ describe("exchange order — an unresolvable country is refused, never guessed",
   it("creates nothing and reports failure", async () => {
     const result = build(order({ shippingCountry: "Wakanda" }));
 
-    expect(result).toEqual({ ok: false, reason: "unresolvable-country" });
+    expect(result).toEqual({ ok: false, refusal: { kind: "unresolvable-country" } });
     expect(sent).toHaveLength(0);
   });
 
@@ -136,14 +136,14 @@ describe("exchange order — an unresolvable country is refused, never guessed",
     const result = build(order({ shippingCountry: "Wakanda", deliveryCountry: "Spain",
       deliveryAddress1: "Calle 1", deliveryCity: "Madrid", deliveryZip: "28001" }));
 
-    expect(result).toEqual({ ok: false, reason: "unresolvable-country" });
+    expect(result).toEqual({ ok: false, refusal: { kind: "unresolvable-country" } });
   });
 
   it("refuses an empty country rather than defaulting to the shop's own", async () => {
     // Defaulting silently is precisely what shipped four parcels to Spain.
     const result = build(order({ shippingCountry: "" }));
 
-    expect(result).toEqual({ ok: false, reason: "unresolvable-country" });
+    expect(result).toEqual({ ok: false, refusal: { kind: "unresolvable-country" } });
     expect(sent).toHaveLength(0);
   });
 });
@@ -268,7 +268,7 @@ describe("a separate delivery address", () => {
         deliveryCountry: "Freedonia",
       })
     );
-    expect(result).toEqual({ ok: false, reason: "unresolvable-country" });
+    expect(result).toEqual({ ok: false, refusal: { kind: "unresolvable-country" } });
     expect(sent).toHaveLength(0);
   });
 

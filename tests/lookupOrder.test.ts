@@ -10,7 +10,7 @@ vi.mock("react", async (importOriginal) => {
   return { ...actual, cache: (fn: unknown) => fn };
 });
 vi.mock("@/db/drizzle", async () => (await import("./support/drizzleMock")).drizzleModule(await (() => ({ default: {}, transact: async () => [] }))()));
-vi.mock("next/headers", () => ({ headers: () => new Headers({ "x-real-ip": "203.0.113.9" }) }));
+vi.mock("next/headers", () => ({ headers: async () => new Headers({ "x-real-ip": "203.0.113.9" }) })); // async, as in Next 16
 vi.mock("@/lib/server/opsAlertOutbox", () => ({ enqueueOpsAlert: async () => true }));
 vi.mock("@/lib/server/orderScope", () => ({ orderScope: () => ({}) }));
 vi.mock("@/lib/requireAdmin", () => ({ adminEmail: async () => null }));

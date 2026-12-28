@@ -3,6 +3,7 @@
 //
 // NOT "use server". Reached only from settleSubmission (dashboard,
 // auto-approve) and the recovery cron.
+import { BudgetExhausted, type Budget } from "@/lib/budget";
 import { randomUUID } from "node:crypto";
 import { send } from "./effects";
 import {
@@ -31,7 +32,7 @@ import {
   type Fence,
 } from "./ledger";
 import { exchangeCoverage } from "./stockGate";
-import { stockFailureReason } from "@/lib/stockCoverage";
+import type { StockFailure } from "@/lib/stockCoverage";
 import {
   DRAFT_ORDER_QUERY,
   GIFT_CARD_SEARCH_QUERY,
@@ -74,13 +75,20 @@ function fenceOf(op: Operation): Fence {
 }
 
 /** Run one operation from the top. */
-export async function run(cap: WriteCapability, opId: string, me: string = randomUUID()): Promise<RunResult> {
-  return (await runOutcome(cap, opId, me)).result;
+export async function run(cap: WriteCapability, opId: string, me: string = randomUUID(), budget?: Budget): Promise<RunResult> {
+  return (await runOutcome(cap, opId, me, budget)).result;
 }
 
-/** A run's result, and why — for `wait`, the reason Amphora could not be read
- *  (A1); for `not-configured`, which keys this environment lacks (F2a). */
-export type RunOutcome = { result: RunResult; reason?: string };
+/** A run's result, and why — typed (F4 cutover R2-8, D9-A): for `wait`, the
+ *  structured, redacted stock failure (A1); for `not-configured`, which keys
+ *  this environment lacks (F2a). Rendered only where it is shown. */
+/** What a claimed (or recovered) operation's send and its verdict can come to. */
+type SentResult = Exclude<RunResult, "wait" | "not-configured">;
+
+export type RunOutcome =
+  | { result: SentResult }
+  | { result: "wait"; stock: StockFailure }
+  | { result: "not-configured"; detail: string };
 
 /**
  * F2a: every operation is a Shopify effect, so an environment without Shopify
@@ -96,21 +104,47 @@ function notConfigured(opId: string): RunOutcome | null {
   } catch (error) {
     if (!(error instanceof ServiceNotConfigured)) throw error;
     console.error(`[settlement] operation ${opId} not run: ${error.message}`);
-    return { result: "not-configured", reason: error.message };
+    return { result: "not-configured", detail: error.message };
   }
 }
 
 /** `run`, keeping the reason a fresh exchange send waits (recovery reports and digests it). */
-export async function runOutcome(cap: WriteCapability, opId: string, me: string = randomUUID()): Promise<RunOutcome> {
+export async function runOutcome(
+  cap: WriteCapability,
+  opId: string,
+  me: string = randomUUID(),
+  /**
+   * F4-3 R2-9: asked BEFORE the claim (throws BudgetExhausted: nothing
+   * claimed, nothing sent); its share is the send's timeout. A send that
+   * outlives it is a no-answer: the op stays dispatched for recovery.
+   */
+  budget?: Budget
+): Promise<RunOutcome> {
   const refused = notConfigured(opId);
   if (refused) return refused;
+  budget?.call("an operation dispatch");
   const claimed = await claim(cap, opId, me);
   if (!claimed) return { result: "not-claimed" };
   if (claimed.kind === "exchange_order") {
-    const authorized = await authorizeExchangeSend(cap, claimed, me);
-    if (authorized.result !== "covered") return authorized as RunOutcome;
+    const authorized = await authorizeExchangeSend(cap, claimed, me, budget);
+    if (authorized.result === "wait") return authorized;
+    if (authorized.result !== "covered") return { result: authorized.result };
   }
-  return { result: await dispatchAndSend(cap, claimed, me) };
+  // F6 (Codex review 35f2719): the work between the claim and here (the
+  // exchange's Shopify/SKU/Amphora stock reads) spends the same budget, so
+  // the send's timeout is computed HERE, at the send boundary, before the
+  // dispatch is recorded. Spent → the claim goes back undispatched (pending,
+  // attempt restored), nothing is sent, and the caller sees BudgetExhausted
+  // as for a refusal before the claim.
+  let timeout: number | undefined;
+  try {
+    timeout = budget?.call("an operation send");
+  } catch (error) {
+    if (!(error instanceof BudgetExhausted)) throw error;
+    await returnClaimForStock(cap, claimed, me, null);
+    throw error;
+  }
+  return { result: await dispatchAndSend(cap, claimed, me, timeout) };
 }
 
 /**
@@ -126,21 +160,24 @@ export async function runOutcome(cap: WriteCapability, opId: string, me: string 
 async function authorizeExchangeSend(
   cap: WriteCapability,
   op: Operation,
-  me: string
-): Promise<{ result: "covered" | "held" | "not-claimed" } | { result: "wait"; reason: string }> {
+  me: string,
+  budget?: Budget
+): Promise<{ result: "covered" | "held" | "not-claimed" } | { result: "wait"; stock: StockFailure }> {
   const request = op.request;
   if (request.kind !== "exchange_order") return { result: "covered" };
   const loaded = await loadSubmission(op.submissionId);
   const coverage = loaded
     ? await exchangeCoverage(
         op.submissionId,
-        request.check.lines.map((l) => ({ variantGid: l.variantGid, quantity: l.quantity }))
+        request.check.lines.map((l) => ({ variantGid: l.variantGid, quantity: l.quantity, productsorderId: l.sourceProductsorderId })),
+        budget,
+        op.id
       )
     : ({ kind: "unreadable", failure: { kind: "no-submission", submissionId: op.submissionId } } as const);
   if (coverage.kind === "covered") return { result: "covered" };
   if (coverage.kind === "unreadable") {
     return (await returnClaimForStock(cap, op, me, null))
-      ? { result: "wait", reason: stockFailureReason(coverage.failure) }
+      ? { result: "wait", stock: coverage.failure }
       : { result: "not-claimed" };
   }
   const held = await returnClaimForStock(cap, op, me, {
@@ -150,10 +187,10 @@ async function authorizeExchangeSend(
   return { result: held ? "held" : "not-claimed" };
 }
 
-async function dispatchAndSend(cap: WriteCapability, claimed: Operation, me: string): Promise<RunResult> {
+async function dispatchAndSend(cap: WriteCapability, claimed: Operation, me: string, timeoutMs?: number): Promise<SentResult> {
   const token = await dispatch(cap, claimed, me);
   if (!token) return "not-claimed";
-  const answer = await send(token, token);
+  const answer = await send(token, token, timeoutMs);
   if (answer.kind === "no-answer") return "in-flight";
   const verdict = await judgeAnswer(token, answer.body);
   return apply(cap, token, fenceOf(token), verdict);
@@ -279,7 +316,7 @@ function unresolvedAlert(op: Operation, error: string) {
   };
 }
 
-async function apply(cap: WriteCapability, op: Operation, fence: Fence, verdict: Judged): Promise<RunResult> {
+async function apply(cap: WriteCapability, op: Operation, fence: Fence, verdict: Judged): Promise<SentResult> {
   switch (verdict.v) {
     case "done":
       await recordDone(cap, op, fence, verdict.effectRef, verdict.evidence, doneExtras(op, verdict));
@@ -327,7 +364,7 @@ export async function recoverDispatchedOutcome(
   return { result: await recoverReadingEvidence(cap, op, me) };
 }
 
-async function recoverReadingEvidence(cap: WriteCapability, op: Operation, me: string): Promise<RunResult> {
+async function recoverReadingEvidence(cap: WriteCapability, op: Operation, me: string): Promise<SentResult> {
   // A gift card is re-sent with its frozen code: the re-send IS the probe
   // (created, or TAKEN → evidence). Every other kind is read first. When the
   // re-send is not authorized (review #1: legacy shape, its exchange not done,
@@ -360,7 +397,7 @@ async function recoverReadingEvidence(cap: WriteCapability, op: Operation, me: s
   }
 }
 
-async function resend(cap: WriteCapability, op: Operation, me: string, absence: string): Promise<RunResult> {
+async function resend(cap: WriteCapability, op: Operation, me: string, absence: string): Promise<SentResult> {
   const taken = await takeOver(cap, op, me);
   if (taken.kind === "not-ours") return "not-claimed";
   if (taken.kind === "refused") return replayRefused(cap, op, absence);
@@ -377,7 +414,7 @@ async function resend(cap: WriteCapability, op: Operation, me: string, absence: 
  * refuses in-flight ops and `resolve-operation` only takes `unresolved` ones.
  * A legacy-plan hold recorded by `takeOver` stays.
  */
-async function replayRefused(cap: WriteCapability, op: Operation, absence: string): Promise<RunResult> {
+async function replayRefused(cap: WriteCapability, op: Operation, absence: string): Promise<SentResult> {
   return apply(cap, op, fenceOf(op), {
     v: "unresolved",
     error:

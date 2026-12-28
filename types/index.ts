@@ -209,27 +209,32 @@ export type ProductDialogProps = ProductLineProps & {
 // Dashboard Types
 // ==========================================
 
+/** One return on the dashboard (F4-2 §4): a submission, with its order's
+ *  display fields and its parcel registration's tracking. */
 export type DashboardOrder = {
+  /** The order the submission belongs to (display, search). */
   id: string;
   orderNumber: string;
   email: string;
   shippingName: string;
+  /** The submission this group is — the group's identity. */
+  submissionId: string;
+  /** Its parcel registration, when it has one: the Status column reads it. */
+  registrationId: string | null;
   locator: string | null;
-  /** Null for domestic Correos returns; set by Amphora for international ones
-   *  (sometimes to "correos", which Amphora subcontracts). Decides whether the
-   *  locator can be looked up in the Correos localizador at all. */
+  /** Decides whether the parcel can be looked up in the Correos localizador. */
   carrier: string | null;
-  /** Latest Amphora lifecycle status from the status webhook, or null when no
-   *  webhook has arrived for this order yet. */
-  returnStatus: string | null;
-  products: DashboardProduct[];
+  /** The registration's Amphora status, as observed. */
+  registrationStatus: string | null;
+  /** F3b: an incident Amphora reported (EXCEPTION*), stored apart from the ranked status; shown beside it. */
+  registrationException?: string | null;
 };
 
 export type DashboardProduct = {
   id: number;
-  /** Which settlement a click on this row executes: `submission:<id>`, or
-   *  `return:<Shopify return id>` for a row no submission covers yet. */
-  settlementKey: string;
+  /** The submission a click on this row settles: the one the dashboard read
+   *  the row from (D3 — explicit, never looked up from the row's id). */
+  submissionId: string;
   title: string;
   variant_title: string;
   quantity: number;
@@ -339,6 +344,8 @@ export type ClientOrderProps = {
    * decide where it sits.
    */
   statusPanel?: ReactNode;
+  /** F4-2 §3: each live self-booked submission and where its tracking stands (lib/selfTracking.ts). */
+  selfTracking?: Array<{ submissionId: string; state: "awaiting" | "pending" | "verified" }>;
 };
 
 export type ClientOrderWindowContentProps = {

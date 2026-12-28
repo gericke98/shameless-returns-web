@@ -28,7 +28,7 @@ const exchangeLines = () => [
 describe("admission — one exchange order per submission", () => {
   it("creates ONE Shopify order carrying BOTH replacement garments", () => {
     const plan = planAdmission(planInput(exchangeLines()));
-    if (!plan.ok) throw new Error(plan.held);
+    if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
     const orders = plan.ops.filter((o) => o.kind === "exchange_order");
     expect(orders).toHaveLength(1);
     const items = (orders[0].request.variables as any).order.lineItems;
@@ -38,7 +38,7 @@ describe("admission — one exchange order per submission", () => {
 
   it("tags every replacement line with the productsorder id it replaces", () => {
     const plan = planAdmission(planInput(exchangeLines()));
-    if (!plan.ok) throw new Error(plan.held);
+    if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
     const items = (plan.ops.find((o) => o.kind === "exchange_order")!.request.variables as any).order.lineItems;
     expect(items.map((i: any) => i.properties)).toEqual([
       [{ name: SOURCE_LINE_PROPERTY, value: "1" }],
@@ -48,7 +48,7 @@ describe("admission — one exchange order per submission", () => {
 
   it("names the order with the operation's own id as sourceIdentifier", () => {
     const plan = planAdmission(planInput(exchangeLines()));
-    if (!plan.ok) throw new Error(plan.held);
+    if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
     const op = plan.ops.find((o) => o.kind === "exchange_order")!;
     expect((op.request.variables as any).order.sourceIdentifier).toBe(op.id);
   });
@@ -59,7 +59,7 @@ describe("admission — one exchange order per submission", () => {
         existing: [{ id: "op-x", kind: "exchange_order", scopeKey: `exchange:${submission().id}`, members: [1, 2] }],
       })
     );
-    if (!plan.ok) throw new Error(plan.held);
+    if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
     expect(plan.ops.filter((o) => o.kind === "exchange_order")).toHaveLength(0);
   });
 
@@ -76,7 +76,7 @@ describe("admission — one exchange order per submission", () => {
 
   it("the exchange obeys the shop's inventory policy, and every other op waits for it (FX §#4)", () => {
     const plan = planAdmission(planInput([...exchangeLines(), line(3)]));
-    if (!plan.ok) throw new Error(plan.held);
+    if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
     const order = plan.ops.find((o) => o.kind === "exchange_order")!;
     expect(order.after).toBeNull();
     expect((order.request.variables as any).options.inventoryBehaviour).toBe("DECREMENT_OBEYING_POLICY");
@@ -92,7 +92,7 @@ describe("admission — one exchange order per submission", () => {
         existing: [{ id: "op-x", kind: "exchange_order", scopeKey: `exchange:${submission().id}`, members: [1, 2] }],
       })
     );
-    if (!plan.ok) throw new Error(plan.held);
+    if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
     expect(plan.ops.length).toBeGreaterThan(0);
     for (const op of plan.ops) expect(op.after).toBe("op-x");
   });
@@ -101,7 +101,7 @@ describe("admission — one exchange order per submission", () => {
     const plan = planAdmission(
       planInput([line(1, { action: "CAMBIO", newVariantId: null, payCents: 0 })])
     );
-    expect(plan).toEqual({ ok: false, held: "bad-replacement-variant:1" });
+    expect(plan).toEqual({ ok: false, refusal: { kind: "exchange-input", reason: { kind: "bad-replacement-variant", productsorderId: 1 } } });
   });
 });
 
@@ -109,7 +109,7 @@ describe("an exchange order nobody heard back from", () => {
   it("a search that finds NO order is unresolved, never 'absent' — absence never authorises a re-send", async () => {
     const { judgeExchangeOrderSearch } = await import("@/lib/settlement/evidence");
     const plan = planAdmission(planInput(exchangeLines()));
-    if (!plan.ok) throw new Error(plan.held);
+    if (!plan.ok) throw new Error(JSON.stringify(plan.refusal));
     const op = plan.ops.find((o) => o.kind === "exchange_order")! as any;
     expect(judgeExchangeOrderSearch(op.request, []).v).toBe("unresolved");
   });

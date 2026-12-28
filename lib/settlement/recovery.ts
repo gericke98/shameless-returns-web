@@ -1,3 +1,4 @@
+import { Budget } from "@/lib/budget";
 // L5 — the recovery sweep. Runs every 15 minutes from
 // /api/cron/settlement-recovery, gated by CRON_SECRET ONLY: the auto-approve
 // gate, its cap and AUTO_APPROVE_ENABLED govern admission, never the
@@ -7,7 +8,7 @@
 // NOT "use server".
 import { randomUUID } from "node:crypto";
 import { enqueueOpsAlerts } from "@/lib/server/opsAlertOutbox";
-import { admit } from "./admission";
+import { admit, renderRefusal } from "./admission";
 import {
   approvalsAwaitingAdmission,
   finalize,
@@ -17,22 +18,41 @@ import {
   submissionsToFinalize,
   takenHoldsNotDone,
 } from "./ledger";
-import { recoverDispatchedOutcome, runOutcome, type RunResult } from "./run";
-import type { WriteCapability } from "@/lib/server/identity";
+import { recoverDispatchedOutcome, runOutcome, type RunOutcome } from "./run";
+import { stockFailureReason } from "@/lib/stockCoverage";
+import type { SystemTarget, VerifiedOrderId } from "@/lib/server/identity";
+import { recoverCancelCommands, type CancelRecoveryDeps, type CancelRecoveryRun } from "@/lib/cancellation/recovery";
+import { recoverPaymentRefunds, type RefundRun } from "@/lib/payments/refundLedger";
 
 export type RecoveryReport = {
   /** `reason`: why a fresh exchange send waits (A1: Amphora unreadable). */
-  ran: Array<{ op: string; kind: string; from: string; result: RunResult; reason?: string }>;
+  ran: Array<{ op: string; kind: string; from: string } & RunOutcome>;
   /** Approved legacy payments whose admission never ran or was held (S3). */
   admittedApprovals: Array<{ submission: string; lines: number[]; outcome: string }>;
   finalized: Array<{ submission: string; lines: number[] }>;
   stuckCancellations: number;
   /** A2: holds an operator took to settle by hand over 24 h ago and never recorded as done. */
   takenHoldsNotDone: number;
+  /**
+   * cm R3-2: every refund obligation nobody finished (payment_refunds) —
+   * owned by its payment, run whatever became of the submission that asked.
+   */
+  paymentRefunds: RefundRun[];
+  /** K1: every cancel command nobody is moving (lib/cancellation/recovery.ts). */
+  cancelCommands: CancelRecoveryRun[];
   budgetExhausted: boolean;
 };
 
-export async function recoverSettlements(cap: WriteCapability, options: { deadline: number; limit?: number }): Promise<RecoveryReport> {
+export async function recoverSettlements(
+  cap: SystemTarget,
+  options: {
+    deadline: number;
+    limit?: number;
+    cancellation: CancelRecoveryDeps;
+    /** Exchange reservation plan R3-2: the route's credential per order, to start an admission's stock-hold releases. */
+    mintOrder?: (orderId: string) => VerifiedOrderId;
+  }
+): Promise<RecoveryReport> {
   const me = randomUUID();
   const report: RecoveryReport = {
     ran: [],
@@ -40,6 +60,8 @@ export async function recoverSettlements(cap: WriteCapability, options: { deadli
     finalized: [],
     stuckCancellations: 0,
     takenHoldsNotDone: 0,
+    paymentRefunds: [],
+    cancelCommands: [],
     budgetExhausted: false,
   };
 
@@ -53,13 +75,19 @@ export async function recoverSettlements(cap: WriteCapability, options: { deadli
       report.budgetExhausted = true;
       break;
     }
-    const outcome = await admit(cap, awaiting.submissionId, awaiting.lines);
+    // R1-A10: admission's reads and dispatch are held to the run's own deadline.
+    const outcome = await admit(cap, awaiting.submissionId, awaiting.lines, new Budget(options.deadline), undefined, options.mintOrder);
+    if (!outcome.ok && outcome.refusal.kind === "budget-exhausted") {
+      // Nothing written: the run's time is spent, the approval waits for the next run (not a held admission).
+      report.budgetExhausted = true;
+      break;
+    }
     report.admittedApprovals.push({
       submission: awaiting.submissionId,
       lines: awaiting.lines,
-      outcome: outcome.ok ? "admitted" : `held:${outcome.held}`,
+      outcome: outcome.ok ? "admitted" : `held:${renderRefusal(outcome.refusal)}`,
     });
-    if (!outcome.ok) heldApprovals.push({ submission: awaiting.submissionId, held: outcome.held });
+    if (!outcome.ok) heldApprovals.push({ submission: awaiting.submissionId, held: renderRefusal(outcome.refusal) });
   }
   await enqueueOpsAlerts(
     heldApprovals.map((h) => ({
@@ -83,11 +111,28 @@ export async function recoverSettlements(cap: WriteCapability, options: { deadli
     report.ran.push({ op: op.id, kind: op.kind, from: op.state, ...outcome });
   }
 
+  // K1: cancel commands first — a confirmed one's refunds are owed already,
+  // and its follow-up dispatches them; the ledger sweep below runs the rest.
+  if (!report.budgetExhausted) {
+    const cancels = await recoverCancelCommands(cap, options.cancellation, { deadline: options.deadline });
+    report.cancelCommands = cancels.runs;
+    if (cancels.budgetExhausted) report.budgetExhausted = true;
+  }
+
+  // cm R3-2: the refund ledger's open obligations — a crash between a
+  // planner's commit and its dispatch, a not-sent answer, or a dispatch past
+  // its send fence (-> unknown, never re-sent). The ledger raises its own alerts.
+  if (!report.budgetExhausted) {
+    const refunds = await recoverPaymentRefunds(cap, { deadline: options.deadline });
+    report.paymentRefunds = refunds.runs;
+    if (refunds.budgetExhausted) report.budgetExhausted = true;
+  }
+
   // A1 (review #6): a replacement order not sent because Amphora could not be
   // read is transient — no hold — but it must reach a human while it repeats:
   // once a day per operation, through this digest, as the taken-hold one below.
   const day = new Date().toISOString().slice(0, 10);
-  const unreadable = report.ran.filter((r) => r.result === "wait");
+  const unreadable = report.ran.flatMap((r) => (r.result === "wait" ? [{ ...r, reason: stockFailureReason(r.stock) }] : []));
   await enqueueOpsAlerts(
     unreadable.map((r) => ({
       dedupeKey: `exchange-stock-unreadable:${r.op}:${day}`,
@@ -104,7 +149,7 @@ export async function recoverSettlements(cap: WriteCapability, options: { deadli
   // F2a: an environment without Shopify keys runs nothing; every operation is
   // left as it was. Once a day, one alert says so: in production that is a
   // missing key, and no money moves until it is set.
-  const notConfigured = report.ran.filter((r) => r.result === "not-configured");
+  const notConfigured = report.ran.flatMap((r) => (r.result === "not-configured" ? [{ ...r, reason: r.detail }] : []));
   if (notConfigured.length > 0) {
     await enqueueOpsAlerts([
       {
@@ -139,6 +184,10 @@ export async function recoverSettlements(cap: WriteCapability, options: { deadli
       ].join("\n"),
     }))
   );
+
+  // P1-2: a replacement order an unreleased Amphora stock hold has blocked over 6 h (one alert per op).
+  const { alertExchangesBlockedByHolds } = await import("@/lib/stockHolds/blocked");
+  await alertExchangesBlockedByHolds();
 
   // A2: a hold taken to settle by hand stays in this digest, once a day, until --done.
   const taken = await takenHoldsNotDone();

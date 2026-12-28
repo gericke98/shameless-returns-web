@@ -6,7 +6,7 @@ import { submitTracking } from "@/actions/tracking";
 import { useCallAction } from "@/lib/callAction";
 import {
   CARRIERS,
-  carrierByCode,
+  carrierById,
   checkTrackingNumber,
   type TrackingNumberProblem,
 } from "@/lib/carriers";
@@ -28,9 +28,10 @@ import { useT } from "@/lib/i18n/context";
  * the customer's order number (#311595 and #313127 sent theirs, and Amphora
  * pinned it), and it must be one this carrier can link (NACEX needs agency/note).
  */
-export function TrackingCapture({ id, orderNumber }: { id: string; orderNumber: string }) {
+export function TrackingCapture({ id, submissionId, orderNumber }: { id: string; submissionId: string; orderNumber: string }) {
   const t = useT();
-  const [carrier, setCarrier] = useState(CARRIERS[0].code);
+  // The OPTION's id (17track R4-1): "DHL Parcel (Spain)" and "DHL" share an Amphora code.
+  const [carrier, setCarrier] = useState(CARRIERS[0].id);
   const [number, setNumber] = useState("");
   const [link, setLink] = useState("");
   const [confirming, setConfirming] = useState(false);
@@ -48,7 +49,7 @@ export function TrackingCapture({ id, orderNumber }: { id: string; orderNumber: 
 
   // Derived during render: whether this carrier needs the customer's link,
   // and whether what they typed is one.
-  const option = carrierByCode(carrier);
+  const option = carrierById(carrier);
   const needsLink = option?.link.kind === "customer";
   const trimmed = number.trim();
   // The server's own check (lib/carriers), run as the customer types.
@@ -86,7 +87,7 @@ export function TrackingCapture({ id, orderNumber }: { id: string; orderNumber: 
           }}
         >
           {CARRIERS.map((c) => (
-            <option key={c.code} value={c.code}>
+            <option key={c.id} value={c.id}>
               {c.label}
             </option>
           ))}
@@ -118,6 +119,10 @@ export function TrackingCapture({ id, orderNumber }: { id: string; orderNumber: 
       ) : shownNumberProblem === "too-long" ? (
         <p role="alert" className="text-xs text-red-600">
           {t.tracking.tooLong}
+        </p>
+      ) : shownNumberProblem === "invalid-tracking" ? (
+        <p role="alert" className="text-xs text-red-600">
+          {t.tracking.invalidTracking}
         </p>
       ) : shownNumberProblem === "not-at-carrier" ? (
         <p role="alert" className="text-xs text-red-600">
@@ -180,7 +185,8 @@ export function TrackingCapture({ id, orderNumber }: { id: string; orderNumber: 
           startTransition(async () => {
             const outcome = await callAction(submitTracking, {
               expectedOrderId: id,
-              carrierCode: carrier,
+              submissionId,
+              carrierOption: carrier,
               trackingNumber: trimmed,
               ...(needsLink ? { trackingUrl: link.trim() } : {}),
             });
@@ -200,6 +206,7 @@ export function TrackingCapture({ id, orderNumber }: { id: string; orderNumber: 
                 reason === "order-number" ||
                 reason === "wrong-format" ||
                 reason === "too-long" ||
+                reason === "invalid-tracking" ||
                 reason === "not-at-carrier"
               ) {
                 setRefusedNumber(reason);
@@ -209,7 +216,8 @@ export function TrackingCapture({ id, orderNumber }: { id: string; orderNumber: 
           });
         }}
       >
-        {confirming ? `${t.tracking.submit} — ${trimmed}` : t.tracking.submit}
+        {/* What will be pinned: the canonical number (R4-7), shown back before the click that pins it. */}
+        {confirming && numberCheck?.ok ? `${t.tracking.submit} — ${numberCheck.number}` : t.tracking.submit}
       </button>
     </div>
   );

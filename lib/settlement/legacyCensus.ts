@@ -15,6 +15,7 @@
 // NOT "use server".
 import { sql } from "drizzle-orm";
 import { readQuery } from "@/db/drizzle";
+import { holdsRow, isReconciled } from "@/lib/submissionStates";
 import type { Tender } from "@/lib/agreement";
 import type { OrderItem, Product } from "@/types";
 import { admissionBasketOf } from "./legacy";
@@ -48,8 +49,8 @@ export type Census = { baskets: CensusBasket[]; exceptions: CensusException[] };
 
 /**
  * The rows admission could still be asked to value: confirmed, not refunded,
- * in no accepted submission (by their CURRENT return line, as
- * lib/settlement/ledger.ts `submissionOfRow`) and in no standing
+ * owned by no submission (R2 OWN, lib/submissionStates.ts `holdsRow`, as
+ * lib/settlement/ledger.ts `ownerOfRow`) and in no standing
  * reconciliation record. Rows with no action or no return identity stay in:
  * admission holds them, and the census lists that hold.
  */
@@ -64,12 +65,10 @@ async function populationOf(orderId?: string): Promise<Array<{ id: number; order
              SELECT 1 FROM submission_lines sl
                JOIN return_submissions s ON s.id = sl.submission_id
               WHERE sl.productsorder_id = p.id
-                AND s.state = 'accepted'
-                AND sl.return_line_item_id IS NOT NULL
-                AND sl.return_line_item_id = p.return_line_item_id)
+                AND ${holdsRow(sql`s`, sql`sl`, sql`p`)})
        AND NOT EXISTS (
              SELECT 1 FROM settlement_operations o
-               JOIN return_submissions s ON s.id = o.submission_id AND s.state = 'reconciled'
+               JOIN return_submissions s ON s.id = o.submission_id AND ${isReconciled(sql`s`)}
               WHERE o.state <> 'rejected'
                 AND p.id = ANY(o.members))
      ORDER BY p.order_id, p.id`);

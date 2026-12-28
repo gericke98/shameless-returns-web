@@ -5,33 +5,42 @@ import { sharedRefusalKey, useCallAction } from "@/lib/callAction";
 import { cn } from "@/lib/utils";
 import { useT } from "@/lib/i18n/context";
 import type { ShownTerms } from "@/lib/shownTerms";
+import type { TabCommand } from "@/lib/submitCommand";
 
 export const AsyncButton = ({
   text,
   id,
-  isCredit,
-  shownTerms,
   disabled,
+  command,
   onPayoutRefused,
+  onCommandSpent,
+  onAnswered,
   onTermsChanged,
 }: {
   text: string;
   id: string;
-  /** Null when no payout step was shown (nothing comes back to the customer). */
-  isCredit: boolean | null;
-  /**
-   * The terms on screen, sent so the server can refuse when its own differ
-   * (rev 3 R5). They can only block: the server charges its own valuation.
-   */
-  shownTerms: ShownTerms | null;
   /**
    * The wizard's canSubmit is false: the terms are not agreed yet (a required
    * payout is missing). The server refuses the same case; this keeps the
    * customer from reaching it.
    */
   disabled: boolean;
+  /**
+   * F4-2 R5: the submit command for what is on screen — its id WITH the
+   * request it was minted for (the payout, or null when nothing comes back
+   * (#312385), and the terms shown), so this button can only send the two
+   * together. The terms can only block: the server charges its own valuation
+   * (rev 3 R5). A repeat with the same id (a second tap, a retry after no
+   * answer) is answered from what the first stored. Null until the summary
+   * step minted it.
+   */
+  command: TabCommand | null;
   /** The server refused for a missing payout: send the customer to choose one. */
   onPayoutRefused: () => void;
+  /** The server said this command is spent or was used for other terms: mint a new one. */
+  onCommandSpent: () => void;
+  /** The server answered with a page: this command is done. */
+  onAnswered: () => void;
   /** The server's terms differ from the ones on screen: adopt them and confirm again. */
   onTermsChanged: (terms: ShownTerms) => void;
 }) => {
@@ -45,7 +54,7 @@ export const AsyncButton = ({
       className={cn(
         // Matches ContinueButton — see nextButton.tsx for why the border stays.
         "bg-white text-black border border-black py-4 rounded-full hover:bg-gray-100 focus:bg-gray-100 transition-colors flex items-center justify-center w-full font-bold",
-        (isPending || disabled) && "opacity-60 cursor-not-allowed"
+        (isPending || disabled || !command) && "opacity-60 cursor-not-allowed"
       )}
       type="submit"
       // This submit takes ~8 seconds: a Shopify return, then an Amphora
@@ -56,17 +65,18 @@ export const AsyncButton = ({
       //
       // `isPending` stays true through the navigation that ends a successful
       // submit, so the button does not flicker back to clickable mid-flight.
-      disabled={isPending || disabled}
+      disabled={isPending || disabled || !command}
       aria-busy={isPending}
       onClick={() => {
-        if (isPending || disabled || shownTerms === null) return;
+        if (isPending || disabled || !command) return;
         setMessage(null);
         startTransition(async () => {
           const outcome = await callAction(submitReturn, {
             expectedOrderId: id,
             // No method: the address decides the lane (lib/returnMethods).
-            payout: isCredit === null ? null : isCredit ? "credit" : "refund",
-            shownTerms,
+            payout: command.request.payout,
+            commandId: command.id,
+            shownTerms: command.request.shownTerms,
           });
           // No answer: whether the submit happened is unknown, so the crash
           // screen (unchanged until F4 resolves unknown outcomes).
@@ -75,6 +85,7 @@ export const AsyncButton = ({
           if (result.ok) {
             // Stripe Checkout or /success. A full navigation, so `isPending`
             // has no flicker back to clickable before the page leaves.
+            onAnswered();
             window.location.assign(result.value.navigate);
             await new Promise(() => {});
             return;
@@ -94,8 +105,13 @@ export const AsyncButton = ({
           if (result.reason === "no-session") return;
           if (result.reason === "nothing-selected") return setMessage(t.action.nothingSelected);
           if (result.reason === "submission-in-progress") return setMessage(t.action.submissionInProgress);
+          if (result.reason === "previous-return-paid") return setMessage(t.action.previousReturnPaid);
           if (result.reason === "replacement-unavailable") return setMessage(t.action.replacementUnavailable);
           if (result.reason === "stock-unreadable") return setMessage(t.action.stockUnreadable);
+          if (result.reason === "command-spent" || result.reason === "command-reused") {
+            onCommandSpent();
+            return setMessage(t.action.failed);
+          }
           if (result.reason === "outside-window") return setMessage(t.action.outsideWindow);
           if (result.reason === "no-delivery-date") return setMessage(t.action.noDeliveryDate);
           if (result.reason === "self-booking-withdrawn") return setMessage(t.action.selfBookingWithdrawn);

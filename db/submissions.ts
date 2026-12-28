@@ -9,6 +9,7 @@
 import { sql } from "drizzle-orm";
 import db, { writeDb } from "./drizzle";
 import type { SystemTarget } from "@/lib/server/identity";
+import { awaitingPayment } from "@/lib/submissionStates";
 
 export type SubmissionLineInput = {
   productsorderId: number;
@@ -16,6 +17,8 @@ export type SubmissionLineInput = {
   /** Resolved before checkout: the garment the Shopify return will name. */
   fulfillmentLineItemId: string;
   newVariantId: string | null;
+  /** The replacement's title as the customer chose it (F4-1 T9.6): the exchange the emails name. */
+  newVariantTitle: string | null;
   reason: string | null;
   notes: string | null;
 };
@@ -28,21 +31,17 @@ export type PaymentEvidence = {
   paymentIntent: string | null;
 };
 
+/**
+ * What a Stripe payment did to its submission. `accepted` and `duplicate`
+ * carry the lifecycle generation the run must be started for (F4 R1); a
+ * `duplicate` also says where the submission is now, so a redelivery can
+ * (re)start a run that a crash between intent and start never started.
+ */
 export type PaidOutcome =
-  | { kind: "accepted" }
-  | { kind: "duplicate" }
+  | { kind: "accepted"; generation: number }
+  | { kind: "duplicate"; state: string; generation: number }
   | { kind: "superseded"; state: string }
   | { kind: "mismatch"; detail: string }
   | { kind: "unknown-submission" };
 
 const rowsOf = (result: any): any[] => result?.rows ?? result ?? [];
-
-/** Expire submissions whose Stripe session can no longer be paid (24 h, plus margin). */
-export async function abandonExpiredSubmissions(job: SystemTarget): Promise<string[]> {
-  const result = await writeDb(job).execute(sql`
-    UPDATE return_submissions SET state = 'abandoned'
-     WHERE state = 'awaiting_payment' AND created_at < now() - interval '25 hours'
-    RETURNING id
-  `);
-  return rowsOf(result).map((r) => String(r.id));
-}

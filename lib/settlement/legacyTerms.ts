@@ -10,7 +10,6 @@
 // come in as `deps`, so a script outside Next can build the same terms.
 //
 // NOT "use server".
-import { randomUUID } from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
 import type { orders, productsOrder } from "@/db/schema";
 import { buildAgreement, type Agreement } from "@/lib/agreement";
@@ -23,7 +22,8 @@ import type { LineFailure } from "@/lib/replacementPricing";
 import type { OrderItem } from "@/types";
 import { readReturnFacts, type ReturnRead } from "./facts";
 import { returnOwnerProblem } from "./returnOwnership";
-import { stockFailureReason, type StockFailure } from "@/lib/stockCoverage";
+import { ownsItsLines, isReconciled } from "@/lib/submissionStates";
+import { orderRecordLanguage } from "@/lib/emailLanguage";
 
 type Row = typeof productsOrder.$inferSelect;
 
@@ -33,106 +33,17 @@ function ownerProblem(basket: Row[], returnOrderGid: string): string | null {
   if (orderIds.size !== 1) return "legacy-rows-span-orders";
   return returnOwnerProblem(Array.from(orderIds)[0], returnOrderGid);
 }
-type Order = typeof orders.$inferSelect;
+/**
+ * A legacy order with the lane it recorded before cutover — the frozen
+ * `orders.return_method` (§9), read only by lib/parcels/frozenReturnMethod.ts
+ * `withFrozenReturnMethod`. Required here so every legacy caller reads it
+ * through that one reader (the compiler finds them).
+ */
+export type LegacyOrder = typeof orders.$inferSelect & { frozenReturnMethod: string | null };
+type Order = LegacyOrder;
 
 export const idListOf = (ids: number[]) =>
   sql`(SELECT (jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))::int)`;
-
-/**
- * Evidence admission needed and did not get (review F1): typed, so a preview
- * knows it is incomplete without reading a hold reason's text. `unreadable`:
- * the read failed; `missing`: it answered, without the thing asked for.
- * Every required read reports one (Codex P0-1): a Shopify return or paying
- * order that answered "none" is `missing`; a database read that failed while
- * resolving a replacement order's payment root is `db-payment-root`
- * `unreadable` — distinct from a PROVEN invalid relationship (a cycle), which
- * is a decision and carries no gap.
- */
-export type EvidenceGap =
-  | {
-      source: "shopify-return" | "shopify-paying-order" | "db-payment-root";
-      /** The identity asked for: a Shopify return gid, or an order id. */
-      id: string;
-      gap: "unreadable" | "missing";
-    }
-  | {
-      source: "amphora-stock";
-      /** The replacement variants the stock check asked about (review F9: identity, never failure text). */
-      variants: string[];
-      gap: "unreadable";
-      /** Why, as a closed classification with safe metadata only. */
-      failure: StockFailure;
-    };
-
-/** The sources admission reads its evidence from. */
-export type EvidenceSource = EvidenceGap["source"];
-
-/**
- * One read admission actually made (Codex P2): which source, the identities
- * asked, and the wall-clock window measured around that call — never a window
- * of anything else, and never one made up when no read happened.
- */
-export type EvidenceRead = {
-  /**
-   * This call's own id, minted when the call starts (rule 4): the same call
-   * keeps it through copies and serialization, and two calls never share it —
-   * even with identical sources, ids asked and timestamps.
-   */
-  callId: string;
-  source: EvidenceSource;
-  /** A Shopify return gid, an order id, or the replacement variants a stock check asked about. */
-  asked: string[];
-  startedAt: string;
-  finishedAt: string;
-  /** How the call ENDED: it returned (whatever it answered) or threw. */
-  outcome: "answered" | "threw";
-  /**
-   * Whether it obtained its evidence — separate from how it ended (Codex P2):
-   * classified by the source from what it answered (a proven invalid
-   * relationship is complete evidence; an unreadable or missing answer is
-   * not). A call that threw obtained nothing.
-   */
-  evidence: "complete" | "incomplete";
-};
-
-export type EvidenceClassifier<T> = (value: T) => EvidenceRead["evidence"];
-
-/**
- * Runs one evidence read and reports it to `observe` when it ends, whether it
- * answered or threw — so the call is known even when the preparation that made
- * it later fails.
- */
-export async function observed<T>(
-  observe: ((read: EvidenceRead) => void) | undefined,
-  source: EvidenceSource,
-  asked: string[],
-  run: () => Promise<T>,
-  classify: EvidenceClassifier<T>
-): Promise<T> {
-  const callId = randomUUID();
-  const startedAt = new Date().toISOString();
-  let outcome: EvidenceRead["outcome"] = "threw";
-  let evidence: EvidenceRead["evidence"] = "incomplete";
-  try {
-    const value = await run();
-    outcome = "answered";
-    evidence = classify(value);
-    return value;
-  } finally {
-    observe?.({ callId, source, asked, startedAt, finishedAt: new Date().toISOString(), outcome, evidence });
-  }
-}
-
-/** A Shopify return read is complete evidence only when Shopify answered WITH the return. */
-export const returnEvidence: EvidenceClassifier<Awaited<ReturnType<typeof readReturnFacts>>> = (r) =>
-  r.ok && r.value ? "complete" : "incomplete";
-
-/** A gap as one report line, from its structured fields only (never an error's text). */
-export function describeGap(g: EvidenceGap): string {
-  return g.source === "amphora-stock"
-    ? `amphora-stock ${stockFailureReason(g.failure)} for ${g.variants.join(", ")}`
-    : `${g.source} ${g.id}`;
-}
 
 /** Where the legacy terms read the fee table and the exact variants' facts
  *  from (db/queries.ts `readVariantFacts`). The app passes its cached
@@ -282,7 +193,7 @@ export async function legacyValuedTerms(
     returnLegCents: fee.returnLegCents,
     outboundLegCents: fee.outboundLegCents,
     feeCents: fee.feeCents,
-    selfBooked: order.returnMethod === "SELF",
+    selfBooked: order.frozenReturnMethod === "SELF",
     tender: eligible.tender,
   });
   // An amount that does not fit an integer column (rev 4.5 F2): the same hold
@@ -333,14 +244,32 @@ export async function legacyTerms(
   return legacyValuedTerms(order, basket, eligible.value, deps);
 }
 
-/** No accepted submission covers any of these rows (by their return line item). */
-export const noAcceptedSubmission = (ids: number[]) => sql`NOT EXISTS (
+/** No submission that owns its lines (R2 OWN: processing, accepted, failed)
+ *  covers any of these rows by their return line item. A processing or failed
+ *  submission carries no return line item yet, so in practice the accepted
+ *  one is what this finds. */
+export const noOwningSubmission = (ids: number[]) => sql`NOT EXISTS (
            SELECT 1 FROM submission_lines sl
              JOIN return_submissions s ON s.id = sl.submission_id
              JOIN productsorder p ON p.id = sl.productsorder_id
             WHERE sl.productsorder_id IN ${idListOf(ids)}
-              AND s.state = 'accepted'
+              AND ${ownsItsLines(sql`s`)}
               AND sl.return_line_item_id = p.return_line_item_id)`;
+
+/**
+ * F4-4a R3-3: no terminal human disposition (`line_dispositions`: not-a-return,
+ * paid-outside, no-payment-decided) covers any of these rows — such a row is
+ * inadmissible: no legacy submission is ever recorded for it.
+ */
+export const noLineDisposition = (ids: number[]) => sql`NOT EXISTS (
+           SELECT 1 FROM line_dispositions d WHERE d.productsorder_id IN ${idListOf(ids)})`;
+
+/** No standing reconciliation record (done or unresolved) covers any of these rows. */
+export const noStandingReconciliation = (ids: number[]) => sql`NOT EXISTS (
+           SELECT 1 FROM settlement_operations o
+             JOIN return_submissions s ON s.id = o.submission_id AND ${isReconciled(sql`s`)}
+            WHERE o.state <> 'rejected'
+              AND o.members && ARRAY${idListOf(ids)})`;
 
 /**
  * The `ins` and `lines` CTEs: the submission (in `state`) and its lines,
@@ -351,6 +280,15 @@ export const noAcceptedSubmission = (ids: number[]) => sql`NOT EXISTS (
  * ACCEPTED submission — one the ledger pays — is written only from approved
  * terms, a RECONCILED one only from the reconciliation's recorded terms.
  * Valued terms (today's arithmetic) type-check against neither.
+ *
+ * Each line carries the state `ins` returned (drizzle/0017's one-holder index
+ * reads it, T9.1): an `accepted` legacy submission holds its lines, so a line
+ * another submission holds is refused by the database (a 23505 on
+ * `submission_lines_one_holder`, which legacy.ts reports as a refusal for a
+ * human); a `reconciled` record holds none. Every caller runs on the final
+ * schema (Rev 6 R6-1/R6-2: the historical import writes no submission), so the
+ * submission records its email language (drizzle/0030, D11-A: the census rule,
+ * the order's stored language).
  */
 export function legacySubmissionCtes(
   order: Order,
@@ -375,25 +313,27 @@ export function legacySubmissionCtes(
   id?: string
 ): SQL {
   const a = terms.agreement;
+  const language = orderRecordLanguage(sql`${order.id}`);
   return sql`
       ins AS (
         INSERT INTO return_submissions (
           id, order_id, state, provenance, tender, return_method, return_leg_cents, outbound_leg_cents,
           charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
-          stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at)
-        SELECT ${id ? sql`${id}::uuid` : sql`gen_random_uuid()`}, ${order.id}, ${state}, 'legacy', ${terms.tender}, ${order.returnMethod ?? "LEGACY"},
+          stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at, email_locale, email_locale_basis)
+        SELECT ${id ? sql`${id}::uuid` : sql`gen_random_uuid()`}, ${order.id}, ${state}, 'legacy', ${terms.tender}, ${order.frozenReturnMethod ?? "LEGACY"},
                ${a.returnLegCents}, ${a.outboundLegCents}, ${a.chargedFeeCents},
                ${a.returnedValueCents}, ${a.replacementValueCents}, ${a.netCents},
-               ${a.stripeChargeCents}, ${a.waivedCents}, ${a.owedCents}, ${a.residualCents}, now()
+               ${a.stripeChargeCents}, ${a.waivedCents}, ${a.owedCents}, ${a.residualCents}, now(),
+               ${language.locale}, ${language.basis}
          WHERE ${guard}
-        RETURNING id
+        RETURNING id, state
       ),
       lines AS (
         INSERT INTO submission_lines (
-          submission_id, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
+          submission_id, submission_state, productsorder_id, shopify_line_item_id, fulfillment_line_item_id,
           return_line_item_id, quantity, action, new_variant_id, reason, notes, returned_cents,
           replacement_cents, pay_cents, stripe_funded_cents, carried_cents)
-        SELECT ins.id, l.productsorder_id, l.shopify_line_item_id, l.fulfillment_line_item_id,
+        SELECT ins.id, ins.state, l.productsorder_id, l.shopify_line_item_id, l.fulfillment_line_item_id,
                l.return_line_item_id, l.quantity, l.action, l.new_variant_id, l.reason, l.notes,
                l.returned_cents, l.replacement_cents, l.pay_cents, l.stripe_funded_cents, l.carried_cents
           FROM ins, jsonb_to_recordset(${JSON.stringify(terms.lines)}::jsonb) AS l(
@@ -412,8 +352,8 @@ type StatedValue = { replacement: number; pay: number; funded: number };
  * Terms built ONLY from the rows and what was stated or found — never from
  * today's catalogue or fee table (Codex #5: a historical figure is never
  * reconstructed). Each line's replacement, pay and funding come from
- * `valueOf`; the fee is 0 and nothing is charged now (a W4 line's funding is
- * a PAST Stripe payment, not this submission's charge). returned −
+ * `valueOf`; the fee is 0 and nothing is charged now (no explicit writer
+ * funds a line: an approval's funding is 0). returned −
  * replacement − fee = net. Every line's pay is that line's OWN, so its
  * replacement carries returned − pay (S1 = A, plan rev 4.6).
  *
@@ -494,44 +434,6 @@ export async function approvedTerms(
     (r, returned) => {
       const pay = amount.get(r.id);
       return pay === undefined ? { held: `not-approved:${r.id}` } : { replacement: returned - pay, pay, funded: 0 };
-    },
-    (net) => net
-  );
-  return built.ok ? { ok: true, terms: { ...built.terms, basis: "approved" } } : built;
-}
-
-/**
- * W4 (plan rev 4.2 Q2 = A): the terms Santi STATED for one held legacy basket
- * (lib/settlement/legacyTermsApproval.ts). Each row receives exactly its
- * stated `pay`, in the basket's tender, final — no fee, no ×1.15 — and keeps
- * returned − pay as its replacement (an exchange row is fulfilled with its
- * stored variant; a refund row keeps the goods' value with nothing to send).
- * `funded` is each exchange row's share of the order's PAST paid Stripe
- * sessions (0 when none); it is the replacement's funding, never charged
- * again. Agreement: fee 0, Stripe charge 0, net = Σ pay, owed = net, residual
- * 0. Approved terms (rev 4.1 #1's write-only type): only an accepted
- * submission is written from them.
- *
- * `eligible` is the basket's `legacyEligibility`, which the caller read once.
- */
-export function statedTerms(
-  basket: Row[],
-  eligible: Pick<LegacyEligible, "tender" | "fulfillmentOf">,
-  pay: ReadonlyMap<number, number>,
-  funded: ReadonlyMap<number, number>
-): { ok: true; terms: ApprovedLegacyTerms } | { ok: false; held: string } {
-  const built = explicitTerms(
-    basket,
-    eligible,
-    (r, returned) => {
-      // The submission_lines action domain (drizzle/0006), checked before a dry
-      // run can succeed: a row the write would refuse is refused here.
-      if (r.action !== "DEVOLUCIÓN" && r.action !== "CAMBIO") return { held: `unknown-action:${r.id}` };
-      const p = pay.get(r.id);
-      if (p === undefined) return { held: `not-approved:${r.id}` };
-      if (!Number.isInteger(p) || p < 0) return { held: `invalid-input:${r.id}` };
-      if (p > returned) return { held: `pay-exceeds-returned:${r.id}` };
-      return { replacement: returned - p, pay: p, funded: funded.get(r.id) ?? 0 };
     },
     (net) => net
   );

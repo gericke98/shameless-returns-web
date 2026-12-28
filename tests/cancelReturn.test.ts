@@ -1,119 +1,102 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-// The reversal chain, in order.
-//
-// Step 1 (Amphora) aborts everything: it is the only booking either lane lets
-// us release, and refunding past a failure there leaves the warehouse expecting
-// a parcel forever.
-//
-// Past step 1 the logic inverts. The return is gone and, for Spain, the Correos
-// label cannot be voided at all — so the customer is owed their money whatever
-// else breaks. Later steps continue and raise a durable alert instead.
+// The customer's cancel HANDLER (F4-2 R3, K1): what it reads, what it decides
+// and what it answers. The cancel itself runs on a durable command
+// (lib/cancellation/customer.ts); its database semantics — the conditional
+// refunds, their activation or voiding in the outcome's own statement,
+// recovery — are pinned against real migrations in tests/cancelCommands.test.ts.
+// Here that module is the seam: the handler must take the claim before any
+// effect, send through the command only, answer from what it decided, and
+// never call Stripe.
 
-vi.mock("react", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("react")>();
-  return { ...actual, cache: (fn: unknown) => fn };
-});
+vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), cache: (fn: unknown) => fn }));
+
+const ORDER_ID = "13217168851270";
+const SUB = "5b0c3f0e-7f7e-4a51-9a51-0d1f2c3b4a5d";
+const OTHER_ORDERS_SUB = "6c1d4f1f-8f8f-4b62-8b62-1e2f3d4c5b6e";
+/** The submission's return as Amphora issued it: a `RET …` id, not derivable from the order (#313313). */
+const RET = "RET 179614317731942304";
+const PAYMENT = { id: "11111111-1111-4111-8111-111111111111", paymentIntent: "pi_stored" };
+
+const CMD = "c0000000-0000-4000-8000-0000000000c1";
 
 const calls = {
-  // `getOrderByIdFresh` is the only order read this orchestrator may use — it
-  // acts on what it reads, and `getOrderById` is memoized by React `cache()`
-  // for a render pass, which can serve a stale snapshot on a warm serverless
-  // instance. `memoizedRead` stays empty in every passing test; if the
-  // implementation is ever switched back to the cached read, it fills in and
-  // the "reads the order fresh" test below fails.
-  orderRead: [] as string[],
-  memoizedRead: [] as string[],
+  liveRead: [] as string[],
   carrierRead: [] as string[],
-  amphoraCancel: [] as string[],
+  /** The Amphora return id each dispatch sent (null: no Amphora record). */
+  dispatched: [] as Array<string | null>,
+  refused: [] as string[],
   shopifyCancel: [] as string[],
   refund: [] as string[],
-  reset: [] as string[],
+  finish: [] as string[],
   claim: [] as string[],
-  release: [] as string[],
-  refundKey: [] as string[],
-  refundIntent: [] as string[],
   customerEmail: [] as string[],
+  directPostmark: [] as string[],
   opsAlert: [] as string[],
-  // One shared log every mocked primitive pushes its own name onto, so the
-  // ORDER of the chain is pinned, not just which primitives ran.
+  // Every mocked primitive pushes its name, so the ORDER of the chain is pinned.
   sequence: [] as string[],
 };
 
+type Live = {
+  submissionId: string;
+  state: string;
+  method: string;
+  settling: boolean;
+  registrationStatus: string | null;
+  registrationException?: string | null;
+  attemptDispatched: boolean;
+  locator: string | null;
+  carrier: string | null;
+  carrierUrl: string | null;
+};
+const freshLive = (): Live => ({
+  submissionId: SUB,
+  state: "accepted",
+  method: "CORREOS",
+  settling: false,
+  registrationStatus: "APROVED",
+  attemptDispatched: false,
+  locator: "PQ1ES",
+  carrier: "CORREOS",
+  carrierUrl: null,
+});
+const paidMember = () => ({
+  ok: true,
+  member: { submission: { id: SUB, orderId: ORDER_ID }, returnId: "gid://shopify/Return/1", payments: [PAYMENT] },
+  commandId: CMD,
+});
+
 const behaviour = {
   access: true,
+  live: freshLive() as Live | null,
   movement: "not-moved" as "moved" | "not-moved" | "unreadable",
-  amphoraFails: false,
-  // When amphoraFails is true, the HTTP status the mock's error carries.
-  // Undefined mirrors a plain thrown Error with no `.response` at all, which
-  // is what the pre-existing tests below expect to stay fatal.
-  amphoraFailureStatus: undefined as number | undefined,
+  /** What the command's dispatch recorded. */
+  dispatch: { kind: "confirmed" } as any,
   shopifyFails: false,
-  refundOutcome: { refunded: true } as any,
-  resetFails: false,
+  /** What the ledger's dispatch answers for each payment. */
+  refundRun: { state: "confirmed", refunded: true, detail: null } as any,
+  followUpFails: false,
   emailFails: false,
-  // What the ownership claim answers (S2 plan L2): settlement may hold it.
-  claim: oneMember() as any,
+  claim: paidMember() as any,
+  stored: { [SUB]: { kind: "stored", returnId: RET } } as Record<string, any>,
 };
 
-const ORDER: Record<string, any> = {};
+const NOTICE = "e0000000-0000-4000-8000-0000000000e1";
+const ORDER = { id: ORDER_ID, orderNumber: "#311148", email: "customer@example.com", locale: "es" };
 
-/** One submission, its own Shopify return and its own PaymentIntent. */
-function oneMember() {
-  return {
-    ok: true,
-    members: [
-      { submission: { id: "sub-1", orderId: "13217168851270" }, returnId: "gid://shopify/Return/1", payment: { kind: "intent", paymentIntent: "pi_stored" } },
-    ],
-  };
-}
-
-/** The row as it looks with one live, unsettled return on it. */
-function freshOrder(): Record<string, any> {
-  return {
-    id: "13217168851270",
-    orderNumber: "#311148",
-    email: "customer@example.com",
-    locale: "es",
-    locator: "PQ1ES",
-    carrier: null,
-    returnMethod: "CORREOS",
-    returnStatus: "APROVED",
-    stripePaymentIntent: "pi_stored",
-    products: [{ confirmed: true, refunded: false, return_id: "gid://shopify/Return/1" }],
-  };
-}
-
-// The portal session (F1: read by `customerAction`, not by the handler).
-vi.mock("@/lib/orderAccess", () => ({ currentOrderId: async () => (behaviour.access ? ORDER.id : null) }));
-// The handler reads the order through its scope, fresh.
-vi.mock("@/lib/server/orderScope", () => ({
-  orderScope: (id: string) => ({
-    id,
-    read: async () => {
-      calls.orderRead.push(id);
-      return ORDER;
-    },
-  }),
-}));
+vi.mock("@/lib/orderAccess", () => ({ currentOrderId: async () => (behaviour.access ? ORDER_ID : null) }));
+vi.mock("@/lib/server/orderScope", () => ({ orderScope: (id: string) => ({ id, read: async () => ORDER }) }));
 vi.mock("@/lib/server/opsAlertOutbox", () => ({ enqueueOpsAlert: async () => true }));
 vi.mock("@/lib/requireAdmin", () => ({ adminEmail: async () => null }));
-vi.mock("@/db/queries", () => ({
-  // Present so an accidental revert to the memoized read doesn't crash the
-  // module load — it would instead get called and caught by the assertion in
-  // "reads the order fresh, not through the memoized cache".
-  getOrderById: async (id: string) => {
-    calls.memoizedRead.push(id);
-    return ORDER;
-  },
-  getOrderByIdFresh: async (id: string) => {
-    calls.orderRead.push(id);
-    return ORDER;
+vi.mock("@/lib/server/liveReturns", () => ({
+  liveReturnOf: async (sub: { id: string }) => {
+    calls.liveRead.push(sub.id);
+    return behaviour.live;
   },
 }));
 vi.mock("@/lib/submissionCancellation", () => ({
-  claimOrderForCancellation: async () => {
-    calls.claim.push(ORDER.id);
+  claimSubmissionForCancellation: async (sub: { id: string }) => {
+    calls.claim.push(sub.id);
     calls.sequence.push("claim");
     return behaviour.claim;
   },
@@ -122,61 +105,65 @@ vi.mock("@/lib/submissionCancellation", () => ({
     calls.sequence.push("shopify");
     return behaviour.shopifyFails ? { success: false, errors: "nope" } : { success: true };
   },
-  // Mirrors the real final transaction (lib/submissionCancellation.ts) against
-  // the in-memory row, so a SECOND cancellation of the same order sees what the
-  // first one left behind. `refunded` is left alone on purpose — that is what
-  // the real one does.
 }));
 vi.mock("@/lib/server/submissionScope", () => ({
-  releaseCancellation: async (sub: { id: string }) => {
-    calls.release.push(sub.id);
-    calls.sequence.push("release-claim");
+  // R3: bound to the session's order — another order's submission is none.
+  submissionOf: async (orderId: string, id: string) => (id === SUB ? { id, orderId } : null),
+}));
+// K1: the command module — the handler's seam. The follow-up calls the deps
+// the handler gave it (Shopify, the notice) as the real one does, in its order.
+vi.mock("@/lib/cancellation/customer", () => ({
+  loadCommand: async (id: string) => ({ id, order_id: ORDER_ID, registration_id: "r", kind: "customer-cancel", members: [SUB], payments: [] }),
+  refuseCustomerCancel: async (_order: string, command: { id: string }) => {
+    calls.refused.push(command.id);
+    calls.sequence.push("refuse");
+    return true;
   },
-  finishCancellation: async (id: string) => {
-    calls.reset.push(id);
-    calls.sequence.push("reset");
-    if (behaviour.resetFails) throw new Error("neon: connection terminated");
-    ORDER.locator = null;
-    ORDER.carrier = null;
-    ORDER.carrierUrl = null;
-    ORDER.returnStatus = null;
-    ORDER.stripePaymentIntent = null;
-    ORDER.products = ORDER.products.map((line: any) => ({
-      ...line,
-      confirmed: false,
-      return_id: null,
-      return_line_item_id: null,
-    }));
+  dispatchCustomerCancel: async (_order: string, _command: unknown, _plan: unknown, amphora: { returnId: string | null }) => {
+    calls.dispatched.push(amphora.returnId);
+    calls.sequence.push("dispatch");
+    return amphora.returnId ? behaviour.dispatch : { kind: "confirmed" };
+  },
+  followUpCustomerCancel: async (order: string, _id: string, deps: any) => {
+    calls.sequence.push("follow-up");
+    const shopify = await deps.shopifyCancel("gid://shopify/Return/1");
+    if (!shopify.ok) calls.opsAlert.push(`shopify open: ${shopify.detail}`);
+    if (behaviour.followUpFails) throw new Error("neon: connection terminated");
+    calls.finish.push(SUB);
+    calls.sequence.push("finish");
+    behaviour.live = null; // the submission is cancelled: it owns no lines any more
+    try {
+      await deps.startNotice(order, NOTICE);
+    } catch {
+      // recovery owns a notice that did not start
+    }
+    calls.refund.push(...behaviour.claim.member.payments.map((p: any) => p.id));
+    calls.sequence.push("refund");
+    return { finished: true, problems: [], refunds: behaviour.claim.member.payments.map((p: any) => ({ paymentId: p.id, ...behaviour.refundRun })) };
   },
 }));
 vi.mock("@/lib/server/shipping", () => ({
-  readCarrierMovement: async (locator: string | null | undefined, carrier?: string | null) => {
+  readCarrierMovement: async (locator: string | null, carrier: string | null) => {
     calls.carrierRead.push(`${locator}/${carrier ?? ""}`);
     return behaviour.movement;
   },
 }));
+vi.mock("@/lib/server/amphoraReturnOf", () => ({
+  storedAmphoraReturns: async (_orderId: string, ids: string[]) =>
+    new Map(ids.map((id) => [id, behaviour.stored[id] ?? { kind: "missing", why: `test: nothing stored for ${id}` }])),
+}));
+// The handler never calls Amphora, Stripe or the ledger directly: the command does.
 vi.mock("@/lib/server/amphora", () => ({
-  amphoraOrderIdFromShopifyId: (id: string) => `SHP ${id}`,
-  cancelAmphoraReturn: async (id: string) => {
-    if (behaviour.amphoraFails) {
-      const error: any = new Error("amphora cancel failed");
-      if (behaviour.amphoraFailureStatus !== undefined) {
-        error.response = { status: behaviour.amphoraFailureStatus };
-      }
-      throw error;
-    }
-    calls.amphoraCancel.push(id);
-    calls.sequence.push("amphora");
-    return { id };
+  cancelAmphoraReturn: async () => {
+    throw new Error("the handler must not call Amphora itself");
   },
 }));
 vi.mock("@/lib/server/refundPayment", () => ({
-  refundOrderPayment: async (order: any, submissionKey: string) => {
-    calls.refund.push(order.id);
-    calls.refundIntent.push(order.stripePaymentIntent);
-    calls.refundKey.push(submissionKey);
-    calls.sequence.push("refund");
-    return behaviour.refundOutcome;
+  refundPayment: async () => {
+    throw new Error("the customer's cancel must not call Stripe itself");
+  },
+  sendPaymentRefund: async () => {
+    throw new Error("the customer's cancel must not call Stripe itself");
   },
 }));
 vi.mock("@/lib/server/opsAlert", () => ({
@@ -184,86 +171,100 @@ vi.mock("@/lib/server/opsAlert", () => ({
     calls.opsAlert.push(`${subject}::${body}`);
   },
 }));
+// F7: the customer email is the notice effect finishCancellation inserted,
+// started through the effect engine after the commit — never a direct send.
+vi.mock("@/lib/lifecycle/run", () => ({
+  startEffectDispatch: async (_orderId: string, effectId: string) => {
+    if (behaviour.emailFails) throw new Error("workflow start failed");
+    calls.customerEmail.push(effectId);
+    calls.sequence.push("email");
+    return { runId: "r" };
+  },
+}));
 vi.mock("axios", () => ({
   default: {
     post: async (url: string) => {
-      if (String(url).includes("postmarkapp.com")) {
-        if (behaviour.emailFails) throw new Error("postmark down");
-        calls.customerEmail.push(url);
-        calls.sequence.push("email");
-      }
+      if (String(url).includes("postmarkapp.com")) calls.directPostmark.push(url);
       return { status: 200 };
     },
   },
 }));
 
-async function cancel() {
+async function cancel(submissionId = SUB) {
   const { cancelReturn } = await import("@/actions/cancelReturn");
-  return cancelReturn({ expectedOrderId: ORDER.id });
+  return cancelReturn({ expectedOrderId: ORDER_ID, submissionId });
 }
+const nothingExternal = () => {
+  expect(calls.dispatched).toHaveLength(0);
+  expect(calls.shopifyCancel).toHaveLength(0);
+  expect(calls.refund).toHaveLength(0);
+  expect(calls.finish).toHaveLength(0);
+  expect(calls.customerEmail).toHaveLength(0);
+};
+/**
+ * The handler's answer: success, with a coarse public state per refund (cm
+ * R3-2). Payment ids and the ledger's detail stay server-side (logs, alerts).
+ */
+const refunded = { state: "refunded" };
+const paidOk = () => ({ ok: true, value: { refunds: [refunded] } });
 
 beforeEach(() => {
   for (const key of Object.keys(calls)) (calls as any)[key].length = 0;
   behaviour.access = true;
+  behaviour.live = freshLive();
   behaviour.movement = "not-moved";
-  behaviour.amphoraFails = false;
-  behaviour.amphoraFailureStatus = undefined;
+  behaviour.dispatch = { kind: "confirmed" };
   behaviour.shopifyFails = false;
-  behaviour.refundOutcome = { refunded: true };
-  behaviour.resetFails = false;
+  behaviour.refundRun = { state: "confirmed", refunded: true, detail: null };
+  behaviour.followUpFails = false;
   behaviour.emailFails = false;
-  behaviour.claim = oneMember();
-  for (const key of Object.keys(ORDER)) delete ORDER[key];
-  Object.assign(ORDER, freshOrder());
+  behaviour.claim = paidMember();
+  behaviour.stored = { [SUB]: { kind: "stored", returnId: RET } };
   process.env.POSTMARK_SERVER_TOKEN = "test-token";
 });
 
 describe("cancelling an eligible return", () => {
-  it("reports success", async () => {
-    expect(await cancel()).toEqual({ ok: true, value: {} });
+  it("reports success, with the state of every refund", async () => {
+    expect(await cancel()).toEqual(paidOk());
   });
 
-  it("reads the order fresh, not through the memoized cache", async () => {
+  it("reads the named submission's return, and asks the carrier with ITS registration's locator and carrier", async () => {
     await cancel();
-    expect(calls.orderRead).toEqual([ORDER.id]);
-    expect(calls.memoizedRead).toHaveLength(0);
+    expect(calls.liveRead).toEqual([SUB]);
+    expect(calls.carrierRead).toEqual(["PQ1ES/CORREOS"]);
   });
 
-  it("cancels the Amphora return for that order", async () => {
+  it("(F7 a) sends the cancel through its command, by the Amphora id we stored", async () => {
     await cancel();
-    expect(calls.amphoraCancel).toEqual(["SHP 13217168851270"]);
+    expect(calls.dispatched).toEqual([RET]);
   });
 
-  it("cancels the Shopify return the lines carry", async () => {
+  it("the follow-up cancels its own Shopify return, finishes, emails through the effect engine, and reports the refunds", async () => {
     await cancel();
     expect(calls.shopifyCancel).toEqual(["gid://shopify/Return/1"]);
+    expect(calls.finish).toEqual([SUB]);
+    expect(calls.customerEmail).toEqual([NOTICE]);
+    expect(calls.refund).toEqual([PAYMENT.id]);
+    expect(calls.directPostmark).toEqual([]);
   });
 
-  it("refunds the customer", async () => {
+  it("runs in the documented order: claim, dispatch, then the follow-up", async () => {
     await cancel();
-    expect(calls.refund).toEqual([ORDER.id]);
+    expect(calls.sequence).toEqual(["claim", "dispatch", "follow-up", "shopify", "finish", "email", "refund"]);
   });
 
-  it("resets the order to a clean slate", async () => {
-    await cancel();
-    expect(calls.reset).toEqual([ORDER.id]);
+  it("R3-1: a topped-up submission reports one refund per payment it owns", async () => {
+    const TOP_UP = { id: "33333333-3333-4333-8333-333333333333", paymentIntent: "pi_topup" };
+    behaviour.claim = { ...paidMember(), member: { ...paidMember().member, payments: [PAYMENT, TOP_UP] } };
+    expect(await cancel()).toEqual({ ok: true, value: { refunds: [refunded, refunded] } });
+    expect(calls.refund).toEqual([PAYMENT.id, TOP_UP.id]);
   });
 
-  it("emails the customer", async () => {
-    await cancel();
-    expect(calls.customerEmail).toHaveLength(1);
-  });
-
-  it("runs the reversal chain in the exact documented order", async () => {
-    await cancel();
-    expect(calls.sequence).toEqual([
-      "claim",
-      "amphora",
-      "shopify",
-      "refund",
-      "reset",
-      "email",
-    ]);
+  it("a free return refunds nothing and alerts nothing", async () => {
+    behaviour.claim = { ...paidMember(), member: { ...paidMember().member, payments: [] } };
+    expect(await cancel()).toEqual({ ok: true, value: { refunds: [] } });
+    expect(calls.refund).toHaveLength(0);
+    expect(calls.opsAlert).toHaveLength(0);
   });
 });
 
@@ -271,278 +272,143 @@ describe("when the return may not be cancelled", () => {
   it("refuses a caller with no session, and touches nothing at all", async () => {
     behaviour.access = false;
     expect(await cancel()).toEqual({ ok: false, reason: "no-session" });
-    expect(calls.orderRead).toHaveLength(0);
-    expect(calls.memoizedRead).toHaveLength(0);
+    expect(calls.liveRead).toHaveLength(0);
     expect(calls.carrierRead).toHaveLength(0);
-    expect(calls.amphoraCancel).toHaveLength(0);
-    expect(calls.shopifyCancel).toHaveLength(0);
-    expect(calls.refund).toHaveLength(0);
-    expect(calls.reset).toHaveLength(0);
-    expect(calls.customerEmail).toHaveLength(0);
+    nothingExternal();
   });
 
-  it("refuses once the parcel has moved, even if the action is called directly", async () => {
+  it("R3: another order's submission id reads as no return", async () => {
+    expect(await cancel(OTHER_ORDERS_SUB)).toEqual({ ok: false, reason: "no-return" });
+    expect(calls.liveRead).toHaveLength(0);
+    nothingExternal();
+  });
+
+  it("refuses once the parcel has moved (carrier, registration status, or a submitted attempt)", async () => {
     behaviour.movement = "moved";
     expect(await cancel()).toEqual({ ok: false, reason: "in-transit" });
-    expect(calls.refund).toHaveLength(0);
+    behaviour.movement = "not-moved";
+    behaviour.live = { ...freshLive(), registrationStatus: "TRAVELLING" };
+    expect(await cancel()).toEqual({ ok: false, reason: "in-transit" });
+    behaviour.live = { ...freshLive(), method: "SELF", attemptDispatched: true };
+    expect(await cancel()).toEqual({ ok: false, reason: "in-transit" });
+    expect(calls.claim).toHaveLength(0);
+    nothingExternal();
   });
 
   it("refuses when the carrier cannot be reached", async () => {
     behaviour.movement = "unreadable";
     expect(await cancel()).toEqual({ ok: false, reason: "carrier-unreadable" });
-    expect(calls.amphoraCancel).toHaveLength(0);
+    nothingExternal();
   });
 
-  it("refuses once an admin has settled it", async () => {
-    ORDER.products = [{ confirmed: true, refunded: true, return_id: "gid://shopify/Return/1" }];
+  it("refuses once settlement has it", async () => {
+    behaviour.live = { ...freshLive(), settling: true };
     expect(await cancel()).toEqual({ ok: false, reason: "already-settled" });
-    expect(calls.refund).toHaveLength(0);
+    nothingExternal();
   });
 });
 
 describe("ownership of the submission (S2 plan L2)", () => {
   it("is taken BEFORE the first external effect", async () => {
     await cancel();
-    expect(calls.sequence.indexOf("claim")).toBe(0);
-    expect(calls.sequence.indexOf("claim")).toBeLessThan(calls.sequence.indexOf("amphora"));
+    expect(calls.sequence[0]).toBe("claim");
   });
 
-  it("refuses as already-settled when settlement holds it, and touches nothing external", async () => {
-    behaviour.claim = { ok: false, reason: "already-settled" };
-    expect(await cancel()).toEqual({ ok: false, reason: "already-settled" });
-    expect(calls.amphoraCancel).toHaveLength(0);
-    expect(calls.shopifyCancel).toHaveLength(0);
-    expect(calls.refund).toHaveLength(0);
-    expect(calls.reset).toHaveLength(0);
+  it("refuses as the claim decided (under its lock), and touches nothing external", async () => {
+    behaviour.claim = { ok: false, reason: "in-transit" };
+    expect(await cancel()).toEqual({ ok: false, reason: "in-transit" });
+    nothingExternal();
   });
 
-  it("gives the submission back when Amphora refuses — nothing moved", async () => {
-    behaviour.amphoraFails = true;
-    expect(await cancel()).toEqual({ ok: false, reason: "carrier-cancel-failed" });
-    expect(calls.release).toEqual(["sub-1"]);
-  });
-
-  it("keeps the submission once Amphora has cancelled, whatever fails after", async () => {
-    behaviour.resetFails = true;
-    await cancel();
-    expect(calls.release).toHaveLength(0);
-  });
-
-  it("keys the Stripe refund on the cancelled submission", async () => {
-    await cancel();
-    expect(calls.refundKey).toEqual(["sub-1"]);
-  });
-
-  it("refuses, before ANY external effect, when membership cannot be established — and alerts (finding 3)", async () => {
-    behaviour.claim = { ok: false, reason: "needs-support", detail: "confirmed row(s) 7 carry no Shopify return line item" };
+  it("needs-support (a shared payment or parcel, no payment binding) refuses BEFORE anything external, and alerts", async () => {
+    behaviour.claim = { ok: false, reason: "needs-support", detail: "submission x shares its payment with another live submission" };
     expect(await cancel()).toEqual({ ok: false, reason: "needs-support" });
-    expect(calls.sequence).toEqual(["claim"]);
-    expect(calls.opsAlert.some((a) => a.includes("carry no Shopify return line item"))).toBe(true);
-  });
-
-  it("reverses EACH submission's own Shopify return and own payment, keyed by its own id (finding 3)", async () => {
-    behaviour.claim = {
-      ok: true,
-      members: [
-        { submission: { id: "sub-a", orderId: "13217168851270" }, returnId: "gid://shopify/Return/1", payment: { kind: "intent", paymentIntent: "pi_a" } },
-        { submission: { id: "sub-b", orderId: "13217168851270" }, returnId: "gid://shopify/Return/2", payment: { kind: "intent", paymentIntent: "pi_b" } },
-        { submission: { id: "sub-c", orderId: "13217168851270" }, returnId: "gid://shopify/Return/3", payment: { kind: "none" } },
-      ],
-    };
-    expect(await cancel()).toEqual({ ok: true, value: {} });
-    expect(calls.shopifyCancel).toEqual(["gid://shopify/Return/1", "gid://shopify/Return/2", "gid://shopify/Return/3"]);
-    expect(calls.refundKey).toEqual(["sub-a", "sub-b"]);
-    expect(calls.refundIntent).toEqual(["pi_a", "pi_b"]);
-    expect(calls.sequence).toEqual([
-      "claim", "amphora", "shopify", "shopify", "shopify", "refund", "refund", "reset", "email",
-    ]);
-  });
-
-  it("a legacy submission's refund is resolved from the order's payment", async () => {
-    behaviour.claim = {
-      ok: true,
-      members: [{ submission: { id: "sub-l", orderId: "13217168851270" }, returnId: "gid://shopify/Return/1", payment: { kind: "order-payment" } }],
-    };
-    await cancel();
-    expect(calls.refundKey).toEqual(["sub-l"]);
-    expect(calls.refundIntent).toEqual(["pi_stored"]);
+    nothingExternal();
+    expect(calls.opsAlert.join("\n")).toContain("shares its payment");
   });
 });
 
-describe("when a step fails", () => {
-  it("aborts before any money moves if Amphora will not cancel", async () => {
-    behaviour.amphoraFails = true;
-
+describe("what the command recorded decides the answer (K1)", () => {
+  it("Amphora refused (the command released the hold and voided the refunds): carrier-cancel-failed, no follow-up", async () => {
+    behaviour.dispatch = { kind: "rejected", detail: "HTTP 404" };
     expect(await cancel()).toEqual({ ok: false, reason: "carrier-cancel-failed" });
-    expect(calls.shopifyCancel).toHaveLength(0);
-    expect(calls.refund).toHaveLength(0);
-    expect(calls.reset).toHaveLength(0);
+    expect(calls.sequence).toEqual(["claim", "dispatch"]);
   });
 
-  it("still cancels a self-booked return whose Amphora ticket was never opened (404)", async () => {
-    // createSelfBookedReturn alerts and continues when the create fails, so
-    // there is nothing on Amphora's side to cancel. Treating the 404 as fatal
-    // would trap the customer in a return that exists only on our side.
-    ORDER.returnMethod = "SELF";
-    // A self-booked return is only cancellable BEFORE the customer posts it,
-    // which is exactly a null locator: `cancelEligibility` treats tracking on a
-    // SELF row as "already in the network" and blocks. `freshOrder()` carries a
-    // Correos locator, which is not a state a self-booked return can be in
-    // while it is still cancellable.
-    ORDER.locator = null;
-    behaviour.amphoraFails = true;
-    behaviour.amphoraFailureStatus = 404;
-
-    expect(await cancel()).toEqual({ ok: true, value: {} });
-    expect(calls.amphoraCancel).toHaveLength(0);
-    expect(calls.refund).toEqual([ORDER.id]);
-    expect(calls.reset).toEqual([ORDER.id]);
+  it("no answer from Amphora (the command is unknown, holds kept, ops alerted): needs-support, no follow-up", async () => {
+    behaviour.dispatch = { kind: "unknown", detail: "socket hang up" };
+    expect(await cancel()).toEqual({ ok: false, reason: "needs-support" });
+    expect(calls.sequence).toEqual(["claim", "dispatch"]);
   });
 
-  it("still aborts a self-booked return when Amphora fails for any other reason (500)", async () => {
-    // A warehouse still expecting a parcel is exactly what step 1 guards —
-    // the SELF exemption is narrow to the 404 case only.
-    ORDER.returnMethod = "SELF";
-    // Not yet posted — see the 404 case above.
-    ORDER.locator = null;
-    behaviour.amphoraFails = true;
-    behaviour.amphoraFailureStatus = 500;
+  it("another run took the command: needs-support, no follow-up", async () => {
+    behaviour.dispatch = { kind: "lost", detail: "taken" };
+    expect(await cancel()).toEqual({ ok: false, reason: "needs-support" });
+    expect(calls.finish).toHaveLength(0);
+  });
 
+  it("(F7 c) a SELF submission whose Amphora create never happened: dispatched with no Amphora id", async () => {
+    behaviour.live = { ...freshLive(), method: "SELF" };
+    behaviour.stored = { [SUB]: { kind: "none" } };
+    expect(await cancel()).toEqual(paidOk());
+    expect(calls.dispatched).toEqual([null]);
+  });
+
+  it("(F7 d) no stored Amphora return: the command is refused before any send, and ops alerted", async () => {
+    behaviour.stored = {};
     expect(await cancel()).toEqual({ ok: false, reason: "carrier-cancel-failed" });
-    expect(calls.refund).toHaveLength(0);
-    expect(calls.reset).toHaveLength(0);
+    expect(calls.refused).toEqual([CMD]);
+    nothingExternal();
+    expect(calls.opsAlert.join("\n")).toContain("no stored Amphora return");
   });
 
-  it("still aborts a non-self-booked return on a 404, even though the status matches", async () => {
-    // The exemption is scoped to returnMethod === "SELF"; a 404 on a
-    // Correos/Amphora-booked return is still a real, unexplained failure.
-    behaviour.amphoraFails = true;
-    behaviour.amphoraFailureStatus = 404;
-
-    expect(await cancel()).toEqual({ ok: false, reason: "carrier-cancel-failed" });
-    expect(calls.refund).toHaveLength(0);
-  });
-
-  it("still refunds when Shopify will not cancel, and alerts a human", async () => {
-    // The return is already gone from Amphora. Stopping here would leave the
-    // customer with no return and no money.
+  it("a Shopify return that will not cancel does not strand the customer: refunded, alerted", async () => {
     behaviour.shopifyFails = true;
-
-    expect(await cancel()).toEqual({ ok: true, value: {} });
-    expect(calls.refund).toEqual([ORDER.id]);
-    expect(calls.opsAlert.length).toBeGreaterThan(0);
+    expect(await cancel()).toEqual(paidOk());
+    expect(calls.refund).toEqual([PAYMENT.id]);
+    expect(calls.opsAlert.join("\n")).toContain("shopify open");
   });
 
-  it("alerts a human when the refund cannot be issued", async () => {
-    behaviour.refundOutcome = { refunded: false, reason: "error" };
-
-    expect(await cancel()).toEqual({ ok: true, value: {} });
-    expect(calls.opsAlert.length).toBeGreaterThan(0);
-    expect(calls.reset).toEqual(["13217168851270"]);
-  });
-
-  it("names the payment intent in the refund-failure alert", async () => {
-    // `resetOrderReturn` clears `stripe_payment_intent` moments later (it must:
-    // a stale intent poisons the next return's refund). The alert is therefore
-    // the ONLY surviving pointer to the charge ops has to reverse by hand —
-    // without it they are left searching Stripe by email.
-    behaviour.refundOutcome = { refunded: false, reason: "error" };
-
-    await cancel();
-
-    expect(calls.opsAlert.some((entry) => entry.includes("pi_stored"))).toBe(true);
-  });
-
-  it("still emails the customer, and alerts a human, when the reset throws", async () => {
-    // The customer's money has already moved. An escaping throw here would
-    // skip the email AND the alert, and leave the row `confirmed` with a
-    // `return_id` for a Shopify return that no longer exists — so the
-    // dashboard shows a phantom live return and an admin validating it refunds
-    // the garment on top of the fee.
-    behaviour.resetFails = true;
-
-    expect(await cancel()).toEqual({ ok: true, value: {} });
-    expect(calls.customerEmail).toHaveLength(1);
-    expect(calls.opsAlert.some((entry) => entry.includes("13217168851270"))).toBe(true);
-  });
-
-  it("does not alert for a return that never owed anything", async () => {
-    // A free return has nothing to refund; that is not a failure.
-    behaviour.refundOutcome = { refunded: false, reason: "not-found" };
-
-    expect(await cancel()).toEqual({ ok: true, value: {} });
-    expect(calls.opsAlert).toHaveLength(0);
-  });
-
-  it("still reports success and resets the order when the confirmation email fails", async () => {
-    // The cancellation is already done and correct by the time we try to
-    // announce it; a dead Postmark call must not undo that or skip the reset.
-    behaviour.emailFails = true;
-
-    expect(await cancel()).toEqual({ ok: true, value: {} });
+  it("a follow-up that throws after the confirmation: the refunds are owed already — pending, recovery resumes", async () => {
+    behaviour.followUpFails = true;
+    expect(await cancel()).toEqual({ ok: true, value: { refunds: [{ state: "pending" }] } });
     expect(calls.customerEmail).toHaveLength(0);
-    expect(calls.reset).toEqual([ORDER.id]);
+  });
+
+  it("security: the customer's answer carries ONLY a coarse state per refund — no payment id, no detail, whatever the ledger said", async () => {
+    const cases: Array<[any, string]> = [
+      [{ state: "confirmed", refunded: true, detail: null }, "refunded"],
+      [{ state: "resolved", refunded: true, detail: "re_hand" }, "refunded"],
+      [{ state: "undispatched", refunded: false, detail: "blocked: StripeAuthenticationError (401): Invalid API Key sk_live_…" }, "pending"],
+      [{ state: "dispatched", refunded: false, detail: null }, "pending"],
+      [{ state: "not-run", refunded: false, detail: "not dispatched: neon: password authentication failed" }, "pending"],
+      [{ state: "rejected", refunded: false, detail: "charge_disputed (400): …" }, "needs-support"],
+      [{ state: "unknown", refunded: false, detail: "socket hang up" }, "needs-support"],
+      [{ state: "resolved", refunded: false, detail: "none in Stripe" }, "needs-support"],
+    ];
+    for (const [run, state] of cases) {
+      behaviour.refundRun = run;
+      behaviour.live = freshLive();
+      const out: any = await cancel();
+      expect(out).toEqual({ ok: true, value: { refunds: [{ state }] } });
+      for (const r of out.value.refunds) expect(Object.keys(r)).toEqual(["state"]);
+      expect(JSON.stringify(out)).not.toContain(PAYMENT.id);
+    }
+  });
+
+  it("still reports success when the confirmation email fails", async () => {
+    behaviour.emailFails = true;
+    expect(await cancel()).toEqual(paidOk());
+    expect(calls.finish).toEqual([SUB]);
   });
 });
 
 describe("cancelling the same return twice", () => {
-  // The realistic shape of this is not a hostile replay: it is a customer on a
-  // slow connection clicking "Yes, cancel it" twice, or refreshing the page and
-  // clicking again on a return that is already gone. The action is reachable
-  // directly, so the guarantee has to live in the action, not the panel's
-  // `isPending` flag.
-
-  it("refunds exactly once and does not re-run the chain", async () => {
-    const first = await cancel();
-    const second = await cancel();
-
-    expect(first).toEqual({ ok: true, value: {} });
-    // The second click reads the row the first one reset: no confirmed line,
-    // so there is no return to cancel. It is refused at the gate, before
-    // anything destructive or anything that moves money.
-    expect(second).toEqual({ ok: false, reason: "no-return" });
-
-    expect(calls.refund).toEqual(["13217168851270"]);
-    expect(calls.amphoraCancel).toHaveLength(1);
-    expect(calls.shopifyCancel).toHaveLength(1);
-    expect(calls.reset).toHaveLength(1);
-    expect(calls.customerEmail).toHaveLength(1);
-    expect(calls.opsAlert).toHaveLength(0);
-  });
-
-  it("runs the reversal chain exactly once across both calls", async () => {
-    await cancel();
-    await cancel();
-
-    expect(calls.sequence).toEqual([
-      "claim",
-      "amphora",
-      "shopify",
-      "refund",
-      "reset",
-      "email",
-    ]);
-  });
-
-  it("does not hand the second call the first call's payment intent", async () => {
-    // `resetOrderReturn` clears `stripe_payment_intent`. If it did not, a
-    // second cancellation — of a return that may have cost nothing — would be
-    // handed `pi_stored` and either replay the refund or fail into a
-    // manual-refund alert for money that was never taken.
-    await cancel();
-
-    expect(ORDER.stripePaymentIntent).toBeNull();
-  });
-
-  it("leaves an already-settled return refused rather than refunded again", async () => {
-    // Belt and braces on the same click: if an admin settles the return in the
-    // window between the two calls, the second is refused as settled — never
-    // walked into a second refund.
-    await cancel();
-    ORDER.products = [{ confirmed: true, refunded: true, return_id: "gid://shopify/Return/2" }];
-
-    expect(await cancel()).toEqual({ ok: false, reason: "already-settled" });
+  it("the second call finds no live return: no-return, and nothing runs again", async () => {
+    expect(await cancel()).toEqual(paidOk());
+    const sequence = [...calls.sequence];
+    expect(await cancel()).toEqual({ ok: false, reason: "no-return" });
+    expect(calls.sequence).toEqual(sequence);
     expect(calls.refund).toHaveLength(1);
   });
 });
-

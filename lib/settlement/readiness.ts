@@ -1,7 +1,7 @@
 // Whether settlement would run an operation (Codex P1, "runnable existing
 // ops"): ONE predicate, used by `settleSubmission` (lib/settlement/settle.ts)
-// to pick what to run and by the preview (lib/server/autoApprovePreview.ts)
-// to say what an armed run would execute. The ledger's `claim`
+// to pick what to run (the main-side preview that also used it was removed by
+// the F4 merge, plan 2026-12-16 M7/R2-9). The ledger's `claim`
 // (lib/settlement/ledger.ts) enforces the same conditions in SQL — the op's
 // state, its predecessor done — plus the submission-level ones (no blocking
 // hold, not taken by hand), which admission refuses on before any op runs.
@@ -41,8 +41,7 @@ export type Readiness = "ready" | "after-predecessor" | "dependency-blocked" | "
 /**
  * The pass of a settlement each op can first run in, with its readiness
  * (`pass` is null unless ready or after-predecessor). `readinessOf` is this
- * without the pass; the preview's execution simulation
- * (lib/settlement/execution.ts) also needs the order a run claims them in.
+ * without the pass, for a caller that also needs the order a run claims them in.
  */
 export function scheduleOf(ops: readonly Op[], nowMs: number): Map<string, { readiness: Readiness; pass: number | null }> {
   const byId = new Map(ops.map((o) => [o.id, o]));

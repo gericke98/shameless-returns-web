@@ -14,6 +14,16 @@
 //   6. from 11:00 Madrid, coverage computed from the items: a missing or
 //      partial run alerts ops once; then the day's digest, once.
 // Nothing runs until an operator has set the policy row (go-live boundary).
+//
+// Time (plan 2026-12-23-f4-pickup-integration.md §5.2): ONE budget for the
+// whole run (lib/routeBudgets.ts "cron/pickup"; the literal below must equal
+// it — Next reads it from the AST), created on the handler's first line;
+// every external call takes its timeout from it or from a share of it.
+//
+// Amphora (§5.1): both reads go through the one paged reader. Only a complete
+// discovery writes orders and their creation time (the cursor); the reread
+// only updates the mutable facts of orders it asked about. Each read's
+// evidence is reported by its typed status (lib/evidenceHealth.ts).
 import { NextResponse } from "next/server";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { systemTarget } from "@/lib/server/identity";
@@ -21,6 +31,8 @@ import { madridDate } from "@/lib/returnWindow";
 import { readAmphoraOrders } from "@/lib/server/amphoraOrdersListing";
 import { enqueueOpsAlert } from "@/lib/server/opsAlertOutbox";
 import { describeError } from "@/lib/describeError";
+import { healthAlert, madridDay, orderListingHealth } from "@/lib/evidenceHealth";
+import { routeBudget, shareOf } from "@/lib/routeBudgets";
 import {
   discoveryCursor,
   ensureRun,
@@ -29,11 +41,13 @@ import {
   readSendDigest,
   readPolicy,
   recordDiscovered,
+  refreshOrders,
   runCoverage,
   settleAbandonedDispatches,
   liveOrderIds,
 } from "@/lib/server/pickupStore";
 import { dispatchDue, proposeDue } from "@/lib/server/pickupNotices";
+import { sendDigestKey } from "@/lib/pickup/selections";
 
 export const maxDuration = 300;
 export const dynamic = "force-dynamic";
@@ -48,6 +62,7 @@ function intEnv(name: string, fallback: number): number {
 }
 
 export async function GET(req: Request) {
+  const budget = routeBudget("cron/pickup");
   if (!verifyCronRequest(req)) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   const cap = systemTarget("pickup");
   const now = new Date();
@@ -62,7 +77,8 @@ export async function GET(req: Request) {
   // rest (the coverage check above all) still run (Codex code review M10).
   const step = async (name: string, fn: () => Promise<unknown>) => {
     try {
-      report[name] = await fn();
+      // A step with nothing to report still says it ran (JSON drops undefined).
+      report[name] = (await fn()) ?? "done";
     } catch (error) {
       report[name] = `failed: ${describeError(error)}`;
       await enqueueOpsAlert({
@@ -73,35 +89,50 @@ export async function GET(req: Request) {
     }
   };
 
+  // The work budget ran out inside a step: durable, once per step and Madrid date.
+  const budgetAlert = (name: string, detail: string) =>
+    enqueueOpsAlert({
+      dedupeKey: `pickup-budget-exhausted:${name}:${today}`,
+      subject: `Pickup notices: the ${name} step ran out of time`,
+      body: `The pickup cron's ${name} step stopped on its time budget on ${today}: ${detail} Nothing was superseded or sent twice; the next run continues.`,
+    });
+
   // 1. Discovery: new orders since the cursor, then every unshipped or open
   //    order again by id (shipped since, new link or number, cancelled).
+  //    An incomplete read writes nothing and is alerted durably by its typed
+  //    status; ids a complete reread did not return are a separate report.
   await step("discovered", async () => {
-    const since = await readAmphoraOrders({ kind: "since", at: await discoveryCursor(policy.openFrom) }, Date.now() + 60_000);
-    if (!since.ok) {
-      await enqueueOpsAlert({
-        dedupeKey: `pickup-discovery-unreadable:${today}`,
-        subject: "Pickup notices: Amphora orders listing unreadable",
-        body: `Discovery could not read Amphora /orders: ${since.detail}. No order was skipped: the cursor did not move.`,
-      });
-      return since.detail;
-    }
-    await recordDiscovered(cap, since.orders, policy.openFrom);
-    return since.orders.length;
+    const at = await discoveryCursor(policy.openFrom);
+    const since = await readAmphoraOrders(
+      { kind: "since", at },
+      { caller: "pickup-discovery", budget: shareOf(budget, "cron/pickup", "discovery") }
+    );
+    if (since.ok) await recordDiscovered(cap, since.orders, policy.openFrom);
+    const health = orderListingHealth("amphora-orders-discovery", null, since);
+    // The run's Madrid business date, like every other marker of this cron.
+    const alert = healthAlert("pickup", health, madridDay(today));
+    if (alert) await enqueueOpsAlert(alert);
+    return { ...health, recorded: since.ok ? since.orders.length : 0 };
   });
   await step("reread", async () => {
     const live = await liveOrderIds();
-    if (live.length === 0) return 0;
-    const reread = await readAmphoraOrders({ kind: "ids", ids: live }, Date.now() + 60_000);
-    if (!reread.ok) return reread.detail;
-    await recordDiscovered(cap, reread.orders, policy.openFrom);
-    if (reread.missing.length) {
+    if (live.length === 0) return orderListingHealth("amphora-orders-reread", live, null);
+    const reread = await readAmphoraOrders(
+      { kind: "ids", ids: live },
+      { caller: "pickup-reread", budget: shareOf(budget, "cron/pickup", "reread") }
+    );
+    if (reread.ok) await refreshOrders(cap, reread.orders, policy.openFrom);
+    const health = orderListingHealth("amphora-orders-reread", live, reread);
+    const alert = healthAlert("pickup", health, madridDay(today));
+    if (alert) await enqueueOpsAlert(alert);
+    if (health.absent.length) {
       await enqueueOpsAlert({
         dedupeKey: `pickup-reread-missing:${today}`,
         subject: "Pickup notices: Amphora did not return some orders",
-        body: `Asked Amphora for ${live.length} orders by id; these did not come back and were not updated:\n${reread.missing.join("\n")}`,
+        body: `Asked Amphora for ${live.length} orders by id; a complete answer did not include these, so they were not updated:\n${health.absent.join("\n")}`,
       });
     }
-    return { read: reread.orders.length, missing: reread.missing.length };
+    return { ...health, refreshed: reread.ok ? reread.orders.length : 0 };
   });
 
   // 2. Today's run.
@@ -109,11 +140,23 @@ export async function GET(req: Request) {
 
   // 3. Proposals: only for parcels read in today's run; approved under the
   //    standing approval in force, otherwise waiting for an approval by id.
-  await step("proposals", () => proposeDue(cap, today));
+  //    At most the proposals share of the budget; what it did not reach is
+  //    proposed on a later run.
+  await step("proposals", async () => {
+    const r = await proposeDue(cap, today, shareOf(budget, "cron/pickup", "proposals"));
+    if (r.exhausted) await budgetAlert("proposals", `${r.unattempted.length} candidate(s) not reached: ${r.unattempted.join(", ")}`);
+    return r;
+  });
 
-  // 4. Dispatch of approved versions.
+  // 4. Dispatch of approved versions, with what remains of the work budget.
   if (process.env.PICKUP_EMAILS_ENABLED === "true" && hour >= 9 && hour <= 20) {
-    await step("dispatch", () => dispatchDue(cap, today, intEnv("PICKUP_MAX_EMAILS_PER_RUN", 20)));
+    await step("dispatch", async () => {
+      const r = await dispatchDue(cap, today, intEnv("PICKUP_MAX_EMAILS_PER_RUN", 20), budget);
+      if (r.stopped === "budget-exhausted") {
+        await budgetAlert("dispatch", `${r.leftClaimed} claim(s) left undispatched (recovered when their lease expires); ${r.sent} sent before.`);
+      }
+      return r;
+    });
   }
 
   // 5. Housekeeping.
@@ -175,7 +218,7 @@ export async function GET(req: Request) {
         `Due by today and not sent: ${d.notSent.length}`,
         ...d.notSent.map((p) => `  ${p.order_name} ${p.purpose} [${p.state}] id ${p.id}, until ${p.deadline}`),
       ];
-      await enqueueOpsAlert({ dedupeKey: `pickup-sent:${today}`, subject: `Pickup emails — ${today}`, body: lines.join("\n") });
+      await enqueueOpsAlert({ dedupeKey: sendDigestKey(today), subject: `Pickup emails — ${today}`, body: lines.join("\n") });
       return { dispatched: d.dispatched.length, notSent: d.notSent.length };
     });
   }

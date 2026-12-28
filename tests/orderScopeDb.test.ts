@@ -139,13 +139,13 @@ describe("setLineSelection", () => {
       INSERT INTO productsorder (id, order_id, line_item, product_id, title, variant_title, variant_id,
         price, quantity, confirmed, action, new_variant_id)
       VALUES (6, 'B', 'li6', 'p', 't', 'M', 'v1', '50.00', 1, true, 'CAMBIO', '${VARIANT(9)}');
-      INSERT INTO return_submissions (id, order_id, state, tender, return_method, return_leg_cents,
+      INSERT INTO return_submissions (email_locale, email_locale_basis, id, order_id, state, tender, return_method, return_leg_cents,
         outbound_leg_cents, charged_fee_cents, returned_value_cents, replacement_value_cents, net_cents,
         stripe_charge_cents, waived_cents, owed_cents, residual_cents, accepted_at)
-      VALUES ('11111111-1111-4111-8111-111111111111', 'B', 'accepted', 'refund', 'CORREOS', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, now());
-      INSERT INTO submission_lines (submission_id, productsorder_id, shopify_line_item_id, quantity, action,
+      VALUES ('es', 'request', '11111111-1111-4111-8111-111111111111', 'B', 'accepted', 'refund', 'CORREOS', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, now());
+      INSERT INTO submission_lines (submission_id, submission_state, productsorder_id, shopify_line_item_id, quantity, action,
         new_variant_id, returned_cents, replacement_cents, pay_cents, stripe_funded_cents, carried_cents)
-      VALUES ('11111111-1111-4111-8111-111111111111', 6, '7006', 1, 'CAMBIO', '${VARIANT(9)}', 5000, 0, 0, 0, 5000);`);
+      VALUES ('11111111-1111-4111-8111-111111111111', 'accepted', 6, '7006', 1, 'CAMBIO', '${VARIANT(9)}', 5000, 0, 0, 0, 5000);`);
     stock.available[VARIANT(9)] = 1;
     const s = await scope("A");
     expect(

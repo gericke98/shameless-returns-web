@@ -1,21 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// Plan 2026-12-14, C4: the two operator scripts read Amphora through the
-// complete reader. Smoke tests: page-2 evidence reaches the output, and an
-// incomplete read refuses with exit 1. Everything external is mocked: axios
-// (the listing), fetch (tickets/get), neon (our orders table). Fixtures are
-// synthetic.
+// Plan 2026-12-14, C4, and plan 2026-12-16-f4-merge-main D7-A: the pickup
+// report reads Amphora through the one paged reader and names every target by
+// a stable id — the return by its Amphora id, the ticket by the return's own
+// Amphora order id and the ticket's own id. Smoke tests: page-2 evidence
+// reaches the output, an incomplete read refuses with exit 1, an ambiguous
+// ticket is refused, nothing is ever written. Everything external is mocked:
+// axios (the listing and tickets/get). Fixtures are synthetic.
 
 vi.mock("server-only", () => ({}));
-vi.mock("dotenv/config", () => ({}));
 
 const LIST = "https://api.amphora.test/prod-integrations-api/Shameless/returns";
+const TICKETS = "https://api.amphora.test/prod-integrations-api/Shameless/tickets/get";
 const world = vi.hoisted(() => ({
-  pages: [] as any[][],
-  pageFails: null as number | null,
+  /** Pages of the by-id read, and of the full listing (the stranded count). */
+  idPages: [] as any[][],
+  allPages: [] as any[][],
+  pageFails: null as { read: "ids" | "all"; page: number } | null,
   listCalls: 0,
-  fetches: [] as Array<{ url: string; method: string; body: any }>,
-  orders: [] as Array<{ id: string; shipping_country: string; locator: string | null }>,
+  /** Open and closed tickets per Amphora order id. */
+  tickets: {} as Record<string, any[]>,
+  ticketReads: [] as any[],
+  writes: [] as string[],
 }));
 
 vi.mock("axios", async (importOriginal) => {
@@ -24,17 +30,27 @@ vi.mock("axios", async (importOriginal) => {
     default: {
       ...actual,
       request: async (config: any) => {
+        if (config.method === "POST") {
+          if (config.url !== TICKETS) {
+            world.writes.push(config.url);
+            throw new Error("no write may be sent");
+          }
+          world.ticketReads.push(config.data);
+          return { data: { tickets: world.tickets[config.data.entity_id] ?? [] } };
+        }
         world.listCalls += 1;
-        const n = config.url === LIST ? 1 : Number(new URL(config.url).searchParams.get("page"));
-        if (world.pageFails === n) throw Object.assign(new Error("Request failed with status code 503"), { response: { status: 503 } });
-        return { data: { return_orders: world.pages[n - 1], next_url: n < world.pages.length ? `${LIST}?page=${n + 1}` : null } };
+        const url = new URL(config.url);
+        const read: "ids" | "all" = config.params ? (config.params.ids ? "ids" : "all") : (url.searchParams.get("read") as "ids" | "all");
+        const n = config.url === LIST ? 1 : Number(url.searchParams.get("page"));
+        if (world.pageFails?.read === read && world.pageFails.page === n) {
+          throw Object.assign(new Error("Request failed with status code 503"), { response: { status: 503 } });
+        }
+        const pages = read === "ids" ? world.idPages : world.allPages;
+        return { data: { return_orders: pages[n - 1], next_url: n < pages.length ? `${LIST}?read=${read}&page=${n + 1}` : null } };
       },
     },
   };
 });
-vi.mock("@neondatabase/serverless", () => ({
-  neon: () => async () => world.orders,
-}));
 
 const record = (n: string, over: Record<string, unknown> = {}) => ({
   id: `RET 17900000000000000${n}`,
@@ -63,26 +79,21 @@ let out: string[] = [];
 let err: string[] = [];
 beforeEach(() => {
   vi.resetModules();
-  world.pages = [];
+  world.idPages = [];
+  world.allPages = [];
   world.pageFails = null;
   world.listCalls = 0;
-  world.fetches = [];
-  world.orders = [];
+  world.tickets = {};
+  world.ticketReads = [];
+  world.writes = [];
   out = [];
   err = [];
   process.exitCode = undefined;
-  // Stubbed, not assigned: the suite runs in one process, and a DATABASE_URL
-  // left behind here broke tests/neonDriverShape.test.ts in every later run.
   vi.stubEnv("AMPHORA_API_KEY", "amphora-key");
   vi.stubEnv("AMPHORA_TENANT_ID", "Shameless");
   vi.stubEnv("AMPHORA_COMPANY_API_URL", "https://api.amphora.test/prod-integrations-api");
-  vi.stubEnv("DATABASE_URL", "postgres://synthetic/none");
   vi.spyOn(console, "log").mockImplementation((...a) => void out.push(a.join(" ")));
   vi.spyOn(console, "error").mockImplementation((...a) => void err.push(a.join(" ")));
-  vi.stubGlobal("fetch", async (url: string, init: any) => {
-    world.fetches.push({ url, method: init?.method ?? "GET", body: init?.body ? JSON.parse(init.body) : null });
-    return { ok: true, json: async () => ({ tickets: [] }), text: async () => "" };
-  });
 });
 const argv = process.argv;
 afterEach(() => {
@@ -93,74 +104,71 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("watch-amphora-carriers", () => {
-  it("reports a stranded return that is only on page 2", async () => {
-    process.argv = ["node", "watch", "--stale-hours", "1"];
-    world.pages = [[record("1", { carrier: "UPS", carrier_number: "1Z" })], [record("2")]];
-    world.orders = [
-      { id: "100", shipping_country: "France", locator: "L" },
-      { id: "200", shipping_country: "France", locator: null },
-    ];
+const RET2 = "RET 179000000000000002";
+const run = async (...args: string[]) => {
+  process.argv = ["node", "pickup", ...args];
+  await (await import("../scripts/amphora-request-pickup")).done;
+};
 
-    await (await import("../scripts/watch-amphora-carriers")).done;
-
-    expect(world.listCalls).toBe(2);
-    expect(out.join("\n")).toContain("2 page(s), 2 return(s)");
-    expect(out.join("\n")).toContain("Our returns: 2 · with a carrier: 1 · stranded: 1");
-    expect(out.join("\n")).toContain("#9200");
-    // The script's own "needs a human" signal, raised by the page-2 return.
-    expect(out.join("\n")).toContain("1 return(s) approved with no carrier past 1h");
-    expect(process.exitCode).toBe(1);
-  });
-
-  it("an incomplete listing refuses with exit 1 and reports nothing", async () => {
-    process.argv = ["node", "watch"];
-    world.pages = [[record("1")], [record("2")]];
-    world.pageFails = 2;
-
-    await (await import("../scripts/watch-amphora-carriers")).done;
-
-    expect(process.exitCode).toBe(1);
-    expect(err.join("\n")).toMatch(/Amphora listing unreadable — nothing reported: GET \/returns page 2/);
-    expect(out.join("\n")).not.toContain("#9100");
-    expect(world.fetches).toEqual([]);
-  });
-});
-
-describe("amphora-request-pickup (read-only until F-C)", () => {
+describe("amphora-request-pickup (read-only until F-C, stable ids — D7-A)", () => {
   it("without --dry-run it refuses before any read", async () => {
-    process.argv = ["node", "pickup", "--date", "jueves 6 de agosto", "#9200"];
-    world.pages = [[record("2")]];
-
-    await (await import("../scripts/amphora-request-pickup")).done;
-
+    world.idPages = [[record("2")]];
+    await run("--date", "jueves 6 de agosto", RET2);
     expect(process.exitCode).toBe(1);
     expect(err.join("\n")).toMatch(/Refused: this script is read-only until follow-up F-C/);
     expect(world.listCalls).toBe(0);
-    expect(world.fetches).toEqual([]);
+    expect(world.ticketReads).toEqual([]);
   });
 
-  it("--dry-run finds a return that is only on page 2, and sends no ticket write", async () => {
-    process.argv = ["node", "pickup", "--dry-run", "--date", "jueves 6 de agosto", "#9200"];
-    world.pages = [[record("1")], [record("2")]];
-
-    await (await import("../scripts/amphora-request-pickup")).done;
+  it("--dry-run reads the return BY ITS ID (found on page 2), the tickets of ITS order id, and sends no write", async () => {
+    world.idPages = [[], [record("2")]];
+    world.allPages = [[record("1")], [record("2")]];
+    await run("--dry-run", "--date", "jueves 6 de agosto", RET2);
 
     expect(process.exitCode ?? 0).toBe(0);
-    expect(world.listCalls).toBe(2);
-    expect(out.join("\n")).toContain("#9200  →  WOULD tickets/create (not sent: read-only until F-C)");
-    expect(world.fetches.map((f) => f.url)).toEqual(["https://api.amphora.test/prod-integrations-api/Shameless/tickets/get"]);
+    expect(world.listCalls).toBe(4);
+    expect(world.ticketReads).toEqual([{ entity_id: "SHP 200" }]);
+    expect(out.join("\n")).toContain(`${RET2} (#9200, order SHP 200)  →  WOULD tickets/create (not sent: read-only until F-C)  (new thread on that order)`);
+    expect(world.writes).toEqual([]);
   });
 
-  it("--dry-run on an incomplete listing refuses with exit 1", async () => {
-    process.argv = ["node", "pickup", "--dry-run", "--date", "jueves 6 de agosto", "#9200"];
-    world.pages = [[record("1")], [record("2")]];
-    world.pageFails = 2;
+  it("one open pickup ticket on the order is replied to BY ITS ID; two are ambiguous and refused for that return", async () => {
+    world.idPages = [[record("2"), record("3")]];
+    world.allPages = [[record("2"), record("3")]];
+    world.tickets = {
+      "SHP 200": [
+        { subcategory: "order chn_ret", is_closed: false, gap: "order SHP 200 web", zendesk_id: "77" },
+        { subcategory: "order chn_ret", is_closed: true, gap: "order SHP 200 old" },
+      ],
+      "SHP 300": [
+        { subcategory: "order chn_ret", is_closed: false, gap: "order SHP 300 a" },
+        { subcategory: "order chn_ret", is_closed: false, gap: "order SHP 300 b" },
+      ],
+    };
+    await run("--dry-run", "--date", "jueves 6 de agosto", RET2, "RET 179000000000000003");
 
-    await (await import("../scripts/amphora-request-pickup")).done;
+    const text = out.join("\n");
+    expect(text).toContain(`${RET2} (#9200, order SHP 200)  →  WOULD tickets/add_message (not sent: read-only until F-C)  (ticket id "order SHP 200 web", zendesk 77)`);
+    expect(text).toContain("RET 179000000000000003: 2 open pickup tickets on order SHP 300 (order SHP 300 a, order SHP 300 b) — ambiguous, skipped");
+    expect(text).not.toContain("RET 179000000000000003 (");
+    expect(world.writes).toEqual([]);
+  });
+
+  it("an id Amphora does not list is reported and skipped — no name or position fallback", async () => {
+    world.idPages = [[]];
+    world.allPages = [[record("2")]];
+    await run("--dry-run", "--date", "jueves 6 de agosto", "RET 179000000000000009");
+    expect(out.join("\n")).toContain("RET 179000000000000009: Amphora lists no return with this id — skipped");
+    expect(world.ticketReads).toEqual([]);
+  });
+
+  it("--dry-run on an incomplete read refuses with exit 1 and prints nothing", async () => {
+    world.idPages = [[record("1")], [record("2")]];
+    world.pageFails = { read: "ids", page: 2 };
+    await run("--dry-run", "--date", "jueves 6 de agosto", RET2);
 
     expect(process.exitCode).toBe(1);
-    expect(err.join("\n")).toMatch(/Amphora listing unreadable — nothing printed: GET \/returns page 2/);
-    expect(world.fetches).toEqual([]);
+    expect(err.join("\n")).toMatch(/Amphora listing unreadable — nothing printed: GET \/returns page 2: http 503 .*\[amphora-request-pickup, tenant Shameless\]/);
+    expect(world.ticketReads).toEqual([]);
   });
 });

@@ -7,13 +7,14 @@
 import { getOrderTotal } from "@/db/queries";
 import type { SubmissionLineInput } from "@/db/submissions";
 import type { VerifiedOrderId, VerifiedSubmission } from "@/lib/server/identity";
-import { proposeSubmission } from "@/lib/server/submissionScope";
+import { proposeAgreement } from "@/lib/server/checkoutSettlement";
 import { acceptCoverage } from "@/lib/settlement/stockGate";
 import type { Agreement } from "@/lib/agreement";
 import { resolveFulfillmentLineItems } from "@/lib/fulfillmentLines";
 import type { PricedBasket } from "@/lib/loadBasket";
 import type { NewReturnMethod } from "@/lib/returnMethods";
 import { selectionTerms, tenderFromIsCredit } from "@/lib/selectionTerms";
+import type { SubmitCommand } from "@/lib/submitCommand";
 import { sameTerms, shownTermsOf, type ShownTerms } from "@/lib/shownTerms";
 
 export type Proposal = {
@@ -27,6 +28,8 @@ export type ProposalRefusal =
   | "nothing-selected"
   | "payout-required"
   | "submission-in-progress"
+  /** F5c: the order's earlier proposal was paid meanwhile; it was accepted and stands. */
+  | "previous-return-paid"
   /** FX §#1: Amphora cannot cover an exchange line of the agreement. */
   | "replacement-unavailable"
   /** FX §#1: Amphora could not be read; nothing was saved. */
@@ -103,6 +106,7 @@ async function currentAgreement(
       shopifyLineItemId: lineItemId,
       fulfillmentLineItemId,
       newVariantId: row?.new_variant_id ?? null,
+      newVariantTitle: row?.new_variant_title ?? null,
       reason: row?.reason ?? null,
       notes: row?.notes ?? null,
     };
@@ -112,16 +116,21 @@ async function currentAgreement(
 
 /**
  * Save the current selection as a submission awaiting payment, superseding
- * any earlier one. `submission-in-progress` when another submission for the
- * same order is being saved at the same instant (a double submit): that one
- * carries on, and this one must not open a second checkout for the same goods.
+ * any earlier one once Stripe's evidence says it can no longer be paid
+ * (lib/server/checkoutSettlement.ts `proposeAgreement`, F4-1 T9.2).
+ * `submission-in-progress` when the earlier one was paid or may still be, when
+ * another submission for the same order is being saved at the same instant (a
+ * double submit), or when another submission holds one of these lines: that
+ * one carries on, and this one must not open a second checkout for the same goods.
  */
 export async function proposeCurrentSelection(
   orderId: VerifiedOrderId,
   loaded: PricedBasket,
   isCredit: boolean | null,
   method: NewReturnMethod,
-  shown: ShownTerms
+  shown: ShownTerms,
+  /** D11-A/D12-A: the submit command, its canonical request and its email language — stored with the agreement. */
+  command: SubmitCommand
 ): Promise<ProposalOutcome> {
   const current = await currentAgreement(orderId, loaded, isCredit, method, shown);
   if (!current.ok) return current;
@@ -139,12 +148,13 @@ export async function proposeCurrentSelection(
     if (coverage.kind === "short") return { ok: false, reason: "replacement-unavailable" };
   }
 
-  const proposed = await proposeSubmission(orderId, {
+  const proposed = await proposeAgreement(orderId, {
     returnMethod: method,
     agreement: current.agreement,
     lines: current.lines,
+    command,
   });
-  if (!proposed.ok) return { ok: false, reason: "submission-in-progress" };
+  if (!proposed.ok) return { ok: false, reason: proposed.reason };
   return {
     ok: true,
     proposal: { submission: proposed.submission, agreement: current.agreement, loaded },

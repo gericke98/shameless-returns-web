@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { sys, vsub } from "./support/verified";
 import { pg16Available, startPg16 } from "./support/pg16";
-import { insertFrozenReleaseHold, planFor, seedSubmission } from "./support/settlementSeed";
+import { insertFrozenReleaseHold, planFor, seedSubmission, admissionIdentity } from "./support/settlementSeed";
 import { line } from "./support/planFixtures";
 import { configureShopify } from "./support/serviceEnv";
 
@@ -40,7 +40,7 @@ const SHORT = [{ sku: V, need: 1, available: 0, earlier: 0 }];
 const exchangeLines = () => [line(1, { action: "CAMBIO", newVariantId: V, payCents: 0 }), line(2)];
 
 async function heldSubmission() {
-  const seeded = await seedSubmission(env.pool as any, { lines: exchangeLines() });
+  const seeded = await seedSubmission(env.pool as any, { lines: exchangeLines(), parcel: { received: "none" } });
   const { insertHold } = await ledger();
   const { holdId } = await insertHold(sys, { submissionId: seeded.id, seenSeq: 0, short: SHORT });
   return { seeded, holdId };
@@ -71,7 +71,7 @@ describe.skipIf(!pg16Available)("FX hold races on PostgreSQL 16", () => {
       const seeded = await seedSubmission(env.pool as any, { lines: exchangeLines() });
       const plan = planFor(seeded);
       const [admitted, held] = await Promise.all([
-        insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment }),
+        insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment }),
         insertHold(sys, { submissionId: seeded.id, seenSeq: 0, short: SHORT }),
       ]);
       expect(admitted.admitted !== held.held).toBe(true);
@@ -91,7 +91,7 @@ describe.skipIf(!pg16Available)("FX hold races on PostgreSQL 16", () => {
       const { seeded, holdId } = await heldSubmission();
       const plan = planFor(seeded);
       const [admitted, taken] = await Promise.all([
-        insertAdmission(sys, { submissionId: seeded.id, seenSeq: 1, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment }),
+        insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 1, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment }),
         resolve(holdId, "take"),
       ]);
       expect(admitted.admitted && taken.ok).toBe(false);
@@ -121,7 +121,7 @@ describe.skipIf(!pg16Available)("FX hold races on PostgreSQL 16", () => {
       await env.reset();
       const seeded = await seedSubmission(env.pool as any, { lines: exchangeLines() });
       const plan = planFor(seeded);
-      await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
+      await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
       const exchange = plan.ops.find((o) => o.kind === "exchange_order")!;
       const dependent = plan.ops.find((o) => o.kind !== "exchange_order")!;
       const me = randomUUID();
@@ -172,7 +172,7 @@ describe.skipIf(!pg16Available)("FX hold races on PostgreSQL 16", () => {
     const seeded = await seedSubmission(env.pool as any, { lines: exchangeLines() });
     const plan = planFor(seeded);
     const { insertAdmission, claim } = await ledger();
-    await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
+    await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
     const exchange = plan.ops.find((o) => o.kind === "exchange_order")!;
     const sibling = plan.ops.find((o) => o.kind === "process_refund")!;
     await q("UPDATE settlement_operations SET state='done' WHERE id=$1", [exchange.id]);
@@ -278,7 +278,7 @@ describe.skipIf(!pg16Available)("FX hold races on PostgreSQL 16", () => {
       const seeded = await seedSubmission(env.pool as any, { lines: exchangeLines() });
       const plan = planFor(seeded);
       const { insertAdmission, insertHold, claim, dispatch } = await ledger();
-      await insertAdmission(sys, { submissionId: seeded.id, seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
+      await insertAdmission(sys, { ...admissionIdentity(), submissionId: seeded.id, rows: seeded.lines.map((l: any) => l.productsorderId), seenSeq: 0, ops: plan.ops, reverseFulfillment: plan.reverseFulfillment });
       const exchange = plan.ops.find((o) => o.kind === "exchange_order")!;
       const sibling = plan.ops.find((o) => o.kind === "process_refund")!;
       await q("UPDATE settlement_operations SET state='done' WHERE id=$1", [exchange.id]);

@@ -2,6 +2,7 @@ import "server-only";
 // The persisted amounts of an order's confirmed lines, for display (rev 3 R6).
 import { sql } from "drizzle-orm";
 import { readQuery } from "@/db/drizzle";
+import { acceptedOrReconciled } from "@/lib/submissionStates";
 import { confirmedAmountsOf, type ConfirmedAmount } from "@/lib/confirmedAmounts";
 
 /**
@@ -33,7 +34,7 @@ export async function readConfirmedAmounts(orderId: string): Promise<Record<numb
        AND p.confirmed IS TRUE
        AND sl.return_line_item_id IS NOT NULL
        AND sl.return_line_item_id = p.return_line_item_id
-       AND s.state IN ('accepted', 'reconciled')
+       AND ${acceptedOrReconciled(sql`s`)}
      ORDER BY sl.productsorder_id`);
   return confirmedAmountsOf(
     (result.rows ?? []).map((r: any) => ({

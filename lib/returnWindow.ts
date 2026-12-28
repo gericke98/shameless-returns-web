@@ -4,7 +4,8 @@
 // each fulfillment (`Fulfillment.deliveredAt`), counted in Madrid's calendar.
 //
 // Campaigns extend the window for orders PLACED in a date range, up to a fixed
-// last day (the later of the two deadlines wins). They are explicit data here,
+// last day. A person may also extend ONE order (drizzle/0038,
+// scripts/extend-window.ts). The latest deadline wins. Both are explicit data,
 // never inferred from tags or copy.
 //
 // An order with no delivery date has no window to count: those are almost
@@ -94,14 +95,22 @@ function campaignDeadline(orderedAt: Date, campaigns: readonly ReturnCampaign[])
  * the 16th day after reception, or the day after a campaign's last day).
  */
 export function returnWindow(
-  order: { orderedAt: Date; fulfillments: readonly FulfillmentDelivery[] },
+  order: { orderedAt: Date; fulfillments: readonly FulfillmentDelivery[]; extendedUntil?: string | null },
   now: Date,
   campaigns: readonly ReturnCampaign[] = RETURN_CAMPAIGNS
 ): WindowVerdict {
+  // A person's extension (drizzle/0038, `returns_until`): the order may be
+  // returned through that Madrid day. It is a decision about THIS order, so it
+  // stands even with no delivery date to count from.
+  const extension = order.extendedUntil ? endOfMadridDay(order.extendedUntil) : null;
   const received = receivedOn(order.fulfillments);
-  if (!received) return { kind: "no-delivery-date" };
-  const standard = endOfMadridDay(addDays(madridDate(received), RETURN_WINDOW_DAYS));
-  const campaign = campaignDeadline(order.orderedAt, campaigns);
-  const deadline = campaign && campaign > standard ? campaign : standard;
+  const candidates: Date[] = extension ? [extension] : [];
+  if (received) {
+    candidates.push(endOfMadridDay(addDays(madridDate(received), RETURN_WINDOW_DAYS)));
+    const campaign = campaignDeadline(order.orderedAt, campaigns);
+    if (campaign) candidates.push(campaign);
+  }
+  if (candidates.length === 0) return { kind: "no-delivery-date" };
+  const deadline = new Date(Math.max(...candidates.map((d) => d.getTime())));
   return now < deadline ? { kind: "open", deadline } : { kind: "closed", deadline };
 }

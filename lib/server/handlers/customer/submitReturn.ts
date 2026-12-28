@@ -5,8 +5,7 @@ import "server-only";
 // never an amount, never the order's own data.
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
-import { getOrderDeliveries } from "@/db/queries";
-import { returnWindow } from "@/lib/returnWindow";
+import { orderReturnWindow } from "@/lib/server/orderWindow";
 import { admitLaneClaims, defaultMethodFor, type ReturnMethodRefusal } from "@/lib/returnMethods";
 import { loadBasket, type PricedBasket } from "@/lib/loadBasket";
 import type { IncompleteBasket } from "@/lib/basket";
@@ -244,7 +243,7 @@ async function proposeNew(
 
   // The window, before anything is written, booked or charged. A failed
   // Shopify read throws: the customer is told to try again, never refused.
-  const window = returnWindow(await getOrderDeliveries(id), new Date());
+  const window = await orderReturnWindow(id, new Date());
   if (window.kind === "closed") return refusal("outside-window");
   if (window.kind === "no-delivery-date") return refusal("no-delivery-date");
 

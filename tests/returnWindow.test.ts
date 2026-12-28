@@ -129,3 +129,34 @@ describe("madridMidnight", () => {
     expect(madridMidnight("2026-10-26")).toEqual(at("2026-10-25T23:00:00Z"));
   });
 });
+
+// drizzle/0038: a person's extension of ONE order (scripts/extend-window.ts).
+describe("returnWindow: a per-order extension", () => {
+  const order = { orderedAt: at("2026-03-01T10:00:00Z"), fulfillments: delivered("2026-03-05T09:00:00Z") };
+
+  it("keeps the order open through the end of its last Madrid day", () => {
+    const extended = { ...order, extendedUntil: "2026-04-10" };
+    expect(returnWindow(extended, at("2026-04-10T21:59:59Z")).kind).toBe("open"); // 23:59:59 CEST
+    expect(returnWindow(extended, at("2026-04-10T22:00:00Z"))).toEqual({ kind: "closed", deadline: at("2026-04-10T22:00:00Z") });
+  });
+
+  it("never shortens a window: an earlier day leaves the standard deadline", () => {
+    const earlier = { ...order, extendedUntil: "2026-03-10" };
+    expect(returnWindow(earlier, at("2026-03-15T12:00:00Z")).kind).toBe("open");
+    expect(returnWindow(earlier, at("2026-03-20T23:00:00Z")).kind).toBe("closed");
+  });
+
+  it("beats a campaign when it is later, and loses to it when earlier", () => {
+    const bf = { orderedAt: at("2026-11-25T10:00:00Z"), fulfillments: delivered("2026-11-28T10:00:00Z") };
+    expect(returnWindow({ ...bf, extendedUntil: "2027-01-21" }, at("2027-01-15T12:00:00Z")).kind).toBe("open");
+    expect(returnWindow({ ...bf, extendedUntil: "2027-01-21" }, at("2027-01-21T22:59:59Z")).kind).toBe("open");
+    expect(returnWindow({ ...bf, extendedUntil: "2026-12-20" }, at("2027-01-05T12:00:00Z")).kind).toBe("open");
+  });
+
+  it("opens an order with no delivery date: the person decided for this order", () => {
+    const undelivered = { orderedAt: at("2026-03-01T10:00:00Z"), fulfillments: [{ status: "SUCCESS", deliveredAt: null }], extendedUntil: "2026-04-01" };
+    expect(returnWindow(undelivered, at("2026-03-30T12:00:00Z")).kind).toBe("open");
+    expect(returnWindow(undelivered, at("2026-04-02T12:00:00Z")).kind).toBe("closed");
+    expect(returnWindow({ ...undelivered, extendedUntil: null }, at("2026-03-30T12:00:00Z")).kind).toBe("no-delivery-date");
+  });
+});

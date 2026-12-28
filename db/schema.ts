@@ -13,6 +13,7 @@ import {
   jsonb,
   unique,
   uniqueIndex,
+  date,
 } from "drizzle-orm/pg-core";
 import type { EmailLocale } from "@/lib/i18n";
 import type { RegistrationLanguageBasis, SubmissionLanguageBasis } from "@/lib/emailLanguage";
@@ -922,3 +923,14 @@ export const registrationCommands = pgTable("registration_commands", {
 //
 // Write the DDL by hand instead. See the migration section of README.md for
 // the statements applied so far and the pattern to follow.
+
+// drizzle/0038: a person's explicit decision to let one order be returned
+// until a later Madrid day than its standard window (lib/returnWindow.ts).
+export const returnWindowExtensions = pgTable("return_window_extensions", {
+  orderId: text("order_id").primaryKey(),
+  orderName: text("order_name").notNull(),
+  returnsUntil: date("returns_until", { mode: "string" }).notNull(),
+  reason: text("reason").notNull(),
+  approvedBy: text("approved_by").notNull(),
+  approvedAt: timestamp("approved_at", { withTimezone: true }).notNull().defaultNow(),
+});

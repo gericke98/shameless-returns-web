@@ -68,6 +68,7 @@ export const MIGRATIONS = [
   "drizzle/0035_admission_run_slots.sql",
   "drizzle/0036_recovery_rotation.sql",
   "drizzle/0037_notification_dispositions.sql",
+  "drizzle/0038_return_window_extensions.sql",
 ];
 
 /**
@@ -176,6 +177,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
   const withCancelCommands = migrations.includes("drizzle/0026_cancel_commands_and_collection.sql");
   const withCollection = migrations.includes("drizzle/0027_collection_requests.sql");
   const withCommandKeys = migrations.includes("drizzle/0028_gateway_key_fences.sql");
+  const withWindowExtensions = migrations.includes("drizzle/0038_return_window_extensions.sql");
   const withStockHolds = migrations.includes("drizzle/0029_amphora_stock_holds.sql");
   const withAdmissions = migrations.includes("drizzle/0031_settlement_admissions.sql");
   const withConflicts = migrations.includes("drizzle/0032_provider_identity.sql");
@@ -211,6 +213,7 @@ export function settlementDatabase(opts: { through?: string } = {}) {
       ${withCancelCommands ? CANCEL_COMMANDS_RESET : ""}
       ${withCollection ? COLLECTION_RESET : ""}
       ${withCommandKeys ? COMMAND_KEYS_RESET : ""}
+      ${withWindowExtensions ? "DELETE FROM return_window_extensions;" : ""}
       ${withParcels ? PARCEL_TABLES_RESET : ""}
       ${withSelfWoken ? "UPDATE return_submissions SET self_woken_attempt_id = NULL WHERE self_woken_attempt_id IS NOT NULL;" : ""}
       DELETE FROM tracking_attempts; DELETE FROM shipment_effects; DELETE FROM return_labels;

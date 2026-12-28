@@ -439,18 +439,31 @@ export const runbookMigrations = (steps: readonly RunbookStep[] = CUTOVER_RUNBOO
 
 /**
  * Every inconsistency of the graph (empty when it holds):
- *   - every F4 migration on disk (0017 on) is applied exactly once, in file order;
+ *   - every F4 migration on disk (0017 through F4_LAST_MIGRATION) is applied exactly once, in file order;
  *   - every step's `needs` is in force before it: applied by the runbook, or
  *     — main's, below 0017 — proven by an earlier step (`proves`); a proof
  *     names a file that exists and that the runbook does not apply itself;
  *   - every step's `before` comes after it.
  */
+/**
+ * The F4 sequence is CLOSED: the cutover ran on production on 28 Dec 2026
+ * (pause → 0017…0037 → resume). A migration written after it (0038 on) is an
+ * ordinary deploy prerequisite, not a cutover step, so it is outside this
+ * graph. The F4 migrations are exactly those on disk in [0017, this file].
+ */
+export const F4_LAST_MIGRATION: MigrationFile = "0037_notification_dispositions.sql";
+
+/** The F4 migrations among `onDisk`: 0017 through F4_LAST_MIGRATION. */
+export const f4Migrations = (onDisk: readonly MigrationFile[]): MigrationFile[] =>
+  onDisk.filter((f) => f >= "0017" && f <= F4_LAST_MIGRATION).sort();
+
 export function runbookProblems(onDisk: readonly MigrationFile[], steps: readonly RunbookStep[] = CUTOVER_RUNBOOK): string[] {
   const problems: string[] = [];
-  const f4OnDisk = onDisk.filter((f) => f >= "0017").sort();
+  const f4OnDisk = f4Migrations(onDisk);
+  if (!onDisk.includes(F4_LAST_MIGRATION)) problems.push(`drizzle/ has no ${F4_LAST_MIGRATION}, the last F4 migration`);
   const applied = runbookMigrations(steps);
   if (JSON.stringify(applied) !== JSON.stringify(f4OnDisk)) {
-    problems.push(`the runbook applies [${applied.join(", ")}] but drizzle/ holds [${f4OnDisk.join(", ")}] from 0017 on`);
+    problems.push(`the runbook applies [${applied.join(", ")}] but drizzle/ holds [${f4OnDisk.join(", ")}] from 0017 to ${F4_LAST_MIGRATION}`);
   }
   const seen = new Set<MigrationFile>();
   const position = new Map<MigrationFile, number>(applied.map((f) => [f, steps.findIndex((s) => s.kind === "migration" && s.file === f)]));

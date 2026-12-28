@@ -66,7 +66,8 @@ const delivery = vi.hoisted(() => ({ at: new Date().toISOString() as string | nu
 vi.mock("@/db/queries", () => ({
   getOrderTotal: async () => ({ id: ORDER, fulfillments: [] }),
   getOrderById: async () => order,
-  getOrderDeliveries: async () => ({ orderedAt: new Date(Date.now() - 40 * 86_400_000), fulfillments: [{ status: "SUCCESS", deliveredAt: delivery.at }] }),
+  getOrderDeliveries: async () => ({ orderedAt: new Date(Date.now() - 60 * 86_400_000), // 60 days: never inside a campaign while it still extends returns (black-friday-2026 ordered 18 Nov–2 Dec made 40 days fall inside it from 28 Dec)
+    fulfillments: [{ status: "SUCCESS", deliveredAt: delivery.at }] }),
 }));
 vi.mock("@/lib/fulfillmentLines", () => ({
   resolveFulfillmentLineItems: async (lines: Array<{ productsorderId: number }>) =>

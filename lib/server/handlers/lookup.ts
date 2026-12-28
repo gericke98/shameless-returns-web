@@ -10,8 +10,8 @@ import "server-only";
 import { redirect } from "next/navigation";
 import { headers } from "next/headers";
 import { z } from "zod";
-import { getOrderDeliveries, getOrderQuery } from "@/db/queries";
-import { returnWindow } from "@/lib/returnWindow";
+import { getOrderQuery } from "@/db/queries";
+import { orderReturnWindow } from "@/lib/server/orderWindow";
 import { OrderData, OrderLineItem } from "@/types";
 import {
   extractOrderNoteInfo,
@@ -103,7 +103,7 @@ export async function lookupOrderHandler(
  * failed Shopify read throws, and the action answers "try again".
  */
 async function windowRefusal(order: OrderData): Promise<MessageKey | null> {
-  const verdict = returnWindow(await getOrderDeliveries(order.id), new Date());
+  const verdict = await orderReturnWindow(order.id, new Date());
   if (verdict.kind === "open") return null;
   if (await hasPortalReturn(String(order.id))) return null;
   return verdict.kind === "closed" ? "lookup.outsideWindow" : "lookup.contactSupport";

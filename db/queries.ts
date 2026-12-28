@@ -197,6 +197,32 @@ export async function getOrderTransactions(orderId: string) {
  * array (it is not a paginated connection), and the window needs every live
  * fulfillment to find the last delivery.
  */
+/**
+ * The ONE Shopify order whose number is `#${orderNumber}`, by its exact name —
+ * never a search's first hit. GraphQL `orders` covers every status (open,
+ * closed, cancelled, archived). Throws when none or more than one matches.
+ */
+export async function findOrderByNumber(orderNumber: string): Promise<{ id: string; name: string }> {
+  if (!/^\d+$/.test(orderNumber)) throw new Error(`findOrderByNumber: "${orderNumber}" is not an order number`);
+  const session = createSession();
+  const response = await fetch(`${session.shopUrl}/admin/api/2025-01/graphql.json`, {
+    method: "POST",
+    headers: session.headers,
+    body: JSON.stringify({
+      query: `query ordersByName($q: String!) { orders(first: 5, query: $q) { nodes { id name } } }`,
+      variables: { q: `name:#${orderNumber}` },
+    }),
+  });
+  if (!response.ok) throw new Error(`findOrderByNumber: HTTP ${response.status}`);
+  const data = await response.json();
+  if (data?.errors?.length) throw new Error(`findOrderByNumber: ${JSON.stringify(data.errors).slice(0, 300)}`);
+  const exact = (data?.data?.orders?.nodes ?? []).filter((o: any) => o?.name === `#${orderNumber}`);
+  if (exact.length !== 1) throw new Error(`findOrderByNumber: ${exact.length} orders are named #${orderNumber}`);
+  const id = String(exact[0].id).match(/^gid:\/\/shopify\/Order\/(\d+)$/)?.[1];
+  if (!id) throw new Error(`findOrderByNumber: unexpected id ${exact[0].id}`);
+  return { id, name: orderNumber };
+}
+
 export async function getOrderDeliveries(
   orderId: string | number
 ): Promise<{ orderedAt: Date; fulfillments: { status: string; deliveredAt: string | null }[] }> {

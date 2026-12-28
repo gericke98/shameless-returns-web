@@ -398,6 +398,22 @@ describe("D12-A — a replay is judged by the stored original request", () => {
     expect(stripe.created).toHaveLength(1);
   });
 
+  it("drizzle/0038: a person's extension of THIS order reopens its closed window; another order's does not", async () => {
+    delivery.at = new Date(Date.now() - 30 * 86_400_000).toISOString(); // delivered 30 days ago: closed
+    const insert = (order: string, until: string) =>
+      q(`INSERT INTO return_window_extensions (order_id, order_name, returns_until, reason, approved_by) VALUES ($1, 'n', $2::date, 'restock', 'santi')`, [order, until]);
+    const { madridDate } = await import("@/lib/returnWindow");
+    const tomorrow = madridDate(new Date(Date.now() + 86_400_000));
+    const yesterday = madridDate(new Date(Date.now() - 86_400_000));
+    await insert("99999999999", tomorrow); // another order
+    expect(await submit(crypto.randomUUID())).toEqual({ ok: false, reason: "outside-window" });
+    await insert(ORDER, yesterday); // this order, but its last day has passed
+    expect(await submit(crypto.randomUUID())).toEqual({ ok: false, reason: "outside-window" });
+    await q(`UPDATE return_window_extensions SET returns_until = $2::date WHERE order_id = $1`, [ORDER, tomorrow]);
+    expect((await submit(crypto.randomUUID())).ok).toBe(true);
+    expect(await submissions()).toHaveLength(1);
+  });
+
   it("free: a submitted command replayed after the window closed still goes to its /success page", async () => {
     world.basket = REFUND;
     const C = crypto.randomUUID();

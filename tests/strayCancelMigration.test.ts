@@ -3,7 +3,7 @@ import type { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import { describe, expect, it, vi } from "vitest";
 import * as schema from "@/db/schema";
-import { runbookMigrations } from "@/lib/cutover/runbook";
+import { f4Migrations as f4MigrationsOnDisk, runbookMigrations } from "@/lib/cutover/runbook";
 import { buildMainDatabase, runMigration as run } from "./support/mainDatabase";
 import { pgliteTransactions } from "./support/settlementDb";
 
@@ -53,7 +53,7 @@ async function f4Migrations(pg: PGlite) {
   const files = runbookMigrations();
   expect(files[0]).toBe("0017_return_lifecycle.sql");
   expect(files).toContain("0019_parcel_registrations_validate.sql");
-  expect(files.at(-1)).toBe(readdirSync("drizzle").filter((f) => f.endsWith(".sql")).sort().at(-1));
+  expect(files).toEqual(f4MigrationsOnDisk(readdirSync("drizzle").filter((f) => f.endsWith(".sql"))));
   for (const f of files) await run(pg, `drizzle/${f}`);
 }
 

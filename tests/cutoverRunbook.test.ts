@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { CUTOVER_RUNBOOK, DECLINED_LIST, runbookMigrations, runbookProblems, type RunbookStep } from "@/lib/cutover/runbook";
+import { CUTOVER_RUNBOOK, DECLINED_LIST, F4_LAST_MIGRATION, f4Migrations, runbookMigrations, runbookProblems, type RunbookStep } from "@/lib/cutover/runbook";
 
 // F4 cutover B6 (D1-A): the runbook is one complete dependency graph, checked
 // against itself and against the migrations that ship (drizzle/).
@@ -13,7 +13,8 @@ const migrationAt = (file: string) => CUTOVER_RUNBOOK.findIndex((s) => s.kind ==
 describe("the F4 cutover runbook (D1-A)", () => {
   it("holds against drizzle/ on disk: every F4 migration once, in file order; every need before; every `before` after", () => {
     expect(runbookProblems(onDisk)).toEqual([]);
-    expect(runbookMigrations()).toEqual(onDisk.filter((f) => f >= "0017"));
+    expect(runbookMigrations()).toEqual(f4Migrations(onDisk));
+    expect(runbookMigrations().at(-1)).toBe(F4_LAST_MIGRATION);
   });
 
   it("orders the D1 boundaries: stray gate before 0017, the import before 0019, bind after 0023, residuals and the backfill on the final schema", () => {
@@ -34,7 +35,7 @@ describe("the F4 cutover runbook (D1-A)", () => {
     expect(migrationAt("0023_submission_payments.sql")).toBeLessThan(stepAt("payment-evidence"));
     expect(stepAt("bind")).toBeLessThan(migrationAt("0024_payment_refunds.sql"));
     expect(stepAt("drain-registration-commands")).toBeLessThan(migrationAt("0026_cancel_commands_and_collection.sql"));
-    const last = migrationAt(onDisk.at(-1)!);
+    const last = migrationAt(F4_LAST_MIGRATION);
     for (const id of ["residual-decisions", "stock-backfill", "collection", "final-postconditions", "prearm-report"]) {
       expect(stepAt(id)).toBeGreaterThan(last);
     }
@@ -82,8 +83,13 @@ describe("the F4 cutover runbook (D1-A)", () => {
     expect((CUTOVER_RUNBOOK[stepAt("stray-gate")] as Extract<RunbookStep, { kind: "step" }>).sha).toBe("f4@cutover");
   });
 
-  it("finds a migration on disk the runbook never applies", () => {
-    expect(runbookProblems([...onDisk, "0099_future.sql"])[0]).toMatch(/drizzle\/ holds .*0099_future\.sql/);
+  it("finds an F4 migration on disk the runbook never applies", () => {
+    expect(runbookProblems([...onDisk, "0030a_missed.sql"])[0]).toMatch(/drizzle\/ holds .*0030a_missed\.sql/);
+  });
+
+  it("leaves a migration written after the cutover (past F4_LAST_MIGRATION) out of the graph", () => {
+    expect(runbookProblems([...onDisk, "0099_future.sql"])).toEqual([]);
+    expect(f4Migrations([...onDisk, "0099_future.sql"])).not.toContain("0099_future.sql");
   });
 
   it("finds a step that reads a migration applied after it", () => {
